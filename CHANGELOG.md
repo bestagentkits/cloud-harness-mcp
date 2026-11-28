@@ -1,3 +1,10 @@
+# [2.4.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.3.0...v2.4.0) (2026-11-28)
+
+
+### Features
+
+* **github_read:** add pr_diff and file_read so PR review stays read-only ([#674](https://github.com/bestagentkits/cloud-harness-mcp/issues/674)) ([e64f08a](https://github.com/bestagentkits/cloud-harness-mcp/commit/e64f08a4e08fd3485ce9d640bef43b099afbc330)), closes [#673](https://github.com/bestagentkits/cloud-harness-mcp/issues/673)
+
 # [2.3.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.2.0...v2.3.0) (2026-11-27)
 
 
