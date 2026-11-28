@@ -338,6 +338,33 @@ describe('github_repositories_list', () => {
     expect(userRepositories).toHaveBeenCalledWith(PRINCIPAL, { renew: true, deadline: 1_700_000_000_000 + 45_000 });
   });
 
+  it('fits the read inside a shorter API request timeout the request announced', async () => {
+    const ownerApp = { ...githubApp, installationId: 321 } as NonNullable<RunnerConfig['githubApp']>;
+    const { lister, discoverInstallation } = fixture({ authMode: 'owner-bearer', githubApp: ownerApp });
+    await lister.list(PRINCIPAL, input(), { budgetMs: 10_000 });
+    // Three quarters of the announced 10 seconds, not the default 45.
+    expect(discoverInstallation).toHaveBeenCalledWith('321', { maxRepositories: 10_000, deadline: 1_700_000_000_000 + 7_500 });
+  });
+
+  it('answers a 1-second API timeout with an incomplete listing instead of starting work it cannot finish', async () => {
+    const { lister, reconcileInstallation, userRepositories } = fixture({ user: CONNECTED });
+    const result = data(await lister.list(PRINCIPAL, input(), { budgetMs: 1_000 }));
+    expect(reconcileInstallation).not.toHaveBeenCalled();
+    expect(userRepositories).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ incomplete: true, repositories: [] });
+  });
+
+  it('marks a partly discovered configured installation as not live', async () => {
+    const ownerApp = { ...githubApp, installationId: 321 } as NonNullable<RunnerConfig['githubApp']>;
+    const { lister } = fixture({ authMode: 'owner-bearer', githubApp: ownerApp, discover: async () => ({
+      installation: verified({ installationId: 321, accountLogin: 'solo', accountType: 'User', repositories: [{ owner: 'solo', repository: 'site', contents: 'write' }] }),
+      complete: false
+    }) });
+    const result = data(await lister.list(PRINCIPAL, input()));
+    expect(result).toMatchObject({ incomplete: true });
+    expect(result.accounts[0]).toMatchObject({ login: 'solo', live: false });
+  });
+
   it('keeps the deadline a request arrived with when it rejects a shared read and reads itself', async () => {
     const clock = { now: 1_700_000_000_000 };
     const { lister, userRepositories } = fixture({

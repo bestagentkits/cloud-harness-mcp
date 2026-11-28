@@ -365,7 +365,7 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
         const response = await this.userGet(`/user/installations?per_page=${PAGE_SIZE}&page=${page}`, accessToken, deadline);
         if (!response.ok) throw unavailable();
         payload = await this.json<UserInstallationListPayload>(response, deadline);
-        if (typeof payload.total_count !== 'number' || !Array.isArray(payload.installations)) throw invalidProviderResponse();
+        if (!isCount(payload.total_count) || !Array.isArray(payload.installations)) throw invalidProviderResponse();
       } catch (error) {
         // Nothing is known before the first page; after it, the installations already found still list.
         if (page === 1 || error instanceof GitHubUserTokenRejectedError) throw error;
@@ -387,7 +387,13 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
       }
       const count = payload.installations?.length ?? 0;
       seen += count;
-      if (seen >= Number(payload.total_count) || count < PAGE_SIZE) break;
+      if (seen >= Number(payload.total_count)) break;
+      if (count < PAGE_SIZE) {
+        // A short page before the declared total: the list ended early, so it proves nothing about the rest.
+        complete = false;
+        installationsComplete = false;
+        break;
+      }
     }
 
     const listed: GitHubUserInstallationRepositories[] = [];
@@ -453,9 +459,9 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
       }
       if (!response.ok) throw unavailable();
       const payload = await this.json<UserRepositoriesPayload>(response, deadline);
-      if (typeof payload.total_count !== 'number' || !Array.isArray(payload.repositories)) throw invalidProviderResponse();
+      if (!isCount(payload.total_count) || !Array.isArray(payload.repositories)) throw invalidProviderResponse();
       for (const repository of payload.repositories) {
-        if (typeof repository.name !== 'string' || !repository.name || typeof repository.owner?.login !== 'string' || !repository.owner.login) {
+        if (!repository || typeof repository.name !== 'string' || !repository.name || typeof repository.owner?.login !== 'string' || !repository.owner.login) {
           throw invalidProviderResponse();
         }
         if (repository.permissions?.pull === false) continue;
@@ -472,7 +478,12 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
         counted();
       }
       read += payload.repositories.length;
-      if (read >= payload.total_count || payload.repositories.length < PAGE_SIZE) return;
+      if (read >= payload.total_count) return;
+      if (payload.repositories.length < PAGE_SIZE) {
+        entry.complete = false;
+        entry.failure = 'GitHub listed fewer repositories than it declared';
+        return;
+      }
     }
   }
 
@@ -624,6 +635,11 @@ async function isSecondaryRateLimit(response: Response): Promise<boolean> {
 /** A rate limit or an exhausted deadline: no further request with this token can succeed now. */
 function stopsRequests(error: unknown): boolean {
   return error instanceof HarnessError && (error.code === 'GITHUB_RATE_LIMITED' || error.code === 'TIMEOUT');
+}
+
+/** A count GitHub declares: a non-negative safe integer. */
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isId(value: unknown): value is number | string {

@@ -104,45 +104,56 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     return { installation, token: installationAuthentication.token };
   }
 
-  /** Up to `maxRepositories` repositories; the first page must succeed, later failures end the read early. */
+  /**
+   * Up to `maxRepositories` repositories. The first page must succeed; a later page that fails or is malformed ends
+   * the read early and keeps the pages before it. The set is complete only when it holds exactly the total GitHub
+   * declared, and that total stayed the same on every page.
+   */
   private async someRepositories(token: string, deadline: number, maxRepositories: number): Promise<{ repositories: NonNullable<RepositoriesPayload['repositories']>; complete: boolean }> {
     const collected: NonNullable<RepositoriesPayload['repositories']> = [];
     const repositoryKeys = new Set<string>();
+    const partial = () => ({ repositories: collected, complete: false });
     // GitHub's total as the first page declared it: a later page declaring another one means the set changed while
     // it was read, so offsets shifted and rows may be missing or stale.
     let declaredTotal: number | undefined;
     for (let page = 1; ; page += 1) {
-      if (collected.length >= maxRepositories) return { repositories: collected, complete: false };
-      let payload: RepositoriesPayload;
+      if (collected.length >= maxRepositories) return partial();
+      let total: number;
+      let rows: Array<{ owner: string; name: string; repository: NonNullable<RepositoriesPayload['repositories']>[number] }>;
       try {
-        payload = await this.get<RepositoriesPayload>(`/installation/repositories?per_page=${PAGE_SIZE}&page=${page}`, token, deadline);
-        if (!Number.isSafeInteger(payload.total_count) || !Array.isArray(payload.repositories)) {
+        const payload = await this.get<RepositoriesPayload>(`/installation/repositories?per_page=${PAGE_SIZE}&page=${page}`, token, deadline);
+        total = Number(payload.total_count);
+        if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(payload.repositories)) {
           throw invalidProviderResponse('GitHub returned an invalid repository page');
         }
+        // A page is taken whole or not at all: one malformed row makes the page unreadable.
+        rows = payload.repositories.map((repository) => {
+          if (!repository || typeof repository.owner?.login !== 'string' || !repository.owner.login || typeof repository.name !== 'string' || !repository.name) {
+            throw invalidProviderResponse('GitHub returned an invalid repository record');
+          }
+          return { owner: repository.owner.login, name: repository.name, repository };
+        });
       } catch (error) {
         if (page === 1) throw error;
-        return { repositories: collected, complete: false };
+        return partial();
       }
-      const total = Number(payload.total_count);
       declaredTotal ??= total;
-      if (total !== declaredTotal) return { repositories: collected, complete: false };
-      const repositories = payload.repositories ?? [];
+      if (total !== declaredTotal) return partial();
       let read = 0;
-      for (const repository of repositories) {
+      for (const row of rows) {
         if (collected.length >= maxRepositories) break;
         read += 1;
-        if (!repository.owner?.login || !repository.name) continue;
-        const key = `${repository.owner.login.toLowerCase()}\0${repository.name.toLowerCase()}`;
+        const key = `${row.owner.toLowerCase()}\0${row.name.toLowerCase()}`;
         if (repositoryKeys.has(key)) continue;
         repositoryKeys.add(key);
-        collected.push(repository);
+        collected.push(row.repository);
       }
       // A page cut short by the bound leaves repositories unread, whatever page it was.
-      if (read < repositories.length) return { repositories: collected, complete: false };
-      if (repositories.length < PAGE_SIZE || collected.length >= Number(payload.total_count)) {
-        // Complete only when what was kept accounts for GitHub's declared total: a short last page, duplicates, or
-        // unusable rows that leave it below the total are a partial set, however the pages ended.
-        return { repositories: collected, complete: collected.length >= Number(payload.total_count) };
+      if (read < rows.length) return partial();
+      if (rows.length < PAGE_SIZE || collected.length >= total) {
+        // Complete only when what was kept is exactly GitHub's declared total: a short last page, duplicates, or more
+        // rows than declared all mean the pages did not describe one consistent set.
+        return { repositories: collected, complete: collected.length === total };
       }
     }
   }
@@ -202,7 +213,11 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     }
     if (this.now() >= deadline) throw verificationTimedOut();
     if (!response.ok) {
-      if (response.status === 404) throw new HarnessError('NOT_FOUND', 'GitHub installation not found', 404, false);
+      // Only the installation record's own 404 says the installation is gone. A 404 for a page of its repositories
+      // says nothing about the installation, and reading it as "uninstalled" would remove every grant.
+      if (response.status === 404 && /^\/app\/installations\/[^/]+$/.test(path)) {
+        throw new HarnessError('NOT_FOUND', 'GitHub installation not found', 404, false);
+      }
       throw new HarnessError('UNAVAILABLE', 'GitHub installation verification failed', 502, true);
     }
     const payload = await response.json() as T;
@@ -260,12 +275,13 @@ function installationFacts(installation: InstallationPayload, repositories: NonN
     repositories: repositories.flatMap((repository) => {
       const permissions = repository.permissions;
       const repositoryWrite = permissions?.contents === 'write' || permissions?.push === true;
-      // The installation level is authoritative when GitHub reported it; repository facts decide only without it.
-      const contents: GitHubPermissionLevel = installationContentsLevel === 'none'
-        ? 'none'
-        : installationContentsLevel === 'write' || repositoryWrite
+      // The installation level is authoritative when GitHub reported it: a token never exceeds it, whatever a
+      // repository's own permissions say. Repository facts decide only without it.
+      const contents: GitHubPermissionLevel = installationContentsLevel !== undefined
+        ? installationContentsLevel
+        : repositoryWrite
           ? 'write'
-          : installationContentsLevel === 'read' || permissions?.contents === 'read'
+          : permissions?.contents === 'read'
             ? 'read'
             : 'none';
       return contents === 'none'

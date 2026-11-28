@@ -298,4 +298,25 @@ describe('GitHub user repository listing', () => {
     await expect(authorizer.userRepositoryListing(TOKEN, 'alice', { deadline: Date.now() - 1 })).rejects.toMatchObject({ code: 'TIMEOUT' });
     expect(calls).toHaveLength(0);
   });
+
+  it('does not treat a short installation page before the declared total as the whole list', async () => {
+    const listing = await github(listingRoutes({
+      'GET /user/installations?per_page=100&page=1': { body: { total_count: 3, installations: [
+        { ...installation(456, { id: 789, login: 'alice', type: 'User' }), permissions: { contents: 'write' } }
+      ] } }
+    })).authorizer.userRepositoryListing(TOKEN, 'alice');
+    expect(listing.installations).toHaveLength(1);
+    expect(listing).toMatchObject({ installationsComplete: false, complete: false });
+  });
+
+  it('does not treat a short repository page before the declared total as all of an installation', async () => {
+    const listing = await github(listingRoutes({
+      'GET /user/installations/900/repositories?per_page=100&page=1': { body: { total_count: 3, repositories: [
+        { name: 'service', owner: { login: 'acme' }, permissions: { push: true, pull: true } }
+      ] } }
+    })).authorizer.userRepositoryListing(TOKEN, 'alice');
+    expect(listing.installations[1]).toMatchObject({ accountLogin: 'acme', complete: false });
+    expect(listing.installations[1]!.repositories).toHaveLength(1);
+    expect(listing.complete).toBe(false);
+  });
 });

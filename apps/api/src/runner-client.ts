@@ -8,6 +8,7 @@ import {
   ApiKeyAuthenticationResponseSchema,
   ApiKeyManagementRequestSchema,
   ApiKeyManagementResponseSchema,
+  RUNNER_REQUEST_BUDGET_HEADER,
   RunnerRequestSchema,
   RunnerResponseSchema,
   type ApiConfig,
@@ -90,7 +91,12 @@ export class RunnerClient {
     try {
       const response = await fetch(new URL(path, this.config.runnerUrl), {
         method: 'POST',
-        headers: { authorization: `Bearer ${this.config.runnerToken}`, 'content-type': 'application/json' },
+        headers: {
+          authorization: `Bearer ${this.config.runnerToken}`,
+          'content-type': 'application/json',
+          // How long this request is waited for, so the runner can answer with partial results inside it.
+          [RUNNER_REQUEST_BUDGET_HEADER]: String(this.config.requestTimeoutMs)
+        },
         body: JSON.stringify(body),
         signal: combined
       });

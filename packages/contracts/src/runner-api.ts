@@ -2,6 +2,14 @@ import { z } from 'zod';
 import { AgentIdSchema, IdempotencyKeySchema, WorkspaceIdSchema, WorkspaceNetworkExposureSchema } from './identifiers.js';
 import { ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
+
+/**
+ * The API tells the runner how long it waits for one request (its `requestTimeoutMs`), so work that answers with
+ * partial results, such as repository listing, can finish inside that wait. A request without it gets the
+ * operation's own default.
+ */
+export const RUNNER_REQUEST_BUDGET_HEADER = 'x-cloud-harness-request-budget-ms';
+
 export const RunnerOperationSchema = z.enum([
   'workspace_open', 'workspace_list', 'workspace_status', 'workspace_capabilities', 'workspace_close',
   'workspace_lease_renew', 'workspace_recover', 'workspace_context', 'workspace_set_active',

@@ -3211,7 +3211,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     return op;
   }
 
-  async execute(principal: PrincipalSelector | string, operation: RunnerOperation, input: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
+  async execute(principal: PrincipalSelector | string, operation: RunnerOperation, input: Record<string, unknown>, signal?: AbortSignal, options: { budgetMs?: number | undefined } = {}): Promise<RunnerResponse> {
     const ownerId = this.store.resolvePrincipal(typeof principal === 'string' ? { kind: 'owner', ownerId: principal } : principal);
     RunnerOperationSchema.parse(operation);
     const validated = TOOL_SCHEMA_BY_NAME[operation].parse(input) as Record<string, unknown>;
@@ -3222,7 +3222,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return await this.repositoryCreator.create(ownerId, validated as GitHubRepositoryCreateInput, signal);
     }
     if (operation === 'github_repositories_list') {
-      return await this.repositoryLister.list(ownerId, validated as GitHubRepositoriesListInput);
+      return await this.repositoryLister.list(ownerId, validated as GitHubRepositoriesListInput, { budgetMs: options.budgetMs });
     }
     if (operation === 'secrets_list') return this.secretsList(ownerId, validated);
     if (operation === 'bash' && validated.target === 'toolbox') return await this.runToolbox(ownerId, validated, signal);

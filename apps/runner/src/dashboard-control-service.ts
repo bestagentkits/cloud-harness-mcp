@@ -309,7 +309,7 @@ export class DashboardControlService {
     this.integrationCredentialRepository ??= new IntegrationCredentialRepository(this.metadata.database, this.keyring);
     return this.integrationCredentialRepository;
   }
-  async execute(request: MetadataRunnerRequest): Promise<RunnerResponse> {
+  async execute(request: MetadataRunnerRequest, options: { budgetMs?: number | undefined } = {}): Promise<RunnerResponse> {
     const parsed = MetadataRunnerRequestSchema.parse(request);
     const principalId = this.principals.resolvePrincipal(parsed.principal);
     try {
@@ -473,7 +473,7 @@ export class DashboardControlService {
           return ok('GitHub user disconnected', this.githubStatus(principalId));
         }
         case 'github_repository_list':
-          return ok('GitHub repositories listed', await this.workspaces.repositoryLister.listing(principalId, parsed.input));
+          return ok('GitHub repositories listed', await this.workspaces.repositoryLister.listing(principalId, { ...parsed.input, budgetMs: options.budgetMs }));
         case 'privilege_grant_list': {
           return ok('Privilege grants listed', {
             grants: this.principals.listPrivilegeGrants(principalId, parsed.input.workspaceId)

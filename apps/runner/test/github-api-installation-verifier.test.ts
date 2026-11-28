@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RunnerConfig } from '@cloud-harness/contracts';
 import type { createAppAuth } from '@octokit/auth-app';
 import { GitHubApiInstallationVerifier } from '../src/github-api-installation-verifier.js';
+import { GitHubBindingService, GitHubSetupStateStore } from '../src/github-binding-service.js';
+import { InMemoryGitHubInstallationStore } from '../src/github-installation-store.js';
 
 vi.mock('@octokit/auth-app', () => ({
   createAppAuth: () => async (input: { type: string }) => ({ token: input.type === 'app' ? 'app-token' : 'installation-token' })
@@ -274,5 +276,47 @@ describe('GitHub API installation discovery', () => {
     const discovered = await new GitHubApiInstallationVerifier(githubApp, request).discoverInstallation('456', { maxRepositories: 10_000, deadline: deadline() });
     expect(discovered.installation.repositories).toHaveLength(100);
     expect(discovered.complete).toBe(false);
+  });
+});
+
+describe('GitHub installation pages that disagree with themselves', () => {
+  const site = (pages: Record<number, () => Response>, installationPermissions: Record<string, string> = { contents: 'read' }) => vi.fn(async (input: URL | RequestInfo) => {
+    const url = new URL(String(input));
+    if (url.pathname.startsWith('/app/installations/')) return Response.json({ ...installation, permissions: installationPermissions });
+    const page = pages[Number(url.searchParams.get('page'))];
+    return page ? page() : Response.json({ total_count: 0, repositories: [] });
+  }) as typeof fetch;
+  const full = (total: number) => () => Response.json({ total_count: total, repositories: Array.from({ length: 100 }, (_, index) => repository(index)) });
+  const limits = () => ({ maxRepositories: 10_000, deadline: Date.now() + 10_000 });
+
+  it('never reads a 404 for a repository page as the installation being gone, so reconcile keeps the binding and its grants', async () => {
+    const store = new InMemoryGitHubInstallationStore();
+    store.replaceVerified('principal-a', { appId: 123, installationId: 456, accountId: 789, accountLogin: 'acme', issues: null, pullRequests: null, status: 'active', repositories: [{ owner: 'acme', repository: 'repo-0', contents: 'read' }] }, 1_000);
+    const verifier = new GitHubApiInstallationVerifier(githubApp, site({ 1: full(101), 2: () => Response.json({ message: 'Not Found' }, { status: 404 }) }));
+    await expect(verifier.verifyInstallation('456')).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    const service = new GitHubBindingService(new GitHubSetupStateStore(), store, verifier, () => 2_000);
+    await expect(service.reconcile('principal-a')).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    expect(store.getInstallation('principal-a', 456)).toMatchObject({ status: 'active', generation: 1 });
+    expect(store.getRepositoryGrant('principal-a', 'acme', 'repo-0')).toMatchObject({ status: 'granted' });
+  });
+
+  it('keeps the pages before a malformed one, and calls the set partial', async () => {
+    const verifier = new GitHubApiInstallationVerifier(githubApp, site({ 1: full(150), 2: () => Response.json({ total_count: 150, repositories: [null] }) }));
+    const discovered = await verifier.discoverInstallation('456', limits());
+    expect(discovered.installation.repositories).toHaveLength(100);
+    expect(discovered.complete).toBe(false);
+  });
+
+  it('calls a set partial when GitHub returns more rows than it declared, and refuses a negative total', async () => {
+    const more = await new GitHubApiInstallationVerifier(githubApp, site({ 1: () => Response.json({ total_count: 1, repositories: [repository(0), repository(1)] }) })).discoverInstallation('456', limits());
+    expect(more.complete).toBe(false);
+    await expect(new GitHubApiInstallationVerifier(githubApp, site({ 1: () => Response.json({ total_count: -1, repositories: [] }) })).discoverInstallation('456', limits()))
+      .rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
+  it('never reports more than the installation Contents level, whatever a repository says', async () => {
+    const verifier = new GitHubApiInstallationVerifier(githubApp, site({ 1: () => Response.json({ total_count: 1, repositories: [{ name: 'tool', owner: { login: 'acme' }, permissions: { push: true, pull: true } }] }) }));
+    const verified = await verifier.verifyInstallation('456');
+    expect(verified.repositories).toEqual([{ owner: 'acme', repository: 'tool', contents: 'read' }]);
   });
 });

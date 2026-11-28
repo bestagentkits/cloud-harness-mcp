@@ -1,7 +1,7 @@
 import express, { type Express, type Request, type Response } from 'express';
 import pino from 'pino';
 import { ZodError } from 'zod';
-import { HarnessError, RunnerRequestSchema, isModelToolOperation, type RunnerConfig } from '@cloud-harness/contracts';
+import { HarnessError, RUNNER_REQUEST_BUDGET_HEADER, RunnerRequestSchema, isModelToolOperation, type RunnerConfig } from '@cloud-harness/contracts';
 import { serviceAuth } from './security.js';
 import { executeInternalRunnerOperation, type OAuthSettingsOperations } from './internal-runner-operations.js';
 import { executeModelToolOperation } from './model-tool-operations.js';
@@ -15,6 +15,12 @@ const logger = pino({ level: process.env.LOG_LEVEL ?? 'info', redact: ['req.head
 
 /** Holds the base64 form of an 8 MiB skills archive plus the operation envelope around it. */
 const DASHBOARD_OPERATION_BODY_LIMIT = '12mb';
+
+/** How long the API waits for this request, when it said so; anything malformed reads as unsaid. */
+function requestBudgetMs(request: Request): number | undefined {
+  const value = Number(request.header(RUNNER_REQUEST_BUDGET_HEADER));
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
 
 export function createRunnerApp(config: RunnerConfig, service: WorkspaceService, controls?: DashboardControlService, apiKeys?: ApiKeyService, oauth?: OAuthSettingsOperations, events?: McpEventService): Express {
   const app = express();
@@ -36,7 +42,7 @@ export function createRunnerApp(config: RunnerConfig, service: WorkspaceService,
       // Model tools are owner-scoped and live on the control service that serves the Dashboard.
       const result = isModelToolOperation(parsed.operation)
         ? await executeModelToolOperation(controls, principal, parsed.operation, parsed.input)
-        : await service.execute(principal, parsed.operation, parsed.input, controller.signal);
+        : await service.execute(principal, parsed.operation, parsed.input, controller.signal, { budgetMs: requestBudgetMs(request) });
       response.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
       sendRunnerError(response, error);
@@ -49,7 +55,7 @@ export function createRunnerApp(config: RunnerConfig, service: WorkspaceService,
     const cancelOnDisconnect = () => { if (!response.writableEnded) controller.abort(); };
     response.once('close', cancelOnDisconnect);
     try {
-      const result = await executeInternalRunnerOperation(service, request.body, controls, oauth, controller.signal);
+      const result = await executeInternalRunnerOperation(service, request.body, controls, oauth, controller.signal, { budgetMs: requestBudgetMs(request) });
       if (!response.writableEnded && !controller.signal.aborted) response.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
       if (!controller.signal.aborted) sendRunnerError(response, error);

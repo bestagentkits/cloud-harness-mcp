@@ -1003,18 +1003,25 @@ ChatGPT subscription (see
     installation list, stops every further request with that token; each
     becomes a `warnings` entry and sets `incomplete`. The listing is a bounded
     snapshot of at most 10,000 repositories, shared across installations; past
-    that `incomplete` is true and the cursor does not reach further. A request
-    fixes one 45-second deadline when it arrives (inside the API's default
-    60-second `requestTimeoutMs`); waiting for a shared read and any read of
-    its own spend it. It starts no reconcile or user-lane walk with less than
-    12 seconds left, and no user-token renewal (each attempt, a repeated one
+    that `incomplete` is true and the cursor does not reach further. The API
+    tells the runner its `requestTimeoutMs` on every request (header
+    `x-cloud-harness-request-budget-ms`), and a request fixes one deadline when
+    it arrives: three quarters of that timeout, at most 45 seconds (so 45
+    seconds with the default 60). Waiting for a shared read and any read of its
+    own spend it, and a shared read is joined only when it ends by that
+    deadline. It starts no reconcile or user-lane walk with less than 12
+    seconds left, and no user-token renewal (each attempt, a repeated one
     included) with less than 15: the token request plus revoking a pair a
     racing reconnect would discard. Every installation verification (a
     superseded retry included), discovery, and the user-lane walk run against
     that same deadline. When the time is spent it answers with what it has, a
     warning, and `incomplete: true` instead of a bare `TIMEOUT`. Discovery
-    calls a set complete only when it accounts for GitHub's declared total and
-    that total stays the same across its pages. Only a missing GitHub
+    calls a set complete only when it holds exactly GitHub's declared total,
+    that total stays the same across its pages, and every row is well formed;
+    a failing or malformed later page keeps the pages before it. A 404 for a
+    page of repositories never marks an installation uninstalled; only the
+    installation record's own 404 does. A repository's access never exceeds
+    the installation's Contents level. Only a missing GitHub
     App returns `NOT_SUPPORTED`.
   - The whole listing is cached per principal for 60 seconds, so paging
     (`cursor`, `limit` 1-500) does not re-read GitHub; `refresh: true` bypasses

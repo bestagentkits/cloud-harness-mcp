@@ -22,11 +22,12 @@ const MAX_WARNINGS = 20;
 const MAX_WARNING_CHARS = 500;
 const MAX_ACCOUNTS = 1_000;
 /**
- * The whole read's time budget. The API gives the runner request one 60-second timeout by default
- * (`requestTimeoutMs`), so the read ends well inside it and answers with what it has, instead of the caller
- * getting a bare TIMEOUT that loses every partial result.
+ * The whole read's time budget at most. The API gives the runner request one timeout (`requestTimeoutMs`, 60 seconds
+ * by default) and says so in the request; the read keeps a quarter of it as transport headroom, so with the default it
+ * gets 45 seconds, and it answers with what it has instead of the caller getting a bare TIMEOUT.
  */
 const READ_BUDGET_MS = 45_000;
+const CALLER_BUDGET_SHARE = 0.75;
 /** A reconcile (one App verification with its own 10-second deadline, and a retry) or a user-lane start needs this much. */
 const MIN_STEP_MS = 12_000;
 /** A discovery read is bounded by the shared deadline itself; it only needs enough time to be worth starting. */
@@ -78,7 +79,7 @@ type CacheEntry = { fingerprint: string; synced: boolean; sequence: number; expi
  */
 export class GitHubRepositoryLister {
   readonly #cache = new Map<string, CacheEntry>();
-  readonly #inFlight = new Map<string, Promise<{ listing: GitHubRepositoryListing; fingerprint: string }>>();
+  readonly #inFlight = new Map<string, { deadline: number; promise: Promise<{ listing: GitHubRepositoryListing; fingerprint: string }> }>();
   /** How many reads have started per principal; the cache keeps the latest-started successful read. */
   readonly #started = new Map<string, number>();
   readonly #now: () => number;
@@ -92,8 +93,8 @@ export class GitHubRepositoryLister {
   }
 
   /** The tool result: the synced listing filtered by owner and query, then paged by an offset cursor. */
-  async list(principalId: string, input: GitHubRepositoriesListInput): Promise<RunnerResponse> {
-    const listing = await this.listing(principalId, { refresh: input.refresh, sync: true });
+  async list(principalId: string, input: GitHubRepositoriesListInput, options: { budgetMs?: number | undefined } = {}): Promise<RunnerResponse> {
+    const listing = await this.listing(principalId, { refresh: input.refresh, sync: true, budgetMs: options.budgetMs });
     const owner = input.owner?.toLowerCase();
     const query = input.query?.toLowerCase();
     const matching = listing.repositories.filter((repository) =>
@@ -120,22 +121,26 @@ export class GitHubRepositoryLister {
    * itself. Reads are numbered as they start, and the cache only ever moves to a later-started read, so a
    * slow older read can never replace what a newer refresh found.
    */
-  async listing(principalId: string, options: { refresh?: boolean; sync: boolean }): Promise<GitHubRepositoryListing> {
+  async listing(principalId: string, options: { refresh?: boolean; sync: boolean; budgetMs?: number | undefined }): Promise<GitHubRepositoryListing> {
     if (!this.options.config.githubApp) {
       throw new HarnessError('NOT_SUPPORTED', 'No GitHub App is configured on this harness; listing repositories needs one.', 400, false, { operation: OPERATION });
     }
     // One deadline for the whole request, fixed as it arrives: waiting for a shared read and any read of its own
-    // that follows all spend it, so the caller's timeout is never reset.
-    const deadline = this.#now() + this.#budgetMs;
+    // that follows all spend it, so the caller's timeout is never reset. A caller that said how long it waits for
+    // the runner bounds it further, keeping a share of that time for the answer's way back.
+    const budgetMs = options.budgetMs === undefined
+      ? this.#budgetMs
+      : Math.max(0, Math.min(this.#budgetMs, Math.floor(options.budgetMs * CALLER_BUDGET_SHARE)));
+    const deadline = this.#now() + budgetMs;
     const cached = this.#cache.get(principalId);
     if (!options.refresh && cached && cached.expiresAt > this.#now() && cached.fingerprint === this.fingerprint(principalId) && (cached.synced || !options.sync)) {
       return cached.listing;
     }
     const key = `${principalId}\0${options.sync ? 'sync' : 'stored'}`;
     const running = this.#inFlight.get(key);
-    if (running && !options.refresh) {
-      // A shared read started earlier, so it ends inside an earlier deadline than this one.
-      const shared = await running;
+    // A shared read is joined only when it must end by this request's own deadline.
+    if (running && !options.refresh && running.deadline <= deadline) {
+      const shared = await running.promise;
       if (shared.fingerprint === this.fingerprint(principalId)) return shared.listing;
     }
     const sequence = (this.#started.get(principalId) ?? 0) + 1;
@@ -149,9 +154,9 @@ export class GitHubRepositoryLister {
         return result;
       })
       .finally(() => {
-        if (this.#inFlight.get(key) === promise) this.#inFlight.delete(key);
+        if (this.#inFlight.get(key)?.promise === promise) this.#inFlight.delete(key);
       });
-    this.#inFlight.set(key, promise);
+    this.#inFlight.set(key, { deadline, promise });
     return (await promise).listing;
   }
 
@@ -391,7 +396,7 @@ export class GitHubRepositoryLister {
     for (const repository of installation.repositories) {
       lane.push({ owner: repository.owner, name: repository.repository, access: repository.contents, via: 'installation', installationId: id });
     }
-    accounts.push({ login: installation.accountLogin, type: installation.accountType ?? null, via: 'installation', installationId: id, repositoryCount: 0, live: true });
+    accounts.push({ login: installation.accountLogin, type: installation.accountType ?? null, via: 'installation', installationId: id, repositoryCount: 0, live: discovered.complete });
     if (!discovered.complete) warn(`Only part of the repositories of ${installation.accountLogin} could be read (the listing bound, a failing page, or its time budget).`);
     return discovered.complete;
   }
