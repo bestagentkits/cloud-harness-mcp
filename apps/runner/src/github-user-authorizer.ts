@@ -352,7 +352,6 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
     // The caller's end-to-end deadline wins when it is sooner: running past it would only lose the pages read.
     const deadline = Math.min(this.now() + LISTING_TIMEOUT_MS, options.deadline ?? Number.POSITIVE_INFINITY);
     const installations: Array<{ id: string; login: string; type: 'Organization' | 'User' | null; contents: unknown }> = [];
-    let seen = 0;
     let complete = true;
     let installationsComplete = true;
     // Set once GitHub rate-limits or the deadline passes: nothing more is requested with this token, and later
@@ -360,6 +359,8 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
     let stopped: string | undefined;
     // GitHub's total as the first page declared it; a later page declaring another means the list moved under us.
     let declaredTotal: number | undefined;
+    // Every installation ID seen so far: rows are counted by identity, so a repeated row is never taken as a new one.
+    const seenIds = new Set<string>();
     const endEarly = () => { complete = false; installationsComplete = false; };
     for (let page = 1; ; page += 1) {
       if (page > MAX_PAGES) { endEarly(); break; }
@@ -370,8 +371,8 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
         if (!response.ok) throw unavailable();
         const payload = await this.json<UserInstallationListPayload>(response, deadline);
         if (!isCount(payload.total_count) || !Array.isArray(payload.installations)) throw invalidProviderResponse();
-        // A page is taken whole or not at all: one row that is not an object makes it unreadable.
-        if (payload.installations.some((installation) => !installation || typeof installation !== 'object')) throw invalidProviderResponse();
+        // A page is taken whole or not at all: a row without an installation ID makes it unreadable.
+        if (payload.installations.some((installation) => !installation || typeof installation !== 'object' || !isId(installation.id))) throw invalidProviderResponse();
         pageInstallations = payload.installations;
         pageTotal = payload.total_count;
       } catch (error) {
@@ -383,9 +384,13 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
       }
       declaredTotal ??= pageTotal;
       if (pageTotal !== declaredTotal) { endEarly(); break; }
+      // A row seen on an earlier page means the pages overlap: offsets moved, and some rows may have been skipped.
+      const pageIds = pageInstallations.map((installation) => String(installation.id));
+      if (pageIds.some((id) => seenIds.has(id)) || new Set(pageIds).size !== pageIds.length) { endEarly(); break; }
+      for (const id of pageIds) seenIds.add(id);
       for (const installation of pageInstallations) {
         const account = installation.account;
-        if (!isId(installation.id) || !isId(installation.app_id) || String(installation.app_id) !== String(this.githubApp.appId)) continue;
+        if (!isId(installation.app_id) || String(installation.app_id) !== String(this.githubApp.appId)) continue;
         if (!account || typeof account.login !== 'string' || !account.login) continue;
         installations.push({
           id: String(installation.id),
@@ -394,10 +399,9 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
           contents: installation.permissions?.contents
         });
       }
-      seen += pageInstallations.length;
-      // Complete only at exactly the declared total; more rows than declared, or a short page before it, is not.
-      if (seen === declaredTotal) break;
-      if (seen > declaredTotal || pageInstallations.length < PAGE_SIZE) { endEarly(); break; }
+      // Complete only at exactly the declared total of distinct installations; more, or a short page before it, is not.
+      if (seenIds.size === declaredTotal) break;
+      if (seenIds.size > declaredTotal || pageInstallations.length < PAGE_SIZE) { endEarly(); break; }
     }
 
     const listed: GitHubUserInstallationRepositories[] = [];
@@ -444,9 +448,10 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
     total: () => number,
     counted: () => void
   ): Promise<void> {
-    let read = 0;
     // GitHub's total as the first page declared it; a later page declaring another means the set moved under us.
     let declaredTotal: number | undefined;
+    // Every repository seen so far, by `owner/name`: rows are counted by identity, never by array length.
+    const seenKeys = new Set<string>();
     const endEarly = (failure: string) => { entry.complete = false; entry.failure = failure; };
     for (let page = 1; ; page += 1) {
       if (total() >= MAX_LISTED_REPOSITORIES) {
@@ -479,6 +484,12 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
         endEarly('GitHub changed the repository count while it was being listed');
         return;
       }
+      const pageKeys = rows.map(({ owner, name }) => `${owner.toLowerCase()}/${name.toLowerCase()}`);
+      if (pageKeys.some((key) => seenKeys.has(key)) || new Set(pageKeys).size !== pageKeys.length) {
+        endEarly('GitHub repeated repositories across pages while they were being listed');
+        return;
+      }
+      for (const key of pageKeys) seenKeys.add(key);
       for (const { owner, name, repository } of rows) {
         if (repository.permissions?.pull === false) continue;
         const archived = repository.archived === true;
@@ -493,10 +504,9 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
         });
         counted();
       }
-      read += payload.repositories.length;
-      // Complete only at exactly the declared total; more rows than declared, or a short page before it, is not.
-      if (read === declaredTotal) return;
-      if (read > declaredTotal) {
+      // Complete only at exactly the declared total of distinct repositories; more, or a short page before it, is not.
+      if (seenKeys.size === declaredTotal) return;
+      if (seenKeys.size > declaredTotal) {
         endEarly('GitHub listed more repositories than it declared');
         return;
       }

@@ -364,4 +364,28 @@ describe('GitHub user repository listing', () => {
     expect(listing.installations).toHaveLength(100);
     expect(listing).toMatchObject({ installationsComplete: false, complete: false });
   });
+
+  it('counts installations by identity: a repeated ID or a row without one never completes the declared total', async () => {
+    const installations = Array.from({ length: 100 }, (_, index) => ({ ...installation(2_000 + index, { id: 3_000 + index, login: `org${index}`, type: 'Organization' }), permissions: { contents: 'none' } }));
+    for (const lastRow of [installations[0], {}]) {
+      const listing = await github({
+        'GET /user/installations?per_page=100&page=1': { body: { total_count: 101, installations } },
+        'GET /user/installations?per_page=100&page=2': { body: { total_count: 101, installations: [lastRow] } },
+        'GET /users/alice/orgs?per_page=100&page=1': { body: [] }
+      }).authorizer.userRepositoryListing(TOKEN, 'alice');
+      expect(listing.installations).toHaveLength(100);
+      expect(listing).toMatchObject({ installationsComplete: false, complete: false });
+    }
+  });
+
+  it('counts repositories by identity: a repository repeated on a later page never completes the declared total', async () => {
+    const many = Array.from({ length: 100 }, (_, index) => ({ name: `r${index}`, owner: { login: 'acme' }, permissions: { pull: true } }));
+    const listing = await github(listingRoutes({
+      'GET /user/installations/900/repositories?per_page=100&page=1': { body: { total_count: 101, repositories: many } },
+      'GET /user/installations/900/repositories?per_page=100&page=2': { body: { total_count: 101, repositories: [many[0]] } }
+    })).authorizer.userRepositoryListing(TOKEN, 'alice');
+    expect(listing.installations[1]).toMatchObject({ complete: false });
+    expect(listing.installations[1]!.repositories).toHaveLength(100);
+    expect(listing.complete).toBe(false);
+  });
 });
