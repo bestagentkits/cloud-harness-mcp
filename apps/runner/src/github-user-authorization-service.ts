@@ -17,10 +17,11 @@ const OWNERS_CACHE_TTL_MS = 5 * 60_000;
 /** Re-reads allowed while a concurrent Disconnect, reconnect, or refresh keeps replacing the row. */
 const MAX_READS = 3;
 /**
- * A renewal is one token-endpoint request with the authorizer's own 10-second timeout. A caller with an end-to-end
- * deadline starts one only with this much time left: a rotation cut off midway can lose the refresh token.
+ * A renewal is one token-endpoint request (the authorizer's 10-second timeout) and, when a reconnect or Disconnect
+ * wins the race, the revocation of the pair it just received (5 seconds). A caller with an end-to-end deadline
+ * starts one only with this much time left, so neither the rotation nor its cleanup runs past it.
  */
-const RENEWAL_BUDGET_MS = 10_000;
+const RENEWAL_BUDGET_MS = 15_000;
 
 /** The access token of one stored generation, which is what a later rejection is attributed to. */
 export type GitHubUserAccessToken = { token: string; generation: number; login: string };
@@ -222,9 +223,10 @@ export class GitHubUserAuthorizationService {
    * A usable access token for a `connected` authorization, renewed first when less than five minutes
    * of its life remain. Throws `GITHUB_USER_AUTHORIZATION_REQUIRED` for a revoked one, including one
    * revoked here because its refresh token expired or GitHub refused it, and a retryable
-   * `UNAVAILABLE` when GitHub cannot be reached.
+   * `UNAVAILABLE` when GitHub cannot be reached. With a `deadline`, every renewal it would start, a repeated
+   * one included, is refused with a retryable `TIMEOUT` when it could not finish in time.
    */
-  async accessToken(principalId: string): Promise<GitHubUserAccessToken> {
+  async accessToken(principalId: string, options: { deadline?: number } = {}): Promise<GitHubUserAccessToken> {
     for (let attempt = 0; attempt < MAX_READS; attempt += 1) {
       const current = this.read(principalId);
       if (!current || current.record.status === 'disconnected') throw authorizationChanged();
@@ -238,6 +240,7 @@ export class GitHubUserAuthorizationService {
       if (record.accessExpiresAt !== null && record.accessExpiresAt - this.now() > this.refreshWindowMs) {
         return { token: tokens.accessToken, generation: record.generation, login: record.login };
       }
+      this.assertRenewalFits(options.deadline);
       const outcome = await this.refresh(principalId, record.generation);
       if (outcome.kind === 'refreshed') return outcome.credential;
       if (outcome.kind === 'revoked') throw githubUserAuthorizationRequired(outcome.reasonCode);
@@ -252,15 +255,16 @@ export class GitHubUserAuthorizationService {
    * refreshes once, and only GitHub refusing that refresh revokes. The caller retries once with the
    * token returned here and treats a second refusal as final.
    */
-  async recoverRejected(principalId: string, rejectedGeneration: number): Promise<GitHubUserAccessToken> {
+  async recoverRejected(principalId: string, rejectedGeneration: number, options: { deadline?: number } = {}): Promise<GitHubUserAccessToken> {
     const current = this.read(principalId);
     if (!current || current.record.status === 'disconnected') throw authorizationChanged();
     if (current.record.status === 'revoked') throw githubUserAuthorizationRequired(current.record.reasonCode);
-    if (current.record.generation !== rejectedGeneration) return await this.accessToken(principalId);
+    if (current.record.generation !== rejectedGeneration) return await this.accessToken(principalId, options);
+    this.assertRenewalFits(options.deadline);
     const outcome = await this.refresh(principalId, rejectedGeneration);
     if (outcome.kind === 'refreshed') return outcome.credential;
     if (outcome.kind === 'revoked') throw githubUserAuthorizationRequired(outcome.reasonCode);
-    return await this.accessToken(principalId);
+    return await this.accessToken(principalId, options);
   }
 
   /**
@@ -275,8 +279,8 @@ export class GitHubUserAuthorizationService {
    * revoked, so a plain read (the dashboard's GET) never changes stored credential state.
    */
   async accessibleRepositories(principalId: string, options: { renew?: boolean; deadline?: number } = {}): Promise<GitHubUserRepositoryListing & { login: string; generation: number }> {
-    if (options.renew !== false && this.renewalDue(principalId)) this.assertRenewalFits(options.deadline);
-    let credential = options.renew === false ? this.usableTokenWithoutRenewal(principalId) : await this.accessToken(principalId);
+    const renewal = options.deadline === undefined ? {} : { deadline: options.deadline };
+    let credential = options.renew === false ? this.usableTokenWithoutRenewal(principalId) : await this.accessToken(principalId, renewal);
     for (let attempt = 0; ; attempt += 1) {
       let listing: GitHubUserRepositoryListing;
       try {
@@ -285,8 +289,7 @@ export class GitHubUserAuthorizationService {
         if (!(error instanceof GitHubUserTokenRejectedError)) throw error;
         if (options.renew === false) throw renewalNeeded();
         if (attempt > 0) throw authorizationChanged();
-        this.assertRenewalFits(options.deadline);
-        credential = await this.recoverRejected(principalId, credential.generation);
+        credential = await this.recoverRejected(principalId, credential.generation, renewal);
         continue;
       }
       const stored = this.store.get(principalId);
@@ -307,15 +310,6 @@ export class GitHubUserAuthorizationService {
       throw renewalNeeded();
     }
     return { token: tokens.accessToken, generation: record.generation, login: record.login };
-  }
-
-  /** Whether reading a token now would renew it first (see `accessToken`). */
-  private renewalDue(principalId: string): boolean {
-    const record = this.store.get(principalId);
-    if (record?.status !== 'connected') return false;
-    const now = this.now();
-    return (record.refreshExpiresAt !== null && record.refreshExpiresAt <= now) ||
-      record.accessExpiresAt === null || record.accessExpiresAt - now <= this.refreshWindowMs;
   }
 
   /** Refuses, before any request, a renewal that could not finish before the caller's deadline. */

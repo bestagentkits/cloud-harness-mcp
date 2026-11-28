@@ -234,4 +234,45 @@ describe('GitHub API installation discovery', () => {
     await expect(new GitHubApiInstallationVerifier(githubApp, pages(10)).verifyInstallation('456', { deadline: Date.now() - 1 }))
       .rejects.toMatchObject({ code: 'TIMEOUT' });
   });
+
+  it('answers TIMEOUT without an unhandled rejection when installation authentication fails after the deadline', async () => {
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', record);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let failLate!: (error: Error) => void;
+      const installationAuth = vi.fn(() => new Promise<never>((_, reject) => { failLate = reject; }));
+      const authFactory = (() => async (parameters: { type: string }) =>
+        parameters.type === 'app' ? { token: 'app-token' } : await installationAuth()) as unknown as typeof createAppAuth;
+      const verifier = new GitHubApiInstallationVerifier(githubApp, pages(10), {}, Date.now, authFactory);
+      const pending = verifier.discoverInstallation('456', { maxRepositories: 10_000, deadline: Date.now() + 40 });
+      const outcome = expect(pending).rejects.toMatchObject({ code: 'TIMEOUT' });
+      await vi.waitFor(() => expect(installationAuth).toHaveBeenCalled());
+      // The deadline passes while installation authentication is still running ...
+      vi.advanceTimersByTime(40);
+      await outcome;
+      // ... and only then does that authentication fail.
+      failLate(new Error('installation authentication failed late'));
+      // Unhandled rejections are reported between macrotasks; let one pass.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      process.off('unhandledRejection', record);
+    }
+  });
+
+  it('calls a set partial when GitHub declares another total partway through the pages', async () => {
+    const request = vi.fn(async (input: URL | RequestInfo) => {
+      const url = new URL(String(input));
+      if (url.pathname.startsWith('/app/installations/')) return Response.json({ ...installation, permissions: { contents: 'read' } });
+      return url.searchParams.get('page') === '1'
+        ? Response.json({ total_count: 101, repositories: Array.from({ length: 100 }, (_, index) => repository(index)) })
+        : Response.json({ total_count: 100, repositories: [] });
+    }) as typeof fetch;
+    const discovered = await new GitHubApiInstallationVerifier(githubApp, request).discoverInstallation('456', { maxRepositories: 10_000, deadline: deadline() });
+    expect(discovered.installation.repositories).toHaveLength(100);
+    expect(discovered.complete).toBe(false);
+  });
 });

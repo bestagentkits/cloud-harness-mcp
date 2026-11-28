@@ -316,4 +316,12 @@ describe('GitHub user repository listing within a deadline', () => {
     await service.accessibleRepositories(principalId, { renew: true, deadline });
     expect(authorizer.userRepositoryListing).toHaveBeenCalledWith('ghu_access_one', 'alice', { deadline });
   });
+
+  it('reserves time for revoking a pair a racing reconnect would discard, not just for the renewal itself', async () => {
+    const { service, authorizer, principalId, clock, connect } = open();
+    await connect('one', { accessExpiresAt: clock.now + MINUTE });
+    await expect(service.accessibleRepositories(principalId, { renew: true, deadline: clock.now + 12_000 }))
+      .rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(authorizer.refresh).not.toHaveBeenCalled();
+  });
 });

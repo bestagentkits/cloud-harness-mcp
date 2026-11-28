@@ -80,7 +80,7 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     });
     let appAuthentication;
     try {
-      appAuthentication = await this.withinDeadline(auth({ type: 'app' }), deadline);
+      appAuthentication = await this.withinDeadline(() => auth({ type: 'app' }), deadline);
     } catch (error) {
       if (error instanceof HarnessError) throw error;
       const msg = error instanceof Error ? error.message : 'GitHub App authentication failed';
@@ -94,7 +94,7 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     let installationAuthentication;
     try {
       installationAuthentication = await this.withinDeadline(
-        auth({ type: 'installation', installationId: Number(installationId) }), deadline
+        () => auth({ type: 'installation', installationId: Number(installationId) }), deadline
       );
     } catch (error) {
       if (error instanceof HarnessError) throw error;
@@ -108,6 +108,9 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
   private async someRepositories(token: string, deadline: number, maxRepositories: number): Promise<{ repositories: NonNullable<RepositoriesPayload['repositories']>; complete: boolean }> {
     const collected: NonNullable<RepositoriesPayload['repositories']> = [];
     const repositoryKeys = new Set<string>();
+    // GitHub's total as the first page declared it: a later page declaring another one means the set changed while
+    // it was read, so offsets shifted and rows may be missing or stale.
+    let declaredTotal: number | undefined;
     for (let page = 1; ; page += 1) {
       if (collected.length >= maxRepositories) return { repositories: collected, complete: false };
       let payload: RepositoriesPayload;
@@ -120,6 +123,9 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
         if (page === 1) throw error;
         return { repositories: collected, complete: false };
       }
+      const total = Number(payload.total_count);
+      declaredTotal ??= total;
+      if (total !== declaredTotal) return { repositories: collected, complete: false };
       const repositories = payload.repositories ?? [];
       let read = 0;
       for (const repository of repositories) {
@@ -204,13 +210,19 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     return payload;
   }
 
-  private async withinDeadline<T>(operation: Promise<T>, deadline: number): Promise<T> {
+  /**
+   * Runs `operation` only while time remains, and gives up on it at `deadline`. The operation's promise always has
+   * a handler, so one that rejects after the deadline already answered never surfaces as an unhandled rejection.
+   */
+  private async withinDeadline<T>(operation: () => Promise<T>, deadline: number): Promise<T> {
     const remainingMs = deadline - this.now();
     if (remainingMs <= 0) throw verificationTimedOut();
+    const running = operation();
+    running.catch(() => undefined);
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
-        operation,
+        running,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(verificationTimedOut()), remainingMs);
           timer.unref();
