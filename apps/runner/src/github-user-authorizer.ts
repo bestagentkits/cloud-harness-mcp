@@ -117,7 +117,7 @@ export interface GitHubUserAuthorizer {
    * `GitHubUserTokenRejectedError` on 401; any other failure after the installation list keeps the pages
    * already read and marks the listing incomplete.
    */
-  userRepositoryListing(accessToken: string, login: string): Promise<GitHubUserRepositoryListing>;
+  userRepositoryListing(accessToken: string, login: string, options?: { deadline?: number }): Promise<GitHubUserRepositoryListing>;
 }
 
 type GitHubAppCredentials = Pick<NonNullable<RunnerConfig['githubApp']>, 'appId'> & { clientId: string; clientSecret: string };
@@ -348,8 +348,9 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
     return owners;
   }
 
-  async userRepositoryListing(accessToken: string, login: string): Promise<GitHubUserRepositoryListing> {
-    const deadline = this.now() + LISTING_TIMEOUT_MS;
+  async userRepositoryListing(accessToken: string, login: string, options: { deadline?: number } = {}): Promise<GitHubUserRepositoryListing> {
+    // The caller's end-to-end deadline wins when it is sooner: running past it would only lose the pages read.
+    const deadline = Math.min(this.now() + LISTING_TIMEOUT_MS, options.deadline ?? Number.POSITIVE_INFINITY);
     const installations: Array<{ id: string; login: string; type: 'Organization' | 'User' | null; contents: unknown }> = [];
     let seen = 0;
     let complete = true;

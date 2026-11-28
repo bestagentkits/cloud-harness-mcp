@@ -67,7 +67,10 @@ const AuthorizationPayloadSchema = z.object({
 const DEFAULT_MAX_STATES_PER_PRINCIPAL = 8;
 
 export interface GitHubInstallationVerifier {
+  /** The complete repository set, for reconciliation; fails closed rather than return part of it. */
   verifyInstallation(installationId: string): Promise<VerifiedGitHubInstallation>;
+  /** At most `maxRepositories` repositories by `deadline`, for read-only discovery; never stored as grants. */
+  discoverInstallation(installationId: string, limits: { maxRepositories: number; deadline: number }): Promise<{ installation: VerifiedGitHubInstallation; complete: boolean }>;
 }
 
 export class GitHubSetupStateStore {
@@ -352,9 +355,12 @@ export class GitHubBindingService {
     return this.userAuthorization?.userAuthorizations;
   }
 
-  /** Reads one installation and its repositories live with the App JWT, storing nothing. */
-  async verifyInstallation(installationId: string): Promise<VerifiedGitHubInstallation> {
-    return await this.verifier.verifyInstallation(installationId);
+  /**
+   * Reads one installation and a bounded part of its repositories live with the App, storing nothing. Unlike
+   * `reconcile` it never fails for size, so discovery can list a large installation that reconciliation refuses.
+   */
+  async discoverInstallation(installationId: string, limits: { maxRepositories: number; deadline: number }): Promise<{ installation: VerifiedGitHubInstallation; complete: boolean }> {
+    return await this.verifier.discoverInstallation(installationId, limits);
   }
 
   beginSetup(input: {

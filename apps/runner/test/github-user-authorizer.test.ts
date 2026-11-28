@@ -292,4 +292,10 @@ describe('GitHub user repository listing', () => {
     expect(listing.installations[1]!.failure).toContain('not listed');
     expect(calls.some((call) => call.key.includes('/installations/900/'))).toBe(false);
   });
+
+  it('honours a caller deadline sooner than its own budget', async () => {
+    const { authorizer, calls } = github(listingRoutes());
+    await expect(authorizer.userRepositoryListing(TOKEN, 'alice', { deadline: Date.now() - 1 })).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(calls).toHaveLength(0);
+  });
 });

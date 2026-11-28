@@ -503,7 +503,7 @@ export class WorkspaceService {
             await this.githubBinding!.reconcile(principalId, this.installationReconcileAudit(principalId), installationId);
           }
         : undefined,
-      verifyInstallation: this.githubBinding ? async (installationId) => await this.githubBinding!.verifyInstallation(installationId) : undefined,
+      discoverInstallation: this.githubBinding ? async (installationId, limits) => await this.githubBinding!.discoverInstallation(installationId, limits) : undefined,
       userAuthorization: (principalId) => {
         const record = readGitHubUserAuthorization(this.store.database, principalId);
         return record ? { status: record.status, generation: record.generation } : undefined;

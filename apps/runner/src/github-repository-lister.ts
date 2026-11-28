@@ -21,6 +21,16 @@ const CACHE_TTL_MS = 60_000;
 const MAX_WARNINGS = 20;
 const MAX_WARNING_CHARS = 500;
 const MAX_ACCOUNTS = 1_000;
+/**
+ * The whole read's time budget. The API gives the runner request one 60-second timeout by default
+ * (`requestTimeoutMs`), so the read ends well inside it and answers with what it has, instead of the caller
+ * getting a bare TIMEOUT that loses every partial result.
+ */
+const READ_BUDGET_MS = 45_000;
+/** A reconcile (one App verification with its own 10-second deadline, and a retry) or a user-lane start needs this much. */
+const MIN_STEP_MS = 12_000;
+/** A discovery read is bounded by the shared deadline itself; it only needs enough time to be worth starting. */
+const MIN_READ_MS = 2_000;
 
 /** The stored, non-secret state of a principal's GitHub user authorization. */
 export type GitHubUserAuthorizationState = { status: GitHubUserAuthorizationStatus; generation: number };
@@ -30,8 +40,11 @@ export type GitHubRepositoryListerOptions = {
   installations?: GitHubInstallationStore | undefined;
   /** Re-verifies one bound installation with the App JWT and rewrites its stored repository grants. */
   reconcileInstallation?: ((principalId: string, installationId: string) => Promise<void>) | undefined;
-  /** Reads an installation live without storing it: the operator-configured one in owner-bearer mode. */
-  verifyInstallation?: ((installationId: string) => Promise<VerifiedGitHubInstallation>) | undefined;
+  /**
+   * Reads an installation and up to `maxRepositories` of its repositories live by `deadline`, storing nothing:
+   * the operator-configured installation in owner-bearer mode, whose repositories need no stored grant.
+   */
+  discoverInstallation?: ((installationId: string, limits: { maxRepositories: number; deadline: number }) => Promise<{ installation: VerifiedGitHubInstallation; complete: boolean }>) | undefined;
   /** The stored state of the principal's GitHub user authorization; never decrypts anything. */
   userAuthorization: (principalId: string) => GitHubUserAuthorizationState | undefined;
   /** The binding lifetime counter of an installation (see GitHubBindingService.bindingLifetime). */
@@ -40,9 +53,11 @@ export type GitHubRepositoryListerOptions = {
    * Reads what the connected GitHub user reaches, fenced to one authorization generation; absent when this
    * runner cannot use a stored user token. With `renew: false` it never renews or revokes the stored token.
    */
-  userRepositories?: ((principalId: string, options: { renew: boolean }) => Promise<GitHubUserRepositoryListing & { login: string; generation: number }>) | undefined;
+  userRepositories?: ((principalId: string, options: { renew: boolean; deadline: number }) => Promise<GitHubUserRepositoryListing & { login: string; generation: number }>) | undefined;
   now?: () => number;
   cacheTtlMs?: number;
+  /** The whole read's time budget; see READ_BUDGET_MS. */
+  readBudgetMs?: number;
 };
 
 type Candidate = Omit<GitHubListedRepository, 'fullName' | 'repositoryUrl'> & { installationId: string };
@@ -52,8 +67,9 @@ type CacheEntry = { fingerprint: string; synced: boolean; sequence: number; expi
  * Lists the GitHub repositories a principal can open. Lanes follow credential resolution: the principal's
  * bound installations (or, in owner-bearer mode, the operator-configured installation), then the connected
  * GitHub user's reachable installations. While a GitHub user is connected the result is limited to what
- * that user can access, with the user's permission as the ceiling. It never mints a token for the caller
- * and never returns one; a failing account becomes a warning so the others still list.
+ * that user can access, with the user's permission as the ceiling. No credential is issued or returned to the
+ * caller; a failing account becomes a warning so the others still list. The whole read shares one deadline
+ * inside the API's request timeout and answers with what it has when the deadline comes.
  *
  * `sync` decides whether bound installations are reconciled with GitHub, which rewrites their stored
  * grants; without it the stored grants are read as they are. Cached listings and shared in-flight reads
@@ -67,10 +83,12 @@ export class GitHubRepositoryLister {
   readonly #started = new Map<string, number>();
   readonly #now: () => number;
   readonly #ttlMs: number;
+  readonly #budgetMs: number;
 
   constructor(private readonly options: GitHubRepositoryListerOptions) {
     this.#now = options.now ?? Date.now;
     this.#ttlMs = options.cacheTtlMs ?? CACHE_TTL_MS;
+    this.#budgetMs = options.readBudgetMs ?? READ_BUDGET_MS;
   }
 
   /** The tool result: the synced listing filtered by owner and query, then paged by an offset cursor. */
@@ -139,8 +157,10 @@ export class GitHubRepositoryLister {
    * a Disconnect or a rebind while GitHub was read, discards the answer and reads again, once.
    */
   private async readFenced(principalId: string, sync: boolean): Promise<{ listing: GitHubRepositoryListing; fingerprint: string }> {
+    // One deadline for the whole request, a repeated read included: the caller's timeout does not reset.
+    const deadline = this.#now() + this.#budgetMs;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const { listing, observed } = await this.read(principalId, sync);
+      const { listing, observed } = await this.read(principalId, sync, deadline);
       const current = this.fingerprint(principalId);
       if (current === observed) return { listing, fingerprint: current };
     }
@@ -164,7 +184,7 @@ export class GitHubRepositoryLister {
     return user ? `${user.status}:${user.generation}` : 'none';
   }
 
-  private async read(principalId: string, sync: boolean): Promise<{ listing: GitHubRepositoryListing; observed: string }> {
+  private async read(principalId: string, sync: boolean, deadline: number): Promise<{ listing: GitHubRepositoryListing; observed: string }> {
     const githubApp = this.options.config.githubApp!;
     const listedAt = new Date(this.#now()).toISOString();
     const accounts: GitHubListedAccount[] = [];
@@ -178,12 +198,20 @@ export class GitHubRepositoryLister {
     // The revisions this read used: taken at the start, then replaced by what each installation read back.
     const revisions = new Map((this.options.installations?.listInstallations(principalId) ?? [])
       .map((record) => [record.installationId, this.revisionOf(record)] as const));
+    const remaining = () => deadline - this.#now();
+    let outOfTime = false;
+    const skipForTime = () => {
+      if (!outOfTime) warn('The listing reached its time budget before every source was read; run it again for the rest.');
+      outOfTime = true;
+      incomplete = true;
+    };
 
     const multiPrincipal = isMultiPrincipal(this.options.config.authMode);
     if (multiPrincipal) {
-      incomplete = await this.readBoundInstallations(principalId, String(githubApp.appId), sync, installationLane, accounts, warn, revisions) || incomplete;
+      incomplete = await this.readBoundInstallations(principalId, String(githubApp.appId), sync, installationLane, accounts, warn, revisions, remaining, skipForTime) || incomplete;
     } else if (githubApp.installationId !== undefined) {
-      incomplete = !await this.readConfiguredInstallation(String(githubApp.installationId), installationLane, accounts, warn) || incomplete;
+      if (remaining() < MIN_READ_MS) skipForTime();
+      else incomplete = !await this.readConfiguredInstallation(String(githubApp.installationId), installationLane, accounts, warn, deadline) || incomplete;
     } else {
       warn('No GitHub App installation is configured for this harness (GITHUB_APP_INSTALLATION_ID).');
     }
@@ -204,10 +232,13 @@ export class GitHubRepositoryLister {
           userAuthorization = 'unavailable';
           warn('Your GitHub user is connected, but this runner cannot use the stored token (GitHub App OAuth client or secret keyring missing), so your access cannot be confirmed and no repository is listed.');
           incomplete = true;
+        } else if (remaining() < MIN_STEP_MS) {
+          // Without the user's answer nothing can be shown for a connected user; out of time is said as such.
+          skipForTime();
         } else {
           try {
             // Only a syncing read may renew the user token; a plain read leaves the stored credential untouched.
-            user = await this.options.userRepositories(principalId, { renew: sync });
+            user = await this.options.userRepositories(principalId, { renew: sync, deadline });
             userRevision = `connected:${user.generation}`;
           } catch (error) {
             if (error instanceof HarnessError && error.code === 'GITHUB_USER_AUTHORIZATION_REQUIRED') userAuthorization = 'revoked';
@@ -256,7 +287,7 @@ export class GitHubRepositoryLister {
     };
   }
 
-  /** The principal's bound installations, reconciled first when `sync`; returns whether any could not be read. */
+  /** The principal's bound installations, reconciled first when `sync` and time allows; returns whether any could not be read. */
   private async readBoundInstallations(
     principalId: string,
     appId: string,
@@ -264,7 +295,9 @@ export class GitHubRepositoryLister {
     lane: Candidate[],
     accounts: GitHubListedAccount[],
     warn: (text: string) => void,
-    revisions: Map<string, string>
+    revisions: Map<string, string>,
+    remaining: () => number,
+    skipForTime: () => void
   ): Promise<boolean> {
     const store = this.options.installations;
     if (!store) return false;
@@ -272,14 +305,19 @@ export class GitHubRepositoryLister {
     const bound = store.listInstallations(principalId).filter((record) => record.appId === appId && record.status !== 'uninstalled');
     for (const original of bound) {
       let live = false;
-      let refreshFailure: string | undefined;
+      let refreshFailure: { code: string | undefined; text: string } | undefined;
       const lifetime = this.options.bindingLifetime?.(original.installationId) ?? 0;
       if (sync && this.options.reconcileInstallation) {
-        try {
-          await this.options.reconcileInstallation(principalId, original.installationId);
-          live = true;
-        } catch (error) {
-          refreshFailure = errorText(error);
+        if (remaining() < MIN_STEP_MS) {
+          // Out of time: the stored grants stand in, and the listing says it is incomplete.
+          skipForTime();
+        } else {
+          try {
+            await this.options.reconcileInstallation(principalId, original.installationId);
+            live = true;
+          } catch (error) {
+            refreshFailure = { code: error instanceof HarnessError ? error.code : undefined, text: errorText(error) };
+          }
         }
       }
       // What this read is about to use, after its own reconcile; checked against the store when the read ends.
@@ -292,7 +330,11 @@ export class GitHubRepositoryLister {
       if (refreshFailure !== undefined) {
         incomplete = true;
         if ((this.options.bindingLifetime?.(record.installationId) ?? 0) === lifetime) {
-          warn(`GitHub App installation on ${record.accountLogin} could not be refreshed; its stored repository grants are shown: ${refreshFailure}`);
+          // Bound repositories are opened through stored grants, and a binding verifies at most 1,000 of them, so a
+          // larger installation keeps the grants it had; listing more would name repositories it cannot open.
+          warn(refreshFailure.code === 'LIMIT_EXCEEDED'
+            ? `GitHub App installation on ${record.accountLogin} has more repositories than a binding can verify (1,000), so its stored grants are shown and cannot be refreshed.`
+            : `GitHub App installation on ${record.accountLogin} could not be refreshed; its stored repository grants are shown: ${refreshFailure.text}`);
         }
       }
       if (record.status === 'uninstalled') {
@@ -316,31 +358,37 @@ export class GitHubRepositoryLister {
     return incomplete;
   }
 
-  /** Owner-bearer mode resolves every repository through the operator-configured installation; returns whether it was read. */
+  /**
+   * Owner-bearer mode opens every repository through the operator-configured installation, with no stored grant,
+   * so it is listed by read-only discovery up to the listing's own bound; returns whether it was read.
+   */
   private async readConfiguredInstallation(
     installationId: string,
     lane: Candidate[],
     accounts: GitHubListedAccount[],
-    warn: (text: string) => void
+    warn: (text: string) => void,
+    deadline: number
   ): Promise<boolean> {
-    if (!this.options.verifyInstallation) return false;
-    let verified: VerifiedGitHubInstallation;
+    if (!this.options.discoverInstallation) return false;
+    let discovered: { installation: VerifiedGitHubInstallation; complete: boolean };
     try {
-      verified = await this.options.verifyInstallation(installationId);
+      discovered = await this.options.discoverInstallation(installationId, { maxRepositories: GITHUB_REPOSITORY_LISTING_MAX, deadline });
     } catch (error) {
       warn(`The configured GitHub App installation ${installationId} could not be read: ${errorText(error)}`);
       return false;
     }
-    if (verified.status !== 'active') {
-      warn(`The configured GitHub App installation on ${verified.accountLogin} is ${verified.status}.`);
+    const { installation } = discovered;
+    if (installation.status !== 'active') {
+      warn(`The configured GitHub App installation on ${installation.accountLogin} is ${installation.status}.`);
       return true;
     }
-    const id = String(verified.installationId);
-    for (const repository of verified.repositories) {
+    const id = String(installation.installationId);
+    for (const repository of installation.repositories) {
       lane.push({ owner: repository.owner, name: repository.repository, access: repository.contents, via: 'installation', installationId: id });
     }
-    accounts.push({ login: verified.accountLogin, type: verified.accountType ?? null, via: 'installation', installationId: id, repositoryCount: 0, live: true });
-    return true;
+    accounts.push({ login: installation.accountLogin, type: installation.accountType ?? null, via: 'installation', installationId: id, repositoryCount: 0, live: true });
+    if (!discovered.complete) warn(`Only part of the repositories of ${installation.accountLogin} could be read (the listing bound, a failing page, or its time budget).`);
+    return discovered.complete;
   }
 
   /**

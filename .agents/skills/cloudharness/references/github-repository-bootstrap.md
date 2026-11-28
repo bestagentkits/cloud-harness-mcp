@@ -46,6 +46,9 @@ missing.
 - A failing account becomes a `warnings` entry instead of an error (stored
   grants stand in, `accounts[].live: false`); `incomplete: true` means some
   repositories are missing. Read `warnings` before answering "not available".
+  A call reads for about 45 seconds at most and a bound installation is
+  verified up to 1,000 repositories; past either, `incomplete` is set. Call
+  again (with `refresh: true`) for a fresh read.
 - `NOT_SUPPORTED`: no GitHub App is configured, or local mode.
 
 <!-- cloudharness-example:github_repositories_list

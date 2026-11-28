@@ -178,3 +178,42 @@ describe('GitHub API installation verifier', () => {
       .toMatchObject({ administration: 'none', accountType: 'User' });
   });
 });
+
+describe('GitHub API installation discovery', () => {
+  const pages = (total: number, failPage?: number) => vi.fn(async (input: URL | RequestInfo) => {
+    const url = new URL(String(input));
+    if (url.pathname.startsWith('/app/installations/')) return Response.json({ ...installation, permissions: { contents: 'read' } });
+    const page = Number(url.searchParams.get('page'));
+    if (page === failPage) return Response.json({ message: 'Server Error' }, { status: 502 });
+    const count = Math.max(0, Math.min(100, total - (page - 1) * 100));
+    return Response.json({ total_count: total, repositories: Array.from({ length: count }, (_, index) => repository((page - 1) * 100 + index)) });
+  }) as typeof fetch;
+  const deadline = () => Date.now() + 10_000;
+
+  it('reads an installation past the 1,000-repository reconciliation bound that verification refuses', async () => {
+    const verifier = new GitHubApiInstallationVerifier(githubApp, pages(1_001));
+    await expect(verifier.verifyInstallation('456')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+    const discovered = await verifier.discoverInstallation('456', { maxRepositories: 10_000, deadline: deadline() });
+    expect(discovered.complete).toBe(true);
+    expect(discovered.installation.repositories).toHaveLength(1_001);
+  });
+
+  it('stops at its own bound, mid-page included, and says the set is partial', async () => {
+    const discovered = await new GitHubApiInstallationVerifier(githubApp, pages(1_001)).discoverInstallation('456', { maxRepositories: 150, deadline: deadline() });
+    expect(discovered.installation.repositories).toHaveLength(150);
+    expect(discovered.complete).toBe(false);
+  });
+
+  it('keeps the pages already read when a later page fails, but fails when the first one does', async () => {
+    const partial = await new GitHubApiInstallationVerifier(githubApp, pages(250, 2)).discoverInstallation('456', { maxRepositories: 10_000, deadline: deadline() });
+    expect(partial.installation.repositories).toHaveLength(100);
+    expect(partial.complete).toBe(false);
+    await expect(new GitHubApiInstallationVerifier(githubApp, pages(250, 1)).discoverInstallation('456', { maxRepositories: 10_000, deadline: deadline() }))
+      .rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
+  it('honours the caller deadline instead of a budget of its own', async () => {
+    await expect(new GitHubApiInstallationVerifier(githubApp, pages(10)).discoverInstallation('456', { maxRepositories: 10_000, deadline: Date.now() - 1 }))
+      .rejects.toMatchObject({ code: 'TIMEOUT' });
+  });
+});

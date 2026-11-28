@@ -269,12 +269,12 @@ export class GitHubUserAuthorizationService {
    * refresh token, or a 401 is reported as a retryable renewal-needed failure instead of being renewed or
    * revoked, so a plain read (the dashboard's GET) never changes stored credential state.
    */
-  async accessibleRepositories(principalId: string, options: { renew?: boolean } = {}): Promise<GitHubUserRepositoryListing & { login: string; generation: number }> {
+  async accessibleRepositories(principalId: string, options: { renew?: boolean; deadline?: number } = {}): Promise<GitHubUserRepositoryListing & { login: string; generation: number }> {
     let credential = options.renew === false ? this.usableTokenWithoutRenewal(principalId) : await this.accessToken(principalId);
     for (let attempt = 0; ; attempt += 1) {
       let listing: GitHubUserRepositoryListing;
       try {
-        listing = await this.authorizer.userRepositoryListing(credential.token, credential.login);
+        listing = await this.authorizer.userRepositoryListing(credential.token, credential.login, options.deadline === undefined ? {} : { deadline: options.deadline });
       } catch (error) {
         if (!(error instanceof GitHubUserTokenRejectedError)) throw error;
         if (options.renew === false) throw renewalNeeded();

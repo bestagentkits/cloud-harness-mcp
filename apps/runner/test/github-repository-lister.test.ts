@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GitHubRepositoriesListInputSchema, HarnessError, type GitHubRepositoriesListResult, type RunnerConfig } from '@cloud-harness/contracts';
+import type { createAppAuth } from '@octokit/auth-app';
+import { GitHubApiInstallationVerifier } from '../src/github-api-installation-verifier.js';
 import { GitHubRepositoryLister, type GitHubUserAuthorizationState } from '../src/github-repository-lister.js';
 import { InMemoryGitHubInstallationStore, type VerifiedGitHubInstallation } from '../src/github-installation-store.js';
 import type { GitHubUserRepositoryListing } from '../src/github-user-authorizer.js';
@@ -42,28 +44,33 @@ function fixture(options: {
   authMode?: RunnerConfig['authMode'];
   githubApp?: RunnerConfig['githubApp'];
   user?: GitHubUserAuthorizationState;
-  userRepositories?: () => Promise<UserListing>;
+  userRepositories?: (principalId: string, options: { renew: boolean; deadline: number }) => Promise<UserListing>;
   reconcile?: (principalId: string, installationId: string) => Promise<void>;
-  verify?: () => Promise<VerifiedGitHubInstallation>;
+  discover?: (installationId: string, limits: { maxRepositories: number; deadline: number }) => Promise<{ installation: VerifiedGitHubInstallation; complete: boolean }>;
+  clock?: { now: number };
 } = {}) {
   const installations = new InMemoryGitHubInstallationStore();
   installations.replaceVerified(PRINCIPAL, verified(), 1_000);
   const config = { authMode: options.authMode ?? 'cloudflare-access', githubApp: 'githubApp' in options ? options.githubApp : githubApp } as RunnerConfig;
   const state = { user: options.user, lifetimes: new Map<string, number>() };
+  const clock = options.clock ?? { now: 1_700_000_000_000 };
   const reconcileInstallation = vi.fn(options.reconcile ?? (async () => undefined));
   const userRepositories = vi.fn(options.userRepositories ?? (async () => userListing()));
-  const verifyInstallation = vi.fn(options.verify ?? (async () => verified({ installationId: 321, accountLogin: 'solo', accountType: 'User', repositories: [{ owner: 'solo', repository: 'site', contents: 'write' }] })));
+  const discoverInstallation = vi.fn(options.discover ?? (async () => ({
+    installation: verified({ installationId: 321, accountLogin: 'solo', accountType: 'User', repositories: [{ owner: 'solo', repository: 'site', contents: 'write' }] }),
+    complete: true
+  })));
   const lister = new GitHubRepositoryLister({
     config,
     installations,
     reconcileInstallation,
-    verifyInstallation,
+    discoverInstallation,
     userAuthorization: () => state.user,
     bindingLifetime: (installationId) => state.lifetimes.get(installationId) ?? 0,
     userRepositories,
-    now: () => 1_700_000_000_000
+    now: () => clock.now
   });
-  return { lister, installations, state, reconcileInstallation, userRepositories, verifyInstallation };
+  return { lister, installations, state, clock, reconcileInstallation, userRepositories, discoverInstallation };
 }
 
 const input = (value: Record<string, unknown> = {}) => GitHubRepositoriesListInputSchema.parse(value);
@@ -260,9 +267,9 @@ describe('github_repositories_list', () => {
   it('reads the user lane without renewing the token unless the read syncs', async () => {
     const { lister, userRepositories } = fixture({ user: CONNECTED });
     await lister.listing(PRINCIPAL, { sync: false });
-    expect(userRepositories).toHaveBeenLastCalledWith(PRINCIPAL, { renew: false });
+    expect(userRepositories).toHaveBeenLastCalledWith(PRINCIPAL, { renew: false, deadline: expect.any(Number) });
     await lister.listing(PRINCIPAL, { sync: true });
-    expect(userRepositories).toHaveBeenLastCalledWith(PRINCIPAL, { renew: true });
+    expect(userRepositories).toHaveBeenLastCalledWith(PRINCIPAL, { renew: true, deadline: expect.any(Number) });
   });
 
   it('gives no negative account hint when the user installation list itself was cut short', async () => {
@@ -274,16 +281,69 @@ describe('github_repositories_list', () => {
 
   it('uses only the operator-configured installation in owner-bearer mode and marks a failed read incomplete', async () => {
     const ownerApp = { ...githubApp, installationId: 321 } as NonNullable<RunnerConfig['githubApp']>;
-    const { lister, verifyInstallation, reconcileInstallation, userRepositories } = fixture({ authMode: 'owner-bearer', githubApp: ownerApp, user: CONNECTED });
+    const { lister, discoverInstallation, reconcileInstallation, userRepositories } = fixture({ authMode: 'owner-bearer', githubApp: ownerApp, user: CONNECTED });
     const result = data(await lister.list(PRINCIPAL, input()));
-    expect(verifyInstallation).toHaveBeenCalledWith('321');
+    expect(discoverInstallation).toHaveBeenCalledWith('321', { maxRepositories: 10_000, deadline: 1_700_000_000_000 + 45_000 });
     expect(reconcileInstallation).not.toHaveBeenCalled();
     expect(userRepositories).not.toHaveBeenCalled();
     expect(names(result)).toEqual(['solo/site']);
     expect(result).toMatchObject({ userAuthorization: 'not_applicable', incomplete: false });
 
-    const failing = fixture({ authMode: 'owner-bearer', githubApp: ownerApp, verify: async () => { throw new HarnessError('UNAVAILABLE', 'down', 502, true); } });
+    const failing = fixture({ authMode: 'owner-bearer', githubApp: ownerApp, discover: async () => { throw new HarnessError('UNAVAILABLE', 'down', 502, true); } });
     expect(data(await failing.lister.list(PRINCIPAL, input()))).toMatchObject({ repositories: [], incomplete: true });
+  });
+
+  it('lists a configured installation past 1,000 repositories through the real verifier, which reconciliation refuses', async () => {
+    const ownerApp = { ...githubApp, installationId: 321 } as NonNullable<RunnerConfig['githubApp']>;
+    const total = 1_001;
+    const request = vi.fn(async (input: URL | RequestInfo) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/app/installations/321') return Response.json({ id: 321, app_id: 123, suspended_at: null, account: { id: 9, login: 'solo', type: 'User' }, permissions: { contents: 'write' } });
+      const page = Number(url.searchParams.get('page'));
+      const count = Math.max(0, Math.min(100, total - (page - 1) * 100));
+      return Response.json({ total_count: total, repositories: Array.from({ length: count }, (_, index) => ({ name: `r${(page - 1) * 100 + index}`, owner: { login: 'solo' } })) });
+    }) as unknown as typeof fetch;
+    const authFactory = (() => async (parameters: { type: string }) => ({ token: parameters.type === 'app' ? 'jwt' : 'installation-token' })) as unknown as typeof createAppAuth;
+    const verifier = new GitHubApiInstallationVerifier(ownerApp, request, {}, Date.now, authFactory);
+    await expect(verifier.verifyInstallation('321')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+
+    const { lister } = fixture({ authMode: 'owner-bearer', githubApp: ownerApp, discover: async (installationId, limits) => await verifier.discoverInstallation(installationId, { ...limits, deadline: Date.now() + 10_000 }) });
+    const result = data(await lister.list(PRINCIPAL, input({ limit: 500, cursor: '1000' })));
+    expect(result.totalCount).toBe(1_001);
+    expect(result).toMatchObject({ incomplete: false, warnings: [] });
+  });
+
+  it('stops starting work when the shared time budget is spent, and answers with what it has', async () => {
+    const clock = { now: 1_700_000_000_000 };
+    const { lister, installations, reconcileInstallation, userRepositories } = fixture({
+      user: CONNECTED,
+      clock,
+      // Each reconcile succeeds but takes 20 seconds; none of them times out on its own.
+      reconcile: async () => { clock.now += 20_000; }
+    });
+    installations.replaceVerified(PRINCIPAL, verified({ installationId: 457, accountId: 790, accountLogin: 'beta', repositories: [{ owner: 'beta', repository: 'tool', contents: 'write' }] }), 1_000);
+    installations.replaceVerified(PRINCIPAL, verified({ installationId: 458, accountId: 791, accountLogin: 'gamma', repositories: [] }), 1_000);
+    const listing = await lister.listing(PRINCIPAL, { sync: true });
+    expect(reconcileInstallation).toHaveBeenCalledTimes(2);
+    expect(userRepositories).not.toHaveBeenCalled();
+    expect(clock.now - 1_700_000_000_000).toBeLessThanOrEqual(45_000);
+    expect(listing).toMatchObject({ incomplete: true, repositories: [] });
+    expect(listing.warnings).toContain('The listing reached its time budget before every source was read; run it again for the rest.');
+  });
+
+  it('hands the user lane the end-to-end deadline, not a fresh budget of its own', async () => {
+    const clock = { now: 1_700_000_000_000 };
+    const { lister, userRepositories } = fixture({ user: CONNECTED, clock, reconcile: async () => { clock.now += 5_000; } });
+    await lister.listing(PRINCIPAL, { sync: true });
+    expect(userRepositories).toHaveBeenCalledWith(PRINCIPAL, { renew: true, deadline: 1_700_000_000_000 + 45_000 });
+  });
+
+  it('says why a bound installation larger than a binding can verify keeps its stored grants', async () => {
+    const { lister } = fixture({ reconcile: async () => { throw new HarnessError('LIMIT_EXCEEDED', 'GitHub repository verification exceeded its completeness bound', 413, false); } });
+    const result = data(await lister.list(PRINCIPAL, input()));
+    expect(names(result)).toEqual(['acme/api', 'acme/web']);
+    expect(result.incomplete).toBe(true);
+    expect(result.warnings[0]).toContain('more repositories than a binding can verify (1,000)');
   });
 
   it('refuses without a GitHub App', async () => {

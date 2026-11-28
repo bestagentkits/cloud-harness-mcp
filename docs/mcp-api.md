@@ -965,8 +965,15 @@ ChatGPT subscription (see
     GitHub user can reach (`via: "user"`, from
     `GET /user/installations/{id}/repositories`). A repository reached by both
     lanes is reported once, on the installation lane, the credential the
-    runner uses. In `owner-bearer` mode only the operator-configured
-    installation is read (`userAuthorization: "not_applicable"`).
+    runner uses. A bound installation is verified up to 1,000 repositories (the
+    binding's completeness bound, which keeps a partial read from being stored
+    as removed grants); past that, reconciliation fails, its stored grants are
+    listed with a warning, and `incomplete` is true, because credential
+    resolution opens bound repositories only through stored grants. In
+    `owner-bearer` mode only the operator-configured installation is read
+    (`userAuthorization: "not_applicable"`), by a read-only discovery that
+    stores nothing and reaches the 10,000-repository bound, since that mode
+    opens any repository of the configured installation without a grant.
   - While a GitHub user is `connected`, the listing is limited to what that
     user can access: installation grants the user cannot see are dropped and
     `access` is capped at the user's permission. When the user's access cannot
@@ -996,8 +1003,13 @@ ChatGPT subscription (see
     installation list, stops every further request with that token; each
     becomes a `warnings` entry and sets `incomplete`. The listing is a bounded
     snapshot of at most 10,000 repositories, shared across installations; past
-    that `incomplete` is true and the cursor does not reach further. Only a
-    missing GitHub App returns `NOT_SUPPORTED`.
+    that `incomplete` is true and the cursor does not reach further. One read
+    shares a single 45-second deadline (inside the API's default 60-second
+    `requestTimeoutMs`): it starts no reconcile or user-lane walk with less than
+    12 seconds left, passes the remaining time to the user lane and to
+    discovery, and when the time is spent answers with what it has, a warning,
+    and `incomplete: true` instead of a bare `TIMEOUT`. Only a missing GitHub
+    App returns `NOT_SUPPORTED`.
   - The whole listing is cached per principal for 60 seconds, so paging
     (`cursor`, `limit` 1-500) does not re-read GitHub; `refresh: true` bypasses
     it. A cached or in-flight listing is reused only while the principal's
@@ -1017,8 +1029,9 @@ ChatGPT subscription (see
     changed meanwhile it verifies the current binding once more (a binding that
     is gone is skipped, never recreated) and otherwise fails `UNAVAILABLE`.
     `owner` and `query` filter before paging; owners include Enterprise Managed
-    User logins (`developer_company`). No token is returned or minted for
-    the caller.
+    User logins (`developer_company`). No credential is issued or returned to
+    the caller; internally the runner mints short-lived installation tokens to
+    read GitHub and, on a syncing read, may renew the stored user token.
   - The Dashboard GitHub page reads the listing with
     `GET /dashboard/api/v1/github/repositories`, which writes nothing: it never
     reconciles (stored installation grants, `synced: false`) and never renews

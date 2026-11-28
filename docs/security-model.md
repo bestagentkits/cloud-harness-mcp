@@ -811,10 +811,13 @@ Cached and in-flight listings are keyed by the same revisions plus the user
 authorization generation, a listing is published only if the revisions it used
 still match when it ends, and a user-lane answer is dropped if the
 authorization changed while it was read, so a disconnect, reconnect as another
-account, or rebind never serves the previous account's repository names. No token, operator
-fallback credential, or other principal's installation is used, returned, or
-projected; the BFF validates the listing against its strict schema before it
-reaches the browser. The executable owner is
+account, or rebind never serves the previous account's repository names. No operator
+fallback credential or other principal's installation is used, and no token is returned to the
+caller or projected (installation tokens are minted in-process to read GitHub); the BFF validates the listing against its strict schema before it
+reaches the browser. Owner-bearer listing reads the configured installation
+through a read-only discovery that never writes grants; bound installations
+keep reconciliation's complete-or-no-write verification, so a partial or
+oversized read is never stored as removed grants. The executable owner is
 [`apps/runner/src/github-repository-lister.ts`](../apps/runner/src/github-repository-lister.ts).
 
 All write mutations and token authorization denials emit auditable events (`github_action.<action>`) into `audit_events` recording principal, repository, target entity numbers, success status, and structured error codes without storing token secrets or unbounded request payloads. Helper execution failures are classified into structured, typed error codes (`GITHUB_RATE_LIMITED` with retryAfterMs, `GITHUB_PERMISSION_MISSING`, `INVALID_PULL_REQUEST_BASE`, `GITHUB_ACTION_FAILED`, and the review/merge codes documented in `docs/mcp-api.md`) to provide deterministic machine-readable recovery semantics for autonomous agents.
