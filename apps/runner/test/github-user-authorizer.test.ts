@@ -319,4 +319,49 @@ describe('GitHub user repository listing', () => {
     expect(listing.installations[1]!.repositories).toHaveLength(1);
     expect(listing.complete).toBe(false);
   });
+
+  it('does not certify a user listing whose declared total changes between pages, and names no unreachable account', async () => {
+    const many = (offset: number) => Array.from({ length: 100 }, (_, index) => ({ name: `r${offset + index}`, owner: { login: 'acme' }, permissions: { push: false, pull: true } }));
+    const listing = await github(listingRoutes({
+      'GET /user/installations/900/repositories?per_page=100&page=1': { body: { total_count: 101, repositories: many(0) } },
+      'GET /user/installations/900/repositories?per_page=100&page=2': { body: { total_count: 100, repositories: [] } }
+    })).authorizer.userRepositoryListing(TOKEN, 'alice');
+    expect(listing.installations[1]).toMatchObject({ complete: false });
+    expect(listing.installations[1]!.repositories).toHaveLength(100);
+    expect(listing.complete).toBe(false);
+
+    const installations = (count: number, offset = 0) => Array.from({ length: count }, (_, index) => ({ ...installation(2_000 + offset + index, { id: 3_000 + offset + index, login: `org${offset + index}`, type: 'Organization' }), permissions: { contents: 'none' } }));
+    const moved = await github({
+      'GET /user/installations?per_page=100&page=1': { body: { total_count: 101, installations: installations(100) } },
+      'GET /user/installations?per_page=100&page=2': { body: { total_count: 100, installations: [] } },
+      'GET /users/alice/orgs?per_page=100&page=1': { body: [] }
+    }).authorizer.userRepositoryListing(TOKEN, 'alice');
+    expect(moved).toMatchObject({ installationsComplete: false, complete: false });
+  });
+
+  it('calls a user listing partial when GitHub returns more installations or repositories than it declared', async () => {
+    const extra = await github(listingRoutes({
+      'GET /user/installations/900/repositories?per_page=100&page=1': { body: { total_count: 1, repositories: [
+        { name: 'service', owner: { login: 'acme' }, permissions: { pull: true } },
+        { name: 'other', owner: { login: 'acme' }, permissions: { pull: true } }
+      ] } },
+      'GET /user/installations?per_page=100&page=1': { body: { total_count: 1, installations: [
+        { ...installation(456, { id: 789, login: 'alice', type: 'User' }), permissions: { contents: 'write' } },
+        { ...installation(900, { id: 901, login: 'acme', type: 'Organization' }), permissions: { contents: 'read' } }
+      ] } }
+    })).authorizer.userRepositoryListing(TOKEN, 'alice');
+    expect(extra).toMatchObject({ installationsComplete: false, complete: false });
+    expect(extra.installations[1]).toMatchObject({ complete: false });
+  });
+
+  it('keeps the installations of earlier pages when a later page carries a row that is not an object', async () => {
+    const installations = Array.from({ length: 100 }, (_, index) => ({ ...installation(2_000 + index, { id: 3_000 + index, login: `org${index}`, type: 'Organization' }), permissions: { contents: 'none' } }));
+    const listing = await github({
+      'GET /user/installations?per_page=100&page=1': { body: { total_count: 101, installations } },
+      'GET /user/installations?per_page=100&page=2': { body: { total_count: 101, installations: [null] } },
+      'GET /users/alice/orgs?per_page=100&page=1': { body: [] }
+    }).authorizer.userRepositoryListing(TOKEN, 'alice');
+    expect(listing.installations).toHaveLength(100);
+    expect(listing).toMatchObject({ installationsComplete: false, complete: false });
+  });
 });

@@ -1015,10 +1015,12 @@ ChatGPT subscription (see
     racing reconnect would discard. Every installation verification (a
     superseded retry included), discovery, and the user-lane walk run against
     that same deadline. When the time is spent it answers with what it has, a
-    warning, and `incomplete: true` instead of a bare `TIMEOUT`. Discovery
-    calls a set complete only when it holds exactly GitHub's declared total,
-    that total stays the same across its pages, and every row is well formed;
-    a failing or malformed later page keeps the pages before it. A 404 for a
+    warning, and `incomplete: true` instead of a bare `TIMEOUT`. Discovery and
+    the user lane (its installation list and each installation's repositories)
+    call a set complete only when it holds exactly GitHub's declared total, a
+    non-negative number that stays the same across its pages, with every row
+    well formed; a failing or malformed later page keeps the pages before it,
+    and an incomplete installation list names no unreachable account. A 404 for a
     page of repositories never marks an installation uninstalled; only the
     installation record's own 404 does. A repository's access never exceeds
     the installation's Contents level. Only a missing GitHub

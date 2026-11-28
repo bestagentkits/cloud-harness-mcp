@@ -122,10 +122,11 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
       let rows: Array<{ owner: string; name: string; repository: NonNullable<RepositoriesPayload['repositories']>[number] }>;
       try {
         const payload = await this.get<RepositoriesPayload>(`/installation/repositories?per_page=${PAGE_SIZE}&page=${page}`, token, deadline);
-        total = Number(payload.total_count);
-        if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(payload.repositories)) {
+        // The JSON value itself must be a count: coercion would read `null` as 0 and `true` as 1.
+        if (typeof payload.total_count !== 'number' || !Number.isSafeInteger(payload.total_count) || payload.total_count < 0 || !Array.isArray(payload.repositories)) {
           throw invalidProviderResponse('GitHub returned an invalid repository page');
         }
+        total = payload.total_count;
         // A page is taken whole or not at all: one malformed row makes the page unreadable.
         rows = payload.repositories.map((repository) => {
           if (!repository || typeof repository.owner?.login !== 'string' || !repository.owner.login || typeof repository.name !== 'string' || !repository.name) {

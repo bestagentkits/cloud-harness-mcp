@@ -314,6 +314,13 @@ describe('GitHub installation pages that disagree with themselves', () => {
       .rejects.toMatchObject({ code: 'UNAVAILABLE' });
   });
 
+  it('refuses a declared total that is not a number instead of coercing it', async () => {
+    for (const totalCount of [null, true, '1']) {
+      await expect(new GitHubApiInstallationVerifier(githubApp, site({ 1: () => Response.json({ total_count: totalCount, repositories: [repository(0)] }) })).discoverInstallation('456', limits()))
+        .rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    }
+  });
+
   it('never reports more than the installation Contents level, whatever a repository says', async () => {
     const verifier = new GitHubApiInstallationVerifier(githubApp, site({ 1: () => Response.json({ total_count: 1, repositories: [{ name: 'tool', owner: { login: 'acme' }, permissions: { push: true, pull: true } }] }) }));
     const verified = await verifier.verifyInstallation('456');
