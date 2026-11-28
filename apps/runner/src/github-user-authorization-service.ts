@@ -16,6 +16,11 @@ const REFRESH_WINDOW_MS = 5 * 60_000;
 const OWNERS_CACHE_TTL_MS = 5 * 60_000;
 /** Re-reads allowed while a concurrent Disconnect, reconnect, or refresh keeps replacing the row. */
 const MAX_READS = 3;
+/**
+ * A renewal is one token-endpoint request with the authorizer's own 10-second timeout. A caller with an end-to-end
+ * deadline starts one only with this much time left: a rotation cut off midway can lose the refresh token.
+ */
+const RENEWAL_BUDGET_MS = 10_000;
 
 /** The access token of one stored generation, which is what a later rejection is attributed to. */
 export type GitHubUserAccessToken = { token: string; generation: number; login: string };
@@ -270,6 +275,7 @@ export class GitHubUserAuthorizationService {
    * revoked, so a plain read (the dashboard's GET) never changes stored credential state.
    */
   async accessibleRepositories(principalId: string, options: { renew?: boolean; deadline?: number } = {}): Promise<GitHubUserRepositoryListing & { login: string; generation: number }> {
+    if (options.renew !== false && this.renewalDue(principalId)) this.assertRenewalFits(options.deadline);
     let credential = options.renew === false ? this.usableTokenWithoutRenewal(principalId) : await this.accessToken(principalId);
     for (let attempt = 0; ; attempt += 1) {
       let listing: GitHubUserRepositoryListing;
@@ -279,6 +285,7 @@ export class GitHubUserAuthorizationService {
         if (!(error instanceof GitHubUserTokenRejectedError)) throw error;
         if (options.renew === false) throw renewalNeeded();
         if (attempt > 0) throw authorizationChanged();
+        this.assertRenewalFits(options.deadline);
         credential = await this.recoverRejected(principalId, credential.generation);
         continue;
       }
@@ -300,6 +307,22 @@ export class GitHubUserAuthorizationService {
       throw renewalNeeded();
     }
     return { token: tokens.accessToken, generation: record.generation, login: record.login };
+  }
+
+  /** Whether reading a token now would renew it first (see `accessToken`). */
+  private renewalDue(principalId: string): boolean {
+    const record = this.store.get(principalId);
+    if (record?.status !== 'connected') return false;
+    const now = this.now();
+    return (record.refreshExpiresAt !== null && record.refreshExpiresAt <= now) ||
+      record.accessExpiresAt === null || record.accessExpiresAt - now <= this.refreshWindowMs;
+  }
+
+  /** Refuses, before any request, a renewal that could not finish before the caller's deadline. */
+  private assertRenewalFits(deadline: number | undefined): void {
+    if (deadline !== undefined && deadline - this.now() < RENEWAL_BUDGET_MS) {
+      throw new HarnessError('TIMEOUT', 'Too little time was left to renew the GitHub user token; run the listing again.', 504, true);
+    }
   }
 
   private completionState(principalId: string): { issued: number; voidedThrough: number } {

@@ -1003,12 +1003,16 @@ ChatGPT subscription (see
     installation list, stops every further request with that token; each
     becomes a `warnings` entry and sets `incomplete`. The listing is a bounded
     snapshot of at most 10,000 repositories, shared across installations; past
-    that `incomplete` is true and the cursor does not reach further. One read
-    shares a single 45-second deadline (inside the API's default 60-second
-    `requestTimeoutMs`): it starts no reconcile or user-lane walk with less than
-    12 seconds left, passes the remaining time to the user lane and to
-    discovery, and when the time is spent answers with what it has, a warning,
-    and `incomplete: true` instead of a bare `TIMEOUT`. Only a missing GitHub
+    that `incomplete` is true and the cursor does not reach further. A request
+    fixes one 45-second deadline when it arrives (inside the API's default
+    60-second `requestTimeoutMs`); waiting for a shared read and any read of
+    its own spend it. It starts no reconcile or user-lane walk with less than
+    12 seconds left and no user-token renewal with less than 10; every
+    installation verification (a superseded retry included), discovery, and
+    the user-lane walk run against that same deadline. When the time is spent
+    it answers with what it has, a warning, and `incomplete: true` instead of a
+    bare `TIMEOUT`. Discovery calls a set complete only when it accounts for
+    GitHub's declared total. Only a missing GitHub
     App returns `NOT_SUPPORTED`.
   - The whole listing is cached per principal for 60 seconds, so paging
     (`cursor`, `limit` 1-500) does not re-read GitHub; `refresh: true` bypasses

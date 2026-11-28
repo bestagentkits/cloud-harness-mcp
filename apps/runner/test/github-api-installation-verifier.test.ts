@@ -216,4 +216,22 @@ describe('GitHub API installation discovery', () => {
     await expect(new GitHubApiInstallationVerifier(githubApp, pages(10)).discoverInstallation('456', { maxRepositories: 10_000, deadline: Date.now() - 1 }))
       .rejects.toMatchObject({ code: 'TIMEOUT' });
   });
+
+  it('calls a set partial when a short last page leaves it below the declared total', async () => {
+    const request = vi.fn(async (input: URL | RequestInfo) => {
+      const url = new URL(String(input));
+      if (url.pathname.startsWith('/app/installations/')) return Response.json({ ...installation, permissions: { contents: 'read' } });
+      return url.searchParams.get('page') === '1'
+        ? Response.json({ total_count: 101, repositories: Array.from({ length: 100 }, (_, index) => repository(index)) })
+        : Response.json({ total_count: 101, repositories: [] });
+    }) as typeof fetch;
+    const discovered = await new GitHubApiInstallationVerifier(githubApp, request).discoverInstallation('456', { maxRepositories: 10_000, deadline: deadline() });
+    expect(discovered.installation.repositories).toHaveLength(100);
+    expect(discovered.complete).toBe(false);
+  });
+
+  it('bounds reconciliation verification by a sooner caller deadline too', async () => {
+    await expect(new GitHubApiInstallationVerifier(githubApp, pages(10)).verifyInstallation('456', { deadline: Date.now() - 1 }))
+      .rejects.toMatchObject({ code: 'TIMEOUT' });
+  });
 });

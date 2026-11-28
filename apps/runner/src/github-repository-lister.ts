@@ -39,7 +39,7 @@ export type GitHubRepositoryListerOptions = {
   config: RunnerConfig;
   installations?: GitHubInstallationStore | undefined;
   /** Re-verifies one bound installation with the App JWT and rewrites its stored repository grants. */
-  reconcileInstallation?: ((principalId: string, installationId: string) => Promise<void>) | undefined;
+  reconcileInstallation?: ((principalId: string, installationId: string, deadline: number) => Promise<void>) | undefined;
   /**
    * Reads an installation and up to `maxRepositories` of its repositories live by `deadline`, storing nothing:
    * the operator-configured installation in owner-bearer mode, whose repositories need no stored grant.
@@ -124,6 +124,9 @@ export class GitHubRepositoryLister {
     if (!this.options.config.githubApp) {
       throw new HarnessError('NOT_SUPPORTED', 'No GitHub App is configured on this harness; listing repositories needs one.', 400, false, { operation: OPERATION });
     }
+    // One deadline for the whole request, fixed as it arrives: waiting for a shared read and any read of its own
+    // that follows all spend it, so the caller's timeout is never reset.
+    const deadline = this.#now() + this.#budgetMs;
     const cached = this.#cache.get(principalId);
     if (!options.refresh && cached && cached.expiresAt > this.#now() && cached.fingerprint === this.fingerprint(principalId) && (cached.synced || !options.sync)) {
       return cached.listing;
@@ -131,12 +134,13 @@ export class GitHubRepositoryLister {
     const key = `${principalId}\0${options.sync ? 'sync' : 'stored'}`;
     const running = this.#inFlight.get(key);
     if (running && !options.refresh) {
+      // A shared read started earlier, so it ends inside an earlier deadline than this one.
       const shared = await running;
       if (shared.fingerprint === this.fingerprint(principalId)) return shared.listing;
     }
     const sequence = (this.#started.get(principalId) ?? 0) + 1;
     this.#started.set(principalId, sequence);
-    const promise = this.readFenced(principalId, options.sync)
+    const promise = this.readFenced(principalId, options.sync, deadline)
       .then((result) => {
         const published = this.#cache.get(principalId);
         if (!published || published.sequence < sequence) {
@@ -156,9 +160,9 @@ export class GitHubRepositoryLister {
    * actually used (after its own reconciles) must equal the stored ones when it ends. Anything else, such as
    * a Disconnect or a rebind while GitHub was read, discards the answer and reads again, once.
    */
-  private async readFenced(principalId: string, sync: boolean): Promise<{ listing: GitHubRepositoryListing; fingerprint: string }> {
-    // One deadline for the whole request, a repeated read included: the caller's timeout does not reset.
-    const deadline = this.#now() + this.#budgetMs;
+  private async readFenced(principalId: string, sync: boolean, deadline: number): Promise<{ listing: GitHubRepositoryListing; fingerprint: string }> {
+    // A repeated read spends the same deadline. With no time left it starts no GitHub request, so it answers with
+    // the stored state as it is now, marked incomplete.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const { listing, observed } = await this.read(principalId, sync, deadline);
       const current = this.fingerprint(principalId);
@@ -208,7 +212,7 @@ export class GitHubRepositoryLister {
 
     const multiPrincipal = isMultiPrincipal(this.options.config.authMode);
     if (multiPrincipal) {
-      incomplete = await this.readBoundInstallations(principalId, String(githubApp.appId), sync, installationLane, accounts, warn, revisions, remaining, skipForTime) || incomplete;
+      incomplete = await this.readBoundInstallations(principalId, String(githubApp.appId), sync, installationLane, accounts, warn, revisions, remaining, skipForTime, deadline) || incomplete;
     } else if (githubApp.installationId !== undefined) {
       if (remaining() < MIN_READ_MS) skipForTime();
       else incomplete = !await this.readConfiguredInstallation(String(githubApp.installationId), installationLane, accounts, warn, deadline) || incomplete;
@@ -297,7 +301,8 @@ export class GitHubRepositoryLister {
     warn: (text: string) => void,
     revisions: Map<string, string>,
     remaining: () => number,
-    skipForTime: () => void
+    skipForTime: () => void,
+    deadline: number
   ): Promise<boolean> {
     const store = this.options.installations;
     if (!store) return false;
@@ -313,7 +318,7 @@ export class GitHubRepositoryLister {
           skipForTime();
         } else {
           try {
-            await this.options.reconcileInstallation(principalId, original.installationId);
+            await this.options.reconcileInstallation(principalId, original.installationId, deadline);
             live = true;
           } catch (error) {
             refreshFailure = { code: error instanceof HarnessError ? error.code : undefined, text: errorText(error) };

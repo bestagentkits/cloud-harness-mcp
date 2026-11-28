@@ -68,7 +68,7 @@ const DEFAULT_MAX_STATES_PER_PRINCIPAL = 8;
 
 export interface GitHubInstallationVerifier {
   /** The complete repository set, for reconciliation; fails closed rather than return part of it. */
-  verifyInstallation(installationId: string): Promise<VerifiedGitHubInstallation>;
+  verifyInstallation(installationId: string, options?: { deadline?: number }): Promise<VerifiedGitHubInstallation>;
   /** At most `maxRepositories` repositories by `deadline`, for read-only discovery; never stored as grants. */
   discoverInstallation(installationId: string, limits: { maxRepositories: number; deadline: number }): Promise<{ installation: VerifiedGitHubInstallation; complete: boolean }>;
 }
@@ -504,10 +504,16 @@ export class GitHubBindingService {
     return { purpose: 'user', authorization: await userAuthorizations.complete(ticket, exchange) };
   }
 
+  /**
+   * Re-verifies the principal's installations with GitHub and stores each answer over the binding it was read for.
+   * `deadline`, when given, bounds every verification, a superseded retry included, so a caller with an
+   * end-to-end budget never waits past it; an exhausted deadline fails `TIMEOUT` and stores nothing.
+   */
   async reconcile(
     principalId: string,
     audit?: GitHubInstallationMutationAudit,
-    targetInstallationId?: string | number
+    targetInstallationId?: string | number,
+    options: { deadline?: number } = {}
   ): Promise<GitHubInstallationRecord | undefined> {
     const list = targetInstallationId !== undefined
       ? [this.installations.getInstallation(principalId, targetInstallationId)].filter((x): x is GitHubInstallationRecord => x !== undefined)
@@ -520,7 +526,7 @@ export class GitHubBindingService {
         // The record and its binding lifetime are read together, with no await between them and the request.
         const installation = this.installations.getInstallation(principalId, listed.installationId);
         if (!installation || installation.status === 'uninstalled') break;
-        const outcome = await this.verifyOnce(principalId, installation, this.bindingLifetime(installation.installationId), audit);
+        const outcome = await this.verifyOnce(principalId, installation, this.bindingLifetime(installation.installationId), audit, options.deadline);
         if (outcome !== SUPERSEDED) {
           lastRecord = outcome ?? lastRecord;
           break;
@@ -542,11 +548,12 @@ export class GitHubBindingService {
     principalId: string,
     installation: GitHubInstallationRecord,
     lifetime: number,
-    audit?: GitHubInstallationMutationAudit
+    audit?: GitHubInstallationMutationAudit,
+    deadline?: number
   ): Promise<GitHubInstallationRecord | undefined | typeof SUPERSEDED> {
     let verified: VerifiedGitHubInstallation;
     try {
-      verified = await this.verifier.verifyInstallation(installation.installationId);
+      verified = await this.verifier.verifyInstallation(installation.installationId, deadline === undefined ? {} : { deadline });
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'NOT_FOUND') {
         if (!this.stillHeld(principalId, installation, lifetime)) return SUPERSEDED;

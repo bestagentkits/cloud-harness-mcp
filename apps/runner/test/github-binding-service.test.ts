@@ -254,6 +254,20 @@ describe('GitHub installation binding', () => {
     expect(store.getRepositoryGrant('principal-a', 'example', 'private-repo')).toMatchObject({ status: 'granted' });
   });
 
+  it('bounds every verification of a reconcile, the superseded retry included, by the caller deadline', async () => {
+    await bind('principal-a');
+    const first = Promise.withResolvers<VerifiedGitHubInstallation>();
+    verifyInstallation.mockImplementationOnce(() => first.promise);
+    const pending = service.reconcile('principal-a', undefined, undefined, { deadline: 99_000 });
+    // A write lands while GitHub is read, so the answer is superseded and the binding is verified once more.
+    now += 1;
+    await service.reconcile('principal-a');
+    first.resolve(activeInstallation());
+    await pending;
+    const deadlines = verifyInstallation.mock.calls.slice(-3).map((call) => (call as unknown[])[1]);
+    expect(deadlines).toEqual([{ deadline: 99_000 }, {}, { deadline: 99_000 }]);
+  });
+
   it('changes a binding lifetime only on a committed bind or removal, never on another principal\'s no-op disconnect', async () => {
     await bind('principal-a');
     const lifetime = service.bindingLifetime('456');

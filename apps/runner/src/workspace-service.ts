@@ -499,8 +499,8 @@ export class WorkspaceService {
       config: this.config,
       installations: this.githubInstallations,
       reconcileInstallation: this.githubBinding
-        ? async (principalId, installationId) => {
-            await this.githubBinding!.reconcile(principalId, this.installationReconcileAudit(principalId), installationId);
+        ? async (principalId, installationId, deadline) => {
+            await this.githubBinding!.reconcile(principalId, this.installationReconcileAudit(principalId), installationId, { deadline });
           }
         : undefined,
       discoverInstallation: this.githubBinding ? async (installationId, limits) => await this.githubBinding!.discoverInstallation(installationId, limits) : undefined,

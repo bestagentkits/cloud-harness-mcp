@@ -138,7 +138,7 @@ describe('github_repositories_list', () => {
   it('limits a connected user to what that user can access, capped at the user\'s permission', async () => {
     const { lister, reconcileInstallation } = fixture({ user: CONNECTED });
     const result = data(await lister.list(PRINCIPAL, input()));
-    expect(reconcileInstallation).toHaveBeenCalledWith(PRINCIPAL, '456');
+    expect(reconcileInstallation).toHaveBeenCalledWith(PRINCIPAL, '456', 1_700_000_000_000 + 45_000);
     expect(result.repositories).toEqual([
       // Granted to the installation as write, but the user may only read; `acme/web` is not the user's.
       { fullName: 'acme/api', owner: 'acme', name: 'api', repositoryUrl: 'https://github.com/acme/api.git', access: 'read', via: 'installation', private: true },
@@ -336,6 +336,33 @@ describe('github_repositories_list', () => {
     const { lister, userRepositories } = fixture({ user: CONNECTED, clock, reconcile: async () => { clock.now += 5_000; } });
     await lister.listing(PRINCIPAL, { sync: true });
     expect(userRepositories).toHaveBeenCalledWith(PRINCIPAL, { renew: true, deadline: 1_700_000_000_000 + 45_000 });
+  });
+
+  it('keeps the deadline a request arrived with when it rejects a shared read and reads itself', async () => {
+    const clock = { now: 1_700_000_000_000 };
+    const { lister, userRepositories } = fixture({
+      user: CONNECTED,
+      clock,
+      // The shared read spends 39 seconds on the user lane.
+      userRepositories: async () => { clock.now += 39_000; return userListing(); }
+    });
+    // The authorization moves just after the shared read's own fence, so the waiting request must read again.
+    // `fingerprint` is private; the test reaches it to place that change exactly between the two checks.
+    const internals = lister as unknown as { fingerprint: (principalId: string) => string };
+    const real = internals.fingerprint.bind(lister);
+    let calls = 0;
+    vi.spyOn(internals, 'fingerprint').mockImplementation((principalId) => {
+      calls += 1;
+      return calls === 2 ? 'moved' : real(principalId);
+    });
+    const shared = lister.listing(PRINCIPAL, { sync: true });
+    const waiting = lister.listing(PRINCIPAL, { sync: true });
+    await shared;
+    const own = await waiting;
+    // Its own read had 6 seconds of its original 45 left: no user-lane walk, an incomplete answer, no overrun.
+    expect(userRepositories).toHaveBeenCalledTimes(1);
+    expect(clock.now - 1_700_000_000_000).toBeLessThanOrEqual(45_000);
+    expect(own).toMatchObject({ incomplete: true, repositories: [] });
   });
 
   it('says why a bound installation larger than a binding can verify keeps its stored grants', async () => {

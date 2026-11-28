@@ -44,8 +44,9 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
    * (`LIMIT_EXCEEDED`, or an invalid or incomplete page) rather than return a partial set, because a
    * missing repository would be written as a removed grant.
    */
-  async verifyInstallation(installationId: string): Promise<VerifiedGitHubInstallation> {
-    const deadline = this.now() + this.#timeoutMs;
+  async verifyInstallation(installationId: string, options: { deadline?: number } = {}): Promise<VerifiedGitHubInstallation> {
+    // A caller's end-to-end deadline, when sooner, bounds this verification too.
+    const deadline = Math.min(this.now() + this.#timeoutMs, options.deadline ?? Number.POSITIVE_INFINITY);
     const { installation, token } = await this.authenticate(installationId, deadline);
     const repositories = await this.getAllRepositories(token, deadline);
     return installationFacts(installation, repositories);
@@ -132,7 +133,11 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
       }
       // A page cut short by the bound leaves repositories unread, whatever page it was.
       if (read < repositories.length) return { repositories: collected, complete: false };
-      if (repositories.length < PAGE_SIZE || collected.length >= Number(payload.total_count)) return { repositories: collected, complete: true };
+      if (repositories.length < PAGE_SIZE || collected.length >= Number(payload.total_count)) {
+        // Complete only when what was kept accounts for GitHub's declared total: a short last page, duplicates, or
+        // unusable rows that leave it below the total are a partial set, however the pages ended.
+        return { repositories: collected, complete: collected.length >= Number(payload.total_count) };
+      }
     }
   }
 
