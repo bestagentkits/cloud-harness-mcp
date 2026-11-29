@@ -40,11 +40,11 @@ real state in code before a phase depends on it.
 
 | # | Phase | Flag | Depends on | Exit criteria |
 | --- | --- | --- | --- | --- |
-| 0 | ADR, inventory, plan, benchmark harness design | n/a | — | This document and ADR 0007 merged |
-| 1 | Baseline benchmark and SDK modernization | `AGENT_PI_SDK_V1` | 0 | Golden-task baseline recorded; adapter conformance tests pass on both old and new pins; old sessions still replay |
-| 2 | Capability broker, Code Mode (read-only), `agent_run`/`agent_result` | `AGENT_AUTONOMY_ENABLED` | 1, #416, #405 | Goal-first run completes a bug fix end to end with trusted evidence; forbidden actions are denied in tests |
+| 0 | ADR, inventory, plan, benchmark design (planning only) | n/a | — | This document and ADR 0007 merged |
+| 1 | Baseline benchmark and SDK modernization | `AGENT_PI_SDK_V1` | 0 | Live baseline recorded before any behaviour change; `pi-coding` sessions written by 0.84.2 replay on 1.7.0; Durable lineages are not migrated in this phase (see the finding below) |
+| 2 | Capability broker, Code Mode (read-only), `agent_run`/`agent_result` | `AGENT_AUTONOMY_ENABLED` | 1, #416, #405 | Milestone M1 scenario passes; forbidden actions are denied in tests |
 | 3 | Compact tool projections, adaptive compaction and retry, #540 budget errors, canonical events and `agent_events` | `AGENT_EVENTS_V2` | 2 | Fewer input tokens measured against the baseline; zero observation-only terminations; cursor replay and gap tests pass |
-| 4 | Mission domain, checkpoint and park/resume, correlated GitHub wakeups, Dashboard Mission Control | `AGENT_MISSIONS_ENABLED` | 3, #396 | The recovery test matrix below passes; no duplicate mutations or lost edits |
+| 4 | Mission domain, checkpoint and park/resume, correlated GitHub wakeups, Dashboard Mission Control | `AGENT_MISSIONS_ENABLED` | 3, #396 | Milestone M2 scenario and the recovery matrix pass; rollback is tested with running and parked work |
 | 5 | Measured optimizations (warm pool, deeper remote execution) | per item | 4 | Only with a measured net benefit |
 
 ### Phase 1 — baseline and SDK modernization
@@ -116,18 +116,99 @@ the upgrade can start, two things are needed:
 
 ## Migration and rollback
 
-- Every phase is additive and flag-gated. Rolling back means turning off the
-  flag and redeploying the previous image; new tables are additive and ignored
-  by older code.
-- The SDK upgrade keeps the old pins buildable for one release. Sessions
-  written by the old engine either replay through the adapter or are refused
-  with a clear error, never silently corrupted.
-- Back up the state database before every schema migration. Missions that are
-  parked when their flag is turned off move to `PAUSED`, not to deletion.
-- Canary each phase through the staged canary in `docs/deployment.md`. A merge
-  to `main` deploys to production and needs owner authorization.
+Turning a flag off is not enough while work is in flight: older code cannot be
+assumed to understand or fence state that newer code wrote. Every rollback
+follows this order:
+
+1. Stop admissions and wakeups for the flagged feature.
+2. Drain or cancel running agents, and reconcile every pending effect to
+   `APPLIED`, `NOT_APPLIED` or `UNKNOWN`.
+3. Checkpoint each non-terminal mission, including uncommitted edits and
+   untracked files, then persist it as `PAUSED`. The only copy of an edit is
+   never discarded.
+4. Revoke model and workspace leases.
+5. Back up the state database, and every Durable lineage database, before
+   redeploying the previous image.
+
+A paused mission resumes only on a release that understands its state, after
+the policy, budget and workspace head have been revalidated.
+
+Supported migration cohorts:
+
+- A `pi-coding` session written by 0.84.2 replays on 1.7.0. Session
+  persistence tests cover this.
+- A session the adapter cannot replay is refused with a clear error, and its
+  bytes are left untouched so that an older release can still read them.
+- Pi Durable lineages are not migrated until the one-way migration design
+  exists.
+
+Ordering at a mission deadline: fence the mission and cancel its runs, then
+reconcile effects, then persist the terminal or partial result together with
+the final checkpoint. Terminal retention starts only after that. The last
+checkpoint is never purged while the mission is still settling.
+
+Tests must cover rollback with running and parked work, with pending effects,
+and with a deadline race.
+
+Canary each phase through the staged canary in `docs/deployment.md`. A merge
+to `main` deploys to production and needs owner authorization.
+
+## Scope traceability and milestones
+
+Milestones are not the end of the epic. M1 is the first goal-first autonomous
+run, M2 is the first durable multi-day mission, and the epic is complete only
+when every row below is met.
+
+| Epic requirement | Phase | Owning issue | Release gate |
+| --- | --- | --- | --- |
+| A. SDK modernization and baseline | 1 | #678 | Live baseline; replay cohorts above |
+| B. Brokered shell, Git, build and test | 2 | #405, #417 | M1 scenario |
+| B. GitHub PR, CI and review remediation | 2 | #417, #460 | M1 scenario |
+| B. Policy-authorized merge, deploy and rollback | 2 | #417, #333 | Denied without pre-authorization; verified with it |
+| B. Code Mode (read-only, then writes) | 2 | #678 | Per-inner-call authorization and replay conformance |
+| B. Deferred tools and MCP Gateway, AgentKit skills | 2 | #678 | Permission-filtered catalog test |
+| B. Bounded delegation | 2 | #416 | Shared budget and cascade cancellation tests |
+| C. `agent_run`, defaults, sync/async/auto, `agent_result` | 2 | #678, #393 | Client tests with and without MCP Tasks |
+| D. Compact projections, context editing, compaction | 3 | #678 | Matched-cohort token reduction |
+| D. #540 budget refusals | 3 | #540 | Delivered: distinct codes with counts |
+| D. Real model capabilities, thinking, virtual models (Jev/Clef) | 3 | #678, #602 | Decision models recommend, never authorize |
+| D. Provider-aware caching, multimodal input | 3 | #678 | Cache economics reported; image spend bounds |
+| E. Canonical events, SSE, `agent_events`, webhooks | 3 | #416, #494, #328 | Replay and gap tests; old event names still valid |
+| F. Mission API, aggregate budget, park/resume, wakeups | 4 | #396, #416 | M2 scenario; recovery matrix |
+| F. Dashboard Mission Control | 4 | #551, #555, #558 | Parity matrix row |
+| Warm pool, deeper remote execution | 5 | #678 | Optional: deferred until measured |
+
+Before a phase starts, check that each owning issue is ready: its code exists
+and its acceptance criteria have been re-audited against `main`.
+
+**M1 scenario:** one `agent_run` call on a real repository issue. The agent
+investigates, edits, builds and tests, commits, pushes and opens a PR, fixes
+CI and review feedback, and returns `agent_result` with runner-verified
+evidence. Merge happens only when policy pre-authorizes it.
+
+**M2 scenario:** a mission parks waiting for CI or review and releases its
+runtime, model lease and workspace. It survives a runner restart and workspace
+expiry, wakes on a verified GitHub event, restores uncommitted edits from its
+checkpoint, resumes without repeating any effect, and delivers its result to a
+reconnecting client.
 
 ## Benchmark targets (to validate against the baseline)
+
+Benchmarks use two separate cohorts:
+
+- **Matched cohort:** tasks that both versions can complete (exploration,
+  review, read-only bug diagnosis). These give a valid A/B comparison.
+- **New-capability cohort:** tasks the baseline proxy cannot do (shell, build,
+  tests, screenshots, multi-day waits). These are scored only as end-to-end
+  pass/fail gates, never as cost-per-success deltas.
+
+Every run pins the profile revision, provider and API mode, model, thinking
+level, repository SHA and task fixture, tool grants and cache state. Reports
+include failures and N/A results in the success-rate denominator, and report
+cold and warm runs, and actual and reserved usage, separately. No number has
+been measured yet.
+
+The targets below apply to the matched cohort only:
 
 30–50% fewer input tokens, at least 30% lower cost per successful task, at
 least 25% lower p50 wall-clock, p95 terminal notification under 3 s, and zero
