@@ -106,13 +106,14 @@ are never answered by the fallback.
 | `/dashboard/secrets` | secrets / `loadGlobalSecrets` | `secrets` | P4 | none | `/secrets` | Write-only; bulk `.env` text cleared when its dialog closes | `dashboard-ui-behavior` (b) |
 | `/dashboard/models` | models / `loadModels` | `models` | P4 | none | `/provider-credentials`, `/agent-model-profiles`, `/agent-model-config-status`, `/model-providers`, `/model-catalog`, `/model-spend` | Provider keys write-only; `model_*` responses pass through unmapped (F7) | `dashboard-models-wizard` (b+c), `dashboard-models-spend` (b), `dashboard-models-router` (a) |
 | `/dashboard/skills` | skills / `loadSkills` | `skills` | P3 | Skills tab is not in the URL (R16); React should add it | `/skills`, `/skills/search`, `/skills/:id/revisions`, `/skills/:id/diff`, `/skills/:id/usage`, `/skill-sets`, `/toolkit-registry`, `/skill-imports/:jobId` | Zip upload has its own parser and limit | `dashboard-skills-ui` (b), `dashboard-skills-mapper` (a) |
-| `/dashboard/integrations[/github]` | integrations / `loadGitHub` | `integrations` | P4 | `state`, `installation_id` (GitHub App callback) | `/github` | `state` is a one-time setup value; the query is cleared with `replaceState` after `POST /github/complete` | `dashboard-github-error-message` (a) |
+| `/dashboard/integrations[/github]` | integrations / `loadGitHub` | `integrations` | P4 | `installation_id`, `state`, `setup_action` (App setup callback); `code`, `state`, `error` (App user authorization callback) | `/github` | Setup and authorization `state`s and the `code` are one-time values; the query is cleared with `replaceState` when handled. A setup callback without `state` (already-installed App) offers **Verify with GitHub** instead of being dropped (#640). The **GitHub user** card (#642) shows the person's own authorization from `userAuthorization`: Connect (none or disconnected), `@login` with the renewal date and Disconnect (connected), the reason with Reconnect and Disconnect (revoked); disabled with the not-configured note when `userAuthorizationConfigured` is false. The `code`/`state` return completes either purpose; the page never sends or branches on a purpose | `dashboard-github-error-message` (a), `dashboard-ui-behavior` |
 | `/dashboard/mcp-servers[/:mcps_id]` | mcp-servers / `loadMcpServers`, `loadMcpServerDetail` | `mcp-servers` | P4 | `oauth`, `reason` (callback outcome, announced once then cleared); detail tab not in the URL (R16) | `/mcp-servers`, `/mcp-servers/:id`, `/mcp-servers/:id/logs`, `/mcp-servers/:id/oauth`, `/mcp-gateway`; the add/edit dialog reads `/secrets` | Header secret-reference values are never shown; endpoints pass the server's SSRF guard | `mcp-servers-dashboard-ui` (c), `dashboard-mcp-gateway-api` (a), `mcp-oauth` (a) |
 | `/dashboard/knowledge[/:kn_id]` | knowledge / `loadKnowledge` | `knowledge` | P3 | `kind`, `scope`, `projectId`, `q`, `cursor` | `/knowledge`, `/knowledge/:id`, `/knowledge-graph`, `POST /knowledge/search`; create dialog reads `/projects` | Markdown escaped; no `style=`, no `<style>` | `knowledge-dashboard-ui` (c), `knowledge-api` (a) |
 | `/dashboard/artifacts` | artifacts / `loadArtifacts` | `artifacts` | P4 | `cursor` | `/artifacts?limit=…`; download is a native link to `/artifacts/:id/download` | Download stays under `/dashboard/api/v1/artifacts/` | `dashboard-ui-contract` (c) |
 | `/dashboard/api-keys` | api-keys / `loadApiKeys` | `api-keys` | P4 | none | `/api-keys` | One-time reveal (D3) | `dashboard-ui-behavior` (b) |
 | `/dashboard/settings/agent-policies`, `/dashboard/projects/:prj_id/agent-policies` | agent-policies / `loadAgentPolicies` | `agent-policies` | P4c (#558) | none | `/agent-policies`, `/agent-policies/{global,projects/:id}`, `…/history` (`beforeVersion`), `/agent-policies/revisions/:id`, `/agent-policies/diff`; the project route also reads `/projects` | Not in nav (`navParent: settings`); every preview is the runner's answer; saves send `expectedVersion` and confirm a weakening change with its `weakeningDigest` | `dashboard-policies-ui` (b), `dashboard-policies-router` (a) |
 | `/dashboard/settings` | settings / `loadSettings` | `settings` | P3 (lifecycle, network, OAuth session), P4 (TypeSafe credential) | none | `/settings`, `/settings/oauth` (`fetchOAuthSettings`), `/typesafe/status` and `/integration-credentials` (`fetchTypesafeSettings`) | `settings_*` responses pass through unmapped (F7); TypeSafe key write-only | `dashboard-lifecycle-settings` (b), `dashboard-oauth-settings` (b), `dashboard-typesafe` (a+b), `dashboard-router` (a) |
+| `/dashboard/changelog` | changelog / `loadChangelog` | `changelog` | P3 | none | `/changelog`; the sidebar version foot links here | Release notes arrive as structured segments; only `https://github.com/` links render, never raw Markdown or HTML | `dashboard-changelog` (a+b), `features/changelog/changelog-model.test.ts` |
 | `/dashboard/profile` | profile / `loadProfile` | `profile` | P3 | none | `/profile` | Display name via server cookie | `dashboard-ui-behavior` (b) |
 
 The P4c rows exist only in the legacy shell. In React mode `/inbox`,
@@ -232,6 +233,7 @@ calls the route (collected in [4.13](#413-routes-without-a-legacy-ui-caller)).
 | GET | `/session` | router, session | — | `bootstrapSession` | `shell/session` | P2 | Each call mints a new session (F10): bootstrap once per tab, again on 401 |
 | GET | `/profile` | router | — | overview, profile, top-bar chip | `profile`, `shell` | P2/P3 | |
 | GET | `/server` | router | — | overview | `overview` | P3 | `managedOAuthUrl`, limits, version |
+| GET | `/changelog` | router, `dashboard-changelog.ts` | — | changelog | `changelog` | P3 | Server version plus the bundled `CHANGELOG.md`, parsed and capped; `available: false` when the build ships none |
 | PUT | `/preferences` | router | strict schema | theme toggle, profile | `shell/theme`, `profile` | P2 | Sets the theme and display-name cookies |
 
 ### 4.2 Workspaces, files, git, runtime, automation
@@ -379,9 +381,11 @@ descriptions with empty values and revokes its object URL immediately.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | GET | `/github` | control router | — | integrations page | `integrations` | P4 | |
 | POST | `/github/setup` | control router | strict | integrations page | `integrations` | P4 | Returns a one-time `url` and `state`; navigate natively |
-| POST | `/github/complete` | control router | strict `state`, `installationId` | callback handling | `integrations` | P4 | Clear the query after completion |
+| POST | `/github/authorize` | control router | strict `installationId`, optional setup `state`, or exactly `{purpose:'user'}` for the person's own authorization; sets a per-flow HttpOnly authorization nonce cookie named after the returned state | callback handling | `integrations` | P4 | Returns a one-time GitHub authorize `url`; navigate natively |
+| POST | `/github/complete` | control router | strict `state`, `code` (no `purpose`: the runner reads it from the stored state); requires that flow's nonce cookie | callback handling | `integrations` | P4 | Clear the query after completion; the answer is the `GET /github` projection |
 | POST | `/github/reconcile` | control router | — | integrations page | `integrations` | P4 | |
 | POST | `/github/disconnect` | control router | body `{installationId}`, confirm | integrations page | `integrations` | P4 | |
+| POST | `/github/user/disconnect` | control router | body ignored (send `{}`), confirm | integrations page (GitHub user card) | `integrations` | P4 (#642) | Answers the `GET /github` projection; `userAuthorization` is `null` if the person never connected. A `403 github_user_authorization_required` from any operation is shown with where to reconnect |
 | DELETE | `/github/installations/:id` | control router | — | **none** (duplicate of disconnect) | — | P4: drop | `POST /github/disconnect` is the one shape |
 | GET / POST | `/integration-credentials` | control router | **gen0**, value inbound | settings (TypeSafe) | `settings` | P4 | Write-only |
 | PUT / DELETE | `/integration-credentials/:id[/rotate]` | control router | **gen** | settings (TypeSafe) | `settings` | P4 | |
@@ -405,6 +409,8 @@ descriptions with empty values and revokes its object URL immediately.
 | POST | `/event-subscriptions/:id/revoke` | control router | — | **none** | `api-keys` | P4: defer (#494) | |
 | GET / POST | `/settings` | router | schema parse | settings | `settings` | P3 | Unmapped passthrough (F7) |
 | GET / POST | `/settings/oauth` | router | schema parse | settings | `settings` | P3 | |
+| POST | `/settings/oauth/redirect-uris` | router | schema parse | settings | `settings` | P3 | Both shells; answer is the `/settings/oauth` view |
+| POST | `/settings/oauth/clients` | router | schema parse | settings | `settings` | P3 | Both shells; one-time Gemini client ID + secret, strict projection, never cached |
 | POST | `/settings/network-check` | router | — | settings | `settings` | P3 | |
 
 ### 4.11 MCP servers, gateway, downstream OAuth
@@ -587,7 +593,7 @@ Owner: `createTerminalSession` and `mountTerminalPane` in
 | Bulk `.env` text | D4 textarea | cleared on every close | same |
 | CSRF token | module variable in `dashboard-api.js` | dropped on 401 | memory only |
 | GitHub setup `state`, OAuth `authorizationUrl` | JSON response, then navigation | not stored | not stored; native navigation |
-| `?oauth=`, `?state=&installation_id=` | URL | `replaceState` after handling | remove the search params after handling |
+| `?oauth=`, `?state=&installation_id=`, `?code=&state=`, `?error=` | URL | `replaceState` after handling | remove the search params after handling |
 | Automation connection signing secret | create and rotate responses, read-only field (`bindAutomationSecretReveal`) | cleared on dismiss | component state only, same clear paths as the API key (D3) (P4c, #556) |
 | Clipboard | API key copy, knowledge draft copy, file conflict copy, `data-copy` chips, automation secret and webhook URL | — | keep, with a screen-reader announcement |
 

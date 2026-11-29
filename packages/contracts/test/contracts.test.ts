@@ -1034,6 +1034,7 @@ describe('contracts', () => {
   it('publishes exact truthful agent annotations', () => {
     const specs = Object.fromEntries(TOOL_SPECS.filter(({ name }) => name.startsWith('agent_')).map((spec) => [spec.name, spec]));
     expect(Object.keys(specs).sort()).toEqual([
+<<<<<<< HEAD
       'agent_cancel', 'agent_list', 'agent_logs', 'agent_message', 'agent_spawn', 'agent_status',
       'agent_trace_export', 'agent_trace_get', 'agent_trace_spans', 'agent_traces_list'
     ].sort());
@@ -1041,6 +1042,14 @@ describe('contracts', () => {
     expect(specs.agent_message).toMatchObject({ title: 'Message coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_cancel).toMatchObject({ title: 'Cancel coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: false });
     for (const name of ['agent_status', 'agent_logs', 'agent_list', 'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export']) {
+=======
+      'agent_cancel', 'agent_list', 'agent_logs', 'agent_message', 'agent_result', 'agent_spawn', 'agent_status'
+    ]);
+    expect(specs.agent_spawn).toMatchObject({ title: 'Spawn coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
+    expect(specs.agent_message).toMatchObject({ title: 'Message coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
+    expect(specs.agent_cancel).toMatchObject({ title: 'Cancel coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: false });
+    for (const name of ['agent_status', 'agent_result', 'agent_logs', 'agent_list']) {
+>>>>>>> d75c2de95458b180fb7de889bce9b8dfd5c0b436
       expect(specs[name]).toMatchObject({ readOnly: true, destructive: false, idempotent: true, openWorld: false });
     }
   });

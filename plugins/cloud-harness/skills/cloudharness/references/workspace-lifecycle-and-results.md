@@ -71,6 +71,7 @@ On failure `error` may also carry actionable detail fields: `resumeAction`
 | `STALE_HEAD` | `git_commit` `expectedHeadOid` no longer matches HEAD; inspect the returned `currentHeadOid`/`expectedHeadOid`, rebuild on the new base, then retry. A diverged remote ref on `git_push` force-with-lease returns `CONFLICT` with current/expected remote OIDs instead. |
 | `RUNNER_RESTARTED` | An in-flight task was interrupted by a runner restart and its record is terminal. Re-list/read task state; start fresh work rather than resuming the old process. |
 | `AUTHORIZATION_REQUIRED` | `/mcp-gateway` only: the downstream OAuth server has no usable grant. Not retryable from a tool; ask the owner to Connect or Reauthorize that server in the dashboard, then retry. |
+| `GITHUB_USER_AUTHORIZATION_REQUIRED` | The person's connected GitHub user authorization was revoked (GitHub refused to renew it). Not retryable, and no secret or App token is tried instead. Stop and ask the person to reconnect it, or disconnect it, in Dashboard → Integrations → GitHub → GitHub user. |
 
 ## Idempotency keys
 
@@ -120,9 +121,12 @@ Clone an approved repository and start its bounded executor.
   content-free `repositoryContext` summary (digest, discovered guidance paths,
   client targets, sizes, truncation, warnings). It is best-effort: its absence
   is not an error and does not mean the repository has no guidance.
-- `toolkits` accepts `preset`/`git`/`agentkit` selections; licensed AgentKit
-  kits stay `owner`-scoped, need a pinned registry key and licence token, and
-  report `verification: 'registry-signed'` (pre-release adds a `warnings` entry). `skillSets` projects library skills: [Skill sets](skill-sets.md).
+- `toolkits` accepts `{ kind: 'preset' | 'git' | 'agentkit' }` selections.
+  Licensed AgentKit kits (`kind: 'agentkit'`, e.g. `kitId: 'engineer'`) stay
+  `owner`-scoped, need an operator-pinned registry signing key plus a stored
+  licence token, and report `verification: 'registry-signed'` with a
+  `warnings` entry when a pre-release channel was mounted.
+  `skillSets` projects library skills: [Skill sets](skill-sets.md).
 - `kitLocks` (at most two, needs `ENABLE_KIT_LOCK_INSTALL`) pins the kits of an
   `agentkit.skill-lock/v1` lock as `kit-lock-<kitId>`: unusable locks return
   `INVALID_INPUT`, missing locked skills `NOT_FOUND`; personal locks are refused.
@@ -159,8 +163,10 @@ Read one workspace record by opaque ID.
 
 Inspect workspace and bound repository authorization capabilities without modifying state or minting tokens.
 
+When `repositoryAccessReason` is present, the GitHub App installation cannot read the repository (for example it lacks the Contents permission), so `read` and `push` are false; an owner must approve the App's Contents permission.
+
 - Optional: `workspaceId`.
-- Returns high-level capabilities (`repository`, `workspace`), fine-grained permissions (`contents`, `issues`, `pullRequests`), and direct operation authorizations (`gitPush`, `issueCreate`, `pullRequestCreate`, `commitList`, `compare`, `releaseList`, `tagList`, etc.). `workspace.defaultNetworkProfile` reports the effective profile applied when `workspace_open` omits `networkProfile`, and the `repository` issue/pull-request flags reflect the permissions the verified installation actually grants. `githubActions.readOnly` lists actions callable on `github_read` without approval prompts; `githubActions.gated` lists actions that stay on the destructive-annotated `github_action`. `workspaceLifetime` (`defaultLifetimeSeconds`, `maxWorkspaceLifetimeSeconds`, `minLifetimeSeconds`, `defaultIdleTtlSeconds`) reports what the next `workspace_open` can be granted; it is also returned without a `workspaceId` when no workspace is active.
+- Returns high-level capabilities (`repository`, `workspace`), fine-grained permissions (`contents`, `issues`, `pullRequests`), and direct operation authorizations (`gitPush`, `issueCreate`, `pullRequestCreate`, `pullRequestDiff`, `commitList`, `compare`, `fileRead`, `releaseList`, `tagList`, etc.). `workspace.defaultNetworkProfile` reports the effective profile applied when `workspace_open` omits `networkProfile`, and the `repository` issue/pull-request flags reflect the permissions the verified installation actually grants. `githubActions.readOnly` lists actions served by the read-only-annotated `github_read`, which clients may group or pre-allow; `githubActions.gated` lists actions that stay on the destructive-annotated `github_action`. `workspaceLifetime` (`defaultLifetimeSeconds`, `maxWorkspaceLifetimeSeconds`, `minLifetimeSeconds`, `defaultIdleTtlSeconds`) reports what the next `workspace_open` can be granted; it is also returned without a `workspaceId` when no workspace is active.
 - Read-only and safe to repeat.
 
 <!-- cloudharness-example:workspace_capabilities
@@ -271,6 +277,18 @@ List available global and environment secret names and descriptions without reve
 
 <!-- cloudharness-example:secrets_list
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","query":"database"}
+-->
+
+<!-- cloudharness-tool:agent_result -->
+### `agent_result`
+
+Read the runner verdict on one coding agent (spawned from [execution and tasks](execution-and-tasks.md)).
+
+- Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`. `NOT_SUPPORTED` unless the owner enabled `AGENT_AUTONOMY_ENABLED`; then use `agent_status`.
+- `ready: false` while running (`nextAction: "WAIT"`). A success is `UNVERIFIED`, never `VERIFIED`: check the Definition of Done yourself. `UNKNOWN_EFFECTS` means a mutation's outcome is unknown: inspect the workspace before any retry. `PARTIAL` changed the workspace; `FAILED` did not (reads never count, see `evidence.reads`). A compacted agent has `outcome: null`: its evidence is gone. Follow `nextAction` (`RAISE_BUDGET`, `CONTINUE` with `continueFrom`, `INSPECT_LOGS`, `RECONCILE_EFFECTS`, `NONE`).
+
+<!-- cloudharness-example:agent_result
+{"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}
 -->
 
 ## Lifecycle details

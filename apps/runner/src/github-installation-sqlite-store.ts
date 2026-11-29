@@ -5,6 +5,7 @@ import type {
   GitHubAccountType,
   GitHubInstallationRecord,
   GitHubInstallationMutationAudit,
+  GitHubInstallationReplaceOptions,
   GitHubInstallationStore,
   GitHubPermissionLevel,
   GitHubRepositoryGrantRecord,
@@ -14,7 +15,7 @@ import type {
 type InstallationRow = {
   principal_id: string; app_id: string; installation_id: string; account_id: string; account_login: string;
   issues: GitHubPermissionLevel | null; pull_requests: GitHubPermissionLevel | null;
-  administration: GitHubPermissionLevel | null; account_type: GitHubAccountType | null;
+  administration: GitHubPermissionLevel | null; contents: GitHubPermissionLevel | null; account_type: GitHubAccountType | null;
   status: GitHubInstallationRecord['status']; generation: number; created_at: number; updated_at: number; checked_at: number;
 };
 type GrantRow = {
@@ -28,6 +29,7 @@ const installation = (row: InstallationRow): GitHubInstallationRecord => ({
   accountId: row.account_id, accountLogin: row.account_login,
   issues: row.issues, pullRequests: row.pull_requests,
   ...(row.administration !== null ? { administration: row.administration } : {}),
+  ...(row.contents !== null ? { contents: row.contents } : {}),
   ...(row.account_type !== null ? { accountType: row.account_type } : {}),
   status: row.status,
   generation: row.generation, createdAt: row.created_at, updatedAt: row.updated_at, checkedAt: row.checked_at
@@ -96,6 +98,10 @@ export function migrateGitHubInstallationSchema(database: DatabaseSync): void {
     if (!permissionColumns.some((column) => column.name === 'administration')) {
       database.exec("ALTER TABLE github_installations ADD COLUMN administration TEXT CHECK(administration IN ('none','read','write'))");
     }
+    // Installation Contents level: NULL until the installation is verified again.
+    if (!permissionColumns.some((column) => column.name === 'contents')) {
+      database.exec("ALTER TABLE github_installations ADD COLUMN contents TEXT CHECK(contents IN ('none','read','write'))");
+    }
     if (!permissionColumns.some((column) => column.name === 'account_type')) {
       database.exec("ALTER TABLE github_installations ADD COLUMN account_type TEXT CHECK(account_type IN ('Organization','User'))");
     }
@@ -132,7 +138,8 @@ export class SqliteGitHubInstallationStore implements GitHubInstallationStore {
     principalId: string,
     verified: VerifiedGitHubInstallation,
     checkedAt: number,
-    audit?: GitHubInstallationMutationAudit
+    audit?: GitHubInstallationMutationAudit,
+    options: GitHubInstallationReplaceOptions = {}
   ): GitHubInstallationRecord {
     this.database.exec('BEGIN IMMEDIATE');
     try {
@@ -140,7 +147,15 @@ export class SqliteGitHubInstallationStore implements GitHubInstallationStore {
       const duplicate = this.database.prepare(
         'SELECT principal_id FROM github_installations WHERE installation_id=? AND principal_id<>?'
       ).get(installationId, principalId) as { principal_id: string } | undefined;
-      if (duplicate) throw new HarnessError('CONFLICT', 'GitHub installation is already bound', 409, false);
+      if (duplicate && !options.takeOver) throw new HarnessError('CONFLICT', 'GitHub installation is already bound', 409, false);
+      if (duplicate) {
+        this.database.prepare('DELETE FROM github_installations WHERE principal_id=? AND installation_id=?')
+          .run(duplicate.principal_id, installationId);
+        this.database.prepare(
+          `UPDATE github_repository_grants SET status='removed',generation=generation+1,updated_at=?,checked_at=?
+           WHERE principal_id=? AND installation_id=? AND status<>'removed'`
+        ).run(checkedAt, checkedAt, duplicate.principal_id, installationId);
+      }
 
       const accountId = String(verified.accountId);
       const sameAccount = this.database.prepare(
@@ -165,14 +180,14 @@ export class SqliteGitHubInstallationStore implements GitHubInstallationStore {
         updatedAt: checkedAt, checkedAt
       };
       this.database.prepare(`INSERT INTO github_installations
-        (principal_id,app_id,installation_id,account_id,account_login,issues,pull_requests,administration,account_type,status,generation,created_at,updated_at,checked_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(principal_id, installation_id) DO UPDATE SET
+        (principal_id,app_id,installation_id,account_id,account_login,issues,pull_requests,administration,contents,account_type,status,generation,created_at,updated_at,checked_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(principal_id, installation_id) DO UPDATE SET
         app_id=excluded.app_id,account_id=excluded.account_id,account_login=excluded.account_login,
         issues=excluded.issues,pull_requests=excluded.pull_requests,
-        administration=excluded.administration,account_type=excluded.account_type,
+        administration=excluded.administration,contents=excluded.contents,account_type=excluded.account_type,
         status=excluded.status,generation=excluded.generation,updated_at=excluded.updated_at,checked_at=excluded.checked_at`)
         .run(principalId, record.appId, record.installationId, record.accountId, record.accountLogin,
-          record.issues, record.pullRequests, record.administration ?? null, record.accountType ?? null, record.status,
+          record.issues, record.pullRequests, record.administration ?? null, record.contents ?? null, record.accountType ?? null, record.status,
           record.generation, record.createdAt, record.updatedAt, record.checkedAt);
 
       const current = new Set<string>();
@@ -200,7 +215,7 @@ export class SqliteGitHubInstallationStore implements GitHubInstallationStore {
             .run(checkedAt, checkedAt, principalId, record.installationId, existing.owner, existing.repository);
         }
       }
-      audit?.(record);
+      audit?.(record, duplicate?.principal_id);
       this.database.exec('COMMIT');
       return record;
     } catch (error) { this.database.exec('ROLLBACK'); throw error; }

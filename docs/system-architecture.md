@@ -142,7 +142,9 @@ in the runner and in the agent image, only when the operator opts in
 ([operations](operations.md#durable-agent-engine)).
 [ADR 0010](adr/0010-agent-session-persistence.md) records why the coding runtime
 stays the default and both session persistence and the durable engine stay
-flag-gated opt-ins, with the measurements behind that decision.
+flag-gated opt-ins, with the measurements behind that decision. The proposed direction toward goal-first autonomous
+agents and durable missions is in
+[ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md).
 
 The gateway budget is conservative by design, so it never charges less than
 the provider bills. Each request reserves its worst case before it goes

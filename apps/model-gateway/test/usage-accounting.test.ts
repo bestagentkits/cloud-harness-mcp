@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BudgetExhaustedError,
   costUsage,
   MEDIA_PART_RESERVE_TOKENS,
   ModelRequestError,
@@ -558,5 +559,45 @@ describe('settlement freezing', () => {
     expect(leases.freezeSettlement('lease-freeze')).toBe(frozen);
     expect(leases.settlementFor('lease-freeze')).toBe(frozen);
     expect(frozen?.costMicros).toBe(10);
+  });
+});
+
+describe('lease budget refusals', () => {
+  function refusal(call: () => unknown): BudgetExhaustedError {
+    try {
+      call();
+    } catch (error) {
+      if (error instanceof BudgetExhaustedError) return error;
+      throw error;
+    }
+    throw new Error('expected a budget refusal');
+  }
+
+  it('names the cumulative input-token lease, not cost, when it cannot cover the request', () => {
+    const error = refusal(() => reserveBudget({ messages: [], max_tokens: 10 }, 5_000, lease(10_000_000, 4_000), profile()));
+    expect(error).toMatchObject({ dimension: 'input_tokens', code: 'model_input_budget_exhausted', remaining: 4_000, requested: 5_000 });
+  });
+
+  it('names the output-token lease when no output tokens remain', () => {
+    const error = refusal(() => reserveBudget({ messages: [], max_tokens: 10 }, 100, lease(10_000_000, 400_000, 0), profile()));
+    expect(error).toMatchObject({ dimension: 'output_tokens', code: 'model_output_budget_exhausted', remaining: 0 });
+  });
+
+  it('names cost when the remaining spend cannot pay for the input or one output token', () => {
+    expect(refusal(() => reserveBudget({ messages: [], max_tokens: 10 }, 1_000, lease(1), profile())))
+      .toMatchObject({ dimension: 'cost', code: 'model_cost_budget_exhausted', remaining: 1, requested: 4_000 });
+    expect(refusal(() => reserveBudget({ messages: [], max_tokens: 10 }, 1_000, lease(4_000), profile())))
+      .toMatchObject({ dimension: 'cost', code: 'model_cost_budget_exhausted', remaining: 0 });
+  });
+
+  it('treats a request larger than the per-request profile bound as a bound, not an exhausted lease', () => {
+    expect(() => reserveBudget({ messages: [], max_tokens: 10 }, 500_000, lease(10_000_000, 1_000_000), profile()))
+      .toThrow('request input token limit exceeded');
+  });
+
+  it('leaves the lease untouched when it refuses', () => {
+    const grant = lease(10_000_000, 4_000);
+    refusal(() => reserveBudget({ messages: [], max_tokens: 10 }, 5_000, grant, profile()));
+    expect(grant).toMatchObject({ remainingInputTokens: 4_000, remainingOutputTokens: 4_096, remainingCostMicros: 10_000_000 });
   });
 });

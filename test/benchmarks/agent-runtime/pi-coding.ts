@@ -9,7 +9,7 @@ import { JsonlWriter, ProtocolError } from '../../../apps/agent-runtime/src/json
 import { BoundedOutput } from '../../../apps/agent-runtime/src/output.js';
 import type { AgentSessionLike } from '../../../apps/agent-runtime/src/pi-session.js';
 import { createStartRecord } from '../../../apps/agent-runtime/test/helpers.js';
-import { BENCH_LIMITS, ModelRequestCounter, WorkerRecordObserver, fauxSessionFactory, type RuntimeUnderTest } from './harness.js';
+import { BENCH_LIMITS, ModelRequestCounter, conversationMessageCount, WorkerRecordObserver, fauxSessionFactory, type RuntimeUnderTest } from './harness.js';
 
 let agentCounter = 0;
 
@@ -87,7 +87,7 @@ export const piCodingBaseline: RuntimeUnderTest = {
       firstRequestMessages: model.firstMessages,
       lastRequestMessages: model.lastMessages,
       lastRequestBytes: model.lastBytes,
-      transcriptMessages: session?.messages.length ?? 0,
+      transcriptMessages: session ? conversationMessageCount(session.messages) : 0,
       transcriptBytes: Buffer.byteLength(transcript, 'utf8'),
       inputTokens: observer.inputTokens,
       outputTokens: observer.outputTokens,

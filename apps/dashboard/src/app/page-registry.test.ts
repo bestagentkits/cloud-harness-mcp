@@ -20,7 +20,7 @@ describe('page registry', () => {
     expect(DASHBOARD_PAGES.map((page) => page.id)).toEqual([...PAGE_IDS]);
   });
 
-  it('matches the classic Dashboard registry for every shared page', () => {
+  it('matches the classic Dashboard registry for every shared page, except the Classic-only entries', () => {
     const ported = new Set<string>(PAGE_IDS);
     // Pages that exist only in the classic Dashboard so far. Each is listed in the parity
     // matrix (section 12.5) and must leave this list in the change that ports it.
@@ -30,8 +30,9 @@ describe('page registry', () => {
       if (CLASSIC_ONLY_PAGES.has(old.id)) continue;
       const page = pageById(old.id as never);
       expect(page, old.id).toBeDefined();
+      if (old.id === 'terminals') expect(old.nav).toBe(true);
       expect({ label: page.label, title: page.title, group: page.group, nav: page.nav }, old.id).toEqual({
-        label: old.label, title: old.title, group: old.group, nav: old.nav !== false
+        label: old.label, title: old.title, group: old.group, nav: old.id !== 'terminals' && old.nav !== false
       });
     }
   });

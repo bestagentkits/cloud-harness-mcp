@@ -150,10 +150,10 @@ export const DASHBOARD_PAGES = [
     label: 'Terminals',
     group: 'operate',
     title: 'Terminals',
-    help: 'Every live workspace terminal, with its size, age, and idle expiry.',
+    help: 'View terminal sessions from anywhere in the dashboard.',
     palette: true,
     paletteHint: 'Live workspace terminals and their idle expiry',
-    nav: false,
+    nav: true,
     navParent: 'workspaces',
     icon: '<path d="M4 5h16v14H4z"/><path d="M8 10l3 2-3 2"/><path d="M13 15h3"/>'
   },
@@ -303,6 +303,18 @@ export const DASHBOARD_PAGES = [
     nav: false,
     navParent: 'settings',
     icon: '<path d="M12 3 5 6v5c0 4.5 3 8.3 7 10 4-1.7 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/>'
+  },
+  {
+    id: 'changelog',
+    route: '/dashboard/changelog',
+    label: 'Changelog',
+    group: 'admin',
+    title: 'Changelog',
+    help: 'Release notes shipped with the running server version, newest first.',
+    palette: true,
+    paletteHint: 'Server version and release notes',
+    nav: true,
+    icon: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>'
   },
   {
     id: 'profile',

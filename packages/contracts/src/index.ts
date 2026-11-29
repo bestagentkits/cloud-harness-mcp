@@ -22,6 +22,7 @@ export * from './knowledge-schemas.js';
 export * from './mcp-gateway-schemas.js';
 export * from './skills-extension.js';
 export * from './oauth-grant-settings.js';
+export * from './oauth-client-registration.js';
 export * from './repository-guidance.js';
 export * from './terminal-schemas.js';
 export * from './package-schemas.js';
@@ -29,8 +30,12 @@ export * from './events-api.js';
 export * from './automations-api.js';
 export * from './automation-tool-schemas.js';
 export * from './workspace-lifecycle.js';
+<<<<<<< HEAD
 export * from './agent-policy-api.js';
 export * from './agent-traces-api.js';
 export * from './coding-actions.js';
 export * from './notifications-api.js';
 export * from './agent-approvals-api.js';
+=======
+export * from './github-user-authorization.js';
+>>>>>>> d75c2de95458b180fb7de889bce9b8dfd5c0b436

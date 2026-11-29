@@ -24,6 +24,21 @@ const config: ApiConfig = {
   mcpGatewayMaxConnections: 32, mcpGatewayAllowInsecureHttp: false, mcpGatewayAllowPrivateEndpoints: false
 };
 
+/** A view that satisfies the strict OAuth settings schema the BFF enforces. */
+const OAUTH_VIEW = {
+  provider: { id: 'cloudflare-access', label: 'Cloudflare Access Managed OAuth' },
+  capabilities: {
+    canReadGrantConfiguration: true, canWriteGrantConfiguration: true, supportsUnboundedGrant: false, maxGrantSeconds: 2_592_000, minGrantSeconds: 3_600,
+    grantPresetsSeconds: [86_400], tokenLifetime: { minSeconds: 60, maxSeconds: 3_600, defaultSeconds: 900 }
+  },
+  effective: { oauthEnabled: true, grantSeconds: 2_592_000, grantExplicitlyConfigured: true, grantIsProviderMaximum: true, tokenLifetimeSeconds: 900 },
+  management: { state: 'unmanaged', desired: null, updatedAt: null, updatedBy: null },
+  revision: 'b'.repeat(64),
+  lastSync: null,
+  readOnlyReason: null,
+  redirectUris: { canWrite: true, dynamicRegistrationEnabled: true, allowAnyOnLocalhost: null, allowAnyOnLoopback: null, uris: [], readOnlyReason: null, presets: [] }
+};
+
 const STALE_LIFECYCLE_REVISION = 99;
 const RUNNER_LIFECYCLE = { maxActiveWorkspacesPerOwner: 3, idleTtlSeconds: 300, wallTtlSeconds: 900, maxWallTtlSeconds: 900, recoverableGraceSeconds: 3_600 } as const;
 const LIFECYCLE_BOUNDS = {
@@ -124,11 +139,28 @@ beforeEach(async () => {
         } };
       }
       if (operation === 'settings_network_check') return { ok: true, message: 'Dependency egress readiness', truncated: false, data: { ready: true, reason: null } };
-      if (operation === 'oauth_settings_get' || operation === 'oauth_settings_update') {
+      if (operation === 'github_setup_begin') {
+        return { ok: true, message: 'GitHub setup started', truncated: false, data: {
+          url: 'https://github.com/apps/cloud-harness/installations/new?state=setup-state'
+        } };
+      }
+      if (operation === 'github_authorize_begin') {
+        // The runner mints a fresh one-time state per authorization, as the real one does.
+        const state = `${String(input.installationId).padEnd(8, 'x')}${'q'.repeat(40)}`;
+        return { ok: true, message: 'GitHub authorization started', truncated: false, data: { url: `https://github.com/login/oauth/authorize?state=${state}`, expiresAt: 1 } };
+      }
+      if (operation === 'oauth_settings_get' || operation === 'oauth_settings_update' || operation === 'oauth_redirect_uris_update') {
         if ((input.grant as { seconds?: number } | undefined)?.seconds === 86_400) {
           return { ok: false, message: 'conflict', truncated: false, error: { code: 'CONFLICT', message: 'The Cloudflare OAuth configuration changed since this page loaded. Reload to see the current values.', retryable: false } };
         }
-        return { ok: true, message: 'Inbound OAuth session settings', truncated: false, data: { provider: { id: 'cloudflare-access', label: 'Cloudflare Access Managed OAuth' }, revision: 'b'.repeat(64) } };
+        if ((input.uris as string[] | undefined)?.includes('https://leak.example/cb')) {
+          return { ok: true, message: 'Inbound OAuth session settings', truncated: false, data: { ...OAUTH_VIEW, apiToken: 'cf-secret' } };
+        }
+        return { ok: true, message: 'Inbound OAuth session settings', truncated: false, data: OAUTH_VIEW };
+      }
+      if (operation === 'oauth_client_register') {
+        const result = { client: 'gemini', clientId: 'client-1', clientSecret: 'secret-1', clientName: 'Gemini custom app (Cloud Harness Dashboard)', redirectUri: input.redirectUri, tokenEndpointAuthMethod: 'client_secret_post' };
+        return { ok: true, message: 'OAuth client registered', truncated: false, data: String(input.redirectUri).endsWith('/leak') ? { ...result, registrationAccessToken: 'cf-secret' } : result };
       }
       return { ok: true, message: 'detail', truncated: false, data: {
         workspaceId, repositoryUrl: 'https://github.com/example/project.git', status: 'ACTIVE', networkProfile: 'network-none', generation: 7,
@@ -387,6 +419,9 @@ describe('dashboard BFF', () => {
 
     const mapped = mapDashboardData('github_status', rawStatus) as Record<string, unknown>;
     expect(mapped.configured).toBe(true);
+    // Only an explicit `true` from the runner enables Connect; a missing flag reads as unconfigured.
+    expect(mapped.userAuthorizationConfigured).toBe(false);
+    expect((mapDashboardData('github_status', { ...rawStatus, userAuthorizationConfigured: true }) as Record<string, unknown>).userAuthorizationConfigured).toBe(true);
     expect(mapped.installations).toHaveLength(2);
     expect(mapped.installation).toMatchObject({ installationId: '101', accountLogin: 'org-one' });
     expect(mapped.repositories).toHaveLength(1);
@@ -423,6 +458,104 @@ describe('dashboard BFF', () => {
     });
     expect(postRes.status).toBe(200);
     expect(calls.at(-1)).toEqual({ operation: 'github_disconnect', input: { installationId: '102' }, principal });
+  });
+
+  it('starts GitHub App installation setup for the signed-in principal', async () => {
+    const session = await send('/api/v1/session');
+    const sessionCookie = String(session.headers['set-cookie']?.[0]).split(';', 1)[0];
+    const body = { expectedAccountId: '1234' };
+    const response = await send('/api/v1/github/setup', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://dashboard.example',
+        'x-csrf-token': session.json.csrfToken,
+        cookie: sessionCookie
+      },
+      body: JSON.stringify(body)
+    });
+
+    expect(response.status).toBe(200);
+    expect(calls.at(-1)).toEqual({ operation: 'github_setup_begin', principal, input: body });
+    expect(response.json.data.url).toBe('https://github.com/apps/cloud-harness/installations/new?state=setup-state');
+  });
+
+  it('binds a GitHub user authorization to the starting browser and derives the redirect from the verified origin', async () => {
+    const session = await send('/api/v1/session');
+    const sessionCookie = String(session.headers['set-cookie']?.[0]).split(';', 1)[0];
+    const headers = { origin: 'https://dashboard.example', cookie: sessionCookie, 'content-type': 'application/json', 'x-csrf-token': session.json.csrfToken };
+    const setupState = 's'.repeat(43);
+
+    const started = await send('/api/v1/github/authorize', {
+      method: 'POST', headers, body: JSON.stringify({ installationId: '4242', state: setupState, redirectUri: 'https://evil.example/dashboard/integrations/github' })
+    });
+    expect(started.status).toBe(400);
+    expect(calls.some((call) => call.operation === 'github_authorize_begin')).toBe(false);
+
+    const authorize = await send('/api/v1/github/authorize', { method: 'POST', headers, body: JSON.stringify({ installationId: '4242', state: setupState }) });
+    expect(authorize.status).toBe(200);
+    const authorizeState = new URL(authorize.json.data.url).searchParams.get('state')!;
+    const setCookie = [authorize.headers['set-cookie']].flat().find((value) => value?.startsWith('__Host-ch-github-authorization-'));
+    expect(setCookie).toMatch(/HttpOnly/);
+    expect(setCookie).toMatch(/Secure/);
+    expect(setCookie).toMatch(/Path=\//);
+    expect(setCookie).not.toMatch(/Domain=/);
+    expect(setCookie).not.toContain(authorizeState);
+    const authorizationCookie = String(setCookie).split(';', 1)[0]!;
+    const nonce = authorizationCookie.split('=')[1]!;
+    const binding = createHash('sha256').update(nonce).digest('base64url');
+    expect(calls.at(-1)).toEqual({
+      operation: 'github_authorize_begin', principal,
+      input: { installationId: '4242', setupState, redirectUri: 'https://dashboard.example/dashboard/integrations/github', browserBinding: binding }
+    });
+    expect(JSON.stringify(calls.at(-1))).not.toContain(nonce);
+
+    const completion = { state: authorizeState, code: 'github-code' };
+    const withoutCookie = await send('/api/v1/github/complete', { method: 'POST', headers, body: JSON.stringify(completion) });
+    expect(withoutCookie.status).toBe(403);
+    expect(withoutCookie.json.message).toContain('browser that started it');
+    expect(calls.some((call) => call.operation === 'github_setup_complete')).toBe(false);
+
+    const completed = await send('/api/v1/github/complete', {
+      method: 'POST', headers: { ...headers, cookie: `${sessionCookie}; ${authorizationCookie}` }, body: JSON.stringify(completion)
+    });
+    expect(completed.status).toBe(200);
+    expect(calls.at(-1)).toEqual({ operation: 'github_setup_complete', principal, input: { ...completion, browserBinding: binding } });
+    const clearedName = authorizationCookie.split('=')[0]!;
+    expect([completed.headers['set-cookie']].flat()).toContainEqual(expect.stringMatching(new RegExp(`^${clearedName}=;.*Max-Age=0`)));
+  });
+
+  it('keeps two concurrent GitHub authorizations apart, so finishing one never clobbers the other', async () => {
+    const session = await send('/api/v1/session');
+    const sessionCookie = String(session.headers['set-cookie']?.[0]).split(';', 1)[0];
+    const headers = { origin: 'https://dashboard.example', cookie: sessionCookie, 'content-type': 'application/json', 'x-csrf-token': session.json.csrfToken };
+    const start = async (installationId: string) => {
+      const response = await send('/api/v1/github/authorize', { method: 'POST', headers, body: JSON.stringify({ installationId }) });
+      const cookie = String([response.headers['set-cookie']].flat().find((value) => value?.startsWith('__Host-ch-github-authorization-'))).split(';', 1)[0]!;
+      return { cookie, state: new URL(response.json.data.url).searchParams.get('state')! };
+    };
+    const tabA = await start('1111');
+    const tabB = await start('2222');
+    expect(tabA.cookie.split('=')[0]).not.toBe(tabB.cookie.split('=')[0]);
+
+    // Tab B returns first with only its own cookie; tab A's cookie is left alone and still completes.
+    const completeB = await send('/api/v1/github/complete', {
+      method: 'POST', headers: { ...headers, cookie: `${sessionCookie}; ${tabA.cookie}; ${tabB.cookie}` }, body: JSON.stringify({ state: tabB.state, code: 'code-b' })
+    });
+    expect(completeB.status).toBe(200);
+    const cleared = [completeB.headers['set-cookie']].flat();
+    expect(cleared).toContainEqual(expect.stringMatching(new RegExp(`^${tabB.cookie.split('=')[0]}=;`)));
+    expect(cleared.some((value) => value?.startsWith(`${tabA.cookie.split('=')[0]}=`))).toBe(false);
+
+    const completeA = await send('/api/v1/github/complete', {
+      method: 'POST', headers: { ...headers, cookie: `${sessionCookie}; ${tabA.cookie}` }, body: JSON.stringify({ state: tabA.state, code: 'code-a' })
+    });
+    expect(completeA.status).toBe(200);
+    // A state presented with the other flow's cookie is refused before reaching the runner.
+    const crossed = await send('/api/v1/github/complete', {
+      method: 'POST', headers: { ...headers, cookie: `${sessionCookie}; ${tabA.cookie}` }, body: JSON.stringify({ state: tabB.state, code: 'code-b' })
+    });
+    expect(crossed.status).toBe(403);
   });
   it('uses only the verified request principal and strips control-plane fields', async () => {
     const response = await send('/api/v1/workspaces');
@@ -680,6 +813,18 @@ describe('dashboard BFF', () => {
     expect(response.headers['cache-control']).toBe('no-store');
   });
 
+  it('serves the bundled changelog as structured release notes with the server version', async () => {
+    const response = await send('/api/v1/changelog');
+    expect(response.status).toBe(200);
+    expect(typeof response.json.data.version).toBe('string');
+    expect(response.json.data.available).toBe(true);
+    expect(Array.isArray(response.json.data.releases)).toBe(true);
+    expect(response.json.data.releases.length).toBeGreaterThan(0);
+    expect(response.json.data.releases[0]).toEqual(expect.objectContaining({ version: expect.any(String), sections: expect.any(Array) }));
+    expect(typeof response.json.truncated).toBe('boolean');
+    expect(response.headers['cache-control']).toBe('no-store');
+  });
+
   it('persists a valid theme preference by cookie and rejects unknown or unauthenticated changes', async () => {
     const session = await send('/api/v1/session');
     const cookie = String(session.headers['set-cookie']?.[0]).split(';', 1)[0];
@@ -863,6 +1008,68 @@ describe('dashboard BFF', () => {
       { grant: { mode: 'provider-maximum' }, tokenLifetimeSeconds: 900 }
     ]) {
       const rejected = await send('/api/v1/settings/oauth', { method: 'POST', headers, body: JSON.stringify(invalid) });
+      expect(rejected.status, JSON.stringify(invalid)).toBe(400);
+    }
+    expect(calls.length).toBe(before);
+  });
+
+  it('proxies the redirect URI allowlist save with CSRF and refuses malformed bodies before the runner', async () => {
+    const body = { uris: ['https://oauth-redirect.googleusercontent.com/r/*'], expectedRevision: 'b'.repeat(64) };
+    const unauthenticated = await send('/api/v1/settings/oauth/redirect-uris', { method: 'POST', headers: { origin: 'https://dashboard.example', 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    expect(unauthenticated.status).toBe(401);
+    expect(calls.some((call) => call.operation === 'oauth_redirect_uris_update')).toBe(false);
+
+    const session = await send('/api/v1/session');
+    const cookie = String(session.headers['set-cookie']?.[0]).split(';', 1)[0];
+    const headers = { origin: 'https://dashboard.example', cookie, 'content-type': 'application/json', 'x-csrf-token': session.json.csrfToken };
+    const saved = await send('/api/v1/settings/oauth/redirect-uris', { method: 'POST', headers, body: JSON.stringify(body) });
+    expect(saved.status).toBe(200);
+    expect(calls.at(-1)).toEqual({ operation: 'oauth_redirect_uris_update', input: body, principal });
+    expect(saved.json.data.redirectUris.canWrite).toBe(true);
+
+    // An answer outside the strict view schema never reaches the browser.
+    const leaked = await send('/api/v1/settings/oauth/redirect-uris', { method: 'POST', headers, body: JSON.stringify({ ...body, uris: ['https://leak.example/cb'] }) });
+    expect(leaked.status).toBe(502);
+    expect(JSON.stringify(leaked.json)).not.toContain('cf-secret');
+
+    const unparsable = await send('/api/v1/settings/oauth/redirect-uris', { method: 'POST', headers, body: '{"uris":' });
+    expect(unparsable.status).toBe(400);
+    expect(unparsable.json.error).toBe('invalid_request');
+
+    const before = calls.length;
+    for (const invalid of [{ ...body, apiToken: 'leak' }, { uris: body.uris }, { ...body, uris: 'https://client.example/cb' }]) {
+      const rejected = await send('/api/v1/settings/oauth/redirect-uris', { method: 'POST', headers, body: JSON.stringify(invalid) });
+      expect(rejected.status, JSON.stringify(invalid)).toBe(400);
+    }
+    expect(calls.length).toBe(before);
+  });
+
+  it('proxies Gemini client registration with CSRF, projects the answer strictly, and refuses malformed bodies before the runner', async () => {
+    const redirectUri = 'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123';
+    const body = { client: 'gemini', redirectUri };
+    const unauthenticated = await send('/api/v1/settings/oauth/clients', { method: 'POST', headers: { origin: 'https://dashboard.example', 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    expect(unauthenticated.status).toBe(401);
+    expect(calls.some((call) => call.operation === 'oauth_client_register')).toBe(false);
+
+    const session = await send('/api/v1/session');
+    const cookie = String(session.headers['set-cookie']?.[0]).split(';', 1)[0];
+    const headers = { origin: 'https://dashboard.example', cookie, 'content-type': 'application/json', 'x-csrf-token': session.json.csrfToken };
+    const created = await send('/api/v1/settings/oauth/clients', { method: 'POST', headers, body: JSON.stringify(body) });
+    expect(created.status).toBe(200);
+    expect(created.headers['cache-control']).toBe('no-store');
+    expect(calls.at(-1)).toEqual({ operation: 'oauth_client_register', input: body, principal });
+    // The browser's disconnect reaches the runner, so a tab closed during discovery cancels the registration.
+    expect(vi.mocked(runner.callInternal!).mock.calls.at(-1)?.[3]).toBeInstanceOf(AbortSignal);
+    expect(created.json.data).toMatchObject({ clientId: 'client-1', clientSecret: 'secret-1', redirectUri });
+
+    // An answer outside the strict result schema never reaches the browser.
+    const leaked = await send('/api/v1/settings/oauth/clients', { method: 'POST', headers, body: JSON.stringify({ client: 'gemini', redirectUri: 'https://oauth-redirect.googleusercontent.com/r/leak' }) });
+    expect(leaked.status).toBe(502);
+    expect(JSON.stringify(leaked.json)).not.toMatch(/cf-secret|secret-1/);
+
+    const before = calls.length;
+    for (const invalid of [{ ...body, extra: 1 }, { client: 'chatgpt', redirectUri }, { client: 'gemini', redirectUri: 'https://evil.example/r/x' }, { client: 'gemini' }]) {
+      const rejected = await send('/api/v1/settings/oauth/clients', { method: 'POST', headers, body: JSON.stringify(invalid) });
       expect(rejected.status, JSON.stringify(invalid)).toBe(400);
     }
     expect(calls.length).toBe(before);
@@ -1134,5 +1341,82 @@ describe('dashboard server access control', () => {
   it('rejects server info for a non-external principal', async () => {
     await serve({ token: 'owner', clientId: 'owner', scopes: [], extra: { principal: { kind: 'owner', ownerId: 'owner' } } });
     expect(await statusOf()).toBe(401);
+  });
+});
+
+describe('dashboard GitHub user authorization routes', () => {
+  async function signedIn() {
+    const created = await send('/api/v1/session');
+    const cookie = String(created.headers['set-cookie']?.[0]).split(';', 1)[0]!;
+    return { cookie, headers: { origin: 'https://dashboard.example', cookie, 'content-type': 'application/json', 'x-csrf-token': String(created.json.csrfToken) } };
+  }
+
+  it('starts a user authorization with only its purpose, and derives the redirect and the browser binding on the server', async () => {
+    const { headers, cookie } = await signedIn();
+    const authorize = await send('/api/v1/github/authorize', { method: 'POST', headers, body: JSON.stringify({ purpose: 'user' }) });
+    expect(authorize.status).toBe(200);
+    const state = new URL(authorize.json.data.url).searchParams.get('state')!;
+    const setCookie = String([authorize.headers['set-cookie']].flat().find((value) => value?.startsWith('__Host-ch-github-authorization-')));
+    const authorizationCookie = setCookie.split(';', 1)[0]!;
+    const nonce = authorizationCookie.split('=')[1]!;
+    const binding = createHash('sha256').update(nonce).digest('base64url');
+    expect(setCookie).toMatch(/HttpOnly/);
+    expect(setCookie).toMatch(/Secure/);
+    expect(calls.at(-1)).toEqual({
+      operation: 'github_authorize_begin', principal,
+      input: { purpose: 'user', redirectUri: 'https://dashboard.example/dashboard/integrations/github', browserBinding: binding }
+    });
+    // A user authorization names no installation and takes nothing from the browser but its purpose.
+    for (const body of [
+      { purpose: 'user', installationId: '4242' },
+      { purpose: 'user', redirectUri: 'https://evil.example/dashboard/integrations/github' },
+      { purpose: 'admin' }
+    ]) {
+      expect((await send('/api/v1/github/authorize', { method: 'POST', headers, body: JSON.stringify(body) })).status).toBe(400);
+    }
+    expect(calls.filter((call) => call.operation === 'github_authorize_begin')).toHaveLength(1);
+
+    // Completion states no purpose either: the runner reads it from the state it stored.
+    const completion = { state, code: 'github-code' };
+    const withCookie = { ...headers, cookie: `${cookie}; ${authorizationCookie}` };
+    expect((await send('/api/v1/github/complete', { method: 'POST', headers: withCookie, body: JSON.stringify({ ...completion, purpose: 'bind' }) })).status).toBe(400);
+    expect(calls.some((call) => call.operation === 'github_setup_complete')).toBe(false);
+    const completed = await send('/api/v1/github/complete', { method: 'POST', headers: withCookie, body: JSON.stringify(completion) });
+    expect(completed.status).toBe(200);
+    expect(calls.at(-1)).toEqual({ operation: 'github_setup_complete', principal, input: { ...completion, browserBinding: binding } });
+  });
+
+  it('requires a session, the CSRF token, and the exact Origin for the user disconnect route', async () => {
+    const { headers } = await signedIn();
+    const withoutOrigin = { cookie: headers.cookie, 'content-type': headers['content-type'], 'x-csrf-token': headers['x-csrf-token'] };
+    const refused = [
+      await send('/api/v1/github/user/disconnect', { method: 'POST', headers: { origin: headers.origin, 'content-type': 'application/json' }, body: '{}' }),
+      await send('/api/v1/github/user/disconnect', { method: 'POST', headers: { ...headers, 'x-csrf-token': 'wrong' }, body: '{}' }),
+      await send('/api/v1/github/user/disconnect', { method: 'POST', headers: withoutOrigin, body: '{}' }),
+      await send('/api/v1/github/user/disconnect', { method: 'POST', headers: { ...headers, origin: 'https://evil.example' }, body: '{}' })
+    ];
+    for (const response of refused) expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(calls.some((call) => call.operation === 'github_user_disconnect')).toBe(false);
+
+    const disconnected = await send('/api/v1/github/user/disconnect', { method: 'POST', headers, body: '{}' });
+    expect(disconnected.status).toBe(200);
+    // The runner acts on the verified principal alone: nothing from the body is forwarded.
+    expect(calls.at(-1)).toEqual({ operation: 'github_user_disconnect', principal, input: {} });
+  });
+
+  it('projects the user authorization as status only, whatever the runner returned', () => {
+    const hostile = { accessToken: 'ghu_secret', refreshToken: 'ghr_secret', ciphertext: 'cipher-bytes', generation: 4, principalId: 'internal-owner', nonce: 'nonce-bytes' };
+    const raw = {
+      configured: true, userAuthorizationConfigured: true, installations: [], installation: null, repositories: [],
+      userAuthorization: { status: 'connected', login: 'alice', githubUserId: '789', refreshExpiresAt: 1_900_000_000_000, reasonCode: null, ...hostile }
+    };
+    for (const operation of ['github_status', 'github_setup_complete', 'github_reconcile', 'github_disconnect', 'github_user_disconnect'] as const) {
+      const mapped = mapDashboardData(operation, raw) as Record<string, unknown>;
+      expect(mapped.userAuthorization).toEqual({ status: 'connected', login: 'alice', githubUserId: '789', refreshExpiresAt: 1_900_000_000_000, reasonCode: null });
+      const serialized = JSON.stringify(mapped);
+      for (const secret of ['ghu_secret', 'ghr_secret', 'cipher-bytes', 'internal-owner', 'nonce-bytes', 'generation']) expect(serialized).not.toContain(secret);
+    }
+    expect((mapDashboardData('github_status', { configured: true }) as Record<string, unknown>).userAuthorization).toBeNull();
+    expect((mapDashboardData('github_status', { userAuthorization: 'ghu_secret' }) as Record<string, unknown>).userAuthorization).toBeNull();
   });
 });

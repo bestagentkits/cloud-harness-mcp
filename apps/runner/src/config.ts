@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { RunnerConfigSchema, SecretKeyringConfigSchema, type RunnerConfig } from '@cloud-harness/contracts';
+import { RunnerConfigSchema, SecretKeyringConfigSchema, hasOperatorDashboard, isMultiPrincipal, type RunnerConfig } from '@cloud-harness/contracts';
 
 function secret(name: string): string | undefined {
   const file = process.env[`${name}_FILE`];
@@ -12,7 +12,7 @@ function secret(name: string): string | undefined {
  * tooling also sets, so a value that cannot be a GitHub credential is ignored
  * after a warning rather than failing runner startup. The credential is used
  * only when no GitHub App repository token is available and only in
- * `owner-bearer` mode; `resolveGitHubFallbackToken` owns that policy, and the
+ * single-owner (`owner-bearer`) mode; `resolveGitHubFallbackToken` owns that policy, and the
  * resolved value is registered with the ingest-time redactor rather than being
  * logged or placed in an executor environment.
  */
@@ -145,6 +145,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     'AGENT_PRINCIPAL_SESSION_BYTES',
     'AGENT_WORKSPACE_SESSION_BYTES',
     'AGENT_DURABLE_RUNTIME_ENABLED',
+    'AGENT_AUTONOMY_ENABLED',
     'AGENT_DURABLE_MAX_LINEAGE_BYTES',
     'AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE'
   ].some((name) => process.env[name] !== undefined);
@@ -153,6 +154,8 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     host: process.env.RUNNER_HOST,
     port: process.env.RUNNER_PORT,
     serviceToken: secret('RUNNER_TOKEN'),
+    dockerOnDemand: process.env.DOCKER_ON_DEMAND,
+    agentGatewayContainer: process.env.AGENT_GATEWAY_CONTAINER || undefined,
     jobsRoot: process.env.JOBS_ROOT ?? '/var/lib/cloud-harness/jobs',
     stateDb: process.env.STATE_DB ?? '/var/lib/cloud-harness/state/cloud-harness.db',
     executorImage: process.env.EXECUTOR_IMAGE ?? 'cloud-harness-executor:local',
@@ -219,9 +222,13 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
       appId: githubAppId,
       installationId: githubInstallationId,
       privateKey: githubPrivateKey,
-      appSlug: process.env.GITHUB_APP_SLUG
+      appSlug: process.env.GITHUB_APP_SLUG,
+      clientId: process.env.GITHUB_APP_CLIENT_ID || undefined,
+      clientSecret: secret('GITHUB_APP_CLIENT_SECRET') || undefined
     } : undefined,
     githubToken,
+    // Read only in cloudflare-access mode, so a stale value cannot fail startup in other modes.
+    accessIssuer: process.env.AUTH_MODE === 'cloudflare-access' ? process.env.CLOUDFLARE_ACCESS_ISSUER || undefined : undefined,
     cloudflareAccessOAuth: cloudflareAccessOAuth(),
     automationsEnabled: process.env.AUTOMATIONS_ENABLED,
     automationsMaxConcurrentWorkflows: process.env.AUTOMATIONS_MAX_CONCURRENT_WORKFLOWS,
@@ -239,6 +246,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
       profiles: agentProfiles(process.env.AGENT_PROFILES_JSON, process.env.AGENT_PROFILES_FILE),
       sessionPersistenceEnabled: process.env.AGENT_SESSION_PERSISTENCE_ENABLED,
       durableRuntimeEnabled: process.env.AGENT_DURABLE_RUNTIME_ENABLED,
+      autonomyEnabled: process.env.AGENT_AUTONOMY_ENABLED,
       limits: {
         globalActive: process.env.AGENT_GLOBAL_ACTIVE,
         principalActive: process.env.AGENT_PRINCIPAL_ACTIVE,
@@ -282,18 +290,31 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     notificationsEnabled: process.env.NOTIFICATIONS_ENABLED
   });
   if (packageApprovalUnavailable(config)) {
-    console.warn('[runner-config] PACKAGES_APPROVAL_MODE=required has no Dashboard approver in owner-bearer mode: packages_apply is refused until PACKAGES_APPROVAL_MODE=none');
+    console.warn(`[runner-config] PACKAGES_APPROVAL_MODE=required has no Dashboard approver in ${config.authMode ?? 'owner-bearer'} mode: packages_apply is refused until PACKAGES_APPROVAL_MODE=none`);
+  }
+  if (githubUserAuthorizationUnavailable(config)) {
+    console.warn(`[runner-config] GITHUB_APP_ID is set in ${config.authMode} mode without GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET: the Dashboard cannot bind a GitHub App installation until both are set and the GitHub App Callback URL is <origin>/dashboard/integrations/github`);
   }
   return { config, ...(secretReadinessError ? { secretReadinessError } : {}) };
 }
 
 /**
+ * Binding an installation in a multi-principal deployment needs a GitHub user authorization, which
+ * needs the App's OAuth client credentials. Without them the runner still starts (agents and
+ * already-bound installations keep working); only new bindings are refused.
+ */
+export function githubUserAuthorizationUnavailable(config: Pick<RunnerConfig, 'authMode' | 'githubApp'>): boolean {
+  return isMultiPrincipal(config.authMode) && config.githubApp !== undefined &&
+    (config.githubApp.clientId === undefined || config.githubApp.clientSecret === undefined);
+}
+
+/**
  * Package plans need a Dashboard approval by default, and the Dashboard exists only in
- * `cloudflare-access` mode. The runner still starts in that combination (the toolbox is opt-in and
+ * `cloudflare-access` mode. The runner still starts without one (the toolbox is opt-in and
  * refusing to boot would break unrelated features); apply is refused instead.
  */
 export function packageApprovalUnavailable(config: Pick<RunnerConfig, 'authMode' | 'packagesEnabled' | 'packagesApprovalMode'>): boolean {
-  return config.packagesEnabled && config.packagesApprovalMode === 'required' && (config.authMode ?? 'owner-bearer') === 'owner-bearer';
+  return config.packagesEnabled && config.packagesApprovalMode === 'required' && !hasOperatorDashboard(config.authMode);
 }
 
 /** The lifecycle values the environment sets explicitly; an empty variable counts as unset, as zod coercion does not. */

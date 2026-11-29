@@ -38,6 +38,17 @@ never placed in an executor environment. To authenticate the `gh` CLI inside a
 workspace, create a global runtime secret named `GH_TOKEN` or `GITHUB_TOKEN`,
 which is injected into the executor and readable by workspace processes.
 
+`GH_TOKEN` shadows `GITHUB_TOKEN`: only the first usable name is sent, so a
+wrong `GH_TOKEN` hides a correct `GITHUB_TOKEN`. A fine-grained personal access
+token covers one resource owner, and one that is pending organization approval
+is refused with a 403. When a clone with such a token fails and the principal
+has an installation on the repository owner, the runner reconciles it and
+retries once with an App token. A clone failure names the credential source
+(`github-app`, `github-user`, `principal-global-secret`, `runner-environment`, or
+`none`). In the multi-principal modes this fallback applies only to a principal
+without a [GitHub user authorization](#connect-your-github-user-members), or one
+that disconnected it.
+
 ## Decide the required access
 
 Before creating the App, list the repositories Cloud Harness must access and
@@ -58,6 +69,13 @@ choose the narrowest permission level:
 | List or view workflow runs; dispatch a workflow or re-run failed jobs (`workflow_runs_list`, `workflow_run_view`, `workflow_dispatch`, `workflow_run_rerun_failed`) | **Actions: Read-only** or **Read and write**, and **Contents: Read-only** |
 | Use a branch as a create-only, compare-and-swap, or delete-if-match lock through `git_push` leases | **Contents: Read and write** |
 | Create organization repositories (`github_repository_create`) | **Administration: Read and write** on the organization installation |
+
+If the installation has no **Contents** permission, the runner records no
+repository grant for it, mints no App token (git would refuse it with
+`403 Write access to repository not granted`), and `workspace_capabilities`
+reports `read`/`push` as false with `repositoryAccessReason`: "GitHub App
+installation lacks the Contents permission; an owner must approve it". Approve
+the permission request on the installation, then reconcile the installation.
 
 Every other repository, organization, and account permission can stay at **No
 access**. `Contents` is the permission for HTTP Git access and is also required
@@ -102,20 +120,29 @@ their organization:
    sufficient when the App has no separate website.
 4. Under **Setup URL (optional)**, enter
    `https://<your-dashboard-domain>/dashboard/integrations/github` and check
-   **Redirect on setup**. GitHub then returns to the dashboard with the
-   installation ID and setup state so Cloud Harness can complete the
-   authorization. An App already registered with the legacy
-   `/dashboard/github` Setup URL keeps working: that path redirects to the
-   Integrations page and carries only the validated `state`,
+   **Redirect on update**. GitHub returns to the Setup URL with the
+   installation ID (and, after a new installation, the setup `state`).
+   **Redirect on update** also returns there after an existing installation
+   is changed; that path carries no `state`. An App already registered with
+   the legacy `/dashboard/github` Setup URL keeps working: that path redirects
+   to the Integrations page and carries only the validated `state`,
    `installation_id`, and `setup_action` callback parameters
-   (`apps/api/src/dashboard-assets.ts`). Leave **Callback URL** empty.
-5. Clear **Active** under **Webhook**. This integration does not consume
+   (`apps/api/src/dashboard-assets.ts`).
+5. Under **Identifying and authorizing users**, add the **Callback URL**
+   `https://<your-dashboard-domain>/dashboard/integrations/github` (the same
+   page). GitHub requires the dashboard's `redirect_uri` to match a registered
+   Callback URL exactly. Leave **Request user authorization (OAuth) during
+   installation** cleared: the dashboard starts the user authorization itself,
+   after GitHub returns the installation ID.
+6. Clear **Active** under **Webhook**. This integration does not consume
    webhooks.
-6. Under **Repository permissions**, grant the level selected above and leave
-   all unrelated permissions at **No access**.
-7. Under **Where can this GitHub App be installed?**, select **Only on this
+7. Under **Repository permissions**, grant the level selected above and leave
+   all unrelated permissions at **No access**. For an App that organizations
+   connect through the dashboard, also grant **Organization permissions →
+   Members: Read-only** (see [Dashboard binding](#dashboard-binding-access-mode)).
+8. Under **Where can this GitHub App be installed?**, select **Only on this
    account** for an owner-operated private App.
-8. Select **Create GitHub App**.
+9. Select **Create GitHub App**.
 
 GitHub's current UI and field descriptions are documented in
 [Registering a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app).
@@ -209,6 +236,146 @@ sudo docker compose \
 Do not paste `docker compose config` output into logs or support requests; it
 may contain resolved environment values.
 
+## Dashboard binding (Access mode)
+
+In `cloudflare-access` and `oidc` modes each principal binds its own
+installations from the dashboard GitHub page. Binding grants the principal
+every repository of the installation, so it requires proof that the
+principal's GitHub user owns that installation's account, not just a valid
+setup link (issue #640). The dashboard therefore runs a GitHub App user
+authorization (OAuth with PKCE) before every binding, for fresh installs and
+for an App that was already installed on the account:
+
+1. **Connect GitHub App** opens GitHub's install page with a one-time setup
+   `state`. GitHub returns `installation_id`, plus `state` after a new
+   installation. For an account that already has the App, GitHub shows
+   **Configure**, and after saving it returns only `installation_id`; the
+   dashboard then offers **Verify with GitHub** instead of discarding the
+   callback.
+2. The dashboard asks the runner to start a user authorization for that
+   installation and sends the browser to GitHub's authorize page. The runner
+   keeps the PKCE verifier and a hash of a per-browser nonce cookie; the
+   one-time authorization `state` is bound to the principal and that browser
+   and expires after 10 minutes.
+3. GitHub returns `code` and `state` to the Callback URL. The runner redeems
+   the code with the client secret and PKCE verifier, then requires that the
+   installation appears in `GET /user/installations` for that GitHub user and
+   that the user is the personal account itself or an active **owner** of the
+   organization (`GET /user/memberships/orgs/{org}`). Organization membership
+   alone is refused. Only then does the App JWT verify the installation and
+   record its repositories. The user token is used for those calls and then
+   revoked at GitHub (`DELETE /applications/{client_id}/token`, best effort);
+   it is never stored, logged, or sent to the browser. A GitHub rate limit
+   during the ownership check is reported as a retryable failure, not as "not
+   an owner".
+
+The executable owners are `apps/runner/src/github-user-authorizer.ts`,
+`apps/runner/src/github-binding-service.ts`, and the BFF routes in
+`apps/api/src/dashboard-control-router.ts`.
+
+Binding needs these runner values in addition to the App ID, private key, and
+`GITHUB_APP_SLUG`. Copy the **Client ID** from the App settings page, and
+generate a **client secret** there (GitHub shows it once):
+
+```dotenv
+GITHUB_APP_CLIENT_ID=Iv23exampleclientid
+GITHUB_APP_CLIENT_SECRET_FILE=/run/cloud-harness-secrets/github-app-client-secret
+```
+
+Install the client secret on the host the same way as the private key (root
+owned, mode `600`, under `/etc/cloud-harness-mcp`). The client secret is
+runner-only: Compose blanks it for the API service and
+`scripts/verify-compose-boundaries.mjs` enforces that. Without both values the
+dashboard reports that GitHub user authorization is unavailable and binds
+nothing.
+
+An organization owner must perform the binding, and the App needs the
+**Members: Read-only** organization permission so GitHub discloses the owner
+role; without it GitHub refuses the membership check and the dashboard says
+so. Reconcile keeps re-verifying the bound installation with the App JWT and
+does not need the user again.
+
+### Upgrade notes and reclaiming a binding
+
+Releases before this change bound an installation to whichever principal held
+a valid setup link, without proving that the principal's GitHub user owned the
+account. Those bindings are **not user-verified** and are not blocked: they keep
+working, and `reconcile` keeps refreshing them with the App JWT. To move or
+remove one:
+
+- **The real owner reclaims it.** Sign in to the dashboard as the identity that
+  should hold it, click **Connect GitHub App** (or **Verify with GitHub** after
+  a Configure round trip), and sign in to GitHub as the personal account or an
+  organization owner. When the proof passes, the binding held by the other
+  principal is replaced in one transaction: its grants are removed and the
+  audit log records `github.rebound` with both principal IDs (never a token) for the new holder,
+  and the previous holder's audit shows `github.unbound` with the reason `rebound` and the account login
+  (never the new holder).
+  A wrong GitHub user is refused and the existing binding stays; the attempt is
+  audited as `github.bind_refused` with the installation ID and error code only. A replayed,
+  expired, or foreign authorization state is audited the same way with the code and `stage: state`
+  (never the state), and the refusal does not delete the owner's pending state.
+- **An operator removes it.** Disconnect the installation from the holding
+  identity's dashboard, or uninstall the App on GitHub and let that identity
+  reconcile (the installation becomes `uninstalled`).
+
+Before upgrading a multi-principal (`cloudflare-access` or `oidc`) deployment,
+set `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_CLIENT_SECRET[_FILE]` for the runner
+and register `https://<your-dashboard-domain>/dashboard/integrations/github` as
+the App's **Callback URL**. Until both are set the runner logs a startup
+warning, `GET /dashboard/api/v1/github` reports
+`userAuthorizationConfigured: false`, and both dashboards disable **Connect
+GitHub App** and **Verify with GitHub** with an explanation instead of sending
+users to GitHub. Already-bound installations keep working.
+
+## Connect your GitHub user (members)
+
+In `cloudflare-access` and `oidc` deployments a member who does not own the
+organization, and so cannot bind its installation, can connect their own GitHub
+user instead: **Integrations → GitHub → GitHub user → Connect as GitHub user**.
+It uses the same App, Callback URL, client ID and secret as binding, and needs
+no App setting beyond them: the runner requests `offline_access` for each
+authorization, which GitHub documents as returning an expiring token and a
+refresh token even when the App is not set to expire user tokens. It does not
+need **Members: Read-only**, which only the owner binding uses. The stored token
+requires the runner's `SECRET_KEYRING_FILE`; without it Connect reports that the
+service is unavailable. `oidc` instances have no dashboard, so member onboarding
+there is not covered yet (issue #655).
+
+What it changes:
+
+- Repository operations use the person's own access. For a github.com
+  repository the runner tries the principal's installation binding first, then
+  the user token when the repository owner has an installation of this App that
+  the user can reach, then (only for a principal with no user authorization or
+  one that disconnected it) the operator-supplied fallback secret.
+- It is final once chosen. A repository the person cannot access, a read-only
+  member's push, a SAML refusal, or a provider outage is reported as is; the
+  runner never retries with an App token or a fallback secret. If no
+  installation of the owner is reachable for the user, no credential applies
+  (public repositories still clone) and `github_action` returns
+  `REPOSITORY_OPERATION_NOT_AUTHORIZED`: an owner of that account must install
+  the App.
+- The card shows `@login` with a `connected` badge and the **Renewal date** (when
+  the refresh token stops working), a `revoked` badge with the reason, or a
+  **Connect as GitHub user** button when there is no authorization.
+  **Reconnect** and **Connect as GitHub user** are the same authorization.
+  **Disconnect** revokes the access token at GitHub (never the user's grant of
+  the App) and returns the principal to the fallback lane.
+- When GitHub refuses to renew the authorization (the person revoked the App on
+  GitHub, or the refresh token expired) the status becomes `revoked` and every
+  operation that needs a GitHub credential fails with
+  `GITHUB_USER_AUTHORIZATION_REQUIRED` until the person reconnects or
+  disconnects. A fallback secret never takes over.
+- A GitHub organization that enforces SAML single sign-on refuses the token per
+  organization until the person starts an SSO session for it; the error names
+  `https://github.com/orgs/<org>/sso`. Nothing is revoked, and other
+  organizations keep working.
+
+Security properties, storage, and residual risk (one stored credential spans
+every repository the App is installed on and the user can access) are in the
+[security model](security-model.md#github-user-authorization-member-access).
+
 ## Local Compose testing
 
 For a local test, keep the PEM outside the repository and mount it only into
@@ -264,6 +431,15 @@ successful private clone proves read access only; it does not prove push access.
 | `pr_merge` returns `GITHUB_PERMISSION_MISSING` naming `contents:write` | Merging needs **Contents: Read and write** on the App installation in addition to **Pull requests: Read and write**. Grant it, approve the changed permission, then reconcile the installation. Merging a PR that edits `.github/workflows/**` additionally needs the App's **Workflows** permission, which the merge token does not request. Branch protection that blocks the merge is a different error, `GITHUB_MERGE_BLOCKED`. |
 | A write fails while clone and push still work | Expected when only `Contents` is granted: Git access and `gh` authentication do not imply issue or pull-request permissions. Configure an operator `GH_TOKEN`/`GITHUB_TOKEN` (owner-bearer) or a per-principal global runtime secret (Access mode) only as the documented fallback, not instead of the App grant. |
 | `gh` inside a workspace reports no authentication | The runner-environment fallback credential never enters an executor; create a global runtime secret named `GH_TOKEN` or `GITHUB_TOKEN` for the workspace's principal and open a workspace with egress. |
+| Dashboard says GitHub user authorization is unavailable | Set `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_CLIENT_SECRET_FILE` (or `GITHUB_APP_CLIENT_SECRET`) for the runner and restart it. If GitHub instead reports a Callback URL mismatch, register `https://<your-dashboard-domain>/dashboard/integrations/github` as a **Callback URL** on the App. |
+| Binding refused: "Your GitHub account cannot access installation …" or "Only the owner of the GitHub account …" | GitHub signed in a different user. Sign out of GitHub or switch accounts to the installation's personal account (or an organization owner), then use **Connect GitHub App** again. |
+| Binding refused: "GitHub did not confirm that you are an owner of the … organization" | An organization owner must connect it, and the App needs **Members: Read-only** under organization permissions; approve the changed permission on the installation, then connect again. |
+| Dashboard disables Connect and says GitHub user authorization is not configured | The runner has no `GITHUB_APP_CLIENT_ID` / `GITHUB_APP_CLIENT_SECRET`. Set both, register the Callback URL above, and restart the runner. |
+| An installation shows under the wrong identity, or you cannot reach it | Reconnect it as the proven owner (see Upgrade notes above): the binding moves to you and the audit log records `github.rebound`; the previous holder's audit shows `github.unbound`. |
+| Operations fail with `GITHUB_USER_AUTHORIZATION_REQUIRED` | GitHub no longer accepts the person's saved authorization (revoked App, or expired refresh token), or the refresh token was lost to a runner crash during renewal. Reconnect in **Integrations → GitHub → GitHub user**, or Disconnect to use the fallback secret again. |
+| A member's clone or `github_action` is refused with a SAML single-sign-on message | The organization enforces SAML. Open `https://github.com/orgs/<org>/sso` as that GitHub user to start a session, then retry; if GitHub still refuses, revoke the App under github.com/settings/applications and connect again. |
+| `github_action` returns `REPOSITORY_OPERATION_NOT_AUTHORIZED` for a connected member | The owner of the repository has no installation of this App that the member's GitHub user can reach. Ask an owner of that account to install the App. |
+| A member's GitHub operations fail with a non-retryable `UNAVAILABLE` naming `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` and `SECRET_KEYRING` | The runner holds a `connected` authorization but lost its OAuth client credentials or keyring, so it fails closed: no fallback secret is used and Disconnect is unavailable. Restore the configuration and restart the runner; nothing needs reconnecting. |
 
 The broker deliberately returns a sanitized error instead of GitHub's raw
 credential-bearing response. Use GitHub's installation settings and runner
