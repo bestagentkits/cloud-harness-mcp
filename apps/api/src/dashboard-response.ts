@@ -1174,7 +1174,5 @@ export function sendRunnerResponse(response: Response, operation: DashboardRespo
     response.json({ data: parsed.data, truncated: result.truncated });
     return;
   }
-    return;
-  }
   response.json({ data: mapDashboardData(operation, result.data), truncated: result.truncated, ...(result.cursor ? { cursor: result.cursor } : {}) });
 }
