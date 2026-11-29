@@ -99,6 +99,21 @@ and `followUp()` now return. The controlled resource loader still loads no
 built-in extensions, and the existing tests prove that the session exposes
 exactly the proxy allowlist.
 
+Pi 1.x also keeps the system prompt as the first transcript message. The
+runner persists only user, assistant and tool-result messages, so a
+continuation replays the earlier conversation and Pi then records the system
+prompt after it, just before the new prompt. No conversation content is lost,
+and the benchmark now counts transcripts without system messages, the same way
+it counts model requests. Prepending the system message to the replayed
+history does not change this: Pi still records its own system message at
+session start.
+
+Before the 1.7.0 coding runtime is canaried, check how the real
+OpenAI-compatible request converter places a mid-conversation system message.
+If it is not hoisted to the front, persist the system message with the session.
+That needs a state schema change, because the runner's session table accepts
+only the three conversation roles.
+
 Pi Durable 1.3.0 to 1.7.0 is not a version bump. Durable 1.5.0 removed
 `watchEvents`, `AgentEvent` and `AgentEventStream` in favour of conversation
 watches, made `SessionEnd` tagged by `kind`, and replaced the `Storage.commit`

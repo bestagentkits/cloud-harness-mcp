@@ -61,6 +61,7 @@
     "bench:decision-plane": "npm run build -w @cloud-harness/contracts && RUN_DECISION_PLANE_BENCHMARK=true vitest run test/benchmarks/decision-plane.bench.test.ts"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "@semantic-release/changelog": "7.0.0",
     "@semantic-release/commit-analyzer": "13.0.1",
     "@semantic-release/exec": "7.1.0",
