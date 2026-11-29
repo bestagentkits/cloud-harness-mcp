@@ -1,6 +1,6 @@
 # Plan: Autonomous Pi agents and durable missions (Issue #678)
 
-- **Status:** Phase 0 (planning) delivered; phases 1–5 not started
+- **Status:** Phase 0 delivered. Phase 1: Pi coding SDK on 1.7.0; the Pi Durable upgrade is blocked (see below). Phase 3: #540 budget refusal codes delivered. Other work not started.
 - **ADR:** [ADR 0007](../../docs/adr/0007-autonomous-pi-agents-and-missions.md)
 
 ## Outcome, constraints and non-goals
@@ -17,8 +17,8 @@
 
 | Package | Pinned | Latest (npm, 2026-11-29) | Owner |
 | --- | --- | --- | --- |
-| `@earendil-works/pi-coding-agent` | 0.84.2 | 1.7.0 | `apps/agent-runtime` |
-| `@earendil-works/pi-ai` (coding) | 0.84.2 | verify | `apps/agent-runtime` |
+| `@earendil-works/pi-coding-agent` | 1.7.0 (upgraded) | 1.7.0 | `apps/agent-runtime` |
+| `@earendil-works/pi-ai` (coding) | 1.7.0 (upgraded) | 1.7.0 | `apps/agent-runtime` |
 | `@earendil-works/pi-durable` | 1.3.0 | 1.7.0 | `apps/agent-runtime-durable` |
 | `@earendil-works/pi-ai`, `chord` (durable) | 1.3.0 | verify | `apps/agent-runtime-durable` |
 
@@ -89,6 +89,30 @@ Recovery test matrix: runner restart before and after dispatch and before the
 receipt; an expired workspace; a wake after days; duplicate and out-of-order
 events; a cancellation race; policy revocation; a missing checkpoint; a
 conflicting branch head; a failed restore.
+
+### Phase 1 finding: Pi Durable 1.7.0 is a stop condition
+
+The coding SDK upgrade needed three changes: import TypeBox from `typebox`
+because `pi-ai` no longer re-exports it, drop the removed
+`enableInstallTelemetry` setting, and accept the disposition that `steer()`
+and `followUp()` now return. The controlled resource loader still loads no
+built-in extensions, and the existing tests prove that the session exposes
+exactly the proxy allowlist.
+
+Pi Durable 1.3.0 to 1.7.0 is not a version bump. Durable 1.5.0 removed
+`watchEvents`, `AgentEvent` and `AgentEventStream` in favour of conversation
+watches, made `SessionEnd` tagged by `kind`, and replaced the `Storage.commit`
+contract that `apps/runner/src/durable-session-store.ts` implements. Durable
+1.6.0 also says that a database written by the new Harness "is not meant to be
+opened by an older Harness". The rollback rule below therefore cannot hold.
+
+The engine stays on 1.3.0, which is still opt-in and off by default. Before
+the upgrade can start, two things are needed:
+
+- A one-way migration design that copies each lineage database before the
+  first 1.7.0 open, so that rollback means restoring the copy.
+- A conformance run of `remote-storage-conformance.test.ts` against the new
+  `Storage` contract.
 
 ## Migration and rollback
 

@@ -41,4 +41,12 @@ Every `agent_spawn` model request goes through the Model Gateway. Before sending
 - **Output** is reserved at the output cap the gateway sends upstream. The cap is lowered to what the remaining cost budget can pay for. Reasoning tokens count as output.
 - When the response ends, the gateway charges the usage the provider reported, including cache reads, cache writes, reasoning, and long-context price tiers. It never charges less than a cost the provider reports. Unused reservation is refunded. A request that fails, is cancelled, or reports no usage is charged its full reservation.
 
-A request that the remaining budget cannot cover is refused with `429 model_budget_exhausted`. All figures are gateway estimates, not a provider invoice. The exact reservation rules, surcharge, and pricing are owned by [`apps/model-gateway/src/budget.ts`](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/apps/model-gateway/src/budget.ts).
+A request that the agent's remaining lease cannot cover is refused with HTTP 429 and a code that names the exhausted bound, so you know which limit to raise:
+
+| Code | Exhausted bound | Recovery |
+| --- | --- | --- |
+| `model_input_budget_exhausted` | Cumulative `maxInputTokens`. Every turn re-sends the whole conversation, so large reads use it up quickly. | Raise `maxInputTokens` up to the profile limit, or read ranges with `grep_search` and `files_read` `offset`/`limit` instead of whole files. |
+| `model_output_budget_exhausted` | Cumulative `maxOutputTokens`. | Raise `maxOutputTokens`. |
+| `model_cost_budget_exhausted` | `maxCostMicros`. | Raise `maxCostMicros` or use a cheaper profile. |
+
+The error message carries the `requested` and `remaining` counts. A single request larger than the profile's per-request input bound is a bound, not an exhausted lease, and is refused with `413 model_bound_exceeded`. The agent ends as `LIMIT_EXCEEDED`, and its error names the code. All figures are gateway estimates, not a provider invoice. The exact reservation rules, surcharge, and pricing are owned by [`apps/model-gateway/src/budget.ts`](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/apps/model-gateway/src/budget.ts).

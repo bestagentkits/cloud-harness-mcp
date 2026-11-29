@@ -4,7 +4,7 @@ import type { DynamicGatewayRegistry } from './control.js';
 import type { Server as NetServer } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
-import { ModelRequestError, noOpBudgetHooks, reconcileBudget, reserveBudget, settleFailedRequest, type BudgetHooks, type ReconcileResult } from './budget.js';
+import { BudgetExhaustedError, ModelRequestError, noOpBudgetHooks, reconcileBudget, reserveBudget, settleFailedRequest, type BudgetHooks, type ReconcileResult } from './budget.js';
 import { startControlServer } from './control.js';
 import { LeaseRegistry } from './lease-registry.js';
 import { startUpstreamRequest, UpstreamError, type UpstreamHandle } from './upstream.js';
@@ -250,6 +250,14 @@ export function createGatewayRuntime(
         if (error instanceof ModelRequestError) {
           errorResponse(response, 400, 'invalid_model_request', error.message);
           logger.warn({ requestId, agentId, profileId, status: 400, durationMs: Date.now() - startedAt, reasonCode: 400 }, 'model request failed');
+          return;
+        }
+        if (error instanceof BudgetExhaustedError) {
+          errorResponse(response, 429, error.code, error.message);
+          logger.warn({
+            requestId, agentId, profileId, status: 429, durationMs: Date.now() - startedAt, reasonCode: 429,
+            errorCode: error.code, remaining: error.remaining, requested: error.requested
+          }, 'model request refused by lease budget');
           return;
         }
         const reason = error instanceof Error ? error.message : 'gateway request failed';
