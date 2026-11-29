@@ -7,7 +7,9 @@ import { ApiKeyStore } from './api-key-store.js';
 import { loadRunnerConfigWithReadiness } from './config.js';
 import { DashboardControlService } from './dashboard-control-service.js';
 import { GitHubApiInstallationVerifier } from './github-api-installation-verifier.js';
-import { GitHubBindingService, GitHubSetupStateStore } from './github-binding-service.js';
+import { GitHubAuthorizationStateStore, GitHubBindingService, GitHubSetupStateStore } from './github-binding-service.js';
+import { GitHubUserAuthorizationService } from './github-user-authorization-service.js';
+import { GitHubApiUserAuthorizer } from './github-user-authorizer.js';
 import { SqliteGitHubInstallationStore } from './github-installation-sqlite-store.js';
 import { MetadataStore } from './metadata-store.js';
 import { McpEventService } from './mcp-event-service.js';
@@ -30,6 +32,8 @@ import { NotificationDispatcher } from './notifications/notification-dispatcher.
 import { configureNotifications } from './notifications/notification-emitter.js';
 import { NotificationService } from './notifications/notification-service.js';
 import { NotificationStore } from './notifications/notification-store.js';
+import { OAuthClientRegistrar } from './oauth-client-registrar.js';
+import { isCloudflareAccess } from '@cloud-harness/contracts';
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? 'info' });
 const loaded = loadRunnerConfigWithReadiness();
@@ -77,8 +81,28 @@ const notifications = new NotificationService({
   resolvePrincipal: (principal) => store.resolvePrincipal(principal)
 });
 const githubInstallations = new SqliteGitHubInstallationStore(store.database);
-const githubBinding = config.githubApp
-  ? new GitHubBindingService(new GitHubSetupStateStore(store.database), githubInstallations, new GitHubApiInstallationVerifier(config.githubApp))
+const githubApp = config.githubApp;
+const userAuthorizer = githubApp?.clientId && githubApp.clientSecret
+  ? new GitHubApiUserAuthorizer({ appId: githubApp.appId, clientId: githubApp.clientId, clientSecret: githubApp.clientSecret })
+  : undefined;
+// A user token is stored encrypted, so the `user` purpose needs the secret keyring; `bind` does not.
+const userAuthorizations = userAuthorizer && metadata.secretReadiness().ready
+  ? new GitHubUserAuthorizationService(metadata.githubUserAuthorizations, userAuthorizer)
+  : undefined;
+const githubBinding = githubApp
+  ? new GitHubBindingService(
+    new GitHubSetupStateStore(store.database),
+    githubInstallations,
+    new GitHubApiInstallationVerifier(githubApp),
+    Date.now,
+    userAuthorizer
+      ? {
+        states: new GitHubAuthorizationStateStore(store.database),
+        authorizer: userAuthorizer,
+        ...(userAuthorizations ? { userAuthorizations } : {})
+      }
+      : undefined
+  )
   : undefined;
 const artifacts = new ArtifactStore(store.database, {
   root: config.artifactRoot, maxArtifactBytes: config.maxArtifactBytes,
@@ -86,7 +110,7 @@ const artifacts = new ArtifactStore(store.database, {
   defaultRetentionMs: config.artifactRetentionSeconds * 1_000,
   maxRetentionMs: 2_592_000_000
 });
-const gatewayControl = config.agents ? new DockerAgentGatewayControl() : undefined;
+const gatewayControl = config.agents ? new DockerAgentGatewayControl(config.agentGatewayContainer) : undefined;
 const modelProfiles = keyring ? new ModelProfileStateRepository(store.database, keyring) : undefined;
 const service = new WorkspaceService(config, store, metadata, githubInstallations, githubBinding, artifacts, { modelProfiles, ...(gatewayControl !== undefined ? { gateway: gatewayControl } : {}) });
 const decisionPlane = createRunnerDecisionPlane({
@@ -104,10 +128,16 @@ controls.useDiagnosticLog((record) => logger.warn(record, 'skill library operati
 // A job row outlives the process that wrote it, so startup is where an import interrupted by a restart is
 // turned into a terminal state rather than left as a spinner that never ends.
 controls.reconcileInterruptedImports();
+const oauthProvider = config.cloudflareAccessOAuth ? new CloudflareAccessOAuthProvider(config.cloudflareAccessOAuth) : undefined;
 const oauthGrantSettings = new OAuthGrantSettingsService(
   store,
-  config.cloudflareAccessOAuth ? new CloudflareAccessOAuthProvider(config.cloudflareAccessOAuth) : undefined,
+  oauthProvider,
   (ownerId, action, details) => metadata.recordAudit(ownerId, action, 'instance', 'oauth_grant_settings', 1, details)
+);
+const oauthClients = new OAuthClientRegistrar(
+  isCloudflareAccess(config.authMode) ? config.accessIssuer : undefined,
+  oauthProvider ? async () => (await oauthProvider.read()).redirectUris : undefined,
+  (ownerId, action, details) => metadata.recordAudit(ownerId, action, 'instance', 'oauth_client', 1, details)
 );
 for (const failure of await service.start()) {
   logger.warn(failure, 'workspace executor reconciliation failed during startup');
@@ -212,6 +242,7 @@ void oauthGrantSettings.reconcileDefault().then(
 );
 const server = createServer(createRunnerApp(config, service, controls, apiKeys, {
   settings: oauthGrantSettings,
+  clients: oauthClients,
   resolvePrincipal: (principal) => store.resolvePrincipal(principal)
 }, events, automations, agentPolicies, notifications));
 // Turned off, the loop sends nothing but keeps applying retention to stored notifications.

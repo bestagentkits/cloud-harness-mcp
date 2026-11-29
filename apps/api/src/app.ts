@@ -2,7 +2,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import type { FetchLike } from '@modelcontextprotocol/client';
-import { WorkspaceIdSchema, type ApiConfig } from '@cloud-harness/contracts';
+import { WorkspaceIdSchema, hasOperatorDashboard, isCloudflareAccess, type ApiConfig } from '@cloud-harness/contracts';
 import {
   accessAssertionAuth, agentkitBearerAuth, agentkitProtectedResourceMetadata, apiKeyGatewayAuth, bearerAuth, isAgentkitRequest,
   type AgentkitVerifierOverrides, type AuthenticatedRequest, type VerifierOverrides
@@ -13,6 +13,7 @@ import { createDashboardRouter } from './dashboard-router.js';
 import { bindWorkspace, createCloudHarnessServerFactory, createWorkspaceBoundServerFactory } from './mcp-server.js';
 import { createMcpGateway } from './mcp-gateway/index.js';
 import type { McpGatewayService } from './mcp-gateway/service.js';
+import { createProtectedResourceMetadataRouter } from './protected-resource-metadata.js';
 import { preAuthRequestLimits, principalRequestLimits, requestSecurity } from './request-security.js';
 import { RunnerClient } from './runner-client.js';
 import { EventDeliveryWorker } from './events/event-delivery-worker.js';
@@ -73,13 +74,17 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
   });
   const verifierOverrides = overrides.accessVerifier ?? {};
   const instanceAuth = bearerAuth(config, verifierOverrides);
-  const agentkitAuth = agentkitBearerAuth(config, overrides.agentkitVerifier ?? {});
   // Requests addressed to the agentkit.best resource host use only the agentkit.best lane; every
   // other host keeps the instance's own lane, so enabling it never changes existing sign-in.
+  const agentkitAuth = agentkitBearerAuth(config, overrides.agentkitVerifier ?? {});
   const mcpAuth = (request: AuthenticatedRequest, response: Response, next: NextFunction): void => {
     if (isAgentkitRequest(config, request)) void agentkitAuth(request, response, next);
     else void instanceAuth(request, response, next);
   };
+  // The instance's own protected-resource metadata (RFC 9728) is published only for OIDC resource
+  // servers, so bearer-mode deployments keep answering 404 at the well-known path.
+  const resourceMetadata = createProtectedResourceMetadataRouter(config);
+  if (resourceMetadata) app.use(resourceMetadata);
   if (config.agentkitAuthEnabled) {
     const metadata = [requestSecurity(config), preAuthRequestLimits(), agentkitProtectedResourceMetadata(config)];
     app.get('/.well-known/oauth-protected-resource', ...metadata);
@@ -130,7 +135,7 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
     }
     await gatewayNodeHandler(request, response, request.body);
   });
-  if (config.authMode === 'cloudflare-access' && config.apiKeyAuthEnabled) {
+  if (isCloudflareAccess(config.authMode) && config.apiKeyAuthEnabled) {
     app.use(
       '/mcp-api-key',
       requestSecurity(config),
@@ -161,7 +166,9 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
   // Public, unauthenticated webhook ingress: the runner verifies each delivery's HMAC signature.
   // It is mounted only when automations are enabled, so the path does not exist otherwise.
   if (config.automationsEnabled) app.use(createAutomationWebhookIngress(config, runnerClient));
-  if (config.authMode === 'cloudflare-access') {
+  // The Dashboard authenticates browser sessions through Cloudflare Access; owner-bearer and oidc
+  // deployments serve no Dashboard, so `/dashboard` stays unmounted and answers 404.
+  if (hasOperatorDashboard(config.authMode)) {
     // Authentication and broad pre-auth DoS protection cover the whole Dashboard,
     // while the tighter per-principal budget is reserved for BFF/API operations.
     // Static shell/assets are browser transport overhead and must not consume the

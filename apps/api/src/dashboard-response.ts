@@ -1,11 +1,25 @@
 import type { Response } from 'express';
-import type { RunnerResponse } from '@cloud-harness/contracts';
+import { OAuthClientRegistrationResultSchema, OAuthGrantSettingsViewSchema, type RunnerResponse } from '@cloud-harness/contracts';
+import type { z } from 'zod';
+
+/**
+ * Operations whose answer reaches the browser only when it matches a strict schema: the inbound
+ * OAuth settings view, and the one-time OAuth client registration (which carries a client secret).
+ */
+const strictOperations: Record<string, { schema: z.ZodType; unexpected: string }> = {
+  oauth_settings_get: { schema: OAuthGrantSettingsViewSchema, unexpected: 'OAuth session settings returned an unexpected answer, so nothing is shown. Reload to try again.' },
+  oauth_settings_update: { schema: OAuthGrantSettingsViewSchema, unexpected: 'OAuth session settings returned an unexpected answer, so nothing is shown. Reload to try again.' },
+  oauth_redirect_uris_update: { schema: OAuthGrantSettingsViewSchema, unexpected: 'OAuth session settings returned an unexpected answer, so nothing is shown. Reload to try again.' },
+  oauth_client_register: { schema: OAuthClientRegistrationResultSchema, unexpected: 'The client registration returned an unexpected answer, so no credentials are shown. Try again.' }
+};
 
 const statuses: Record<string, number> = {
   AUTHENTICATION_FAILED: 401, FORBIDDEN: 404, INVALID_INPUT: 400, NOT_FOUND: 404,
   CONFLICT: 409, STALE_GENERATION: 409, EXPIRED: 410, LIMIT_EXCEEDED: 429, TIMEOUT: 504,
   CANCELLED: 409, UNAVAILABLE: 503, DEPENDENCY_EGRESS_UNAVAILABLE: 503, INTERNAL_ERROR: 500,
-  PRIVILEGE_APPROVAL_REQUIRED: 428
+  PRIVILEGE_APPROVAL_REQUIRED: 428,
+  // The principal's own GitHub connection is revoked: a 403 the dashboard shows as an action to take.
+  GITHUB_USER_AUTHORIZATION_REQUIRED: 403
 };
 
 /**
@@ -31,6 +45,7 @@ const messages: Record<string, string> = {
   UNAVAILABLE: 'The workspace service is temporarily unavailable.',
   DEPENDENCY_EGRESS_UNAVAILABLE: 'Dependency-access network egress is unavailable.',
   PRIVILEGE_APPROVAL_REQUIRED: 'This action needs your approval before it runs.',
+  GITHUB_USER_AUTHORIZATION_REQUIRED: 'Your GitHub user authorization is required. Reconnect it in Integrations → GitHub → GitHub user.',
   INTERNAL_ERROR: 'The workspace service could not complete the request.'
 };
 
@@ -268,7 +283,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'toolkits_list',
   'toolkits_preview',
   'settings_get', 'settings_update', 'settings_network_check',
-  'oauth_settings_get', 'oauth_settings_update',
+  'oauth_settings_get', 'oauth_settings_update', 'oauth_redirect_uris_update', 'oauth_client_register',
   'files_list',
   'files_read',
   'files_write',
@@ -284,7 +299,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'global_secret_list', 'global_secret_create', 'global_secret_rotate', 'global_secret_update', 'global_secret_delete', 'global_secret_bulk_apply',
   'audit_list',
   'artifact_list', 'artifact_snapshot', 'artifact_read', 'artifact_restore', 'artifact_delete',
-  'github_status', 'github_setup_begin', 'github_setup_complete', 'github_reconcile', 'github_disconnect',
+  'github_status', 'github_setup_begin', 'github_authorize_begin', 'github_setup_complete', 'github_reconcile', 'github_disconnect', 'github_user_disconnect',
   'privilege_grant_list', 'privilege_grant_approve', 'privilege_grant_reject',
   'package_overview', 'package_plan_list', 'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',
   'model_credential_list', 'model_credential_create', 'model_credential_rotate', 'model_credential_delete',
@@ -463,6 +478,11 @@ const list = (data: Record<string, unknown>, key: string, keys: readonly string[
 });
 
 const installationKeys = ['appId', 'installationId', 'accountId', 'accountLogin', 'status', 'generation', 'createdAt', 'updatedAt', 'checkedAt'] as const;
+/**
+ * The principal's own GitHub user authorization, as status only. This allowlist is the boundary a
+ * token, ciphertext, or generation would have to cross, and none of them is on it.
+ */
+const githubUserAuthorizationKeys = ['status', 'login', 'githubUserId', 'refreshExpiresAt', 'reasonCode'] as const;
 function githubStatus(data: Record<string, unknown>): Record<string, unknown> {
   const installations = Array.isArray(data.installations)
     ? data.installations.map((item) => pick(item, installationKeys))
@@ -470,8 +490,12 @@ function githubStatus(data: Record<string, unknown>): Record<string, unknown> {
   const installation = installations[0] ?? (data.installation && typeof data.installation === 'object' ? pick(data.installation, installationKeys) : null);
   return {
     configured: data.configured === true,
+    userAuthorizationConfigured: data.userAuthorizationConfigured === true,
     installation,
     installations,
+    userAuthorization: data.userAuthorization && typeof data.userAuthorization === 'object'
+      ? pick(data.userAuthorization, githubUserAuthorizationKeys)
+      : null,
     ...list(data, 'repositories', ['installationId', 'owner', 'repository', 'contents', 'status', 'generation', 'createdAt', 'updatedAt', 'checkedAt'])
   };
 }
@@ -614,7 +638,8 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
   if (operation === 'artifact_read') return pick(data, ['artifactId', 'logicalName', 'offset', 'bytesReturned', 'totalBytes', 'sha256', 'eof', 'content']);
   if (operation === 'artifact_restore') return pick(data, ['artifactId', 'workspaceId', 'path', 'sizeBytes', 'sha256']);
   if (operation === 'github_setup_begin') return pick(data, ['url', 'state', 'expiresAt']);
-  if (['github_status', 'github_setup_complete', 'github_reconcile', 'github_disconnect'].includes(operation)) return githubStatus(data);
+  if (operation === 'github_authorize_begin') return pick(data, ['url', 'expiresAt']);
+  if (['github_status', 'github_setup_complete', 'github_reconcile', 'github_disconnect', 'github_user_disconnect'].includes(operation)) return githubStatus(data);
   if (operation === 'privilege_grant_list') return list(data, 'grants', privilegeGrantKeys);
   if (operation === 'privilege_grant_approve' || operation === 'privilege_grant_reject') return { grant: pick(data.grant, privilegeGrantKeys) };
   if (operation === 'package_overview') return packageOverview(data);
@@ -742,7 +767,7 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
 const descriptiveOperations = new Set<string>([
   // The runner composes plain-language, credential-free provider messages for these
   // (missing permission, concurrent edit, unconfirmed read-back).
-  'oauth_settings_get', 'oauth_settings_update',
+  'oauth_settings_get', 'oauth_settings_update', 'oauth_redirect_uris_update', 'oauth_client_register',
   'secret_create', 'secret_rotate', 'secret_update', 'secret_delete', 'secret_bulk_apply',
   'global_secret_create', 'global_secret_rotate', 'global_secret_update', 'global_secret_delete', 'global_secret_bulk_apply',
   'project_create', 'project_update', 'project_delete',
@@ -768,10 +793,20 @@ const descriptiveOperations = new Set<string>([
   'model_spend_policy_set', 'model_spend_policy_delete',
   // Package decisions answer with the store's plain refusal (digest mismatch, expired, rollback target gone,
   // stale generation, apply in flight).
-  'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove'
+  'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',
+  // A refused GitHub binding names its remedy (sign in as the account or organization owner, start
+  // again) in runner-composed text that carries no token, code, or state. UNAVAILABLE keeps the
+  // static wording below because provider failures may embed raw detail.
+  'github_authorize_begin', 'github_setup_complete'
 ]);
 
 const githubUnavailable = 'GitHub authorization is unavailable. Check the GitHub App credentials in the runner configuration, then retry.';
+const githubUserAuthorizationNotConfigured = 'GitHub user authorization is not configured. Check GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET (and SECRET_KEYRING, which stores a connected GitHub user\'s token) in the runner configuration, and that the GitHub App Callback URL is this dashboard\'s /dashboard/integrations/github page.';
+const githubUserAuthorizationRetry = 'GitHub could not complete the authorization right now. Retry in a moment.';
+/** Operations that run the GitHub user authorization; their UNAVAILABLE wording depends on `retryable`. */
+const githubUserAuthorizationOperations = new Set<string>(['github_authorize_begin', 'github_setup_complete']);
+/** The OAuth return consumed its state before calling GitHub, so the same code cannot be retried. */
+const githubAuthorizationRestart = 'GitHub could not complete the authorization right now. Start the connection again.';
 const packagesDisabled = 'Managed packages are off. Operators enable them with PACKAGES_ENABLED=true.';
 
 /** Gateway operations need gateway wording; the shared table is workspace-oriented. */
@@ -782,8 +817,10 @@ const operationMessages: Partial<Record<DashboardResponseOperation, Record<strin
   // raw provider/TypeError detail.
   github_status: { UNAVAILABLE: githubUnavailable },
   github_setup_begin: { UNAVAILABLE: githubUnavailable },
+  github_authorize_begin: {
+    INVALID_INPUT: 'The GitHub App connection could not be started. Start the connection again.'
+  },
   github_setup_complete: {
-    UNAVAILABLE: githubUnavailable,
     INVALID_INPUT: 'The GitHub App connection could not be completed. Start the connection again.',
     NOT_FOUND: 'GitHub installation not found.'
   },
@@ -792,6 +829,7 @@ const operationMessages: Partial<Record<DashboardResponseOperation, Record<strin
     NOT_FOUND: 'GitHub installation not found.'
   },
   github_disconnect: { NOT_FOUND: 'GitHub installation not found.' },
+  github_user_disconnect: { UNAVAILABLE: 'The GitHub user connection is unavailable. Check the GitHub App credentials and SECRET_KEYRING in the runner configuration, then retry.' },
   // The runner answers FORBIDDEN both for a missing workspace and for a grant that is no longer
   // approved (expired, rejected or already used), so the wording names both and the way forward.
   skills_run: {
@@ -1095,7 +1133,13 @@ export function buildActivityProjection(input: { events?: Record<string, unknown
 export function sendRunnerResponse(response: Response, operation: DashboardResponseOperation, result: RunnerResponse): void {
   if (!result.ok) {
     const code = result.error?.code ?? 'INTERNAL_ERROR';
-    const perOperation = operationMessages[operation]?.[code];
+    const perOperation = githubUserAuthorizationOperations.has(operation) && code === 'UNAVAILABLE'
+      ? (!result.error?.retryable
+        ? githubUserAuthorizationNotConfigured
+        : operation === 'github_setup_complete' ? githubAuthorizationRestart : githubUserAuthorizationRetry)
+      : operation === 'github_setup_complete' && code === 'TIMEOUT'
+        ? githubAuthorizationRestart
+        : operationMessages[operation]?.[code];
     // `LIMIT_EXCEEDED` is raised only by our own admission, quota, and reserve
     // checks, and its message carries the active count, the configured limit, and
     // the remedy. Every other code keeps the shared table so raw runner, Docker, and
@@ -1107,12 +1151,29 @@ export function sendRunnerResponse(response: Response, operation: DashboardRespo
     // can approve it and retry with it. Only the grant id and its expiry leave the BFF: the id is a
     // single-use reference that is useless until the owner approves it, and it is never persisted.
     const grantRequest = code === 'PRIVILEGE_APPROVAL_REQUIRED' ? pick(result.error?.grantRequest, ['grantId', 'expiresAt']) : undefined;
+    const failure = { error: code.toLowerCase(), message, ...(grantRequest?.grantId ? { grantRequest } : {}) };
     if (reportedFailures[operation]?.has(code)) {
+      // A reported failure ran as asked, so it answers 422 with the same bounded projection a
+      // successful run returns instead of a 500 that hides why it failed.
       const data = result.data && typeof result.data === 'object' ? { data: mapDashboardData(operation, result.data) } : {};
-      response.status(422).json({ error: code.toLowerCase(), message, ...data, truncated: result.truncated });
+      response.status(422).json({ ...failure, ...data, truncated: result.truncated });
       return;
     }
-    response.status(statuses[code] ?? 500).json({ error: code.toLowerCase(), message, ...(grantRequest?.grantId ? { grantRequest } : {}) });
+    // A refused GitHub state or proof is a 403 the dashboard reads as "start again"; the shared table hides FORBIDDEN as 404.
+    const status = code === 'FORBIDDEN' && githubUserAuthorizationOperations.has(operation) ? 403 : (statuses[code] ?? 500);
+    response.status(status).json(failure);
+    return;
+  }
+  const strict = strictOperations[operation];
+  if (strict) {
+    const parsed = strict.schema.safeParse(result.data);
+    if (!parsed.success) {
+      response.status(502).json({ error: 'unavailable', message: strict.unexpected });
+      return;
+    }
+    response.json({ data: parsed.data, truncated: result.truncated });
+    return;
+  }
     return;
   }
   response.json({ data: mapDashboardData(operation, result.data), truncated: result.truncated, ...(result.cursor ? { cursor: result.cursor } : {}) });

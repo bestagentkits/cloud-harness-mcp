@@ -19,9 +19,14 @@ docker compose --profile images build executor-image
 ### 2. `repository clone failed: unauthorized`
 **Cause:** Attempting to clone a private repository without a valid GitHub App installation.
 **Fix:**
-1. Open the Operator Dashboard → **GitHub**.
-2. Click **Install GitHub App** and authorize the target repository.
+1. Open the Operator Dashboard → **Integrations → GitHub**.
+2. Click **Connect GitHub App**, install it (or save **Configure** if it is already installed), and authorize with GitHub as the account owner or an organization owner.
 3. Ensure the repository URL matches the format `https://github.com/owner/repo.git`.
+4. If the dashboard still shows "No GitHub App installation is bound to this identity" after you finish on GitHub, GitHub did not send you back. Set the App's **Setup URL**, **Callback URL**, and **Redirect on update** as described in the [GitHub App guide](/dashboard/github#troubleshooting), then connect again. If the dashboard refuses the connection, its message names whom to sign in to GitHub as.
+5. If the error reads `repository clone failed (credential: ...): remote: Write access to repository not granted.` (a GitHub 403), the credential named in parentheses was refused. The value is `github-app`, `github-user`, `principal-global-secret`, `runner-environment`, or `none`; the token is never printed. When that credential is a fallback token (not a GitHub App token or your own `github-user` token, whose refusal is final) and you have a GitHub App installation on the repository owner, the runner reconciles it and retries once with an App token, and adds `GitHub App token unavailable: ...` to the error if the mint failed. Otherwise check the token:
+   - `GH_TOKEN` takes priority over `GITHUB_TOKEN`; a wrong `GH_TOKEN` hides a correct `GITHUB_TOKEN`.
+   - A fine-grained personal access token covers a single resource owner (your account or one organization) and is refused for repositories of any other owner.
+   - A token for an organization that requires approval of fine-grained tokens returns this 403 until an owner approves it.
 
 ---
 
@@ -44,12 +49,16 @@ If the workspace `error` starts `executor reconciliation failed during startup:`
 ### 5. OAuth DCR Error (`redirect_uri is not allowed by the account configuration`)
 **Cause:** Cloudflare Access Managed OAuth rejected Dynamic Client Registration because the client's callback URL was not allowlisted.
 **Fix:**
-1. Log into [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) → **Access controls** → **Applications**.
-2. Edit the application for your MCP hostname → **Advanced settings** → **Managed OAuth**.
-3. Add the required callback URLs to **Allowed redirect URIs**:
+1. With the Cloudflare API integration in read-write mode, open **Dashboard → [Settings](/dashboard/settings#allowed-redirect-uris) → MCP OAuth sessions → Allowed redirect URIs**, tick the client under **Known clients**, and click **Save redirect URIs**. Otherwise, continue in Cloudflare Zero Trust:
+2. Log into [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) → **Access controls** → **Applications**.
+3. Edit the application for your MCP hostname → **Advanced settings** → **Managed OAuth**.
+4. Add the required callback URLs to **Allowed redirect URIs**:
    - **Claude Desktop:** `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback`
    - **Codex App / Native Clients:** Pin `mcp_oauth_callback_port = 3118` in `~/.codex/config.toml` and add `http://127.0.0.1:3118/callback/*`, `http://127.0.0.1:3118/*`, `http://localhost:3118/callback/*`, and `http://localhost:3118/*`.
    - **ChatGPT Web:** `https://chatgpt.com/connector/oauth/*`, `https://chatgpt.com/connector_platform_oauth_redirect`, and `https://chatgpt.com/api/aip/p/oauth/callback`.
+   - **Gemini web app:** `https://oauth-redirect.googleusercontent.com/r/*`.
+
+**Gemini still reports that automatic registration failed**, or says you must link the account after you sign in: create a client in **Dashboard → [Settings](/dashboard/settings#connect-gemini) → Connect Gemini** with Gemini's exact redirect URI, and paste its ID and secret into Gemini. A client registered by hand must use `client_secret_post`. See [Gemini web app](/ai-tools/gemini#_3-if-gemini-asks-for-a-client-id-and-secret).
 
 ---
 
@@ -141,6 +150,16 @@ A `403` from the helper is never retried, because the operation may already have
 - `GITHUB_AUTO_MERGE_UNAVAILABLE`: the repository does not allow auto-merge, or the PR is already mergeable (merge it directly).
 - A successful `pr_merge` or `pr_auto_merge_enable` result that carries a `warning`: the request went through, but the harness could not fully read the pull request state afterwards. Do not retry it; read `pr_view` to get the merge commit or auto-merge state.
 
+### 11b. `GITHUB_USER_AUTHORIZATION_REQUIRED`, or a SAML single sign-on 403 for a member
+**Cause:** In `cloudflare-access` and `oidc` modes a member can connect their own GitHub user (Dashboard → **Integrations → GitHub → GitHub user**). `GITHUB_USER_AUTHORIZATION_REQUIRED` (not retryable, HTTP 403 in the dashboard) means GitHub no longer accepts that saved authorization: you revoked the App on GitHub, the refresh token expired, or the runner crashed while GitHub was rotating the refresh token and the new one was never saved. No secret or App token is tried instead, even if a `GH_TOKEN` secret exists. A SAML refusal is a different, per-organization state: `GITHUB_PERMISSION_MISSING` naming `https://github.com/orgs/<org>/sso`, which revokes nothing.
+**Fix:**
+1. `GITHUB_USER_AUTHORIZATION_REQUIRED`: open the **GitHub user** card and click **Reconnect**. A refresh token lost to a crash is not recoverable and is fixed the same way. **Disconnect** instead returns you to the fallback secret lane.
+2. SAML single sign-on: open the organization's SSO page from the error, start a session, and retry. If GitHub still refuses, revoke the App at [github.com/settings/applications](https://github.com/settings/applications) and connect again.
+3. `REPOSITORY_OPERATION_NOT_AUTHORIZED` ("No GitHub credential applies to …") for a connected member: the repository owner has no installation of the App that your GitHub user can reach. Ask an owner of that account to install it.
+4. A non-retryable `UNAVAILABLE` naming `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` and `SECRET_KEYRING`: your authorization is `connected`, but the runner lost its OAuth client credentials or keyring, so GitHub access fails closed (no secret is used) and Disconnect is unavailable. Ask the operator to restore that configuration; nothing needs reconnecting afterwards.
+5. "Start the connection again" after a Disconnect: a Disconnect that lands while you are authorizing discards that authorization and revokes its token at GitHub. Click **Connect as GitHub user** again. A failed anonymous clone for an owner with no reachable installation is not retried with an App token.
+Details: [Connect your GitHub user](/dashboard/github#connect-your-github-user).
+
 ### 12. `LIMIT_EXCEEDED: active workspace limit reached` on `workspace_open`
 **Cause:** The principal already holds `MAX_ACTIVE_WORKSPACES_PER_OWNER` counted workspaces (`CREATING`, `ACTIVE`, `NETWORK_QUARANTINED`). A record in `REAPING` is in flight to teardown and holds no slot. Multiple concurrent workspaces are supported by design, so this is a quota rather than a harness limitation.
 **Fix:**
@@ -185,7 +204,8 @@ Lowering the limit never reaps an existing workspace; it only blocks new admissi
 **Cause:** `workspace_open` clones a single commit by default, so a fresh workspace's history is one commit deep until deepened. Separately, MCP client approval prompts key off tool-level annotations: `github_action` is annotated destructive as a whole tool because it also performs mutations, so a client can prompt even for a read action like `pr_list` since there is no per-action server approval gate.
 **Fix:**
 1. For history depth, pass `fetchDepth` (0 for full history, or a commit count) or `shallowSince` (an ISO date/datetime) to `workspace_open`, or call `git_fetch` afterward with `depth`, `unshallow`, or `shallowSince`.
-2. For GitHub reads, call the dedicated `github_read` tool (`pr_list`, `pr_view`, `pr_review_threads`, `pr_reviews`, `issue_list`, `issue_view`, `commit_list`, `compare`, `release_list`, `tag_list`, `ref_get`, `commit_status_get`, `check_runs_list`, `workflow_runs_list`, `workflow_run_view`) instead of `github_action`. It is annotated read-only/idempotent/non-destructive, so compliant clients do not prompt per call. `github_action` still accepts the same read actions for compatibility.
+2. For GitHub reads, call the dedicated `github_read` tool (`pr_list`, `pr_view`, `pr_diff`, `pr_review_threads`, `pr_reviews`, `issue_list`, `issue_view`, `commit_list`, `compare`, `file_read`, `release_list`, `tag_list`, `ref_get`, `commit_status_get`, `check_runs_list`, `workflow_runs_list`, `workflow_run_view`) instead of `github_action`. It is annotated read-only/idempotent/non-destructive, so a client can group it or let you allow it once; how often a client prompts is the client's setting. `github_action` still accepts the older read actions for compatibility.
+3. To review a pull request, read its patches with `github_read` `pr_diff` and the surrounding code with `file_read` at the returned `headSha`, instead of `git_fetch`, `git_checkout`, and `exec_run`, which are not read-only and can prompt on every call.
 
 ### 18. A skill is missing from `skills/list`, or `skills/get` returns `-32602`
 **Cause:** The [Skills over MCP](/agent-toolkits#skills-over-mcp-native-client-skills) extension serves `built-in` skills and your own enabled library skills, adds one workspace's `workspace` and `repository` skills only on that workspace's `/mcp/workspaces/<workspaceId>` endpoint, and omits any skill it cannot serve whole and verified.
@@ -275,7 +295,7 @@ If an agent started but followed the wrong files, read the `repository_context` 
 | Error | Meaning and fix |
 | :--- | :--- |
 | `FORBIDDEN`, "disabled on this instance" | Managed packages are off. Operators enable them with `PACKAGES_ENABLED=true` (see the [environment variables reference](/reference/environment-variables)). |
-| `FORBIDDEN`, "has no Dashboard in owner-bearer mode" | `PACKAGES_APPROVAL_MODE=required` needs a Dashboard approver, and owner-bearer deployments have none. Operators either run with Cloudflare Access or set `PACKAGES_APPROVAL_MODE=none` deliberately. |
+| `FORBIDDEN`, "has no Dashboard in owner-bearer mode" (or `oidc` mode) | `PACKAGES_APPROVAL_MODE=required` needs a Dashboard approver, and owner-bearer and oidc deployments have none. Operators either run with Cloudflare Access or set `PACKAGES_APPROVAL_MODE=none` deliberately. |
 | `PACKAGE_APPROVAL_REQUIRED` | The plan is waiting for approval. Approve it on the Dashboard **Packages** page, then call `packages_apply` again with the same `planId` and `planDigest`. |
 | `NOT_SUPPORTED` | `apt` and other system packages are not managed packages. Bake them into an executor image variant instead. |
 | `UNAVAILABLE` naming a registry host | The provisioning proxy refused that host. Operators add it to `PACKAGES_PROXY_HOSTS` in the provisioning-proxy environment and restart the proxy. |
@@ -487,6 +507,8 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 1. Start a new agent without `continueFrom`, and give it a summary of the earlier work.
 2. Close workspaces whose agent sessions are no longer needed to free budget, or, if long durable chains are expected, ask the operator to raise the cap within its documented bounds.
 
+**After the durable engine is turned off:** `agent_spawn` with `continueFrom` of a default (`pi-coding`) agent can be refused with `LIMIT_EXCEEDED` (`persisted agent sessions would exceed the workspace session byte budget`). Durable session stores left in your workspaces still count toward the session byte budgets until their workspace closes or retention purges them. The durable lineage cap does not apply here, so raising it does not help. Either ask the operator to raise the session budgets, or close the workspace and brief a new agent in a new one; closing deletes the workspace's stored sessions, including the one you meant to continue.
+
 ---
 
 ### 39. An agent reports `EFFECT_UNKNOWN` for a write, delete, or move
@@ -525,3 +547,12 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 1. Wait at least `Retry-After` before the next call instead of retrying in a tight loop.
 2. Batch reads (for example `files_write_batch`, or one `github_read` list with a larger `limit`) and avoid running many tool calls in parallel from one client.
 3. If it persists while the client is idle, look for a stuck or duplicated client using the same credential, or for a flood of unauthenticated requests against the shared budget.
+
+### 43. `agent_result` returns `NOT_SUPPORTED`, or reports `UNVERIFIED` or `UNKNOWN_EFFECTS`
+**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
+
+**Fix:**
+1. Without the flag, read the agent with `agent_status`, or ask the operator to set `AGENT_AUTONOMY_ENABLED=true` and restart the runner; see [Environment Variables](/reference/environment-variables).
+2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it.
+3. `RAISE_BUDGET` appears only when the agent's own budget ended the run; for provider throttling or a per-request bound the next action is `INSPECT_LOGS`.
+4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 39.

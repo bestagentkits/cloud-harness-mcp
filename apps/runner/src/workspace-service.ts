@@ -38,9 +38,13 @@ import {
   applyGuidanceActivity,
   normalizedRepositoryUrlKey,
   buildRepositoryGuidanceSnapshot,
+  hasOperatorDashboard,
+  isMultiPrincipal,
   repositoryGuidanceSummary,
   sanitizeAndAttributeProvenance,
   toolkitSelectionIdentity,
+  type GitHubCredentialSource,
+  type GitHubUserAuthorizationStatus,
   type GuidanceProfile,
   type RepositoryGuidanceSnapshot,
   type AgentProxyOperation,
@@ -60,15 +64,29 @@ import {
   isAgentTraceOperation
 } from '@cloud-harness/contracts';
 import { inspectContainer, removeContainer, runDocker, terminateContainerProcessGroup } from './docker-engine.js';
-import { EXECUTOR_HARDENING_ARGS, EXECUTOR_RESOURCE_CEILINGS, managedPathEnvArgs, reapStaleToolboxContainers, runToolboxCommand, toolboxContainerName, withManagedBins, type ToolboxRunResult } from './toolbox-runner.js';
+import { EXECUTOR_HARDENING_ARGS, EXECUTOR_RESOURCE_CEILINGS, TOOLBOX_STALE_AFTER_MS, managedPathEnvArgs, reapStaleToolboxContainers, runToolboxCommand, toolboxContainerName, withManagedBins, type ToolboxRunResult } from './toolbox-runner.js';
 import { DEFAULT_NPM_REGISTRY, PackageBuilder } from './package-builder.js';
 import { PACKAGE_OPERATIONS, PackageService, databaseWorkspaceDirectory, type PackageOperation } from './package-service.js';
 import { PackageStore } from './package-store.js';
 import { readVerifiedWorkspaceFile } from './bounded-workspace-file-reader.js';
 import { mintPrincipalRepositoryScopedToken, mintPrincipalRepositoryToken, mintRepositoryToken, requiredGitHubPermissions, type GitHubPermissionScope } from './github-app-broker.js';
+import {
+  FILE_READ_MAX_BYTES,
+  GITHUB_READ_DOWNLOAD_CAP_MARKER,
+  GITHUB_READ_HELPER_OUTPUT_MAX_BYTES,
+  GITHUB_READ_RESPONSE_MAX_BYTES,
+  PULL_REQUEST_DIFF_PAGE_SIZES,
+  decodeFileReadCursor,
+  decodePullRequestDiffCursor,
+  githubReadCursorScope,
+  parseGitHubReadHelperOutput,
+  pullRequestDiffPage,
+  shapeFileReadPage,
+  shapePullRequestDiffPage
+} from './github-pull-request-diff-and-file-pages.js';
 import type { GitHubBindingService } from './github-binding-service.js';
 import { ArtifactStoreError, type ArtifactMetadata, type ArtifactStore } from './artifact-store.js';
-import type { GitHubInstallationRecord, GitHubInstallationStore } from './github-installation-store.js';
+import { CONTENTS_PERMISSION_MISSING_REASON, type GitHubInstallationRecord, type GitHubInstallationStore } from './github-installation-store.js';
 import type { MetadataStore } from './metadata-store.js';
 import { OperationManager, type TrackedOperation } from './operation-manager.js';
 import { validateRepositoryUrl } from './repository-policy.js';
@@ -101,6 +119,12 @@ import type { EncryptedSecret } from './secret-keyring.js';
 import { opaqueId } from './metadata-records.js';
 import { classifyGitHubFailure } from './github-error-classifier.js';
 import { GitHubRepositoryCreator } from './github-repository-creator.js';
+import type { GitHubUserAuthorizationService, GitHubUserLane } from './github-user-authorization-service.js';
+import { readGitHubUserAuthorization, type GitHubUserAuthorizationRecord } from './github-user-authorization-store.js';
+import {
+  githubSamlRefusal, githubUserAuthorizationRequired, githubUserAuthorizationUnavailable, githubUserOwnerNotReachable,
+  githubUserPermissionRefusal, isGitHubCredentialRejection, isGitHubSamlRefusal, redactCredentials
+} from './github-user-lane.js';
 import { FailureIntelligence } from './decision-plane/failure-intelligence.js';
 import type { DecisionPlane } from './decision-plane/decision-plane.js';
 import {
@@ -114,8 +138,28 @@ import { AgentTraceRecorder, type AgentActionTraceSink, type AgentApprovalTraceS
 import type { CodingActionBroker } from './agent-governance/action-broker.js';
 import { LockfileInstallExecutor, type InstallResult } from './agent-governance/install-executor.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
-import { DurableSessionStore } from './durable-session-store.js';
+import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
 import { computeFullTreeDigest, computeFullTreeDigestAsync } from './adapters/mattpocock-adapter.js';
+
+/** What credential resolution decided; see `resolveRepositoryCredential`. */
+interface RepositoryCredentialDecision {
+  credential?: RepositoryCredential;
+  /** The user token lane found nothing that applies to the owner, so no credential is used and none is tried later. */
+  ownerUnreachable?: boolean;
+  /** The GitHub App mint failure that no other credential covered. */
+  mintError?: unknown;
+}
+
+/** Where a repository Git credential came from; reported in clone failures, never the token itself. */
+type RepositoryCredentialSource = Exclude<GitHubCredentialSource, 'none'>;
+interface RepositoryCredential {
+  token: string;
+  source: RepositoryCredentialSource;
+  /** Set when a GitHub App mint failed and the fallback credential was used instead. */
+  appMintError?: unknown;
+  /** The stored generation of a `github-user` token, which a later rejection of it is attributed to. */
+  userGeneration?: number;
+}
 /** The executor PATH before managed package `bin` directories are inserted ahead of `/usr/local/sbin`. */
 const EXECUTOR_PATH = '/workspace/node_modules/.bin:/opt/user-tools/bin:/opt/user-tools/pnpm/bin:/opt/user-tools/pnpm:/opt/user-tools/bun/bin:/tmp/cloud-harness-home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 const PACKAGE_OPERATION_SET: ReadonlySet<string> = new Set(PACKAGE_OPERATIONS);
@@ -673,6 +717,14 @@ export class WorkspaceService {
   private reaperRunning = false;
   /** Toolbox containers this runner is running now; the semaphore count and the sweep's exclusion list. */
   private readonly liveToolboxContainers = new Set<string>();
+  /** With DOCKER_ON_DEMAND, when a reaper pass last saw Docker activity; startup reconciliation counts as activity. */
+  private lastDockerActivityAt = Date.now();
+  /**
+   * With DOCKER_ON_DEMAND, the idle Docker sweeps still owed since that activity: a closing sweep on the
+   * first idle pass, and a final one once a toolbox container the activity left behind is old enough
+   * for the stale sweep to remove it.
+   */
+  private idleDockerSweepsOwed = 2;
   readonly toolkitCacheManager: ToolkitCacheManager;
   readonly toolkitService: ToolkitService;
   private packageService?: PackageService | undefined;
@@ -1017,10 +1069,10 @@ export class WorkspaceService {
    * so the caller only reports them.
    */
   async start(): Promise<StartupReconcileFailure[]> {
-    if ((this.config.authMode ?? 'owner-bearer') === 'cloudflare-access') {
+    if (isMultiPrincipal(this.config.authMode)) {
       const legacyOwners = this.store.legacyWorkspaceOwnerIds();
       if (legacyOwners.length > 0 && !this.config.legacyPrincipalMapping) {
-        throw new Error('cloudflare-access mode requires an exact legacy principal mapping before startup');
+        throw new Error(`${this.config.authMode} mode requires an exact legacy principal mapping before startup`);
       }
       if (this.config.legacyPrincipalMapping) this.store.applyLegacyPrincipalMapping(this.config.legacyPrincipalMapping);
       this.store.applyPrincipalRelinks(this.config.principalRelinks ?? [], (database, result) => {
@@ -1083,8 +1135,8 @@ export class WorkspaceService {
       }
       return;
     }
-    if (record.status === 'CREATING') await this.closeRecord(record, 'runner restarted during workspace creation');
-    else if (!record.containerName || !(await inspectContainer(record.containerName))) await this.closeRecord(record, 'executor missing during startup reconciliation');
+    if (record.status === 'CREATING') await this.closeAtStartup(record, 'runner restarted during workspace creation', false);
+    else if (!record.containerName || !(await inspectContainer(record.containerName))) await this.closeAtStartup(record, 'executor missing during startup reconciliation', true);
     else {
       const inspection = await inspectContainer(record.containerName);
       const hostConfig = inspection?.HostConfig as { NetworkMode?: string } | undefined;
@@ -1433,11 +1485,22 @@ export class WorkspaceService {
     await mkdir(jobPath, { recursive: true, mode: 0o700 });
     await chmod(jobPath, 0o777);
 
-    let repositoryToken = await this.repositoryToken(record.ownerId, repositoryUrl, 'read');
+    const decision = await this.resolveRepositoryCredential(record.ownerId, repositoryUrl, 'read');
+    // An App mint failure that no other credential covered is raised, as it always was.
+    if (!decision.credential && decision.mintError !== undefined) throw decision.mintError;
+    let credential = decision.credential;
+    // The user lane found nothing that applies to this owner: no credential is used, and none is tried later.
+    const ownerUnreachable = decision.ownerUnreachable === true;
+    let repositoryToken = credential?.token;
+    let credentialSource: GitHubCredentialSource = credential?.source ?? 'none';
+    let appMintError: unknown = credential?.appMintError;
+    // Every credential this clone used, a user token before and after a refresh included: the helper's
+    // output is cleaned of all of them before it can reach an error.
+    const usedTokens: string[] = [];
     let cachePathForVolume: string | undefined;
     if (this.config.enableRepoCache) {
       try {
-        const cacheResult = await this.repoCacheManager.acquireCacheMirror(record.ownerId, record.repositoryUrl, repositoryToken);
+        const cacheResult = await this.repoCacheManager.acquireCacheMirror(record.ownerId, record.repositoryUrl, credential?.token);
         if (cacheResult.isReady) {
           cachePathForVolume = cacheResult.cachePath;
         }
@@ -1459,8 +1522,10 @@ export class WorkspaceService {
     ];
 
     const runClone = async (token: string | undefined, cachePath?: string) => {
+      if (token) usedTokens.push(token);
       try {
-        return await runDocker(buildArgs(cachePath), { stdin: `${token ?? ''}\n`, timeoutMs: 120_000, maxBytes: this.config.maxOutputBytes });
+        const output = await runDocker(buildArgs(cachePath), { stdin: `${token ?? ''}\n`, timeoutMs: 120_000, maxBytes: this.config.maxOutputBytes });
+        return { ...output, stdout: redactCredentials(output.stdout, usedTokens), stderr: redactCredentials(output.stderr, usedTokens) };
       } finally {
         await removeContainer(helperName);
       }
@@ -1472,19 +1537,53 @@ export class WorkspaceService {
       await this.safeRemovePath(repositoryPath);
       result = await runClone(repositoryToken, undefined);
     }
-    if (result.exitCode !== 0 && !repositoryToken) {
-      const refreshedToken = await this.refreshRepositoryToken(record.ownerId, repositoryUrl);
+    if (result.exitCode !== 0 && credential?.source === 'github-user' && isGitHubCredentialRejection(`${result.stderr}\n${result.stdout}`)) {
+      // GitHub rejected the user token itself (401): it expired, or a refresh rotated it. The user lane
+      // recovers with its own token, once. It never switches to another credential.
+      credential = await this.recoverUserCredential(record.ownerId, credential);
+      await this.safeRemovePath(repositoryPath);
+      repositoryToken = credential.token;
+      result = await runClone(repositoryToken, undefined);
+    }
+    // The user token lane is final: a refused user token is never retried with an App token, and a user
+    // whose owner is unreachable never reaches for one either.
+    if (result.exitCode !== 0 && credentialSource !== 'github-app' && credentialSource !== 'github-user' && !ownerUnreachable) {
+      // A fallback (or missing) credential failed: the principal's GitHub App
+      // grant may simply be stale, so reconcile once and retry with an App token.
+      let refreshedToken: string | undefined;
+      try {
+        refreshedToken = await this.refreshRepositoryToken(record.ownerId, repositoryUrl);
+      } catch (error) {
+        appMintError = error;
+      }
       if (refreshedToken) {
         await this.safeRemovePath(repositoryPath);
         repositoryToken = refreshedToken;
+        credentialSource = 'github-app';
         result = await runClone(repositoryToken, undefined);
       }
     }
-    if (result.exitCode !== 0) throw new HarnessError('UNAVAILABLE', `repository clone failed: ${result.stderr || result.stdout}`.slice(0, 2_000), 502, true);
+    if (result.exitCode !== 0) {
+      if (credentialSource === 'github-user' && isGitHubSamlRefusal(`${result.stderr}\n${result.stdout}`)) {
+        throw githubSamlRefusal(this.repositoryOwner(repositoryUrl));
+      }
+      const appNote = appMintError !== undefined && credentialSource !== 'github-app'
+        ? ` [GitHub App token unavailable: ${appMintError instanceof Error ? appMintError.message : 'mint failed'}]`
+        : '';
+      const userNote = ownerUnreachable
+        ? ` [your connected GitHub user cannot reach a GitHub App installation of ${this.repositoryOwner(repositoryUrl)}; no credential was used]`
+        : '';
+      throw new HarnessError(
+        'UNAVAILABLE',
+        `repository clone failed (credential: ${credentialSource})${appNote}${userNote}: ${result.stderr || result.stdout}`.slice(0, 2_000),
+        502,
+        true
+      );
+    }
     return repositoryPath;
   }
   private async refreshRepositoryToken(ownerId: string, repositoryUrl: URL, permission: 'read' | 'write' = 'read'): Promise<string | undefined> {
-    if ((this.config.authMode ?? 'owner-bearer') !== 'cloudflare-access') return undefined;
+    if (!isMultiPrincipal(this.config.authMode)) return undefined;
     if (!this.githubInstallations || !this.githubBinding || !this.config.githubApp) return undefined;
     if (repositoryUrl.hostname.toLowerCase() !== 'github.com') return undefined;
     const repositoryOwner = repositoryUrl.pathname.replace(/^\/+/, '').split('/')[0]?.toLowerCase();
@@ -2213,11 +2312,23 @@ export class WorkspaceService {
       // Ignore invalid url format fallback
     }
 
-    const authMode = this.config.authMode ?? 'owner-bearer';
+    const multiPrincipal = isMultiPrincipal(this.config.authMode);
     // A fallback credential is a GitHub credential: it never widens capability
-    // for a non-GitHub host, and in cloudflare-access mode the operator-wide
-    // environment token is excluded by `envFallbackGitHubToken`.
-    const fallbackAvailable = isGitHub && hasGitHubFallbackCredential(this.config, record.ownerId, this.metadata);
+    // for a non-GitHub host, and in a multi-principal mode the operator-wide
+    // environment token is excluded by `envFallbackGitHubToken`. A connected or revoked GitHub
+    // user authorization closes that lane by its stored status, so a secret the principal still
+    // holds advertises nothing.
+    // The stored authorization is read straight from the database, so a connected or revoked user closes
+    // the fallback lane whether or not OAuth is configured on this runner.
+    const userRecord = isGitHub && multiPrincipal ? readGitHubUserAuthorization(this.store.database, record.ownerId) : undefined;
+    const userAuthorization = userRecord?.status;
+    const fallbackAvailable = isGitHub && hasGitHubFallbackCredential(this.config, record.ownerId, this.metadata, userAuthorization);
+    // A connected user token is a credential of its own for every owner the user can reach, provided this
+    // runner can use the connection at all. Reach is known only from the short-lived cache, and unknown is
+    // not a denial, so it is advertised until the cache says the owner is unreachable. GitHub decides each call.
+    const userAuthorizations = this.githubBinding?.userAuthorizations;
+    const userTokenAvailable = userAuthorization === 'connected' && userAuthorizations !== undefined
+      && userAuthorizations.cachedOwnerVisible(record.ownerId, owner) !== false;
     let contentsRead = true;
     let contentsWrite = false;
     let issuesRead = false;
@@ -2227,11 +2338,21 @@ export class WorkspaceService {
     // A GitHub credential the broker can use exists. Statuses, checks, and Actions levels are not
     // recorded per installation, so those operations are advertised on this and GitHub decides per call.
     let githubBrokered = false;
+    // Set when the GitHub App installation cannot read the repository because it lacks Contents.
+    let repositoryAccessReason: string | undefined;
 
-    if (authMode === 'cloudflare-access') {
+    if (multiPrincipal) {
       if (this.githubInstallations && isGitHub && owner && repository) {
         const grant = this.githubInstallations.getRepositoryGrant(record.ownerId, owner, repository);
-        if (grant && grant.status === 'granted') {
+        const lacksContents = this.githubInstallations.listInstallations(record.ownerId).find((candidate) =>
+          candidate.status === 'active' &&
+          candidate.contents === 'none' &&
+          String(this.config.githubApp?.appId) === candidate.appId &&
+          (grant?.status === 'granted' ? candidate.installationId === grant.installationId : candidate.accountLogin.toLowerCase() === owner)
+        );
+        if (lacksContents) {
+          repositoryAccessReason = CONTENTS_PERMISSION_MISSING_REASON;
+        } else if (grant && grant.status === 'granted') {
           const installation = this.githubInstallations.getInstallation(record.ownerId, grant.installationId);
           if (
             installation &&
@@ -2260,7 +2381,15 @@ export class WorkspaceService {
       // gated on `contentsWrite`. The fallback credential's own permission set is
       // unknown to the harness, so these flags mean "a credential exists and is
       // expected to be able to perform this", not "the harness verified it".
-      if (fallbackAvailable) {
+      if (repositoryAccessReason && !fallbackAvailable) {
+        // The App cannot read the repository and no other credential can: do not claim access.
+        contentsRead = false;
+        contentsWrite = false;
+      }
+      if (fallbackAvailable || (userTokenAvailable && !repositoryAccessReason)) {
+        // A user token is bounded by the App installation's own permissions, so it widens nothing
+        // while the installation lacks Contents; the fallback secret is independent of the App.
+        repositoryAccessReason = undefined;
         githubBrokered = true;
         contentsRead = true;
         contentsWrite = true;
@@ -2281,8 +2410,14 @@ export class WorkspaceService {
         const grantedIssues = installation?.issues ?? null;
         const grantedPullRequests = installation?.pullRequests ?? null;
         githubBrokered = true;
-        contentsRead = true;
-        contentsWrite = true;
+        if (installation?.contents === 'none' && !fallbackAvailable) {
+          repositoryAccessReason = CONTENTS_PERMISSION_MISSING_REASON;
+          contentsRead = false;
+          contentsWrite = false;
+        } else {
+          contentsRead = true;
+          contentsWrite = true;
+        }
         issuesRead = fallbackAvailable || grantedIssues === null || grantedIssues !== 'none';
         issuesWrite = fallbackAvailable || grantedIssues === null || grantedIssues === 'write';
         pullRequestsRead = fallbackAvailable || grantedPullRequests === null || grantedPullRequests !== 'none';
@@ -2299,7 +2434,8 @@ export class WorkspaceService {
       pullRequestsWrite = false;
     }
     const brokeredWrite = githubBrokered && !readOnlyRepository;
-    const privileged = authMode === 'cloudflare-access';
+    // Privileged execution is approved on the operator Dashboard, so only a mode that serves it can offer it.
+    const privileged = hasOperatorDashboard(this.config.authMode);
 
     return {
       workspaceId: record.id,
@@ -2329,6 +2465,7 @@ export class WorkspaceService {
           defaultNetworkProfile: this.store.getWorkspaceDefaultNetworkProfile() ?? this.config.networkProfile
         }
       },
+      ...(repositoryAccessReason ? { repositoryAccessReason } : {}),
       permissions: {
         contents: {
           read: contentsRead,
@@ -2356,6 +2493,7 @@ export class WorkspaceService {
         labelCreate: issuesWrite,
         pullRequestList: pullRequestsRead,
         pullRequestView: pullRequestsRead,
+        pullRequestDiff: pullRequestsRead,
         pullRequestCreate: pullRequestsWrite,
         pullRequestUpdate: pullRequestsWrite,
         pullRequestComment: pullRequestsWrite,
@@ -2368,6 +2506,7 @@ export class WorkspaceService {
         pullRequestAutoMerge: pullRequestsWrite && contentsWrite,
         commitList: isGitHub && contentsRead,
         compare: isGitHub && contentsRead,
+        fileRead: isGitHub && contentsRead,
         releaseList: isGitHub && contentsRead,
         tagList: isGitHub && contentsRead,
         pullRequestReviewList: pullRequestsRead,
@@ -2806,14 +2945,15 @@ export class WorkspaceService {
     token: string | undefined,
     expectedRemoteOid: string | undefined,
     signal?: AbortSignal,
-    historySpec = ''
+    historySpec = '',
+    redact: readonly string[] = []
   ) {
     const helperName = `chm-git-${mode.replaceAll('-', '').slice(0, 5)}-${randomBytes(6).toString('hex')}`;
     const network = mode === 'fetch' || mode === 'push' ? 'bridge' : 'none';
     const releaseTreeWriter = this.claimTreeWriter(record);
     try {
       if (mode === 'fetch' || mode === 'stage-push') await this.createTransferDirectory(join(record.workspacePath, transferName));
-      const result = await runDocker([
+      const output = await runDocker([
         'run', '-i', '--rm', '--pull', 'never', '--name', helperName,
         '--label', 'cloud-harness.role=git-transfer-helper', '--label', 'cloud-harness.ephemeral=true',
         '--label', `cloud-harness.instance=${this.instanceId}`, '--label', `cloud-harness.workspace=${record.id}`,
@@ -2832,6 +2972,13 @@ export class WorkspaceService {
         stdin: `${token ?? ''}\n`, timeoutMs: 120_000, maxBytes: mode === 'inspect' ? 3 * CODING_GIT_MAX_BYTES : this.config.maxOutputBytes,
         ...(signal ? { signal } : {})
       });
+      // Cleaned before the output is classified, thrown, or returned: it may echo the token it ran with.
+      const credentials = [token, ...redact];
+      const result = {
+        ...output,
+        stdout: redactCredentials(output.stdout, credentials),
+        stderr: redactCredentials(output.stderr, credentials)
+      };
       if (result.exitCode !== 0) {
         const action = mode === 'push' ? 'push' : mode === 'fetch' ? 'fetch' : 'transfer';
         // `push --porcelain` writes each ref's status line (`[rejected] (stale info)`, `[remote rejected]`)
@@ -3071,26 +3218,36 @@ export class WorkspaceService {
     }
   }
 
-  /** The branch's remote object ID, `null` when the remote answered that the branch does not exist, or `undefined` when the probe failed. */
-  private async probeRemoteRefOid(record: WorkspaceRecord, branch: string, token?: string, signal?: AbortSignal): Promise<string | null | undefined> {
+  /**
+   * The branch's remote object ID, `null` when the remote answered that the branch does not exist, or
+   * `undefined` when the probe was indeterminate: the helper could not run, or GitHub could not be asked.
+   * With a user credential a 401 recovers it once, a revoked authorization throws
+   * `GITHUB_USER_AUTHORIZATION_REQUIRED`, and a SAML refusal is the per-organization error, so a
+   * lifecycle or policy decision is never reported as an unknown remote state.
+   */
+  private async probeRemoteRefOid(record: WorkspaceRecord, branch: string, credential: RepositoryCredential | undefined, signal?: AbortSignal): Promise<string | null | undefined> {
     const repositoryUrl = await validateRepositoryUrl(record.repositoryUrl, this.config.allowedGitHosts);
-    const helperName = `chm-probe-${randomBytes(6).toString('hex')}`;
-    try {
-      const askpassScript = `#!/usr/bin/env bash
+    // Every credential this probe used: its output is cleaned of all of them before it is read.
+    const usedTokens: string[] = [];
+    const probe = async (token: string | undefined) => {
+      if (token) usedTokens.push(token);
+      const helperName = `chm-probe-${randomBytes(6).toString('hex')}`;
+      try {
+        const askpassScript = `#!/usr/bin/env bash
 case \${1:-} in
   *Username*) printf '%s\\n' x-access-token ;;
   *) printf '%s\\n' "$CLOUD_HARNESS_GIT_TOKEN" ;;
 esac
 `;
-      const result = await runDocker([
-        'run', '-i', '--rm', '--name', helperName,
-        '--label', 'cloud-harness.role=probe-helper', '--label', 'cloud-harness.ephemeral=true',
-        '--network', 'bridge', '--user', '10001:10001', '--read-only',
-        '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=64m', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-        '--env', 'HOME=/tmp/cloud-harness-home', '--env', 'GIT_CONFIG_NOSYSTEM=1', '--env', 'GIT_TERMINAL_PROMPT=0',
-        '--entrypoint', '/bin/bash', this.config.executorImage,
-        '-c',
-        `token=; IFS= read -r token || true;
+        const output = await runDocker([
+          'run', '-i', '--rm', '--name', helperName,
+          '--label', 'cloud-harness.role=probe-helper', '--label', 'cloud-harness.ephemeral=true',
+          '--network', 'bridge', '--user', '10001:10001', '--read-only',
+          '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=64m', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+          '--env', 'HOME=/tmp/cloud-harness-home', '--env', 'GIT_CONFIG_NOSYSTEM=1', '--env', 'GIT_TERMINAL_PROMPT=0',
+          '--entrypoint', '/bin/bash', this.config.executorImage,
+          '-c',
+          `token=; IFS= read -r token || true;
 if [[ -n $token ]]; then
   printf '%s\\n' '${askpassScript}' > /tmp/askpass;
   chmod 0700 /tmp/askpass;
@@ -3099,32 +3256,44 @@ if [[ -n $token ]]; then
 fi;
 git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2"
 `,
-        'probe-helper', repositoryUrl.toString(), `refs/heads/${branch}`
-      ], {
-        stdin: `${token ?? ''}\n`,
-        timeoutMs: 30_000,
-        maxBytes: 65_536,
-        ...(signal ? { signal } : {})
-      });
-      if (result.exitCode === 0) {
-        const line = result.stdout.trim().split('\n')[0];
-        const oid = line?.split(/\s+/)[0];
-        return oid || null;
+          'probe-helper', repositoryUrl.toString(), `refs/heads/${branch}`
+        ], {
+          stdin: `${token ?? ''}\n`,
+          timeoutMs: 30_000,
+          maxBytes: 65_536,
+          ...(signal ? { signal } : {})
+        });
+        return { ...output, stdout: redactCredentials(output.stdout, usedTokens), stderr: redactCredentials(output.stderr, usedTokens) };
+      } catch {
+        return undefined;
+      } finally {
+        await removeContainer(helperName);
       }
-      return undefined;
-    } catch {
-      return undefined;
-    } finally {
-      await removeContainer(helperName);
+    };
+    let result = await probe(credential?.token);
+    if (result && result.exitCode !== 0 && credential?.source === 'github-user') {
+      if (isGitHubCredentialRejection(`${result.stderr}\n${result.stdout}`)) {
+        const recovered = await this.recoverUserCredential(record.ownerId, credential);
+        result = await probe(recovered.token);
+      }
+      if (result && result.exitCode !== 0 && isGitHubSamlRefusal(`${result.stderr}\n${result.stdout}`)) {
+        throw githubSamlRefusal(this.repositoryOwner(repositoryUrl));
+      }
     }
+    if (!result || result.exitCode !== 0) return undefined;
+    const line = result.stdout.trim().split('\n')[0];
+    const oid = line?.split(/\s+/)[0];
+    return oid || null;
   }
 
   private async remoteFetch(record: WorkspaceRecord, remoteRef: string | undefined, signal?: AbortSignal, historySpec = '') {
     const repositoryUrl = await validateRepositoryUrl(record.repositoryUrl, this.config.allowedGitHosts);
-    const token = await this.repositoryToken(record.ownerId, repositoryUrl, 'read');
+    const credential = await this.repositoryToken(record.ownerId, repositoryUrl, 'read');
     const transferName = `git-transfer-${randomBytes(12).toString('hex')}`;
     try {
-      const fetched = await this.runGitTransferHelper(record, 'fetch', transferName, remoteRef ?? '', token, undefined, signal, historySpec);
+      const fetched = await this.runWithCredential(record.ownerId, repositoryUrl, credential, async (token, usedTokens) =>
+        await this.runGitTransferHelper(record, 'fetch', transferName, remoteRef ?? '', token, undefined, signal, historySpec, usedTokens)
+      );
       const imported = record.containerName
         ? await this.withPausedExecutor(record, async () =>
             await this.runGitTransferHelper(record, 'import', transferName, remoteRef ?? '', undefined, undefined, signal, historySpec)
@@ -3647,9 +3816,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     assertRepositoryWritable(record, 'push');
     const repositoryUrl = await validateRepositoryUrl(record.repositoryUrl, this.config.allowedGitHosts);
     const repoStr = this.extractRepositoryName(repositoryUrl);
-    let token: string | undefined;
+    let credential: RepositoryCredential | undefined;
     try {
-      token = await this.repositoryToken(record.ownerId, repositoryUrl, 'write');
+      credential = await this.repositoryToken(record.ownerId, repositoryUrl, 'write');
     } catch (err: unknown) {
       if (err instanceof HarnessError && (err.code === 'FORBIDDEN' || err.code === 'REPOSITORY_OPERATION_NOT_AUTHORIZED')) {
         throw new HarnessError('REPOSITORY_OPERATION_NOT_AUTHORIZED', err.message, 403, false, {
@@ -3660,6 +3829,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
       throw err;
     }
+    const token = credential?.token;
     if (!token) {
       throw new HarnessError('REPOSITORY_OPERATION_NOT_AUTHORIZED', 'Git push requires a configured GitHub App with repository write access', 403, false, {
         operation: 'git_push',
@@ -3721,7 +3891,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         const existingOp = claim.existing;
         if (existingOp.status === 'UNKNOWN_REMOTE_STATE') {
           const targetBranchName = branch || (refspec.includes(':') ? refspec.split(':')[1]?.replace(/^refs\/heads\//, '') : refspec.replace(/^refs\/heads\//, '')) || 'main';
-          const remoteOid = await this.probeRemoteRefOid(record, targetBranchName, token, signal);
+          const remoteOid = await this.probeRemoteRefOid(record, targetBranchName, credential, signal);
           const reconciled = (message: string): RunnerResponse => {
             const successResponse: RunnerResponse = { ok: true, message, data: { refspec, alreadyFinalized: true }, truncated: false };
             this.store.updateGitOperationStatus(record.ownerId, record.id, idempotencyKey, 'SUCCEEDED', JSON.stringify(successResponse), null, existingOp.localCommitSha);
@@ -3788,7 +3958,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       if (verifier) await this.verifyStagedPush(record, transferName, pushedSource, verifier, signal);
       let pushed: { exitCode: number; stdout: string; stderr: string; truncated: boolean };
       try {
-        pushed = await this.runGitTransferHelper(record, 'push', transferName, refspec, token, lease, signal);
+        pushed = await this.runWithCredential(record.ownerId, repositoryUrl, credential, async (pushToken, usedTokens) =>
+          await this.runGitTransferHelper(record, 'push', transferName, refspec, pushToken, lease, signal, '', usedTokens)
+        );
       } catch (err: unknown) {
         if (err instanceof HarnessError && (err.code === 'TIMEOUT' || err.code === 'UNAVAILABLE')) {
           throw new HarnessError('UNKNOWN_REMOTE_STATE', `Git push interrupted by timeout or transport failure (${err.message})`.slice(0, 2_000), 504, true, {
@@ -3832,8 +4004,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     const grantCwd = record.repositoryScope ? (cwd === '.' ? record.repositoryScope.subpath : `${record.repositoryScope.subpath}/${cwd}`) : cwd;
 
     if (privileged) {
-      if ((this.config.authMode ?? 'owner-bearer') === 'owner-bearer') {
-        throw new HarnessError('FORBIDDEN', 'Privileged execution requires Cloudflare Access operator dashboard approval and is disabled in owner-bearer mode', 403, false);
+      if (!hasOperatorDashboard(this.config.authMode)) {
+        throw new HarnessError('FORBIDDEN', `Privileged execution requires Cloudflare Access operator dashboard approval and is disabled in ${this.config.authMode ?? 'owner-bearer'} mode`, 403, false);
       }
       const commandSha256 = createHash('sha256').update(command).digest('hex');
       if (!approvalGrantToken) {
@@ -3977,6 +4149,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }, runSignal).finally(() => {
         held.release();
         this.liveToolboxContainers.delete(name);
+        // A container whose removal failed is left to the stale sweep, which must still be owed.
+        this.noteDockerActivity();
       });
     };
     if (validated.async !== true) return toolboxResponse(await run(signal));
@@ -4073,12 +4247,52 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
   }
 
+  /**
+   * github_read pr_diff and file_read: the helper reads each GitHub response through a download cap, and
+   * the runner cuts one page whose serialized JSON stays within the output budget.
+   */
+  private async readGitHubPage(record: WorkspaceRecord, validated: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
+    const budgetBytes = this.config.maxOutputBytes;
+    const capped = { downloadCapped: true };
+    const cap = String(GITHUB_READ_RESPONSE_MAX_BYTES);
+    const scope = githubReadCursorScope(record.id, record.repositoryUrl);
+    const helperStdout = ({ data }: RunnerResponse): string =>
+      data && typeof data === 'object' && 'output' in data && typeof data.output === 'string' ? data.output : '';
+    if (validated.action === 'file_read') {
+      const path = validated.path as string;
+      const revision = validated.sha as string;
+      const cursor = decodeFileReadCursor(validated.cursor as string | undefined, scope, path, revision);
+      const { result, usedTokens } = await this.runBrokeredGitHubAction(record, 'file_read', [path, revision, String(FILE_READ_MAX_BYTES), cap], signal, capped);
+      if (!result.ok) return result;
+      const output = shapeFileReadPage({
+        scope, path, revision, cursor, output: parseGitHubReadHelperOutput('file_read', helperStdout(result)), budgetBytes, credentials: usedTokens ?? []
+      });
+      return { ok: true, message: 'GitHub file_read successful', data: { output }, truncated: false };
+    }
+    const prNumber = validated.prNumber as number;
+    const cursor = decodePullRequestDiffCursor(validated.cursor as string | undefined, scope, prNumber);
+    const startIndex = cursor?.i ?? 0;
+    // A page of large patches can exceed the download cap; the same file index is then read in smaller pages.
+    for (const pageSize of PULL_REQUEST_DIFF_PAGE_SIZES) {
+      const { page } = pullRequestDiffPage(startIndex, pageSize);
+      const { result } = await this.runBrokeredGitHubAction(record, 'pr_diff', [String(prNumber), String(page), String(pageSize), cap], signal, capped);
+      if (!result.ok && result.error?.code === 'LIMIT_EXCEEDED') continue;
+      if (!result.ok) return result;
+      const output = shapePullRequestDiffPage({
+        prNumber, scope, startIndex, pageSize, cursor, output: parseGitHubReadHelperOutput('pr_diff', helperStdout(result)), budgetBytes
+      });
+      return { ok: true, message: 'GitHub pr_diff successful', data: { output }, truncated: false };
+    }
+    throw new HarnessError('LIMIT_EXCEEDED', `file ${startIndex + 1} of pull request #${prNumber} exceeded the ${GITHUB_READ_RESPONSE_MAX_BYTES}-byte download cap`);
+  }
+
   private async runBrokeredGitHubAction(
     record: WorkspaceRecord,
     action: string,
     args: string[],
-    signal?: AbortSignal
-  ): Promise<{ result: RunnerResponse; credentialSource: 'app' | 'runner-environment' | 'principal-global-secret' }> {
+    signal?: AbortSignal,
+    options: { downloadCapped?: boolean } = {}
+  ): Promise<{ result: RunnerResponse; credentialSource: RepositoryCredentialSource; usedTokens?: readonly string[] }> {
     const requirement = requiredGitHubPermissions(action);
     if (!requirement) throw new HarnessError('INVALID_INPUT', `unsupported github_action: ${action}`);
     const isWrite = requirement.write;
@@ -4093,6 +4307,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       throw new HarnessError('INVALID_INPUT', 'Invalid repository URL');
     }
     const repoStr = this.extractRepositoryName(repoUrl);
+    const auditFailure = (errorCode: string) => {
+      if (!isWrite) return;
+      this.auditWorkspaceOutcome(record.ownerId, `github_action.${action}`, record, {
+        repository: record.repositoryUrl,
+        action,
+        success: false,
+        errorCode
+      });
+    };
 
     let appToken: string | undefined;
     let appPermissions: Record<string, string> | undefined;
@@ -4125,7 +4348,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       : undefined;
 
     let token: string | undefined;
-    let credentialSource: 'app' | 'runner-environment' | 'principal-global-secret' = 'runner-environment';
+    let credentialSource: RepositoryCredentialSource = 'runner-environment';
+    let userCredential: RepositoryCredential | undefined;
+    let ownerNotReachable = false;
     // An infrastructure mint failure is not evidence that the App cannot perform the
     // action, so it propagates instead of quietly falling back.
     const propagateMintFailure = appAuthorizationError !== undefined
@@ -4133,31 +4358,47 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         && (appAuthorizationError.code === 'FORBIDDEN' || appAuthorizationError.code === 'REPOSITORY_OPERATION_NOT_AUTHORIZED'));
     if (appSatisfies) {
       token = appToken;
-      credentialSource = 'app';
+      credentialSource = 'github-app';
     } else if (!propagateMintFailure) {
-      // Resolved only when the App path cannot satisfy the action, so a usable App
-      // token never decrypts the principal's stored credential.
-      const fallback = resolveGitHubFallbackCredential({
-        config: this.config,
-        principalId: record.ownerId,
-        metadata: this.metadata
-      });
-      if (fallback) {
-        token = fallback.token;
-        credentialSource = fallback.source;
+      // Resolved only when the App path cannot satisfy the action, so a usable App token never
+      // decrypts the principal's stored credential. The user token lane comes first and is final;
+      // a revoked authorization refuses here, whatever fallback secret exists.
+      let lane: GitHubUserLane;
+      try {
+        lane = await this.userLane(record.ownerId, repoUrl);
+      } catch (error) {
+        auditFailure(error instanceof HarnessError ? error.code : 'UNAVAILABLE');
+        throw error;
+      }
+      if (lane.lane === 'user') {
+        token = lane.credential.token;
+        credentialSource = 'github-user';
+        userCredential = { token: lane.credential.token, source: 'github-user', userGeneration: lane.credential.generation };
+      } else if (lane.lane === 'owner-not-visible') {
+        ownerNotReachable = true;
+      } else {
+        const fallback = resolveGitHubFallbackCredential({
+          config: this.config,
+          principalId: record.ownerId,
+          metadata: this.metadata,
+          userAuthorization: this.userAuthorizationStatus(record.ownerId, repoUrl)
+        });
+        if (fallback) {
+          token = fallback.token;
+          credentialSource = fallback.source;
+        }
       }
     }
     if (!token) {
-      const auditFailure = (errorCode: string) => {
-        if (!isWrite) return;
-        this.auditWorkspaceOutcome(record.ownerId, `github_action.${action}`, record, {
-          repository: record.repositoryUrl,
-          action,
-          success: false,
-          errorCode
-        });
-      };
       if (propagateMintFailure) throw appAuthorizationError;
+      if (ownerNotReachable) {
+        auditFailure('REPOSITORY_OPERATION_NOT_AUTHORIZED');
+        throw githubUserOwnerNotReachable(this.repositoryOwner(repoUrl), {
+          operation: `github_action.${action}`,
+          repository: repoStr ?? undefined,
+          requiredCapability
+        });
+      }
       if (authorizationReason === 'permission_not_granted' || appToken !== undefined) {
         const requiredLabel = [`${permissionScope}:${isWrite ? 'write' : 'read'}`, ...alsoWrite.map((scope) => `${scope}:write`)].join(' and ');
         auditFailure('GITHUB_PERMISSION_MISSING');
@@ -4186,99 +4427,143 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       });
     }
 
-    const helperName = `chm-gh-${record.id.slice(3, 15)}-${randomBytes(4).toString('hex')}`;
-    try {
-      const result = await runDocker([
-        'run', '-i', '--rm', '--name', helperName,
-        '--label', 'cloud-harness.managed=true',
-        '--label', `cloud-harness.instance=${this.instanceId}`,
-        '--label', `cloud-harness.workspace=${record.id}`,
-        '--label', 'cloud-harness.role=gh-helper',
-        '--label', 'cloud-harness.ephemeral=true',
-        '--network', 'bridge',
-        '--user', '10001:10001',
-        '--read-only',
-        '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=64m',
-        '--cap-drop', 'ALL',
-        '--security-opt', 'no-new-privileges',
-        '--pids-limit', '64',
-        '--memory', '256m', '--memory-swap', '256m', '--cpus', '1',
-        '--ulimit', 'nofile=1024:1024',
-        // Merging holds contents:write, so those helpers never see the agent-writable checkout; GH_REPO names the target.
-        ...(GITHUB_CHECKOUT_FREE_ACTIONS.has(action)
-          ? ['--workdir', '/tmp']
-          : ['--volume', `${record.workspacePath}/repo:/workspace:ro`, '--workdir', checkoutContainerPath(record)]),
-        '--env', 'HOME=/tmp/cloud-harness-home',
-        '--env', `GH_REPO=${new URL(record.repositoryUrl).pathname.replace(/^\//, '').replace(/\.git$/, '')}`,
-        '--entrypoint', '/opt/harness/gh-helper.sh',
-        this.config.executorImage,
-        action,
-        ...args
-      ], {
-        stdin: `${token}\n`,
-        timeoutMs: 60_000,
-        maxBytes: this.config.maxOutputBytes,
-        ...(signal ? { signal } : {})
-      });
-
-      if (result.exitCode === 0) {
-        return {
-          result: {
-            ok: true,
-            message: `GitHub ${action} successful`,
-            data: { output: result.stdout || result.stderr },
-            truncated: result.truncated
-          },
-          credentialSource
-        };
-      }
-
-      let classified = classifyGitHubFailure(result.stderr, result.stdout, action);
-      const optionalScope = requirement.optionalScope;
-      const optionalLevel = isWrite ? 'write' : 'read';
-      const optionalGranted = optionalScope !== undefined
-        && (appPermissions?.[optionalScope] === 'write' || appPermissions?.[optionalScope] === optionalLevel);
-      if (classified.code === 'GITHUB_PERMISSION_MISSING' && optionalScope && credentialSource === 'app' && !optionalGranted
-        && /Resource not accessible by integration/i.test(`${result.stderr}\n${result.stdout}`)) {
-        // The App token holds the action's own scope, so a refusal here means the number names a
-        // pull request the installation cannot reach: say which permission that is, not a generic hint.
-        const hint = `GitHub ${action} was refused: the number most likely names a pull request, and this GitHub App installation does not grant ${optionalScope}:${optionalLevel}, which an issue action on a pull request needs. Use the matching pr_* action (pr_view, pr_comment), or add the Pull requests permission to the GitHub App and approve the installation change.`;
-        classified = { ...classified, message: `${hint} Detail: ${result.stderr || result.stdout}`.trim().slice(0, 2_000) };
-      }
-      // Known errors stay authoritative; only the generic fallback gains an advisory diagnosis, and
-      // the deterministic code and retryability are returned unchanged either way.
-      const diagnosis = classified.code === 'GITHUB_ACTION_FAILED'
-        ? await this.failureIntelligence?.diagnose({
-          ownerId: record.ownerId,
-          workspaceId: record.id,
-          operation: `github ${action}`,
-          deterministicCode: classified.code,
-          exitCode: result.exitCode,
-          stderr: result.stderr,
-          stdout: result.stdout,
-          networkProfile: record.networkProfile,
-          secrets: () => ({ ...this.redactionSecrets(record.id), GITHUB_ACTION_TOKEN: token }),
+    // Every credential this action used, a user token before and after a refresh included. The helper's
+    // output is cleaned of all of them before anything below classifies, reports, or diagnoses it.
+    const usedTokens: string[] = [];
+    const runHelper = async (helperToken: string) => {
+      usedTokens.push(helperToken);
+      const helperName = `chm-gh-${record.id.slice(3, 15)}-${randomBytes(4).toString('hex')}`;
+      try {
+        const output = await runDocker([
+          'run', '-i', '--rm', '--name', helperName,
+          '--label', 'cloud-harness.managed=true',
+          '--label', `cloud-harness.instance=${this.instanceId}`,
+          '--label', `cloud-harness.workspace=${record.id}`,
+          '--label', 'cloud-harness.role=gh-helper',
+          '--label', 'cloud-harness.ephemeral=true',
+          '--network', 'bridge',
+          '--user', '10001:10001',
+          '--read-only',
+          '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=64m',
+          '--cap-drop', 'ALL',
+          '--security-opt', 'no-new-privileges',
+          '--pids-limit', '64',
+          '--memory', '256m', '--memory-swap', '256m', '--cpus', '1',
+          '--ulimit', 'nofile=1024:1024',
+          // The helper holds a GitHub credential, so it never sees the agent-writable checkout: every
+          // action names its target through GH_REPO and explicit numbers or refs, not local Git state.
+          '--workdir', '/tmp',
+          '--env', 'HOME=/tmp/cloud-harness-home',
+          '--env', `GH_REPO=${new URL(record.repositoryUrl).pathname.replace(/^\//, '').replace(/\.git$/, '')}`,
+          '--entrypoint', '/opt/harness/gh-helper.sh',
+          this.config.executorImage,
+          action,
+          ...args
+        ], {
+          stdin: `${helperToken}\n`,
+          timeoutMs: 60_000,
+          maxBytes: options.downloadCapped ? GITHUB_READ_HELPER_OUTPUT_MAX_BYTES : this.config.maxOutputBytes,
           ...(signal ? { signal } : {})
-        }).catch(() => undefined)
-        : undefined;
+        });
+        return { ...output, stdout: redactCredentials(output.stdout, usedTokens), stderr: redactCredentials(output.stderr, usedTokens) };
+      } finally {
+        await removeContainer(helperName);
+      }
+    };
+
+    let activeToken: string = token;
+    // A capped read that hit its cap was stopped mid-response: its partial output is never classified or returned.
+    // The helper reports its own cap with exit 3 and one exact stderr line; stderr can also echo a requested
+    // path, so the marker text alone is not enough.
+    const helperCapLine = new RegExp(`^${GITHUB_READ_DOWNLOAD_CAP_MARKER}: a GitHub response exceeded \\d+ bytes$`, 'm');
+    const capExceeded = (output: { truncated: boolean; stderr: string; exitCode: number }) =>
+      options.downloadCapped === true && (output.truncated || (output.exitCode === 3 && helperCapLine.test(output.stderr)));
+    let result = await runHelper(activeToken);
+    if (!capExceeded(result) && result.exitCode !== 0 && userCredential !== undefined
+      && classifyGitHubFailure(result.stderr, result.stdout, action).code === 'AUTHENTICATION_FAILED') {
+      // GitHub rejected the user token itself (401): it expired, or a refresh rotated it. The user lane
+      // recovers with its own token and runs the action once more. It never switches to another credential.
+      try {
+        const recovered = await this.recoverUserCredential(record.ownerId, userCredential);
+        activeToken = recovered.token;
+      } catch (error) {
+        auditFailure(error instanceof HarnessError ? error.code : 'UNAVAILABLE');
+        throw error;
+      }
+      result = await runHelper(activeToken);
+    }
+    if (capExceeded(result)) {
+      const message = `GitHub ${action} exceeded the ${GITHUB_READ_RESPONSE_MAX_BYTES}-byte download cap`;
+      return { result: { ok: false, message, error: { code: 'LIMIT_EXCEEDED', message, retryable: false }, truncated: true }, credentialSource };
+    }
+
+    if (result.exitCode === 0) {
       return {
         result: {
-          ok: false,
-          message: classified.message,
-          data: { output: result.stdout || result.stderr, ...(diagnosis ? { diagnosis } : {}) },
-          error: {
-            code: classified.code,
-            message: classified.message,
-            retryable: classified.retryable,
-            ...(classified.retryAfterMs ? { retryAfterMs: classified.retryAfterMs } : {})
-          },
+          ok: true,
+          message: `GitHub ${action} successful`,
+          data: { output: result.stdout || result.stderr },
           truncated: result.truncated
         },
-        credentialSource
+        credentialSource,
+        // Redaction runs on the helper's text; a caller that decodes content checks it against these.
+        usedTokens
       };
-    } finally {
-      await removeContainer(helperName);
     }
+
+    let classified = classifyGitHubFailure(result.stderr, result.stdout, action);
+    const optionalScope = requirement.optionalScope;
+    const optionalLevel = isWrite ? 'write' : 'read';
+    const optionalGranted = optionalScope !== undefined
+      && (appPermissions?.[optionalScope] === 'write' || appPermissions?.[optionalScope] === optionalLevel);
+    if (classified.code === 'GITHUB_PERMISSION_MISSING' && optionalScope && credentialSource === 'github-app' && !optionalGranted
+      && /Resource not accessible by integration/i.test(`${result.stderr}\n${result.stdout}`)) {
+      // The App token holds the action's own scope, so a refusal here means the number names a
+      // pull request the installation cannot reach: say which permission that is, not a generic hint.
+      const hint = `GitHub ${action} was refused: the number most likely names a pull request, and this GitHub App installation does not grant ${optionalScope}:${optionalLevel}, which an issue action on a pull request needs. Use the matching pr_* action (pr_view, pr_comment), or add the Pull requests permission to the GitHub App and approve the installation change.`;
+      classified = { ...classified, message: `${hint} Detail: ${result.stderr || result.stdout}`.trim().slice(0, 2_000) };
+    }
+    if (credentialSource === 'github-user') {
+      // The user lane's refusals stay about the user lane: SAML is a per-organization state with its
+      // own fix and revokes nothing, and a permission refusal never points at an operator secret.
+      if (isGitHubSamlRefusal(`${result.stderr}\n${result.stdout}`)) {
+        const saml = githubSamlRefusal(this.repositoryOwner(repoUrl));
+        classified = { code: saml.code, message: saml.message, retryable: saml.retryable };
+      } else if (classified.code === 'GITHUB_PERMISSION_MISSING') {
+        classified = { ...classified, message: githubUserPermissionRefusal(action, result.stderr || result.stdout) };
+      }
+    }
+    // Known errors stay authoritative; only the generic fallback gains an advisory diagnosis, and
+    // the deterministic code and retryability are returned unchanged either way.
+    const diagnosis = classified.code === 'GITHUB_ACTION_FAILED'
+      ? await this.failureIntelligence?.diagnose({
+        ownerId: record.ownerId,
+        workspaceId: record.id,
+        operation: `github ${action}`,
+        deterministicCode: classified.code,
+        exitCode: result.exitCode,
+        stderr: result.stderr,
+        stdout: result.stdout,
+        networkProfile: record.networkProfile,
+        secrets: () => ({ ...this.redactionSecrets(record.id), GITHUB_ACTION_TOKEN: activeToken }),
+        ...(signal ? { signal } : {})
+      }).catch(() => undefined)
+      : undefined;
+    return {
+      result: {
+        ok: false,
+        message: classified.message,
+        data: { output: result.stdout || result.stderr, ...(diagnosis ? { diagnosis } : {}) },
+        error: {
+          code: classified.code,
+          message: classified.message,
+          retryable: classified.retryable,
+          ...(classified.retryAfterMs ? { retryAfterMs: classified.retryAfterMs } : {})
+        },
+        truncated: result.truncated
+      },
+      credentialSource
+    };
   }
 
   private async runPackageOperation(ownerId: string, operation: PackageOperation, validated: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
@@ -5356,11 +5641,12 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
           const existingOp = claim.existing;
           if (existingOp.status === 'UNKNOWN_REMOTE_STATE' && existingOp.localCommitSha) {
             const repositoryUrl = await validateRepositoryUrl(record.repositoryUrl, this.config.allowedGitHosts);
-            let token: string | undefined;
-            try {
-              token = await this.repositoryToken(record.ownerId, repositoryUrl, 'write');
-            } catch { /* ignore if token cannot be minted */ }
-            const remoteOid = await this.probeRemoteRefOid(record, branch, token, signal);
+            // The probe only reads, but it still runs under the credential policy: a refusal of the GitHub user
+            // lane (a revoked authorization, a connection this runner cannot use, a failed owner lookup) stops
+            // here, before any helper runs, instead of being reported as an unknown remote state. Only an App
+            // mint failure that no other credential covered is passed over: a public remote can still be probed.
+            const decision = await this.resolveRepositoryCredential(record.ownerId, repositoryUrl, 'write');
+            const remoteOid = await this.probeRemoteRefOid(record, branch, decision.credential, signal);
             if (remoteOid && remoteOid === existingOp.localCommitSha) {
               const successResponse: RunnerResponse = {
                 ok: true,
@@ -5635,6 +5921,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         throw new HarnessError('INVALID_INPUT', `github_read accepts read-only actions only; use github_action for ${action}`);
       }
       if (requiredGitHubPermissions(action)?.write !== false) assertRepositoryWritable(record, `github_action ${action}`);
+      if (action === 'pr_diff' || action === 'file_read') {
+        const result = await this.readGitHubPage(record, validated, signal);
+        await this.enforceActiveLimits(record);
+        return result;
+      }
       let fingerprint: string | undefined;
       if (validated.idempotencyKey) {
         fingerprint = createHash('sha256').update(JSON.stringify({ action, workspaceId: record.id, repo: record.repositoryUrl, validated })).digest('hex');
@@ -6076,44 +6367,191 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
 }
 
   /**
-   * Resolve a Git credential for one workspace operation. GitHub App
-   * credentials are preferred; the operator-supplied fallback is used only when
-   * no App token can be minted, so existing App deployments are unaffected.
+   * Resolve a Git credential for one workspace operation, in this order:
+   * 1. a GitHub App installation token from the principal's own binding;
+   * 2. the principal's GitHub user token, when its authorization is `connected` and the repository's
+   *    owner has an installation the user can reach. Once chosen it is final: a refusal is never
+   *    retried with an App token or a fallback secret. A connected user whose owner is unreachable
+   *    gets no credential at all, so a public repository still clones anonymously;
+   * 3. the legacy fallback (the principal's own `GH_TOKEN`/`GITHUB_TOKEN` secret), only while the
+   *    principal has no user authorization or disconnected it. A `revoked` authorization never
+   *    reaches this step: it throws `GITHUB_USER_AUTHORIZATION_REQUIRED`.
    */
-  private async repositoryToken(ownerId: string, repositoryUrl: URL, permission: 'read' | 'write'): Promise<string | undefined> {
-    const fallback = () => resolveGitHubFallbackToken({
-      config: this.config,
-      principalId: ownerId,
-      metadata: this.metadata
-    });
-    if ((this.config.authMode ?? 'owner-bearer') !== 'cloudflare-access') {
-      return await mintRepositoryToken(this.config, repositoryUrl) ?? fallback();
-    }
-    if (!this.githubInstallations || !this.config.githubApp) return fallback();
-
-    let token: string | undefined;
-    let mintError: unknown;
-    try {
-      token = await mintPrincipalRepositoryToken({
-        config: this.config, principalId: ownerId, repositoryUrl,
-        installations: this.githubInstallations, requiredPermission: permission
-      });
-    } catch (error) {
-      mintError = error;
-    }
-
-    if (token) return token;
-
-    if (permission === 'write' && this.githubBinding) {
-      const refreshed = await this.refreshRepositoryToken(ownerId, repositoryUrl, 'write');
-      if (refreshed) return refreshed;
-    }
-
-    const fallbackToken = fallback();
-    if (fallbackToken) return fallbackToken;
-
-    if (mintError) throw mintError;
+  private async repositoryToken(ownerId: string, repositoryUrl: URL, permission: 'read' | 'write'): Promise<RepositoryCredential | undefined> {
+    const decision = await this.resolveRepositoryCredential(ownerId, repositoryUrl, permission);
+    if (decision.credential) return decision.credential;
+    if (decision.mintError !== undefined) throw decision.mintError;
     return undefined;
+  }
+
+  /**
+   * The credential decision behind `repositoryToken`, kept apart so a caller can tell the user lane's verdict
+   * from the App's. It throws only for the persisted user policy (a revoked authorization, a connection this
+   * runner cannot use, a failed owner lookup): those are policy and lifecycle answers, never to be passed over.
+   * They are given before any decision that carries no installation credential, so no App configuration, grant,
+   * mint or reconcile outcome can route around them. A failure of the App path itself (its mint, or the
+   * reconcile that precedes a write mint) is returned as `mintError` for the caller to raise or pass over; it
+   * never falls through to the fallback secret. `ownerUnreachable` is the user lane's terminal "nothing applies".
+   */
+  private async resolveRepositoryCredential(ownerId: string, repositoryUrl: URL, permission: 'read' | 'write'): Promise<RepositoryCredentialDecision> {
+    // The fallback decides from the status as it is when it is asked, not as it was when resolution began: a
+    // Disconnect or a reconnect can land during the awaits below, and only the current status says whether the
+    // legacy lane is open.
+    const fallback = (appMintError?: unknown): RepositoryCredential | undefined => {
+      const resolved = resolveGitHubFallbackCredential({
+        config: this.config,
+        principalId: ownerId,
+        metadata: this.metadata,
+        userAuthorization: this.userAuthorizationStatus(ownerId, repositoryUrl)
+      });
+      return resolved ? { ...resolved, ...(appMintError === undefined ? {} : { appMintError }) } : undefined;
+    };
+    const found = (credential: RepositoryCredential | undefined): RepositoryCredentialDecision => credential ? { credential } : {};
+    if (!isMultiPrincipal(this.config.authMode)) {
+      let appToken: string | undefined;
+      try {
+        appToken = await mintRepositoryToken(this.config, repositoryUrl);
+      } catch (error) {
+        return { mintError: error };
+      }
+      return found(appToken ? { token: appToken, source: 'github-app' } : fallback());
+    }
+
+    let mintError: unknown;
+    if (this.githubInstallations && this.config.githubApp) {
+      let token: string | undefined;
+      try {
+        token = await mintPrincipalRepositoryToken({
+          config: this.config, principalId: ownerId, repositoryUrl,
+          installations: this.githubInstallations, requiredPermission: permission
+        });
+      } catch (error) {
+        mintError = error;
+      }
+      if (token) return { credential: { token, source: 'github-app' } };
+
+      if (permission === 'write' && this.githubBinding) {
+        try {
+          const refreshed = await this.refreshRepositoryToken(ownerId, repositoryUrl, 'write');
+          if (refreshed) return { credential: { token: refreshed, source: 'github-app' } };
+        } catch (error) {
+          // The App path failed on its own: that ends the resolution rather than falling through to the
+          // fallback secret, but never past the persisted user policy, which refuses first.
+          this.assertUserPolicyOpen(ownerId, repositoryUrl);
+          return { mintError: error };
+        }
+      }
+    }
+
+    // No installation credential applies: no App is configured, nothing is granted, or the mint failed. The
+    // persisted user policy decides what stands in, so it is consulted whatever the App configuration is.
+    const lane = await this.userLane(ownerId, repositoryUrl);
+    if (lane.lane === 'user') {
+      return { credential: { token: lane.credential.token, source: 'github-user', userGeneration: lane.credential.generation } };
+    }
+    // Connected, but no installation of this owner is reachable by the user: nothing applies, and the
+    // legacy lane is closed to a connected principal.
+    if (lane.lane === 'owner-not-visible') return { ownerUnreachable: true, ...(mintError === undefined ? {} : { mintError }) };
+
+    const fallbackCredential = fallback(mintError);
+    if (fallbackCredential) return { credential: fallbackCredential };
+    return mintError === undefined ? {} : { mintError };
+  }
+
+  /** The login of a repository's owner as the URL spells it. */
+  private repositoryOwner(repositoryUrl: URL): string {
+    return repositoryUrl.pathname.replace(/^\/+/, '').split('/')[0] ?? '';
+  }
+
+  /**
+   * The stored (non-secret) GitHub user authorization of a principal for one repository, read straight from
+   * the database. The credential policy rests on it, not on the lifecycle service, so it holds whether or not
+   * OAuth and the keyring are configured on this runner. It exists only for a GitHub repository in a
+   * multi-principal deployment: the token and its status are about GitHub, and single-owner mode has no
+   * principals to authorize.
+   */
+  private userAuthorizationRecord(ownerId: string, repositoryUrl: URL): GitHubUserAuthorizationRecord | undefined {
+    if (!isMultiPrincipal(this.config.authMode) || repositoryUrl.hostname.toLowerCase() !== 'github.com') return undefined;
+    return readGitHubUserAuthorization(this.store.database, ownerId);
+  }
+
+  /** The stored status of the principal's GitHub user authorization, which decides whether the legacy fallback lane is open. */
+  private userAuthorizationStatus(ownerId: string, repositoryUrl: URL): GitHubUserAuthorizationStatus | undefined {
+    return this.userAuthorizationRecord(ownerId, repositoryUrl)?.status;
+  }
+
+  /**
+   * The persisted user policy for one repository, read when it is asked. It throws for a revoked authorization
+   * (`GITHUB_USER_AUTHORIZATION_REQUIRED`) and for a connected one this runner cannot use (`UNAVAILABLE`):
+   * neither lets any other credential stand in. It returns the lifecycle service for a connected
+   * authorization, and `undefined` when the legacy lane is open: no authorization, or one the person
+   * disconnected.
+   */
+  private userPolicy(ownerId: string, repositoryUrl: URL): GitHubUserAuthorizationService | undefined {
+    const record = this.userAuthorizationRecord(ownerId, repositoryUrl);
+    if (record === undefined || record.status === 'disconnected') return undefined;
+    if (record.status === 'revoked') throw githubUserAuthorizationRequired(record.reasonCode);
+    const service = this.githubBinding?.userAuthorizations;
+    if (!service) throw githubUserAuthorizationUnavailable();
+    return service;
+  }
+
+  /** Throws when the persisted user policy refuses every credential, and returns when some lane may still apply. */
+  private assertUserPolicyOpen(ownerId: string, repositoryUrl: URL): void {
+    this.userPolicy(ownerId, repositoryUrl);
+  }
+
+  /**
+   * The user token lane for one repository, decided by the persisted policy (see `userPolicy`): `legacy`
+   * means the fallback lane is open, and `user` or `owner-not-visible` come from the lifecycle for a
+   * connected principal.
+   */
+  private async userLane(ownerId: string, repositoryUrl: URL): Promise<GitHubUserLane> {
+    const service = this.userPolicy(ownerId, repositoryUrl);
+    return service ? await service.credentialFor(ownerId, this.repositoryOwner(repositoryUrl)) : { lane: 'legacy' };
+  }
+
+  /**
+   * GitHub rejected (401) the user token of `credential`. The user lane answers with its own current
+   * token, refreshing first when that is what the rejection means, or throws
+   * `GITHUB_USER_AUTHORIZATION_REQUIRED` when GitHub refuses the refresh. A rejection of an older
+   * generation revokes nothing.
+   */
+  private async recoverUserCredential(ownerId: string, credential: RepositoryCredential): Promise<RepositoryCredential> {
+    const service = this.githubBinding?.userAuthorizations;
+    if (!service || credential.userGeneration === undefined) {
+      throw new HarnessError('INTERNAL_ERROR', 'The GitHub user credential lost its authorization context', 500, false);
+    }
+    const recovered = await service.recoverRejected(ownerId, credential.userGeneration);
+    return { token: recovered.token, source: 'github-user', userGeneration: recovered.generation };
+  }
+
+  /**
+   * Runs one authenticated Git transfer. With the user token, a 401 recovers the token once and runs
+   * the transfer once more, and a SAML refusal becomes the per-organization error that names SSO and
+   * revokes nothing. Every other failure is final: no other credential is tried.
+   */
+  private async runWithCredential<T>(
+    ownerId: string,
+    repositoryUrl: URL,
+    credential: RepositoryCredential | undefined,
+    attempt: (token: string | undefined, usedTokens: readonly string[]) => Promise<T>
+  ): Promise<T> {
+    if (credential?.source !== 'github-user') return await attempt(credential?.token, []);
+    const owner = this.repositoryOwner(repositoryUrl);
+    const refusal = (error: unknown): unknown => error instanceof HarnessError && isGitHubSamlRefusal(error.message) ? githubSamlRefusal(owner) : error;
+    try {
+      return await attempt(credential.token, []);
+    } catch (error) {
+      if (!(error instanceof HarnessError && isGitHubCredentialRejection(error.message))) throw refusal(error);
+      const recovered = await this.recoverUserCredential(ownerId, credential);
+      try {
+        // The refused token is passed along so the retry's output is cleaned of it too.
+        return await attempt(recovered.token, [credential.token]);
+      } catch (retryError) {
+        throw refusal(retryError);
+      }
+    }
   }
 
   private auditWorkspaceMutation(
@@ -6508,6 +6946,30 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
   }
 
+  /**
+   * Closes a workspace during startup reconciliation. A close that fails only because durable
+   * session files could not be removed is deferred: the workspace stays EXPIRED_RECOVERABLE with
+   * its lineage records and closed admission, and a later close retries. Any other failure still
+   * stops the runner from starting.
+   *
+   * When startup verified that the executor is gone, a deferred workspace drops its container
+   * name: recovery and the auto-close unsaved-work check then use a recovery helper on the
+   * checkout instead of exec'ing into a container that no longer exists. A workspace still in
+   * creation keeps its name, because its executor may be live.
+   */
+  private async closeAtStartup(record: WorkspaceRecord, reason: string, executorMissing: boolean): Promise<void> {
+    try {
+      await this.closeRecord(record, reason);
+    } catch (error) {
+      if (!(error instanceof DurableCleanupError)) throw error;
+      const deferred = this.store.byId(record.id);
+      if (executorMissing && deferred?.status === 'EXPIRED_RECOVERABLE' && deferred.containerName !== null && deferred.containerName === record.containerName) {
+        this.store.updateFenced(deferred.id, deferred.generation, ['EXPIRED_RECOVERABLE'], { containerName: null });
+      }
+      process.stderr.write(`${JSON.stringify({ level: 'warn', time: Date.now(), msg: 'workspace close deferred: durable session files could not be removed', workspaceId: record.id, path: error.path, code: error.code })}\n`);
+    }
+  }
+
   private async closeRecord(record: WorkspaceRecord, reason: string): Promise<void> {
     let claimed = this.store.byId(record.id) ?? record;
     if (claimed.status !== 'REAPING') {
@@ -6765,10 +7227,53 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     } catch { /* the change is committed; a failed audit write must not report the save as failed */ }
   }
 
+  /**
+   * Records Docker activity that a reaper pass may not observe, a toolbox command that starts and ends
+   * between two passes, so the idle sweeps that clean up a container it left behind are owed.
+   */
+  private noteDockerActivity(now = Date.now()): void {
+    this.lastDockerActivityAt = now;
+    this.idleDockerSweepsOwed = 2;
+  }
+
+  /**
+   * Whether this reaper pass may run the toolbox sweep, which lists containers even when nothing is
+   * running. Without DOCKER_ON_DEMAND every pass does. With it, a pass sweeps while a workspace is
+   * enumerated or a toolbox container is live; after any Docker activity (seen by a pass or recorded by
+   * `noteDockerActivity`) it owes a closing sweep and a final one once a container that activity left
+   * behind is old enough to be stale, and after them it stops calling Docker, so an idle runner never
+   * wakes a suspended remote Docker host. The remaining reaper steps call Docker only when they have work:
+   * package GC only for a directory it cannot remove itself, and the workspace steps only for an
+   * enumerated workspace or a recoverable one whose auto-close is due (at most hourly while unsaved work
+   * defers it), so they need no gate.
+   */
+  private dockerSweepDue(now: number): boolean {
+    if (this.config.dockerOnDemand !== true) return true;
+    if (this.store.active().length > 0 || this.liveToolboxContainers.size > 0) {
+      this.noteDockerActivity(now);
+      return true;
+    }
+    if (this.idleDockerSweepsOwed >= 2) return true;
+    return this.idleDockerSweepsOwed === 1 && now - this.lastDockerActivityAt >= TOOLBOX_STALE_AFTER_MS;
+  }
+
+  /**
+   * The reaper sweeps that run regardless of workspaces. Package GC runs on every pass: it is limited to
+   * once an hour and calls Docker only for a directory it cannot remove itself. The stale toolbox sweep
+   * lists containers, so DOCKER_ON_DEMAND gates it.
+   */
+  private async sweepDocker(now: number): Promise<void> {
+    if (this.config.packagesEnabled === true) await this.packages.collectGarbage(now).catch(() => undefined);
+    if (!this.dockerSweepDue(now)) return;
+    const idle = this.store.active().length === 0 && this.liveToolboxContainers.size === 0;
+    const swept = await reapStaleToolboxContainers(this.instanceId, this.liveToolboxContainers, now).then(() => true, () => false);
+    // A failed idle sweep stays owed, so the next pass retries it before the runner goes quiet.
+    if (idle && swept && this.idleDockerSweepsOwed > 0) this.idleDockerSweepsOwed -= 1;
+  }
+
   private async reapExpired(): Promise<void> {
     const now = Date.now();
-    await reapStaleToolboxContainers(this.instanceId, this.liveToolboxContainers, now).catch(() => undefined);
-    if (this.config.packagesEnabled === true) await this.packages.collectGarbage(now).catch(() => undefined);
+    await this.sweepDocker(now);
     const hasDependencyWorkspaces = this.store.active().some((r) => r.status === 'ACTIVE' && r.networkProfile === 'dependency-access');
     if (hasDependencyWorkspaces) {
       const attestation = await this.networkProfileManager.checkAttestation().catch(() => ({ ok: false, reason: 'attestation probe failed' }));
@@ -6986,7 +7491,6 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
   }
 }
 
-/** Helpers that hold contents:write and need no checkout. */
 /**
  * A committed repository change stands even when the executor could not be resumed afterwards: the result
  * reports it, and the stored replay keeps the committed result. `workspace_recover` with mode `resume`
@@ -6999,8 +7503,6 @@ function withExecutorLeftPaused(result: RunnerResponse): RunnerResponse {
     data: { ...(result.data as Record<string, unknown>), executorResumed: false }
   };
 }
-
-const GITHUB_CHECKOUT_FREE_ACTIONS: ReadonlySet<string> = new Set(['pr_merge', 'pr_auto_merge_enable']);
 
 /** Mutations that can duplicate a visible side effect, so an `idempotencyKey` replays the first result. */
 const GITHUB_IDEMPOTENT_ACTIONS: ReadonlySet<string> = new Set([

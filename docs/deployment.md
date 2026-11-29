@@ -200,6 +200,16 @@ Under **Allowed redirect URIs**, configure the exact callback URLs required by t
   - `https://chatgpt.com/connector_platform_oauth_redirect`
   - `https://chatgpt.com/api/aip/p/oauth/callback`
 
+With the optional Cloudflare API integration in read-write mode, operators can
+manage this list from **Dashboard → Settings → MCP OAuth sessions → Allowed
+redirect URIs** instead of Zero Trust. The panel has presets for the clients
+above and for Gemini custom apps
+(`https://oauth-redirect.googleusercontent.com/r/*`); the preset list is owned
+by `OAUTH_REDIRECT_URI_PRESETS` in
+[`packages/contracts/src/oauth-grant-settings.ts`](../packages/contracts/src/oauth-grant-settings.ts),
+and the write rules by the
+[security model](security-model.md#inbound-mcp-oauth-session-lifetimes).
+
 #### Why Allowed redirect URIs and wildcards are required
 
 1. **RFC 7591 Dynamic Client Registration (DCR):** When an AI client initiates an OAuth connection to `https://harness.zuey.me/mcp`, it automatically sends metadata (including `redirect_uris`, `grant_types`, and `client_name`) to the Cloudflare Access registration endpoint (`/cdn-cgi/access/oauth/registration`). If the requested callback URI is not allowlisted in the Cloudflare application settings, Cloudflare rejects the request with `HTTP 400 Bad Request: {"error":"invalid_client_metadata","error_description":"redirect_uri is not allowed by the account configuration"}`.
@@ -541,6 +551,30 @@ owner supplies valid App credentials.
 
 This script is not Access/IdP verification; use the Access rollout checklist
 above for that distinct live claim.
+
+### GitHub user authorization and metadata schema v8
+
+GitHub user authorization (members connecting their own GitHub user) introduces
+metadata schema v8, so upgrade the runner before the API as for v6 and v7. A v7
+runner cannot start on a v8 ledger. The feature needs the runner-only keyring
+(`SECRET_KEYRING_FILE`) and the App's existing `GITHUB_APP_CLIENT_ID` and
+secret; the App needs no new setting and no new permission. Keep both in place
+while any principal is `connected`: without them (or without the keyring) that
+principal's GitHub access fails closed with `UNAVAILABLE` and Disconnect is
+unavailable. Prove the bounded
+v8 → v7 rollback on a copy of the production database before promoting the
+release:
+
+```bash
+npm run metadata:down:v7 -w @cloud-harness/runner -- /path/to/db
+```
+
+It requires the ledger to be version 8 and drops only the authorization table,
+discarding every stored GitHub user authorization. Run it before
+`metadata:down:v6`, which now requires a v7 ledger and refuses a v8 one;
+going from v8 to v5 is `down:v7`, then `down:v6`, then `down:v5`. Details and the
+effect on members are in
+[operations](operations.md#github-user-authorization-schema-rollback).
 
 ## GitHub Actions deployment
 

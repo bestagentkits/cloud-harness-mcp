@@ -61,11 +61,28 @@ The default `owner-bearer` mode authenticates one long-lived replayable owner
 secret and exposes MCP only. The opt-in `cloudflare-access` mode delegates
 login, OAuth discovery/token issuance, and coarse admission to Cloudflare
 Access. The origin derives identity only from the verified forwarded Access
-assertion; the opaque client bearer is not interpreted as identity. The two
-modes cannot be enabled ambiguously.
+assertion; the opaque client bearer is not interpreted as identity. The opt-in
+`oidc` mode is for instances hosted by an external platform such as TOSE: the
+origin verifies an RS256 bearer token against the issuer's JWKS and accepts it
+only when `iss` is the configured issuer, `aud` is exactly this instance's
+canonical URL, and `scope` carries the operator scope. A token minted for a
+sibling instance therefore fails the audience check even though it shares the
+issuer and signing keys. The issuer decides who may connect when it issues the
+token; the origin keeps no allowlist and serves no dashboard. It also requires
+the RFC 9068 header `typ: at+jwt`, so an ID token from the same issuer is not
+accepted as an access token. Because tokens are not introspected, removing a
+person at the issuer takes effect only when their issued tokens expire; the
+issuer should keep access tokens to 10 minutes or less and re-check its
+allowlist on refresh. A signing key withdrawn from the JWKS stops being accepted
+at the next successful key fetch (at most 5 minutes), or within 15 minutes while
+the JWKS endpoint fails. The issuer therefore publishes a new key before signing
+with it, keeps a retired key published until every token it signed has expired,
+and serves the same superset from every JWKS replica during a rollout
+([key rotation](configuration.md#oidc-bearer-tokens)). The modes cannot be enabled ambiguously.
 
 Access policies may offer GitHub and Google login, but Cloud Harness keys
-authorization only on Access-normalized `(issuer, subject)`. Email and display
+authorization only on Access-normalized `(issuer, subject)`; `oidc` mode keys it
+on the token's `(iss, sub)` in the same way. Email and display
 name are metadata, not linking signals. Subject recovery is an explicit,
 collision-checked operator mapping with a redacted audit record; there is no
 first-login or same-email takeover path. Cloudflare hostname ownership, Zero
@@ -242,12 +259,19 @@ Writes fail closed. The adapter re-reads the application, refuses the save when
 its OAuth configuration changed since the operator loaded the page, changes
 only the two grant fields, keeps policies attached by reference, and reports
 success only after a matching read-back. SCIM-enabled and non-self-hosted
-applications are refused because their full state cannot be round-tripped. On
+applications, and applications with an attached policy that has no id (which a
+PUT could only send inline, as a possible new policy), are refused because
+their full state cannot be round-tripped. An omitted Managed OAuth `enabled`
+flag on an existing OAuth configuration counts as on, as Cloudflare documents;
+an absent configuration or an ill-typed flag counts as off. On
 startup the runner applies the provider maximum only to a new install whose
 grant duration has never been set explicitly; it never overwrites a customised
 grant or an explicit access-token lifetime outside the panel bounds, and offers
 **Adopt** in Settings instead. Provider writes from one runner are serialized,
-so the startup default cannot replace a concurrent Dashboard save. Dashboard
+so the startup default cannot replace a concurrent Dashboard save. The revision
+check is a read-then-write guard, not an atomic compare-and-swap at Cloudflare:
+an edit made directly in Zero Trust between the adapter's re-read and its PUT is
+not detected, and the PUT replaces it. Dashboard
 saves are audited as `settings.oauth_grant.changed`; the startup default has no
 acting principal, so it is logged by the runner and shown in Settings as applied
 automatically at first start. A PUT that times out or fails server-side is
@@ -259,6 +283,64 @@ the provider boundary and the deferred owned authorization server are recorded
 in [ADR 0002](adr/0002-inbound-oauth-grant-provider.md). The Cloudflare
 exchange is unit-tested against a fetch double, not verified against a live
 account.
+
+The same adapter edits the Managed OAuth redirect allowlist
+(`oauth_configuration.dynamic_client_registration.allowed_uris`) from Dashboard
+Settings, under the same write rules: re-read, revision check, a PUT that
+changes only that list, and an order-insensitive read-back that must come from
+the same supported, Managed-OAuth-enabled application (a GET naming another
+application id is refused) and hold exactly the written entries, no more and no
+repeats. The BFF forwards the OAuth settings view only when it matches the
+strict `OAuthGrantSettingsViewSchema`. The allowlist
+decides where Access may deliver authorization codes, so the runner validates
+every entry it adds before calling Cloudflare: a literal `https://`, or
+`http://` on `localhost` and `127.0.0.1` only; the host as typed must be the
+host the URL parser reads; no backslash, control character, credentials, query
+string, or fragment; a wildcard only as a trailing `/*`, never origin-wide on a
+public host. Entries Cloudflare already holds, such as a native app's
+custom-scheme callback, are kept unchanged. Invalid entries are reported by
+position, never echoed. A provider list that is malformed, holds more entries
+than a save may send, or holds an entry with whitespace, a control character, a
+query string, credentials, a fragment, or excess length is neither shown nor
+replaceable from the Dashboard: the panel says why and points to Zero Trust, so
+such a value never reaches the browser or an audit record. The Gemini preset allows
+`https://oauth-redirect.googleusercontent.com/r/*` because Gemini's callback
+carries a per-account id, the same shape as the existing ChatGPT
+`connector/oauth/*` entry; the Access policy, not the callback, still decides
+who receives a token. Like the network default and the grant, this is an
+instance-wide setting that any authenticated dashboard principal may change,
+because every principal admitted by the Access policy is a trusted operator
+(see [Intended use](#intended-use)). Saves are audited as
+`settings.oauth_redirect_uris.changed` with the added and removed URIs. The
+dynamic-registration and loopback flags are shown but never written. The
+validator and presets live in
+[`packages/contracts/src/oauth-grant-settings.ts`](../packages/contracts/src/oauth-grant-settings.ts).
+
+Dashboard Settings can also register an OAuth client for the Gemini web app,
+whose own registration fails against Managed OAuth. The runner, not the API,
+posts the RFC 7591 registration: it discovers the endpoint from the Access team
+domain (`CLOUDFLARE_ACCESS_ISSUER`, which the runner reads from the same
+runtime environment as the API) and refuses an endpoint on another origin. Both
+requests reject redirects, stop after 10 seconds or when the dashboard request
+is cancelled, and read at most 64 KiB of response body. The
+registration endpoint is public and needs no Cloudflare credential. Input is
+limited to one Gemini per-account callback
+(`https://oauth-redirect.googleusercontent.com/r/<id>`), the client is always
+`client_secret_post`, and an answer that does not echo that callback and method
+is discarded. When the provider integration can read the allowlist, a callback
+that is not on it is refused before any request. The client secret passes
+through once: the runner returns it in the operation result, the BFF forwards
+it only inside the strict `OAuthClientRegistrationResultSchema` with
+`Cache-Control: no-store`, and both shells hold it in page state until the
+operator dismisses it, navigates, or leaves the page; the legacy shell also
+drops an answer that arrives after Settings re-rendered. It is never stored,
+logged, or audited; the audit event `oauth_client.registered` records only the
+client ID, not the per-account callback. A registered client grants nothing by
+itself: a token still requires passing the Access policy. Cloudflare returns no
+registration access token, so Cloud Harness cannot list or delete these
+clients; remove them in Zero Trust.
+The owner is
+[`apps/runner/src/oauth-client-registrar.ts`](../apps/runner/src/oauth-client-registrar.ts).
 
 ## MCP gateway egress and credential resolution
 
@@ -758,13 +840,60 @@ Repository code is never evaluated by the runner during clone.
 
 Optional GitHub App credentials remain in the runner. Access GitHub SSO never
 grants repository access. A separate principal-bound App installation and
-verified repository grant authorize private Git operations. Short-lived,
-repository-scoped tokens are supplied over stdin only to ephemeral clone,
-fetch, or push helpers; the stored remote stays credential-free and the helper
-environment never receives a token. Remote fetch/pull first stage outside the
+verified repository grant authorize private Git operations, or a member's own
+GitHub user authorization where one is connected (see
+[GitHub user authorization](#github-user-authorization-member-access)).
+Short-lived, repository-scoped tokens (or the user token) are supplied over
+stdin only to ephemeral clone, fetch, or push helpers; the stored remote stays
+credential-free and the helper's launch environment never receives a token.
+Remote fetch/pull first stage outside the
 executor and import without network or credentials. Push first stages a bare
 snapshot without credentials, then uses a separate networked helper. Transfer
 directories and helper containers are removed after the operation.
+
+#### Binding an installation to a principal
+
+Binding grants the principal every repository of an installation, so a valid
+Harness setup `state` is not enough: GitHub drops it when an already-installed
+App is configured, and a state proves only which principal started the flow,
+not that its GitHub user owns the installation. Every binding therefore runs a
+GitHub App user authorization (OAuth with PKCE). The runner keeps the PKCE
+verifier and the OAuth client secret; the one-time authorization `state` is
+stored hashed, expires after 10 minutes, and is consumed only by the principal
+that created it and by the browser holding the BFF's HttpOnly nonce cookie (the
+runner stores the nonce's SHA-256). With the user's token the runner requires
+the installation in `GET /user/installations` and ownership-level proof: the
+personal account itself, or an active organization owner. Organization
+membership alone is refused. The App JWT then verifies the installation, and
+the user token is revoked at GitHub (`DELETE /applications/{client_id}/token`,
+best effort) without ever being stored, logged, or returned. A
+wrong-principal, wrong-browser, expired, or replayed state is refused before
+any GitHub call. The browser nonce lives in a per-flow `__Host-` cookie named
+after a digest of the authorization `state`, so two authorizations in two tabs
+do not overwrite each other. A refused attempt is audited as
+`github.bind_refused` with the installation ID and error code only; a refused authorization state
+(replay, expiry, another principal or browser) is audited with the code and `stage: state`, never the
+state value, and is not deleted by the refusal. The
+executable owners are
+[`apps/runner/src/github-user-authorizer.ts`](../apps/runner/src/github-user-authorizer.ts)
+and [`apps/runner/src/github-binding-service.ts`](../apps/runner/src/github-binding-service.ts).
+The OAuth client secret follows the App key boundary: runner-only, blanked for
+the API and enforced by
+[`scripts/verify-compose-boundaries.mjs`](../scripts/verify-compose-boundaries.mjs).
+
+Bindings created before this check existed were not user-verified. They are not
+blocked or migrated, and `reconcile` keeps verifying them with the App JWT only.
+A user whose authorization proves ownership of the installation (the personal
+account, or an active organization owner) may take over a binding held by
+another principal: the runner replaces it in one transaction, removes the
+previous holder's grants, and audits `github.rebound` with the new principal
+and the replaced principal's ID (never a token). The replaced principal's own audit shows
+`github.unbound` with the reason `rebound` and the account login, in the same transaction and without
+naming the new holder. This is how the real owner
+recovers an installation that an unverified binding locked out; a wrong GitHub
+user cannot, and the attempt is refused and audited. An operator can also
+disconnect a binding from the holder's dashboard. See
+[GitHub App private repositories](github-app-private-repositories.md#upgrade-notes-and-reclaiming-a-binding).
 
 #### Operator-supplied GitHub credential fallback
 
@@ -778,7 +907,7 @@ also accepting a `_FILE` form); then
 the requesting principal.
 
 The environment source is honored **only** in `owner-bearer` mode. In
-`cloudflare-access` (multi-principal) mode it is refused entirely, because a
+the multi-principal `cloudflare-access` and `oidc` modes it is refused entirely, because a
 single operator-wide credential must never stand in for a different
 principal's App grant; those deployments use the per-principal secret instead.
 Values that cannot be GitHub credentials (shorter than 20 characters or
@@ -789,10 +918,146 @@ with the ingest-time redactor. The owning resolution logic and its tests are
 and
 [`apps/runner/test/github-credential-fallback.test.ts`](../apps/runner/test/github-credential-fallback.test.ts).
 
+In the multi-principal modes this fallback is eligible only for a principal that
+has no GitHub user authorization or disconnected it. A `connected` principal
+uses the user token lane, and a `revoked` one gets
+`GITHUB_USER_AUTHORIZATION_REQUIRED`; the secret never stands in for either (see
+[GitHub user authorization](#github-user-authorization-member-access)).
+
 This fallback is deliberately weaker than an App token: a personal access token
 is not scoped to one repository and cannot be bounded by an installation grant,
 so prefer the narrowest fine-grained token, or a GitHub App where one is
 practical.
+
+#### GitHub user authorization (member access)
+
+In `cloudflare-access` and `oidc` modes a member can connect their own GitHub
+user from Dashboard → Integrations → GitHub → GitHub user, so repository access
+follows what that person can reach instead of an installation binding they do
+not own or a shared personal access token. It is a second `purpose` of the same
+authorization flow as binding (PKCE, one-time `state` bound to the principal and
+browser, per-flow `__Host-` cookie). The purpose is read only from the stored
+server-side state, never from the URL or body, so a `bind` state cannot be
+replayed as `user`. The `user` purpose requests `scope=offline_access`, which
+GitHub documents as returning an expiring access token and a refresh token even
+when the App is not configured for expiring tokens, so no App setting is
+required. It does no organization-owner proof and does not need **Members:
+Read-only**. Connect fails closed when GitHub's response lacks the refresh
+token or either lifetime.
+
+**Credential selection.** For a github.com repository the runner resolves, in
+order: the principal's installation token (a binding, unchanged); then the user
+token; then the legacy fallback. The stored status decides the lane, not
+whether token material exists:
+
+| Stored status | Resolution for a repository the binding does not cover |
+| --- | --- |
+| none, or `disconnected` | Legacy `principal-global-secret` lane, if configured. |
+| `connected` | User-token lane, terminal. |
+| `revoked` | `GITHUB_USER_AUTHORIZATION_REQUIRED`, even when a fallback secret exists. |
+
+Only an explicit Disconnect moves `revoked` to `disconnected`, and only a
+successful `user` authorization moves either back to `connected`, so the lane
+changes by the person's action, never as a side effect of GitHub refusing a
+token. A person with no user authorization keeps the legacy lane exactly as
+before.
+
+- **Owner pre-check.** The user token is used only when the repository owner has
+  a GitHub App installation in `GET /user/installations` (filtered to this App,
+  cached for a short time per principal). That is an owner-level check, not a
+  per-repository listing, so GitHub decides repository access and the person's
+  own rate limit is spared. When the owner is unreachable, no credential is
+  used: a public repository still clones anonymously, `github_action` returns
+  `REPOSITORY_OPERATION_NOT_AUTHORIZED`, and the legacy fallback secret is not
+  consulted. This is terminal too: a failed anonymous clone is not retried with
+  an App token.
+- **Workspace repository only.** A user token acts on the repository recorded
+  for the workspace and nowhere else, though the person may reach many. Every use
+  (the clone, fetch, and push URLs, the reconcile probe, `GH_REPO` for
+  `github_action` and `github_read`, and the owner pre-check) is derived from the
+  workspace record, never from a caller's input, a remote or URL in the checkout,
+  or `.git/config`: `git_fetch`, `git_pull`, and `git_push` accept only
+  `remote: origin`, and the token-holding helpers get no checkout. Because a
+  review thread is addressed by a global node ID, `pr_review_reply`,
+  `pr_review_thread_resolve`, and `pr_review_thread_unresolve` first confirm that
+  the thread belongs to `GH_REPO` and refuse otherwise.
+- **Terminal lane.** Once selected, the outcome is final. A 403, 404, SAML
+  enforcement, refresh failure, read-only member's push, or provider outage
+  never switches to an App token, a PAT, or the runner environment. Clone, fetch,
+  push, `github_action`, and `github_read` share the rule (the reconcile probe
+  has no recovery retry).
+  The only retry is one recovery of the same lane: on a 401 the runner reads the
+  current token (refreshing if that is what the rejection means) and repeats the
+  request once. A second refusal is final.
+- **No PAT or App fallback after revocation.** A fallback secret is never a
+  recovery path for a refused user token.
+- **Capabilities.** `workspace_capabilities` and the fallback helpers account for
+  a connected authorization rather than advertising a secret that would not be
+  used. App-only actions such as repository creation stay App-only.
+- **SAML single sign-on** is a state of one organization. GitHub's refusal is
+  returned per request as `GITHUB_PERMISSION_MISSING` naming that organization's
+  SSO page, and revokes nothing; other organizations keep working.
+- **`oidc` onboarding** has no dashboard to connect from and is out of scope here
+  (tracked in #655).
+
+**Storage.** One row per principal in `github_user_authorizations` (a runner
+metadata table; `principal_id` is unique, with `ON DELETE RESTRICT` so deleting a
+principal must remove the row explicitly). `github_user_id` is not unique: a
+person can be two principals, and attribution comes from audit by principal plus
+GitHub user ID. The access and refresh tokens are sealed together as one
+`SecretKeyring` envelope bound to the principal and the row's `generation`, so a
+ciphertext moved to another principal or generation fails to decrypt. The row
+keeps only non-secret status, login, reason code and expiries once revoked or
+disconnected; the envelope is cleared. Every write is a compare-and-swap on
+`generation` and no transaction spans a GitHub request, so a refresh finishing
+after a Disconnect cannot restore the credential, a stale 401 cannot revoke a
+newer authorization, and refresh is single-flight per principal. A token is
+renewed shortly before it expires. `secrets:rekey` re-encrypts the row without
+changing `generation`, so an in-flight refresh still wins its swap. The
+authorization store is built before the secret store, so a key version the
+keyring lacks disables every secret surface instead of letting a global-secret
+credential stand in for a token that cannot be opened. The same fail-closed rule
+covers a runner that holds a `connected` row but lacks the OAuth client
+credentials or the keyring: every GitHub credential request returns a
+non-retryable `UNAVAILABLE` naming `GITHUB_APP_CLIENT_ID`,
+`GITHUB_APP_CLIENT_SECRET` and `SECRET_KEYRING`, no PAT is used, and Disconnect
+is unavailable until the configuration is restored. Connecting without a
+keyring likewise returns a non-retryable `UNAVAILABLE`.
+
+**Revocation and loss.** GitHub refusing the refresh token (`bad_refresh_token`)
+or an expired refresh token revokes (`revoked`, with a reason code). Disconnect
+revokes the access token with `DELETE /applications/{client_id}/token`, best
+effort, and never calls `…/grant`, which would remove the user's whole
+authorization of the App. If the runner crashes after GitHub rotates the refresh
+token but before the row is written, that refresh token is lost and the person
+reconnects; this is accepted. Audit entries are `github.user_authorized` (login,
+GitHub user ID), `github.user_authorization_revoked` (reason code) and
+`github.user_disconnected`; there is no per-refresh entry and no token material
+anywhere in audit, logs, results, errors, or API responses. User tokens used by
+an operation, before and after a refresh, are also redacted from helper output.
+A Disconnect voids every authorization completion in flight: one that loses
+that race revokes the token pair it just received at GitHub, stores nothing, and
+asks the person to start the connection again. Write
+`github_action` entries and clone failures name the credential as
+`credentialSource` (`github-app`, `github-user`, `principal-global-secret`,
+`runner-environment`, `none`), never the token.
+
+**Residual risk.** One stored credential spans every repository in the
+intersection of what the App is installed on and what the user can access, for up
+to 8 hours per access token (the refresh token extends it until it expires or
+is revoked). GitHub's `repository_id` narrowing exists only on the code exchange,
+not on refresh, and is ignored when the user or App cannot access that
+repository. The documented position is therefore that there is no documented way
+to narrow a shared stored credential for each helper call, not that user tokens
+can never be narrowed. A token also carries the person's own permissions, so a
+member who can push to a repository the App is installed on can push through the
+harness. The executable owners are
+[`apps/runner/src/github-user-authorization-service.ts`](../apps/runner/src/github-user-authorization-service.ts),
+[`apps/runner/src/github-user-authorization-store.ts`](../apps/runner/src/github-user-authorization-store.ts),
+[`apps/runner/src/github-user-authorizer.ts`](../apps/runner/src/github-user-authorizer.ts),
+[`apps/runner/src/github-user-lane.ts`](../apps/runner/src/github-user-lane.ts),
+and the selection in
+[`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts).
 
 ### Owner-scoped repository cache isolation
 
@@ -882,7 +1147,9 @@ The decision record is
 
 ### Brokered GitHub actions
 
-Authenticated GitHub operations (`pr_list`, `pr_view`, `pr_create`, `pr_update`, `pr_comment`, `pr_review_threads`, the review, reviewer, draft/ready, and merge actions listed in `docs/mcp-api.md`, `issue_list`, `issue_view`, `issue_create`, `issue_comment`, `issue_comment_update`, `label_create`, `issue_labels_add`, `issue_labels_remove`, `issue_update`, `issue_publish`) are executed through the `github_action` tool using an ephemeral helper container (`worker/gh-helper.sh`). Action-scoped tokens (`pull_requests: read|write`, `issues: read|write`, each also carrying `contents: read`) are minted by the runner from the trusted GitHub App installation, or resolved from the operator fallback described above when no App token is available, and passed exclusively via `stdin`. `pr_merge` and `pr_auto_merge_enable` additionally mint `contents: write`, and are refused with `GITHUB_PERMISSION_MISSING` naming both scopes when the token GitHub reports lacks it; they never widen any other action. Issue actions that take a number (`issue_view`, `issue_comment`, `issue_update`, `issue_labels_add`, `issue_labels_remove`, `issue_publish`) also ask for `pull_requests` at the same level, because every pull request is also an issue and `gh` resolves the number through `issueOrPullRequest`, which GitHub refuses for a pull request without that permission. That scope is optional: when the installation does not grant it, the runner mints the issues-only token instead, and GitHub's refusal on a pull request number (`Resource not accessible by integration`) is reported as `GITHUB_PERMISSION_MISSING` naming `pull_requests` and the matching `pr_*` action. The accompanying `contents: read` is required for the action to work at all: `gh` resolves repository metadata (such as `defaultBranchRef`) over the GraphQL API, and GitHub refuses those fields for a token narrowed to the action scope alone. The helper container runs read-only with dropped capabilities, and is forcibly removed on all exit paths in a `try/finally` block. Credentials resolved this way never enter the helper environment, workspace filesystem, workspace environment, client result, or audit payload.
+Authenticated GitHub operations (`pr_list`, `pr_view`, `pr_create`, `pr_update`, `pr_comment`, `pr_review_threads`, the review, reviewer, draft/ready, and merge actions listed in `docs/mcp-api.md`, `issue_list`, `issue_view`, `issue_create`, `issue_comment`, `issue_comment_update`, `label_create`, `issue_labels_add`, `issue_labels_remove`, `issue_update`, `issue_publish`) are executed through the `github_action` tool using an ephemeral helper container (`worker/gh-helper.sh`). Action-scoped tokens (`pull_requests: read|write`, `issues: read|write`, each also carrying `contents: read`) are minted by the runner from the trusted GitHub App installation, or resolved from the principal's GitHub user authorization or the operator fallback described above when no App token is available, and passed exclusively via `stdin`. A GitHub user token is not narrowed to an action scope: it carries the person's own permissions, and GitHub decides what the action may do. `pr_merge` and `pr_auto_merge_enable` additionally mint `contents: write`, and are refused with `GITHUB_PERMISSION_MISSING` naming both scopes when the token GitHub reports lacks it; they never widen any other action. Issue actions that take a number (`issue_view`, `issue_comment`, `issue_update`, `issue_labels_add`, `issue_labels_remove`, `issue_publish`) also ask for `pull_requests` at the same level, because every pull request is also an issue and `gh` resolves the number through `issueOrPullRequest`, which GitHub refuses for a pull request without that permission. That scope is optional: when the installation does not grant it, the runner mints the issues-only token instead, and GitHub's refusal on a pull request number (`Resource not accessible by integration`) is reported as `GITHUB_PERMISSION_MISSING` naming `pull_requests` and the matching `pr_*` action. The accompanying `contents: read` is required for the action to work at all: `gh` resolves repository metadata (such as `defaultBranchRef`) over the GraphQL API, and GitHub refuses those fields for a token narrowed to the action scope alone. The helper container runs read-only with dropped capabilities, and is forcibly removed on all exit paths in a `try/finally` block. The credential reaches the helper only over `stdin`: `gh-helper.sh` reads it and exports `GH_TOKEN` inside the helper process, so it is in that process's environment for the length of the call. It is never in the executor, the container's launch environment, `docker inspect`, the workspace filesystem or environment, a client result, or an audit payload.
+
+The helper never mounts the workspace checkout. It runs as the executor's uid, so Git would trust a checkout written by repository-controlled code (`safe.directory` does not apply to a same-uid owner), and a read-only mount still lets Git read and act on `.git/config`. Every action therefore names its target through `GH_REPO` and explicit numbers or refs, and the helper starts in `/tmp`. As a second layer, `worker/gh-helper.sh` pins Git to a fixed configuration for any `git` that `gh` spawns while the token is held: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CEILING_DIRECTORIES=/`, and `GIT_CONFIG_COUNT` entries (which outrank repository config) for `core.fsmonitor=false`, `core.hooksPath=/dev/null`, an empty `credential.helper`, and `http.followRedirects=false`. `test/integration/gh-helper.docker.test.ts` proves this against the real image with a hostile checkout.
 
 The merge-train actions follow the same model with their own GitHub permission: `commit_status_get`/`commit_status_create` mint `statuses: read|write`, `check_runs_list` mints `checks: read`, and `workflow_runs_list`, `workflow_run_view`, `workflow_dispatch`, and `workflow_run_rerun_failed` mint `actions: read|write`, each beside `contents: read`. A dispatch runs workflow code the repository already holds on the named ref; it passes only string inputs and never a harness credential. The helper validates SHAs, refs, workflow identifiers, and run IDs before placing them in a REST path.
 
@@ -892,7 +1159,7 @@ Repository creation (`github_repository_create`) is a separate, workspace-free
 tool, because the repository does not exist yet and `workspace_open` must never
 create one as a side effect of a clone failure. It creates organization-owned
 repositories only, through the requesting principal's own GitHub App
-installation on that organization (in `cloudflare-access` mode, never the
+installation on that organization (in `cloudflare-access` or `oidc` mode, never the
 operator-configured installation; in `owner-bearer` mode, the configured
 installation only after GitHub confirms it belongs to the requested
 organization). Before minting anything, the runner verifies the installation
@@ -992,7 +1259,7 @@ Standard executors strictly preserve `--read-only`, `--cap-drop ALL`, `--securit
 
 When `exec_run` is invoked with `privileged: true`:
 
-1. Privileged execution is supported in `cloudflare-access` mode (where the operator dashboard is authenticated via Cloudflare Access) and is disabled in `owner-bearer` mode to prevent self-approval.
+1. Privileged execution is supported in `cloudflare-access` mode (where the operator dashboard is authenticated via Cloudflare Access) and is disabled in `owner-bearer` and `oidc` modes, which have no operator dashboard, to prevent self-approval.
 2. In `cloudflare-access` mode, an unapproved request is rejected with `PRIVILEGE_APPROVAL_REQUIRED` and returns a single-use `grantId` bound to the command and working directory with a 60-second TTL.
 3. The operator must explicitly approve the grant via the authenticated Dashboard BFF API (`POST /api/v1/privilege-grants/:grantId/approve`). MCP clients cannot self-approve.
 4. The caller provides the `approvalGrantToken`. The runner validates the grant and command/cwd hash, atomically consumes it (single-use), and executes the command in an isolated ephemeral container with `try/finally` cleanup. The standard executor container remains permanently hardened and unmodified.
@@ -1819,7 +2086,7 @@ To prevent late-stage workflow failures where an agent completes extensive edits
 - **`workspace_capabilities` and `workspace_status`:** Inspectable at any point without modifying state, minting tokens, or launching containers. Returns structured `capabilities.repository` (`read`, `push`, `issuesRead`, `issuesWrite`, `pullRequestsRead`, `pullRequestsWrite`), `permissions`, and `operations`.
 - **Policy-driven derivation:** Capabilities reflect Cloud Harness security policy:
   - In `owner-bearer` mode, write capabilities require a configured GitHub App installation on GitHub repositories.
-  - In `cloudflare-access` mode, write capabilities are derived from verified GitHub App installation grants bound to the authenticated principal.
+  - In `cloudflare-access` and `oidc` modes, write capabilities are derived from verified GitHub App installation grants bound to the authenticated principal.
   - In local stdio mode, capabilities reflect explicit operator flags (`--git-push`, `--git-network`).
 - **Structured denial error:** Unauthorized operations reject immediately with `REPOSITORY_OPERATION_NOT_AUTHORIZED` (403, non-retryable) indicating the exact `operation`, `repository`, and `requiredCapability` (e.g. `repository.push`, `repository.issuesWrite`, `repository.pullRequestsWrite`).
 

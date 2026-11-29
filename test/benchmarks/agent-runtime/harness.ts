@@ -304,7 +304,6 @@ export function fauxSessionFactory(steps: ModelStep[], onRequest: (messageCount:
         retry: { enabled: false, maxRetries: 0, provider: { timeoutMs: start.limits.deadlineMs, maxRetries: 0, maxRetryDelayMs: 0 } },
         images: { autoResize: false, blockImages: true },
         enableSkillCommands: false,
-        enableInstallTelemetry: false,
         enableAnalytics: false,
         packages: [], extensions: [], skills: [], prompts: [], themes: [],
         defaultTools: start.tools
@@ -359,6 +358,14 @@ export class WorkerRecordObserver {
     this.inputTokens = usage.input;
     this.outputTokens = usage.output;
   }
+}
+
+/**
+ * Counts transcript messages the way request counters do: without system messages. Pi 1.x keeps
+ * its system prompt as a transcript message, which the runner never persists or replays.
+ */
+export function conversationMessageCount(messages: ReadonlyArray<{ role: string }>): number {
+  return messages.filter((message) => message.role !== 'system').length;
 }
 
 /** Model-request counters a runtime collects through `fauxSessionFactory`. */

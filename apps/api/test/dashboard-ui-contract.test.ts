@@ -394,7 +394,7 @@ describe('dashboard static UI contract', () => {
     expect(DASHBOARD_PAGES.find((page) => page.id === 'mcp-servers')?.nav).toBe(true);
     for (const endpoint of [
       "api('/projects')", "api('/secrets')", "api('/artifacts',", '`/audit?limit=50', "api('/github')", "api('/profile')",
-      "'/github/setup'", "'/github/complete'", "'/github/reconcile'", "'/github/disconnect'", '`/environments/${'
+      "'/github/setup'", "'/github/authorize'", "'/github/complete'", "'/github/reconcile'", "'/github/disconnect'", "'/github/user/disconnect'", "purpose: 'user'", '`/environments/${'
     ]) expect(script).toContain(endpoint);
     expect(script).toContain('expectedGeneration');
     expect(script).toContain('retentionSeconds');
@@ -498,8 +498,11 @@ describe('dashboard static UI contract', () => {
 
   it('keeps the server version in the persistent sidebar rail', () => {
     expect(html).toContain('class="sidebar-version"');
+    // The version foot opens the Changelog, and the loader keeps the envelope's truncation flag.
+    expect(html).toContain('<a class="sidebar-version" href="/dashboard/changelog"');
+    expect(readFileSync(new URL('../dashboard/dashboard.js', import.meta.url), 'utf8')).toContain("renderChangelog({ ...result.data, truncated: result.truncated === true })");
     expect(html).toContain('__CH_VERSION__');
-    expect(html).toContain('<span class="sr-only">Server version</span>');
+    expect(html).toContain('<span class="sr-only">Server version </span>');
     expect(css).toContain('.sidebar-version');
     expect(css).toContain('.app-shell.nav-collapsed .sidebar-version');
   });

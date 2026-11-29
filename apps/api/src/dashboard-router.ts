@@ -1,5 +1,5 @@
 import express, { Router, type NextFunction, type Response } from 'express';
-import { InstanceSettingsUpdateInputSchema, OAuthGrantSettingsUpdateInputSchema, RepositorySelectorSchema, TOOL_SCHEMA_BY_NAME, type ApiConfig, type RunnerOperation, type RunnerPrincipalSelector, type RunnerResponse } from '@cloud-harness/contracts';
+import { InstanceSettingsUpdateInputSchema, OAuthClientRegistrationInputSchema, OAuthGrantSettingsUpdateInputSchema, OAuthRedirectUrisUpdateInputSchema, RepositorySelectorSchema, TOOL_SCHEMA_BY_NAME, type ApiConfig, type RunnerOperation, type RunnerPrincipalSelector, type RunnerResponse } from '@cloud-harness/contracts';
 import { z } from 'zod';
 import { principalFromAuthInfo } from './auth.js';
 import { agentNeedsAttention, buildActivityProjection, buildRepositoryExplorerProjection, buildMetricsProjection, buildOverviewProjection, buildReliabilityProjection, METRIC_WINDOWS, mapDashboardData, sendRunnerResponse, type DashboardResponseOperation } from './dashboard-response.js';
@@ -13,6 +13,7 @@ import { registerDashboardGatewayRoutes } from './dashboard-gateway-router.js';
 import { registerDashboardTerminalRoutes } from './dashboard-terminal-router.js';
 import { registerDashboardTraceRoutes } from './dashboard-traces-router.js';
 import type { McpGatewayService } from './mcp-gateway/service.js';
+import { loadChangelog } from './dashboard-changelog.js';
 import { serverVersion } from './version.js';
 
 const THEME_COOKIE = 'ch-dashboard-theme';
@@ -178,6 +179,13 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
     });
   });
 
+  router.get('/api/v1/changelog', (request: DashboardRequest, response) => {
+    const selected = principal(request, response);
+    if (!selected || selected.kind !== 'external') return;
+    const changelog = loadChangelog();
+    response.json({ data: { version: serverVersion, available: changelog.available, releases: changelog.releases }, truncated: changelog.truncated });
+  });
+
   router.put('/api/v1/preferences', (request: DashboardRequest, response) => {
     const selected = principal(request, response);
     if (!selected || selected.kind !== 'external') return;
@@ -280,6 +288,40 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
         return;
       }
       sendRunnerResponse(response, 'oauth_settings_update', await runner.callInternal('oauth_settings_update', OAuthGrantSettingsUpdateInputSchema.parse(request.body), selected));
+    } catch (error) { next(error); }
+  });
+
+  router.post('/api/v1/settings/oauth/redirect-uris', async (request: DashboardRequest, response, next) => {
+    try {
+      const selected = principal(request, response);
+      if (!selected) return;
+      if (!runner.callInternal) {
+        response.status(503).json({ error: 'settings_unavailable', message: 'Settings are temporarily unavailable.' });
+        return;
+      }
+      sendRunnerResponse(response, 'oauth_redirect_uris_update', await runner.callInternal('oauth_redirect_uris_update', OAuthRedirectUrisUpdateInputSchema.parse(request.body), selected));
+    } catch (error) { next(error); }
+  });
+
+  router.post('/api/v1/settings/oauth/clients', async (request: DashboardRequest, response, next) => {
+    try {
+      const selected = principal(request, response);
+      if (!selected) return;
+      if (!runner.callInternal) {
+        response.status(503).json({ error: 'settings_unavailable', message: 'Settings are temporarily unavailable.' });
+        return;
+      }
+      // A browser that leaves before discovery finishes must not trigger a registration it will never see.
+      const disconnected = new AbortController();
+      const onClose = () => { if (!response.writableFinished) disconnected.abort(); };
+      response.on('close', onClose);
+      try {
+        const result = await runner.callInternal('oauth_client_register', OAuthClientRegistrationInputSchema.parse(request.body), selected, disconnected.signal);
+        if (disconnected.signal.aborted || response.headersSent) return;
+        sendRunnerResponse(response, 'oauth_client_register', result);
+      } finally {
+        response.off('close', onClose);
+      }
     } catch (error) { next(error); }
   });
 
@@ -714,6 +756,7 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
     }
     const bodyError = error as { type?: string };
     if (bodyError?.type === 'entity.too.large') { response.status(413).json({ error: 'request_too_large' }); return; }
+    if (bodyError?.type === 'entity.parse.failed') { response.status(400).json({ error: 'invalid_request', message: 'The request body is not valid JSON.' }); return; }
     response.status(500).json({ error: 'internal_error', message: 'The workspace service could not complete the request.' });
   });
   return router;

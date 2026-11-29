@@ -140,10 +140,10 @@ async function command(program, args, { cwd = getWorkspaceRoot(), env = process.
     try {
       child = spawn(program, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     } catch (error) {
-      // Windows refuses a file that is not a program with an error Node throws rather than emits, which is
-      // an execution failure like any other. Elsewhere a synchronous throw stays a caller error.
-      if (process.platform !== 'win32' || typeof error?.errno !== 'number') throw error;
-      resolvePromise({ output: error.message, exitCode: 1, truncated: false });
+      // Some exec failures (ENOEXEC on macOS's posix_spawn, EMFILE/EAGAIN anywhere, and Windows refusing a
+      // file that is not a program) throw synchronously instead of emitting 'error'; they are the same
+      // failed run, not an invalid request.
+      resolvePromise({ output: error instanceof Error ? error.message : String(error), exitCode: 1, truncated: false });
       return;
     }
     if (process.env.CH_OPERATION_PID_FILE) {

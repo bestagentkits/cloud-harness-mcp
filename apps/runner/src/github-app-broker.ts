@@ -1,5 +1,5 @@
 import { createAppAuth } from '@octokit/auth-app';
-import { HarnessError, type RunnerConfig } from '@cloud-harness/contracts';
+import { HarnessError, isMultiPrincipal, type RunnerConfig } from '@cloud-harness/contracts';
 import type { GitHubInstallationStore } from './github-installation-store.js';
 
 export type GitHubPermissionScope = 'issues' | 'pull_requests' | 'contents' | 'statuses' | 'checks' | 'actions';
@@ -38,6 +38,7 @@ const GITHUB_ACTION_PERMISSIONS: Record<string, GitHubActionPermissions> = {
   pr_comment: { scope: 'pull_requests', write: true },
   pr_review_threads: { scope: 'pull_requests', write: false },
   pr_reviews: { scope: 'pull_requests', write: false },
+  pr_diff: { scope: 'pull_requests', write: false },
   pr_review: { scope: 'pull_requests', write: true },
   pr_review_comment: { scope: 'pull_requests', write: true },
   pr_review_reply: { scope: 'pull_requests', write: true },
@@ -52,6 +53,7 @@ const GITHUB_ACTION_PERMISSIONS: Record<string, GitHubActionPermissions> = {
   pr_auto_merge_disable: { scope: 'pull_requests', write: true },
   commit_list: { scope: 'contents', write: false },
   compare: { scope: 'contents', write: false },
+  file_read: { scope: 'contents', write: false },
   release_list: { scope: 'contents', write: false },
   tag_list: { scope: 'contents', write: false },
   ref_get: { scope: 'contents', write: false },
@@ -114,6 +116,13 @@ export async function mintPrincipalRepositoryToken(input: {
     String(input.config.githubApp.appId) !== installation.appId
   ) throw repositoryNotAuthorized();
 
+  // A grant recorded before the installation's Contents level was tracked can outlive the permission
+  // being revoked. Git refuses such a token with 403, so hand out none and let the caller fall back.
+  if (installation.contents === 'none') {
+    if (requiredPermission === 'write') throw repositoryNotAuthorized();
+    return undefined;
+  }
+
   return mintForInstallation(input.config.githubApp, installation.installationId, repository);
 }
 
@@ -131,9 +140,7 @@ export async function mintPrincipalRepositoryScopedToken(input: {
 }): Promise<MintedInstallationToken | undefined> {
   if (!input.config.githubApp || input.repositoryUrl.hostname.toLowerCase() !== 'github.com') return undefined;
   const { owner, repository } = parseGitHubRepository(input.repositoryUrl);
-  const authMode = input.config.authMode ?? 'owner-bearer';
-
-  if (authMode === 'cloudflare-access') {
+  if (isMultiPrincipal(input.config.authMode)) {
     if (!input.installations) {
       if (input.requiredPermission === 'write') {
         throw repositoryNotAuthorized();
