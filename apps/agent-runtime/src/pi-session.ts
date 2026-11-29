@@ -28,8 +28,8 @@ export interface SessionStatsLike {
 export interface AgentSessionLike {
   subscribe(listener: (event: AgentSessionEvent) => void): () => void;
   prompt(text: string, options?: { expandPromptTemplates?: boolean }): Promise<void>;
-  steer(text: string): Promise<void>;
-  followUp(text: string): Promise<void>;
+  steer(text: string): Promise<unknown>;
+  followUp(text: string): Promise<unknown>;
   abort(): Promise<void>;
   waitForIdle(): Promise<void>;
   readonly messages: ReadonlyArray<{
@@ -136,7 +136,6 @@ export function createPiSessionFactory(gatewayBaseUrl: string): AgentSessionFact
       },
       images: { autoResize: false, blockImages: true },
       enableSkillCommands: false,
-      enableInstallTelemetry: false,
       enableAnalytics: false,
       packages: [],
       extensions: [],
