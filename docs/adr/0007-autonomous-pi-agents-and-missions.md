@@ -86,8 +86,9 @@ Any phase that cannot keep all of these intact stops and is redesigned:
 
 ## Consequences
 
-- Public contracts grow: `agent_run`, `agent_result`, `agent_events`, possibly
-  `agent_wait`, and later the `mission_*` tools. Their schemas, the
+- Public contracts grow: `agent_run`, `agent_result`, `agent_events`, an
+  extended `operation_wait` (no separate `agent_wait`), and later the
+  `mission_*` tools. Their schemas, the
   `docs/mcp-api.md` guide, the cloudharness skill and the docs site must change
   together.
 - New event types are added; old event names and payloads stay valid.
