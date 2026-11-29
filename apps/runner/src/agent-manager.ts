@@ -10,6 +10,8 @@ import {
   type AgentModelProfile,
   type AgentModelProfileMetadata,
   type AgentProxyOperation,
+  type AgentNextAction,
+  type AgentOutcome,
   type AgentRuntimeKind,
   type AgentStatus,
   type GuidanceProfile,
@@ -90,6 +92,7 @@ const SPEND_SWEEP_MIN_AGE_MS = 60_000;
 const AGENT_OPERATIONS: Readonly<Partial<Record<RunnerOperation, true>>> = {
   agent_spawn: true,
   agent_status: true,
+  agent_result: true,
   agent_logs: true,
   agent_message: true,
   agent_cancel: true,
@@ -178,6 +181,33 @@ export type AgentManagerDependencies = {
   durableSessions?: DurableSessionStore | undefined;
   now?: (() => number) | undefined;
 };
+
+/**
+ * Maps a terminal agent to its outcome and next action. An effect still DISPATCHED or UNKNOWN after
+ * the run ended, or a terminal state whose last mutation is unknown, is never reported as done.
+ */
+export function agentVerdict(
+  record: Pick<AgentRecord, 'status' | 'outcomeUnknown'>,
+  effects: Record<AgentEffectState, number>,
+  continuable: boolean
+): { outcome: AgentOutcome; nextAction: AgentNextAction } {
+  if (record.outcomeUnknown || effects.UNKNOWN > 0 || effects.DISPATCHED > 0) {
+    return { outcome: 'UNKNOWN_EFFECTS', nextAction: 'RECONCILE_EFFECTS' };
+  }
+  if (record.status === 'SUCCEEDED') return { outcome: 'UNVERIFIED', nextAction: 'NONE' };
+  const outcome: AgentOutcome = effects.APPLIED > 0 ? 'PARTIAL' : 'FAILED';
+  switch (record.status) {
+    case 'LIMIT_EXCEEDED':
+    case 'TIMED_OUT':
+      return { outcome, nextAction: 'RAISE_BUDGET' };
+    case 'INTERRUPTED':
+      return { outcome, nextAction: continuable ? 'CONTINUE' : 'INSPECT_LOGS' };
+    case 'CANCELLED':
+      return { outcome, nextAction: 'NONE' };
+    default:
+      return { outcome, nextAction: 'INSPECT_LOGS' };
+  }
+}
 
 export class AgentManager {
   private readonly repository: AgentStateRepository;
@@ -326,6 +356,7 @@ export class AgentManager {
     switch (operation) {
       case 'agent_spawn': return await this.spawn(ownerId, workspace, validated);
       case 'agent_status': return this.status(ownerId, workspace.id, validated);
+      case 'agent_result': return this.result(ownerId, workspace.id, validated);
       case 'agent_logs': return this.logs(ownerId, workspace.id, validated);
       case 'agent_message': return await this.message(ownerId, workspace.id, validated);
       case 'agent_cancel': return await this.cancel(ownerId, workspace.id, validated.agentId as string, (validated.reason as string | undefined) ?? 'cancelled by owner');
@@ -750,6 +781,60 @@ export class AgentManager {
   private status(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
     const record = this.lookup(ownerId, workspaceId, input);
     return success('Agent status', 'profileId' in record ? this.publicStatus(record) : this.compactedStatus(record));
+  }
+
+  /**
+   * The runner's verdict on an agent, derived from its persisted terminal state and effect ledger.
+   * A successful run is UNVERIFIED: nothing here checks the task's Definition of Done, and the
+   * model's own claim never makes it VERIFIED.
+   */
+  private result(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
+    if (!this.config.autonomyEnabled) {
+      throw new HarnessError('NOT_SUPPORTED', 'agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance', 400, false);
+    }
+    const record = this.lookup(ownerId, workspaceId, input);
+    if (!('profileId' in record)) {
+      // A compacted agent keeps only its terminal status; its effect evidence is gone, so a run
+      // that did not succeed cannot be shown to have left the workspace untouched.
+      const succeeded = record.status === 'SUCCEEDED';
+      return success('Agent result', {
+        agentId: record.agentId, workspaceId: record.workspaceId, generation: record.generation, status: record.status,
+        ready: true,
+        outcome: succeeded ? 'UNVERIFIED' : 'UNKNOWN_EFFECTS',
+        nextAction: succeeded ? 'NONE' : 'RECONCILE_EFFECTS',
+        terminalReason: null, outcomeUnknown: !succeeded,
+        startedAt: null, terminalAt: null, durationMs: null,
+        budget: null, usage: null, evidence: null,
+        compacted: true as const
+      });
+    }
+    const terminal = terminalStatuses.has(record.status);
+    const counts = this.repository.effectCounts(record.ownerId, record.workspaceId, record.id, record.generation);
+    const session = this.sessionStatus(record);
+    const verdict = terminal ? agentVerdict(record, counts, session.session?.continuable === true) : { outcome: null, nextAction: 'WAIT' as const };
+    return success('Agent result', {
+      agentId: record.id,
+      workspaceId: record.workspaceId,
+      generation: record.generation,
+      status: record.status,
+      ready: terminal,
+      ...verdict,
+      terminalReason: record.terminalReason,
+      outcomeUnknown: record.outcomeUnknown,
+      startedAt: record.startedAt === null ? null : new Date(record.startedAt).toISOString(),
+      terminalAt: record.terminalAt === null ? null : new Date(record.terminalAt).toISOString(),
+      durationMs: record.startedAt === null || record.terminalAt === null ? null : Math.max(0, record.terminalAt - record.startedAt),
+      budget: record.budget,
+      usage: this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation),
+      evidence: {
+        effects: {
+          intent: counts.INTENT, dispatched: counts.DISPATCHED, applied: counts.APPLIED,
+          rejected: counts.REJECTED, unknown: counts.UNKNOWN
+        }
+      },
+      ...session,
+      ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime })
+    });
   }
 
   private logs(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {

@@ -229,6 +229,9 @@ export const RunnerAgentsConfigSchema = z.object({
   // which stops running agents as any restart does. The runner loads the experimental durable
   // storage code only while it is on.
   durableRuntimeEnabled: enabled,
+  // Owner switch for the autonomous-agent surface, off by default. It gates `agent_result` now
+  // and later autonomy features; off refuses them with NOT_SUPPORTED and changes nothing else.
+  autonomyEnabled: enabled,
   limits: RunnerAgentLimitsSchema.default(DEFAULT_RUNNER_AGENT_LIMITS)
 }).strict();
 

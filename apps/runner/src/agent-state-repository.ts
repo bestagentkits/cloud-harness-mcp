@@ -1293,6 +1293,16 @@ export class AgentStateRepository {
     };
   }
 
+  /** How many effects this agent generation reserved, by their current ledger state. */
+  effectCounts(ownerId: string, workspaceId: string, agentId: string, generation: number): Record<AgentEffectState, number> {
+    const rows = this.database.prepare(`SELECT state, COUNT(*) AS count FROM agent_effects
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? GROUP BY state`)
+      .all(ownerId, workspaceId, agentId, generation) as Array<{ state: AgentEffectState; count: number }>;
+    const counts: Record<AgentEffectState, number> = { INTENT: 0, DISPATCHED: 0, APPLIED: 0, REJECTED: 0, UNKNOWN: 0 };
+    for (const row of rows) counts[row.state] = Number(row.count);
+    return counts;
+  }
+
   appendLog(ownerId: string, workspaceId: string, agentId: string, generation: number, eventType: string, content: string, now: number): AgentLogEvent {
     if (!/^[a-z][a-z0-9._-]{0,63}$/.test(eventType)) throw new HarnessError('INVALID_INPUT', 'invalid agent log event type');
     const redacted = redactLogContent(content);

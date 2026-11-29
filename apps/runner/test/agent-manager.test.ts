@@ -203,8 +203,8 @@ function createCachedProfile(store: StateStore, ownerId: string): ModelProfileSt
 }
 
 describe('AgentManager', () => {
-  it('owns exactly the six public operations and excludes generic fallback operations', () => {
-    const agentOperations: RunnerOperation[] = ['agent_spawn', 'agent_status', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list'];
+  it('owns exactly the seven public operations and excludes generic fallback operations', () => {
+    const agentOperations: RunnerOperation[] = ['agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list'];
     for (const operation of agentOperations) expect(AgentManager.isPublicOperation(operation)).toBe(true);
     expect(AgentManager.isPublicOperation('files_read')).toBe(false);
     expect(AgentManager.isPublicOperation('git_push')).toBe(false);

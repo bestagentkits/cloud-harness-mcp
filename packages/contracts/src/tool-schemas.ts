@@ -1192,6 +1192,7 @@ const schemas = {
     }
   }),
   agent_status: agentLookup,
+  agent_result: agentLookup,
   agent_logs: z.object({
     ...workspace,
     agentId: AgentIdSchema,
@@ -1256,6 +1257,7 @@ const titles: Record<RunnerOperation, string> = {
   secrets_list: 'List available secrets',
   agent_spawn: 'Spawn coding agent',
   agent_status: 'Read coding agent status',
+  agent_result: 'Read coding agent result',
   agent_logs: 'Read coding agent logs',
   agent_message: 'Message coding agent',
   agent_cancel: 'Cancel coding agent',
@@ -1367,6 +1369,7 @@ const descriptions: Record<RunnerOperation, string> = {
   secrets_list: 'List available global and environment secret names and descriptions without revealing secret values. Reference credentials by name in commands.',
   agent_spawn: 'Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container.',
   agent_status: 'Read the execution state, budgets, and terminal summary of one coding agent.',
+  agent_result: 'Read the runner verdict on one coding agent: outcome (never VERIFIED on the model\'s word), effect-ledger evidence, usage, and the next action. Needs AGENT_AUTONOMY_ENABLED on the instance.',
   agent_logs: 'Read bounded streaming diagnostic and tool events from one coding agent.',
   agent_message: 'Send an idempotent steering or follow-up message to a running coding agent.',
   agent_cancel: 'Cancel an in-flight coding agent and cascade cancellation to all its child agents.',
@@ -1383,7 +1386,7 @@ const readOnly = new Set<RunnerOperation>([
   'knowledge_read', 'knowledge_list', 'knowledge_search', 'knowledge_graph', 'deployments_list',
   'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read',
   'packages_list', 'packages_status',
-  'agent_status', 'agent_logs', 'agent_list',
+  'agent_status', 'agent_result', 'agent_logs', 'agent_list',
   'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_spend_summary'
 ]);
 const destructive = new Set<RunnerOperation>([
@@ -1411,7 +1414,7 @@ const idempotent = new Set<RunnerOperation>([
   'deployments_list',
   'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read',
   'packages_apply', 'packages_list', 'packages_status', 'packages_rollback',
-  'agent_spawn', 'agent_status', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list',
+  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list',
   'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
   'model_spend_summary'
 ]);

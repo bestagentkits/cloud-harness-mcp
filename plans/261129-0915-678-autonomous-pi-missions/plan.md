@@ -1,6 +1,6 @@
 # Plan: Autonomous Pi agents and durable missions (Issue #678)
 
-- **Status:** Phase 0 delivered. Phase 1: Pi coding SDK on 1.7.0; the Pi Durable upgrade is blocked (see below). Phase 3: #540 budget refusal codes delivered. Other work not started.
+- **Status:** Phase 0 delivered. Phase 1: Pi coding SDK on 1.7.0; the Pi Durable upgrade is blocked (see below). Phase 2: the read-only `agent_result` slice delivered behind `AGENT_AUTONOMY_ENABLED` (off). Phase 3: #540 budget refusal codes delivered. Other work not started.
 - **ADR:** [ADR 0007](../../docs/adr/0007-autonomous-pi-agents-and-missions.md)
 
 ## Outcome, constraints and non-goals
@@ -68,6 +68,13 @@ real state in code before a phase depends on it.
 - `agent_result` projects outcome, changed files, commit/PR/CI refs, runner
   evidence (kept separate from agent claims), usage, cost, duration and next
   action. It stays readable after workspace teardown, under retention rules.
+- Delivered first slice: a read-only `agent_result` behind
+  `AGENT_AUTONOMY_ENABLED`, derived on read from the persisted terminal state
+  and the agent's effect ledger (`agentVerdict` in
+  `apps/runner/src/agent-manager.ts`). It reports `UNVERIFIED`, `PARTIAL`,
+  `FAILED` or `UNKNOWN_EFFECTS` and a next action; `VERIFIED` and `BLOCKED`
+  are in the schema but not produced. Changed files, commit/PR/CI refs and
+  readability after teardown wait for the persisted result record below.
 
 ### Phase 3 — efficiency and events
 
@@ -273,3 +280,16 @@ with no drop in verified completion rate. These are goals, not measured gains.
     `AGENT_SESSION_RETENTION_MS` (7 days by default) and are then deleted.
     No new retention key is added.
   - Checkpoints never contain credentials.
+- **`agent_result` storage:** the first slice derives the verdict on read
+  instead of writing an `agent_results` row in the terminal transaction. The
+  terminal status, `outcomeUnknown` and the effect ledger are already
+  persisted before settlement is emitted, so a derived verdict is as durable
+  as they are and needs no migration. A compacted agent loses its effect
+  evidence, so the derived verdict for any compacted non-success is
+  `UNKNOWN_EFFECTS`. The persisted result record arrives with the fields that
+  are not derivable (changed files, commit/PR/CI refs, verifier evidence) and
+  with readability after teardown.
+- **Flag surface:** `agent_result` is listed in `tools/list` on every instance
+  and refused with `NOT_SUPPORTED` while the flag is off, like the durable
+  engine. The API cannot see runner flags, and hiding a tool per instance
+  would make the public tool catalogue depend on deployment state.
