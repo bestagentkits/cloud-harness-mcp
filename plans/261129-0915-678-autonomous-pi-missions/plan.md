@@ -110,8 +110,22 @@ least 25% lower p50 wall-clock, p95 terminal notification under 3 s, and zero
 observation-only terminations, unauthorized effects or duplicate mutations,
 with no drop in verified completion rate. These are goals, not measured gains.
 
-## Open questions
+## Decisions (2026-11-29)
 
-- Which provider and model will be the fixed benchmark arm?
-- Should `agent_wait` be a new tool, or should `operation_wait` be extended?
-- What is the retention period for mission results and checkpoints?
+- **Benchmark arm:** both A/B arms use the owner's current default model
+  profile. The baseline records the profile ID, the exact model ID and the
+  budget limits, and later runs reuse that exact snapshot. The plan does not
+  hard-code a provider, so the benchmark measures the harness rather than a
+  provider switch. If that profile changes, the baseline is taken again.
+- **Waiting:** extend the existing `operation_wait` to cover agent runs and
+  missions; do not add `agent_wait`. This keeps a single bounded-wait contract
+  and follows the epic's "reuse first" rule. A dedicated tool is reconsidered
+  only if `operation_wait` cannot express agent terminal semantics without a
+  breaking change.
+- **Retention:**
+  - A non-terminal mission keeps its checkpoints until its deadline
+    (`maxDurationHours`); it never keeps them past that.
+  - After a terminal state, the result and checkpoints follow the existing
+    `AGENT_SESSION_RETENTION_MS` (7 days by default) and are then deleted.
+    No new retention key is added.
+  - Checkpoints never contain credentials.
