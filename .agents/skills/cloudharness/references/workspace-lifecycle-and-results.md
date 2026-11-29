@@ -1,37 +1,21 @@
 # Workspace lifecycle, results, and recovery
 
-Every operation outside workspace listing/opening requires the exact opaque
-`workspaceId` returned by Cloud Harness. A workspace is owner-bound, and a
-principal may hold several concurrent counted workspaces up to the instance's
-configured `MAX_ACTIVE_WORKSPACES_PER_OWNER` limit; each is removed by close or TTL
-expiry. Pass `workspaceId` on every operation whenever more than one workspace is
-counted: an implicit target is refused with `CONFLICT` when it would be ambiguous.
+Workspace IDs are opaque and owner-bound. A principal may hold concurrent workspaces up to the configured `MAX_ACTIVE_WORKSPACES_PER_OWNER` limit; close or TTL expiry removes them. Pass `workspaceId` on each operation when more than one workspace is counted, otherwise ambiguous implicit targeting returns `CONFLICT`.
 
 ## Local workspaces
 
-A local server executes on the host as the user who started it; path
-confinement is not a sandbox. Single-folder (`--workspace`) servers expose one
-pre-opened workspace. Multi-folder (`--workspace-config`) servers pre-open every
-operator-registered folder; no tool can add one.
+A local server runs as its host user; path confinement is not a sandbox. Single-folder (`--workspace`) and multi-folder (`--workspace-config`) servers pre-open operator-registered folders; no tool adds one.
 
 - `workspace_open` returns `INVALID_INPUT`. Use `workspace_list`; each entry adds
   `name`, `root`, and `rootAvailable`.
-- IDs (`ws_local_...`) stay the same across restarts and change only if the
-  operator renames or moves a folder. A stale ID returns `NOT_FOUND`: re-list.
-- With more than one folder, omitting `workspaceId` returns `CONFLICT`. Over
-  stdio, `workspace_set_active` sets a default; the local HTTP endpoint rejects
-  it, so pass `workspaceId` on every call there.
-- Retryable `UNAVAILABLE` (and `rootAvailable: false`) means the folder vanished
-  or was replaced, for example a dropped mount. That workspace still answers
-  `workspace_status` and `workspace_close`; retry other tools after the operator
-  restores it.
-- `workspace_close` stops that folder's processes and never deletes files;
-  `workspace_recover` reopens it with the same ID.
+- IDs (`ws_local_...`) survive restarts unless a folder is renamed/moved; re-list on `NOT_FOUND`.
+- With multiple folders, omitting `workspaceId` returns `CONFLICT`. Stdio supports `workspace_set_active`; local HTTP does not, so pass the ID every time.
+- Retryable `UNAVAILABLE` and `rootAvailable: false` mean a folder vanished or was replaced (e.g. a dropped mount). Status and close still work; retry other tools after restoration.
+- `workspace_close` stops processes, never deletes local files; `workspace_recover` reopens the same ID.
 
 ## Result envelope
 
-MCP tool results provide formatted human-readable output and continuation markers
-in standard text content, while `structuredContent` carries the machine envelope:
+Standard MCP text content contains human-readable output and continuation markers; `structuredContent` carries the machine envelope:
 
 | Field | Meaning |
 | --- | --- |
@@ -44,13 +28,9 @@ in standard text content, while `structuredContent` carries the machine envelope
 | `truncated` | Output was cut at a configured or operation bound |
 | `cursor` | Continuation handle only for the operation that returned it |
 
-`message` and error messages are at most 2,000 characters. A cursor is at most
-256 characters. Not every truncated operation supports continuation; if no
-cursor is returned, narrow the request rather than inventing one.
+Messages are at most 2,000 characters and cursors 256. If a truncated result has no cursor, narrow the request.
 
-On failure `error` may also carry actionable detail fields: `resumeAction`
-(the safe next step, e.g. `reconcile_push`), and the compare-and-set operands
-`currentHeadOid`/`expectedHeadOid` and `currentRemoteOid`/`expectedRemoteOid`.
+Errors may include `resumeAction` (e.g. `reconcile_push`) and compare-and-set operands `currentHeadOid`/`expectedHeadOid` or `currentRemoteOid`/`expectedRemoteOid`.
 
 ## Error codes
 

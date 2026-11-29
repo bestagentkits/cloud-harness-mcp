@@ -121,6 +121,17 @@ jobs:
       - run: npm run build -w @cloud-harness/api
       - run: npm run build -w @cloud-harness/dashboard
       - run: npm run test:e2e -w @cloud-harness/dashboard -- --project=visual
+      - name: Retain visual failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dashboard-visual-failures
+          path: |
+            apps/dashboard/test-results/**/*-actual.png
+            apps/dashboard/test-results/**/*-diff.png
+            apps/dashboard/test-results/**/*-expected.png
+          if-no-files-found: ignore
+          retention-days: 3
   # Runs alongside the quality gates instead of after them: the image builds dominate its
   # time and do not depend on their results.
   docker-integration:
