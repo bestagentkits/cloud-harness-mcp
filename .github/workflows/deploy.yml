@@ -61,7 +61,10 @@ jobs:
       ((needs.classify.result == 'success' && needs.classify.outputs.should_deploy == 'true') ||
       (needs.classify.result != 'success' && github.event.workflow_run.conclusion == 'success'))))
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The host unit keeps deploying when this job stops, so a job timeout only
+    # turns a release CI did not wait for into a false `cancelled`. Image builds
+    # have taken close to 30 minutes; keep this well above that worst case.
+    timeout-minutes: 60
     environment: production
     env:
       RELEASE_SHA: ${{ needs.classify.outputs.deploy_sha || (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.commit || github.sha) }}

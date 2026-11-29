@@ -355,6 +355,10 @@ describe('production deploy workflow', () => {
     expect(deployWorkflow).not.toMatch(/release_subject_pattern/);
   });
 
+  it('gives the deploy job a budget above the slowest observed host image build', () => {
+    expect(deployJob).toMatch(/timeout-minutes: 60\n/);
+  });
+
   it('deploys the classified commit and falls back to the CI-success rule when classify fails', () => {
     expect(deployJob).toContain('needs: classify');
     expect(deployJob).toContain('!cancelled() &&');
