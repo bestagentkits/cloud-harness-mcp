@@ -32,8 +32,11 @@
    benchmark show parity or better. The durable engine stays opt-in until
    park, release, reacquire and resume are proven across workspace expiry.
 5. Results are trusted evidence, not model claims. The runner records the
-   outcome as `VERIFIED`, `PARTIAL`, `BLOCKED`, `FAILED` or
+   outcome as `VERIFIED`, `UNVERIFIED`, `PARTIAL`, `BLOCKED`, `FAILED` or
    `UNKNOWN_EFFECTS` and persists it before it emits settlement.
+   `UNVERIFIED` means the run succeeded but nothing checked its Definition of
+   Done. A successful run is never reported as `VERIFIED` on the model's word;
+   only a runner-side verifier can produce that value.
 6. Notifications reuse the existing event outbox and MCP Events webhook.
    Cursor reads and Dashboard SSE replay the same canonical event store.
    Observation quotas never terminate work that is otherwise valid; real

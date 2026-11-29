@@ -41,7 +41,7 @@ real state in code before a phase depends on it.
 | # | Phase | Flag | Depends on | Exit criteria |
 | --- | --- | --- | --- | --- |
 | 0 | ADR, inventory, plan, benchmark design (planning only) | n/a | — | This document and ADR 0007 merged |
-| 1 | Baseline benchmark and SDK modernization | `AGENT_PI_SDK_V1` | 0 | Live baseline recorded before any behaviour change; `pi-coding` sessions written by 0.84.2 replay on 1.7.0; Durable lineages are not migrated in this phase (see the finding below) |
+| 1 | Baseline benchmark and SDK modernization | none (redeploy to roll back) | 0 | Live baseline recorded before any behaviour change; `pi-coding` sessions written by 0.84.2 replay on 1.7.0; Durable lineages are not migrated in this phase (see the finding below) |
 | 2 | Capability broker, Code Mode (read-only), `agent_run`/`agent_result` | `AGENT_AUTONOMY_ENABLED` | 1, #416, #405 | Milestone M1 scenario passes; forbidden actions are denied in tests |
 | 3 | Compact tool projections, adaptive compaction and retry, #540 budget errors, canonical events and `agent_events` | `AGENT_EVENTS_V2` | 2 | Fewer input tokens measured against the baseline; zero observation-only terminations; cursor replay and gap tests pass |
 | 4 | Mission domain, checkpoint and park/resume, correlated GitHub wakeups, Dashboard Mission Control | `AGENT_MISSIONS_ENABLED` | 3, #396 | Milestone M2 scenario and the recovery matrix pass; rollback is tested with running and parked work |
@@ -108,11 +108,27 @@ it counts model requests. Prepending the system message to the replayed
 history does not change this: Pi still records its own system message at
 session start.
 
-Before the 1.7.0 coding runtime is canaried, check how the real
-OpenAI-compatible request converter places a mid-conversation system message.
-If it is not hoisted to the front, persist the system message with the session.
-That needs a state schema change, because the runner's session table accepts
-only the three conversation roles.
+The real request converters hoist it. For both `openai-completions` and
+`openai-responses`, the request carries exactly one system message, at index 0,
+followed by the replayed history (including tool calls and tool results) and
+then the new prompt. `apps/agent-runtime/test/gateway-request-order.test.ts`
+pins this against a local HTTP gateway. No schema change is needed, and the
+role CHECK stays at three conversation roles, so the chained session digest is
+unchanged.
+
+1.7.0 requests also carry `store: false` and, on the Responses API, a
+per-session `prompt_cache_key`. Neither pulls stored server-side context, so
+the gateway's stateful-field refusals are unaffected, and the gateway still
+rewrites the output-token field for each upstream. Canary check: confirm that
+each configured OpenAI-compatible upstream accepts these two fields.
+
+The SDK upgrade is not behind a flag. Running two SDK versions side by side in
+one image is not practical, so `AGENT_PI_SDK_V1` is dropped. The upgrade takes
+effect for every agent on deploy, and rollback means redeploying the previous
+release. Session logs are stored as Pi message objects in the three
+conversation roles, whose shape is the same in 0.84.2 and 1.7.0. The replay
+tests use the 0.84.2 shapes. Whether 0.84.2 can replay a log written by 1.7.0
+after a rollback has not been tested.
 
 Pi Durable 1.3.0 to 1.7.0 is not a version bump. Durable 1.5.0 removed
 `watchEvents`, `AgentEvent` and `AgentEventStream` in favour of conversation
@@ -121,13 +137,21 @@ contract that `apps/runner/src/durable-session-store.ts` implements. Durable
 1.6.0 also says that a database written by the new Harness "is not meant to be
 opened by an older Harness". The rollback rule below therefore cannot hold.
 
-The engine stays on 1.3.0, which is still opt-in and off by default. Before
-the upgrade can start, two things are needed:
+**Decision (2026-11-29):** the engine stays on 1.3.0, which is still opt-in
+and off by default, and the upgrade moves to the entry criteria of phase 4,
+where park and resume first need it. Its own change must include:
 
 - A one-way migration design that copies each lineage database before the
   first 1.7.0 open, so that rollback means restoring the copy.
 - A conformance run of `remote-storage-conformance.test.ts` against the new
   `Storage` contract.
+- A version marker, so that an older harness refuses a database written by
+  1.7.0 instead of opening it.
+- A check of whether any production Durable lineage exists. If none does,
+  sealing 1.3.0 lineages as non-resumable replaces the migration.
+
+Revisit sooner only if phase 2 or 3 needs a Durable 1.5+ API, or if a security
+advisory affects 1.3.0.
 
 ## Migration and rollback
 
