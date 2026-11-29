@@ -1,3 +1,10 @@
+# [2.5.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.4.0...v2.5.0) (2026-11-29)
+
+
+### Features
+
+* plan autonomous Pi missions, upgrade Pi coding SDK to 1.7.0, name exhausted budgets, add flag-gated agent_result ([#679](https://github.com/bestagentkits/cloud-harness-mcp/issues/679)) ([388bdf8](https://github.com/bestagentkits/cloud-harness-mcp/commit/388bdf812e916b3f8bed5aa2daec470e789085f8)), closes [#678](https://github.com/bestagentkits/cloud-harness-mcp/issues/678) [#540](https://github.com/bestagentkits/cloud-harness-mcp/issues/540)
+
 # [2.4.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.3.0...v2.4.0) (2026-11-28)
 
 
