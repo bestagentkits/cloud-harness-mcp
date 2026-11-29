@@ -295,6 +295,21 @@ describe('model gateway security boundary', () => {
     expect(reservation.costMicros).toBeLessThanOrEqual(1_000);
   });
 
+  it('names the exhausted lease bound in structured refusal fields without calling the provider', async () => {
+    let providerCalls = 0;
+    const provider = await fakeProvider((_request, response) => { providerCalls += 1; response.end(); });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, { ...issue(), maxInputTokens: 10 });
+    const refused = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: JSON.stringify({ messages: [{ role: 'user', content: 'x'.repeat(200) }], max_tokens: 20 })
+    });
+    expect(refused.status).toBe(429);
+    const body = await refused.json() as { error: Record<string, unknown> };
+    expect(body.error).toMatchObject({ code: 'model_input_budget_exhausted', dimension: 'input_tokens', remaining: 10 });
+    expect(body.error.requested).toBeGreaterThan(10);
+    expect(providerCalls).toBe(0);
+  });
+
   it('rejects hostile routing headers without consuming the lease', async () => {
     const provider = await fakeProvider((_request, response) => response.end());
     const running = await gateway(profile(provider.upstream));

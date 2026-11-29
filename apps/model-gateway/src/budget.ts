@@ -64,6 +64,27 @@ export function saturatingAdd(...values: number[]): number {
 /** A request the caller must fix; its message is safe to return to the caller verbatim. */
 export class ModelRequestError extends Error {}
 
+export type BudgetDimension = 'input_tokens' | 'output_tokens' | 'cost';
+
+/**
+ * The agent's cumulative lease cannot cover one more request. The dimension
+ * tells the caller which bound to raise: `maxInputTokens`, `maxOutputTokens`
+ * or `maxCostMicros`. Counts are gateway estimates, not provider usage.
+ */
+export class BudgetExhaustedError extends Error {
+  constructor(
+    readonly dimension: BudgetDimension,
+    readonly remaining: number,
+    readonly requested: number
+  ) {
+    super(`${dimension.replace('_', ' ')} budget exhausted: requested ${requested}, remaining ${remaining}`);
+  }
+
+  get code(): string {
+    return `model_${this.dimension === 'cost' ? 'cost' : this.dimension.split('_')[0]}_budget_exhausted`;
+  }
+}
+
 function costMicros(tokens: number, pricePerMillion: number): number {
   const micros = (BigInt(tokens) * BigInt(pricePerMillion) + 999_999n) / 1_000_000n;
   return micros > BigInt(MAX_SAFE) ? MAX_SAFE : Number(micros);
@@ -231,12 +252,15 @@ export function reserveBudget(
 ): BudgetReservation {
   assertBoundedRequest(body, profile);
   const estimatedInputTokens = Math.max(1, bodyBytes) + mediaPartCount(body) * MEDIA_PART_RESERVE_TOKENS;
-  const inputTokens = Math.min(estimatedInputTokens, lease.remainingInputTokens, profile.limits.maxInputTokens);
-  if (estimatedInputTokens > inputTokens) throw new Error('input token budget exceeded');
+  if (estimatedInputTokens > profile.limits.maxInputTokens) throw new Error('request input token limit exceeded');
+  if (estimatedInputTokens > lease.remainingInputTokens) {
+    throw new BudgetExhaustedError('input_tokens', lease.remainingInputTokens, estimatedInputTokens);
+  }
+  const inputTokens = estimatedInputTokens;
   const prices = pricesForPrompt(profile, estimatedInputTokens);
   const inputPrice = Math.max(prices.inputMicrosPerMillionTokens, prices.cacheReadMicrosPerMillionTokens, prices.cacheWriteMicrosPerMillionTokens);
   const inputCost = costMicros(inputTokens, inputPrice);
-  if (inputCost > lease.remainingCostMicros) throw new Error('input cost budget exceeded');
+  if (inputCost > lease.remainingCostMicros) throw new BudgetExhaustedError('cost', lease.remainingCostMicros, inputCost);
   const requested = Math.min(requestedOutputTokens(body, profile), lease.remainingOutputTokens, profile.limits.maxOutputTokens);
   let affordableOutput = requested;
   if (prices.outputMicrosPerMillionTokens !== 0) {
@@ -244,7 +268,10 @@ export function reserveBudget(
     affordableOutput = Number(affordable > BigInt(requested) ? BigInt(requested) : affordable);
   }
   const outputTokens = Math.min(requested, affordableOutput);
-  if (outputTokens < 1) throw new Error('output cost budget exhausted');
+  if (outputTokens < 1) {
+    if (lease.remainingOutputTokens < 1) throw new BudgetExhaustedError('output_tokens', lease.remainingOutputTokens, 1);
+    throw new BudgetExhaustedError('cost', Math.max(0, lease.remainingCostMicros - inputCost), costMicros(1, prices.outputMicrosPerMillionTokens));
+  }
   // The reserved cap is the only output limit sent upstream on every path.
   delete body.max_tokens;
   delete body.max_completion_tokens;

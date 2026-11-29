@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  AGENT_PROXY_REPLAY_CLASS,
   AgentProxyOperationSchema,
   HarnessError,
   type AgentBudget,
@@ -99,6 +100,9 @@ export type AgentMessageRecord = {
 };
 
 export type AgentEffectState = 'INTENT' | 'DISPATCHED' | 'APPLIED' | 'REJECTED' | 'UNKNOWN';
+
+/** Proxied calls of one agent generation: mutations by ledger state, and the number of read-safe calls. */
+export type AgentEffectCounts = { mutations: Record<AgentEffectState, number>; reads: number };
 
 export type AgentEffectRecord = {
   ownerId: string;
@@ -1291,6 +1295,27 @@ export class AgentStateRepository {
       toolTimeMs: row.tool_time_ms,
       wallTimeMs: row.wall_time_ms
     };
+  }
+
+  /**
+   * How many proxied calls this agent generation reserved, by their current ledger state, split into
+   * workspace mutations and read-safe calls. A kind without a known replay class counts as a
+   * mutation, so an unrecognized operation is never reported as harmless.
+   */
+  effectCounts(ownerId: string, workspaceId: string, agentId: string, generation: number): AgentEffectCounts {
+    const rows = this.database.prepare(`SELECT kind, state, COUNT(*) AS count FROM agent_effects
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? GROUP BY kind, state`)
+      .all(ownerId, workspaceId, agentId, generation) as Array<{ kind: string; state: AgentEffectState; count: number }>;
+    const counts: AgentEffectCounts = {
+      mutations: { INTENT: 0, DISPATCHED: 0, APPLIED: 0, REJECTED: 0, UNKNOWN: 0 },
+      reads: 0
+    };
+    for (const row of rows) {
+      const replayClass = (AGENT_PROXY_REPLAY_CLASS as Readonly<Record<string, string>>)[row.kind];
+      if (replayClass === 'read-safe') counts.reads += Number(row.count);
+      else counts.mutations[row.state] += Number(row.count);
+    }
+    return counts;
   }
 
   appendLog(ownerId: string, workspaceId: string, agentId: string, generation: number, eventType: string, content: string, now: number): AgentLogEvent {

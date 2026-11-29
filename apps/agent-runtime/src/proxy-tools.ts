@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Type, type TSchema } from '@earendil-works/pi-ai';
+import { Type, type TSchema } from 'typebox';
 import { defineTool, type AgentToolResult, type AgentToolUpdateCallback, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { BoundedJsonSchema, type AgentProxyOperation, type OutputRecord, type ToolResultRecord } from './protocol-schemas.js';
 import type { Redactor } from './redaction.js';

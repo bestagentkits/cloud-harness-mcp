@@ -261,6 +261,18 @@ List available global and environment secret names and descriptions without reve
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","query":"database"}
 -->
 
+<!-- cloudharness-tool:agent_result -->
+### `agent_result`
+
+Read the runner verdict on one coding agent (spawned from [execution and tasks](execution-and-tasks.md)).
+
+- Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`. `NOT_SUPPORTED` unless the owner enabled `AGENT_AUTONOMY_ENABLED`; then use `agent_status`.
+- `ready: false` while running (`nextAction: "WAIT"`). A success is `UNVERIFIED`, never `VERIFIED`: check the Definition of Done yourself. `UNKNOWN_EFFECTS` means a mutation's outcome is unknown: inspect the workspace before any retry. `PARTIAL` changed the workspace; `FAILED` did not (reads never count, see `evidence.reads`). A compacted agent has `outcome: null`: its evidence is gone. Follow `nextAction` (`RAISE_BUDGET`, `CONTINUE` with `continueFrom`, `INSPECT_LOGS`, `RECONCILE_EFFECTS`, `NONE`).
+
+<!-- cloudharness-example:agent_result
+{"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}
+-->
+
 ## Lifecycle details
 
 - Active workspace calls refresh idle expiry but cannot extend beyond the

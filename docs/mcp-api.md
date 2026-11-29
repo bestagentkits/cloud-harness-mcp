@@ -170,6 +170,29 @@ Agent calls do not refresh the parent workspace idle TTL.
   `SPAWNING`, `RUNNING`, and `CANCELLING` are nonterminal; `SUCCEEDED`,
   `FAILED`, `CANCELLED`, `TIMED_OUT`, `LIMIT_EXCEEDED`, and `INTERRUPTED` are
   terminal.
+- `agent_result` takes the same lookup as `agent_status` and is refused with
+  `NOT_SUPPORTED` unless the owner set `AGENT_AUTONOMY_ENABLED`. It reports
+  the runner's verdict, derived from the persisted terminal state and the
+  agent's effect ledger ([ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md)):
+  `ready` is false while the agent runs (`outcome: null`,
+  `nextAction: "WAIT"`). A success is `UNVERIFIED`, because nothing has
+  checked its Definition of Done; `VERIFIED` is reserved for a runner-side
+  verifier and `BLOCKED` for missions, and neither is produced yet. An
+  `outcomeUnknown` run, or one that left a workspace mutation `DISPATCHED` or
+  `UNKNOWN`, is `UNKNOWN_EFFECTS` with `nextAction: "RECONCILE_EFFECTS"`, and
+  its `outcomeUnknown` is `true`. Any other run that did not succeed is
+  `PARTIAL` when a mutation was applied and `FAILED` otherwise.
+  `evidence.effects` counts the agent's mutations per ledger state;
+  read-safe calls (`files_read`, `files_list` and the searches) only count in
+  `evidence.reads` and never change the outcome. An operation without a known
+  replay class counts as a mutation. `RAISE_BUDGET` is advised for a TTL
+  timeout and for a run ended by an exhausted lease or output byte budget;
+  provider throttling, a per-request bound or any other limit gets
+  `INSPECT_LOGS`. A compacted agent has lost its evidence: it reports
+  `ready: true` with `outcome: null`, `outcomeUnknown: true` and
+  `evidence: null`, whatever its status. The mapping is owned by
+  `agentVerdict` in
+  [`apps/runner/src/agent-manager.ts`](../apps/runner/src/agent-manager.ts).
 - `agent_logs` uses a nonnegative decimal byte cursor. Continue with
   `nextCursor` while `hasMore` is true. `truncated` means the requested cursor
   predates `retainedBaseCursor`; it can also coexist with another bounded page,

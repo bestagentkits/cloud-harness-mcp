@@ -24,7 +24,7 @@ export const RunnerOperationSchema = z.enum([
   'github_action', 'github_read', 'github_repository_create',
   'secrets_list',
   'packages_plan', 'packages_apply', 'packages_list', 'packages_status', 'packages_rollback', 'packages_remove',
-  'agent_spawn', 'agent_status', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list',
+  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list',
   'model_provider_list', 'model_catalog_search', 'model_connection_verify',
   'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
   'model_spend_summary'
@@ -480,6 +480,54 @@ export const AgentListDataSchema = z.object({
   nextCursor: z.string().regex(/^[1-9]\d*$/).nullable()
 }).strict();
 
+/**
+ * The runner's verdict on a finished agent. `VERIFIED` is reserved for a runner-side verifier of
+ * the Definition of Done and `BLOCKED` for a mission waiting on an external decision; neither is
+ * produced yet. A successful run is `UNVERIFIED`: it is never `VERIFIED` on the model's word.
+ */
+export const AgentOutcomeSchema = z.enum(['VERIFIED', 'UNVERIFIED', 'PARTIAL', 'BLOCKED', 'FAILED', 'UNKNOWN_EFFECTS']);
+
+/** What the caller should do next with a finished, or still running, agent. */
+export const AgentNextActionSchema = z.enum(['WAIT', 'NONE', 'RECONCILE_EFFECTS', 'RAISE_BUDGET', 'CONTINUE', 'INSPECT_LOGS']);
+
+/**
+ * How many of the agent's workspace mutations ended in each effect-ledger state. Read-safe calls
+ * (`files_read`, `files_list`, searches) are counted separately in `evidence.reads`.
+ */
+export const AgentEffectCountsSchema = z.object({
+  intent: z.number().int().nonnegative(),
+  dispatched: z.number().int().nonnegative(),
+  applied: z.number().int().nonnegative(),
+  rejected: z.number().int().nonnegative(),
+  unknown: z.number().int().nonnegative()
+}).strict();
+
+export const AgentResultDataSchema = z.object({
+  agentId: AgentIdSchema,
+  workspaceId: WorkspaceIdSchema,
+  generation: z.number().int().positive(),
+  status: AgentStatusSchema,
+  // False while the agent is still running; outcome is then null. A compacted agent is ready with
+  // a null outcome: its evidence is gone and no verdict is inferred from its status.
+  ready: z.boolean(),
+  outcome: AgentOutcomeSchema.nullable(),
+  nextAction: AgentNextActionSchema,
+  terminalReason: z.string().max(2_000).nullable(),
+  outcomeUnknown: z.boolean(),
+  startedAt: instant.nullable(),
+  terminalAt: instant.nullable(),
+  durationMs: z.number().int().nonnegative().nullable(),
+  // Null once the agent is compacted: its usage and effect evidence are gone.
+  budget: AgentBudgetSchema.nullable(),
+  usage: AgentUsageSchema.nullable(),
+  evidence: z.object({ effects: AgentEffectCountsSchema, reads: z.number().int().nonnegative() }).strict().nullable(),
+  session: AgentSessionStatusSchema.optional(),
+  run: AgentRunStatusSchema.optional(),
+  continuedFrom: AgentIdSchema.nullable().optional(),
+  runtime: AgentRuntimeKindSchema.optional(),
+  compacted: z.literal(true).optional()
+}).strict();
+
 export type AgentProxyOperation = z.infer<typeof AgentProxyOperationSchema>;
 export type AgentStatus = z.infer<typeof AgentStatusSchema>;
 export type AgentMessageMode = z.infer<typeof AgentMessageModeSchema>;
@@ -493,3 +541,7 @@ export type AgentLogsData = z.infer<typeof AgentLogsDataSchema>;
 export type AgentMessageData = z.infer<typeof AgentMessageDataSchema>;
 export type AgentCancelData = z.infer<typeof AgentCancelDataSchema>;
 export type AgentListData = z.infer<typeof AgentListDataSchema>;
+export type AgentOutcome = z.infer<typeof AgentOutcomeSchema>;
+export type AgentNextAction = z.infer<typeof AgentNextActionSchema>;
+export type AgentEffectCounts = z.infer<typeof AgentEffectCountsSchema>;
+export type AgentResultData = z.infer<typeof AgentResultDataSchema>;

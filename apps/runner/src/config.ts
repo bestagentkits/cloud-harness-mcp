@@ -145,6 +145,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     'AGENT_PRINCIPAL_SESSION_BYTES',
     'AGENT_WORKSPACE_SESSION_BYTES',
     'AGENT_DURABLE_RUNTIME_ENABLED',
+    'AGENT_AUTONOMY_ENABLED',
     'AGENT_DURABLE_MAX_LINEAGE_BYTES',
     'AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE'
   ].some((name) => process.env[name] !== undefined);
@@ -233,6 +234,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
       profiles: agentProfiles(process.env.AGENT_PROFILES_JSON, process.env.AGENT_PROFILES_FILE),
       sessionPersistenceEnabled: process.env.AGENT_SESSION_PERSISTENCE_ENABLED,
       durableRuntimeEnabled: process.env.AGENT_DURABLE_RUNTIME_ENABLED,
+      autonomyEnabled: process.env.AGENT_AUTONOMY_ENABLED,
       limits: {
         globalActive: process.env.AGENT_GLOBAL_ACTIVE,
         principalActive: process.env.AGENT_PRINCIPAL_ACTIVE,
