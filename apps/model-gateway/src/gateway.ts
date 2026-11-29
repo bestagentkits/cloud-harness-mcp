@@ -46,12 +46,18 @@ export interface GatewayRuntime {
   close(): Promise<void>;
 }
 
-function errorResponse(response: ServerResponse, status: number, code: string, message = code.replaceAll('_', ' ')): void {
+function errorResponse(
+  response: ServerResponse,
+  status: number,
+  code: string,
+  message = code.replaceAll('_', ' '),
+  details: Record<string, string | number> = {}
+): void {
   if (response.headersSent || response.destroyed) {
     response.destroy();
     return;
   }
-  const body = Buffer.from(JSON.stringify({ error: { code, message } }));
+  const body = Buffer.from(JSON.stringify({ error: { code, message, ...details } }));
   response.writeHead(status, {
     'content-type': 'application/json',
     'content-length': String(body.byteLength),
@@ -253,7 +259,7 @@ export function createGatewayRuntime(
           return;
         }
         if (error instanceof BudgetExhaustedError) {
-          errorResponse(response, 429, error.code, error.message);
+          errorResponse(response, 429, error.code, error.message, { dimension: error.dimension, requested: error.requested, remaining: error.remaining });
           logger.warn({
             requestId, agentId, profileId, status: 429, durationMs: Date.now() - startedAt, reasonCode: 429,
             errorCode: error.code, remaining: error.remaining, requested: error.requested

@@ -182,24 +182,32 @@ export type AgentManagerDependencies = {
   now?: (() => number) | undefined;
 };
 
+/** Terminal reasons that a larger agent budget fixes: a spent gateway lease, or the output byte budget. */
+const BUDGET_EXHAUSTED_REASON = /budget exhausted: requested|output byte budget is exhausted/;
+
 /**
- * Maps a terminal agent to its outcome and next action. An effect still DISPATCHED or UNKNOWN after
- * the run ended, or a terminal state whose last mutation is unknown, is never reported as done.
+ * Maps a terminal agent to its outcome and next action. A mutation still DISPATCHED or UNKNOWN after
+ * the run ended, or a run whose last mutation is unknown, is never reported as done. Read-safe calls
+ * never change the outcome: only an applied mutation makes a failed run PARTIAL. Raising the budget
+ * is advised only when a budget the owner sets ended the run, never for provider throttling or an
+ * unclassified limit.
  */
 export function agentVerdict(
-  record: Pick<AgentRecord, 'status' | 'outcomeUnknown'>,
-  effects: Record<AgentEffectState, number>,
+  record: Pick<AgentRecord, 'status' | 'outcomeUnknown' | 'terminalReason'>,
+  mutations: Record<AgentEffectState, number>,
   continuable: boolean
 ): { outcome: AgentOutcome; nextAction: AgentNextAction } {
-  if (record.outcomeUnknown || effects.UNKNOWN > 0 || effects.DISPATCHED > 0) {
+  if (record.outcomeUnknown || mutations.UNKNOWN > 0 || mutations.DISPATCHED > 0) {
     return { outcome: 'UNKNOWN_EFFECTS', nextAction: 'RECONCILE_EFFECTS' };
   }
   if (record.status === 'SUCCEEDED') return { outcome: 'UNVERIFIED', nextAction: 'NONE' };
-  const outcome: AgentOutcome = effects.APPLIED > 0 ? 'PARTIAL' : 'FAILED';
+  const outcome: AgentOutcome = mutations.APPLIED > 0 ? 'PARTIAL' : 'FAILED';
   switch (record.status) {
-    case 'LIMIT_EXCEEDED':
     case 'TIMED_OUT':
+      // The runner ends a run TIMED_OUT only when its TTL, part of the agent budget, expires.
       return { outcome, nextAction: 'RAISE_BUDGET' };
+    case 'LIMIT_EXCEEDED':
+      return { outcome, nextAction: BUDGET_EXHAUSTED_REASON.test(record.terminalReason ?? '') ? 'RAISE_BUDGET' : 'INSPECT_LOGS' };
     case 'INTERRUPTED':
       return { outcome, nextAction: continuable ? 'CONTINUE' : 'INSPECT_LOGS' };
     case 'CANCELLED':
@@ -794,24 +802,22 @@ export class AgentManager {
     }
     const record = this.lookup(ownerId, workspaceId, input);
     if (!('profileId' in record)) {
-      // A compacted agent keeps only its terminal status; its effect evidence is gone, so a run
-      // that did not succeed cannot be shown to have left the workspace untouched.
-      const succeeded = record.status === 'SUCCEEDED';
+      // A compacted agent keeps only its terminal status: its effect ledger and uncertainty marker
+      // are gone, so not even a SUCCEEDED status shows its effects were settled. The verdict is
+      // reported as unavailable rather than inferred from the status.
       return success('Agent result', {
         agentId: record.agentId, workspaceId: record.workspaceId, generation: record.generation, status: record.status,
-        ready: true,
-        outcome: succeeded ? 'UNVERIFIED' : 'UNKNOWN_EFFECTS',
-        nextAction: succeeded ? 'NONE' : 'RECONCILE_EFFECTS',
-        terminalReason: null, outcomeUnknown: !succeeded,
+        ready: true, outcome: null, nextAction: 'NONE',
+        terminalReason: null, outcomeUnknown: true,
         startedAt: null, terminalAt: null, durationMs: null,
         budget: null, usage: null, evidence: null,
         compacted: true as const
       });
     }
     const terminal = terminalStatuses.has(record.status);
-    const counts = this.repository.effectCounts(record.ownerId, record.workspaceId, record.id, record.generation);
+    const { mutations, reads } = this.repository.effectCounts(record.ownerId, record.workspaceId, record.id, record.generation);
     const session = this.sessionStatus(record);
-    const verdict = terminal ? agentVerdict(record, counts, session.session?.continuable === true) : { outcome: null, nextAction: 'WAIT' as const };
+    const verdict = terminal ? agentVerdict(record, mutations, session.session?.continuable === true) : { outcome: null, nextAction: 'WAIT' as const };
     return success('Agent result', {
       agentId: record.id,
       workspaceId: record.workspaceId,
@@ -820,7 +826,8 @@ export class AgentManager {
       ready: terminal,
       ...verdict,
       terminalReason: record.terminalReason,
-      outcomeUnknown: record.outcomeUnknown,
+      // True when the record or the effect ledger leaves a mutation's outcome unknown.
+      outcomeUnknown: record.outcomeUnknown || verdict.outcome === 'UNKNOWN_EFFECTS',
       startedAt: record.startedAt === null ? null : new Date(record.startedAt).toISOString(),
       terminalAt: record.terminalAt === null ? null : new Date(record.terminalAt).toISOString(),
       durationMs: record.startedAt === null || record.terminalAt === null ? null : Math.max(0, record.terminalAt - record.startedAt),
@@ -828,9 +835,10 @@ export class AgentManager {
       usage: this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation),
       evidence: {
         effects: {
-          intent: counts.INTENT, dispatched: counts.DISPATCHED, applied: counts.APPLIED,
-          rejected: counts.REJECTED, unknown: counts.UNKNOWN
-        }
+          intent: mutations.INTENT, dispatched: mutations.DISPATCHED, applied: mutations.APPLIED,
+          rejected: mutations.REJECTED, unknown: mutations.UNKNOWN
+        },
+        reads
       },
       ...session,
       ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime })

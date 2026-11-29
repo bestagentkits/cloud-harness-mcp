@@ -427,9 +427,10 @@ Nothing was saved or sent to the provider; the refusal is recorded in the audit 
 ---
 
 ### 35. `agent_result` returns `NOT_SUPPORTED`, or reports `UNVERIFIED` or `UNKNOWN_EFFECTS`
-**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome, or the agent was compacted and its effect evidence is gone.
+**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
 
 **Fix:**
 1. Without the flag, read the agent with `agent_status`, or ask the operator to set `AGENT_AUTONOMY_ENABLED=true` and restart the runner; see [Environment Variables](/reference/environment-variables).
 2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it.
-3. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 34.
+3. `RAISE_BUDGET` appears only when the agent's own budget ended the run; for provider throttling or a per-request bound the next action is `INSPECT_LOGS`.
+4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 34.

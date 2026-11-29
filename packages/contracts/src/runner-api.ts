@@ -490,7 +490,10 @@ export const AgentOutcomeSchema = z.enum(['VERIFIED', 'UNVERIFIED', 'PARTIAL', '
 /** What the caller should do next with a finished, or still running, agent. */
 export const AgentNextActionSchema = z.enum(['WAIT', 'NONE', 'RECONCILE_EFFECTS', 'RAISE_BUDGET', 'CONTINUE', 'INSPECT_LOGS']);
 
-/** How many of the agent's workspace mutations ended in each effect-ledger state. */
+/**
+ * How many of the agent's workspace mutations ended in each effect-ledger state. Read-safe calls
+ * (`files_read`, `files_list`, searches) are counted separately in `evidence.reads`.
+ */
 export const AgentEffectCountsSchema = z.object({
   intent: z.number().int().nonnegative(),
   dispatched: z.number().int().nonnegative(),
@@ -504,7 +507,8 @@ export const AgentResultDataSchema = z.object({
   workspaceId: WorkspaceIdSchema,
   generation: z.number().int().positive(),
   status: AgentStatusSchema,
-  // False while the agent is still running; outcome is then null.
+  // False while the agent is still running; outcome is then null. A compacted agent is ready with
+  // a null outcome: its evidence is gone and no verdict is inferred from its status.
   ready: z.boolean(),
   outcome: AgentOutcomeSchema.nullable(),
   nextAction: AgentNextActionSchema,
@@ -516,7 +520,7 @@ export const AgentResultDataSchema = z.object({
   // Null once the agent is compacted: its usage and effect evidence are gone.
   budget: AgentBudgetSchema.nullable(),
   usage: AgentUsageSchema.nullable(),
-  evidence: z.object({ effects: AgentEffectCountsSchema }).strict().nullable(),
+  evidence: z.object({ effects: AgentEffectCountsSchema, reads: z.number().int().nonnegative() }).strict().nullable(),
   session: AgentSessionStatusSchema.optional(),
   run: AgentRunStatusSchema.optional(),
   continuedFrom: AgentIdSchema.nullable().optional(),

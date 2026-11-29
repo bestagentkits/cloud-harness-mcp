@@ -1,6 +1,6 @@
 # Plan: Autonomous Pi agents and durable missions (Issue #678)
 
-- **Status:** Phase 0 delivered. Phase 1: Pi coding SDK on 1.7.0; the Pi Durable upgrade is blocked (see below). Phase 2: the read-only `agent_result` slice delivered behind `AGENT_AUTONOMY_ENABLED` (off). Phase 3: #540 budget refusal codes delivered. Other work not started.
+- **Status:** Phase 0 delivered. Phase 1: Pi coding SDK on 1.7.0; the Pi Durable upgrade is blocked (see below). Phase 2: the read-only `agent_result` slice delivered behind `AGENT_AUTONOMY_ENABLED` (off). Phase 3: #540 partly delivered (distinct lease-refusal codes with structured `dimension`, `requested` and `remaining` fields); provider-throttling codes and reserved-usage reporting remain. Other work not started.
 - **ADR:** [ADR 0007](../../docs/adr/0007-autonomous-pi-agents-and-missions.md)
 
 ## Outcome, constraints and non-goals
@@ -75,6 +75,9 @@ real state in code before a phase depends on it.
   `FAILED` or `UNKNOWN_EFFECTS` and a next action; `VERIFIED` and `BLOCKED`
   are in the schema but not produced. Changed files, commit/PR/CI refs and
   readability after teardown wait for the persisted result record below.
+  Read-safe calls are counted apart from mutations and never change the
+  outcome. A compacted agent reports no verdict (`outcome: null`). The client
+  is told to raise the budget only when the agent's own budget ended the run.
 
 ### Phase 3 — efficiency and events
 
@@ -133,9 +136,25 @@ The SDK upgrade is not behind a flag. Running two SDK versions side by side in
 one image is not practical, so `AGENT_PI_SDK_V1` is dropped. The upgrade takes
 effect for every agent on deploy, and rollback means redeploying the previous
 release. Session logs are stored as Pi message objects in the three
-conversation roles, whose shape is the same in 0.84.2 and 1.7.0. The replay
-tests use the 0.84.2 shapes. Whether 0.84.2 can replay a log written by 1.7.0
-after a rollback has not been tested.
+conversation roles, whose shape is the same in 0.84.2 and 1.7.0. Both
+directions were checked on 2026-11-29 against a fake OpenAI-compatible
+gateway, on the openai-completions and openai-responses APIs. Each check
+replays a log of a user turn, a tool call, its result and a reply, then
+prompts again:
+
+- `main`'s runtime on 0.84.2 replays a log written by 1.7.0. This is the
+  rollback case.
+- 1.7.0 replays a log written by 0.84.2.
+
+In both directions the request carries the replayed turns in order, and the
+new turn completes. These checks ran in a disposable worktree, because the
+repository cannot install both SDK versions at once.
+
+Release gates still owed before the unflagged deploy:
+- the provider canary for `store` and `prompt_cache_key`;
+- the live matched-cohort baseline against the previous release.
+
+Neither is a CI result.
 
 Pi Durable 1.3.0 to 1.7.0 is not a version bump. Durable 1.5.0 removed
 `watchEvents`, `AgentEvent` and `AgentEventStream` in favour of conversation
@@ -216,7 +235,7 @@ when every row below is met.
 | B. Bounded delegation | 2 | #416 | Shared budget and cascade cancellation tests |
 | C. `agent_run`, defaults, sync/async/auto, `agent_result` | 2 | #678, #393 | Client tests with and without MCP Tasks |
 | D. Compact projections, context editing, compaction | 3 | #678 | Matched-cohort token reduction |
-| D. #540 budget refusals | 3 | #540 | Delivered: distinct codes with counts |
+| D. #540 budget refusals | 3 | #540 | Partly delivered: distinct lease codes with structured counts; provider-throttling code and reserved-usage reporting remain |
 | D. Real model capabilities, thinking, virtual models (Jev/Clef) | 3 | #678, #602 | Decision models recommend, never authorize |
 | D. Provider-aware caching, multimodal input | 3 | #678 | Cache economics reported; image spend bounds |
 | E. Canonical events, SSE, `agent_events`, webhooks | 3 | #416, #494, #328 | Replay and gap tests; old event names still valid |
@@ -285,8 +304,8 @@ with no drop in verified completion rate. These are goals, not measured gains.
   terminal status, `outcomeUnknown` and the effect ledger are already
   persisted before settlement is emitted, so a derived verdict is as durable
   as they are and needs no migration. A compacted agent loses its effect
-  evidence, so the derived verdict for any compacted non-success is
-  `UNKNOWN_EFFECTS`. The persisted result record arrives with the fields that
+  evidence and its uncertainty marker, so a compacted agent reports
+  `outcome: null` instead of a verdict inferred from its status. The persisted result record arrives with the fields that
   are not derivable (changed files, commit/PR/CI refs, verifier evidence) and
   with readability after teardown.
 - **Flag surface:** `agent_result` is listed in `tools/list` on every instance

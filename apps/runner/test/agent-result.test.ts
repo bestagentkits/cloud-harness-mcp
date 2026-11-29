@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { AgentResultDataSchema, RunnerAgentsConfigSchema, TOOL_SCHEMA_BY_NAME } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentManager, agentVerdict } from '../src/agent-manager.js';
+import { AgentManager, agentVerdict, type AgentToolExecutor } from '../src/agent-manager.js';
 import type { AgentGatewayControl, AgentLeaseGrant } from '../src/agent-gateway-control.js';
 import type { AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
 import { AgentStateRepository, type AgentEffectState } from '../src/agent-state-repository.js';
@@ -21,7 +21,7 @@ const baseConfig = {
     maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000,
     maxProxyOperations: ['files_read', 'files_write']
   }],
-  limits: { minTtlSeconds: 30, maxTtlSeconds: 3_600 }
+  limits: { minTtlSeconds: 30, maxTtlSeconds: 3_600, retentionSeconds: 1 }
 };
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2, cost: 0 };
 
@@ -75,12 +75,12 @@ function setup(autonomyEnabled = true) {
   store.create(record);
   const repository = new AgentStateRepository(store.database, config.limits);
   const launcher = new FakeLauncher();
+  const toolExecutor = vi.fn<AgentToolExecutor>(async () => ({ ok: true as const, message: 'ok', data: { content: 'ok' }, truncated: false }));
   const manager = new AgentManager(config, store, {
-    repository, launcher, gateway: new FakeGateway(),
-    toolExecutor: vi.fn(async () => ({ ok: true as const, message: 'read', data: { content: 'ok' }, truncated: false })),
+    repository, launcher, gateway: new FakeGateway(), toolExecutor,
     spendLedger: new ModelSpendLedger(store.database, { log: vi.fn() })
   });
-  return { store, record, repository, launcher, manager };
+  return { store, record, repository, launcher, manager, toolExecutor };
 }
 
 type Context = ReturnType<typeof setup>;
@@ -89,7 +89,7 @@ async function spawnRunning(context: Context, idempotencyKey = 'spawn-key'): Pro
   const { manager, record, repository } = context;
   const response = await manager.dispatch(record.ownerId, record, 'agent_spawn', {
     workspaceId: record.id, prompt: 'inspect the repository', idempotencyKey, profileId: 'default',
-    proxyOperations: ['files_read'], ttlSeconds: 30, maxOutputBytes: 262_144,
+    proxyOperations: ['files_read', 'files_write'], ttlSeconds: 30, maxOutputBytes: 262_144,
     maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000
   });
   const agentId = (response.data as { agentId: string }).agentId;
@@ -102,14 +102,15 @@ async function finish(context: Context, index: number, agentId: string, state: s
   await vi.waitFor(() => expect(context.repository.findAgent(context.record.ownerId, context.record.id, agentId)?.status).toBe(state));
 }
 
-/** Records one effect for the agent and moves it to the given ledger state. */
-function recordEffect(context: Context, agentId: string, requestId: string, state: AgentEffectState): void {
-  const { record, repository, store } = context;
-  repository.reserveEffect({
-    ownerId: record.ownerId, workspaceId: record.id, agentId, agentGeneration: 1, runnerEpoch: 1,
-    requestId, kind: 'files_write', payloadHash: 'a'.repeat(64), now: Date.now()
+/** Has the runtime ask the runner for one proxied call, and waits until its ledger entry settles. */
+async function callTool(context: Context, index: number, requestId: string, operation: 'files_read' | 'files_write', settled = true): Promise<void> {
+  const input = operation === 'files_read' ? { path: 'README.md' } : { path: 'out.txt', content: 'x' };
+  context.launcher.outputs[index]!.write(`${JSON.stringify({ type: 'tool_request', requestId, toolCallId: requestId, operation, input })}\n`);
+  await vi.waitFor(() => {
+    const row = context.store.database.prepare('SELECT state FROM agent_effects WHERE request_id=?').get(requestId) as { state: string } | undefined;
+    expect(row).toBeDefined();
+    if (settled) expect(['APPLIED', 'REJECTED', 'UNKNOWN']).toContain(row!.state);
   });
-  store.database.prepare('UPDATE agent_effects SET state=? WHERE agent_id=? AND request_id=?').run(state, agentId, requestId);
 }
 
 async function result(context: Context, agentId: string): Promise<Record<string, unknown>> {
@@ -140,39 +141,71 @@ describe('agent_result', () => {
     expect(data).toMatchObject({ agentId, status: 'RUNNING', ready: false, outcome: null, nextAction: 'WAIT', terminalAt: null, durationMs: null });
   });
 
-  it('reports a successful run as UNVERIFIED, never VERIFIED', async () => {
+  it('reports a successful run as UNVERIFIED, never VERIFIED, and counts reads apart from mutations', async () => {
     const context = setup();
     const agentId = await spawnRunning(context);
-    recordEffect(context, agentId, 'request-1', 'APPLIED');
+    await callTool(context, 0, 'toolu_read', 'files_read');
+    await callTool(context, 0, 'toolu_write', 'files_write');
     await finish(context, 0, agentId, 'SUCCEEDED');
     const data = await result(context, agentId);
     expect(data).toMatchObject({
       status: 'SUCCEEDED', ready: true, outcome: 'UNVERIFIED', nextAction: 'NONE', outcomeUnknown: false,
-      evidence: { effects: { intent: 0, dispatched: 0, applied: 1, rejected: 0, unknown: 0 } }
+      evidence: { effects: { intent: 0, dispatched: 0, applied: 1, rejected: 0, unknown: 0 }, reads: 1 }
     });
     expect(data.durationMs).toEqual(expect.any(Number));
     expect(data.usage).toMatchObject({ inputTokens: expect.any(Number) });
   });
 
-  it('never reports a run with an unresolved effect as done', async () => {
+  it('does not count a read as a workspace change when the run fails', async () => {
     const context = setup();
     const agentId = await spawnRunning(context);
-    recordEffect(context, agentId, 'request-1', 'UNKNOWN');
-    await finish(context, 0, agentId, 'SUCCEEDED');
-    expect(await result(context, agentId)).toMatchObject({ outcome: 'UNKNOWN_EFFECTS', nextAction: 'RECONCILE_EFFECTS' });
+    await callTool(context, 0, 'toolu_read', 'files_read');
+    await finish(context, 0, agentId, 'FAILED');
+    expect(await result(context, agentId)).toMatchObject({
+      outcome: 'FAILED', nextAction: 'INSPECT_LOGS', evidence: { effects: { applied: 0 }, reads: 1 }
+    });
   });
 
-  it('separates a failed run that changed the workspace from one that did not', async () => {
+  it('does not ask to reconcile a read the run left in flight', async () => {
+    const context = setup();
+    const agentId = await spawnRunning(context);
+    context.toolExecutor.mockImplementationOnce(async ({ signal }) => await new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    }));
+    await callTool(context, 0, 'toolu_read', 'files_read', false);
+    await context.manager.dispatch(context.record.ownerId, context.record, 'agent_cancel', { workspaceId: context.record.id, agentId });
+    await vi.waitFor(() => expect(context.repository.findAgent(context.record.ownerId, context.record.id, agentId)?.status).toBe('CANCELLED'));
+    expect(await result(context, agentId)).toMatchObject({ outcome: 'FAILED', nextAction: 'NONE', outcomeUnknown: false });
+  });
+
+  it('separates a failed run that changed the workspace from one whose write was refused', async () => {
     const context = setup();
     const partial = await spawnRunning(context, 'spawn-key-partial');
-    recordEffect(context, partial, 'request-1', 'APPLIED');
+    await callTool(context, 0, 'toolu_write', 'files_write');
     await finish(context, 0, partial, 'FAILED');
     expect(await result(context, partial)).toMatchObject({ outcome: 'PARTIAL', nextAction: 'INSPECT_LOGS' });
 
     const untouched = await spawnRunning(context, 'spawn-key-untouched');
-    recordEffect(context, untouched, 'request-1', 'REJECTED');
+    context.toolExecutor.mockResolvedValueOnce({ ok: false, message: 'refused', error: { code: 'INVALID_INPUT', message: 'refused', retryable: false }, truncated: false });
+    await callTool(context, 1, 'toolu_write', 'files_write');
     await finish(context, 1, untouched, 'FAILED');
-    expect(await result(context, untouched)).toMatchObject({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });
+    expect(await result(context, untouched)).toMatchObject({ outcome: 'FAILED', evidence: { effects: { applied: 0 } } });
+  });
+
+  it('never reports a run with an unknown write as done, before or after compaction', async () => {
+    const context = setup();
+    const agentId = await spawnRunning(context);
+    context.toolExecutor.mockRejectedValueOnce(new Error('executor connection lost'));
+    await callTool(context, 0, 'toolu_write', 'files_write');
+    await finish(context, 0, agentId, 'SUCCEEDED');
+    expect(await result(context, agentId)).toMatchObject({ outcome: 'UNKNOWN_EFFECTS', nextAction: 'RECONCILE_EFFECTS', outcomeUnknown: true });
+
+    const { store, record, repository } = context;
+    store.updateFenced(record.id, record.generation, ['ACTIVE'], { status: 'CLOSED' });
+    expect(repository.compactClosedWorkspace(record.ownerId, record.id, record.generation, Date.now() + 2_000)).toBe(1);
+    expect(await result(context, agentId)).toMatchObject({
+      status: 'SUCCEEDED', ready: true, outcome: null, outcomeUnknown: true, evidence: null, compacted: true
+    });
   });
 });
 
@@ -180,12 +213,19 @@ describe('agentVerdict', () => {
   const none: Record<AgentEffectState, number> = { INTENT: 0, DISPATCHED: 0, APPLIED: 0, REJECTED: 0, UNKNOWN: 0 };
 
   it('maps each terminal state to an outcome and next action', () => {
-    const verdict = (status: Parameters<typeof agentVerdict>[0]['status'], effects = none, continuable = false, outcomeUnknown = false) =>
-      agentVerdict({ status, outcomeUnknown }, effects, continuable);
+    const verdict = (status: Parameters<typeof agentVerdict>[0]['status'], effects = none, continuable = false, outcomeUnknown = false, terminalReason: string | null = null) =>
+      agentVerdict({ status, outcomeUnknown, terminalReason }, effects, continuable);
     expect(verdict('SUCCEEDED')).toEqual({ outcome: 'UNVERIFIED', nextAction: 'NONE' });
     expect(verdict('SUCCEEDED', none, false, true)).toEqual({ outcome: 'UNKNOWN_EFFECTS', nextAction: 'RECONCILE_EFFECTS' });
     expect(verdict('CANCELLED', { ...none, DISPATCHED: 1 })).toEqual({ outcome: 'UNKNOWN_EFFECTS', nextAction: 'RECONCILE_EFFECTS' });
-    expect(verdict('LIMIT_EXCEEDED', { ...none, APPLIED: 2 })).toEqual({ outcome: 'PARTIAL', nextAction: 'RAISE_BUDGET' });
+    expect(verdict('LIMIT_EXCEEDED', { ...none, APPLIED: 2 }, false, false, 'model gateway: input tokens budget exhausted: requested 900, remaining 10'))
+      .toEqual({ outcome: 'PARTIAL', nextAction: 'RAISE_BUDGET' });
+    expect(verdict('LIMIT_EXCEEDED', none, false, false, 'cost budget exhausted: requested 4000, remaining 0')).toEqual({ outcome: 'FAILED', nextAction: 'RAISE_BUDGET' });
+    expect(verdict('LIMIT_EXCEEDED', none, false, false, 'agent output byte budget is exhausted')).toEqual({ outcome: 'FAILED', nextAction: 'RAISE_BUDGET' });
+    // Provider throttling, a per-request bound and an unclassified limit are not fixed by a larger budget.
+    expect(verdict('LIMIT_EXCEEDED', none, false, false, '429 Rate limit reached for requests')).toEqual({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });
+    expect(verdict('LIMIT_EXCEEDED', none, false, false, '413 model_bound_exceeded')).toEqual({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });
+    expect(verdict('LIMIT_EXCEEDED')).toEqual({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });
     expect(verdict('TIMED_OUT')).toEqual({ outcome: 'FAILED', nextAction: 'RAISE_BUDGET' });
     expect(verdict('INTERRUPTED', none, true)).toEqual({ outcome: 'FAILED', nextAction: 'CONTINUE' });
     expect(verdict('INTERRUPTED')).toEqual({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });
@@ -197,7 +237,7 @@ describe('agentVerdict', () => {
     for (const status of ['SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED'] as const) {
       for (const effects of [none, { ...none, APPLIED: 1 }, { ...none, UNKNOWN: 1 }]) {
         for (const continuable of [false, true]) {
-          expect(['VERIFIED', 'BLOCKED']).not.toContain(agentVerdict({ status, outcomeUnknown: false }, effects, continuable).outcome);
+          expect(['VERIFIED', 'BLOCKED']).not.toContain(agentVerdict({ status, outcomeUnknown: false, terminalReason: null }, effects, continuable).outcome);
         }
       }
     }
