@@ -22,6 +22,8 @@ export type JwksKeyCacheOptions = {
   maxKeys?: number;
   maxNegativeKeys?: number;
   maxJwksBytes?: number;
+  /** On a successful refresh only, drop keys that the issuer has withdrawn. */
+  evictMissingKeys?: boolean;
 };
 
 /**
@@ -145,7 +147,9 @@ export class JwksKeyCache {
       this.keys.set(kid, { key, freshUntil: fetchedAt + this.cacheTtlMs, staleUntil: fetchedAt + this.maxStaleMs });
       this.missingKids.delete(kid);
     }
-    for (const [kid, cached] of this.keys) if (cached.staleUntil < fetchedAt) this.keys.delete(kid);
+    for (const [kid, cached] of this.keys) {
+      if (cached.staleUntil < fetchedAt || (this.options.evictMissingKeys === true && !next.has(kid))) this.keys.delete(kid);
+    }
     while (this.keys.size > this.maxKeys) this.keys.delete(this.keys.keys().next().value as string);
   }
 

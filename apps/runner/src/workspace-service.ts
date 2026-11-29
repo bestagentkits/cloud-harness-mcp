@@ -2952,7 +2952,7 @@ export class WorkspaceService {
     const network = mode === 'fetch' || mode === 'push' ? 'bridge' : 'none';
     const releaseTreeWriter = this.claimTreeWriter(record);
     try {
-      if (mode === 'fetch' || mode === 'stage-push') await this.createTransferDirectory(join(record.workspacePath, transferName));
+      if (mode === 'stage-push') await this.createTransferDirectory(join(record.workspacePath, transferName));
       const output = await runDocker([
         'run', '-i', '--rm', '--pull', 'never', '--name', helperName,
         '--label', 'cloud-harness.role=git-transfer-helper', '--label', 'cloud-harness.ephemeral=true',
@@ -3291,6 +3291,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     const credential = await this.repositoryToken(record.ownerId, repositoryUrl, 'read');
     const transferName = `git-transfer-${randomBytes(12).toString('hex')}`;
     try {
+      // One private transfer directory per logical fetch, including a user-token refresh retry.
+      // The helper can safely reinitialize its own bare repository; the checkout is never mounted.
+      await this.createTransferDirectory(join(record.workspacePath, transferName));
       const fetched = await this.runWithCredential(record.ownerId, repositoryUrl, credential, async (token, usedTokens) =>
         await this.runGitTransferHelper(record, 'fetch', transferName, remoteRef ?? '', token, undefined, signal, historySpec, usedTokens)
       );

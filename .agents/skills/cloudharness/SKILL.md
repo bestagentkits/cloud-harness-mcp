@@ -5,11 +5,8 @@ description: "Operate Cloud Harness MCP safely and effectively: open isolated re
 
 # Cloud Harness MCP
 
-Use Cloud Harness as a private, single-owner remote coding harness. It clones an
-approved repository into a TTL-limited executor and exposes bounded MCP tools.
-This skill guides effective and safe tool use; it does not grant credentials,
-host access, Docker authority, deployment authority, or permission to weaken
-network isolation.
+Cloud Harness clones an approved repository into a TTL-limited executor.
+This skill grants no credentials, host access, Docker or deployment authority, or permission to weaken isolation.
 
 ## Read the relevant reference
 
