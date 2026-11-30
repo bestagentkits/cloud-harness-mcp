@@ -100,6 +100,17 @@ describe('TypeSafe key panel', () => {
     await screen.findByRole('button', { name: 'Save key' });
   });
 
+  it('reloads the panel and asks for a review when a removal hits a changed key', async () => {
+    const { user } = setup([stored(2), stored(5)]);
+    api.request.mockRejectedValue(new ConflictError(409, 'Integration credential changed.', 'conflict'));
+    await user.click(await screen.findByRole('button', { name: 'Remove key' }));
+    await user.click(within(screen.getByRole('alertdialog', { name: 'Remove TypeSafe key?' })).getByRole('button', { name: 'Remove key' }));
+    expect(api.request).toHaveBeenCalledWith(`/integration-credentials/${ID}`, { method: 'DELETE', body: { expectedGeneration: 2 } });
+    await waitFor(() => expect(screen.getByTestId('typesafe-status')).toHaveTextContent('review it before removing the key'));
+    await waitFor(() => expect(api.get.mock.calls.filter(([path]) => path === '/integration-credentials')).toHaveLength(2));
+    expect(screen.getByRole('button', { name: 'Remove key' })).toBeInTheDocument();
+  });
+
   it('withholds the key form when key storage is unavailable', async () => {
     api.get.mockImplementation((path: string) => (path === '/typesafe/status' ? Promise.resolve(STATUS) : Promise.reject(new Error('down'))));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
