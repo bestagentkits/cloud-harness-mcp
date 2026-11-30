@@ -817,7 +817,7 @@ an endpoint twice on load or polls at rest, and
 | Knowledge | done | R10 fixed, D8 conflict review re-hosted with base, server and draft panes. Non-secret drafts survive a reload in `sessionStorage` (ADR 0005). Workspace-scope create gains the `workspaceId` field the runner requires. |
 | Skills | done | R7, R15 and R16 fixed. R9 is fixed by the `dev` merge (#573): the BFF import-job projection now carries `generation`, and `cancelGeneration` sends it (#497). Tabs and filters are search params. Adding a revision now sends the skill's real generation instead of 0. Bulk Enable added (same endpoint, reversible). The registry's primary action is "Upload skill"; "New skill" is a section button. |
 | Profile | done | Shares the shell's profile read; no extra request. |
-| Settings | done | Lifecycle, network profile, readiness check and OAuth sessions are live. TypeSafe shows status only; the key save, rotate and remove stay on the classic page until [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) (section 12.5). |
+| Settings | done | Lifecycle, network profile, readiness check and OAuth sessions are live. TypeSafe key save, rotate and remove run in React since [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) (section 12.5). |
 
 Section 4.13 decisions for P3 routes:
 
@@ -926,7 +926,7 @@ for all of them.
 | Cockpit and Models fixes made on `dev` | Done: Models wizard retained operations, skill `contentSha256`, failed skill run result (#515), manual run of an inactive hook (`automation-tab.test.tsx`, `models-wizard-state.test.ts`). Open: finalize `repositoryId` (`workspace-cockpit.tsx` sends none; needs the repository scope from #559) and the hook badge that reads "Active" when the runner omits `active` | partial | [#575](https://github.com/bestagentkits/cloud-harness-mcp/issues/575) |
 | Policy-held agent action approvals | Approvals "Agent actions": decide with `expectedDigest`, gate and advisor reasons, diff, held verify command shown token by token, approvals badge count (`dashboard-action-approvals.js`); React Approvals reads only privilege grants and package plans | open | [#700](https://github.com/bestagentkits/cloud-harness-mcp/issues/700) |
 | Persistent terminal dock and hub | Workspace terminal dock on every page with its header toggle and the Ctrl+Shift+backtick shortcut (#426); React has the Terminals page and cockpit tab only | open | [#701](https://github.com/bestagentkits/cloud-harness-mcp/issues/701) |
-| TypeSafe key writes | Settings save, rotate (`expectedGeneration`) and remove of the TypeSafe integration credential; React shows status and links to the classic page (`typesafe-section.tsx`) | open | [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) |
+| TypeSafe key writes | Settings save, rotate (`expectedGeneration`) and remove of the TypeSafe integration credential, ported to React with the same bodies, generation fences, 409 reload and confirm-before-remove (`typesafe-section.tsx`) | done | [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) |
 
 `apps/api/test/dashboard-pages.test.ts` fails when a legacy page id has no
 row in section 2 or a Classic file has no row in the conventions table, so a
