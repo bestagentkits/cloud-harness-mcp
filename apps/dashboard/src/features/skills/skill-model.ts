@@ -179,8 +179,8 @@ export function importGuidance(job: SkillImportJob | undefined): string {
 
 /**
  * The fence for cancelling an import, read from the job the page is watching (the classic
- * page hard-coded 1). The job projection carries no generation today and the runner only
- * checks the job's state, so a missing value falls back to 1, the schema's minimum.
+ * page once hard-coded 1). The BFF job projection carries the job's `generation`; a job
+ * without one falls back to 1, the schema's minimum.
  */
 export function cancelGeneration(job: SkillImportJob | undefined): number {
   return positiveGeneration(job?.generation);
