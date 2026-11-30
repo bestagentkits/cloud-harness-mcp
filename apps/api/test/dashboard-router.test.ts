@@ -403,6 +403,30 @@ describe('dashboard BFF', () => {
     });
   });
 
+  it('keeps only the granted lifetime numbers and capped flag from a workspace_open result', () => {
+    const hostile = { ownerId: 'future-owner', token: 'future-token', workspacePath: '/future/private' };
+    const opened = mapDashboardData('workspace_open', {
+      workspaceId, status: 'ACTIVE', generation: 1, ...hostile,
+      lifetime: {
+        requestedSeconds: 36_000, grantedSeconds: 14_400, capped: true,
+        requestedIdleTtlSeconds: null, grantedIdleTtlSeconds: 300, idleCapped: false, ...hostile
+      }
+    });
+    expect(opened).toMatchObject({ workspaceId, status: 'ACTIVE', version: 1 });
+    expect(opened.lifetime).toEqual({ requestedSeconds: 36_000, grantedSeconds: 14_400, capped: true });
+    for (const forbidden of Object.values(hostile)) expect(JSON.stringify(opened)).not.toContain(forbidden);
+
+    // A default lifetime reports no requested value; the projection drops the null.
+    expect(mapDashboardData('workspace_open', { workspaceId, lifetime: { requestedSeconds: null, grantedSeconds: 900, capped: false } }).lifetime)
+      .toEqual({ grantedSeconds: 900, capped: false });
+    // A malformed block is dropped instead of forwarded.
+    for (const lifetime of [undefined, 'capped', { grantedSeconds: '14400', capped: true }, { grantedSeconds: 14_400, capped: 'yes' }, { grantedSeconds: Number.NaN, capped: true }]) {
+      expect(mapDashboardData('workspace_open', { workspaceId, lifetime })).not.toHaveProperty('lifetime');
+    }
+    // Only the open result carries the lifetime block.
+    expect(mapDashboardData('workspace_status', { workspaceId, lifetime: { grantedSeconds: 900, capped: false } })).not.toHaveProperty('lifetime');
+  });
+
   it('maps multi-installation github status and disconnect operations cleanly', async () => {
     const hostile = { ownerId: 'hostile-owner', secretToken: 'secret' };
     const rawStatus = {
