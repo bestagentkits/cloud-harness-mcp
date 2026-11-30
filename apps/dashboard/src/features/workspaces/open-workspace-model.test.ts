@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  activeOverrides, initialOpenWorkspaceDraft, launchBlocked, launchIntentOf, openWorkspaceRequest, parseOpenWorkspaceDraft, repositoryError,
-  restorableRepositoryUrl, serializeOpenWorkspaceDraft, skillPreviewOf, skillSetsOf, toolkitsOf
+  activeOverrides, cappedLifetimeNotice, initialOpenWorkspaceDraft, instanceLifetimesOf, launchBlocked, launchIntentOf, lifetimeErrors, lifetimeLabel,
+  lifetimeSeconds, openWorkspaceRequest, parseOpenWorkspaceDraft, repositoryError, restorableRepositoryUrl, serializeOpenWorkspaceDraft,
+  skillPreviewOf, skillSetsOf, toolkitsOf
 } from './open-workspace-model';
 
 const SET = `skset_${'a'.repeat(20)}`;
@@ -26,7 +27,8 @@ describe('open workspace draft restore', () => {
     });
     expect(parsed).toEqual({
       open: true, step: 'review', repositoryUrl: 'https://github.com/org/repo', ref: '', networkProfile: 'dependency-access',
-      skillSetIds: [SET], skillOverrides: { lint: REV_A }, presets: ['obra/superpowers'], agentkits: ['engineer']
+      skillSetIds: [SET], skillOverrides: { lint: REV_A }, presets: ['obra/superpowers'], agentkits: ['engineer'],
+      ttl: '', ttlUnit: 'hours', idleTtl: '', idleTtlUnit: 'minutes'
     });
     const key = 'c3f2b1a0-0000-4000-8000-000000000000';
     expect(parseOpenWorkspaceDraft({ launch: { key, intent: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } })?.launch).toEqual({ key, intent: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
@@ -87,5 +89,75 @@ describe('open workspace request', () => {
       toolkits: [{ kind: 'preset', id: 'obra/superpowers', scope: 'owner' }]
     });
     expect(openWorkspaceRequest(draft(), [], [], [])).not.toHaveProperty('ref');
+  });
+});
+
+describe('open workspace requested lifetime', () => {
+  const setting = (value: number, source = 'environment') => ({ value, source, runnerValue: value, min: 60, max: 86_400 });
+  const settings = (maxWall: number) => ({ workspaceLifecycle: { revision: 1, settings: {
+    maxActiveWorkspacesPerOwner: { value: 3, source: 'default', runnerValue: 3, min: 1, max: 64 },
+    idleTtlSeconds: setting(300), wallTtlSeconds: setting(900), maxWallTtlSeconds: setting(maxWall), recoverableGraceSeconds: setting(3_600)
+  } } });
+  const instance = instanceLifetimesOf(settings(14_400));
+
+  it('reads the instance default, ceiling and idle timeout from the lifecycle settings', () => {
+    expect(instance).toEqual({ defaultSeconds: 900, maxSeconds: 14_400, defaultIdleSeconds: 300 });
+    // The runner never treats a ceiling below the default lifetime as lower than the default.
+    expect(instanceLifetimesOf(settings(600))?.maxSeconds).toBe(900);
+    expect(instanceLifetimesOf({})).toBeUndefined();
+    expect(instanceLifetimesOf({ workspaceLifecycle: { revision: 1, settings: {} } })).toBeUndefined();
+  });
+
+  it('converts whole minutes and hours to seconds and refuses anything else', () => {
+    expect(lifetimeSeconds('', 'hours')).toBeUndefined();
+    expect(lifetimeSeconds('  ', 'minutes')).toBeUndefined();
+    expect(lifetimeSeconds('2', 'hours')).toBe(7_200);
+    expect(lifetimeSeconds(' 45 ', 'minutes')).toBe(2_700);
+    for (const raw of ['1.5', '-1', '0', '1e3', 'abc', '1234567']) expect(lifetimeSeconds(raw, 'minutes')).toBeNaN();
+  });
+
+  it('checks the contract bounds always and the instance ceiling when it is readable', () => {
+    expect(lifetimeErrors(draft(), instance)).toEqual({});
+    expect(lifetimeErrors(draft({ ttl: '4', ttlUnit: 'hours' }), instance)).toEqual({});
+    expect(lifetimeErrors(draft({ ttl: '5', ttlUnit: 'hours' }), instance).ttl).toMatch(/at most 240 min \(4 h\)/);
+    // Without a readable ceiling only the contract bounds apply; the runner clamps the rest.
+    expect(lifetimeErrors(draft({ ttl: '5', ttlUnit: 'hours' }), undefined)).toEqual({});
+    expect(lifetimeErrors(draft({ ttl: '25', ttlUnit: 'hours' }), undefined).ttl).toMatch(/from 1 min to 1440 min \(24 h\)/);
+    expect(lifetimeErrors(draft({ ttl: '1.5', ttlUnit: 'hours' }), undefined).ttl).toMatch(/whole minutes or hours/);
+    expect(lifetimeErrors(draft({ idleTtl: '13', idleTtlUnit: 'hours' }), undefined).idleTtl).toMatch(/to 720 min \(12 h\)/);
+  });
+
+  it('keeps the idle timeout within the requested or default lifetime', () => {
+    expect(lifetimeErrors(draft({ ttl: '30', ttlUnit: 'minutes', idleTtl: '45', idleTtlUnit: 'minutes' }), instance).idleTtl).toMatch(/cannot exceed the workspace lifetime \(30 min\)/);
+    expect(lifetimeErrors(draft({ idleTtl: '20', idleTtlUnit: 'minutes' }), instance).idleTtl).toMatch(/\(15 min\)/);
+    expect(lifetimeErrors(draft({ ttl: '2', idleTtl: '60', idleTtlUnit: 'minutes' }), instance)).toEqual({});
+    expect(lifetimeErrors(draft({ idleTtl: '20', idleTtlUnit: 'minutes' }), undefined)).toEqual({});
+  });
+
+  it('sends ttlSeconds and idleTtlSeconds only when requested, so a changed lifetime is a new intent', async () => {
+    const plain = openWorkspaceRequest(draft(), [], [], []);
+    expect(plain).not.toHaveProperty('ttlSeconds');
+    expect(plain).not.toHaveProperty('idleTtlSeconds');
+    const requested = openWorkspaceRequest(draft({ ttl: '3', ttlUnit: 'hours', idleTtl: '30', idleTtlUnit: 'minutes' }), [], [], []);
+    expect(requested).toMatchObject({ ttlSeconds: 10_800, idleTtlSeconds: 1_800 });
+    expect(await launchIntentOf(requested)).not.toBe(await launchIntentOf(plain));
+    // The same seconds in another unit is the same request, so the same intent.
+    expect(await launchIntentOf(openWorkspaceRequest(draft({ ttl: '180', ttlUnit: 'minutes', idleTtl: '30', idleTtlUnit: 'minutes' }), [], [], [])))
+      .toBe(await launchIntentOf(requested));
+  });
+
+  it('restores the typed lifetime and its unit, dropping unknown units', () => {
+    const parsed = parseOpenWorkspaceDraft({ ttl: '6', ttlUnit: 'hours', idleTtl: '45', idleTtlUnit: 'days' });
+    expect(parsed).toMatchObject({ ttl: '6', ttlUnit: 'hours', idleTtl: '45', idleTtlUnit: 'minutes' });
+    expect(parseOpenWorkspaceDraft({ ttl: '9'.repeat(40) })?.ttl).toHaveLength(12);
+  });
+
+  it('labels the lifetime for review and reports a capped grant', () => {
+    expect(lifetimeLabel('', 'hours', 900)).toBe('Instance default (15 min)');
+    expect(lifetimeLabel('', 'hours', undefined)).toBe('Instance default');
+    expect(lifetimeLabel('2', 'hours', 900)).toBe('120 min (2 h)');
+    expect(cappedLifetimeNotice({ lifetime: { requestedSeconds: 36_000, grantedSeconds: 14_400, capped: true } })).toMatch(/240 min \(4 h\)/);
+    expect(cappedLifetimeNotice({ lifetime: { requestedSeconds: 3_600, grantedSeconds: 3_600, capped: false } })).toBeUndefined();
+    expect(cappedLifetimeNotice({})).toBeUndefined();
   });
 });

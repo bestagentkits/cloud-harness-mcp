@@ -6,16 +6,24 @@ import { Field } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/select';
+import { durationLabel } from '@/features/settings/lifecycle-model';
 import {
-  type AgentkitId, type LicensedKit, NETWORK_PROFILES, type NetworkProfile, type OpenWorkspaceDraft, type PresetToolkit,
-  type PresetToolkitId, type SkillConflict, type SkillPreview, type SkillSet
+  type AgentkitId, type InstanceLifetimes, type LicensedKit, LIFETIME_UNITS, type LifetimeErrors, lifetimeLabel, type LifetimeUnit,
+  NETWORK_PROFILES, type NetworkProfile, type OpenWorkspaceDraft, type PresetToolkit, type PresetToolkitId, type SkillConflict,
+  type SkillPreview, type SkillSet
 } from './open-workspace-model';
 
 type Patch = (patch: Partial<OpenWorkspaceDraft>) => void;
 const toggle = <T,>(list: T[], item: T, on: boolean) => (on ? [...list.filter((value) => value !== item), item] : list.filter((value) => value !== item));
 
-/** Step 1: what to clone and how much network the executor gets. */
-export function RepositoryStep({ draft, patch, urlError }: { draft: OpenWorkspaceDraft; patch: Patch; urlError: string | undefined }) {
+/** Step 1: what to clone, how much network the executor gets, and how long it may live. */
+export function RepositoryStep({ draft, patch, urlError, instance, lifetimeErrors }: {
+  draft: OpenWorkspaceDraft;
+  patch: Patch;
+  urlError: string | undefined;
+  instance: InstanceLifetimes | undefined;
+  lifetimeErrors: LifetimeErrors;
+}) {
   return (
     <div className="grid gap-4">
       <Field label="Repository HTTPS URL" description="An approved repository. Private clones authenticate through the harness, never through the URL." error={urlError}>
@@ -29,6 +37,50 @@ export function RepositoryStep({ draft, patch, urlError }: { draft: OpenWorkspac
           {NETWORK_PROFILES.map((profile) => <option key={profile.value} value={profile.value}>{profile.label}</option>)}
         </NativeSelect>
       </Field>
+      <fieldset className="grid gap-3 sm:grid-cols-2">
+        <legend className="mb-1 text-sm font-medium">Lifetime</legend>
+        <LifetimeField
+          label="Workspace lifetime"
+          description={instance
+            ? `Empty uses the instance default (${durationLabel(instance.defaultSeconds)}). This instance grants up to ${durationLabel(instance.maxSeconds)}.`
+            : 'Empty uses the instance default. The runner caps a longer request at the instance ceiling.'}
+          value={draft.ttl}
+          unit={draft.ttlUnit}
+          error={lifetimeErrors.ttl}
+          onChange={(ttl, ttlUnit) => patch({ ttl, ttlUnit })}
+        />
+        <LifetimeField
+          label="Idle timeout"
+          description={instance
+            ? `Empty uses the instance default (${durationLabel(instance.defaultIdleSeconds)}). Never longer than the lifetime.`
+            : 'Empty uses the instance default. Never longer than the lifetime.'}
+          value={draft.idleTtl}
+          unit={draft.idleTtlUnit}
+          error={lifetimeErrors.idleTtl}
+          onChange={(idleTtl, idleTtlUnit) => patch({ idleTtl, idleTtlUnit })}
+        />
+      </fieldset>
+    </div>
+  );
+}
+
+/** A whole number with its unit; the hard deadline it sets is fixed once the workspace opens. */
+function LifetimeField({ label, description, value, unit, error, onChange }: {
+  label: string;
+  description: string;
+  value: string;
+  unit: LifetimeUnit;
+  error: string | undefined;
+  onChange: (value: string, unit: LifetimeUnit) => void;
+}) {
+  return (
+    <div className="grid grid-cols-[1fr_auto] items-start gap-2">
+      <Field label={label} optional description={description} error={error}>
+        <Input type="number" inputMode="numeric" min={1} step={1} autoComplete="off" placeholder="Default" value={value} onChange={(event) => onChange(event.target.value, unit)} />
+      </Field>
+      <NativeSelect aria-label={`${label} unit`} className="mt-6" value={unit} onChange={(event) => onChange(value, event.target.value as LifetimeUnit)}>
+        {LIFETIME_UNITS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+      </NativeSelect>
     </div>
   );
 }
@@ -137,8 +189,9 @@ function ConflictChoices({ draft, patch, conflicts }: { draft: OpenWorkspaceDraf
 }
 
 /** Step 3: what the launch will send, in the operator's words. */
-export function ReviewStep({ draft, sets, presets, licensed, preview, toolkitCheck }: {
+export function ReviewStep({ draft, sets, presets, licensed, preview, toolkitCheck, instance }: {
   draft: OpenWorkspaceDraft;
+  instance: InstanceLifetimes | undefined;
   sets: SkillSet[];
   presets: PresetToolkit[];
   licensed: LicensedKit[];
@@ -158,10 +211,12 @@ export function ReviewStep({ draft, sets, presets, licensed, preview, toolkitChe
         { label: 'Network', value: NETWORK_PROFILES.find((profile) => profile.value === draft.networkProfile)?.label ?? draft.networkProfile },
         { label: 'Skill sets', value: setNames.length ? setNames.join(', ') : 'None' },
         { label: 'Resolved skills', value: preview ? String(preview.resolved) : draft.skillSetIds.length ? 'Not resolved yet' : 'None' },
-        { label: 'Toolkits', value: toolkitNames.length ? toolkitNames.join(', ') : 'None' }
+        { label: 'Toolkits', value: toolkitNames.length ? toolkitNames.join(', ') : 'None' },
+        { label: 'Lifetime', value: lifetimeLabel(draft.ttl, draft.ttlUnit, instance?.defaultSeconds) },
+        { label: 'Idle timeout', value: lifetimeLabel(draft.idleTtl, draft.idleTtlUnit, instance?.defaultIdleSeconds) }
       ]} />
       {toolkitCheck ? <p className="text-xs text-muted-foreground" aria-live="polite">{toolkitCheck}</p> : null}
-      <p className="text-xs text-muted-foreground">The workspace is TTL-limited and has a fixed hard deadline that no renewal extends.</p>
+      <p className="text-xs text-muted-foreground">The workspace is TTL-limited and has a fixed hard deadline that no renewal extends. The runner grants at most the instance ceiling.</p>
     </div>
   );
 }

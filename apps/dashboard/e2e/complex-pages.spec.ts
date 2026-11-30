@@ -2,6 +2,7 @@ import { expect, type Page, test } from '@playwright/test';
 import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, watchConsole } from './support';
 import { activeWorkspace, WORKSPACE_ID, workspacesList } from './fixtures/workspaces';
 import { ARTIFACT, PACKAGES } from './fixtures/artifacts-packages';
+import { lifecycle, settingsBody } from './fixtures/settings';
 import { stubBff, writesTo } from './write-support';
 
 // The open-workspace wizard (Workspaces primary action), the Artifacts page and the Packages
@@ -144,6 +145,60 @@ test('open workspace: a changed request is a new intent with a new key; cancel d
   await expect(page.getByRole('dialog', { name: 'Open new workspace' })).toHaveCount(0);
 });
 
+
+test('open workspace: a requested lifetime is checked against the instance ceiling, restored, and sent only when set', async ({ page }) => {
+  const ceiling = lifecycle();
+  ceiling.settings.maxWallTtlSeconds = { value: 14_400, source: 'environment', runnerValue: 14_400, min: 60, max: 86_400 };
+  const writes = await stubBff(page, {
+    reads: { ...WIZARD_READS, '/settings': answer(200, settingsBody({ workspaceLifecycle: ceiling })) },
+    writes: { 'POST /workspaces': [answer(503, { error: 'RUNNER_UNAVAILABLE', message: 'Try again.' }), answer(200, { data: { workspaceId: WORKSPACE_ID } })] }
+  });
+  await page.goto('/dashboard/workspaces');
+  await openWizard(page);
+  const dialog = page.getByRole('dialog', { name: 'Open new workspace' });
+  await dialog.getByLabel('Repository HTTPS URL').fill(REPO);
+  await expect(dialog).toContainText('Empty uses the instance default (15 min). This instance grants up to 240 min (4 h).');
+  // Above the readable ceiling: refused before anything is sent, and the step does not advance.
+  await dialog.getByRole('spinbutton', { name: /^Workspace lifetime/ }).fill('5');
+  await expect(dialog.getByRole('alert')).toContainText('This instance grants at most 240 min (4 h).');
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await expect(dialog.getByLabel('Repository HTTPS URL')).toBeVisible();
+  await dialog.getByRole('spinbutton', { name: /^Workspace lifetime/ }).fill('3');
+  await dialog.getByRole('spinbutton', { name: /^Idle timeout/ }).fill('30');
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await expectNoSeriousA11yViolations(page);
+
+  // The typed lifetime and its unit survive a reload.
+  await page.reload();
+  await expect(dialog.getByRole('spinbutton', { name: /^Workspace lifetime/ })).toHaveValue('3');
+  await expect(dialog.getByLabel('Workspace lifetime unit')).toHaveValue('hours');
+  await expect(dialog.getByLabel('Idle timeout unit')).toHaveValue('minutes');
+
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await expect(dialog).toContainText('180 min (3 h)');
+  await dialog.getByRole('button', { name: 'Launch workspace' }).click();
+  await expect(dialog.getByRole('alert')).toBeVisible();
+
+  // Clearing the lifetime is a changed intent: a new key, and no lifetime fields at all.
+  await dialog.getByRole('button', { name: 'Back' }).click();
+  await dialog.getByRole('button', { name: 'Back' }).click();
+  await dialog.getByRole('spinbutton', { name: /^Workspace lifetime/ }).fill('');
+  await dialog.getByRole('spinbutton', { name: /^Idle timeout/ }).fill('');
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await expect(dialog).toContainText('Instance default (15 min)');
+  await dialog.getByRole('button', { name: 'Launch workspace' }).click();
+  await expect(page).toHaveURL(new RegExp(`/workspaces/${WORKSPACE_ID}$`));
+
+  const launches = writesTo(writes, 'POST', '/workspaces').map((entry) => entry.body as Record<string, unknown>);
+  expect(launches).toHaveLength(2);
+  expect(launches[0]).toMatchObject({ repositoryUrl: REPO, ttlSeconds: 10_800, idleTtlSeconds: 1_800 });
+  expect(launches[1]).not.toHaveProperty('ttlSeconds');
+  expect(launches[1]).not.toHaveProperty('idleTtlSeconds');
+  expect(launches[1]!.idempotencyKey).not.toBe(launches[0]!.idempotencyKey);
+  expect(writes.every((entry) => entry.csrf)).toBe(true);
+});
 
 test('open workspace: a stale skill-set generation re-reads the sets and launches with the new one under a new key', async ({ page }) => {
   let setReads = 0;
