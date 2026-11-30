@@ -200,6 +200,43 @@ test('finalize asks which repository, starts at the selected one, and sends it',
   expect(bodies[1]!.idempotencyKey).not.toBe(bodies[0]!.idempotencyKey);
 });
 
+test('finalize preselects the repository a stable repo_ id link names', async ({ page }) => {
+  await stubBff(page, { reads: reads() });
+  await page.goto(`/dashboard${base}/git?repository=${WEB_ID}`);
+  await expect(page.getByLabel('Repository', { exact: true })).toHaveValue('web');
+  await page.getByRole('button', { name: 'Finalize workspace' }).click();
+  await expect(page.getByRole('dialog', { name: 'Finalize workspace' }).getByLabel('Repository')).toHaveValue('web');
+});
+
+test('a failed registry refetch keeps the selected repository instead of moving to the root', async ({ page }) => {
+  const seen = watchReads(page);
+  const writes = await stubBff(page, { reads: reads() });
+  await page.goto(`/dashboard${base}/files?repository=api`);
+  await expect(page.getByLabel('Repository', { exact: true })).toHaveValue('api');
+  await page.route((url) => url.pathname === `${API}${base}/repositories`, answer(502, { error: 'UPSTREAM', message: 'Runner unavailable.' }));
+  const refetched = page.waitForResponse((response) => new URL(response.url()).pathname === `${API}${base}/repositories` && response.status() === 502);
+  // A finalize invalidates the registry, so the page reads it again and that read fails.
+  await page.getByRole('button', { name: 'Finalize workspace' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Finalize workspace' });
+  await dialog.getByLabel('Commit message').fill('Ship api');
+  await dialog.getByRole('button', { name: 'Finalize workspace' }).click();
+  await expect(dialog).toBeHidden();
+  await refetched;
+  expect(writesTo(writes, 'POST', `${base}/finalize`)).toHaveLength(1);
+  await expect(page.getByLabel('Repository', { exact: true })).toHaveValue('api');
+  await expect(page.getByTestId('repository-unavailable')).toHaveCount(0);
+  expect(readsOf(seen, '/files').every((query) => query.get('repositoryId') === 'api')).toBe(true);
+});
+
+test('a repository link that cannot be resolved because the registry read failed reads and writes nothing', async ({ page }) => {
+  const seen = watchReads(page);
+  await stubBff(page, { reads: { ...reads(), [`${base}/repositories`]: answer(502, { error: 'UPSTREAM', message: 'Runner unavailable.' }) } });
+  await page.goto(`/dashboard${base}/files?repository=api`);
+  await expect(page.getByTestId('repository-unavailable')).toContainText('api');
+  await expect(page.getByRole('link', { name: 'open the workspace root' })).toBeVisible();
+  expect(readsOf(seen, '/files')).toEqual([]);
+});
+
 test('terminal: a new session opens in the selected repository', async ({ page }) => {
   const writes = await stubBff(page, { reads: reads(), writes: { [`POST ${base}/terminals`]: answer(200, { data: { terminal: terminalView } }) } });
   await page.goto(`/dashboard${base}/terminal?repository=api`);

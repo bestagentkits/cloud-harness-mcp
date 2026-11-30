@@ -1,4 +1,4 @@
-import { useNavigate } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
 import { FolderGit2Icon } from 'lucide-react';
 import { type FormEvent, type ReactNode, useState } from 'react';
 import { EmptyState } from '@/components/feedback/empty-state';
@@ -47,7 +47,7 @@ export function RepositorySelector({ workspaceId, tab, scope }: { workspaceId: s
  * Resolves the tab's repository scope before the tab reads anything, so a repository-scoped read is
  * never sent to the workspace root first. A single-repository workspace renders the tab unchanged;
  * a multi-repository one adds the selector, says when `?repository=` names a checkout the workspace
- * no longer holds, warns that a read-only checkout refuses writes, and, for Git, asks for a
+ * no longer holds or cannot be resolved because the registry read failed, warns that a read-only checkout refuses writes, and, for Git, asks for a
  * repository instead of reading the tree root.
  */
 export function RepositoryScoped({ workspaceId, tab, requested, children }: {
@@ -58,6 +58,15 @@ export function RepositoryScoped({ workspaceId, tab, requested, children }: {
 }) {
   const scope = useRepositoryScope(workspaceId, requested);
   if (scope.pending) return <PageSkeleton label="Loading repositories" />;
+  if (scope.unavailable && requested) {
+    // The address names a checkout that cannot be resolved now; acting on the root instead would
+    // send this tab's reads and writes somewhere the operator did not choose.
+    return (
+      <Callout tone="warning" title="Repositories could not be read" testId="repository-unavailable">
+        This workspace&apos;s repositories could not be read, so <span className="font-mono">{requested}</span> cannot be opened now. Reload to try again, or <Link to="/workspaces/$workspaceId/$tab" params={{ workspaceId, tab }} className="underline underline-offset-2">open the workspace root</Link>.
+      </Callout>
+    );
+  }
   if (!scope.repositories.length) return <>{children(scope)}</>;
   const required = tab === 'git' && !scope.selected;
   return (

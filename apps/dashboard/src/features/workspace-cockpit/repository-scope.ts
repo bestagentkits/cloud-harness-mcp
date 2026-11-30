@@ -92,7 +92,9 @@ export function repositoriesPath(workspaceId: string): string {
 
 /** The registry read. `status=false` is metadata only; `true` also runs one Git read per checkout. */
 export function repositoriesQuery(workspaceId: string, status: boolean) {
-  return { ...bffQuery<unknown>(repositoriesPath(workspaceId), { status: status ? 'true' : 'false' }), retry: false };
+  // The registry changes only when a repository is added or removed, and a status read runs one
+  // executor Git read per checkout, so neither is re-read on every window focus.
+  return { ...bffQuery<unknown>(repositoriesPath(workspaceId), { status: status ? 'true' : 'false' }), retry: false, staleTime: 60_000, refetchOnWindowFocus: false };
 }
 
 export type RepositoryScope = {
@@ -104,23 +106,28 @@ export type RepositoryScope = {
   selected: RepositoryEntry | undefined;
   /** `?repository=` named a checkout this workspace does not hold (removed, or a stale link). */
   stale: string | undefined;
+  /** The registry could not be read and none was read before: `?repository=` cannot be honoured. */
+  unavailable: boolean;
 };
 
 /**
- * The tab's repository scope from the registry and `?repository=`. A failed read degrades to the
- * single-repository behaviour, as the classic shell's `repositoryScope` does.
+ * The tab's repository scope from the registry and `?repository=`. A first read that fails degrades
+ * to the single-repository behaviour, as the classic shell's `repositoryScope` does; a failed
+ * refetch keeps the registry already read, so the scope never moves to the root mid-session.
  */
 export function useRepositoryScope(workspaceId: string, requested: string | undefined): RepositoryScope {
   const read = useQuery(repositoriesQuery(workspaceId, false));
-  const registry = read.isError ? repositoryRegistryOf(undefined) : repositoryRegistryOf(read.data?.data);
+  const registry = repositoryRegistryOf(read.data?.data);
   const selected = selectedRepository(registry.repositories, requested);
   const pending = read.isPending;
+  const unavailable = read.isError && read.data === undefined;
   return {
     pending,
     repositories: registry.repositories,
     repository: selected?.alias ?? '',
     selected,
-    stale: !pending && requested && !selected ? requested : undefined
+    stale: !pending && !unavailable && requested && !selected ? requested : undefined,
+    unavailable
   };
 }
 

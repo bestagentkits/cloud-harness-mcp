@@ -20,7 +20,7 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import { COCKPIT_TABS, type CockpitSearch } from './cockpit-tab-registry';
 import { CockpitTabNav } from './cockpit-tab-nav';
 import { FinalizeDialog, type FinalizeValues } from './finalize-dialog';
-import { repositoriesPath, repositoryRegistryOf } from './repository-scope';
+import { type RepositoryEntry, repositoriesPath, repositoryRegistryOf, selectedRepository } from './repository-scope';
 import { unavailableDetail, workspaceAttention, workspaceLeaseState } from './workspace-lease';
 
 /**
@@ -55,10 +55,15 @@ export function WorkspaceCockpit({ workspaceId, tab, search, onSearch }: {
       {(body) => {
         const workspace: Workspace = { ...(body as BffEnvelope<Workspace>).data, workspaceId };
         const Tab = entry.component;
+        // The record lists the checkouts of a multi-repository workspace. `?repository=` may name one
+        // by alias or `repo_` id; the header and tab links carry the alias it resolves to, and drop
+        // a value that names no checkout.
+        const repositories = repositoryRegistryOf({ multiRepository: true, repositories: workspace.repositories }).repositories;
+        const repository = selectedRepository(repositories, search.repository)?.alias;
         return (
           <div className="grid gap-(--stack-gap)">
-            <CockpitHeader workspace={workspace} repository={search.repository} />
-            <CockpitTabNav workspaceId={workspaceId} tab={tab} repository={search.repository} />
+            <CockpitHeader workspace={workspace} repositories={repositories} repository={repository} />
+            <CockpitTabNav workspaceId={workspaceId} tab={tab} repository={repository} />
             <div key={tab} className="animate-in fade-in-0 duration-(--motion-base) motion-reduce:animate-none" data-testid="cockpit-tab" data-tab={tab}>
               {entry.live && workspace.status !== 'ACTIVE' ? (
                 <EmptyState
@@ -79,7 +84,7 @@ export function WorkspaceCockpit({ workspaceId, tab, search, onSearch }: {
   );
 }
 
-function CockpitHeader({ workspace, repository }: { workspace: Workspace; repository: string | undefined }) {
+function CockpitHeader({ workspace, repositories, repository }: { workspace: Workspace; repositories: RepositoryEntry[]; repository: string | undefined }) {
   const lease = workspaceLeaseState(workspace);
   const attention = workspaceAttention(workspace);
   const navigate = useNavigate();
@@ -116,8 +121,6 @@ function CockpitHeader({ workspace, repository }: { workspace: Workspace; reposi
     errorTitle: 'The workspace was not closed',
     onSuccess: () => { void navigate({ to: '/' }); }
   });
-  // The record lists the checkouts of a multi-repository workspace; a single repository lists none.
-  const repositories = repositoryRegistryOf({ multiRepository: true, repositories: workspace.repositories }).repositories;
   const canOpen = workspaceHasAction(workspace, 'workspace_open');
   const canFinalize = workspaceHasAction(workspace, 'workspace_finalize');
   const canRecover = workspaceHasAction(workspace, 'workspace_recover');

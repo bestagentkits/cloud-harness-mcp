@@ -43,7 +43,7 @@ export default function FilesTab({ workspaceId, search }: CockpitTabProps) {
           <Breadcrumb workspaceId={workspaceId} repository={repository} path={search.file ? parentPath(search.file) : folder} file={search.file} />
           {search.file
             ? <FileView key={`${repository}:${search.file}`} workspaceId={workspaceId} repository={repository} path={search.file} />
-            : <FolderView workspaceId={workspaceId} repository={repository} path={folder} />}
+            : <FolderView key={repository} workspaceId={workspaceId} repository={repository} path={folder} />}
         </div>
       )}
     </RepositoryScoped>
