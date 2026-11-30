@@ -13,7 +13,9 @@ Dashboard 2.0 (`apps/dashboard/`, React, decided in
 it closes and keeps every security row intact.
 
 Source: a static code-read audit (no browser run) of `main` at `e8bd0aa6` on
-2026-10-20. UI-caller columns were derived by grepping every `api(` call and
+2026-10-20, refreshed against `main` and `dev` at `2c95d530` (v2.6.0) on
+2026-11-30 for [#702](https://github.com/bestagentkits/cloud-harness-mcp/issues/702)
+([section 13](#13-react-first-refresh-2026-11-30)). UI-caller columns were derived by grepping every `api(` call and
 every helper exported by `apps/api/dashboard/dashboard-api.js` across
 `apps/api/dashboard/dashboard*.js`. Values that change often (limits, CSP
 text, timings, versions, test counts) are not copied here; the pointer names
@@ -35,6 +37,8 @@ Owner files:
 | `dashboard-inbox.js` | `apps/api/dashboard/dashboard-inbox.js` (inbox and notification preferences) |
 | `dashboard-traces.js` | `apps/api/dashboard/dashboard-traces.js` (trace list, detail and agent panel) |
 | `dashboard-policies.js` | `apps/api/dashboard/dashboard-policies.js` (agent policy editor) |
+| `dashboard-action-approvals.js` | `apps/api/dashboard/dashboard-action-approvals.js` (policy-held agent action decisions on Approvals, #700) |
+| `dashboard.css` | `apps/api/dashboard/dashboard.css` (Classic styles; no behaviour) |
 | router | `apps/api/src/dashboard-router.ts` |
 | control router | `apps/api/src/dashboard-control-router.ts` |
 | gateway router | `apps/api/src/dashboard-gateway-router.ts` |
@@ -713,20 +717,21 @@ there.
 ## 10. Known legacy defects
 
 Found by reading code, not confirmed in a browser. React must not copy them.
-A defect that should be fixed on the legacy shell before cutover gets its own
-issue instead of widening an epic PR.
+The legacy shell is frozen (ADR 0005, React-first freeze): only a critical
+security or data-integrity defect is fixed there, in its own issue; every other
+defect is fixed by the React port.
 
-| ID | Severity | Defect | Owner | React handling | Separate legacy issue? |
+| ID | Severity | Defect | Owner | React handling | Classic fix allowed? |
 | --- | --- | --- | --- | --- | --- |
 | R4 | high | Launch-workspace dialog: it opens and previews skill sets, but submit and cancel have no handler; the form has no `method`/`action`, so a submit may become a GET with the fields in the query string | `index.html` `open-workspace-form`, launch wiring in `dashboard.js` | implement on `POST /workspaces` (idem) | fixed in the legacy shell (#638): submit and cancel are wired |
-| R1 | medium-high | Workspace filter navigates to `/dashboard?q=` (Overview) and ignores `q`/`status`; `#clear-filters` does the same | `#workspace-filter` submit, `loadIndex` | filters are search params of `/dashboard/workspaces` | yes |
-| R5 | medium | Idempotency key regenerated per submit (agent message, session) | agent message and open-session handlers | key per intent, kept across retries | optional |
-| R7 | medium | Skill import poller not stopped on navigation; unhandled rejections | `createImportPollingController` | query-owned poller | optional |
-| R8 | medium | Orphan PTY on dispose during open | `createTerminalSession.open` | close immediately when disposed | optional |
+| R1 | medium-high | Workspace filter navigates to `/dashboard?q=` (Overview) and ignores `q`/`status`; `#clear-filters` does the same | `#workspace-filter` submit, `loadIndex` | filters are search params of `/dashboard/workspaces` | no (frozen; React fixes it) |
+| R5 | medium | Idempotency key regenerated per submit (agent message, session) | agent message and open-session handlers | key per intent, kept across retries | no (frozen; React fixes it) |
+| R7 | medium | Skill import poller not stopped on navigation; unhandled rejections | `createImportPollingController` | query-owned poller | no (frozen; React fixes it) |
+| R8 | medium | Orphan PTY on dispose during open | `createTerminalSession.open` | close immediately when disposed | no (frozen; React fixes it) |
 | R2 | low-medium | Refresh tears down the terminal view | `#refresh`, `load` | app-level terminal | no |
-| R9 | low-medium | Import cancel sends a hard-coded `expectedGeneration` | import cancel handler | read the generation from the job | optional |
+| R9 | low-medium | Import cancel sends a hard-coded `expectedGeneration` | import cancel handler | read the generation from the job | no (frozen; React fixes it) |
 | R10 | low-medium | No dirty-form guard; "Load current server version" discards the knowledge draft in one click | knowledge editor and conflict dialog | block navigation on dirty forms (not for secret forms: they keep no drafts) | no |
-| R6 | low | MCP dialog keeps typed values after close; header value not masked | `openMcpDialog` | reset on close; masked input | optional |
+| R6 | low | MCP dialog keeps typed values after close; header value not masked | `openMcpDialog` | reset on close; masked input | no (frozen; React fixes it) |
 | R11 | low | Stacked `once` listeners on the file-conflict dialog | `openFileConflict` | Radix Dialog | no |
 | R12 | low | Git checkout/merge/rebase and the `start` action have no confirm | advanced git action handler | add a confirm | no |
 | R13 | low | Stale approvals badge | `refreshApprovalsBadge` | query invalidation | no |
@@ -812,7 +817,7 @@ an endpoint twice on load or polls at rest, and
 | Knowledge | done | R10 fixed, D8 conflict review re-hosted with base, server and draft panes. Non-secret drafts survive a reload in `sessionStorage` (ADR 0005). Workspace-scope create gains the `workspaceId` field the runner requires. |
 | Skills | done | R7, R15 and R16 fixed. R9 is fixed by the `dev` merge (#573): the BFF import-job projection now carries `generation`, and `cancelGeneration` sends it (#497). Tabs and filters are search params. Adding a revision now sends the skill's real generation instead of 0. Bulk Enable added (same endpoint, reversible). The registry's primary action is "Upload skill"; "New skill" is a section button. |
 | Profile | done | Shares the shell's profile read; no extra request. |
-| Settings | done | Lifecycle, network profile, readiness check and OAuth sessions are live. TypeSafe shows status only; the key write stays on the classic page (P4). |
+| Settings | done | Lifecycle, network profile, readiness check and OAuth sessions are live. TypeSafe key save, rotate and remove run in React since [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) (section 12.5). |
 
 Section 4.13 decisions for P3 routes:
 
@@ -918,7 +923,63 @@ for all of them.
 | Repository scope | cockpit `?repository=`, section 4.14 repository rows | open | [#559](https://github.com/bestagentkits/cloud-harness-mcp/issues/559) |
 | Skill run privilege grant | cockpit Automation, section 4.14 skill run row | open | [#565](https://github.com/bestagentkits/cloud-harness-mcp/issues/565) |
 | Files editor partial read | cockpit Files: `files_read` returns a 64 KiB window but hashes the whole file, so the editor stays read-only unless `eof` (#525); `files-tab.test.tsx` | done | [#550](https://github.com/bestagentkits/cloud-harness-mcp/issues/550) |
-| Cockpit and Models fixes made on `dev` | Done: Models wizard retained operations, skill `contentSha256`, failed skill run result (#515), manual run of an inactive hook (`automation-tab.test.tsx`, `models-wizard-state.test.ts`). Open: finalize `repositoryId`, which needs the repository scope from #559 | partial | [#575](https://github.com/bestagentkits/cloud-harness-mcp/issues/575) |
+| Cockpit and Models fixes made on `dev` | Done: Models wizard retained operations, skill `contentSha256`, failed skill run result (#515), manual run of an inactive hook (`automation-tab.test.tsx`, `models-wizard-state.test.ts`). Open: finalize `repositoryId` (`workspace-cockpit.tsx` sends none; needs the repository scope from #559) and the hook badge that reads "Active" when the runner omits `active` | partial | [#575](https://github.com/bestagentkits/cloud-harness-mcp/issues/575) |
+| Policy-held agent action approvals | Approvals "Agent actions": decide with `expectedDigest`, gate and advisor reasons, diff, held verify command shown token by token, approvals badge count (`dashboard-action-approvals.js`); React Approvals reads only privilege grants and package plans | open | [#700](https://github.com/bestagentkits/cloud-harness-mcp/issues/700) |
+| Persistent terminal dock and hub | Workspace terminal dock on every page with its header toggle and the Ctrl+Shift+backtick shortcut (#426); React has the Terminals page and cockpit tab only | open | [#701](https://github.com/bestagentkits/cloud-harness-mcp/issues/701) |
+| TypeSafe key writes | Settings save, rotate (`expectedGeneration`) and remove of the TypeSafe integration credential, ported to React with the same bodies, generation fences, 409 reload and confirm-before-remove (`typesafe-section.tsx`) | done | [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) |
 
 `apps/api/test/dashboard-pages.test.ts` fails when a legacy page id has no
-row in section 2, so a new legacy page cannot skip this matrix again.
+row in section 2 or a Classic file has no row in the conventions table, so a
+new legacy page or module cannot skip this matrix again.
+`apps/dashboard/src/app/classic-parity.test.ts` lists each Classic-only path
+with the issue in this table that ports it; it fails when a Classic path,
+legacy redirect target or server-produced Dashboard link has no React route
+and no open row here, or when a row is marked `done` while its path is still
+Classic-only.
+
+## 13. React-first refresh (2026-11-30)
+
+The owner made React the only maintained Dashboard on 2026-11-30 (ADR 0005,
+[React-first freeze](adr/0005-dashboard-react-rewrite.md#react-first-freeze-2026-11-30)).
+This refresh re-read every Classic commit since `e8bd0aa6` (52 non-merge
+commits under `apps/api/dashboard/`), the Classic API helpers and UI callers,
+the React routes and features, and every server-produced Dashboard link. It is
+a code-read: a row marked implemented is backed by the named tests, not by a
+browser run. The working notes are in
+[the audit report](../plans/reports/261130-1136-parity-audit-classic-vs-react.md).
+
+Ported since the last audit and confirmed with tests:
+
+| Feature | React owner | Evidence |
+| --- | --- | --- |
+| Gemini OAuth client (#672) | `features/settings/gemini-client-section.tsx` | `gemini-client-model.test.ts`, `e2e/settings.spec.ts` (one-time reveal, never stored) |
+| MCP client redirect URIs (#667) | `features/settings/oauth-redirect-section.tsx` | `oauth-redirect-model.test.ts`, `e2e/settings.spec.ts` |
+| Sidebar version and changelog (#662) | `components/layouts/sidebar-version.tsx`, `routes/changelog.tsx` | `sidebar-version.test.ts`, `changelog-model.test.ts` (no Playwright spec) |
+| GitHub user authorization (#658, #642) and setup callback without `state` (#640) | `features/github/github-page.tsx`, `github-callback-search.ts` | `github-model.test.ts`, `e2e/states.spec.ts` |
+| Lifecycle settings with the requestable lifetime ceiling (#633) | `features/settings/lifecycle-model.ts` | `lifecycle-model.test.ts`, `e2e/settings.spec.ts` |
+| Open workspace and skill library fixes (#638, #639, #660) | `features/workspaces/open-workspace-model.ts`, `features/skills/` | `e2e/complex-pages.spec.ts` (key per intent, set generation), `e2e/skills.spec.ts` |
+| Files partial window (#550) and binary read (#579) | `features/workspace-cockpit/files-model.ts`, `tabs/files-tab.tsx` | `files-tab.test.tsx`; browser cases tracked in [#706](https://github.com/bestagentkits/cloud-harness-mcp/issues/706). Classic guards the same in `dashboard-render.js` (`dashboard-multi-repository.test.ts`) |
+| Repository-targeted skill and hook runs, run result, retained model operations (#575 items) | `tabs/automation-tab.tsx`, `automation-model.ts`, `models-wizard-state.ts` | `automation-tab.test.tsx`, `cockpit-models.test.ts`, `models-wizard-state.test.ts` |
+
+Open Classic-only work is the section 12.5 table. Findings outside Classic
+parity:
+
+| Finding | Decision | Owner |
+| --- | --- | --- |
+| Neither shell lets the open-workspace wizard request a lifetime (`workspace_open` accepts one up to the ceiling) | add to React only; not a cutover blocker | [#704](https://github.com/bestagentkits/cloud-harness-mcp/issues/704) |
+| React profile id `pattern` has an unescaped `-`, ignored under the `v` flag (the JavaScript check still refuses bad ids) | fix | [#705](https://github.com/bestagentkits/cloud-harness-mcp/issues/705) |
+| No Playwright case for partial or binary file reads | add | [#706](https://github.com/bestagentkits/cloud-harness-mcp/issues/706) |
+| Agent runtime settings (#681), event subscriptions and decision-plane status (#494), artifact restore (#512), agent spawn (#393) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
+
+Server-produced Dashboard links (`SERVER_DEEP_LINKS` in
+`classic-parity.test.ts`): runner notifications link to agents, approvals,
+automation runs and traces; Overview attention items link to workspaces,
+agents and approvals; the MCP OAuth callback redirects to MCP Servers; the
+GitHub App and user authorization callbacks return to `/integrations/github`.
+React serves all of them except automation runs (#556) and traces (#555),
+which 404 in React mode until those ports land, and `/approvals`, which React
+serves without held agent actions (#700).
+
+Release gates for the default switch and Classic removal are in ADR 0005
+("React-first freeze"); [#576](https://github.com/bestagentkits/cloud-harness-mcp/issues/576)
+owns both steps.
