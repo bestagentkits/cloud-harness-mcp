@@ -140,6 +140,14 @@ test('a decision after the session ended says so instead of a generic failure', 
   await expect(page.getByText(/session/i).first()).toBeVisible();
 });
 
+test('a pending request listed while the feature is off offers no decision and is not counted', async ({ page }) => {
+  await openApprovals(page, answer(200, { data: { enabled: false, approvals: [agentApproval()] } }));
+  await expect(page.getByTestId('agent-approvals-disabled')).toBeVisible();
+  await expect(card(page, APPROVAL_ID)).toBeVisible();
+  await expect(card(page, APPROVAL_ID).getByRole('button')).toHaveCount(0);
+  await expect(page.getByTestId('approvals-badge')).toHaveCount(0);
+});
+
 test('disabled, unavailable and empty are three different states', async ({ page }) => {
   watchConsole(page, { allow: [/Failed to load resource/] });
   let answerWith: ReadHandler = answer(200, DISABLED_AGENT_APPROVALS);
@@ -160,6 +168,21 @@ test('disabled, unavailable and empty are three different states', async ({ page
   await expect(section).toContainText('No agent actions are waiting.');
   await expect(section.getByTestId('agent-approvals-disabled')).toHaveCount(0);
   await expect(page.getByTestId('approvals-badge')).toHaveCount(0);
+});
+
+test('a failed agent read keeps the known count, marked partial, and legible in the light theme', async ({ page }) => {
+  watchConsole(page, { allow: [/Failed to load resource/] });
+  // Settled colours (no fade-in) in the light theme, where the partial badge is easiest to misread.
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await stubBff(page, {
+    reads: {
+      '/agent-approvals': answer(503, { error: 'unavailable' }), '/privilege-grants': answer(200, GRANTS), '/package-plans': answer(200, EMPTY_PLANS)
+    }
+  });
+  await page.goto('/dashboard/approvals');
+  await expectPage(page, 'approvals');
+  await expect(page.getByTestId('approvals-badge')).toHaveText('1+');
+  await expectNoSeriousA11yViolations(page);
 });
 
 test('a notification deep link opens the page, and the Activity summary counts agent actions', async ({ page }) => {

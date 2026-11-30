@@ -28,6 +28,8 @@ import {
   shortDigest
 } from './approvals-model';
 
+import { pendingAgentApprovalCount } from '@/lib/approvals-summary';
+
 vi.mock('@/lib/api-client', async (importOriginal) => {
   const actual = await importOriginal<typeof ApiClientModule>();
   return { ...actual, apiClient: { request: vi.fn() } };
@@ -218,6 +220,8 @@ describe('agent action approvals', () => {
     expect(agentDiffText({ artifactId: null, files: null, additions: null, deletions: null })).toBe('The change could not be read when the run paused.');
     expect(agentDiffText({ files: 1, additions: 4, deletions: 0 })).toBe('1 file, +4 −0');
     expect(agentDiffText(undefined)).toBe('The change could not be read when the run paused.');
+    // Missing line counts mean the runner cut the diff short; say so instead of implying zero.
+    expect(agentDiffText({ files: 2, additions: null, deletions: null })).toBe('2 files (line counts not reported; the diff was cut short)');
   });
 
   it('links only a well-formed run id to the run detail path the notifications use', () => {
@@ -227,9 +231,17 @@ describe('agent action approvals', () => {
   });
 
   it('explains each typed refusal and leaves the rest to the generic text', () => {
-    for (const code of ['approval_stale', 'approval_already_decided', 'approval_expired', 'approval_not_found', 'feature_disabled']) expect(agentDecisionErrorText(code)).toBeTruthy();
+    for (const code of ['approval_stale', 'approval_already_decided', 'approval_expired', 'approval_not_found', 'approval_forbidden', 'feature_disabled']) expect(agentDecisionErrorText(code)).toBeTruthy();
     expect(agentDecisionErrorText('invalid_request')).toBeUndefined();
     expect(agentDecisionErrorText(undefined)).toBeUndefined();
+  });
+
+  it('counts only actionable requests, reads off as zero and an unreadable body as unknown', () => {
+    const body = (data: unknown) => ({ data });
+    expect(pendingAgentApprovalCount(body({ enabled: true, approvals: [agent(), agent({ state: 'APPROVED' }), agent({ expiresAt: PAST })] }), NOW)).toBe(1);
+    expect(pendingAgentApprovalCount(body({ enabled: false, approvals: [agent()] }), NOW)).toBe(0);
+    expect(pendingAgentApprovalCount(body({ enabled: true }), NOW)).toBeUndefined();
+    expect(pendingAgentApprovalCount(undefined, NOW)).toBeUndefined();
   });
 
   it('treats a body without an approvals list as unreadable, not as empty', () => {

@@ -136,6 +136,9 @@ export type AgentApprovalDescriptor = {
   command?: string[] | null;
   package?: { ecosystem?: string; name?: string; registry?: string } | null;
   host?: string | null;
+  platformEffects?: string[] | null;
+  /** The agent's own free text; it is part of the digest but never verified. */
+  reason?: string | null;
 };
 export type AgentApprovalGate = {
   decision?: string | null;
@@ -239,6 +242,8 @@ export function agentDiffText(diff: AgentApproval['diff']): string {
   let text = `${diff.files} ${diff.files === 1 ? 'file' : 'files'}`;
   if (typeof diff.additions === 'number') text += `, +${diff.additions}`;
   if (typeof diff.deletions === 'number') text += ` −${diff.deletions}`;
+  // The runner leaves line counts out when the diff was too large to read whole.
+  if (typeof diff.additions !== 'number' || typeof diff.deletions !== 'number') text += ' (line counts not reported; the diff was cut short)';
   return text;
 }
 
@@ -261,10 +266,14 @@ export function agentDecisionErrorText(code: string | undefined): string | undef
     case 'approval_already_decided': return 'This request was already decided, possibly from another tab. The list was refreshed.';
     case 'approval_expired': return 'This request expired before the decision arrived, so the run failed. The list was refreshed.';
     case 'approval_not_found': return 'This request no longer exists. The list was refreshed.';
+    case 'approval_forbidden': return 'This request belongs to another identity, so you cannot decide it.';
     case 'feature_disabled': return 'Agent action approvals were turned off on the runner, so no decision can be recorded.';
     default: return undefined;
   }
 }
+
+/** The runner's default page of the list; a full page may hide older decided requests. */
+export const AGENT_APPROVALS_LIST_LIMIT = 50;
 
 /** Reads the list body; anything that is not `{ enabled, approvals[] }` is treated as unreadable. */
 export function agentApprovalsFrom(body: unknown): AgentApprovals | undefined {

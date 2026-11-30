@@ -46,7 +46,14 @@ export function pendingPlanCount(body: unknown, now = Date.now()): number {
   return listOf<PackagePlan>(body, 'plans').filter((plan) => planIsActionable(plan, now)).length;
 }
 
-export function pendingAgentApprovalCount(body: unknown, now = Date.now()): number {
+/**
+ * Undefined when the body has no approvals list, so the count reads as unchecked rather than zero.
+ * While approvals are off on the runner (`enabled: false`) no request can be decided, so none counts.
+ */
+export function pendingAgentApprovalCount(body: unknown, now = Date.now()): number | undefined {
+  const data = body && typeof body === 'object' ? (body as { data?: unknown }).data : undefined;
+  if (!data || typeof data !== 'object' || !Array.isArray((data as { approvals?: unknown }).approvals)) return undefined;
+  if ((data as { enabled?: unknown }).enabled !== true) return 0;
   return listOf<AgentApproval>(body, 'approvals').filter((approval) => agentApprovalIsActionable(approval, now)).length;
 }
 

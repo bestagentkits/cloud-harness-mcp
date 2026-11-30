@@ -43,16 +43,19 @@ list longer than 20 entries ends with how many more there are, so nothing is hid
 
 The section tells three situations apart: approvals are **off** on the runner (the note
 above), the list **could not be loaded** (an error with **Retry**; held runs may still be
-waiting, so the badge shows **!** rather than nothing), and **nothing is waiting**.
+waiting, so the badge shows **!**, or the count it could check followed by **+**, rather
+than a plain number), and **nothing is waiting**. While approvals are off, a request the
+runner still lists is shown without **Approve** or **Deny** and is not counted.
 
 ### Deciding an agent action
 
 **Approve** and **Deny** appear only on a pending action that has not expired, and both
-ask for confirmation. The confirmation repeats the action class, repository, branch and
-command and shows the full action digest the decision will name. Approving posts the digest shown on the row: the run resumes and
+ask for confirmation. The confirmation repeats everything the digest covers (action class,
+repository, branch, command, paths, package, host, platform effects and the agent's stated
+reason, which the runner does not verify) and shows the full action digest the decision will name. Approving posts the digest shown on the row: the run resumes and
 performs exactly that action once, on exactly the change shown in the diff artifact. A diff
-larger than 1 MiB is shown cut short, and says so, with its file count but without line
-counts; the approval still covers the whole change. If the change in the workspace differs
+larger than 1 MiB is shown cut short, and says so, with its file count and "line counts not
+reported" instead of line counts; the approval still covers the whole change. If the change in the workspace differs
 when the step runs, or a pre-commit hook adds to it, the run fails with `APPROVAL_STALE` and
 nothing is published; at most a local commit is left in the workspace. The policy is checked again when
 the step runs, so a deny you added in the meantime still wins, and an approval never lifts
@@ -61,7 +64,7 @@ a deny. If the run's workspace is closed or recreated while it waits, the run fa
 fails the run with `APPROVAL_DENIED`; the diff artifact stays. A decision is accepted
 once: a second click, or a decision for an action that changed, expired, or belongs to
 another identity, is refused and changes nothing. The page then says why (changed since
-shown, already decided in another tab, or expired) and reloads the list so you see what the
+shown, already decided in another tab, expired, no longer listed, or not yours to decide) and reloads the list so you see what the
 runner holds now. An advisor's answer is information only; it never decides for you. Both decisions are audited and, when notifications are on, reach
 your [inbox](/dashboard/inbox).
 

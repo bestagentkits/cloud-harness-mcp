@@ -18,7 +18,7 @@ import { reportActionError } from '../shared/report-error';
 import { Section } from '../shared/section';
 import { type BadgeTone, StatusBadge } from '../shared/status-badge';
 import {
-  AGENT_APPROVAL_PATHS_SHOWN, AGENT_APPROVALS_DISABLED_COPY, type AgentApproval, agentAdvisorText, agentApprovalIsActionable, agentApprovalsFrom,
+  AGENT_APPROVAL_PATHS_SHOWN, AGENT_APPROVALS_DISABLED_COPY, AGENT_APPROVALS_LIST_LIMIT, type AgentApproval, agentAdvisorText, agentApprovalIsActionable, agentApprovalsFrom,
   agentApprovalStateLabel, agentApprovalStepLabel, agentCommandText, agentDecisionErrorText, agentDiffText, agentGateReasons, agentRunHref,
   APPROVAL_READS, approvalsApi, ECOSYSTEM_LABELS, formatPackageBytes, grantIsActionable, grantStatusLabel, type PackagePlan,
   type PackagePlans, planCanWithdraw, planIsActionable, planRisks, planStatusLabel, type PrivilegeGrant, runtimeText, shortDigest
@@ -161,11 +161,38 @@ function Mono({ children }: { children: ReactNode }) {
   return <code className="font-mono text-xs break-all">{children}</code>;
 }
 
-function AgentApprovalCard({ approval, onDecide }: { approval: AgentApproval; onDecide: (decision: Decision) => void }) {
+/**
+ * Every field of the descriptor the digest covers, in the card and again in the confirmation, so a
+ * decision never covers a field the owner was not shown. Absent optional fields are left out; the
+ * platform effects are always listed, "None" included.
+ */
+function DescriptorFacts({ descriptor }: { descriptor: AgentApproval['descriptor'] }) {
+  const value = descriptor ?? {};
+  const paths = Array.isArray(value.paths) ? value.paths : [];
+  const effects = Array.isArray(value.platformEffects) ? value.platformEffects : [];
+  return (
+    <>
+      <Fact label="Action class"><Mono>{value.actionClass || NOT_REPORTED}</Mono></Fact>
+      <Fact label="Repository"><Mono>{value.repository || NOT_REPORTED}</Mono></Fact>
+      {value.branch ? <Fact label="Branch"><Mono>{value.branch}</Mono></Fact> : null}
+      {Array.isArray(value.command) && value.command.length > 0 ? <Fact label="Command"><Mono>{agentCommandText(value.command)}</Mono></Fact> : null}
+      {paths.length > 0 ? (
+        <Fact label="Paths">
+          <Mono>{paths.slice(0, AGENT_APPROVAL_PATHS_SHOWN).join(', ')}</Mono>
+          {paths.length > AGENT_APPROVAL_PATHS_SHOWN ? <> and {paths.length - AGENT_APPROVAL_PATHS_SHOWN} more</> : null}
+        </Fact>
+      ) : null}
+      {value.package ? <Fact label="Package"><Mono>{`${value.package.ecosystem ?? '?'}:${value.package.name ?? '?'} from ${value.package.registry ?? '?'}`}</Mono></Fact> : null}
+      {value.host ? <Fact label="Host"><Mono>{value.host}</Mono></Fact> : null}
+      <Fact label="Platform effects"><Mono>{effects.length ? effects.join(', ') : 'None'}</Mono></Fact>
+      {value.reason ? <Fact label="Agent's stated reason (unverified)">{value.reason}</Fact> : null}
+    </>
+  );
+}
+
+function AgentApprovalCard({ approval, enabled, onDecide }: { approval: AgentApproval; enabled: boolean; onDecide: (decision: Decision) => void }) {
   const label = agentApprovalStateLabel(approval);
   const step = agentApprovalStepLabel(approval);
-  const descriptor = approval.descriptor ?? {};
-  const paths = Array.isArray(descriptor.paths) ? descriptor.paths : [];
   const reasons = agentGateReasons(approval.gate);
   const runHref = agentRunHref(approval.workflowId);
   return (
@@ -183,20 +210,7 @@ function AgentApprovalCard({ approval, onDecide }: { approval: AgentApproval; on
         <StatusBadge tone={AGENT_TONES[label] ?? 'neutral'}>{label}</StatusBadge>
       </div>
       <dl className="grid gap-3 sm:grid-cols-2">
-        <Fact label="Action class"><Mono>{descriptor.actionClass || NOT_REPORTED}</Mono></Fact>
-        <Fact label="Repository"><Mono>{descriptor.repository || NOT_REPORTED}</Mono></Fact>
-        {descriptor.branch ? <Fact label="Branch"><Mono>{descriptor.branch}</Mono></Fact> : null}
-        {Array.isArray(descriptor.command) && descriptor.command.length > 0
-          ? <Fact label="Command"><Mono>{agentCommandText(descriptor.command)}</Mono></Fact>
-          : null}
-        {paths.length > 0 ? (
-          <Fact label="Paths">
-            <Mono>{paths.slice(0, AGENT_APPROVAL_PATHS_SHOWN).join(', ')}</Mono>
-            {paths.length > AGENT_APPROVAL_PATHS_SHOWN ? <> and {paths.length - AGENT_APPROVAL_PATHS_SHOWN} more</> : null}
-          </Fact>
-        ) : null}
-        {descriptor.package ? <Fact label="Package"><Mono>{`${descriptor.package.ecosystem ?? '?'}:${descriptor.package.name ?? '?'} from ${descriptor.package.registry ?? '?'}`}</Mono></Fact> : null}
-        {descriptor.host ? <Fact label="Host"><Mono>{descriptor.host}</Mono></Fact> : null}
+        <DescriptorFacts descriptor={approval.descriptor} />
         <Fact label="Why it waits">
           {reasons.length
             ? <ul className="grid gap-0.5">{reasons.map((reason, index) => <li key={`${reason.code}-${index}`}><Mono>{reason.code}</Mono>{reason.detail ? `: ${reason.detail}` : null}</li>)}</ul>
@@ -215,7 +229,8 @@ function AgentApprovalCard({ approval, onDecide }: { approval: AgentApproval; on
         {approval.consumedAt ? <Fact label="Used">{formatTime(approval.consumedAt, NOT_REPORTED)}</Fact> : null}
         <Fact label="Action digest"><Digest value={approval.descriptorDigest} label="Action digest" /></Fact>
       </dl>
-      {agentApprovalIsActionable(approval) ? (
+      {/* While approvals are off the runner refuses every decision, so none is offered. */}
+      {enabled && agentApprovalIsActionable(approval) ? (
         <div className="flex flex-wrap gap-2">
           <Button size="sm" aria-haspopup="dialog" aria-label={`Approve: ${step}`} onClick={() => onDecide({ kind: 'agent', decision: 'approve', approval })}>Approve</Button>
           <Button size="sm" variant="outline" className="text-destructive" aria-haspopup="dialog" aria-label={`Deny: ${step}`} onClick={() => onDecide({ kind: 'agent', decision: 'deny', approval })}>Deny</Button>
@@ -251,7 +266,10 @@ function AgentActionsSection({ query, onDecide }: {
         {query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : null}
         {list.approvals.length === 0
           ? <EmptyState icon={BotIcon} title="No agent actions are waiting." description="A coding run whose policy requires approval for a step pauses here until you approve or deny it. Decided and expired requests stay listed, without actions." />
-          : <ul className="grid gap-3">{list.approvals.map((approval) => <AgentApprovalCard key={approval.approvalId} approval={approval} onDecide={onDecide} />)}</ul>}
+          : <ul className="grid gap-3">{list.approvals.map((approval) => <AgentApprovalCard key={approval.approvalId} approval={approval} enabled={list.enabled} onDecide={onDecide} />)}</ul>}
+        {list.approvals.length >= AGENT_APPROVALS_LIST_LIMIT
+          ? <p className="text-xs text-muted-foreground">Showing the {AGENT_APPROVALS_LIST_LIMIT} most relevant requests; pending ones are listed first, older decided ones may be left out.</p>
+          : null}
       </>
     );
   }
@@ -266,13 +284,9 @@ function confirmCopy(decision: Decision) {
   if (decision.kind === 'agent') {
     const step = agentApprovalStepLabel(decision.approval);
     const target = `Action digest ${decision.approval.descriptorDigest ?? ''}`;
-    const command = decision.approval.descriptor?.command;
     const details = (
-      <dl className="grid gap-1 rounded-md border p-2 text-xs" data-testid="agent-decision-descriptor">
-        <div className="flex gap-2"><dt className="text-muted-foreground">Action class</dt><dd className="font-mono break-all">{decision.approval.descriptor?.actionClass ?? NOT_REPORTED}</dd></div>
-        <div className="flex gap-2"><dt className="text-muted-foreground">Repository</dt><dd className="font-mono break-all">{decision.approval.descriptor?.repository ?? NOT_REPORTED}</dd></div>
-        {decision.approval.descriptor?.branch ? <div className="flex gap-2"><dt className="text-muted-foreground">Branch</dt><dd className="font-mono break-all">{decision.approval.descriptor.branch}</dd></div> : null}
-        {Array.isArray(command) && command.length ? <div className="flex gap-2"><dt className="text-muted-foreground">Command</dt><dd className="font-mono break-all">{agentCommandText(command)}</dd></div> : null}
+      <dl className="grid max-h-64 gap-2 overflow-y-auto rounded-md border p-2" data-testid="agent-decision-descriptor">
+        <DescriptorFacts descriptor={decision.approval.descriptor} />
       </dl>
     );
     return decision.decision === 'approve'
