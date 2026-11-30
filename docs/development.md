@@ -43,6 +43,15 @@ npm run dev -w @cloud-harness/dashboard
 npm run test -w @cloud-harness/dashboard
 ```
 
+React is the only Dashboard that takes new work; the Classic shell in
+`apps/api/dashboard/` is frozen except for critical security or data-integrity
+fixes ([ADR 0005](adr/0005-dashboard-react-rewrite.md#react-first-freeze-2026-11-30)).
+When you port a Classic page, remove its entry from `CLASSIC_ONLY_ROUTES` in
+[`src/app/classic-parity.test.ts`](../apps/dashboard/src/app/classic-parity.test.ts)
+and mark its row in [the parity matrix](dashboard-parity-matrix.md) in the same
+PR. When the server starts producing a new Dashboard link, add it to that
+test's `SERVER_DEEP_LINKS`.
+
 The Vite dev server proxies `/dashboard/api` to `DASHBOARD_DEV_API_ORIGIN`. The
 Playwright suites in [`apps/dashboard/e2e/`](../apps/dashboard/e2e/) build the
 API and dashboard, serve them through the real Express app with an offline
