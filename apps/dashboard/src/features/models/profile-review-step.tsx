@@ -134,7 +134,7 @@ export function ReviewStep(props: WizardStepProps & { advancedOpen: boolean; onA
         <summary className="cursor-pointer text-sm font-medium">Advanced settings</summary>
         <div className="mt-3 grid gap-4">
           <Field label="Profile ID" error={errors.profileId} description={state.mode === 'edit' ? 'A saved profile keeps its ID.' : 'Derived from the model and unique among your profiles. Agents select the profile by this ID.'}>
-            <Input maxLength={80} pattern="[A-Za-z0-9._-]+" disabled={state.mode === 'edit'} value={state.profileId} onChange={set('profileId')} className="font-mono" />
+            <Input maxLength={80} pattern="[A-Za-z0-9._\-]+" disabled={state.mode === 'edit'} value={state.profileId} onChange={set('profileId')} className="font-mono" />
           </Field>
           <Field label="API mode" error={errors.apiMode} description={modes.length === 1 ? `${provider?.displayName ?? 'This provider'} offers only ${API_MODE_LABELS[modes[0] ?? 'chat-completions']}.` : undefined}>
             <NativeSelect value={state.apiMode} onChange={(event) => { const value = event.target.value === 'responses' ? 'responses' : 'chat-completions'; update((current) => ({ ...current, apiMode: value })); }}>
