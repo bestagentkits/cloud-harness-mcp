@@ -103,7 +103,7 @@ describe('runner answers', () => {
 
   it('binds a weakening confirmation to the digest the owner reviewed', () => {
     expect(confirmation(null)).toEqual({ confirmWeakening: false });
-    expect(confirmation('sha256:abc')).toEqual({ confirmWeakening: true, weakeningDigest: 'sha256:abc' });
+    expect(confirmation('a'.repeat(64))).toEqual({ confirmWeakening: true, weakeningDigest: 'a'.repeat(64) });
     const weaker = readValidation({ valid: true, weakenings: ['hardDeny: network removed'], weakeningDigest: '' });
     expect(weaker.weakeningDigest).toBeNull();
     expect(unconfirmable(weaker)).toBe(true);

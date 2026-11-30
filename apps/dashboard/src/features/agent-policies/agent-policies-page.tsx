@@ -32,7 +32,8 @@ const OVERVIEW_PATH = '/agent-policies';
 const PROJECTS_PATH = '/projects';
 const CONCURRENT_SAVE = 'Someone saved this policy while you were editing. The saved version was reloaded; check your draft again before saving.';
 
-type Draft = { mode: 'form' | 'json'; form: PolicyForm; jsonText: string; note: string };
+/** `baseVersion` is the head the draft was loaded from; a save is fenced on it, not on a later background refetch. */
+type Draft = { mode: 'form' | 'json'; form: PolicyForm; jsonText: string; note: string; baseVersion: number };
 type Message = { text: string; tone: 'info' | 'error' };
 type Confirm = { title: string; description: string; target: string; confirmLabel: string; pendingLabel: string; destructive: boolean; run: () => Promise<unknown> };
 
@@ -42,7 +43,7 @@ const status = (error: unknown) => (error instanceof ApiError ? error.status : u
 
 function draftFrom(scope: PolicyScopeName, view: PolicyView): Draft {
   const document = savedDocument(scope, view);
-  return { mode: 'form', form: formFromDocument(scope, document), jsonText: JSON.stringify(document, null, 2), note: '' };
+  return { mode: 'form', form: formFromDocument(scope, document), jsonText: JSON.stringify(document, null, 2), note: '', baseVersion: expectedVersion(view) };
 }
 
 /** Shown instead of the editor while `AGENT_POLICIES_ENABLED` is off. */
@@ -115,13 +116,20 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
   const projectNames = new Map((unwrap<{ projects?: Array<{ id: string; name?: string }> }>(projectsRead.data)?.projects ?? []).map((project) => [project.id, project.name ?? project.id]));
   const projectName = projectId ? projectNames.get(projectId) ?? '' : '';
 
-  /** Reloads the saved policy and, unless `keepDraft`, starts the draft over from it. */
+  /**
+   * Reloads the saved policy and, unless `keepDraft`, starts the draft over from it. A kept draft
+   * is rebased on the reloaded head, so the owner's next save, made after the conflict message,
+   * is the one that replaces it.
+   */
   async function reload(keepDraft: boolean) {
     const fresh = await policyRead.refetch();
     setOlder(null);
     setComparison(null);
     void refreshAll();
-    if (!keepDraft && fresh.data !== undefined) setDraft(draftFrom(scope, readPolicyView(unwrap(fresh.data))));
+    if (fresh.data === undefined) return;
+    const freshView = readPolicyView(unwrap(fresh.data));
+    if (keepDraft) setDraft((current) => (current ? { ...current, baseVersion: expectedVersion(freshView) } : current));
+    else setDraft(draftFrom(scope, freshView));
   }
 
   /** The draft as a document, or null with a message when the JSON view does not parse. */
@@ -167,8 +175,8 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
   }
 
   async function put(document: PolicyDocument, weakeningDigest: string | null) {
-    const note = draft.note.trim() ?? '';
-    await write.mutateAsync({ method: 'PUT', path: base, body: { document, expectedVersion: expectedVersion(view as PolicyView), ...confirmation(weakeningDigest), ...(note ? { note } : {}) } });
+    const note = draft.note.trim();
+    await write.mutateAsync({ method: 'PUT', path: base, body: { document, expectedVersion: draft.baseVersion, ...confirmation(weakeningDigest), ...(note ? { note } : {}) } });
     setValidation(null);
     await reload(false);
     say('Saved.');
@@ -184,13 +192,17 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
       pendingLabel: 'Saving…',
       destructive: true,
       run: () => put(document, result.weakeningDigest).catch(async (error: unknown) => {
-        await writeError(error, async () => {
-          const fresh = await check(document);
-          if (!fresh.valid || !fresh.weakenings.length) return say('The effective policy changed after your check. Review the check result below and save again.', 'error');
-          promptWeakening(document, fresh, 'The effective policy changed after your review. This is the current list of weakenings this save would make.');
-        }, 'save');
+        await writeError(error, () => recheckWeakening(document), 'save');
       })
     });
+  }
+
+  /** After a 428: checks the draft again and asks about the current weakenings, if any remain. */
+  async function recheckWeakening(document: PolicyDocument) {
+    let fresh: PolicyValidation;
+    try { fresh = await check(document); } catch (error) { return say(mutationErrorText(error), 'error'); }
+    if (!fresh.valid || !fresh.weakenings.length) return say('The effective policy changed after your check. Review the check result below and save again.', 'error');
+    promptWeakening(document, fresh, 'The effective policy changed after your review. This is the current list of weakenings this save would make.');
   }
 
   async function save() {
@@ -202,10 +214,7 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
     if (result.weakenings.length) return promptWeakening(document, result);
     say('Saving…');
     try { await put(document, null); } catch (error) {
-      await writeError(error, async () => {
-        const fresh = await check(document);
-        if (fresh.weakenings.length && fresh.valid) promptWeakening(document, fresh, 'The effective policy changed after your review. This is the current list of weakenings this save would make.');
-      }, 'save');
+      await writeError(error, () => recheckWeakening(document), 'save');
     }
   }
 
@@ -219,6 +228,8 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
   }
 
   async function rollback(revisionId: string, version: number) {
+    // Fenced on the head the weakenings below were checked against.
+    const fence = expectedVersion(view as PolicyView);
     let result: PolicyValidation;
     try {
       const revision = rec(rec(unwrap(await apiClient.get(`/agent-policies/revisions/${encodeURIComponent(revisionId)}`))).revision);
@@ -235,7 +246,7 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
       destructive: weakens,
       run: async () => {
         try {
-          await write.mutateAsync({ method: 'POST', path: `/agent-policies/revisions/${encodeURIComponent(revisionId)}/rollback`, body: { expectedVersion: expectedVersion(view as PolicyView), ...confirmation(result.weakeningDigest) } });
+          await write.mutateAsync({ method: 'POST', path: `/agent-policies/revisions/${encodeURIComponent(revisionId)}/rollback`, body: { expectedVersion: fence, ...confirmation(result.weakeningDigest) } });
           setValidation(null);
           await reload(false);
           say(`Rolled back to v${version}.`);
@@ -245,6 +256,7 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
   }
 
   async function removeProjectPolicy() {
+    const fence = expectedVersion(view as PolicyView);
     let result: PolicyValidation = { valid: true, errors: [], widenings: [], weakenings: [], changes: [], effective: null, weakeningDigest: null };
     try {
       // Validating an empty project document previews exactly what removing the policy does.
@@ -260,7 +272,7 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
       destructive: true,
       run: async () => {
         try {
-          await write.mutateAsync({ method: 'DELETE', path: base, body: { expectedVersion: expectedVersion(view as PolicyView), ...confirmation(result.weakeningDigest) } });
+          await write.mutateAsync({ method: 'DELETE', path: base, body: { expectedVersion: fence, ...confirmation(result.weakeningDigest) } });
           setValidation(null);
           await reload(false);
           say('Project policy removed.');
@@ -290,7 +302,9 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
   }
 
   const history = historyRead.data === undefined ? null : readHistory(unwrap(historyRead.data));
-  const revisions = [...(history?.revisions ?? []), ...(older?.revisions ?? [])];
+  // Older pages were read before any later write; a revision the first page now lists is shown once.
+  const firstPage = new Set((history?.revisions ?? []).map((revision) => revision.revisionId));
+  const revisions = [...(history?.revisions ?? []), ...(older?.revisions ?? []).filter((revision) => !firstPage.has(revision.revisionId))];
   const nextBefore = older ? older.nextBeforeVersion : history?.nextBeforeVersion ?? null;
 
   async function loadOlder() {

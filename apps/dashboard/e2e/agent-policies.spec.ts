@@ -145,8 +145,8 @@ test('a weakening is confirmed with its exact digest, and a 428 asks again with 
       answer(200, { data: {} })
     ]),
     [`${GLOBAL}/validate`]: postOnly(writes, [
-      answer(200, validation({ weakenings: ['hardDeny: network removed'], weakeningDigest: 'sha256:first' })),
-      answer(200, validation({ weakenings: ['hardDeny: network removed', 'scope.networkHosts widened'], weakeningDigest: 'sha256:second' }))
+      answer(200, validation({ weakenings: ['hardDeny: network removed'], weakeningDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' })),
+      answer(200, validation({ weakenings: ['hardDeny: network removed', 'scope.networkHosts widened'], weakeningDigest: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }))
     ])
   });
   await page.getByRole('checkbox', { name: 'Network: Hard deny' }).click();
@@ -165,8 +165,8 @@ test('a weakening is confirmed with its exact digest, and a 428 asks again with 
 
   const puts = writes.filter((write) => write.method === 'PUT');
   expect(puts.map((write) => ({ expectedVersion: write.body.expectedVersion, confirmWeakening: write.body.confirmWeakening, weakeningDigest: write.body.weakeningDigest, csrf: write.csrf }))).toEqual([
-    { expectedVersion: 3, confirmWeakening: true, weakeningDigest: 'sha256:first', csrf: true },
-    { expectedVersion: 3, confirmWeakening: true, weakeningDigest: 'sha256:second', csrf: true }
+    { expectedVersion: 3, confirmWeakening: true, weakeningDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', csrf: true },
+    { expectedVersion: 3, confirmWeakening: true, weakeningDigest: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', csrf: true }
   ]);
   expect((puts[0]?.body.document as { hardDeny: string[] } | undefined)?.hardDeny).toEqual([]);
   expect(problems).toEqual([]);
@@ -204,6 +204,36 @@ test('a 409 reloads the saved policy and keeps the draft', async ({ page }) => {
   expect(problems).toEqual([]);
 });
 
+test('a background refetch does not move the fence of an edited draft; after the 409 the draft is rebased', async ({ page }) => {
+  const problems = watchConsole(page, { allow: [/Failed to load resource/] });
+  const writes: Write[] = [];
+  const newer = { data: { ...globalView.data, head: { ...globalView.data.head, revisionId: `apr_${'4'.repeat(32)}`, version: 4 } } };
+  let reads = 0;
+  await page.clock.install();
+  await openGlobal(page, {
+    [GLOBAL]: writable((route) => { reads += 1; return answer(200, reads === 1 ? globalView : newer)(route); }, writes, [
+      answer(409, { error: 'conflict', message: 'The policy changed.' }),
+      answer(200, { data: {} })
+    ]),
+    [`${GLOBAL}/validate`]: postOnly(writes, [answer(200, validation())])
+  });
+  await page.getByLabel('Run time (seconds)').fill('60');
+  // Someone else saved v4; the page refetches it when the window regains focus.
+  await page.clock.fastForward(20_000);
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+  await expect(page.getByTestId('policy-source')).toContainText('v4');
+  await expect(page.getByLabel('Run time (seconds)')).toHaveValue('60');
+
+  await page.getByTestId('policy-save').click();
+  await expect(status(page)).toHaveText(/Someone saved this policy while you were editing/);
+  await expect(page.getByLabel('Run time (seconds)')).toHaveValue('60');
+  await page.getByTestId('policy-save').click();
+  await expect(status(page)).toHaveText('Saved.');
+
+  expect(writes.filter((write) => write.method === 'PUT').map((write) => write.body.expectedVersion)).toEqual([3, 4]);
+  expect(problems).toEqual([]);
+});
+
 test('history pages older revisions, compares and rolls back with the loaded version', async ({ page }) => {
   const writes: Write[] = [];
   const historyQueries: string[] = [];
@@ -214,12 +244,12 @@ test('history pages older revisions, compares and rolls back with the loaded ver
       return answer(200, query.includes('beforeVersion=2') ? olderHistory : globalHistory)(route);
     },
     '/agent-policies/diff': (route) => {
-      expect(new URL(route.request().url()).search).toBe('?from=apr_rev_2&to=apr_rev_3');
+      expect(new URL(route.request().url()).search).toBe('?from=apr_22222222222222222222222222222222&to=apr_33333333333333333333333333333333');
       return answer(200, { data: { changes: [{ path: 'hardDeny', before: '[]', after: '["network"]' }] } })(route);
     },
-    '/agent-policies/revisions/apr_rev_2': answer(200, { data: { revision: { revisionId: 'apr_rev_2', version: 2, document: { ...GLOBAL_DOCUMENT, hardDeny: [] } } } }),
-    [`${GLOBAL}/validate`]: postOnly(writes, [answer(200, validation({ weakenings: ['hardDeny: network removed'], weakeningDigest: 'sha256:rb' }))]),
-    '/agent-policies/revisions/apr_rev_2/rollback': postOnly(writes, [answer(200, { data: {} })])
+    '/agent-policies/revisions/apr_22222222222222222222222222222222': answer(200, { data: { revision: { revisionId: 'apr_22222222222222222222222222222222', version: 2, document: { ...GLOBAL_DOCUMENT, hardDeny: [] } } } }),
+    [`${GLOBAL}/validate`]: postOnly(writes, [answer(200, validation({ weakenings: ['hardDeny: network removed'], weakeningDigest: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' }))]),
+    '/agent-policies/revisions/apr_22222222222222222222222222222222/rollback': postOnly(writes, [answer(200, { data: {} })])
   });
   const history = page.getByTestId('policy-history-table');
   await page.getByRole('button', { name: 'Older revisions' }).click();
@@ -236,7 +266,7 @@ test('history pages older revisions, compares and rolls back with the loaded ver
   await expect(status(page)).toHaveText('Rolled back to v2.');
   expect(writes.map(({ method, path, body, csrf }) => ({ method, path, body, csrf }))).toEqual([
     { method: 'POST', path: `${GLOBAL}/validate`, body: { document: { ...GLOBAL_DOCUMENT, hardDeny: [] }, intent: 'rollback' }, csrf: true },
-    { method: 'POST', path: '/agent-policies/revisions/apr_rev_2/rollback', body: { expectedVersion: 3, confirmWeakening: true, weakeningDigest: 'sha256:rb' }, csrf: true }
+    { method: 'POST', path: '/agent-policies/revisions/apr_22222222222222222222222222222222/rollback', body: { expectedVersion: 3, confirmWeakening: true, weakeningDigest: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' }, csrf: true }
   ]);
 });
 
@@ -273,7 +303,7 @@ test('the project page narrows the global policy, explains inheritance and remov
   await stubReads(page, {
     [PROJECT]: writable(answer(200, projectView), writes),
     [`${PROJECT}/history`]: answer(200, projectHistory),
-    [`${PROJECT}/validate`]: postOnly(writes, [answer(200, validation({ weakenings: ['hardDeny: vcs_local removed'], weakeningDigest: 'sha256:del' }))]),
+    [`${PROJECT}/validate`]: postOnly(writes, [answer(200, validation({ weakenings: ['hardDeny: vcs_local removed'], weakeningDigest: 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd' }))]),
     '/projects': answer(200, projectsList)
   });
   await page.goto(`/dashboard/projects/${PROJECT_ID}/agent-policies`);
@@ -295,7 +325,7 @@ test('the project page narrows the global policy, explains inheritance and remov
   await expect(status(page)).toHaveText('Project policy removed.');
   expect(writes.map(({ method, path, body, csrf }) => ({ method, path, body, csrf }))).toEqual([
     { method: 'POST', path: `${PROJECT}/validate`, body: { document: { version: 1 }, intent: 'delete' }, csrf: true },
-    { method: 'DELETE', path: PROJECT, body: { expectedVersion: 2, confirmWeakening: true, weakeningDigest: 'sha256:del' }, csrf: true }
+    { method: 'DELETE', path: PROJECT, body: { expectedVersion: 2, confirmWeakening: true, weakeningDigest: 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd' }, csrf: true }
   ]);
   expect(problems).toEqual([]);
 });

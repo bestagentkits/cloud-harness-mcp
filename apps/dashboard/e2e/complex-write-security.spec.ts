@@ -26,7 +26,7 @@ const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; 
   { area: 'agent policy save', method: 'PUT', path: '/agent-policies/global', body: { document: { version: 1 }, expectedVersion: 0, confirmWeakening: false } },
   { area: 'agent policy check', method: 'POST', path: '/agent-policies/global/validate', body: { document: { version: 1 }, intent: 'save' } },
   { area: 'agent policy remove', method: 'DELETE', path: `/agent-policies/projects/prj_${'a'.repeat(24)}`, body: { expectedVersion: 1, confirmWeakening: false } },
-  { area: 'agent policy rollback', method: 'POST', path: '/agent-policies/revisions/apr_rev_1/rollback', body: { expectedVersion: 1, confirmWeakening: false } },
+  { area: 'agent policy rollback', method: 'POST', path: '/agent-policies/revisions/apr_11111111111111111111111111111111/rollback', body: { expectedVersion: 1, confirmWeakening: false } },
   { area: 'agent policy simulate', method: 'POST', path: '/agent-policies/simulate', body: { action: { version: 1, actionClass: 'read', repository: 'acme/rocket' } } }
 ];
 

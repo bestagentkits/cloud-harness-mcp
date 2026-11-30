@@ -32,7 +32,7 @@ export const EFFECTIVE = {
 
 export const globalView = {
   data: {
-    head: { revisionId: 'apr_rev_3', version: 3, document: GLOBAL_DOCUMENT, createdAt: '2026-11-20T10:00:00.000Z', note: 'Tighten network' },
+    head: { revisionId: 'apr_33333333333333333333333333333333', version: 3, document: GLOBAL_DOCUMENT, createdAt: '2026-11-20T10:00:00.000Z', note: 'Tighten network' },
     global: { document: GLOBAL_DOCUMENT, source: 'stored' },
     effective: EFFECTIVE
   }
@@ -40,7 +40,7 @@ export const globalView = {
 
 export const projectView = {
   data: {
-    head: { revisionId: 'apr_rev_p2', version: 2, document: PROJECT_DOCUMENT, createdAt: '2026-11-21T10:00:00.000Z', note: null },
+    head: { revisionId: 'apr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', version: 2, document: PROJECT_DOCUMENT, createdAt: '2026-11-21T10:00:00.000Z', note: null },
     projectState: 'active',
     global: { document: GLOBAL_DOCUMENT, source: 'stored' },
     effective: { ...EFFECTIVE, hardDeny: ['network', 'vcs_local'] }
@@ -50,20 +50,20 @@ export const projectView = {
 export const globalHistory = {
   data: {
     revisions: [
-      { revisionId: 'apr_rev_3', version: 3, createdAt: '2026-11-20T10:00:00.000Z', note: 'Tighten network', rollbackOf: null },
-      { revisionId: 'apr_rev_2', version: 2, createdAt: '2026-11-10T10:00:00.000Z', note: 'Allow tests', rollbackOf: null }
+      { revisionId: 'apr_33333333333333333333333333333333', version: 3, createdAt: '2026-11-20T10:00:00.000Z', note: 'Tighten network', rollbackOf: null },
+      { revisionId: 'apr_22222222222222222222222222222222', version: 2, createdAt: '2026-11-10T10:00:00.000Z', note: 'Allow tests', rollbackOf: null }
     ],
-    headRevisionId: 'apr_rev_3',
+    headRevisionId: 'apr_33333333333333333333333333333333',
     nextBeforeVersion: 2
   }
 };
 
 export const olderHistory = {
-  data: { revisions: [{ revisionId: 'apr_rev_1', version: 1, createdAt: '2026-11-01T10:00:00.000Z', note: 'First policy', rollbackOf: null }], headRevisionId: 'apr_rev_3', nextBeforeVersion: null }
+  data: { revisions: [{ revisionId: 'apr_11111111111111111111111111111111', version: 1, createdAt: '2026-11-01T10:00:00.000Z', note: 'First policy', rollbackOf: null }], headRevisionId: 'apr_33333333333333333333333333333333', nextBeforeVersion: null }
 };
 
 export const projectHistory = {
-  data: { revisions: [{ revisionId: 'apr_rev_p2', version: 2, createdAt: '2026-11-21T10:00:00.000Z', note: null, rollbackOf: null }], headRevisionId: 'apr_rev_p2', nextBeforeVersion: null }
+  data: { revisions: [{ revisionId: 'apr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', version: 2, createdAt: '2026-11-21T10:00:00.000Z', note: null, rollbackOf: null }], headRevisionId: 'apr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', nextBeforeVersion: null }
 };
 
 export const overview = {
@@ -87,7 +87,7 @@ export const decision = {
       reasons: [{ code: 'MANDATORY_APPROVAL', source: 'global', detail: 'open_pr always needs a human' }],
       matchedRules: ['mandatoryApproval.open_pr'],
       policy: { globalSource: 'draft', globalRevisionId: null, projectSource: 'none', projectRevisionId: null },
-      advisor: null, approval: { ttlSeconds: 900 }, inputFingerprint: 'sha256:'.concat('f'.repeat(16))
+      advisor: null, approval: { ttlSeconds: 900 }, inputFingerprint: 'f'.repeat(64)
     }
   }
 };
