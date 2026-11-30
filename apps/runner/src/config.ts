@@ -167,6 +167,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     dependencyBridgeInterface: process.env.DEPENDENCY_BRIDGE_INTERFACE,
     dependencyNetworkName: process.env.DEPENDENCY_NETWORK_NAME,
     wallTtlSeconds: process.env.WORKSPACE_WALL_TTL_SECONDS,
+    maxWallTtlSeconds: process.env.WORKSPACE_MAX_WALL_TTL_SECONDS || undefined,
     idleTtlSeconds: process.env.WORKSPACE_IDLE_TTL_SECONDS,
     maxOutputBytes: process.env.MAX_OUTPUT_BYTES,
     terminalMaxPerWorkspace: process.env.TERMINAL_MAX_PER_WORKSPACE,
@@ -187,6 +188,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     packagesBuildTimeoutMs: process.env.PACKAGES_BUILD_TIMEOUT_MS,
     minFreeBytes: process.env.MIN_FREE_BYTES,
     maxWorkspaceBytes: process.env.MAX_WORKSPACE_BYTES,
+    maxWorkspaceRepositories: process.env.MAX_WORKSPACE_REPOSITORIES,
     maxActiveWorkspacesPerOwner: process.env.MAX_ACTIVE_WORKSPACES_PER_OWNER,
     // An empty value must not coerce to 0, which would select immediate auto-close.
     recoverableGraceSeconds: process.env.WORKSPACE_RECOVERABLE_GRACE_SECONDS || undefined,
@@ -207,6 +209,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     agentkitRegistryCredentialSecret: process.env.AGENTKIT_REGISTRY_CREDENTIAL_SECRET,
     agentkitRegistryKeyId: process.env.AGENTKIT_REGISTRY_KEY_ID,
     agentkitRegistryPublicKey: process.env.AGENTKIT_REGISTRY_PUBLIC_KEY,
+    enableKitLockInstall: process.env.ENABLE_KIT_LOCK_INSTALL,
     provisioningNetwork: process.env.PROVISIONING_NETWORK,
     secretKeyring,
     legacyPrincipalMapping: legacyOwnerId || legacyIssuer || legacySubject ? {
@@ -227,6 +230,15 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     // Read only in cloudflare-access mode, so a stale value cannot fail startup in other modes.
     accessIssuer: process.env.AUTH_MODE === 'cloudflare-access' ? process.env.CLOUDFLARE_ACCESS_ISSUER || undefined : undefined,
     cloudflareAccessOAuth: cloudflareAccessOAuth(),
+    automationsEnabled: process.env.AUTOMATIONS_ENABLED,
+    automationsMaxConcurrentWorkflows: process.env.AUTOMATIONS_MAX_CONCURRENT_WORKFLOWS,
+    agentTraces: {
+      enabled: process.env.AGENT_TRACES_ENABLED,
+      retentionDays: process.env.AGENT_TRACE_RETENTION_DAYS,
+      maxSpansPerTrace: process.env.AGENT_TRACE_MAX_SPANS,
+      maxTracesPerPrincipal: process.env.AGENT_TRACE_MAX_PER_PRINCIPAL,
+      previewBytes: process.env.AGENT_TRACE_PREVIEW_BYTES
+    },
     agents: agentConfigurationPresent ? {
       image: process.env.AGENT_IMAGE,
       networkMode: process.env.AGENT_NETWORK_MODE,
@@ -269,7 +281,13 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
         maxDurableLineageBytes: process.env.AGENT_DURABLE_MAX_LINEAGE_BYTES,
         maxReceiptBytesPerLineage: process.env.AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE
       }
-    } : undefined
+    } : undefined,
+    agentPoliciesEnabled: process.env.AGENT_POLICIES_ENABLED,
+    agentCodingEnabled: process.env.AGENT_CODING_ENABLED,
+    agentCodingPackageInstallEnabled: process.env.AGENT_CODING_PACKAGE_INSTALL_ENABLED,
+    agentApprovalsEnabled: process.env.AGENT_APPROVALS_ENABLED,
+    agentApprovalTtlMinutes: process.env.AGENT_APPROVAL_TTL_MINUTES,
+    notificationsEnabled: process.env.NOTIFICATIONS_ENABLED
   });
   if (packageApprovalUnavailable(config)) {
     console.warn(`[runner-config] PACKAGES_APPROVAL_MODE=required has no Dashboard approver in ${config.authMode ?? 'owner-bearer'} mode: packages_apply is refused until PACKAGES_APPROVAL_MODE=none`);
@@ -305,6 +323,7 @@ function lifecycleEnvironmentKeys(): string[] {
     ['maxActiveWorkspacesPerOwner', 'MAX_ACTIVE_WORKSPACES_PER_OWNER'],
     ['idleTtlSeconds', 'WORKSPACE_IDLE_TTL_SECONDS'],
     ['wallTtlSeconds', 'WORKSPACE_WALL_TTL_SECONDS'],
+    ['maxWallTtlSeconds', 'WORKSPACE_MAX_WALL_TTL_SECONDS'],
     ['recoverableGraceSeconds', 'WORKSPACE_RECOVERABLE_GRACE_SECONDS']
   ];
   return variables.filter(([, name]) => process.env[name] !== undefined && process.env[name] !== '').map(([key]) => key);

@@ -1,4 +1,5 @@
 import { loadRunnerConfig } from './config.js';
+import { AutomationService } from './automation-service.js';
 import { MetadataStore } from './metadata-store.js';
 import { SecretKeyring } from './secret-keyring.js';
 import { rekeySecrets } from './secret-rekey.js';
@@ -17,7 +18,15 @@ process.once('SIGTERM', () => controller.abort());
 
 try {
   const counts = await rekeySecrets({ state, metadata, keyring }, controller.signal);
-  const summary = `${counts.secretVersions} secret version(s) and ${counts.snapshots} snapshot(s) and ${counts.oauthRecords} OAuth record(s) and ${counts.eventSubscriptions} event subscription(s) and ${counts.githubUserAuthorizations} GitHub user authorization(s)`;
+  const automationsChanged = new AutomationService({
+    database: state.database,
+    enabled: false,
+    maxConcurrentWorkflows: 1,
+    resolvePrincipal: (principal) => state.resolvePrincipal(principal),
+    operations: { execute: () => Promise.reject(new Error('automation operations are unavailable during re-encryption')) },
+    keyring
+  }).reencrypt(controller.signal);
+  const summary = `${counts.secretVersions} secret version(s) and ${counts.snapshots} snapshot(s) and ${counts.oauthRecords} OAuth record(s) and ${counts.eventSubscriptions} event subscription(s) and ${counts.githubUserAuthorizations} GitHub user authorization(s) and ${automationsChanged} automation connection(s)`;
   if (controller.signal.aborted) {
     process.stderr.write(`Secret re-encryption interrupted after ${summary}. It is safe to resume.\n`);
     process.exitCode = 130;

@@ -3,6 +3,7 @@
 All execution tools can run repository-controlled code with the workspace
 user's permissions. Review the command, working directory, and network mode
 before calling them. Prefer one bounded command over persistent process state.
+With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.md)), `cwd` is relative to that checkout.
 
 ## One bounded command
 
@@ -198,7 +199,6 @@ Wait for an operation to reach a terminal state with a server timeout.
 <!-- cloudharness-example:operation_wait
 {"operationId":"op_aaaaaaaaaaaaaaaaaaaa","timeoutMs":30000}
 -->
-
 
 ## Subagents (Pi coding-agent)
 

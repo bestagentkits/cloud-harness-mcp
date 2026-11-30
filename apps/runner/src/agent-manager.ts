@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   AGENT_PROXY_REPLAY_CLASS,
   AgentProxyOperationSchema,
+  BROKERED_ONLY_PROXY_OPERATIONS,
   HarnessError,
   composeAgentBootstrapPrompt,
   resolveEffectivePricing,
@@ -75,6 +76,7 @@ import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type Agent
 import { DurableSessionStore } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
 import type { StateStore, WorkspaceRecord } from './state-store.js';
+import { truncateUtf8, type AgentTraceHooks } from './agent-trace-recorder.js';
 
 /** A profile whose cache prices are resolved to the concrete prices the agent reports. */
 type PricedAgentModelProfile = AgentModelProfile & {
@@ -84,6 +86,8 @@ type PricedAgentModelProfile = AgentModelProfile & {
   spendProfileKey: string;
   revisionId: string | null;
 };
+
+const BROKERED_ONLY: ReadonlySet<AgentProxyOperation> = new Set(BROKERED_ONLY_PROXY_OPERATIONS);
 
 /** How often, and after how long, open spend ledger rows are swept for settlement. */
 const SPEND_SWEEP_INTERVAL_MS = 60_000;
@@ -125,6 +129,8 @@ export type AgentToolExecutor = (input: {
   requestId: string;
   operation: AgentProxyOperation;
   toolInput: Record<string, unknown>;
+  /** The run's ledger usage when the request arrived, for budget re-checks at execution. */
+  usage: { inputTokens: number; outputTokens: number; costMicros: number };
   signal: AbortSignal;
 }) => Promise<RunnerResponse>;
 type RuntimeContext = {
@@ -165,8 +171,15 @@ export type AgentRepositoryGuidance = (input: {
   ownerId: string;
   workspaceId: string;
   workspaceGeneration: number;
+  /** The repository of a multi-repository workspace whose guidance is used; absent means the primary one. */
+  repositoryId?: string;
   signal?: AbortSignal;
-}) => Promise<{ snapshot: RepositoryGuidanceSnapshot; reused: boolean }>;
+}) => Promise<{
+  snapshot: RepositoryGuidanceSnapshot;
+  reused: boolean;
+  /** The repository that answered, in a multi-repository workspace; absent for one repository. */
+  repositoryId?: string | undefined;
+}>;
 export type AgentRepositoryContext = GuidanceProfile | 'none';
 
 export type AgentManagerDependencies = {
@@ -180,6 +193,15 @@ export type AgentManagerDependencies = {
   /** Runner-side session stores of durable-runtime agents; absent means no store, so durable runs cannot start. */
   durableSessions?: DurableSessionStore | undefined;
   now?: (() => number) | undefined;
+  /** Durable trace recording; absent when agent traces are disabled. Its failures never fail an agent. */
+  traceRecorder?: AgentTraceHooks | undefined;
+  /** Resolves the automation workflow that owns a workspace, so its runs' traces carry the workflow id. */
+  workflowFor?: ((ownerId: string, workspaceId: string) => string | null) | undefined;
+  /**
+   * Whether this workspace's agents may be granted the brokered-only proxy operations (commands and Git
+   * reads). Absent means never: only a coding workflow's broker can execute them.
+   */
+  permitsBrokeredOperations?: ((ownerId: string, workspaceId: string) => boolean) | undefined;
 };
 
 /** Terminal reasons that a larger agent budget fixes: a spent gateway lease, or the output byte budget. */
@@ -441,6 +463,9 @@ export class AgentManager {
     if (tools.some((operation) => !profile.maxProxyOperations.includes(operation))) {
       throw new HarnessError('INVALID_INPUT', 'requested proxy operation exceeds the selected profile');
     }
+    if (tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
+      throw new HarnessError('FORBIDDEN', 'exec_run, git_status and git_diff are available only to a coding workflow agent', 403, false);
+    }
     const budget: AgentBudget = {
       ttlSeconds: input.ttlSeconds as number,
       maxOutputBytes: input.maxOutputBytes as number,
@@ -524,8 +549,26 @@ export class AgentManager {
     if (reservation.replayed) {
       return success('Agent spawn replayed', spawnData(reservation.record, true));
     }
+    const parentAgentId = reservation.record.parentAgentId;
+    this.traced(reservation.record, (traces) => traces.begin({
+      agentId: reservation.record.id,
+      generation: reservation.record.generation,
+      principalId: ownerId,
+      workspaceId: workspace.id,
+      parent: parentAgentId
+        ? { agentId: parentAgentId, generation: this.repository.findAgent(ownerId, workspace.id, parentAgentId)?.generation ?? 1 }
+        : null,
+      profileId: profile.spendProfileKey.replace(/^(?:profile|static):/u, ''),
+      profileRevisionId: profile.revisionId,
+      workflowId: this.dependencies.workflowFor?.(ownerId, workspace.id) ?? null,
+      at: now
+    }));
+    this.traced(reservation.record, (traces) => traces.budget(traceKey(reservation.record), {
+      phase: 'reserve', reservedCostMicros: budget.maxCostMicros, at: now
+    }));
     const repositoryContext = (input.repositoryContext as AgentRepositoryContext | undefined) ?? 'codex';
-    const launch = this.launch(reservation.record, prompt, profile, repositoryContext, dashboardManaged)
+    const guidanceRepositoryId = typeof input.repositoryId === 'string' ? input.repositoryId : undefined;
+    const launch = this.launch(reservation.record, prompt, profile, repositoryContext, dashboardManaged, guidanceRepositoryId)
       .finally(() => this.launches.delete(reservation.record.id));
     this.launches.set(reservation.record.id, launch);
     void launch.catch(() => undefined);
@@ -542,7 +585,8 @@ export class AgentManager {
     record: AgentRecord,
     prompt: string,
     repositoryContext: AgentRepositoryContext,
-    session?: { bytes: number; messages: unknown[] }
+    session?: { bytes: number; messages: unknown[] },
+    repositoryId?: string
   ): Promise<string> {
     if (repositoryContext === 'none' || !this.dependencies.repositoryGuidance) return prompt;
     let resolved: Awaited<ReturnType<AgentRepositoryGuidance>>;
@@ -550,7 +594,8 @@ export class AgentManager {
       resolved = await this.dependencies.repositoryGuidance({
         ownerId: record.ownerId,
         workspaceId: record.workspaceId,
-        workspaceGeneration: record.workspaceGeneration
+        workspaceGeneration: record.workspaceGeneration,
+        ...(repositoryId ? { repositoryId } : {})
       });
     } catch (error) {
       const reason = error instanceof HarnessError ? error.message : 'repository guidance could not be scanned';
@@ -572,7 +617,8 @@ export class AgentManager {
         session ? Math.floor(startRecordHeadroom({ bytes: session.bytes, messageCount: session.messages.length }, prompt) / 6) : Infinity
       ))
     });
-    const event = { ...composed.report, snapshotReused: resolved.reused };
+    const answeredBy = resolved.repositoryId ?? repositoryId;
+    const event = { ...composed.report, snapshotReused: resolved.reused, ...(answeredBy ? { repositoryId: answeredBy } : {}) };
     // The report is charged to the caller's output bytes like any log event, so it is kept to a
     // quarter of that budget and is dropped rather than ending the agent when it cannot fit.
     const eventLimit = Math.min(this.config.limits.maxLogEventBytes, Math.floor(record.budget.maxOutputBytes / 4));
@@ -595,7 +641,8 @@ export class AgentManager {
     prompt: string,
     profile: PricedAgentModelProfile,
     repositoryContext: AgentRepositoryContext,
-    reconcileGateway: boolean
+    reconcileGateway: boolean,
+    guidanceRepositoryId?: string
   ): Promise<void> {
     const spec = this.launchSpec(record);
     let leaseMayExist = false;
@@ -620,7 +667,7 @@ export class AgentManager {
         : undefined;
       // Guidance is composed before any lease or container exists, so an agent never starts its
       // first turn without the repository's applicable guidance, and a failed scan costs nothing.
-      const initialPrompt = await this.bootstrapPrompt(record, prompt, repositoryContext, sessionLog);
+      const initialPrompt = await this.bootstrapPrompt(record, prompt, repositoryContext, sessionLog, guidanceRepositoryId);
       if (!this.stillSpawning(record)) return;
       // The engine session is opened before any lease exists: for the durable engine this claims
       // the lineage's session store, so a run that cannot own it costs nothing.
@@ -642,6 +689,7 @@ export class AgentManager {
       leaseMayExist = true;
       this.spendLedger.markIssuing(record.gatewayLeaseId);
       let grant: Awaited<ReturnType<AgentGatewayControl['issue']>>;
+      const issueStartedAt = this.now();
       try {
         grant = await this.gateway.issue({
           leaseId: record.gatewayLeaseId,
@@ -654,9 +702,16 @@ export class AgentManager {
         });
       } catch (error) {
         // An explicit refusal means no lease exists; any other failure may have issued one.
-        if (isDefiniteIssueRefusal(error)) this.spendLedger.releaseRefusedIssue(record.gatewayLeaseId, this.now());
+        const refused = isDefiniteIssueRefusal(error);
+        this.traced(record, (traces) => traces.budget(traceKey(record), {
+          phase: 'lease_issue', outcome: refused ? 'refused' : 'unknown', startedAt: issueStartedAt, endedAt: this.now()
+        }));
+        if (refused) this.spendLedger.releaseRefusedIssue(record.gatewayLeaseId, this.now());
         throw error;
       }
+      this.traced(record, (traces) => traces.budget(traceKey(record), {
+        phase: 'lease_issue', outcome: 'issued', startedAt: issueStartedAt, endedAt: this.now()
+      }));
       if (grant.gatewayBootId !== undefined) this.spendLedger.recordGatewayBoot(record.gatewayLeaseId, grant.gatewayBootId);
       const runtime = await this.launcher.launch(spec);
       const lease = grant.lease;
@@ -946,6 +1001,7 @@ export class AgentManager {
   private async onRecord(context: RuntimeContext, output: AgentOutputRecord): Promise<void> {
     if (output.type === 'event') {
       this.appendLogOrLimit(context.record, 'event', JSON.stringify(output.event));
+      this.traced(context.record, (traces) => traces.observeEvent(traceKey(context.record), output.event, this.now()));
       return;
     }
     if (output.type === 'usage') {
@@ -1010,19 +1066,24 @@ export class AgentManager {
       return;
     }
     const startedAt = this.now();
+    this.traced(record, (traces) => traces.toolRequested(traceKey(record), {
+      requestId: output.requestId, toolCallId: output.toolCallId, operation: output.operation, input: output.input
+    }, startedAt));
     const controller = new AbortController();
     let settle!: () => void;
     const completion = new Promise<void>((resolve) => { settle = resolve; });
     // Registered before any await, so a cancel or cleanup finds the request while it is in flight.
     context.proxy.set(output.requestId, { controller, completion });
+    let isOk = false;
     try {
-      await this.runProxyTool(context, record, output, controller.signal);
+      isOk = await this.runProxyTool(context, record, output, controller.signal);
     } finally {
       context.proxy.delete(output.requestId);
       settle();
       this.repository.addUsage(record.ownerId, record.workspaceId, record.id, record.generation, {
         toolTimeMs: Math.max(0, this.now() - startedAt)
       }, { runnerEpoch: this.epoch });
+      this.traced(record, (traces) => traces.toolCompleted(traceKey(record), output.requestId, { ok: isOk }, this.now()));
     }
   }
 
@@ -1031,14 +1092,14 @@ export class AgentManager {
    * completed returns the stored result, never a second execution; a mutation whose outcome was
    * lost is reconciled from workspace state rather than issued again. A first-time call is
    * recorded as dispatched before it reaches the executor and completed, with its receipt,
-   * before the model sees the result.
+   * before the model sees the result. Resolves whether the model received a successful result.
    */
   private async runProxyTool(
     context: RuntimeContext,
     record: AgentRecord,
     output: Extract<AgentOutputRecord, { type: 'tool_request' }>,
     signal: AbortSignal
-  ): Promise<void> {
+  ): Promise<boolean> {
     const raw = typeof output.input === 'object' && output.input !== null && !Array.isArray(output.input)
       ? output.input as Record<string, unknown>
       : {};
@@ -1066,7 +1127,7 @@ export class AgentManager {
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'CONFLICT') {
         await context.channel.send(toolError(output.requestId, error.message, 'CONFLICT'));
-        return;
+        return false;
       }
       throw error;
     }
@@ -1075,26 +1136,24 @@ export class AgentManager {
     if (effect.state === 'APPLIED' || effect.state === 'REJECTED') {
       if (effect.resultJson !== null) {
         await this.sendToolText(context, output.requestId, effect.resultJson, effect.state === 'REJECTED');
-        return;
+        return effect.state === 'APPLIED';
       }
       if (replayClass === 'read-safe') {
-        await this.executeEffect(call, [effect.state], true);
-        return;
+        return await this.executeEffect(call, [effect.state], true);
       }
       const message = `${output.operation} with this request ID already completed, but its result is no longer retained; `
         + 'it was not issued again. Inspect the workspace to see its effect.';
       await this.sendToolText(context, output.requestId, effectErrorText('EFFECT_RECEIPT_UNAVAILABLE', message, false), true);
-      return;
+      return false;
     }
     if (effect.state === 'INTENT' || replayClass === 'read-safe') {
       // An intent never reached the executor, and a read is safe to run again.
-      await this.executeEffect(call, [effect.state], false);
-      return;
+      return await this.executeEffect(call, [effect.state], false);
     }
-    await this.reconcileLostEffect(call, effect);
+    return await this.reconcileLostEffect(call, effect);
   }
 
-  private async executeEffect(call: ProxyCall, expectedStates: AgentEffectState[], reExecuted: boolean): Promise<void> {
+  private async executeEffect(call: ProxyCall, expectedStates: AgentEffectState[], reExecuted: boolean): Promise<boolean> {
     const { context, record, output, fence, key } = call;
     let toolInput: Record<string, unknown>;
     try {
@@ -1105,7 +1164,7 @@ export class AgentManager {
         ...key, fence, expectedStates, state: 'REJECTED', receipt: { text: redactLease(text, context.lease) }, now: this.now()
       });
       await this.sendToolText(context, output.requestId, text, true);
-      return;
+      return false;
     }
     let images: EffectDispatchState = { preImageSha256: null, intendedSha256: null };
     const reader = this.stateReader(record, output.requestId, call.signal);
@@ -1118,14 +1177,14 @@ export class AgentManager {
     }
     if (!this.repository.dispatchEffect({ ...key, fence, expectedStates, ...images, now: this.now() })) {
       await this.sendFenceLost(context, output.requestId);
-      return;
+      return false;
     }
     let result: RunnerResponse;
     try {
       result = await this.dependencies.toolExecutor({
         ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
         agentId: record.id, agentGeneration: record.generation, requestId: output.requestId,
-        operation: output.operation, toolInput, signal: call.signal
+        operation: output.operation, toolInput, usage: this.executorUsage(record), signal: call.signal
       });
     } catch (error) {
       // The executor may have applied the effect before failing, so its outcome is unknown.
@@ -1136,7 +1195,7 @@ export class AgentManager {
         if (AGENT_PROXY_REPLAY_CLASS[output.operation] === 'read-safe') await context.channel.send(toolError(output.requestId, message));
         else await this.sendToolText(context, output.requestId, redactLease(unknownEffectText(output.operation, message), context.lease), true);
       }
-      return;
+      return false;
     }
     const serialized = JSON.stringify(reExecuted ? { ...result, replayed: 're-executed' } : result);
     const text = Buffer.byteLength(serialized, 'utf8') <= MAX_TOOL_RESULT_TEXT_BYTES ? serialized : JSON.stringify({
@@ -1150,16 +1209,17 @@ export class AgentManager {
     });
     if (!this.stillRunnable(record)) {
       await this.sendFenceLost(context, output.requestId);
-      return;
+      return false;
     }
     await this.sendToolText(context, output.requestId, text, !result.ok);
+    return result.ok;
   }
 
   /**
    * Settles a mutation whose dispatch was recorded but whose outcome was lost. It is never issued
    * again: workspace state decides whether it applied, and an undecidable outcome stays unknown.
    */
-  private async reconcileLostEffect(call: ProxyCall, effect: AgentEffectRecord): Promise<void> {
+  private async reconcileLostEffect(call: ProxyCall, effect: AgentEffectRecord): Promise<boolean> {
     const { context, output } = call;
     let toolInput: Record<string, unknown>;
     try {
@@ -1170,9 +1230,10 @@ export class AgentManager {
     const settled = await this.settleLostEffect(call.record, call.key, call.fence, toolInput, effect, call.signal);
     if (!settled) {
       await this.sendFenceLost(context, output.requestId);
-      return;
+      return false;
     }
     await this.sendToolText(context, output.requestId, settled.text, settled.isError);
+    return !settled.isError;
   }
 
   /**
@@ -1317,8 +1378,15 @@ export class AgentManager {
       ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
       agentId: record.id, agentGeneration: record.generation, requestId,
       operation, toolInput: TOOL_SCHEMA_BY_NAME[operation].parse({ ...input, workspaceId: record.workspaceId }) as Record<string, unknown>,
+      usage: this.executorUsage(record),
       signal
     });
+  }
+
+  /** The run's ledger usage handed to the executor, for budget re-checks at execution. */
+  private executorUsage(record: AgentRecord): { inputTokens: number; outputTokens: number; costMicros: number } {
+    const usage = this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation);
+    return { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, costMicros: usage.costMicros };
   }
 
   private stillRunnable(record: AgentRecord): boolean {
@@ -1379,6 +1447,7 @@ export class AgentManager {
       const drainErrors: unknown[] = [];
       try {
         const revocation = revocationOf(await this.gateway.revokeAndDrain(record.gatewayLeaseId));
+        this.traced(record, (traces) => traces.settled(traceKey(record), revocation?.settlement, this.now()));
         this.spendLedger.settle(record.gatewayLeaseId, revocation, this.now());
       } catch (error) {
         // The ledger row stays open, so the cleanup retry or the spend sweep settles it later.
@@ -1422,15 +1491,25 @@ export class AgentManager {
       if (!transitioned && !terminalStatuses.has(this.requireAgent(record.ownerId, record.workspaceId, record.id).status)) {
         throw new HarnessError('CONFLICT', 'agent terminal transition lost its lifecycle fence', 409, true);
       }
+      if (transitioned) {
+        this.traced(record, (traces) => traces.finish(traceKey(record), {
+          terminal, reason, ledger: this.ledgerTotals(record), at: this.now()
+        }));
+      }
       this.cleanupTargets.delete(record.id);
     } catch (error) {
       const existing = this.repository.cleanupRetry(record.ownerId, record.workspaceId, record.id, record.generation);
-      const attempts = (existing?.attempts ?? 0) + 1;
-      const delay = Math.min(this.config.limits.cleanupRetryMaxDelayMs, 1_000 * (2 ** Math.min(attempts - 1, 20)));
+      const { cleanupRetryLimit, cleanupRetryMaxDelayMs } = this.config.limits;
+      // Past the limit the backoff stops growing, not the retries: the container may still exist.
+      const exhausted = (existing?.attempts ?? 0) >= cleanupRetryLimit;
+      const attempts = Math.min((existing?.attempts ?? 0) + 1, cleanupRetryLimit);
+      const delay = exhausted
+        ? cleanupRetryMaxDelayMs
+        : Math.min(cleanupRetryMaxDelayMs, 1_000 * (2 ** Math.min(attempts - 1, 20)));
       this.repository.scheduleCleanupRetry({
         ownerId: record.ownerId, workspaceId: record.workspaceId, agentId: record.id, agentGeneration: record.generation,
         attempts, nextAttemptAt: this.now() + delay,
-        lastError: safeError(error).slice(0, 2_000), updatedAt: this.now()
+        lastError: truncateUtf8(safeError(error), 2_000), updatedAt: this.now()
       });
       throw error;
     }
@@ -1510,6 +1589,7 @@ export class AgentManager {
       expectedStatuses: [record.status], status: 'CANCELLING', now: this.now(), cleanupReason: 'runner restart reconciliation'
     });
     if (!current) return;
+    this.traced(current, (traces) => traces.markIncomplete(traceKey(current), 'runner_restart', this.now()));
     await this.cleanup(current, undefined, 'runner restart interrupted agent execution', 'INTERRUPTED');
   }
 
@@ -1608,19 +1688,56 @@ export class AgentManager {
     }
   }
 
-  private reconcileUsage(context: RuntimeContext, usage: { input: number; output: number; cost: number }): void {
+  private reconcileUsage(
+    context: RuntimeContext,
+    usage: { input: number; output: number; cost: number; cacheRead?: number | undefined; cacheWrite?: number | undefined }
+  ): void {
     const current = {
       input: usage.input,
       output: usage.output,
       costMicros: Math.max(0, Math.floor(usage.cost * 1_000_000))
     };
-    this.repository.addUsage(context.record.ownerId, context.record.workspaceId, context.record.id, context.record.generation, {
+    const delta = {
       inputTokens: Math.max(0, current.input - context.lastUsage.input),
       outputTokens: Math.max(0, current.output - context.lastUsage.output),
-      costMicros: Math.max(0, current.costMicros - context.lastUsage.costMicros),
+      costMicros: Math.max(0, current.costMicros - context.lastUsage.costMicros)
+    };
+    this.repository.addUsage(context.record.ownerId, context.record.workspaceId, context.record.id, context.record.generation, {
+      ...delta,
       wallTimeMs: Math.max(0, this.now() - context.lastUsage.wallAt)
     }, { runnerEpoch: this.epoch });
     context.lastUsage = { ...current, wallAt: this.now() };
+    // The trace receives exactly the deltas charged to the usage ledger, so the two reconcile.
+    this.traced(context.record, (traces) => traces.observeUsage(traceKey(context.record), {
+      ...delta, cacheReadTotal: usage.cacheRead, cacheWriteTotal: usage.cacheWrite
+    }, this.now()));
+  }
+
+  /**
+   * Runs one trace hook. A trace failure is contained here: it downgrades the trace to partial
+   * coverage and is never allowed to change the agent's lifecycle.
+   */
+  private traced(record: { id: string; generation: number }, hook: (traces: AgentTraceHooks) => void): void {
+    const traces = this.dependencies.traceRecorder;
+    if (!traces) return;
+    try {
+      hook(traces);
+    } catch (error) {
+      try {
+        traces.degrade(traceKey(record), error);
+      } catch {
+        // The recorder itself is unavailable; the agent continues untraced.
+      }
+    }
+  }
+
+  private ledgerTotals(record: AgentRecord): { inputTokens: number; outputTokens: number; costMicros: number } | null {
+    try {
+      const usage = this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation);
+      return { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, costMicros: usage.costMicros };
+    } catch {
+      return null;
+    }
   }
 
   private appendLogOrLimit(record: AgentRecord, type: string, content: string): void {
@@ -1628,6 +1745,7 @@ export class AgentManager {
       this.repository.appendLog(record.ownerId, record.workspaceId, record.id, record.generation, type, content.slice(0, 65_536), this.now());
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'LIMIT_EXCEEDED') {
+        this.traced(record, (traces) => traces.budget(traceKey(record), { phase: 'limit', limit: 'output_bytes', at: this.now() }));
         void this.cancelOne(record, error.message, 'LIMIT_EXCEEDED');
         return;
       }
@@ -1837,6 +1955,10 @@ export class AgentManager {
     if (fitting.length > 0) start.session = { ...start.session, toolOutcomes: fitting };
     return start;
   }
+}
+
+function traceKey(record: { id: string; generation: number }): { agentId: string; generation: number } {
+  return { agentId: record.id, generation: record.generation };
 }
 
 function success(message: string, data: unknown, truncated = false): RunnerResponse {

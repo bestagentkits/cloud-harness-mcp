@@ -4,6 +4,7 @@ import { chmod, cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat,
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
+import { TextDecoder } from 'node:util';
 
 function getWorkspaceRoot() {
   const raw = process.env.HARNESS_WORKSPACE_ROOT || process.env.CH_WORKSPACE_ROOT || '/workspace';
@@ -20,6 +21,9 @@ const gitEnvironment = {
   GIT_PAGER: 'cat',
   PAGER: 'cat'
 };
+
+/** The hooks_run bound; the runner allows a hook run that names no timeout this much executor time. */
+const HOOK_MAX_TIMEOUT_MS = 300_000;
 
 function fail(code, message, retryable = false) {
   return { ok: false, message, error: { code, message, retryable }, truncated: false };
@@ -119,14 +123,26 @@ async function safeRecursiveCreatePath(input) {
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
+/**
+ * Stops a command and everything it started by signalling its process group. Windows has no process
+ * groups, so there only the direct child is stopped.
+ */
+function terminate(child, signal) {
+  try {
+    if (process.platform === 'win32') child.kill(signal);
+    else process.kill(-child.pid, signal);
+  } catch { /* process already exited */ }
+}
+
 async function command(program, args, { cwd = getWorkspaceRoot(), env = process.env, stdin, timeoutMs = 60_000, maxBytes = MAX_INTERNAL_OUTPUT, includeStderr = true } = {}) {
   return await new Promise((resolvePromise) => {
     let child;
     try {
       child = spawn(program, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     } catch (error) {
-      // Some exec failures (ENOEXEC on macOS's posix_spawn, EMFILE/EAGAIN anywhere) throw synchronously
-      // instead of emitting 'error'; they are the same failed run, not an invalid request.
+      // Some exec failures (ENOEXEC on macOS's posix_spawn, EMFILE/EAGAIN anywhere, and Windows refusing a
+      // file that is not a program) throw synchronously instead of emitting 'error'; they are the same
+      // failed run, not an invalid request.
       resolvePromise({ output: error instanceof Error ? error.message : String(error), exitCode: 1, truncated: false });
       return;
     }
@@ -139,16 +155,14 @@ async function command(program, args, { cwd = getWorkspaceRoot(), env = process.
       const remaining = Math.max(0, maxBytes - output.length);
       if (chunk.length > remaining) truncated = true;
       if (remaining > 0) output = Buffer.concat([output, chunk.subarray(0, remaining)]);
-      if (truncated) {
-        try { process.kill(-child.pid, 'SIGTERM'); } catch { /* process already exited */ }
-      }
+      if (truncated) terminate(child, 'SIGTERM');
     };
     child.stdout.on('data', append);
     if (includeStderr) child.stderr.on('data', append);
     else child.stderr.resume();
     const timer = setTimeout(() => {
-      try { process.kill(-child.pid, 'SIGTERM'); } catch { /* process already exited */ }
-      setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* process already exited */ } }, 1_000).unref();
+      terminate(child, 'SIGTERM');
+      setTimeout(() => terminate(child, 'SIGKILL'), 1_000).unref();
     }, timeoutMs);
     child.on('close', (exitCode, signal) => {
       clearTimeout(timer);
@@ -164,7 +178,43 @@ async function command(program, args, { cwd = getWorkspaceRoot(), env = process.
 
 const gitArgs = (args) => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', ...args];
 async function git(args, options = {}) {
-  return await command('git', gitArgs(args), { ...options, env: gitEnvironment });
+  return await command('git', gitArgs(args), { ...options, env: { ...gitEnvironment, ...options.env } });
+}
+
+const DEFAULT_GIT_NAME = 'Cloud Harness Agent';
+const DEFAULT_GIT_EMAIL = 'agent@cloud-harness.local';
+
+/**
+ * The identity a commit-creating operation records: the runner-resolved identity first, then the
+ * executor environment, then the harness default. It is passed per command with `-c`, never written
+ * to a Git config file, so it cannot leak into another workspace or persist in the checkout.
+ */
+function gitIdentityArgs(input) {
+  const name = input.authorName || process.env.GIT_AUTHOR_NAME || DEFAULT_GIT_NAME;
+  const email = input.authorEmail || process.env.GIT_AUTHOR_EMAIL || DEFAULT_GIT_EMAIL;
+  return { name, email, args: ['-c', `user.name=${name}`, '-c', `user.email=${email}`] };
+}
+
+/**
+ * Identity arguments for a merge or rebase. Without a runner-resolved identity, an identity the
+ * checkout's own Git config already provides is kept; only a checkout with none gets the default.
+ */
+async function mergeIdentityArgs(input) {
+  if (!input.authorName && !process.env.GIT_AUTHOR_NAME) {
+    const [name, email] = await Promise.all([git(['config', '--get', 'user.name']), git(['config', '--get', 'user.email'])]);
+    if (name.exitCode === 0 && name.output.trim() && email.exitCode === 0 && email.output.trim()) return [];
+  }
+  return gitIdentityArgs(input).args;
+}
+
+const MISSING_IDENTITY = /Committer identity unknown|Author identity unknown|Please tell me who you are|unable to auto-detect email address/i;
+
+/** Names the missing identity instead of letting it read as a source conflict. */
+function gitFailure(output, fallback) {
+  const message = output || fallback;
+  return MISSING_IDENTITY.test(message)
+    ? fail('CONFLICT', `${message}\nGit has no usable author/committer identity for this operation; configure one with git_identity_set.`)
+    : fail('CONFLICT', message);
 }
 
 async function computeSkillBundleDigest(skillDir) {
@@ -884,6 +934,20 @@ async function hookEntries() {
 }
 
 
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Whether a file cannot round-trip through `files_read` text: a NUL byte or any invalid UTF-8
+ * sequence. `content` is decoded lossily (U+FFFD) while `sha256` covers the raw bytes, so writing
+ * such content back would pass the `expectedSha256` fence and corrupt the file. Judged on the whole
+ * file, never on the returned window, so a multi-byte character split at a window edge does not
+ * make a text file look binary.
+ */
+function isBinaryContent(buffer) {
+  if (buffer.includes(0)) return true;
+  try { strictUtf8.decode(buffer); return false; } catch { return true; }
+}
+
 const handlers = {
   async workspace_context(input) {
     const manifest = await scanWorkspaceContext(input);
@@ -920,6 +984,7 @@ const handlers = {
     const totalBytes = value.length;
     const fileSha = sha256(value);
     const fileTag = fileSha.slice(0, 16);
+    const binary = isBinaryContent(value);
 
     let offset = input.offset ?? 0;
     if (input.cursor !== undefined) {
@@ -942,7 +1007,8 @@ const handlers = {
         sha256: fileSha,
         bytesReturned: end,
         totalBytes,
-        eof: !isTruncated
+        eof: !isTruncated,
+        binary
       }, isTruncated ? { truncated: true, cursor: `${end}:${fileTag}` } : { truncated: false });
     }
 
@@ -955,7 +1021,8 @@ const handlers = {
       sha256: fileSha,
       bytesReturned: end - offset,
       totalBytes,
-      eof: !isTruncated
+      eof: !isTruncated,
+      binary
     }, isTruncated ? { truncated: true, cursor: `${end}:${fileTag}` } : { truncated: false });
   },
   async files_write(input) {
@@ -1111,8 +1178,12 @@ const handlers = {
   },
   async files_apply_patch(input) {
     const target = await safePath(input.path);
-    const current = await readFile(target, 'utf8');
-    if (input.expectedSha256 && sha256(current) !== input.expectedSha256) return fail('CONFLICT', 'file changed since it was read');
+    // Fence on the raw bytes, the digest files_read reports. A binary file never round-trips through
+    // a string, so it is refused rather than rewritten as lossy UTF-8.
+    const bytes = await readFile(target);
+    if (input.expectedSha256 && sha256(bytes) !== input.expectedSha256) return fail('CONFLICT', 'file changed since it was read');
+    if (isBinaryContent(bytes)) return fail('INVALID_INPUT', 'files_apply_patch edits UTF-8 text files only; this file is binary');
+    const current = bytes.toString('utf8');
     const first = current.indexOf(input.oldText);
     if (first < 0) return fail('CONFLICT', 'oldText was not found');
     if (current.indexOf(input.oldText, first + Math.max(1, input.oldText.length)) >= 0) return fail('CONFLICT', 'oldText is not unique');
@@ -1301,10 +1372,9 @@ const handlers = {
       const add = await git(['add', '--all']);
       if (add.exitCode !== 0) return fail('CONFLICT', add.output || 'Git add failed');
     }
-    const authorName = input.authorName || process.env.GIT_AUTHOR_NAME || 'Cloud Harness Agent';
-    const authorEmail = input.authorEmail || process.env.GIT_AUTHOR_EMAIL || 'agent@cloud-harness.local';
-    const result = await git(['-c', `user.name=${authorName}`, '-c', `user.email=${authorEmail}`, 'commit', '--no-gpg-sign', '-m', input.message]);
-    return result.exitCode === 0 ? ok('Git commit created', { output: result.output, authorName, authorEmail }) : fail('CONFLICT', result.output || 'Git commit failed');
+    const identity = gitIdentityArgs(input);
+    const result = await git([...identity.args, 'commit', '--no-gpg-sign', '-m', input.message]);
+    return result.exitCode === 0 ? ok('Git commit created', { output: result.output, authorName: identity.name, authorEmail: identity.email }) : gitFailure(result.output, 'Git commit failed');
   },
   async git_fetch(input) {
     // History options only deepen a shallow checkout; a complete checkout is never cut back.
@@ -1321,21 +1391,23 @@ const handlers = {
     return result.exitCode === 0 ? ok('Git fetch complete', { output: result.output }) : fail('UNAVAILABLE', result.output || 'Git fetch failed', true);
   },
   async git_merge(input) {
-    const args = ['merge', '--no-edit'];
+    const args = [...await mergeIdentityArgs(input), 'merge', '--no-edit', '--no-gpg-sign'];
     if (input.fastForward === 'only') args.push('--ff-only');
     if (input.fastForward === 'never') args.push('--no-ff');
     if (input.message) args.push('-m', input.message);
     args.push(input.ref);
     const result = await git(args, { timeoutMs: 120_000 });
-    return result.exitCode === 0 ? ok('Git merge complete', { output: result.output }) : fail('CONFLICT', result.output || 'Git merge failed');
+    return result.exitCode === 0 ? ok('Git merge complete', { output: result.output }) : gitFailure(result.output, 'Git merge failed');
   },
   async git_rebase(input) {
-    const args = ['rebase'];
+    // Replayed commits keep their original author; the identity only becomes their committer.
+    // `--no-gpg-sign` is refused alongside `--continue`, so signing is disabled through config instead.
+    const args = [...await mergeIdentityArgs(input), '-c', 'commit.gpgsign=false', 'rebase'];
     if (input.action === 'continue') args.push('--continue');
     else if (input.action === 'abort') args.push('--abort');
     else args.push(input.upstream);
-    const result = await git(args, { timeoutMs: 120_000, env: { ...gitEnvironment, GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } });
-    return result.exitCode === 0 ? ok(`Git rebase ${input.action} complete`, { output: result.output }) : fail('CONFLICT', result.output || `Git rebase ${input.action} failed`);
+    const result = await git(args, { timeoutMs: 120_000, env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } });
+    return result.exitCode === 0 ? ok(`Git rebase ${input.action} complete`, { output: result.output }) : gitFailure(result.output, `Git rebase ${input.action} failed`);
   },
   async worktrees_list() {
     const result = await git(['worktree', 'list', '--porcelain']);
@@ -1537,7 +1609,12 @@ const handlers = {
     if (hook.argv.length === 0) return fail('INVALID_INPUT', 'hook has empty argv');
     const program = hook.argv[0];
     const args = hook.argv.slice(1);
-    const timeoutMs = input.timeoutMs || hook.timeoutMs || 60000;
+    // An explicit caller timeout wins, then the manifest's own; the manifest value is repository
+    // controlled, so it is held to the same bounds as the tool input instead of trusted.
+    const timeoutMs = typeof input.timeoutMs === 'number' ? input.timeoutMs : hook.timeoutMs;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > HOOK_MAX_TIMEOUT_MS) {
+      return fail('INVALID_INPUT', `hook timeoutMs must be an integer between 100 and ${HOOK_MAX_TIMEOUT_MS}`);
+    }
     const cwd = await safePath(hook.cwd || '.');
 
     const result = await command(program, args, { cwd, timeoutMs, maxBytes: hook.maxOutputBytes || 65536 });
@@ -1719,7 +1796,8 @@ const handlers = {
         .filter((worktree) => !worktree.prunable)
         .map((worktree) => relative(mainPath, worktree.path))
         .filter((path) => path && !path.startsWith('..') && !isAbsolute(path))
-        .map((path) => `:(exclude,literal)${path}`);
+        // A literal pathspec takes `/` only, and `relative` joins with `\` on Windows.
+        .map((path) => `:(exclude,literal)${path.split(sep).join('/')}`);
       const statusRes = await git([...statusArgs, '--', '.', ...worktreeExclusions], quiet);
       if (statusRes.exitCode !== 0 || statusRes.truncated) return fail('INTERNAL_ERROR', 'git status failed');
       const worktreeStatuses = [];

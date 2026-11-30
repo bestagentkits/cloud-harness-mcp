@@ -2,7 +2,10 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
-import { TOOL_SPECS } from '../packages/contracts/dist/index.js';
+import { AUTOMATION_TOOL_SPECS, TOOL_SPECS as WORKSPACE_TOOL_SPECS } from '../packages/contracts/dist/index.js';
+
+// The remote endpoints list the automation tools next to the workspace tools.
+const TOOL_SPECS = [...WORKSPACE_TOOL_SPECS, ...AUTOMATION_TOOL_SPECS];
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -20,7 +23,7 @@ const CATEGORIES = [
   {
     title: 'Workspace Lifecycle',
     description: 'Tools for opening, inspecting, listing, secrets discovery, and closing isolated TTL-bound workspaces.',
-    names: ['workspace_open', 'workspace_list', 'workspace_status', 'workspace_capabilities', 'workspace_context', 'workspace_set_active', 'workspace_lease_renew', 'workspace_recover', 'workspace_close', 'secrets_list']
+    names: ['workspace_open', 'workspace_list', 'workspace_status', 'workspace_capabilities', 'workspace_context', 'workspace_set_active', 'workspace_repos_list', 'workspace_repo_status', 'workspace_repo_add', 'workspace_repo_remove', 'workspace_lease_renew', 'workspace_recover', 'workspace_close', 'secrets_list']
   },
   {
     title: 'Files and Code Intelligence',
@@ -45,7 +48,7 @@ const CATEGORIES = [
   {
     title: 'Git and Worktrees',
     description: 'Local repository version control, branch management, worktree isolation, Git identity, and credential-isolated origin transfer.',
-    names: ['git_status', 'git_diff', 'git_log', 'git_branch', 'git_checkout', 'git_add', 'git_commit', 'git_identity_status', 'git_identity_set', 'workspace_finalize', 'git_fetch', 'git_pull', 'git_push', 'git_merge', 'git_rebase', 'worktrees_list', 'worktrees_create', 'worktrees_remove', 'github_action', 'github_repository_create']
+    names: ['git_status', 'git_diff', 'git_log', 'git_branch', 'git_checkout', 'git_add', 'git_commit', 'git_identity_status', 'git_identity_set', 'workspace_finalize', 'workspace_repos_finalize', 'git_fetch', 'git_pull', 'git_push', 'git_merge', 'git_rebase', 'worktrees_list', 'worktrees_create', 'worktrees_remove', 'github_action', 'github_repository_create']
   },
   {
     title: 'Repository Extensions',
@@ -58,9 +61,19 @@ const CATEGORIES = [
     names: ['model_provider_list', 'model_catalog_search', 'model_connection_verify', 'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update', 'model_spend_summary']
   },
   {
+    title: 'Agent Traces',
+    description: 'Read-only, owner-scoped traces of coding-agent runs: list with KPI aggregates, read one trace and its reconciliation, page its spans, and pull a bounded json, csv, or OTLP/JSON export (off unless the operator enables agent traces). No prompts, model output, or tool arguments are recorded.',
+    names: ['agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export']
+  },
+  {
     title: 'Retained Artifacts',
     description: 'Tools for snapshotting workspace files, listing, reading bounded ranges, restoring into workspaces, and deleting retained artifacts.',
     names: ['artifacts_snapshot', 'artifacts_list', 'artifacts_read', 'artifacts_restore', 'artifacts_delete']
+  },
+  {
+    title: 'Automations',
+    description: 'List and create webhook automation rules (created disabled; the owner enables them on the Dashboard), disable rules, and list, read, and cancel automation runs. Remote endpoints only, off unless the operator enables automations. Connections and their secrets stay on the Dashboard.',
+    names: AUTOMATION_TOOL_SPECS.map((spec) => spec.name)
   }
 ];
 

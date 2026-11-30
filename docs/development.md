@@ -117,6 +117,41 @@ workspace, because the docs site's VitePress dependencies would otherwise pull a
 second React and break hooks in the dashboard. `npm run docs:build` still runs
 in CI and tolerates the resulting peer warning.
 
+### Windows hosts
+
+The runner ships only as a Linux container, and local stdio mode is POSIX-only
+by default.
+Linux CI therefore runs every test. On a Windows host, tests that depend on
+POSIX behavior skip, and each skip is guarded by a comment that states the
+reason. A skipped test is a host limitation. A test that fails there is a
+regression unless it appears below as unexplained.
+
+| Skips on win32 | Reason |
+| --- | --- |
+| `apps/runner/test/skill-extension-workspace.test.ts` (whole file) | Workspace and repository skill tiers verify opened descriptors through `/proc/self/fd` |
+| `apps/runner/test/package-builder.test.ts`: release tree verification and the three apply builds that verify a release | Symlinks, POSIX mode and execute bits, setuid and sticky bits, and FIFOs |
+| `apps/runner/test/tree-digest.test.ts`: nested tree and multi-MiB file | Symlinks and POSIX mode bits |
+| `apps/runner/test/worker-close-check.test.ts`: newline worktree path | Windows file names cannot contain a newline |
+| `apps/runner/test/skill-extension-service.test.ts`: file name that is not UTF-8 | NTFS stores file names as UTF-16, so such a name cannot be created |
+| `apps/api/test/local/multi-local-workspace-backend.test.ts`: two `pwd` tests | The local backend runs commands through `cmd.exe` |
+| `test/integration/mcp-local-multi-workspace.test.ts` (whole file) | The server refuses local mode on win32 unless `HARNESS_ALLOW_WIN32_STDIO=1` |
+| `test/integration/dynamic-model-profiles.test.ts`: four TLS tests | They need `openssl` on PATH or pre-generated fixtures |
+| `apps/model-gateway/test/model-gateway.test.ts`: the tests that start a fake TLS provider | They need `openssl` on PATH to generate the provider certificate |
+| `test/deploy-release-runtime.test.ts`, `test/upgrade-nginx-routes.test.ts`, `apps/runner/test/terminal-session-scripts.test.ts`, `test/git-transfer-helper-lease.test.ts`, `test/gh-helper-*.test.ts` | POSIX shell scripts |
+| `test/production-deploy-classify.test.ts`: the eight tests that run the release tip check and release CI request scripts | They run workflow scripts through `bash` with a POSIX `PATH` |
+
+The remaining symlink fixtures in the runner and model gateway tests skip only when `symlink`
+fails, so they run on a Windows host with Developer Mode or elevation. The
+guards live in
+[`apps/runner/test/platform-support.ts`](../apps/runner/test/platform-support.ts).
+The nginx upgrade suite also refuses its test root when run as root, so in a
+root-only container run it as an unprivileged user.
+
+`apps/runner/test/terminal-dispatch.test.ts` and `apps/runner/test/mcp-event-service.test.ts`
+also fail on Windows, but no POSIX dependency explains it yet. They are not
+skipped. [#435](https://github.com/bestagentkits/cloud-harness-mcp/issues/435)
+tracks the root cause.
+
 ### Running local stdio mode
 
 After building packages with `npm run build`, you can test local stdio mode directly:
@@ -226,7 +261,53 @@ in [`live-driver.ts`](../test/benchmarks/agent-runtime/live-driver.ts). The
 scenarios, fixtures and result shape are owned by
 [`test/benchmarks/agent-runtime.bench.test.ts`](../test/benchmarks/agent-runtime.bench.test.ts);
 the decision it supports is
-[ADR 0006](adr/0006-agent-session-persistence.md).
+[ADR 0010](adr/0010-agent-session-persistence.md).
+
+## Multi-repository workspace benchmark
+
+`npm run bench:multi-repository` measures
+[multi-repository workspaces](mcp-api.md#multi-repository-workspaces) for 1, 3
+and 5 local fixture repositories: cold, cache-filling and warm (repository
+cache) opens with the default and full-history clone, job tree disk usage,
+runner RSS and heap deltas, `grep_search` on one checkout, with `scope: "all"`
+and over the tree root, repository list and status, close, and the
+`workspace_repositories` registry. It drives the real `WorkspaceService`,
+`StateStore`, clone helper and harness worker. A host-side Docker shim in
+[`test/benchmarks/multi-repository/`](../test/benchmarks/multi-repository/)
+runs those helpers on the host instead of in containers, so the numbers exclude
+container start, `docker exec` and executor sandbox overhead. It needs Git and
+ripgrep but no Docker or network. It is gated by
+`RUN_MULTI_REPOSITORY_BENCHMARK=true`, which the script sets, so `npm test`
+skips it. `MULTI_REPOSITORY_BENCHMARK_ITERATIONS` sets the open iterations
+(default 7) and `MULTI_REPOSITORY_BENCHMARK_OUT` writes the JSON report. The
+suite is
+[`test/benchmarks/multi-repository.bench.test.ts`](../test/benchmarks/multi-repository.bench.test.ts).
+Recorded runs live in `plans/reports/` as `benchmark-*-multi-repository-workspaces.md`.
+
+## Live provider checks
+
+CI never calls TypeSafe. Two opt-in checks use the owner's TypeSafe key against
+the real endpoint. Neither prints the key, the prompt state or any answer text:
+
+- `npm run verify:typesafe` checks the response shape the parsers depend on
+  ([`scripts/verify-typesafe.mjs`](../scripts/verify-typesafe.mjs)).
+- The live execution-risk suite runs the real Jev provider behind a Decision
+  Plane with the production call timeout and the real policy gate. It asserts
+  only the gate's invariants and the latency budget, because the model's
+  answers vary. With `JEV_LIVE_REPORT` set, it
+  also writes a sanitized summary of the decisions, risks, latency and token
+  counts. Export `TYPESAFE_API_KEY` from your secret store first rather than
+  typing it on the command line:
+
+  ```bash
+  CLOUD_HARNESS_LIVE_JEV=1 JEV_LIVE_REPORT=./jev-live.json \
+    npx vitest run apps/runner/test/execution-risk-advisor.live.test.ts
+  ```
+
+  Without `CLOUD_HARNESS_LIVE_JEV=1` the suite is skipped, so it never runs as
+  part of `npm test`. On PowerShell, set the variables with `$env:NAME = '1'`
+  first. Build `@cloud-harness/contracts` first if it has not been
+  built yet.
 
 ## Local service development
 
@@ -254,6 +335,35 @@ Never add runtime `.env` files, tokens, private keys, deployment identities,
 database contents, private repository URLs, or user data to commits or test
 fixtures.
 
+## Branches and promotion
+
+`dev` is the integration branch: feature and fix pull requests target it, and
+a successful push CI run there publishes a beta release when it carries a
+releasable commit. `main` is the production branch: a successful push CI run
+there publishes the stable release and deploys production (see [`docs/deployment.md`](deployment.md)). Two rules
+keep a fix from being stranded on one side, as happened before
+[#541](https://github.com/bestagentkits/cloud-harness-mcp/issues/541):
+
+- **`dev` stays a superset of `main`.** A change merged straight into `main`
+  (a hotfix, a release commit) is merged back into `dev` the same day with a
+  merge commit, never a rebase. Keep `main`'s version files and `CHANGELOG.md`
+  when they conflict; the next `dev` beta then counts from the latest stable tag.
+- **Promote `dev` to `main` with a pull request.** Open a `dev` → `main` pull
+  request once `dev` is green. Merging it is a production deployment, so only
+  the owner merges it. Use a merge commit so both branches keep one history.
+
+Check both directions before a promotion and before labelling an issue
+`shipped`:
+
+```bash
+git fetch origin dev main
+git rev-list --count origin/dev..origin/main   # must be 0: main has nothing dev lacks
+git log --oneline --no-merges origin/main..origin/dev | grep -v 'chore(release)'   # what the promotion ships
+git merge-base --is-ancestor <fix-sha> origin/main && echo shipped
+```
+
+A fix merged only into `dev` is `done` and `released on @beta`, not `shipped`.
+
 ## Automated releases
 
 Conventional Commit messages determine release versions: `fix` and `perf`
@@ -275,3 +385,27 @@ automated release, create and protect `dev`, and either seed the intended
 `v0.2.0` baseline tag or accept `1.0.0` as the first generated version. Branch
 rules must allow the repository's `GITHUB_TOKEN` to write these generated
 release commits.
+
+semantic-release records each prerelease tag's channel in a per-tag git note
+and pushes the tag before the note. A prerelease tag whose note never reached
+the remote is invisible to the `dev` lane, which would recompute the same
+version and fail with `tag ... already exists` on every run. The release
+configuration therefore runs
+[`scripts/repair-release-channel-notes.mjs`](../scripts/repair-release-channel-notes.mjs)
+as its first verify step. semantic-release has already chosen the last release
+by then, so a run that restores a note stops before committing anything, and
+the next release run on that branch resumes at the next `-beta.N`. That next
+run starts after the next push to the branch passes CI, or when the stopped
+Release run is re-run while the branch tip is unchanged. The stopped run also
+opens semantic-release's failing-release issue, which the next successful
+release closes. The run that
+lost the note never reached its publish step, so the repaired tag has no GitHub
+release; its notes stay in `CHANGELOG.md` unless the owner creates that
+prerelease by hand.
+
+Release is a `workflow_run` workflow, so GitHub always runs the copy of
+[`release.yml`](../.github/workflows/release.yml) on the default branch, `main`.
+A change to that file reaches `dev` releases only after it lands on `main`;
+release behaviour that `dev` must pick up at once belongs in
+[`.releaserc.json`](../.releaserc.json) or the scripts it calls, which come
+from the released commit's own checkout.

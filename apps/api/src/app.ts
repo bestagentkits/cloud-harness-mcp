@@ -1,9 +1,12 @@
-import express, { type Express, type Request, type Response } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import type { FetchLike } from '@modelcontextprotocol/client';
 import { WorkspaceIdSchema, hasOperatorDashboard, isCloudflareAccess, type ApiConfig } from '@cloud-harness/contracts';
-import { accessAssertionAuth, apiKeyGatewayAuth, bearerAuth, type AuthenticatedRequest, type VerifierOverrides } from './auth.js';
+import {
+  accessAssertionAuth, agentkitBearerAuth, agentkitProtectedResourceMetadata, apiKeyGatewayAuth, bearerAuth, isAgentkitRequest,
+  type AgentkitVerifierOverrides, type AuthenticatedRequest, type VerifierOverrides
+} from './auth.js';
 import { createDashboardAssetsRouter } from './dashboard-assets.js';
 import { createDashboardReactRouter, loadDashboardReactBundle } from './dashboard-react-assets.js';
 import { createDashboardRouter } from './dashboard-router.js';
@@ -16,6 +19,7 @@ import { RunnerClient } from './runner-client.js';
 import { EventDeliveryWorker } from './events/event-delivery-worker.js';
 import { createWebhookSender, type WebhookSender } from './events/webhook-sender.js';
 import { apiLogger } from './logging.js';
+import { createAutomationWebhookIngress } from './automations/webhook-ingress.js';
 
 export type ApiRuntime = {
   app: Express;
@@ -35,6 +39,7 @@ export type ApiAppOverrides = {
   runnerClient?: RunnerClient;
   gatewayFetchImpl?: FetchLike;
   accessVerifier?: VerifierOverrides;
+  agentkitVerifier?: AgentkitVerifierOverrides;
   webhookSender?: WebhookSender;
   /** Built React Dashboard directory; defaults to `apps/dashboard/dist`. */
   dashboardReactDirectory?: string;
@@ -49,9 +54,12 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
     sender: events.sender,
     onError: (stage, reason) => apiLogger.warn({ stage, reason }, 'MCP event delivery pass failed')
   });
-  const handler = createMcpHandler(createCloudHarnessServerFactory(runnerClient, events), { legacy: 'stateless', responseMode: 'auto' });
+  // Owner automation management stays on the authenticated MCP endpoints; the public webhook
+  // ingress below only ever forwards `webhook_ingest`.
+  const automations = { enabled: config.automationsEnabled === true };
+  const handler = createMcpHandler(createCloudHarnessServerFactory(runnerClient, events, automations), { legacy: 'stateless', responseMode: 'auto' });
   const nodeHandler = toNodeHandler(handler);
-  const boundHandler = createMcpHandler(createWorkspaceBoundServerFactory(runnerClient, events), { legacy: 'stateless', responseMode: 'auto' });
+  const boundHandler = createMcpHandler(createWorkspaceBoundServerFactory(runnerClient, events, automations), { legacy: 'stateless', responseMode: 'auto' });
   const boundNodeHandler = toNodeHandler(boundHandler);
   const gateway = createMcpGateway(config, runnerClient, {
     ...(overrides.gatewayFetchImpl ? { fetchImpl: overrides.gatewayFetchImpl } : {})
@@ -65,9 +73,24 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
     response.status(ready ? 200 : 503).json({ status: ready ? 'ready' : 'unavailable' });
   });
   const verifierOverrides = overrides.accessVerifier ?? {};
+  const instanceAuth = bearerAuth(config, verifierOverrides);
+  // Requests addressed to the agentkit.best resource host use only the agentkit.best lane; every
+  // other host keeps the instance's own lane, so enabling it never changes existing sign-in.
+  const agentkitAuth = agentkitBearerAuth(config, overrides.agentkitVerifier ?? {});
+  const mcpAuth = (request: AuthenticatedRequest, response: Response, next: NextFunction): void => {
+    if (isAgentkitRequest(config, request)) void agentkitAuth(request, response, next);
+    else void instanceAuth(request, response, next);
+  };
+  // The instance's own protected-resource metadata (RFC 9728) is published only for OIDC resource
+  // servers, so bearer-mode deployments keep answering 404 at the well-known path.
   const resourceMetadata = createProtectedResourceMetadataRouter(config);
   if (resourceMetadata) app.use(resourceMetadata);
-  app.use('/mcp', requestSecurity(config), preAuthRequestLimits(), bearerAuth(config, verifierOverrides), principalRequestLimits());
+  if (config.agentkitAuthEnabled) {
+    const metadata = [requestSecurity(config), preAuthRequestLimits(), agentkitProtectedResourceMetadata(config)];
+    app.get('/.well-known/oauth-protected-resource', ...metadata);
+    app.get('/.well-known/oauth-protected-resource/mcp', ...metadata);
+  }
+  app.use('/mcp', requestSecurity(config), preAuthRequestLimits(), mcpAuth, principalRequestLimits());
   app.use('/mcp', express.json({ limit: config.maxBodyBytes, strict: true }));
   app.all('/mcp', async (request: Request, response: Response) => {
     if (request.method === 'POST' && !request.is('application/json')) {
@@ -98,7 +121,12 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
   });
   // Express `app.use('/mcp', ...)` does not match `/mcp-gateway` (the next character
   // must be `/` or end), so the two chains cannot interfere.
-  app.use('/mcp-gateway', requestSecurity(config), preAuthRequestLimits(), bearerAuth(config, verifierOverrides), principalRequestLimits());
+  // The agentkit.best resource is `/mcp` only; its host never reaches the gateway.
+  const gatewayAuth = (request: AuthenticatedRequest, response: Response, next: NextFunction): void => {
+    if (isAgentkitRequest(config, request)) response.status(404).json({ error: 'not_found' });
+    else void instanceAuth(request, response, next);
+  };
+  app.use('/mcp-gateway', requestSecurity(config), preAuthRequestLimits(), gatewayAuth, principalRequestLimits());
   app.use('/mcp-gateway', express.json({ limit: config.maxBodyBytes, strict: true }));
   app.all('/mcp-gateway', async (request: Request, response: Response) => {
     if (request.method === 'POST' && !request.is('application/json')) {
@@ -135,6 +163,9 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
       await gatewayNodeHandler(request, response, request.body);
     });
   }
+  // Public, unauthenticated webhook ingress: the runner verifies each delivery's HMAC signature.
+  // It is mounted only when automations are enabled, so the path does not exist otherwise.
+  if (config.automationsEnabled) app.use(createAutomationWebhookIngress(config, runnerClient));
   // The Dashboard authenticates browser sessions through Cloudflare Access; owner-bearer and oidc
   // deployments serve no Dashboard, so `/dashboard` stays unmounted and answers 404.
   if (hasOperatorDashboard(config.authMode)) {

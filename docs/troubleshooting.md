@@ -45,7 +45,7 @@ URLs, or raw command content into tickets or shared logs.
 | `cloud-harness-upgrade-nginx` exits `9` | The selected server block already has a location or `proxy_pass` under `/mcp/` that is not the managed workspace-bound block, so the command refused to change the site. Reconcile that block with `deploy/nginx/cloud-harness-mcp.conf` by hand and rerun; see [deployment](deployment.md). |
 | Dashboard skill ZIP upload returns `413` for an archive below 8 MiB | The application accepts skill archives up to 8 MiB, but an older managed nginx dashboard route can still inherit the server's 1 MiB request cap. Run the current `deploy/scripts/upgrade-nginx-dashboard.sh` (or the normal release deployment, which runs it) so `/dashboard/` gets `client_max_body_size 8m`; archives above 8 MiB remain intentionally rejected by the API and runner. |
 | Dashboard skill ZIP upload is rejected with `INVALID_INPUT` | The archive broke a reader bound in `apps/runner/src/skill-archive.ts`: 8 MiB archive, 200 `SKILL.md` documents, 20,000 files in total, and 64 Ki characters per `SKILL.md`. Only `SKILL.md` documents are imported; bundled assets are ignored and never expanded. Split a larger library into several archives. |
-| `429 rate_limited` | The process-local request window or active-request bound was exceeded. Wait for `Retry-After`; investigate stuck/parallel clients before restarting. |
+| `429 rate_limited` | The process-local request window or active-request bound was exceeded. The body's `scope` says which (`requests_per_minute` or `concurrent_requests`), and `Retry-After` / `retryAfterMs` give the wait until it frees: the rest of the minute window for the request budget, one second for the concurrency cap. Retrying sooner is refused again; investigate stuck/parallel clients before restarting. |
 | Public `/healthz` works but `/readyz` is 503 | API is up but cannot reach the runner. Inspect the Compose runner health, internal network, and matching `RUNNER_TOKEN`. |
 | Local stdio: `--workspace path is not a directory` or `must be absolute` | Stdio mode requires an existing directory and an absolute path format (e.g. `/home/user/project` or `/path/to/repo`). Check the `--workspace` parameter. |
 | Local stdio: Windows platform notice | Local stdio v1 currently supports POSIX platforms (Linux and macOS) due to POSIX process-group semantics. On Windows, run the command within WSL (Windows Subsystem for Linux) or use Cloud Harness over Streamable HTTP. |
@@ -194,6 +194,14 @@ a lost response; do not create a second key until the first result is resolved.
 
 ## Tool behavior
 
+- In a multi-repository workspace, `INVALID_INPUT` naming `needs repositoryId`
+  is a Git-bound tool called without a selector, and `FORBIDDEN` with
+  `error.repository` and `is read-only` is a brokered write to a repository
+  opened `read-only`; access is fixed at open. A repository-count
+  `LIMIT_EXCEEDED` on `workspace_open` is `MAX_WORKSPACE_REPOSITORIES`. The
+  selector rules are in
+  [MCP usage](mcp-api.md#multi-repository-workspaces); the user-facing steps
+  are in [`docs-site/troubleshooting.md`](../docs-site/troubleshooting.md).
 - An agent's model request fails with `400 invalid_model_request` naming a
   field or tool type: the Model Gateway refuses requests it cannot bound or
   that would let the provider act on the agent's behalf. These are stored
@@ -326,7 +334,7 @@ a lost response; do not create a second key until the first result is resolved.
 
 Session persistence and the durable engine are off by default. The decision
 and its evidence are in
-[ADR 0006](adr/0006-agent-session-persistence.md); the error contract is in
+[ADR 0010](adr/0010-agent-session-persistence.md); the error contract is in
 [agent sessions](mcp-api.md#persisted-sessions-and-continuefrom).
 
 - `agent_spawn` with `continueFrom` fails with `NOT_SUPPORTED` and
@@ -397,6 +405,39 @@ recent deliveries.
 | Deliveries `ABANDONED` | The receiver kept failing past the retry window, answered `410` or `413`, or the subscription lapsed or was revoked first. Events are not replayed; fix the receiver and wait for the next transition. |
 | Duplicate deliveries at the receiver | Expected under at-least-once delivery. Deduplicate on `webhook-id`. |
 
+## Webhook automations
+
+The status mapping is owned by
+[`apps/api/src/automations/webhook-ingress.ts`](../apps/api/src/automations/webhook-ingress.ts)
+and the delivery and workflow outcomes by
+[`apps/runner/src/automation-service.ts`](../apps/runner/src/automation-service.ts).
+The sender sees each response (GitHub in its webhook's **Recent Deliveries**);
+the Dashboard Automations **Deliveries** and **Runs** views show what the runner
+did with it. Per-provider headers are owned by `AUTOMATION_WEBHOOK_HEADERS` in
+[`packages/contracts/src/automations-api.ts`](../packages/contracts/src/automations-api.ts)
+and verification by each `apps/runner/src/automation-<provider>.ts` adapter.
+
+| Symptom | Meaning and next check |
+|---|---|
+| Delivery gets `404` or an nginx page | `AUTOMATIONS_ENABLED` is off on the API, the provider path segment is not a known provider, or the managed `/integrations/webhooks/` nginx location is missing. Rerun the nginx upgrade; exit status `12` means an unmanaged route under `/integrations/` must be reconciled by hand. |
+| Delivery gets an Access login page or `302` | Access is protecting the path. Add the path-scoped Bypass application for `/integrations/webhooks/` only ([deployment](deployment.md#webhook-automations-rollout)). |
+| `401 {"error":"unauthorized"}` | Unknown, disabled, or deleted connection, a provider segment that does not match the connection, a missing or mismatched signature, or a Linear, Jira, or custom timestamp outside its replay window; the body is identical on purpose. Check the URL and that the provider holds the current secret. A Linear webhook created in Linear's UI signs with Linear's own secret and always fails; it must be created through Linear's API with the connection secret. A Jira retry can arrive after the body timestamp's window and be refused. After **Rotate secret**, every delivery signed with the old secret fails until the provider is updated. |
+| `400 {"error":"invalid_request"}` | A required provider header (for example `Linear-Delivery` or `X-CloudHarness-Timestamp`) is missing or overlong. |
+| `415` | The request is not `application/json`; for GitHub, change the webhook content type from `application/x-www-form-urlencoded`. |
+| `429` with `Retry-After` | The API's ingress window for this connection id or the connection's per-minute delivery rate is exhausted. GitHub does not retry automatically; redeliver from GitHub after the window. |
+| `503 {"error":"unavailable"}` | The runner is unreachable, its `AUTOMATIONS_ENABLED` does not match the API's, or it has no secret keyring. Check `/readyz` and both services' environment. |
+| `202` with `status: "ignored"` | Verified, but not an admitted event (for example GitHub `ping`, a Linear update with no label or state change, or a Jira event other than `jira:issue_updated`), or the body verified but could not be read (listed as quarantined, the dead-letter filter, with the reason as its outcome; a custom body must be exactly `AutomationCustomEnvelopeSchema`). |
+| `202` with `status: "duplicate"` | The delivery id, or the exact body under a new id, is already stored for that connection; nothing new runs. |
+| Delivery processed but no run | The delivery outcome names why: `no_matching_rule`, `self_trigger`, `bot_sender`, `actor_not_allowed`, `repository_not_pinned`, `coalesced` (a run for that rule and resource is already active), `cooldown`, or, after a replay, `already_triggered`. Use the rule's **Test event** to check a sample. |
+| Run `EXPIRED` or `CANCELLED` | It could not start within the queue window (instance or rule concurrency full, or workspace opens kept failing), or the rule was disabled or deleted while it waited. The transition code names the cause. |
+| Run `FAILED` | The error code names the step: `WORKSPACE_OPEN_FAILED:*` (for example a private repository without GitHub App access), `AGENT_SPAWN_FAILED:*` (profile or budget), `AGENT_<status>` (the agent's own terminal status), or `WORKSPACE_LOST`. |
+| Run shows **Publish failed** | Posting kept failing after its retries or failed non-retryably. The run state is unaffected and the answer is still on the run page; the runner logs `automation_publish_failed` with the code. `OUTBOUND_NOT_CONFIGURED`: the Linear or Jira connection has no outbound credential. `LINEAR_UNAUTHORIZED`, `JIRA_HTTP_401`, `JIRA_HTTP_403`: the provider refused the credential. `JIRA_ADDRESS_FORBIDDEN`: the Jira site resolved to a private or reserved address. On GitHub, often an App without issue write access on that repository. |
+| Connection delete refused with `CONFLICT` long after its runs ended | A finished run is still retrying `workspace_close` (cancel any run that is still active first). Cleanup retries every 30 seconds and stops 25 hours after the run ended, when the workspace is past its hard deadline and the runner reaper owns it; the runner logs `automation_cleanup_released` with the last close error, and the delete then succeeds. Check the close error in the runner logs if this happens often. |
+| GitHub pull request run has a comment but no check run | The App installation lacks `checks` write permission, so the publisher records checks as unavailable for that run and keeps the comment only ([`apps/runner/src/automation-github.ts`](../apps/runner/src/automation-github.ts)). Grant **Checks: Read and write** and accept the permission change on the installation. |
+| Coding run `FAILED` | The code names the stop; the run page's **Coding** section lists each action's decision and outcome. `CODING_DISABLED`: `AGENT_CODING_ENABLED` is off (or was turned off mid-run). `ACTION_DENIED:<reason>` or `ACTION_REQUIRES_APPROVAL:<reason>`: the execution policy refused a step; simulate the same action on the Policies page and adjust the policy. An agent tool call that needs approval is always refused this way; only runner steps can wait for you. `ACTION_DENIED:APPROVALS_DISABLED`: a runner step needed approval while `AGENT_APPROVALS_ENABLED` is off. `APPROVAL_DENIED`: you denied the held step. `APPROVAL_EXPIRED`: nobody decided before the approval's deadline (the smallest of `AGENT_APPROVAL_TTL_MINUTES`, the policy's approval TTL and the workspace lease). `APPROVALS_DISABLED`: approvals were turned off while the run waited. `APPROVAL_STALE`: the run's workspace was closed or recreated while it waited, or the change in the workspace (or the recorded commit) no longer matched the change you approved when the step was about to run; nothing was committed or published, so label the issue again for a fresh run. `APPROVAL_LEASE_UNKNOWN`: the workspace lease could not be read before the run would have waited, so it did not wait (a transient failure is retried instead). `CODING_DIFF_FAILED:<code>`: the change could not be read completely to bind the approval to it (`CHANGE_UNVERIFIABLE`: its listing exceeded the inspection output cap; split the change). `CODING_VERIFY_FAILED`: the verify command did not pass, so nothing was committed; the staged diff is kept as a workspace artifact. `CODING_NO_CHANGES`: the agent changed nothing. `CODING_INSTALL_FAILED:*` or `LOCKFILE_REJECTED`: the lockfile install failed or its lockfile is not registry-pinned with sha512 integrity. `REPOSITORY_AMBIGUOUS`: the workspace holds more than one repository. `BRANCH_EXISTS`: the run's `agent/` branch already existed, locally or on GitHub, so it was not adopted; delete the stale branch and label the issue again. `HEAD_MOVED`: something in the workspace (the agent, its verify command or a process it left running) committed by itself, so the runner did not commit on top; keep the agent from committing and run again. `COMMIT_UNVERIFIED`: the commit to publish is not exactly the runner's own (base as its only parent, the runner's author, committer and message), it could not be read, or its staged copy kept failing before it could be read; check the checkout for Git configuration, replace refs or grafts the repository sets up. `PATHS_UNVERIFIABLE`: before the commit or before the push, the changed paths could not be listed completely (too many, too long, or truncated), so none were published; split the change. `CODING_PUBLISH_FAILED`: a commit, push or pull request failed for another reason, for example a ruleset or hook on GitHub refused the push, or the GitHub App lacks contents or pull request write access; the run page names the failing action and its error code. |
+| Coding run `WAITING_FOR_HUMAN` | A runner step needs your approval. Open **Approvals** in the Dashboard: the Agent actions section shows the exact action, why the policy held it, the advisor's answer and the change; approve or deny it once. Approving resumes the run; the policy is checked again when the step runs, so a deny added since still wins. A run that waits past its deadline fails with `APPROVAL_EXPIRED`. A decision refused as stale while the run still waits means the action changed or the run paused again after you loaded the page; reload and decide again. If the run's workspace was closed or recreated, the run fails as `APPROVAL_STALE` instead of waiting for the deadline. |
+| Coding run `FAILED` with `EFFECT_UNKNOWN` | A push or pull request may have happened, but GitHub could not be read to confirm it. The harness does not retry. Check the repository for the run's `agent/` branch and pull request before labelling the issue again ([operations](operations.md#webhook-automation-state)). |
+
 ## Containers and cleanup
 
 Inspect before acting:
@@ -414,6 +455,20 @@ or could not run the check. Earlier releases deleted it after an hour
 regardless. Recover or export the work, then `workspace_close`; the Settings
 panel counts these as retained by auto-close. See
 [expired workspaces and auto-close](operations.md#expired-workspaces-and-auto-close).
+
+An `EXPIRED_RECOVERABLE` workspace whose `error` starts `executor
+reconciliation failed during startup:` lost its executor across a runner
+restart: the retained container would not restart and a replacement could not
+be built. Startup holds only that workspace, logs the runner warning
+`workspace executor reconciliation failed during startup`, and finishes for the
+rest. During the recoverable grace `workspace_recover` rebuilds the executor
+once the cause in the message (for example a full disk or a missing executor
+image) is fixed; after it, auto-close treats the workspace like any expired
+one. A workspace whose checkout is already gone from disk is closed instead.
+The same warning with a reason starting `leftover container` names a workspace
+executor container Docker would not remove; startup skips it and retries at the
+next start. A short-lived helper container that will not go away still stops
+startup, because package cleanup must not run while one may be writing. Inspect it with the `docker ps` filter above before removing it by name.
 
 Prefer `workspace_close`. If manual recovery is unavoidable, match the opaque
 workspace ID in SQLite, the Docker label, and the exact job directory first.

@@ -13,6 +13,8 @@ The **Mission Control** operator dashboard is available at `https://harness.zuey
 - **[Workspaces](/dashboard/workspaces):** Open, inspect, and finalize TTL-limited workspaces. Each workspace opens as a cockpit with Summary, Agents, Runtime, Terminal, Files, Git, Automation, Deploy, Artifacts, and Activity sections plus Renew lease, Finalize, recover and close actions.
 - **[Terminal](/dashboard/terminal):** An interactive shell inside a workspace, from the cockpit's Terminal tab, plus `/dashboard/terminals` for every live terminal across your workspaces.
 - **[Agents](/dashboard/agents):** Every coding agent across your workspaces with its parent-child hierarchy, status, model profile, age, TTL, tokens, cost, and budget utilisation; each agent opens into Overview, Usage, bounded Logs, and Messages (steer, follow-up, cancel).
+- **[Traces](/dashboard/traces):** One durable trace per coding-agent run with a KPI strip (errors, tokens, cost, latency p50/p95, time to first token), filters, a span waterfall, reconciliation against the usage ledger, and JSON, CSV, or OTLP JSON export. Shown only when the operator enables agent traces.
+- **[Automations](/dashboard/automations):** Start a budgeted, read-only agent run when a GitHub, Linear, Jira, or signed custom webhook reports a label or state change you chose. Runs, Rules, Connections, Deliveries, and Metrics views; off unless the operator enables automations.
 - **[Activity](/dashboard/activity):** One operational timeline with All, Agents, Tasks, MCP, Deployments, and Audit filters. Runtime rows are live; audit rows are retained and redacted, and every row says which it is.
 - **[Approvals](/dashboard/approvals):** Privilege grants with their real status, the requested command, workspace, working directory, and command digest. Approve and Reject appear only on unexpired pending grants, and the rail counts only those.
 - **[Projects](/dashboard/projects):** Track repositories and manage project-scoped environment configurations.
@@ -43,7 +45,7 @@ A rebuilt dashboard is rolling out behind the `CLOUD_HARNESS_DASHBOARD_UI` setti
 
 In the new dashboard:
 
-- **Pages keep their addresses.** Every page and deep link of the classic dashboard has the same `/dashboard/...` address, filters stay in the URL, and reload, Back and Forward return you to the same view. Pages whose controls have not moved yet link to the classic dashboard.
+- **Pages keep their addresses as they move.** Filters stay in the URL, and reload, Back and Forward return you to the same view. Use the Classic Dashboard (`?ui=legacy`) for Inbox, Traces, Automations, Agent policies, or to select a repository in a multi-repository workspace's Files, Git, and Terminal views.
 - **Command palette:** press `Ctrl+K` or `Cmd+K`, or click **Search**, to jump to a page, a recently opened workspace, the current page's main action, a theme, or the assistant. The shortcut is ignored while you type in a terminal.
 - **[Assistant](/dashboard/assistant):** the **Assistant** button opens an embedded operator agent that can open pages, read what you see and prepare changes. Every change it prepares waits for your confirmation in a dialog that shows the exact request.
 - **Shortcuts:** `[` collapses or expands the sidebar, and `/` moves focus to the workspace search box.

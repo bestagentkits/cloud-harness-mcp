@@ -97,6 +97,12 @@ of the Managed OAuth lane that authenticates the client to Cloud Harness.
    stored licence token, verifies the package digest, and mounts the kit skills
    read-only under `owner` scope only (licensed content is never written into a
    repository).
+   `kitLocks` installs the kit-owned skills an `agentkit.skill-lock/v1` lock
+   records, at the locked kit versions, when the operator enables
+   `ENABLE_KIT_LOCK_INSTALL`. A lock installs whole or is refused with
+   `INVALID_INPUT`; a locked skill the kit version lacks fails with `NOT_FOUND`.
+   SkillX personal kit locks are validated but refused until agentkit.best
+   sign-in exists ([ADR 0008](adr/0008-agentkit-best-identity-kits-and-vault.md)).
 2. Subsequent tool calls may omit `workspaceId`. The runner resolves it in this
    order: an explicit `workspaceId`; the sole `ACTIVE` or `CREATING` workspace; a
    sole recoverable record when nothing is active; otherwise the caller's
@@ -130,16 +136,247 @@ duplicating work:
   `UNKNOWN_REMOTE_STATE`). A same-key replay reporting `alreadyFinalized: true`
   is confirmed success.
 - `files_write_batch` and idempotency-enabled `github_action` mutations
-  (`pr_comment`, `issue_comment`, `issue_labels_add`, `issue_publish`, `pr_review`,
+  (`pr_create`, `pr_comment`, `issue_comment`, `issue_labels_add`, `issue_publish`, `pr_review`,
   `pr_review_comment`, `pr_review_reply`, `pr_reviewers_request`, `pr_merge`,
   `pr_auto_merge_enable`) replay
   their cached result within their configured retention window (GitHub action
   idempotency records expire after 24 hours).
 
+## Multi-repository workspaces
+
+`workspace_open` accepts either the single-repository `repositoryUrl` (with an
+optional top-level `ref`) or a `repositories` set, never both. Each entry names
+a credential-free `url`, a unique `alias`, an optional `ref`, and an `access`
+mode (`read-write` by default, or `read-only`); `primaryRepositoryAlias`
+defaults to the first entry. The schema rejects duplicate aliases, duplicate
+URLs, a top-level `ref`, and an unknown primary alias; the per-workspace count
+is bounded by the runner's `MAX_WORKSPACE_REPOSITORIES` (see
+[configuration](configuration.md#workspace-and-repository-policy)). Every URL
+passes the [repository opening policy](#repository-opening-policy) before
+anything is admitted, and a clone failure fails the whole open and names the
+repository.
+
+All checkouts share one executor, lease, owner, and trust domain. The
+executor's `/workspace` is the tree root and each checkout lives at
+`repos/<alias>/`. Callers address one checkout with the optional
+`repositoryId` selector, which accepts the stable `repo_` id or the alias:
+
+- **Git-bound tools require it.** Git, worktree, `workspace_finalize`,
+  `workspace_recover` `export`, `github_read`, and `github_action` refuse an
+  unselected call in a multi-repository workspace with `INVALID_INPUT` that
+  lists the aliases, unless the set has only one entry.
+- **File, search, and command tools default to the tree root.** Without a
+  selector their paths and `cwd` are relative to the tree root, so a build can
+  span checkouts. With one, paths and `cwd` resolve inside that checkout, and
+  file and search tools cannot reach a sibling through `..` or a symlink. A
+  scoped call to a checkout whose directory was removed or replaced by a
+  symlink fails with `CONFLICT`. A
+  command still runs in the shared executor and can reach every checkout.
+- **Workspace-level reads pick a default.** Workspace records from
+  `workspace_open`, `workspace_status`, and `workspace_list` carry the primary
+  repository's capabilities and add `primaryRepositoryId` and `repositories`.
+  `workspace_capabilities` describes the primary repository unless a selector
+  names another. `workspace_recover` `status` and `patch` without a selector
+  report every checkout under `data.repositories`.
+- **Guidance, skills, hooks, and memories target one repository.**
+  `workspace_context`, `skills_list`, `skills_read`, `hooks_list`,
+  `skill_suggest`, and the `memories_*` tools answer from the selected checkout,
+  or from the primary one without a selector, and add `repositoryId` and
+  `repositoryAlias` to the result so the caller sees which repository answered.
+  Guidance is never merged across repositories. `skills_run`, `hooks_run`, and
+  `hooks_activate` run or enrol repository-provided code, so they refuse an
+  unselected call like the Git-bound tools. A lifecycle hook activation is
+  bound to the repository it was activated for: a commit or checkout in
+  another repository never runs it, even when that repository's manifest has
+  the same digest. `hooks_deactivate` with a selector clears that repository's
+  activations and without one clears every activation of the workspace;
+  removing a repository drops its activations. The memory `repository` scope is
+  keyed by the selected repository's URL with the same derivation as a
+  single-repository workspace. `agent_spawn` accepts `repositoryId` to place
+  that repository's guidance (within the same input-budget bound) before the
+  task; without it the agent gets the primary repository's guidance, and its
+  `repository_context` log event names the repository that answered either way.
+  Owner- and workspace-scoped memories do not belong to a checkout, so only a
+  `repository`-scoped memory call falls back to the primary repository. A
+  `skills_run` approval grant names the selected repository's id, so a grant
+  approved for one checkout cannot run a same-named, same-digest script in
+  another, and the helper container is confined to that checkout. Workspace-wide
+  activations recorded before activations were bound to a repository never run
+  in a multi-repository workspace; a selected `hooks_list` reports them under
+  `unboundActivations` with a warning so they can be re-activated per
+  repository. The Dashboard's automation tab lists the primary repository's
+  skills and hooks, names it, and targets its runs at it.
+- **Single-repository workspaces are unchanged.** They accept a selector naming
+  their only checkout (`workspace_repos_list` reports its synthesized id and
+  alias at path `.`), behave identically with or without it, and keep their
+  idempotency fingerprints. In a multi-repository workspace the resolved
+  repository joins push, finalize, and batch-write fingerprints.
+
+`workspace_repos_list` returns each checkout's `repositoryId`, `alias`,
+`repositoryUrl`, requested `ref`, `access`, `primary`, and `path`.
+`workspace_repo_status` returns, per checkout, the branch tracking line,
+`hasUncommitted`, and the short Git status, or an `error` when that checkout
+cannot be read. Both are read-only.
+
+The repository set can change while the workspace is active. Both tools apply
+only to a multi-repository workspace (a single-repository one refuses with
+`INVALID_INPUT`), require an `idempotencyKey`, hold the workspace mutation
+lease, and commit their registry change fenced on the workspace generation, so
+a close, expiry, or recovery meanwhile fails the call with `EXPIRED` and leaves
+the registry unchanged. A replayed key returns the first result; the same key
+with different parameters is a `CONFLICT`. A second change to the same
+workspace while one is in flight is a retryable `CONFLICT`. Each change pauses
+the workspace executor briefly while it checks and changes `repos/<alias>`
+(commands in the executor resume afterwards); it is a retryable `CONFLICT`
+while a privileged command or another helper container uses the workspace
+tree, and `UNAVAILABLE` when the executor cannot be paused.
+
+- **`workspace_repo_add`** takes one `repositories` entry (`url`, `alias`,
+  optional `ref`, `access`). It applies the open-time rules: the
+  [repository opening policy](#repository-opening-policy), unique alias and
+  URL, and `MAX_WORKSPACE_REPOSITORIES` (`LIMIT_EXCEEDED`). It clones into
+  `repos/<alias>/` with the same brokered credentials and constrained clone
+  helper as open, using the default history (deepen it with `git_fetch`), and
+  writes the registry row only after the clone succeeded and the workspace
+  stayed inside its size bounds. A `repos/<alias>` path that already exists,
+  or that appears while the clone runs, is refused with `CONFLICT` and left
+  untouched. Any failure removes only the new checkout and names the
+  repository. The added checkout is not the primary.
+- **`workspace_repo_remove`** takes a `repositoryId` and refuses, without
+  changing anything, while the checkout has uncommitted or untracked paths,
+  stashes, linked worktrees, or commits on no remote (non-retryable
+  `CONFLICT`, the same checks auto-close applies), or while a task, shell,
+  session, terminal, or operation runs inside it or an agent runs in the
+  workspace (retryable `CONFLICT`). The last repository cannot be removed;
+  close the workspace instead. Removing the primary promotes the next
+  repository in open order. The registry row is deleted first, then the
+  checkout directory; `checkoutRemoved: false` reports a directory that could
+  not be deleted, which then counts as unsaved work at auto-close.
+- Both changes pause the executor. When the change committed but the executor
+  could not be resumed afterwards, the result still reports the change, adds
+  `executorResumed: false`, and says so in its message; replaying the key
+  returns the committed result. Commands in the workspace fail until
+  `workspace_recover` with `mode: "resume"` (or a runner restart) resumes the
+  executor; a `dependency-access` executor is rebuilt by recover instead, so its
+  running processes end.
+
+### Coordinated finalize across repositories
+
+`workspace_repos_finalize` commits, pushes, and optionally opens a pull
+request in several checkouts of one workspace, one step per entry of
+`repositories`, strictly in array order. Each step names one repository (at
+most once per call) and carries the `workspace_finalize` options plus an
+optional `pullRequest`; author, preflight, and `continueOnFailure` are shared.
+The call requires an `idempotencyKey`.
+
+- **Reuse, not a second code path.** Each step is an ordinary
+  `workspace_finalize` on that checkout, and its pull request an ordinary
+  `github_action` `pr_create` from the pushed branch, opened only after the
+  push succeeded. Both run with an idempotency key derived from the caller's
+  key and the repository, so read-only access, capabilities, hooks, push
+  reconciliation, and error codes are exactly those of the single tools. An
+  unknown `repositoryId` is `INVALID_INPUT`; a pushing step on a `read-only`
+  repository is refused with `FORBIDDEN` before any step runs.
+- **Not atomic.** A failed step never rolls back earlier commits, pushes, or
+  pull requests. Without `continueOnFailure` the remaining steps are recorded
+  as `SKIPPED` and not attempted; with it they still run, while the failed
+  repository's pull request is skipped. `data.status` is `succeeded` (every
+  step and pull request succeeded), `failed` (no repository was finalized), or
+  `partial`; `data.atomic` is always `false`, and `ok` is `true` only for
+  `succeeded`. A partial or failed result carries the first failing
+  repository's error code and alias. `data.repositories` lists, per step, the
+  `repositoryId`, `alias`, `status`, the `finalize` outcome (`commitSha`,
+  `branch`, `pushed`, `error`), and the `pullRequest` outcome (`number`,
+  `url`, `head`, `base`, `error`).
+- **Durable status and replay.** The runner records the request fingerprint
+  and each step's finalize and pull-request status (`PENDING`, `SUCCEEDED`,
+  `FAILED`, `SKIPPED`) before and after it runs. Replaying the key with the
+  same input returns recorded successes without re-running them and retries
+  only failed, skipped, or unfinished steps; an unfinished step is resolved
+  through its derived `workspace_finalize` key, which reconciles against the
+  remote branch instead of pushing again. Before opening a pull request, a
+  step adopts an open, same-repository pull request from the same head to the
+  same base whose head commit is exactly the step's pushed commit, so a
+  creation result lost by an earlier attempt, or the same work replayed under a
+  new key, never fails on a duplicate. A pull request whose head is any other
+  commit is never adopted. The lookup reads the first 100 open pull requests.
+  Selecting a repository by alias or by `repo_` id is the same input; any other
+  difference under the same key is a non-retryable `CONFLICT`. With
+  `continueOnFailure`, a replay can open a later repository's pull request
+  before an earlier one whose step is retried, so the declared order holds
+  within one run, not across replays.
+- **Cancellation and long runs.** Once the request is cancelled or times out,
+  no further step starts; the steps not yet started are recorded as `SKIPPED`
+  with a reason that says to replay. A step already running finishes or fails
+  on its own. Replay the same key and input to continue: a `TIMEOUT` never
+  means the recorded steps were lost.
+- **Concurrency.** A second call for the same workspace while one runs is a
+  retryable `CONFLICT`, and so is `workspace_repo_add` or
+  `workspace_repo_remove` while a coordinated finalize runs (and the reverse).
+  The run holds the workspace mutation lease. If a repository a recorded run
+  named was removed since, a replay naming the same repositories in the same
+  order returns the recorded status without running anything; a key with no
+  recorded run still refuses the unknown repository. Recorded steps stay in the
+  runner state database with the workspace's other idempotency records.
+- A single-repository workspace accepts one step naming its only checkout,
+  which behaves like `workspace_finalize` followed by `pr_create`. Local stdio
+  mode refuses the tool.
+
+`github_action` `pr_create` accepts an optional `idempotencyKey`, cached like
+the other idempotent GitHub mutations: per owner and workspace, so the same
+key in another workspace is a separate request. The behaviour is owned by
+[`apps/runner/src/repos-finalize.ts`](../apps/runner/src/repos-finalize.ts) and
+exercised by
+[`apps/runner/test/repos-finalize.test.ts`](../apps/runner/test/repos-finalize.test.ts).
+
+`grep_search`, `symbols_search`, and `symbols_references` accept
+`scope: "all"`, mutually exclusive with `repositoryId`, to search every
+checkout in registry order within one `maxResults` budget. Each result carries
+`repositoryId` and `alias`; line results become `{ repositoryId, alias, match }`
+(or `reference`) with the path relative to that checkout, and symbols keep
+their checkout-relative `path`. `data.repositories` summarizes each searched
+checkout's result count and `truncated` flag, or its `error` (the search fails
+only when no checkout could be searched). When the budget runs out the
+response is `truncated` and its top-level `cursor` names the next repository;
+pass it back with the same input to continue. A checkout cut short midway is
+not resumed; narrow it with `repositoryId`. A cursor that no longer names a
+repository is `INVALID_INPUT`. Without the scope these tools behave exactly as
+before and ignore `cursor`.
+
+`artifacts_snapshot` and `artifacts_restore` accept `repositoryId`. With it the
+path is resolved and confined inside that checkout; without it the path stays
+relative to the tree root. A snapshot taken with a selector in a
+multi-repository workspace records `repositoryId` and `repositoryAlias` as
+provenance, which `artifacts_list` and `artifacts_read` return. Restore never
+applies the recorded repository implicitly, because the artifact may be
+restored into another workspace; pass `repositoryId` to restore into a
+checkout.
+
+`read-only` refuses brokered writes for that repository (`git_push`, a pushing
+`workspace_finalize`, `workspace_recover` `export`, and GitHub write actions)
+with non-retryable `FORBIDDEN` whose `error.repository` names the alias, and
+reports `repositoryAccess: "read-only"` with its write capabilities and
+operations clamped to `false` in `workspace_capabilities`. It is
+not isolation; see the
+[security model](security-model.md#multi-repository-workspaces). Local stdio
+mode rejects `repositoryId`, `scope: "all"`, and the repository tools. The schemas are owned by
+[`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts),
+resolution and scoping by
+[`apps/runner/src/workspace-repositories.ts`](../apps/runner/src/workspace-repositories.ts)
+and [`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts),
+and the behaviour is exercised by
+[`apps/runner/test/multi-repository-workspaces.test.ts`](../apps/runner/test/multi-repository-workspaces.test.ts),
+[`apps/runner/test/dynamic-repositories.test.ts`](../apps/runner/test/dynamic-repositories.test.ts),
+[`apps/runner/test/repository-targeted-features.test.ts`](../apps/runner/test/repository-targeted-features.test.ts),
+and
+[`packages/contracts/test/multi-repository-contracts.test.ts`](../packages/contracts/test/multi-repository-contracts.test.ts).
+The design record is
+[ADR 0009](adr/0009-multi-repository-workspaces.md).
+
 ## Coding-agent operations
 
 The six `agent_*` tools run a bounded Pi coding session against an existing
-`networkMode: "none"` workspace. Their exact input limits and result shapes
+workspace opened with `networkProfile: "network-none"`. Their exact input limits and result shapes
 are the executable `TOOL_SCHEMA_BY_NAME` and `Agent*DataSchema` definitions in
 [`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts)
 and
@@ -150,6 +387,13 @@ Agent calls do not refresh the parent workspace idle TTL.
   requested proxy-tool subset before launch. Its result is an acknowledgement
   with an opaque ID, generation, status, and replay flag—not prompt
   completion.
+  The proxy-tool enum also lists `exec_run`, `git_status` and `git_diff`, and
+  a profile's `maxProxyOperations` may hold up to 13 entries, so an owner can
+  build a profile for coding automations. Those three are granted only to an
+  agent a coding automation starts, where the coding broker decides each call
+  ([security model](security-model.md#coding-automations)); an MCP client that
+  requests them is refused with `FORBIDDEN` (403, not retryable) before any
+  agent exists.
   When the owner has set an aggregate model spend policy (daily or monthly,
   for the principal or for one model profile), the spawn also reserves its
   whole `maxCostMicros` against it. A spawn that would take any applicable
@@ -169,7 +413,12 @@ Agent calls do not refresh the parent workspace idle TTL.
   budgets, usage, timestamps, terminal reason, and `outcomeUnknown`.
   `SPAWNING`, `RUNNING`, and `CANCELLING` are nonterminal; `SUCCEEDED`,
   `FAILED`, `CANCELLED`, `TIMED_OUT`, `LIMIT_EXCEEDED`, and `INTERRUPTED` are
-  terminal.
+  terminal. `LIMIT_EXCEEDED` means a harness limit stopped the run, for
+  example its output, event, or tool-result byte bounds, a model turn that
+  stopped at its output token cap, or a Model Gateway budget refusal or request
+  bound recognised by the gateway's own error code. A run the provider
+  throttled or rejected (a provider 429, rate limit, quota, or provider 413)
+  ends `FAILED`, because no harness limit can be raised to fix it.
 - `agent_result` takes the same lookup as `agent_status` and is refused with
   `NOT_SUPPORTED` unless the owner set `AGENT_AUTONOMY_ENABLED`. It reports
   the runner's verdict, derived from the persisted terminal state and the
@@ -216,7 +465,8 @@ workspace lifetime-record cap is full, new spawn/message reservations are
 rejected. After closure and full-state retention, `agent_status` returns a
 bounded `compacted: true` outcome record containing the terminal status,
 generation, compaction time, and expiry. These tombstones preserve status
-and key-collision evidence through the configured lookup horizon; the SQLite
+and key-collision evidence through the configured lookup horizon (see
+[agent runtime limits and retention](configuration.md#agent-runtime-limits-and-retention)); the SQLite
 schema and retention policy are owned by
 [`apps/runner/src/state-store.ts`](../apps/runner/src/state-store.ts) and
 [`apps/runner/src/agent-state-repository.ts`](../apps/runner/src/agent-state-repository.ts).
@@ -420,6 +670,97 @@ the ledger and its fences are in
   continued can do none of these.
   Receipts are kept for the session retention and deleted with the workspace's
   sessions.
+
+### Agent traces
+
+When the operator sets `AGENT_TRACES_ENABLED=true`, every agent run also
+writes one durable trace: an `agent_run` span, one span per model call and
+tool call, `budget` spans (the cost reservation, the gateway lease issue, a
+run limit that ended the run, and the settlement against the reservation),
+and a `gateway` settlement span. The `hook` span kind is reserved: workspace
+lifecycle hooks run only on commit, finalize, checkout, and workspace open,
+and no operation an agent can reach runs one, so no agent run emits it. A spawn
+refused by a spend policy creates no agent and therefore no trace. Four
+read-only, idempotent tools
+read them: `agent_traces_list`, `agent_trace_get`, `agent_trace_spans`, and
+`agent_trace_export`. Input and result shapes are owned by
+[`packages/contracts/src/agent-traces-api.ts`](../packages/contracts/src/agent-traces-api.ts);
+storage, cursors, and retention by
+[`apps/runner/src/agent-trace-store.ts`](../apps/runner/src/agent-trace-store.ts);
+event-to-span mapping by
+[`apps/runner/src/agent-trace-recorder.ts`](../apps/runner/src/agent-trace-recorder.ts).
+
+- **Scope.** Reads are bound to the caller's principal and are independent of
+  any workspace: a trace outlives its workspace until retention removes it.
+  Another principal's trace is `NOT_FOUND`, indistinguishable from a missing
+  one. With traces disabled every tool returns `FEATURE_DISABLED` (409).
+- **Cursors.** List and span cursors are opaque `tc1.` tokens bound to the
+  caller and the exact filter set; reusing one with other filters is
+  `INVALID_INPUT`. The list is keyset-paged by start time and trace ID, so
+  traces written during a walk never shift or duplicate a page. A cursor whose
+  anchor trace was removed by retention or the per-principal quota fails with
+  `TRACE_EXPIRED` (410) and `resumeAction: "restart_without_cursor"`; reading
+  an expired trace directly is also `TRACE_EXPIRED`.
+- **States.** A trace is `RUNNING` until the agent ends, then takes the
+  agent's terminal state: `COMPLETED`, `FAILED`, `CANCELLED`, `TIMED_OUT`,
+  `EXPIRED` (model lease expired), or `INCOMPLETE` (a runner restart ended the
+  run; `INTERRUPTED` agents map to `FAILED` with `runtime_exited`). Spans the
+  run never closed read `UNKNOWN`. Spans past the per-trace cap are dropped
+  behind a single truncation marker with `truncated: true`.
+- **Coverage.** `coverage` describes data completeness, not the outcome. It is
+  `"partial"` when the run was interrupted by a runner restart, recording
+  degraded, the span cap truncated the trace, a model call reported no usage,
+  any span ended `UNKNOWN`, no gateway settlement arrived, or the settlement
+  counted requests without usage; otherwise `"full"`. A failed or cancelled run
+  whose every span closed with usage is `"full"`.
+- **Tokens.** `tokens.prompt` is uncached input on every path; the whole prompt
+  is `prompt + cacheRead + cacheWrite`. When no runtime usage was reported the
+  totals fall back to the gateway settlement with its cached share removed;
+  `reconciliation.gateway.promptTokens` keeps the gateway's own total.
+- **Nulls and percentiles.** A figure that was not observed is `null`, never
+  `0`. Model-call p50/p95 and time to first token are nearest-rank
+  percentiles over spans that have the timestamps; with no samples they are
+  `null`. Per-profile cohorts report percentiles only at 20 or more traces and
+  `insufficient_sample` otherwise. The list `summary` is computed only for a
+  first page (no `cursor`) unless `includeSummary: false`; otherwise it is
+  `null`. Its `costMicros` is `null` when no trace in the window has a known
+  cost.
+- **Spans** are returned in recording order (span sequence), not start time.
+- **Coding automations.** The trace of an agent a coding automation started
+  carries the run's `workflowId` (filterable in `agent_traces_list`), and each
+  brokered action adds an `action` span with its decision, reason code and
+  receipt state; when the gate consulted the execution-risk advisor, a
+  `decision` span under it names the Decision Plane id, the advisor's effect,
+  risk and confidence. A held step that waits for the owner adds an `approval`
+  span when it is requested and another when it is approved, denied or
+  expires. The runner verifies, commits, pushes and opens the pull
+  request after the agent ends, so those spans are appended to a trace that is
+  already terminal; a finished trace's span list can still grow. The receipts
+  themselves are on the Dashboard Automations run page, read through the
+  runner's `workflow_get` newest first and keyset-paged by `actionsCursor`
+  ([`packages/contracts/src/automations-api.ts`](../packages/contracts/src/automations-api.ts)).
+- **Error classes.** A failed model call carries a bounded `errorClass`. A
+  Model Gateway budget refusal is `budget`, recognised by the gateway's
+  structured refusal code `budget_exceeded` (owned by
+  [`apps/model-gateway/src/budget.ts`](../apps/model-gateway/src/budget.ts)),
+  and, unless the run already recorded another limit, the run's
+  `budget.limit` span with `limit: "model_budget"`. Provider throttling, including a provider quota
+  429, stays `rate_limit`. Raise the agent's budget for the first; wait and
+  retry for the second. A stream the gateway cuts off at the reserved output
+  cap ends with an in-band SSE `error` event carrying `model_bound_exceeded`
+  ([`apps/model-gateway/src/upstream.ts`](../apps/model-gateway/src/upstream.ts)),
+  so the run ends `LIMIT_EXCEEDED` rather than as a dropped connection.
+- **Reconciliation.** When the agent ends, model-call span sums are compared
+  with the agent usage ledger. Tokens must match exactly; cost may differ by a
+  tolerance of one micro-dollar per model-call span (per-call rounding). A
+  mismatch is `unreconciled` with machine-readable reasons; the gateway
+  settlement is reported alongside for comparison. Every tool result is
+  validated against its strict result schema in the runner before it is
+  returned; a result outside the contract fails closed as `INTERNAL_ERROR`.
+- **Export.** `agent_trace_export` returns a bounded document in the result
+  (`json`, `csv`, or `otlp-json`), with `truncated` when it hit its size
+  bound. It is pull-only: the harness never pushes traces to a collector. The
+  Dashboard serves the same export as a download.
 
 ### Model setup and spend
 
@@ -635,22 +976,47 @@ Decisions that are easy to misread:
   The event-specific JSON-RPC error codes follow the sketch revision ChatGPT
   implements (`-32011`…`-32015`). They live in one constant,
   `MCP_EVENTS_ERROR_CODES`, so a protocol renumbering is a single change.
-- **Four terminal-state events.** `cloudharness.task.completed`,
-  `cloudharness.task.failed`, `cloudharness.agent.settled`, and
-  `cloudharness.agent.failed`. Their filter arguments, payload schemas, and the
+- **Terminal-state events.** `cloudharness.task.completed`,
+  `cloudharness.task.failed`, `cloudharness.agent.settled`,
+  `cloudharness.agent.failed`, and the webhook-automation pair
+  `cloudharness.automation.completed` / `cloudharness.automation.failed`
+  ([security model](security-model.md#webhook-automation-ingress)). Their
+  filter arguments, payload schemas, and the
   status sets each one covers are owned by `MCP_EVENT_DEFINITIONS` and are
   returned verbatim by `events/list`. A task event fires once, on the task's
   first transition into a terminal status, including a task the runner marks
   `RUNNER_RESTARTED` after a restart. `agent.settled` means the agent reached
   its terminal `SUCCEEDED` record and released its runtime; a turn ending is
-  never settlement.
+  never settlement. An automation event is recorded in the same transaction as
+  the workflow's terminal transition, so a completed event can precede the
+  optional GitHub comment. A coding automation completes only once its pull
+  request is open; a refused, unverified or unreadable step fails it with its
+  code (for example `ACTION_DENIED:<reason>`, `CODING_VERIFY_FAILED` or
+  `EFFECT_UNKNOWN`), and the run page lists every action receipt.
+- **Notification event.** `cloudharness.notification.created` fires when a
+  notification enters the principal's inbox (see
+  [notification inbox](#notification-inbox)), with an optional `kind` filter.
+  Its payload is the notification id, kind, subject type and id, a bounded,
+  redacted title, a relative Dashboard link, the optional related `links`
+  described under [notification inbox](#notification-inbox), and the creation
+  time. It is
+  feature-flagged: it fires only while the operator sets
+  `NOTIFICATIONS_ENABLED=true` and the principal's MCP Events preference for
+  that kind is on. Turning the flag off (the rollback) stops new events;
+  existing subscriptions stay listed and simply receive nothing.
+- **Payloads only grow.** An event payload may gain optional fields in a later
+  release without a new event name, so a consumer must ignore fields it does
+  not know rather than reject the payload. The optional `links` object of
+  `cloudharness.notification.created` is such an addition.
 - **Payloads are notifications, not results.** They carry identifiers, status,
   exit or error codes, and timestamps only, never command text, output,
   prompts, or messages. Read the result with `tasks_status` or `agent_status`
-  after the event arrives.
+  after the event arrives, or, for an automation whose workspace is already
+  closed, on the Dashboard Automations run page.
 - **Owner scoping.** Subscriptions belong to the authenticated principal, and
   a `workspaceId`, `taskId`, or `agentId` filter must name something that
-  principal owns. An unauthenticated request is refused before reaching the
+  principal owns. Automation `ruleId` and `workflowId` filters are not
+  existence-checked; they only narrow the principal's own events. An unauthenticated request is refused before reaching the
   runner. Events fan out only to the owner's matching, unexpired
   subscriptions.
 - **Subscriptions are leases.** A subscription is identified by principal,
@@ -700,13 +1066,146 @@ These tests use a mock callback receiver; they are not evidence of a live
 ChatGPT subscription (see
 [operations](operations.md#mcp-events-deployment-verification)).
 
+### Notification inbox
+
+When the operator sets `NOTIFICATIONS_ENABLED=true`, terminal automation runs
+and terminal top-level agents (not child agents, and not agents an automation
+started, which notify through their workflow) each write one notification to
+the owner's inbox in the same savepoint as the transition. With
+`AGENT_APPROVALS_ENABLED=true`, a coding run that starts waiting for an owner
+approval writes `workflow.waiting_for_human`, and the approval's decision or
+expiry writes `approval.decided`. A notification is deduplicated per principal, subject, and
+transition, so a replayed transition never notifies twice.
+
+The `link` of an automation notification is always its Dashboard run page. An
+automation's terminal notification may add a `links` object with only the
+entries the run has: `source`, the issue or pull request page that started it;
+`trace`, the Dashboard page of its agent's trace; and `pullRequest`, the pull
+request a coding run opened. `source` is linked only for GitHub, Linear and
+Jira, whose normalizers pin the URL's host; a custom webhook's URL is never
+linked. `pullRequest` is linked only when the URL the runner received from
+GitHub is exactly that number's page in the rule's repository. Every external
+link must be a canonical `https` URL with no user info, query or fragment, so a
+link never carries a credential or points at a host the sender chose; the
+field is absent when there is nothing to add.
+
+The inbox copy is
+always recorded; the owner chooses per kind whether it is also delivered as the
+`cloudharness.notification.created` MCP event and whether the GitHub column
+mirrors the automation's own result comment. The harness adds no new egress:
+the MCP Events channel rides the existing webhook delivery, and the GitHub
+column reports the state of the comment the automation already posts.
+
+Each channel keeps its own delivery state (`PENDING`, `CLAIMED`, `DELIVERED`,
+`FAILED`, `REVOKED`) and last error class, visible on the Dashboard Inbox.
+Delivery is leased and compare-and-set, so a restarted runner or a second
+dispatcher delivers once; retries back off up to a bounded attempt count, and
+a lease lost to a stopped dispatcher counts as a failed attempt (`lease_lost`)
+with the same backoff and cap; and turning a channel off stops its pending
+deliveries, including the not yet sent webhook deliveries of the
+`cloudharness.notification.created` event. A delivery still open after twice
+the retention window is failed as `expired` and purged. Mark-all requires the
+`readThrough` insertion watermark of an inbox list, so a notification written
+after the owner loaded the inbox stays unread whatever its transition time.
+Notification work never
+relaunches an agent or repeats a transition. The inbox is read and marked only
+by its owner, through the Dashboard (`/dashboard/api/v1/inbox`,
+`/dashboard/api/v1/notification-preferences`); there is no MCP tool for it.
+
+Executable owners:
+[`packages/contracts/src/notifications-api.ts`](../packages/contracts/src/notifications-api.ts),
+[`apps/runner/src/notifications/`](../apps/runner/src/notifications/),
+[`apps/api/src/dashboard-inbox-router.ts`](../apps/api/src/dashboard-inbox-router.ts),
+and the failure-injection suite
+[`test/integration/notifications-failure-injection.test.ts`](../test/integration/notifications-failure-injection.test.ts).
+
+## Automation management tools
+
+The remote Streamable HTTP endpoints (`/mcp`, `/mcp/workspaces/<workspaceId>`,
+and the managed API-key lane) list six tools beside the workspace tools for
+owner management of [webhook automations](security-model.md#webhook-automation-ingress):
+`automation_rules_list`, `automation_rule_create`, `automation_rule_disable`,
+`automation_runs_list`, `automation_run_get`, and `automation_run_cancel`. Local
+stdio and local HTTP backends do not list them. Their names, inputs,
+annotations, and required scopes are owned by `AUTOMATION_TOOL_SPECS` in
+[`packages/contracts/src/automation-tool-schemas.ts`](../packages/contracts/src/automation-tool-schemas.ts);
+the result shaping and error mapping by
+[`apps/api/src/automations/automation-tools.ts`](../apps/api/src/automations/automation-tools.ts).
+
+Decisions that are easy to misread:
+
+- **One channel operation per tool, never ingest.** Each tool calls exactly one
+  owner-scoped operation of the runner's automations channel with the session
+  principal; no input names an owner, and `webhook_ingest` is not reachable.
+  The public webhook ingress, in turn, never reaches these operations.
+- **Scopes come from the session.** Read tools need `workspace:read` and
+  mutating tools `workspace:write`, checked against the authenticated
+  session's scopes before the runner is called; a missing scope is `FORBIDDEN`.
+  Every current authentication lane grants both (`apps/api/src/auth.ts`), so
+  the check matters for any narrower credential added later. Another
+  principal's rule or run is `NOT_FOUND`.
+- **Created rules are disabled.** `automation_rule_create` always saves the rule
+  disabled whatever the input, so a model can draft a rule but only the owner,
+  on the Dashboard, can let deliveries start runs. There is no MCP tool to
+  enable a rule, delete one, or touch connections, secrets, or outbound
+  credentials.
+- **Disable is generation-fenced.** `automation_rule_disable` needs the
+  `expectedGeneration` from `automation_rules_list`; a moved generation is
+  `CONFLICT`, and disabling an already disabled rule still bumps it. Queued runs
+  of the rule are cancelled before they start.
+- **Run states.** A run moves `QUEUED` → `STARTING` → `RUNNING` and ends
+  `COMPLETED`, `FAILED`, `CANCELLED`, or `EXPIRED`. A coding run can also wait
+  in `WAITING_FOR_HUMAN` while a step its execution policy holds waits for the
+  owner's decision on the Dashboard; approving returns it to `RUNNING`, and a
+  denial, an expiry, or a lost workspace fails it. No tool decides an approval.
+  The state set is owned by `AutomationWorkflowStateSchema` in
+  [`packages/contracts/src/automations-api.ts`](../packages/contracts/src/automations-api.ts).
+- **Cancel is idempotent.** Cancelling a finished run returns it unchanged. A
+  queued, starting, running, or waiting run can be cancelled; cancelling a
+  waiting run expires its approval. A running run's cancellation is published
+  to its source like any other end.
+- **Off means `UNAVAILABLE`.** With `AUTOMATIONS_ENABLED` off the tools stay
+  listed and answer `UNAVAILABLE`, so a client's tool list does not change with
+  the flag.
+- **Bounded lists.** List results stop at the requested limit or the serialized
+  size bound in `AUTOMATION_TOOL_LIMITS` and set `truncated` when items were
+  dropped. `automation_run_get` returns the agent answer as bounded, untrusted
+  model output.
+
+Tests:
+[`apps/api/test/mcp-automation-tools.test.ts`](../apps/api/test/mcp-automation-tools.test.ts)
+and
+[`packages/contracts/test/automation-tool-contract.test.ts`](../packages/contracts/test/automation-tool-contract.test.ts).
+
 ## Semantics that are easy to misread
 
 - `files_apply_patch` is not a unified-diff parser. It performs one exact
   `oldText` to `newText` replacement and rejects a missing or non-unique
-  `oldText`. Supply `expectedSha256` when a concurrent edit must be detected.
+  `oldText`. Supply `expectedSha256` when a concurrent edit must be detected;
+  it is compared with the raw file digest, the same one `files_read` reports. A
+  file `files_read` would report as `binary` is refused with `INVALID_INPUT`
+  rather than rewritten as lossy UTF-8.
 - `files_write` replaces a file atomically inside the workspace. Its
   `expectedSha256` option requires the target to exist and match.
+- `files_read` returns the `sha256` of the whole file even when `content` is one
+  window of it (`eof: false`). A client that writes back a partial window with
+  that hash passes the `files_write` fence and truncates the file, so it must
+  read to `eof` first or edit with `files_apply_patch`. The dashboard projects
+  `eof`, `bytesReturned` and `totalBytes` and turns whole-file save off for a
+  partial read.
+- `files_read` decodes `content` as UTF-8, replacing invalid bytes with U+FFFD,
+  while `sha256` covers the raw bytes. It reports `binary: true` when the whole
+  file holds a NUL byte or is not valid UTF-8, so `content` is not an exact copy
+  and writing it back would pass the fence and corrupt the file. The flag is
+  judged on the whole file, never the window, so a multi-byte character split at
+  a window edge does not mark text as binary. The dashboard projects `binary`
+  and turns save off when it is `true`; a result without the field (an older
+  runner) keeps the previous behaviour.
+- `skills_run` behind a privilege grant answers `PRIVILEGE_APPROVAL_REQUIRED` with a
+  `grantRequest`. The grant binds the skill, script and bundle digest, plus the source, a
+  non-default timeout and any arguments, so the approved retry must resend the identical
+  request with `approvalGrantToken`; a changed retry is `FORBIDDEN` and leaves the grant
+  unused.
 - `exec_run` accepts raw Bash and is intentionally remote code execution
   inside the executor. It is request-owned and bounded by timeout/output
   settings. Standard execution runs as user `10001:10001` with `--read-only` rootfs
@@ -922,8 +1421,8 @@ ChatGPT subscription (see
   `pr_auto_merge_disable`, `issue_list`, `issue_view`, `issue_create`, `issue_comment`,
   `issue_comment_update`, `label_create`, `issue_labels_add`, `issue_labels_remove`,
   `issue_update`, `issue_publish`, `commit_list`, `compare`, `release_list`, `tag_list`,
-  `commit_status_create`, `workflow_dispatch`, `workflow_run_rerun_failed`, and the
-  `github_read` actions) through an
+  `commit_status_create`, `check_run_create`, `check_run_update`, `workflow_dispatch`,
+  `workflow_run_rerun_failed`, and the `github_read` actions) through an
   ephemeral helper container using short-lived tokens
   minted from the configured GitHub App. `pr_create` supports draft PRs and labels; `pr_update` supports
   updating title, body, base branch, and closing or reopening PRs; `pr_comment` adds comments with
@@ -945,8 +1444,13 @@ ChatGPT subscription (see
   `githubActions`. The schemas in `packages/contracts/src/tool-schemas.ts` own the inputs.
   The merge-train actions let an automated routine coordinate without running CI itself:
   `commit_status_create` posts a commit status (`state`, `context`, optional `description`
-  and https `targetUrl`) on a full commit SHA; `commit_status_get` returns the combined
-  status and `check_runs_list` the latest check runs for a SHA; `pr_reviews` returns
+  and https `targetUrl`) on a full commit SHA; `check_run_create` creates a check run on a
+  full commit SHA (`name`, `status`, a `conclusion` only with `status: completed`, and
+  `title` with `summary` set together; it accepts an `idempotencyKey`) and
+  `check_run_update` moves an existing `checkRunId` forward, both needing the App's
+  `checks` write permission; `commit_status_get` returns the combined
+  status and `check_runs_list` the latest check runs for a SHA, each with the
+  `externalId` it was created with (`null` when it has none); `pr_reviews` returns
   every review plus each reviewer's latest verdict (`latestByReviewer`,
   `changesRequestedBy`, `approvedBy`; a later `COMMENTED` review does not clear an
   earlier verdict); `ref_get` reads a fully qualified ref and reports `exists: false`
@@ -1187,14 +1691,34 @@ ChatGPT subscription (see
     `hardExpiresAt`, it is `true`, the result adds `requestedExpiresAt` and a
     `leaseWarnings` entry, and the message says the lease ends at the hard
     deadline (or was not extended at all).
+  - **Requested lifetime:** `workspace_open` sets `hardExpiresAt` once, at open.
+    Without `ttlSeconds` it is the instance default lifetime (Dashboard override
+    or `WORKSPACE_WALL_TTL_SECONDS`, shipped default 15 minutes). An optional
+    `ttlSeconds` (60–86,400) asks for another lifetime; the runner clamps it to
+    the instance ceiling (Dashboard **Maximum requestable lifetime** or
+    `WORKSPACE_MAX_WALL_TTL_SECONDS`, which defaults to the default lifetime and
+    is never below it). An optional `idleTtlSeconds` (60–43,200) is clamped to
+    the granted lifetime. The open result, and an idempotent replay of it,
+    carries `lifetime: { requestedSeconds, grantedSeconds, capped,
+    requestedIdleTtlSeconds, grantedIdleTtlSeconds, idleCapped }`, and a capped
+    request adds a `leaseWarnings` entry, so nothing silently exceeds the limit.
+    `ttlSeconds` and `idleTtlSeconds` join the idempotency fingerprint only when
+    set, so earlier replays keep matching. `workspace_capabilities` (also without
+    a workspace) reports `workspaceLifetime: { defaultLifetimeSeconds,
+    maxWorkspaceLifetimeSeconds, minLifetimeSeconds, defaultIdleTtlSeconds }`
+    so a caller can check the ceiling before it opens. The executable owners are
+    `grantWorkspaceLifetime` in
+    [`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts)
+    and the bounds in
+    [`packages/contracts/src/workspace-lifecycle.ts`](../packages/contracts/src/workspace-lifecycle.ts).
   - **Long routines:** renewal extends only the idle lease and never passes
-    `hardExpiresAt`, which the instance wall TTL (Dashboard override or
-    `WORKSPACE_WALL_TTL_SECONDS`) sets when the workspace opens (shipped default
-    15 minutes). A routine that holds one workspace for about an hour
-    needs an instance wall TTL of at least `3600`, or should open a fresh workspace per
-    phase and keep its state in GitHub (statuses, refs, comments). Brokered
-    `github_action`/`github_read` calls do not read local history, so a
-    `fetchDepth: 1` checkout is enough for a coordination-only workspace.
+    `hardExpiresAt`. A routine that holds one workspace for about an hour opens
+    it with `ttlSeconds: 3600` on an instance whose ceiling allows it, and checks
+    `lifetime.capped` before it starts work the deadline cannot fit; otherwise it
+    opens a fresh workspace per phase and keeps its state in GitHub (statuses,
+    refs, comments). Brokered `github_action`/`github_read` calls do not read
+    local history, so a `fetchDepth: 1` checkout is enough for a
+    coordination-only workspace.
   - **`availableActions` Metadata:** `workspace_status` and `workspace_list` responses
     expose an `availableActions` string array listing valid lifecycle operations
     (e.g., `['workspace_recover', 'workspace_lease_renew', 'workspace_close']` for
@@ -1281,7 +1805,15 @@ ChatGPT subscription (see
 - Hooks support declarative JSON format in `.cloud-harness/hooks.json` with named lifecycle events
   (`on_workspace_open`, `post_checkout`, `pre_commit`, `post_commit`, `manual`). Automatic lifecycle
   execution requires explicit owner activation (`hooks_activate`) pinned to the manifest SHA-256 digest.
-  Execution runs exclusively inside the container executor with `networkMode: none` by default.
+  `hooks_list` always returns every hook and marks each with `active`, which is true only when an
+  unexpired activation for one of its events pins the listed `manifestSha256`; `includeInactive` is
+  accepted for compatibility and ignored.
+  A hook run's timeout is the caller's `hooks_run` `timeoutMs` when given, otherwise the hook's own
+  manifest `timeoutMs`, otherwise 60,000 ms; lifecycle runs always use the manifest value. Both are
+  held to 100–300,000 ms, and a manifest value outside that range fails the run with `INVALID_INPUT`.
+  Execution runs exclusively inside the workspace's own executor container, so a hook inherits the
+  workspace's `networkProfile`: `dependency-access` is the shipped default and `network-none` is the
+  isolation opt-out.
 - Knowledge (Memories & Journals) is stored in principal-isolated SQLite `StateStore` (schema v10) supporting `owner`, `project`, and `workspace` scopes for memories, and chronological journals (`engineering-log`, `decision-record`, `session-reflection`). Operations (`knowledge_create`, `knowledge_read`, `knowledge_update`, `knowledge_delete`, `knowledge_list`, `knowledge_search`, `knowledge_link`, `knowledge_unlink`, `knowledge_graph`) provide CAS concurrency (`expectedGeneration`), RRF hybrid search (FTS5 + vector similarity), and bidirectional graph relations with wikilink extraction.
 - Named deployments come from the repository's `.cloud-harness/deployments.json` and execute inside the
   existing executor; they do not receive deployment secrets or host credentials from the harness.
@@ -1297,8 +1829,9 @@ When running Cloud Harness MCP over local stdio (`--transport stdio --workspace 
 1. **Pre-opened workspace:** The workspace is configured at process startup. Calling `workspace_open` returns `INVALID_INPUT` explaining that the workspace is already selected.
 2. **Lifecycle operations:** `workspace_list` lists the active local workspace. `workspace_status` and `workspace_capabilities` return structured repository and workspace capabilities (`mode: 'local'`, `gitNetwork`, `gitPush`, `sandboxed: false`, granular operations and permissions). `workspace_close` terminates owned child processes but **never deletes the local folder**.
 3. **Subprocess execution:** `exec_run`, `shell_*`, `sessions_*`, and `tasks_*` execute on the local host with the current user's permissions. Output is bounded by ring buffers and paginated with monotonic cursors.
-4. **Gated capabilities:** `git_fetch` and `git_pull` require `--git-network`. `git_push` requires `--git-push`. `github_action`, `github_repository_create` (`NOT_SUPPORTED`), `exec_run.privileged=true`, and `bash` with `target: "toolbox"` return structured unsupported errors; `bash` with `target: "workspace"` behaves like `exec_run`.
-5. **Filesystem operations:** File reading, writing, patching, deletion, and searching apply within the canonical workspace root. Traversal escapes are rejected.
+4. **Single checkout only:** `repositoryId`, `scope: "all"` on the search tools, `workspace_repos_list`, `workspace_repo_status`, `workspace_repo_add`, and `workspace_repo_remove` return `INVALID_INPUT`, because a local workspace is one directory chosen at startup; [multi-repository workspaces](#multi-repository-workspaces) need the remote runner.
+5. **Gated capabilities:** `git_fetch` and `git_pull` require `--git-network`. `git_push` requires `--git-push`. `github_action`, `github_repository_create` (`NOT_SUPPORTED`), `exec_run.privileged=true`, and `bash` with `target: "toolbox"` return structured unsupported errors; `bash` with `target: "workspace"` behaves like `exec_run`.
+6. **Filesystem operations:** File reading, writing, patching, deletion, and searching apply within the canonical workspace root. Traversal escapes are rejected.
 
 ### Local multi-workspace mode
 

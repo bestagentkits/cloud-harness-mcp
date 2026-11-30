@@ -1,7 +1,7 @@
 # Git and worktrees
 
-Cloud Harness Git tools operate only inside the workspace checkout and constrain
-remote transfer to `origin`. Inspect status and diff before mutations. Never
+Cloud Harness Git tools operate only inside the workspace checkout and constrain remote transfer to `origin`; in a [multi-repository workspace](multi-repository-workspaces.md) pass `repositoryId` to pick the checkout.
+Inspect status and diff before mutations. Never
 place credentials in a remote URL, ref, commit message, author field, or output.
 
 ## Inspect repository state
@@ -67,10 +67,9 @@ Read branch, index, and working-tree status for `workspaceId`.
 <!-- cloudharness-tool:git_identity_status -->
 ### `git_identity_status`
 
-Read configured or default Git author identity for the workspace.
+Read the Git identity a workspace records on the commits it creates.
 
-- Optional: `workspaceId`.
-- Returns author name, email, and source (`workspace`, `principal`, or `default`).
+- Optional: `workspaceId`. Returns `name`, `email`, and `source` (`workspace`, `owner`, or `default`).
 
 <!-- cloudharness-example:git_identity_status
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa"}
@@ -79,10 +78,11 @@ Read configured or default Git author identity for the workspace.
 <!-- cloudharness-tool:git_identity_set -->
 ### `git_identity_set`
 
-Configure default Git author name and email for commits.
+Set the identity used by `git_commit`, `git_merge`, `git_rebase`, `git_pull`, and `workspace_finalize`.
 
-- Required: `name`, `email`. Optional: `workspaceId`.
-- Returns updated Git author identity settings.
+- Required: `name`, `email`. Optional: `workspaceId` scopes it to one workspace;
+  otherwise it is the owner default. Explicit call authors win, then workspace,
+  owner, and `Cloud Harness Agent`. It is never written to Git config; rebases keep original authors.
 
 <!-- cloudharness-example:git_identity_set
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","name":"Agent Developer","email":"agent@example.com"}
@@ -245,7 +245,7 @@ Read-only GitHub access annotated read-only, sharing `github_action`'s broker an
   - `issue_view`: required `issueNumber`.
   - `commit_list`, `compare`, `release_list`, `tag_list`: same inputs as documented under `github_read`.
 - PR mutations:
-  - `pr_create`: required `title`, `head`; optional `body`, `base` (default `main`), `draft` (default false), `labels` array (max 50).
+  - `pr_create`: required `title`, `head`; optional `body`, `base` (default `main`), `draft` (default false), `labels` array (max 50), `idempotencyKey`.
   - `pr_update`: required `prNumber`; optional `title`, `body`, `base`, `state` (`open` | `closed`).
   - `pr_comment`: required `prNumber`, `body`; optional `idempotencyKey`. This is a conversation comment, not a review.
   - `pr_review`: required `prNumber`, `event` (`COMMENT` | `APPROVE` | `REQUEST_CHANGES`); `body` is required except for `APPROVE`; optional `idempotencyKey`. GitHub rejects approving or requesting changes on your own PR (`GITHUB_REVIEW_NOT_ALLOWED`).
@@ -257,8 +257,8 @@ Read-only GitHub access annotated read-only, sharing `github_action`'s broker an
   - `pr_merge`: required `prNumber`, `method` (`merge` | `squash` | `rebase`); optional `commitTitle`, `commitBody` (not for `rebase`), `matchHeadCommit` (full SHA; refuses to merge if the head moved), `idempotencyKey`. Needs `contents: write` as well as `pull_requests: write`. Blocked merges return `GITHUB_MERGE_BLOCKED` (checks, approvals, branch protection) or `GITHUB_MERGE_CONFLICT`; inspect `pr_view` (`mergeStateStatus`, `reviewDecision`) first. A successful merge returns `number`, `state`, `merged`, `mergedAt`, `mergeCommit.oid`, `autoMergeRequest`, `isInMergeQueue`, and `url`; when the GraphQL read fails the REST fallback omits `isInMergeQueue` and carries a `warning`, and when every status lookup fails after the merge the call still succeeds with only `number` and a `warning`. `pr_auto_merge_enable` returns the same shape. Never retry a merge or auto-merge request that returned success; read `pr_view` instead.
   - `pr_auto_merge_enable`: same `prNumber`, `method`, `commitTitle`, `commitBody`, `idempotencyKey` as `pr_merge`; `pr_auto_merge_disable`: required `prNumber`. A repository that disallows auto-merge, or a PR already in clean status (merge it with `pr_merge`), returns `GITHUB_AUTO_MERGE_UNAVAILABLE`; the helper never merges immediately on this action. Merging a PR that edits `.github/workflows/**` with an App token needs the App's **Workflows** permission and otherwise returns `GITHUB_PERMISSION_MISSING`.
   - Review workflow: `pr_view` → `pr_review` `REQUEST_CHANGES` → author pushes fixes → `pr_view` → `pr_review` `APPROVE` → `pr_merge` `squash`. Check `workspace_capabilities` (`operations.pullRequestReview`, `pullRequestMerge`, and `githubActions`) before relying on an action.
-- Merge-train mutations `commit_status_create`, `workflow_dispatch`, and
-  `workflow_run_rerun_failed`: see [GitHub merge train](github-merge-train.md#writes).
+- Merge-train mutations `commit_status_create`, `check_run_create`, `check_run_update`, `workflow_dispatch`,
+  and `workflow_run_rerun_failed`: see [GitHub merge train](github-merge-train.md#writes).
 - Issue and label mutations:
   - `issue_create`: required `title`; optional `body`, `labels` array (max 50), `assignees` array (max 10).
   - `issue_update`: required `issueNumber`; optional `title`, `body`, `state` (`open` | `closed`), `stateReason` (`completed` | `not_planned` | `reopened`).
@@ -268,7 +268,7 @@ Read-only GitHub access annotated read-only, sharing `github_action`'s broker an
   - `issue_labels_remove`: required `issueNumber`, `label`.
   - `label_create`: required `name`; optional `color` (6-hex), `description`.
   - `issue_publish`: required `issueNumber`; optional `comment`, `addLabels` array (max 50), `removeLabels` array (max 50), `createMissingLabels` (default true), `idempotencyKey`.
-- Idempotency and replay: with `idempotencyKey`, the mutation actions `pr_comment`, `issue_comment`, `issue_labels_add`, `issue_publish`, `pr_review`, `pr_review_comment`, `pr_review_reply`, `pr_reviewers_request`, `pr_merge`, `pr_auto_merge_enable`, `commit_status_create`, `workflow_dispatch`, and `workflow_run_rerun_failed` cache their successful result and replay it on a same-key retry with identical payload within a 24-hour retention window; reusing the key with a different request payload is rejected with `CONFLICT`. After 24 hours the record expires and the request executes anew.
+- Idempotency and replay: with `idempotencyKey`, the mutation actions `pr_create`, `pr_comment`, `issue_comment`, `issue_labels_add`, `issue_publish`, `pr_review`, `pr_review_comment`, `pr_review_reply`, `pr_reviewers_request`, `pr_merge`, `pr_auto_merge_enable`, `commit_status_create`, `check_run_create`, `workflow_dispatch`, and `workflow_run_rerun_failed` cache their successful result and replay it on a same-key retry with identical payload within a 24-hour retention window; reusing the key with a different request payload is rejected with `CONFLICT`. After 24 hours the record expires and the request executes anew.
 <!-- cloudharness-example:github_action
 {
   "workspaceId": "ws_abcdefghijklmnopqrstuvwxyz012345",

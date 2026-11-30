@@ -34,6 +34,8 @@ docker compose --profile images build executor-image
 **Cause:** The workspace reached its wall-clock lifetime or idle timeout (15 and 5 minutes by default; the operator can change both in Dashboard → [Settings](/dashboard/settings#workspace-limits-lifecycle) for workspaces opened afterwards).
 **Fix:** Workspaces are ephemeral by design. While the workspace is `EXPIRED_RECOVERABLE`, `workspace_recover` restores or exports its work. Otherwise re-open a workspace using `workspace_open` with a fresh idempotency key.
 
+If the workspace `error` starts `executor reconciliation failed during startup:`, the workspace did not time out: its executor could not be restarted or rebuilt after a runner restart. Other workspaces are unaffected. During the recoverable grace its checkout is kept, so `workspace_recover` rebuilds the executor once the cause in the message is fixed; afterwards it is auto-closed like any expired workspace.
+
 ---
 
 ### 4. API Key Denied (`401 Unauthorized`)
@@ -315,7 +317,7 @@ If an agent started but followed the wrong files, read the `repository_context` 
 1. `CONFLICT` on `expectedAbsent: true` means another holder created the lock branch first; on `expectedRemoteOid` (update or `delete: true`) it means the branch moved. Read the branch with `github_read` `ref_get`, then wait or take the new value as your next lease. `CONFLICT` on a create-only push also appears when the lock already holds the very commit you pushed: two holders pushing the same `HEAD` cannot both win, so push a commit unique to the holder (see [Git transfer](/reference/git-transfer)). After `UNKNOWN_REMOTE_STATE`, retry with the same `idempotencyKey`: a lock that already holds your refspec source's commit returns `alreadyFinalized: true`, and `CONFLICT` carries `currentRemoteOid` to compare with the commit you pushed.
 2. `FORBIDDEN` "rejected by the remote's branch protection, ruleset, or hook" (`[remote rejected]`, `GH006`, `GH013`) is a policy refusal and is not retryable: the target branch requires passing checks, a pull request, or a bypass entry for the App. `GITHUB_PERMISSION_MISSING` on a push means the commit changes `.github/workflows` and the App lacks **Workflows: Read and write**.
 3. After `workflow_dispatch`, poll `github_read` `workflow_runs_list` with the returned `runLookup` (`workflow`, `headSha`, `event: "workflow_dispatch"`) for a few seconds until the run appears.
-4. A routine that keeps one workspace for about an hour needs `WORKSPACE_WALL_TTL_SECONDS` of at least `3600`, because `workspace_lease_renew` never extends past the wall-clock deadline (`hardExpiresAt`). A renewal the deadline caps returns `leaseCapped: true`, `requestedExpiresAt`, and a `leaseWarnings` entry, so check `leaseCapped` instead of `ok` before a long step. Alternatively open a fresh workspace (a `fetchDepth: 1` checkout is enough for brokered GitHub calls) for each phase.
+4. A routine that keeps one workspace for about an hour opens it with `workspace_open` `ttlSeconds: 3600`, because `workspace_lease_renew` never extends past the wall-clock deadline (`hardExpiresAt`). The request is clamped to the instance ceiling (`workspace_capabilities.workspaceLifetime.maxWorkspaceLifetimeSeconds`; Dashboard **Maximum requestable lifetime** or `WORKSPACE_MAX_WALL_TTL_SECONDS`), so check `lifetime.capped` in the open result and stop before work the deadline cannot fit. A renewal the deadline caps returns `leaseCapped: true`, `requestedExpiresAt`, and a `leaseWarnings` entry, so check `leaseCapped` instead of `ok` before a long step. Alternatively open a fresh workspace (a `fetchDepth: 1` checkout is enough for brokered GitHub calls) for each phase.
 
 ---
 
@@ -332,7 +334,7 @@ If an agent started but followed the wrong files, read the `repository_context` 
 ---
 
 ### 27. MCP gateway `search` says `ranking: "lexical"` although semantic routing is on, or a GitHub error has no `diagnosis`
-**Cause:** The Decision Plane is advisory and falls back silently to the deterministic result. That happens when the purpose is not listed in `DECISION_PLANE_PURPOSES`, `TYPESAFE_EGRESS=off`, the owner has no TypeSafe key, the provider timed out or was rate limited, the answer was malformed or low-confidence, or fewer than two tools matched lexically. A `diagnosis` is attached only to failures the deterministic classifier could not name (`GITHUB_ACTION_FAILED`).
+**Cause:** The Decision Plane is advisory and falls back silently to the deterministic result. That happens when the purpose is not listed in `DECISION_PLANE_PURPOSES`, `TYPESAFE_EGRESS=off`, the owner has no TypeSafe key, the provider timed out or was rate limited, the answer was malformed or low-confidence, or fewer than two tools matched lexically. A `diagnosis` is attached only to failures the deterministic classifier could not name (`GITHUB_ACTION_FAILED`). For agent policies, the same causes make an **Advisor or approval** action wait for approval (or deny it, if the policy says so), and the decision names the reason, for example `Jev not consulted (no TypeSafe key)`; the `execution-risk` purpose also needs the advisor enabled in the global agent policy.
 **Fix:**
 1. Read `GET /api/v1/decision-plane/status`. `enabled` and `purposes` show what is on, `configured` shows whether this owner has a key, and `metrics.<purpose>.fallbackReasons` counts why calls fell back.
 2. Search the audit log for `decision.evaluated` rows. Each one carries the `outcome` and `fallbackReason` without any prompt text.
@@ -396,7 +398,99 @@ Nothing was saved or sent to the provider; the refusal is recorded in the audit 
 
 ---
 
-### 32. `agent_spawn` returns `NOT_SUPPORTED` for `continueFrom` or `runtime: "pi-durable"`
+### 32. Automation deliveries fail, or no run starts
+**Cause:** A [webhook automation](/dashboard/automations) delivery is refused before it reaches a rule, or it reaches the rules and none of them starts a run. The sender sees the response (for GitHub, in the webhook's **Recent Deliveries**); the Dashboard **Automations → Deliveries** view shows what happened next. Refused deliveries are not listed there.
+**Fix:**
+1. `404` or an nginx page: automations are off on the API (`AUTOMATIONS_ENABLED`), the provider segment of the URL is wrong (it must be `github`, `linear`, `jira`, or `custom`), or the server is missing the managed `/integrations/webhooks/` nginx route. A Cloudflare Access login page means Access is protecting the path; the operator must add an Access bypass for `/integrations/webhooks/` only.
+2. `401`: the connection id or provider in the URL is wrong, the connection is disabled or deleted, the secret does not match, or the timestamp is outside the allowed window. The response is the same for all of these on purpose. Then check:
+   - After **Rotate secret**, update the provider at once; old signatures are refused immediately.
+   - **Linear:** a webhook created on Linear's settings page signs with Linear's own secret and is always refused. Create it through the API with this connection's secret ([setup](/dashboard/automations#_2-register-the-webhook-with-the-provider)). Linear signs `webhookTimestamp` as the time the webhook was sent, and its documentation does not say whether a retry (after 1 minute, 1 hour, 6 hours) carries a fresh one, so a late retry can be refused as stale; use the Linear issue change itself again, or **Test event** on the rule.
+   - **Jira:** paste this connection's secret into the webhook's **Secret** field; a generated one never matches. Jira retries a failed delivery for up to about 30 minutes, and Cloud Harness accepts a Jira event up to 90 minutes after its timestamp, so retries are accepted once (the repeat of the same delivery is ignored). A delivery older than that, or from a host whose clock is far off, is refused.
+   - **Custom:** sign `<timestamp>.<raw body>` exactly as sent, prefix the hex digest with `v1=`, and send the current Unix time in seconds; a clock more than five minutes off is refused.
+3. `400`: a required provider header is missing, such as `Linear-Delivery`, or `X-CloudHarness-Delivery` or `X-CloudHarness-Timestamp` for a custom sender.
+4. `415`: the request is not `application/json`. For GitHub, set the webhook content type to `application/json`.
+5. `429`: too many deliveries in a minute. GitHub does not retry by itself; use **Redeliver** in GitHub after a minute.
+6. `503`: the runner is not answering, has automations off while the API has them on, or has no secret keyring. Ask the operator to check both services.
+7. `202` with `ignored`: the event is not a label or state change a rule can use (GitHub's `ping` is always ignored), or the body verified but could not be read (listed as quarantined; filter **Deliveries** by **Quarantined (dead letter)** to see the reason). A custom body must be exactly the documented envelope.
+8. `202` with `duplicate`: that delivery id, or the same signed content (for a custom sender, the same timestamp and body), was already received; nothing new runs. Give each custom event a new `X-CloudHarness-Delivery` and the current timestamp.
+9. Processed but no run: the delivery's outcome names the reason, such as `no_matching_rule`, `bot_sender`, `self_trigger`, `actor_not_allowed`, `coalesced` (a run for that resource is already active), `cooldown`, or `already_triggered` after a replay. Check that the rule is enabled and use **Test event** on it.
+10. A run ends `FAILED` or `EXPIRED`: its error code names the step. A private repository needs the [GitHub App](/dashboard/github) to have access to it.
+11. **Publish failed:** the answer is still on the run page; the operator's runner log has the code. `OUTBOUND_NOT_CONFIGURED` means the Linear or Jira connection has no outbound credential; `LINEAR_UNAUTHORIZED` or `JIRA_HTTP_401`/`JIRA_HTTP_403` means the credential was refused; `JIRA_ADDRESS_FORBIDDEN` means the Jira site resolved to a private address. On GitHub, comments need the App's issue write access on that repository.
+12. No check run on a GitHub pull request: the rule does not post back, or the [GitHub App](/dashboard/github) lacks the **Checks** write permission, so only the comment is posted. Grant it and accept the new permission on the installation; runs that already started stay comment-only.
+13. A [coding run](/dashboard/automations#coding-runs) ends `FAILED`: the run page's **Coding** section shows which action stopped it and why. `CODING_DISABLED` means `AGENT_CODING_ENABLED` is off. `CODING_UNSUPPORTED` means the rule is not a GitHub rule; coding runs are GitHub-only. `ACTION_DENIED:<reason>` or `ACTION_REQUIRES_APPROVAL:<reason>` means the execution policy refused a step; simulate it on [Agent Policies](/dashboard/agent-policies). `ACTION_DENIED:APPROVALS_DISABLED` means a step needed your approval while agent approvals are off. `APPROVAL_DENIED` means you denied the held step, `APPROVAL_EXPIRED` that nobody decided in time, and `APPROVALS_DISABLED` that approvals were turned off while the run waited. `APPROVAL_STALE` means the run's workspace was closed or recreated while it waited, or the change in the workspace no longer matched the change you approved; nothing was committed or published, so label the issue again. `APPROVAL_LEASE_UNKNOWN` or `CODING_DIFF_FAILED:<code>` means the run could not safely wait for you, so it stopped instead. `CODING_VERIFY_FAILED` means the verify command failed and nothing was committed (the diff is kept as an artifact). `EFFECT_UNKNOWN` means GitHub could not confirm a push or pull request: check the repository for the run's `agent/` branch before labelling again, because the run is not retried. `BRANCH_EXISTS` means the run's `agent/` branch already existed and was left alone: delete it and label again. `HEAD_MOVED` means something in the workspace committed by itself, so nothing was committed on top. `COMMIT_UNVERIFIED` means the commit to publish was not exactly the one Cloud Harness made, or could not be read: check the repository for Git settings, replace refs or grafts that change how its history reads. `PATHS_UNVERIFIABLE` means the changed files could not be listed completely before the commit or the push: split the change. `CODING_PUBLISH_FAILED` means GitHub refused a push or pull request for another reason, such as a ruleset, a hook or a missing permission. Pushing and opening pull requests need the GitHub App to have contents and pull request write access on that repository.
+14. **Delete** on a connection is refused long after its runs ended: a finished run is still trying to close its workspace. Cancel any run that is still active. A close that keeps failing stops being retried 25 hours after the run ended, when the runner's own cleanup owns the workspace, and the delete then succeeds; ask the operator to check the runner log for `automation_cleanup_released` and the close error.
+
+---
+
+### 33. Multi-repository workspace: `needs repositoryId`, `is read-only`, or a repository-limit `LIMIT_EXCEEDED`
+**Cause:** A workspace opened with `repositories` holds one checkout per alias under `repos/<alias>/`, and some tools need to know which one you mean.
+- `INVALID_INPUT: <tool> needs repositoryId in a multi-repository workspace` comes from a Git, worktree, `workspace_finalize`, `workspace_recover` `export`, `github_read`, `github_action`, `skills_run`, `hooks_run`, or `hooks_activate` call without a selector. These tools never guess, so a commit or push cannot land in the wrong repository and no skill or hook runs from a repository you did not name.
+- A hook activated in one checkout shows `active: false` in `hooks_list` for another checkout, even with an identical manifest: activations are bound to the repository they were made for. Activate it again with that repository's `repositoryId`. If `hooks_list` returns `unboundActivations`, those are workspace-wide activations recorded before activations were bound to one repository: they no longer run, so activate each hook again with a `repositoryId`, or clear them with `hooks_deactivate` without one (which clears every activation of the workspace).
+- `FORBIDDEN: ... does not match the approved run` on `skills_run` with `approvalGrantToken` can mean the retry named a different `repositoryId` than the request that minted the grant. A skill-run approval is bound to one repository.
+- `FORBIDDEN: repository <alias> is read-only in this workspace` means that repository was opened with `access: "read-only"`, which refuses pushes, pushing finalizes, recovery exports, and GitHub write actions for it.
+- `LIMIT_EXCEEDED: a workspace holds at most N repositories on this instance` means the `repositories` set is larger than the operator's `MAX_WORKSPACE_REPOSITORIES`.
+- `repository <alias>: ...` on `workspace_open` means that repository's clone failed. The whole open fails and no checkout is kept.
+- `repositoryId is unsupported in local mode` means you are on a local stdio server, which has one directory per workspace.
+
+**Fix:**
+1. Call `workspace_repos_list` and pass the `alias` or `repositoryId` it returns as `repositoryId`.
+2. To push to a read-only repository, remove it with `workspace_repo_remove` and add it again with `workspace_repo_add` and `access: "read-write"`, or open a new workspace that lists it as `read-write`. An entry's access does not change in place.
+3. Open fewer repositories, or ask the operator to raise `MAX_WORKSPACE_REPOSITORIES` (see [Environment Variables](/reference/environment-variables)).
+4. For a failed clone, fix that repository's URL, ref, or access, then open again with a new idempotency key.
+
+File and command tools without `repositoryId` work on the workspace root, so paths start with `repos/<alias>/`. `read-only` is not isolation: commands in the workspace can still change files in every checkout.
+
+### 34. Agent traces: `FEATURE_DISABLED`, `TRACE_EXPIRED`, `NOT_FOUND`, or a trace marked `unreconciled`
+**Cause:**
+- `FEATURE_DISABLED` (409) from any `agent_trace*` tool, or no **Traces** entry in the Dashboard sidebar, means the operator has not set `AGENT_TRACES_ENABLED=true` on the runner.
+- `TRACE_EXPIRED` (410) means retention or the per-principal quota removed the trace, or the trace a list cursor continued from.
+- `NOT_FOUND` means the trace does not exist or belongs to another identity; the two are reported the same way on purpose.
+- `unreconciled` means the model-call spans and the agent usage ledger disagree beyond the rounding tolerance. Its `reasons` name why, for example usage missing from a model call or `recorder_degraded` when a trace write failed during the run.
+
+**Fix:**
+1. Ask the operator to enable agent traces (see [Environment Variables](/reference/environment-variables)). Runs from before the flag was on have no trace.
+2. For `TRACE_EXPIRED` on a list, start the listing again without a cursor. To keep traces longer, ask the operator to raise `AGENT_TRACE_RETENTION_DAYS`.
+3. Copy `traceId` exactly from a list result under the same identity that ran the agent.
+4. Treat an `unreconciled` trace's totals as approximate; `agent_status` usage and the gateway settlement on the trace are the reference figures.
+
+### 35. Notifications: no Inbox entry, a channel stays pending, or failed
+**Cause:**
+- No **Inbox** entry in the Dashboard sidebar, or `FEATURE_DISABLED` from the inbox API, means the operator has not set `NOTIFICATIONS_ENABLED=true` on the runner.
+- An **MCP Events** delivery stays `pending` while its event waits in the webhook queue: the API's delivery worker is down or retrying the callback. It turns `stopped` when the subscription is revoked or lapses, and has no row at all when no `cloudharness.notification.created` subscription existed when the notification was written.
+- A **GitHub comment** delivery mirrors the automation's own comment: `pending` while the comment is retried, `failed` with `publish_failed` when it gave up. A rule that does not publish a comment has no GitHub row.
+- `stopped` with `preference_disabled` means you turned that channel off for that kind before it was delivered.
+
+**Fix:**
+1. Ask the operator to enable notifications (see [Environment Variables](/reference/environment-variables)). Runs from before the flag was on have no notification.
+2. For a stuck MCP Events delivery, check the subscription on `/dashboard/api/v1/event-subscriptions` and the API delivery worker; the notification follows the event once it is delivered.
+3. For a GitHub comment failure, open the automation run page and follow [troubleshooting 32](/troubleshooting#_32-github-automation-deliveries-fail-or-no-run-starts).
+4. Turn the channel back on under **Delivery preferences**; a stopped delivery is not resent, but later notifications are.
+
+---
+
+### 36. `workspace_repo_add` or `workspace_repo_remove` is refused
+**Cause:** Adding and removing checkouts is guarded so it never overwrites or discards your work.
+- `INVALID_INPUT: ... applies only to a multi-repository workspace` means the workspace was opened with one `repositoryUrl`. Its checkout stays at the root, so it cannot gain siblings.
+- `INVALID_INPUT: duplicate repository alias` or `duplicate repository URL`, or `LIMIT_EXCEEDED: a workspace holds at most N repositories`, are the same rules `workspace_open` applies.
+- `CONFLICT: repos/<alias> already exists in the workspace tree` means something is already at that path. The harness leaves it alone.
+- `repository <alias>: ...` means the clone failed. Only the new checkout was removed, and nothing was registered, so you can retry with the same idempotency key.
+- `CONFLICT: repository <alias> has work that removing it would lose: ...` lists uncommitted or untracked paths, stashes, linked worktrees, or commits on no remote.
+- `CONFLICT: repository <alias> is in use by ...` names the tasks, shells, sessions, terminals, or operations running inside the checkout, or says an agent is running in the workspace. It is retryable.
+- `CONFLICT: a privileged command or Git transfer is writing to the workspace tree` or `another container is using the workspace tree` means a helper that can write to the checkouts is running. Each change pauses the executor and refuses to run beside such a helper. It is retryable. `UNAVAILABLE: executor could not be paused` means the executor could not be frozen, so nothing was changed.
+- A result with `executorResumed: false` (and a message saying the executor could not be resumed) means the add or remove was committed and audited, but the executor stayed paused afterwards. Commands, shells, and file tools fail until it is resumed. Replaying the same idempotency key returns the committed result.
+- `INVALID_INPUT: the last repository of a workspace cannot be removed` means only one checkout is left.
+- `CONFLICT: Idempotency key reused with different repository change parameters` means the key was already used for another change.
+- `EXPIRED` means the workspace was closed, expired, or recovered during the change. Nothing was registered or removed.
+
+**Fix:**
+1. Pick a free alias, check `workspace_repos_list`, or move the existing `repos/<alias>` directory away.
+2. Before removing, commit and push the work (or delete what you do not need), remove linked worktrees with `worktrees_remove`, and drop stashes.
+3. Wait for the named work to finish, or cancel it with `tasks_cancel`, `shell_close`, `sessions_close`, or `agent_cancel`, then retry.
+4. To end the last checkout, close the workspace with `workspace_close`.
+5. Use a new idempotency key for each distinct change.
+6. After `executorResumed: false`, call `workspace_recover` with `mode: "resume"`; it resumes the paused executor (a runner restart does too). A `dependency-access` workspace, or one whose executor cannot be resumed, gets a rebuilt executor from the retained checkouts, so running processes end. A recover sent while a repository change or Git transfer still holds the pause, or while another recover of the same workspace is running, returns a retryable `CONFLICT`; retry it shortly.
+
+### 37. `agent_spawn` returns `NOT_SUPPORTED` for `continueFrom` or `runtime: "pi-durable"`
 **Cause:** Continuing an agent and the durable engine are off by default. `continueFrom needs agent session persistence, which is off on this instance` means the operator has not set `AGENT_SESSION_PERSISTENCE_ENABLED` (or, for a durable predecessor, `AGENT_DURABLE_RUNTIME_ENABLED`). `the pi-durable agent runtime is off on this instance` means `AGENT_DURABLE_RUNTIME_ENABLED` is off. Nothing was created.
 
 **Fix:**
@@ -406,7 +500,7 @@ Nothing was saved or sent to the provider; the refusal is recorded in the audit 
 
 ---
 
-### 33. A durable agent ends `LIMIT_EXCEEDED` with `durable agent session exceeded its size limit or a session byte budget`
+### 38. A durable agent ends `LIMIT_EXCEEDED` with `durable agent session exceeded its size limit or a session byte budget`
 **Cause:** A durable agent and every agent that continues it share one session store. It grew past `AGENT_DURABLE_MAX_LINEAGE_BYTES`, or the instance's stored sessions reached one of the `AGENT_*_SESSION_BYTES` budgets, which durable session stores count toward like persisted conversations. The runner ended the run and refuses further writes to that store. If the store is still over `AGENT_DURABLE_MAX_LINEAGE_BYTES` when the run ends (measured after closing, against the cap configured then), `agent_status` reports `session.continuable: false` and `continueFrom` is refused with `CONFLICT`. Past a session byte budget the agent stays continuable, but a continuation hits the same limit until the budget frees up.
 
 **Fix:**
@@ -417,7 +511,7 @@ Nothing was saved or sent to the provider; the refusal is recorded in the audit 
 
 ---
 
-### 34. An agent reports `EFFECT_UNKNOWN` for a write, delete, or move
+### 39. An agent reports `EFFECT_UNKNOWN` for a write, delete, or move
 **Cause:** The earlier agent was stopped (cancelled, killed, or interrupted by a runner restart) while that change was in flight, and the runner could not tell from the workspace whether it landed. It did not run the change again: a durable agent (`runtime: "pi-durable"`) reruns the interrupted call under its original request ID, and the runner answers it without running the change. A cancelled durable agent is the exception: its unfinished calls are aborted, not rerun, so a continued agent may issue the change again; check the workspace first. An interrupted agent is never reported as `SUCCEEDED`. A running agent gets the same answer when the runner's request to carry out a change fails partway (for example, the runner is stopping), because the change may have landed before the failure; a failed read stays a plain failure. `EFFECT_NOT_APPLIED` instead means the write provably did not land.
 
 **Fix:**
@@ -426,11 +520,39 @@ Nothing was saved or sent to the provider; the refusal is recorded in the audit 
 
 ---
 
-### 35. `agent_result` returns `NOT_SUPPORTED`, or reports `UNVERIFIED` or `UNKNOWN_EFFECTS`
+### 40. `workspace_repos_finalize` returns `status: "partial"` or `"failed"`
+**Cause:** At least one repository step failed. The call is not atomic: repositories finalized before the failure keep their commits, pushes, and pull requests, and nothing is rolled back. Without `continueOnFailure`, the steps after the failure are `SKIPPED` and were not attempted. A step's pull request is `SKIPPED` when its push did not succeed. `CONFLICT: Idempotency key reused with different workspace_repos_finalize parameters` means the same key was sent with a different repository list, message, option, or order. `FORBIDDEN` before anything ran means a step pushes to a `read-only` repository.
+
+**Fix:**
+1. Read `data.repositories`: each entry's `finalize.error` or `pullRequest.error` names the cause, using the same codes as `workspace_finalize` and `github_action`.
+2. Fix the cause (for example, pull and rebase a rejected branch, or grant the GitHub App access), then call again with the same idempotency key and the same input. Steps that already succeeded are returned as recorded and are not committed or pushed again.
+3. To change the plan, use a new idempotency key; repositories already pushed then report a clean tree and push nothing new, and an open pull request whose head is exactly that pushed commit is adopted instead of failing as a duplicate.
+4. If the call returned `TIMEOUT` or was cancelled, nothing recorded was lost: steps that had not started are `SKIPPED`. Replay the same key and input to continue. `CONFLICT` with "in progress" means another coordinated finalize or a `workspace_repo_add`/`workspace_repo_remove` is still running for this workspace; retry after it ends.
+
+---
+
+### 41. `git_merge` or `git_rebase` fails with `Committer identity unknown`
+**Cause:** Git found no usable author or committer identity for an operation that creates a commit. The harness passes the resolved identity (explicit call arguments, then the workspace identity, then the owner default, then `Cloud Harness Agent`) to `git_commit`, `git_merge`, `git_rebase`, `git_pull`, and `workspace_finalize`. When nothing is configured, a merge or rebase keeps an identity the checkout's own Git config provides, and uses `Cloud Harness Agent` only when there is none. The identity is supplied per command, so `git config user.name` inside the workspace stays empty by design; a raw `git merge` or `git commit` run through `exec_run` or `bash` does not receive it.
+
+**Fix:**
+1. Check what the workspace will record with `git_identity_status` and its `workspaceId`; `source` says whether the identity comes from the workspace, the owner, or the default.
+2. If the error still appears, set an identity with `git_identity_set` (add `workspaceId` to scope it to one workspace) and retry the merge or `git_rebase` with `action: "continue"`. A real source conflict is reported without the `git_identity_set` hint.
+
+---
+
+### 42. MCP calls return HTTP `429` `rate_limited` again and again
+**Cause:** Each authenticated client has a per-minute request budget and a cap on requests in flight at once, and requests that have not authenticated yet share one instance-wide budget of the same kind. The JSON body names which one was hit in `scope` (`requests_per_minute` or `concurrent_requests`), and `Retry-After` (seconds) and `retryAfterMs` say how long until it frees: the rest of the current minute for the request budget, about one second for the in-flight cap. A request sent before then is refused again.
+
+**Fix:**
+1. Wait at least `Retry-After` before the next call instead of retrying in a tight loop.
+2. Batch reads (for example `files_write_batch`, or one `github_read` list with a larger `limit`) and avoid running many tool calls in parallel from one client.
+3. If it persists while the client is idle, look for a stuck or duplicated client using the same credential, or for a flood of unauthenticated requests against the shared budget.
+
+### 43. `agent_result` returns `NOT_SUPPORTED`, or reports `UNVERIFIED` or `UNKNOWN_EFFECTS`
 **Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
 
 **Fix:**
 1. Without the flag, read the agent with `agent_status`, or ask the operator to set `AGENT_AUTONOMY_ENABLED=true` and restart the runner; see [Environment Variables](/reference/environment-variables).
 2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it.
 3. `RAISE_BUDGET` appears only when the agent's own budget ended the run; for provider throttling or a per-request bound the next action is `INSPECT_LOGS`.
-4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 34.
+4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 39.

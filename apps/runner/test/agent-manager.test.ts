@@ -153,6 +153,7 @@ class FakeLauncher implements AgentLauncher {
   readonly inputs: PassThrough[] = [];
   readonly outputs: PassThrough[] = [];
   failCleanup = false;
+  cleanupError = 'injected cleanup failure';
   reconciled = false;
 
   async reconcile(): Promise<void> { this.reconciled = true; }
@@ -168,7 +169,7 @@ class FakeLauncher implements AgentLauncher {
   }
   async cleanup(spec: Pick<AgentLaunchSpec, 'containerName' | 'networkName'>): Promise<void> {
     this.cleanups.push(spec);
-    if (this.failCleanup) throw new Error('injected cleanup failure');
+    if (this.failCleanup) throw new Error(this.cleanupError);
   }
   async inspect(): Promise<{ container: boolean; network: boolean }> {
     return { container: false, network: false };
@@ -404,6 +405,61 @@ describe('AgentManager', () => {
     await expect(manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId })).rejects.toThrow('injected cleanup failure');
     expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('CANCELLING');
     expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toMatchObject({ attempts: 1 });
+    store.close();
+  });
+
+  it('keeps backing off cleanup retries once the retry limit is reached', async () => {
+    let now = Date.now();
+    const config = RunnerAgentsConfigSchema.parse({
+      ...agentsConfig,
+      limits: { ...agentsConfig.limits, cleanupRetryLimit: 2, cleanupRetryMaxDelayMs: 60_000 }
+    });
+    const { manager, record, launcher, repository, store } = setup('network-none', config, () => now);
+    const reap = () => (manager as unknown as { reap(): Promise<void> }).reap();
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    launcher.failCleanup = true;
+    await expect(manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId })).rejects.toThrow('injected cleanup failure');
+    expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toMatchObject({ attempts: 1, nextAttemptAt: now + 1_000 });
+
+    now += 1_000;
+    await reap();
+    expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toMatchObject({ attempts: 2, nextAttemptAt: now + 2_000 });
+
+    for (let pass = 0; pass < 3; pass += 1) {
+      now += 60_000;
+      const cleanups = launcher.cleanups.length;
+      await reap();
+      expect(launcher.cleanups).toHaveLength(cleanups + 1);
+      expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toMatchObject({
+        attempts: 2, nextAttemptAt: now + 60_000, lastError: expect.stringContaining('injected cleanup failure')
+      });
+      // A pass before the row is due again must not retry cleanup.
+      now += 1_000;
+      await reap();
+      expect(launcher.cleanups).toHaveLength(cleanups + 1);
+      now -= 1_000;
+    }
+    expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('CANCELLING');
+
+    launcher.failCleanup = false;
+    now += 60_000;
+    await reap();
+    expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('CANCELLED');
+    expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toBeUndefined();
+    store.close();
+  });
+
+  it('records a multibyte cleanup error within the retry error byte bound', async () => {
+    const { manager, record, launcher, repository, store } = setup();
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    launcher.failCleanup = true;
+    launcher.cleanupError = `cleanup failed at ${'é'.repeat(1_500)}`;
+    await expect(manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId })).rejects.toThrow('cleanup failed at');
+    const retry = repository.cleanupRetry(record.ownerId, record.id, agentId, 1);
+    expect(retry).toMatchObject({ attempts: 1, lastError: expect.stringContaining('cleanup failed at é') });
+    expect(Buffer.byteLength(retry!.lastError, 'utf8')).toBeLessThanOrEqual(2_000);
     store.close();
   });
 
@@ -997,6 +1053,44 @@ describe('agent repository guidance bootstrap', () => {
     expect(agent.status).toBe('RUNNING');
     expect(repository.readLogs(record.ownerId, record.id, agentId, agent.generation, '0', 1_024).events
       .every((event) => Buffer.byteLength(event.content) <= 256)).toBe(true);
+    await manager.stop();
+  });
+
+  it('asks for the selected repository\'s guidance and records that repository in the report', async () => {
+    const snapshot = buildRepositoryGuidanceSnapshot({ items: [], warnings: [], truncated: false });
+    const requests: Array<Record<string, unknown>> = [];
+    const { manager, record, repository, launcher } = guidedSetup(async (request) => {
+      requests.push(request);
+      return { snapshot, reused: false };
+    });
+    const repositoryId = `repo_${'w'.repeat(24)}`;
+    const selected = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { repositoryId }));
+    const selectedId = (selected.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(launcher.inputs).toHaveLength(1));
+    expect(requests[0]).toMatchObject({ workspaceId: record.id, repositoryId });
+    const agent = repository.findAgent(record.ownerId, record.id, selectedId)!;
+    const report = JSON.parse(repository.readLogs(record.ownerId, record.id, selectedId, agent.generation, '0', 262_144).events
+      .find((event) => event.type === 'repository_context')!.content) as Record<string, unknown>;
+    expect(report.repositoryId).toBe(repositoryId);
+
+    // Without a selector the callback is asked for the default (primary) repository.
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { idempotencyKey: 'spawn-key-2' }));
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1]).not.toHaveProperty('repositoryId');
+    await manager.stop();
+  });
+
+  it('records the repository that answered when the spawn named none', async () => {
+    const snapshot = buildRepositoryGuidanceSnapshot({ items: [], warnings: [], truncated: false });
+    const primaryId = `repo_${'p'.repeat(24)}`;
+    const { manager, record, repository, launcher } = guidedSetup(async () => ({ snapshot, reused: false, repositoryId: primaryId }));
+    const spawned = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = (spawned.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(launcher.inputs).toHaveLength(1));
+    const agent = repository.findAgent(record.ownerId, record.id, agentId)!;
+    const report = JSON.parse(repository.readLogs(record.ownerId, record.id, agentId, agent.generation, '0', 262_144).events
+      .find((event) => event.type === 'repository_context')!.content) as Record<string, unknown>;
+    expect(report.repositoryId).toBe(primaryId);
     await manager.stop();
   });
 

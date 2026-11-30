@@ -71,7 +71,7 @@ export function renderWorkspaceIndex(workspaces, query) {
   const filtered = workspaces.filter((workspace) => {
     const term = query.q.toLowerCase();
     if (query.status && workspace.status !== query.status) return false;
-    if (term && !`${workspace.repositoryUrl} ${workspace.workspaceId}`.toLowerCase().includes(term)) return false;
+    if (term && !`${workspace.repositoryUrl} ${workspace.workspaceId} ${repositoryAliases(workspace)}`.toLowerCase().includes(term)) return false;
     // The Overview's "Expiring soon" tile links here with a minute budget, so the view
     // shows exactly the leases that budget names instead of the whole list.
     if (Number.isFinite(expiringMinutes) && expiringMinutes > 0) {
@@ -82,8 +82,8 @@ export function renderWorkspaceIndex(workspaces, query) {
   });
   if (!workspaces.length) return '<h2 id="workspace-list-heading">Workspace list</h2><div class="empty"><h3>No workspaces yet.</h3><p>Open one from an MCP client and it will appear here.</p></div>';
   if (!filtered.length) return '<h2 id="workspace-list-heading">Workspace list</h2><div class="empty"><h3>No workspaces match these filters.</h3><button id="clear-filters" type="button">Clear filters</button></div>';
-  const rows = filtered.map((workspace) => `<tr><th scope="row"><a href="/dashboard/workspaces/${encodeURIComponent(workspace.workspaceId)}">${escape(repositoryName(workspace.repositoryUrl))}</a><small class="mono">${escape(workspace.workspaceId)}</small></th><td><span class="status ${escape(workspace.status.toLowerCase())}">${statusLabel(workspace.status)}</span></td><td>${time(workspace.lastActivityAt)}</td><td>${time(workspace.expiresAt)}</td><td>${networkLabel(workspace.networkProfile)}</td></tr>`).join('');
-  const cards = filtered.map((workspace) => `<li><h3><a href="/dashboard/workspaces/${encodeURIComponent(workspace.workspaceId)}">${escape(repositoryName(workspace.repositoryUrl))}</a></h3><dl><dt>State</dt><dd>${statusLabel(workspace.status)}</dd><dt>Last activity</dt><dd>${time(workspace.lastActivityAt)}</dd><dt>Expires</dt><dd>${time(workspace.expiresAt)}</dd></dl></li>`).join('');
+  const rows = filtered.map((workspace) => `<tr><th scope="row"><a href="/dashboard/workspaces/${encodeURIComponent(workspace.workspaceId)}">${escape(repositoryName(workspace.repositoryUrl))}</a>${renderRepositoryCount(workspace)}<small class="mono">${escape(workspace.workspaceId)}</small></th><td><span class="status ${escape(workspace.status.toLowerCase())}">${statusLabel(workspace.status)}</span></td><td>${time(workspace.lastActivityAt)}</td><td>${time(workspace.expiresAt)}</td><td>${networkLabel(workspace.networkProfile)}</td></tr>`).join('');
+  const cards = filtered.map((workspace) => `<li><h3><a href="/dashboard/workspaces/${encodeURIComponent(workspace.workspaceId)}">${escape(repositoryName(workspace.repositoryUrl))}</a>${renderRepositoryCount(workspace)}</h3><dl><dt>State</dt><dd>${statusLabel(workspace.status)}</dd><dt>Last activity</dt><dd>${time(workspace.lastActivityAt)}</dd><dt>Expires</dt><dd>${time(workspace.expiresAt)}</dd></dl></li>`).join('');
   return `<h2 id="workspace-list-heading">Workspace list</h2><div class="desktop-table"><table><caption>${filtered.length} workspaces</caption><thead><tr><th>Repository</th><th>State</th><th>Last activity</th><th>Expires</th><th>Network</th></tr></thead><tbody>${rows}</tbody></table></div><ul class="mobile-list">${cards}</ul>`;
 }
 
@@ -185,11 +185,77 @@ export function renderWorkspaceCockpitHeader(workspace, options = {}) {
   const actions = canOpen
     ? '<div class="cockpit-actions"><a class="secondary button" href="/dashboard/workspaces">Open new workspace</a></div>'
     : `<div class="cockpit-actions">${primaryActions}${secondaryActions ? `<details class="row-edit"><summary>More actions</summary>${secondaryActions}</details>` : ''}</div>`;
-  return `<div class="cockpit-header"><div class="record-heading"><div><h2 id="workspace-detail-title">${escape(repositoryName(workspace.repositoryUrl))}</h2><p>${renderCopyChip({ value: workspace.workspaceId, label: 'Workspace ID' })}</p></div><span class="status ${escape(String(workspace.status ?? '').toLowerCase())}">${escape(statusLabel(workspace.status))}</span></div><dl class="facts"><dt>Ref</dt><dd>${escape(workspace.ref ?? 'Default branch')}</dd><dt>Network</dt><dd>${escape(networkLabel(workspace.networkProfile))}</dd><dt>Lease</dt><dd class="lease-${escape(lease.state)}">${escape(lease.label)}</dd><dt>Attention</dt><dd>${attention.length ? `${escape(attention.length)} item(s) need action` : 'Nothing needs attention'}</dd></dl>${actions}</div>`;
+  return `<div class="cockpit-header"><div class="record-heading"><div><h2 id="workspace-detail-title">${escape(repositoryName(workspace.repositoryUrl))}</h2><p>${renderCopyChip({ value: workspace.workspaceId, label: 'Workspace ID' })}</p></div><span class="status ${escape(String(workspace.status ?? '').toLowerCase())}">${escape(statusLabel(workspace.status))}</span></div><dl class="facts"><dt>Ref</dt><dd>${escape(workspace.ref ?? 'Default branch')}</dd>${renderRepositoryFacts(workspace)}<dt>Network</dt><dd>${escape(networkLabel(workspace.networkProfile))}</dd><dt>Lease</dt><dd class="lease-${escape(lease.state)}">${escape(lease.label)}</dd><dt>Attention</dt><dd>${attention.length ? `${escape(attention.length)} item(s) need action` : 'Nothing needs attention'}</dd></dl>${actions}</div>`;
 }
 
-export function renderWorkspaceTabs(workspaceId, current) {
-  return `<nav class="cockpit-tabs" aria-label="Workspace sections">${WORKSPACE_TABS.map((tab) => `<a href="/dashboard/workspaces/${encodeURIComponent(workspaceId)}/${tab.id}" ${tab.id === current ? 'aria-current="page"' : ''}>${escape(tab.label)}</a>`).join('')}</nav>`;
+/** The cockpit tabs a multi-repository workspace scopes to one checkout. */
+export const REPOSITORY_SCOPED_TABS = new Set(['terminal', 'files', 'git']);
+
+/** A cockpit tab link; a selected repository rides along to the other repository-scoped tabs. */
+export function workspaceTabHref(workspaceId, tab, repository = '') {
+  const scoped = repository && REPOSITORY_SCOPED_TABS.has(tab) ? `?repository=${encodeURIComponent(repository)}` : '';
+  return `/dashboard/workspaces/${encodeURIComponent(workspaceId)}/${tab}${scoped}`;
+}
+
+export function renderWorkspaceTabs(workspaceId, current, repository = '') {
+  return `<nav class="cockpit-tabs" aria-label="Workspace sections">${WORKSPACE_TABS.map((tab) => `<a href="${escape(workspaceTabHref(workspaceId, tab.id, repository))}" ${tab.id === current ? 'aria-current="page"' : ''}>${escape(tab.label)}</a>`).join('')}</nav>`;
+}
+
+/** The checkout a selector value names, by alias or stable `repo_` id; anything else names none. */
+export function selectedRepository(repositories = [], value = '') {
+  if (!value) return undefined;
+  return repositories.find((entry) => entry.alias === value || entry.repositoryId === value);
+}
+
+/**
+ * The repository scope control of a multi-repository workspace. Files and Terminal may stay at the
+ * workspace root; Git has no root state, so it offers only the checkouts and starts unselected rather
+ * than defaulting to the primary repository. Applying the choice is an explicit submit, never a change
+ * event, so moving through the options with the keyboard does not navigate.
+ */
+export function renderRepositorySelector({ repositories = [], selected = '', allowRoot = true } = {}) {
+  const current = selectedRepository(repositories, selected)?.alias ?? '';
+  const first = allowRoot
+    ? `<option value=""${current ? '' : ' selected'}>Workspace root</option>`
+    : `<option value="" disabled${current ? '' : ' selected'}>Choose a repository</option>`;
+  const options = repositories.map((entry) => `<option value="${escape(entry.alias)}"${entry.alias === current ? ' selected' : ''}>${escape(entry.alias)} · ${escape(repositoryName(entry.repositoryUrl))}${entry.access === 'read-only' ? ' (read-only)' : ''}</option>`).join('');
+  return `<form id="repository-scope-form" class="repository-scope" aria-label="Repository scope"><label for="repository-scope-select">Repository</label><select id="repository-scope-select" name="repository"${allowRoot ? '' : ' required'}>${first}${options}</select><button type="submit">Show repository</button></form>`;
+}
+
+/** The Git tab of a multi-repository workspace before a repository is chosen. */
+export function renderRepositoryRequired(repositories = []) {
+  return `<section class="panel" aria-labelledby="repository-required-heading"><h2 id="repository-required-heading">Choose a repository</h2><p class="page-note">This workspace holds ${escape(repositories.length)} repositories, each with its own branch, history and worktrees. Choose one above to read its Git state or to run a Git operation on it.</p></section>`;
+}
+
+const repositoryChanges = (entry, statusAvailable) => {
+  if (!statusAvailable) return 'Not reported';
+  if (entry.statusError === true) return 'Status unavailable';
+  if (entry.dirty === true) return `Uncommitted changes (${Number(entry.changedFiles) || 0} file(s))`;
+  return 'Clean';
+};
+const repositoryUnpushed = (entry, statusAvailable) => {
+  if (!statusAvailable || entry.statusError === true) return 'Not reported';
+  if (!entry.upstream) return 'No upstream branch';
+  const ahead = Number(entry.ahead) || 0;
+  const behind = Number(entry.behind) || 0;
+  const pushed = ahead > 0 ? `${ahead} unpushed commit(s)` : 'Nothing unpushed';
+  return behind > 0 ? `${pushed} · ${behind} behind` : pushed;
+};
+const repositoryBranch = (entry, statusAvailable) => (!statusAvailable || entry.statusError === true ? 'Not reported' : String(entry.branch ?? 'Not reported'));
+
+/**
+ * The repository explorer on the Summary tab of a multi-repository workspace: each checkout's branch,
+ * uncommitted state and unpushed commits as text, with links that open Files, Git or Terminal scoped
+ * to it. Without a status read every posture cell says "Not reported" instead of looking clean.
+ */
+export function renderRepositoryExplorer({ workspaceId = '', repositories = [], statusAvailable = false } = {}) {
+  const links = (entry) => `<div class="row-actions">${['files', 'git', 'terminal'].map((tab) => `<a class="secondary button" href="${escape(workspaceTabHref(workspaceId, tab, entry.alias))}">${escape(WORKSPACE_TABS.find((item) => item.id === tab)?.label ?? tab)}<span class="sr-only"> for ${escape(entry.alias)}</span></a>`).join('')}</div>`;
+  const badges = (entry) => `${entry.access === 'read-only' ? ' <span class="tag-badge">Read-only</span>' : ''}${entry.primary ? ' <span class="tag-badge">Primary</span>' : ''}`;
+  const upstream = (entry) => (statusAvailable && entry.upstream ? `<small class="mono">${escape(entry.upstream)}</small>` : '');
+  const rows = repositories.map((entry) => `<tr><th scope="row">${escape(entry.alias)}${badges(entry)}<small class="mono wrap">${escape(entry.path)} · ${escape(repositoryName(entry.repositoryUrl))}</small></th><td>${escape(repositoryBranch(entry, statusAvailable))}${upstream(entry)}</td><td>${escape(repositoryChanges(entry, statusAvailable))}</td><td>${escape(repositoryUnpushed(entry, statusAvailable))}</td><td>${links(entry)}</td></tr>`).join('');
+  const cards = repositories.map((entry) => `<li><h3>${escape(entry.alias)}${badges(entry)}</h3><p class="mono wrap">${escape(entry.path)} · ${escape(repositoryName(entry.repositoryUrl))}</p><dl><dt>Branch</dt><dd>${escape(repositoryBranch(entry, statusAvailable))}</dd><dt>Changes</dt><dd>${escape(repositoryChanges(entry, statusAvailable))}</dd><dt>Unpushed</dt><dd>${escape(repositoryUnpushed(entry, statusAvailable))}</dd></dl>${links(entry)}</li>`).join('');
+  const note = statusAvailable ? '' : '<p class="page-note">Repository status is read only while the workspace is active; it could not be read now.</p>';
+  return `<section class="panel repository-explorer" aria-labelledby="repository-explorer-heading"><h2 id="repository-explorer-heading">Repositories</h2>${note}<div class="desktop-table"><table><caption>${escape(repositories.length)} repositories</caption><thead><tr><th scope="col">Repository</th><th scope="col">Branch</th><th scope="col">Changes</th><th scope="col">Unpushed</th><th scope="col">Open</th></tr></thead><tbody>${rows}</tbody></table></div><ul class="mobile-list">${cards}</ul></section>`;
 }
 
 export function renderWorkspaceAttentionPanel(workspace, options = {}) {
@@ -229,13 +295,18 @@ export function renderWorkspaceActivity({ events = [], workspaceId = '' } = {}) 
   return `<section class="panel" aria-labelledby="workspace-activity-heading"><h2 id="workspace-activity-heading">Activity</h2><p class="page-note">Live runtime rows and retained audit rows recorded against <span class="mono">${escape(workspaceId)}</span>. The cross-workspace view is the Activity Center.</p><ul class="activity-list">${rows}</ul></section>`;
 }
 
-/** The finalize dialog: a commit message, plus the push decision. */
-export function renderFinalizeDialog() {
+/**
+ * The finalize dialog: a commit message, plus the push decision. A multi-repository
+ * workspace finalizes one checkout, so the dialog asks which one instead of guessing.
+ */
+export function renderFinalizeDialog(workspace = {}, selected = '') {
+  const entries = workspaceRepositories(workspace);
+  const repository = entries.length < 2 ? '' : `<label for="finalize-repository">Repository</label><select id="finalize-repository" name="repositoryId" required>${selected ? '' : '<option value="" selected disabled>Choose a repository</option>'}${entries.map((entry) => `<option value="${escape(entry.alias)}"${entry.alias === selected ? ' selected' : ''}>${escape(entry.alias)}</option>`).join('')}</select>`;
   return renderFormDialog({
     id: 'finalize-workspace-dialog', title: 'Finalize workspace',
     description: 'Stages the changes, runs the preflights, commits with the workspace identity, and pushes when you ask it to.',
     formId: 'finalize-workspace-form', submitId: 'finalize-workspace-submit', submitLabel: 'Finalize workspace',
-    body: '<label for="finalize-commit-message">Commit message</label><input id="finalize-commit-message" name="commitMessage" required maxlength="10000"><label class="checkbox-label"><input name="push" type="checkbox" checked><span>Push to the remote after committing</span></label>'
+    body: repository + '<label for="finalize-commit-message">Commit message</label><input id="finalize-commit-message" name="commitMessage" required maxlength="10000"><label class="checkbox-label"><input name="push" type="checkbox" checked><span>Push to the remote after committing</span></label>'
   });
 }
 
@@ -334,7 +405,7 @@ export function renderAgentsIndex({ agents = [], filters = {}, now = Date.now() 
   const attentionOptions = [['', 'Any attention state'], ['needs-attention', 'Needs attention'], ['clear', 'Clear']].map(([value, label]) => `<option value="${value}"${(filters.attention ?? '') === value ? ' selected' : ''}>${label}</option>`).join('');
   const filterRow = '<form id="agent-filters" class="resource-filters" role="search" aria-label="Filter agents">'
     + `<label for="agent-status-filter">Status</label><select id="agent-status-filter" name="status">${statusOptions}</select>`
-    + (filters.workspaceId ? `<input type="hidden" name="workspaceId" value="${escape(filters.workspaceId)}">` : `<label for="agent-workspace-filter">Workspace</label><input id="agent-workspace-filter" name="workspaceId" value="${escape(filters.workspaceId ?? '')}" placeholder="ws_…" pattern="ws_[A-Za-z0-9_-]{20,80}">`)
+    + (filters.workspaceId ? `<input type="hidden" name="workspaceId" value="${escape(filters.workspaceId)}">` : `<label for="agent-workspace-filter">Workspace</label><input id="agent-workspace-filter" name="workspaceId" value="${escape(filters.workspaceId ?? '')}" placeholder="ws_…" pattern="ws_[A-Za-z0-9_\\-]{20,80}">`)
     + `<label for="agent-profile-filter">Profile</label><input id="agent-profile-filter" name="profileId" value="${escape(filters.profileId ?? '')}" placeholder="coding-fast">`
     + `<label for="agent-parent-filter">Parent agent</label><input id="agent-parent-filter" name="parentAgentId" value="${escape(filters.parentAgentId ?? '')}" placeholder="agent_…">`
     + `<label for="agent-attention-filter">Attention</label><select id="agent-attention-filter" name="attention">${attentionOptions}</select>`
@@ -360,7 +431,9 @@ export function renderAgentDetail({ agent, logs = [] } = {}) {
   const usagePanel = `<section class="panel" aria-labelledby="agent-usage-heading"><h2 id="agent-usage-heading">Usage</h2><dl class="facts"><dt>Input tokens</dt><dd>${escape(countOf(usage.inputTokens))} of ${escape(countOf(budget.maxInputTokens))} (${escape(percentOf(usage.inputTokens, budget.maxInputTokens))})</dd><dt>Output tokens</dt><dd>${escape(countOf(usage.outputTokens))} of ${escape(countOf(budget.maxOutputTokens))} (${escape(percentOf(usage.outputTokens, budget.maxOutputTokens))})</dd><dt>Cost</dt><dd>${escape(costOf(usage.costMicros))} of ${escape(costOf(budget.maxCostMicros))} (${escape(percentOf(usage.costMicros, budget.maxCostMicros))})</dd><dt>Output bytes</dt><dd>${escape(countOf(usage.outputBytes))} of ${escape(countOf(budget.maxOutputBytes))}</dd><dt>Tool time</dt><dd>${escape(countOf(usage.toolTimeMs))} ms</dd><dt>Wall time</dt><dd>${escape(countOf(usage.wallTimeMs))} ms</dd><dt>Events</dt><dd>${escape(countOf(usage.eventCount))}</dd></dl><p class="page-note">Usage is the runner's reported counters; a limit that was never configured reads as “Not reported”.</p></section>`;
   const logsPanel = `<section class="panel" aria-labelledby="agent-logs-heading"><h2 id="agent-logs-heading">Logs</h2><p class="page-note">Bounded and redacted: large events are truncated before they reach this page.</p><ul class="agent-log-list">${logRows}</ul></section>`;
   const messagesPanel = `<section class="panel" aria-labelledby="agent-messages-heading"><h2 id="agent-messages-heading">Messages</h2><form id="agent-message-form" class="stack-form"><label for="agent-message-mode">Delivery</label><select id="agent-message-mode" name="mode"><option value="steer" selected>Steer the running agent</option><option value="followUp">Queue a follow-up</option></select><label for="agent-message-text">Message</label><textarea id="agent-message-text" name="message" rows="3" required maxlength="65536"></textarea><div class="form-row-actions"><button type="submit" class="accent-btn">Send message</button><button id="cancel-agent" class="danger" type="button">Cancel agent</button></div><p class="form-status" aria-live="polite"></p></form></section>`;
-  return `${overview}${usagePanel}${logsPanel}${messagesPanel}`;
+  // Filled by the trace views once they answer; it stays hidden when traces are turned off.
+  const tracesPanel = '<section class="panel" id="agent-traces" aria-labelledby="agent-traces-heading" hidden><h2 id="agent-traces-heading">Traces</h2><p class="empty-note">Loading traces…</p></section>';
+  return `${overview}${usagePanel}${tracesPanel}${logsPanel}${messagesPanel}`;
 }
 
 const TASK_STATUS_LABELS = {
@@ -536,7 +609,7 @@ const terminalSize = (terminal) => (Number.isInteger(terminal?.cols) && Number.i
 export function renderTerminalPanel({ workspaceId = '', terminals = [], now = Date.now(), idPrefix = '' } = {}) {
   const running = terminals.filter((terminal) => terminal?.status === 'running');
   const offers = running.length
-    ? `<div id="terminal-reattach" class="terminal-reattach"><h3 id="terminal-reattach-heading">Running terminals</h3><p class="page-note">These shells are still running in this workspace. Re-attach to continue one; recent output is replayed.</p><ul class="record-list" aria-labelledby="terminal-reattach-heading">${running.map((terminal) => `<li><span><span class="mono">${escape(terminal.terminalId)}</span> <small>${escape(terminalSize(terminal))} · started ${escape(terminalAge(terminal.createdAt, now))} ago · idle expiry ${terminalTime(terminal.idleExpiresAt)}</small></span><button class="reattach-terminal" type="button" data-terminal-id="${escape(terminal.terminalId)}">Re-attach</button></li>`).join('')}</ul></div>`
+    ? `<div id="terminal-reattach" class="terminal-reattach"><h3 id="terminal-reattach-heading">Running terminals</h3><p class="page-note">These shells are still running in this workspace. Re-attach to continue one; recent output is replayed.</p><ul class="record-list" aria-labelledby="terminal-reattach-heading">${running.map((terminal) => `<li><span><span class="mono">${escape(terminal.terminalId)}</span> <small>${escape(terminalSize(terminal))} · started ${escape(terminalAge(terminal.createdAt, now))} ago · idle expiry ${terminalTime(terminal.idleExpiresAt)}${terminal.cwd && terminal.cwd !== '.' ? ` · in <span class="mono">${escape(terminal.cwd)}</span>` : ''}</small></span><button class="reattach-terminal" type="button" data-terminal-id="${escape(terminal.terminalId)}">Re-attach</button></li>`).join('')}</ul></div>`
     : '';
   const markup = `<section id="terminal-panel" class="panel terminal-panel" aria-labelledby="terminal-heading" data-workspace-id="${escape(workspaceId)}">`
     + '<h2 id="terminal-heading">Terminal</h2>'
@@ -595,7 +668,7 @@ export function renderWorktrees(worktrees = []) {
   const rows = worktrees.length
     ? worktrees.map((tree) => `<li class="worktree-row"><span class="mono wrap">${escape(String(tree.path ?? ''))}</span><span class="mono">${escape(String(tree.head ?? '').slice(0, 12))}</span><span>${escape(String(tree.branch ?? 'detached'))}</span><button class="danger remove-worktree" type="button" data-worktree-name="${escape(String(tree.path ?? '').split('/').pop() ?? '')}">Remove</button></li>`).join('')
     : '<li class="empty">No managed worktrees.</li>';
-  return `<details class="row-edit"><summary>Worktrees</summary><ul class="record-list worktree-list">${rows}</ul><form id="create-worktree-form" class="stack-form"><label for="worktree-name">Name</label><input id="worktree-name" name="name" required pattern="[A-Za-z0-9._-]{1,80}"><label for="worktree-ref">Ref</label><input id="worktree-ref" name="ref" required maxlength="255"><button type="submit">Create worktree</button><p class="form-status" aria-live="polite"></p></form></details>`;
+  return `<details class="row-edit"><summary>Worktrees</summary><ul class="record-list worktree-list">${rows}</ul><form id="create-worktree-form" class="stack-form"><label for="worktree-name">Name</label><input id="worktree-name" name="name" required pattern="[A-Za-z0-9._\\-]{1,80}"><label for="worktree-ref">Ref</label><input id="worktree-ref" name="ref" required maxlength="255"><button type="submit">Create worktree</button><p class="form-status" aria-live="polite"></p></form></details>`;
 }
 
 /**
@@ -641,25 +714,71 @@ export function renderHookPipeline(groups = []) {
   return `<ol class="hook-pipeline" aria-label="Hook lifecycle in run order">${stages}</ol>`;
 }
 
-/** Hooks, grouped by lifecycle, with the retained text list beside the pipeline. */
-export function renderHooks(hooks = []) {
+/**
+ * Hooks, grouped by lifecycle, with the retained text list beside the pipeline. A manual run names
+ * one hook from the manifest and the manifest digest this page was rendered from, so a manifest
+ * that changed since is refused rather than run.
+ */
+export function renderHooks(hooks = [], manifestSha256 = '', repository = undefined) {
   const groups = groupHooksByLifecycle(hooks);
   const lists = groups.map((group) => {
     const rows = group.hooks.length
-      ? `<ul class="record-list">${group.hooks.map((hook) => `<li><strong>${escape(String(hook.name ?? hook.path ?? 'hook'))}</strong> <span class="status${hook.active === false ? '' : ' active'}">${hook.active === false ? 'Inactive' : 'Active'}</span>${hook.description ? `<p>${escape(String(hook.description))}</p>` : ''}</li>`).join('')}</ul>`
+      ? `<ul class="record-list">${group.hooks.map((hook) => `<li><strong>${escape(String(hook.name ?? hook.path ?? 'hook'))}</strong>${hook.active === true ? ' <span class="status active">Active</span>' : hook.active === false ? ' <span class="status">Inactive</span>' : ''}${hook.description ? `<p>${escape(String(hook.description))}</p>` : ''}</li>`).join('')}</ul>`
       : '<p class="empty-note">No hooks run at this stage.</p>';
     return `<section aria-labelledby="hooks-${escape(group.id)}"><h3 id="hooks-${escape(group.id)}">${escape(group.label)}</h3>${rows}</section>`;
   }).join('');
-  const options = HOOK_LIFECYCLE.map((event) => `<option value="${escape(event.id)}">${escape(event.label)}</option>`).join('');
-  return `<section class="panel" aria-labelledby="hooks-heading"><h2 id="hooks-heading">Hooks</h2>${renderHookPipeline(groups)}${lists}<form id="hook-run-form" class="stack-form"><label for="hook-event">Run the hooks for this event</label><select id="hook-event" name="event">${options}</select><button type="submit">Run hooks</button><p class="form-status" aria-live="polite"></p></form><p class="page-note">Activation and deactivation stay with the runner's manifest contract; this page runs only what is already active.</p></section>`;
+  const runnable = /^[a-f0-9]{64}$/.test(String(manifestSha256)) ? hooks.filter((hook) => /^[A-Za-z0-9._-]{1,120}$/.test(String(hook.name ?? ''))) : [];
+  const options = runnable.map((hook) => `<option value="${escape(String(hook.name))}">${escape(String(hook.name))}</option>`).join('');
+  const form = runnable.length
+    ? `<form id="hook-run-form" class="stack-form" data-manifest-sha256="${escape(String(manifestSha256))}"${repositoryDataAttribute(repository)}><label for="hook-name">Run a hook from the repository manifest</label><select id="hook-name" name="name" required>${options}</select><button type="submit">Run hook</button><p class="form-status" aria-live="polite"></p></form>`
+    : '<p class="empty-note">No hook can run from this page.</p>';
+  return `<section class="panel" aria-labelledby="hooks-heading"><h2 id="hooks-heading">Hooks</h2>${renderListedRepository(repository)}${renderHookPipeline(groups)}${lists}${form}<p class="page-note">Activation and deactivation stay with the runner's manifest contract. Running a hook here is a one-off manual run you confirm first; it does not activate the hook.</p></section>`;
+}
+
+/**
+ * The repository a multi-repository workspace answered a listing from. A run form started from that
+ * listing carries its `repo_` id, so the run targets the same checkout; one repository reports none.
+ */
+const LISTED_REPOSITORY_ID = /^repo_[A-Za-z0-9_-]{20,80}$/;
+function repositoryDataAttribute(repository) {
+  return repository && LISTED_REPOSITORY_ID.test(String(repository.repositoryId ?? '')) ? ` data-repository-id="${escape(String(repository.repositoryId))}"` : '';
+}
+function renderListedRepository(repository) {
+  if (!repository || !LISTED_REPOSITORY_ID.test(String(repository.repositoryId ?? ''))) return '';
+  return `<p class="page-note">From repository <code class="mono">${escape(String(repository.repositoryAlias ?? repository.repositoryId))}</code>; runs started here target that repository.</p>`;
 }
 
 /** The workspace skill set, with a guarded run form for an explicitly named script. */
-export function renderWorkspaceSkills(skills = []) {
+export function renderWorkspaceSkills(skills = [], repository = undefined) {
+  const digest = (skill) => String(skill.contentSha256 ?? '');
   const rows = skills.length
-    ? `<ul class="record-list">${skills.map((skill) => `<li><strong>${escape(String(skill.name ?? 'skill'))}</strong>${skill.tier ? ` <span class="status">${escape(String(skill.tier))}</span>` : ''}${skill.description ? `<p>${escape(String(skill.description))}</p>` : ''}${skill.sha256 ? `<small class="mono wrap">${escape(String(skill.sha256).slice(0, 16))}</small>` : ''}</li>`).join('')}</ul>`
+    ? `<ul class="record-list">${skills.map((skill) => `<li><strong>${escape(String(skill.name ?? 'skill'))}</strong>${skill.tier ? ` <span class="status">${escape(String(skill.tier))}</span>` : ''}${skill.description ? `<p>${escape(String(skill.description))}</p>` : ''}${digest(skill) ? `<small class="mono wrap">${escape(digest(skill).slice(0, 16))}</small>` : ''}</li>`).join('')}</ul>`
     : '<p class="empty-note">No skills are resolved for this workspace.</p>';
-  return `<section class="panel" aria-labelledby="skills-heading"><h2 id="skills-heading">Skills</h2>${rows}<details class="row-edit"><summary>Run a skill script</summary><p class="page-note">A script runs inside the workspace executor under the runner's verified-bytes contract. Nothing runs unless you name it here.</p><form id="skill-run-form" class="stack-form"><label for="skill-run-name">Skill</label><input id="skill-run-name" name="name" required maxlength="120"><label for="skill-run-script">Script path</label><input id="skill-run-script" name="script" required maxlength="255"><button type="submit">Run script</button><p class="form-status" aria-live="polite"></p></form></details></section>`;
+  // A run names the skill revision listed here: the runner refuses it if the bundle changed since.
+  const runnable = skills.filter((skill) => skill.name && /^[0-9a-f]{64}$/.test(digest(skill)));
+  const options = runnable.map((skill) => `<option value="${escape(String(skill.name))}" data-content-sha256="${escape(digest(skill))}">${escape(String(skill.name))}</option>`).join('');
+  const form = runnable.length
+    ? `<details class="row-edit"><summary>Run a skill script</summary><p class="page-note">A script runs once in a disposable helper container from the verified skill revision listed here. Nothing runs unless you name it here, and each run asks for your approval first.</p><form id="skill-run-form" class="stack-form"${repositoryDataAttribute(repository)}><label for="skill-run-name">Skill</label><select id="skill-run-name" name="name" required>${options}</select><label for="skill-run-script">Script name</label><input id="skill-run-script" name="script" required maxlength="120" placeholder="run.sh"><button type="submit">Run script</button><p class="form-status" aria-live="polite"></p></form><div id="skill-run-result"></div></details>`
+    : '';
+  return `<section class="panel" aria-labelledby="skills-heading"><h2 id="skills-heading">Skills</h2>${renderListedRepository(repository)}${rows}${form}</section>`;
+}
+
+/** A finished skill run: exit code, where it ran, the signal that stopped it (a timeout) and its bounded, redacted output. */
+export function renderSkillRunResult(result = {}, { failed = false } = {}) {
+  const fact = (value, suffix = '') => value === undefined || value === null || value === '' ? 'Not reported' : `${escape(String(value))}${suffix}`;
+  const output = typeof result.output === 'string' && result.output ? escape(result.output) : 'No output.';
+  return `<section class="skill-run-result" aria-labelledby="skill-run-result-heading"><h3 id="skill-run-result-heading">${failed ? 'Script exited with an error' : 'Script finished'}</h3><dl class="facts"><dt>Exit code</dt><dd>${fact(result.exitCode)}</dd><dt>Ran in</dt><dd>${result.executionMode === 'helper-container' ? 'Disposable helper container' : fact(result.executionMode)}</dd>${result.signal ? `<dt>Stopped by</dt><dd>${escape(String(result.signal))}</dd>` : ''}</dl><pre class="mono">${output}</pre>${result.truncated === true ? '<p class="status-message" role="status">Output is truncated.</p>' : ''}</section>`;
+}
+
+/** The confirm-dialog copy for a skill run the runner holds for an owner privilege grant. */
+export function skillRunApprovalPrompt({ name, script, contentSha256, expiresAt }) {
+  // The confirm dialog sets this copy as text, so the expiry is a plain local time, not markup.
+  const expiry = expiresAt ? ` The approval expires at ${new Date(expiresAt).toLocaleTimeString()} and is used by this one run.` : ' The approval is used by this one run.';
+  return {
+    title: 'Approve and run this skill script?',
+    description: `The script runs once in a disposable helper container from the verified skill revision.${expiry}`,
+    target: `${name} / ${script} @ ${String(contentSha256).slice(0, 16)}`
+  };
 }
 
 /** Deploy targets: external-effect risk, so every run confirms and every failure shows. */
@@ -674,10 +793,10 @@ export function renderDeployPanel(deployments = []) {
 }
 
 /** The cockpit Automation tab: the workspace skill set and its hooks. */
-export function renderAutomationPanel({ skills = [], hooks = [] } = {}) {
+export function renderAutomationPanel({ skills = [], hooks = [], manifestSha256 = '', skillsRepository, hooksRepository } = {}) {
   return `${renderResourcePage({
     note: '<div class="page-note"><strong>Workspace automation.</strong> Skills resolve from your library and pinned sets; hooks run at lifecycle events inside the executor.</div>',
-    body: `${renderWorkspaceSkills(skills)}${renderHooks(hooks)}`
+    body: `${renderWorkspaceSkills(skills, skillsRepository)}${renderHooks(hooks, manifestSha256, hooksRepository)}`
   })}`;
 }
 
@@ -731,7 +850,8 @@ export function grantIsActionable(grant, now = Date.now()) {
   const expiresAt = Date.parse(String(grant?.expiresAt ?? ''));
   return Number.isNaN(expiresAt) || expiresAt > now;
 }
-export function renderApprovals({ grants = [], plans = [], packages = { enabled: false }, now = Date.now() } = {}) {
+/** `agentActions` is the Agent actions section, already rendered by its own module, shown first. */
+export function renderApprovals({ grants = [], plans = [], packages = { enabled: false }, agentActions = '', now = Date.now() } = {}) {
   const rows = grants.length
     ? grants.map((grant) => {
       const id = String(grant.id ?? '');
@@ -744,7 +864,7 @@ export function renderApprovals({ grants = [], plans = [], packages = { enabled:
     : '<li class="empty"><h3>No approvals are waiting.</h3><p>Privilege requests appear here while they are pending. Decided and expired requests stay listed briefly, without actions.</p></li>';
   return `${renderResourcePage({
     note: '<div class="page-note"><strong>Privilege grants.</strong> Approving lets one command run in a workspace under your identity. Both decisions are audited.</div>',
-    body: `<section aria-labelledby="approvals-heading"><h2 id="approvals-heading">Privilege requests</h2><ul class="record-list approval-list">${rows}</ul></section>${renderPackagePlans({ plans, enabled: packages.enabled === true, approvalMode: packages.approvalMode, now })}`
+    body: `${agentActions}<section aria-labelledby="approvals-heading"><h2 id="approvals-heading">Privilege requests</h2><ul class="record-list approval-list">${rows}</ul></section>${renderPackagePlans({ plans, enabled: packages.enabled === true, approvalMode: packages.approvalMode, now })}`
   })}`;
 }
 
@@ -1057,7 +1177,7 @@ export function renderWorkspaceDetail(workspace, dedicated = false, modal = fals
   const heading = dedicated ? 'h1' : 'h2';
   const warning = workspace.networkProfile === 'dependency-access' ? '<p class="warning">Executor network access is enabled for this workspace (public DNS/HTTP/HTTPS).</p>' : '';
   const close = modal ? '<button id="close-detail" class="drawer-close" type="button">Close workspace details</button>' : '';
-  return `${close}<${heading} id="workspace-detail-title">${escape(repositoryName(workspace.repositoryUrl))}</${heading}><p class="mono wrap">${escape(workspace.workspaceId)}</p><span class="status ${escape(workspace.status.toLowerCase())}">${statusLabel(workspace.status)}</span><ol class="lifecycle" aria-label="Workspace lifecycle"><li><strong>Created</strong>${time(workspace.createdAt)}</li><li><strong>Last activity</strong>${time(workspace.lastActivityAt)}</li><li><strong>Expires</strong>${time(workspace.expiresAt)}</li></ol><dl class="facts"><dt>Repository</dt><dd class="wrap">${escape(workspace.repositoryUrl)}</dd><dt>Ref</dt><dd>${escape(workspace.ref ?? 'Default branch')}</dd><dt>Network</dt><dd>${networkLabel(workspace.networkProfile)}</dd></dl>${warning}<nav class="detail-actions" aria-label="Workspace sections"><a href="/dashboard/workspaces/${encodeURIComponent(workspace.workspaceId)}/files">Files</a><a href="/dashboard/workspaces/${encodeURIComponent(workspace.workspaceId)}/runtime">Runtime</a></nav><div class="danger-zone"><button id="close-workspace" class="danger" type="button" ${workspace.version ? '' : 'disabled'}>Close workspace</button>${workspace.version ? '' : '<p>Close is unavailable until lifecycle fencing is ready.</p>'}</div>`;
+  return `${close}<${heading} id="workspace-detail-title">${escape(repositoryName(workspace.repositoryUrl))}</${heading}><p class="mono wrap">${escape(workspace.workspaceId)}</p><span class="status ${escape(workspace.status.toLowerCase())}">${statusLabel(workspace.status)}</span><ol class="lifecycle" aria-label="Workspace lifecycle"><li><strong>Created</strong>${time(workspace.createdAt)}</li><li><strong>Last activity</strong>${time(workspace.lastActivityAt)}</li><li><strong>Expires</strong>${time(workspace.expiresAt)}</li></ol><dl class="facts"><dt>Repository</dt><dd class="wrap">${escape(workspace.repositoryUrl)}</dd><dt>Ref</dt><dd>${escape(workspace.ref ?? 'Default branch')}</dd>${renderRepositoryFacts(workspace)}<dt>Network</dt><dd>${networkLabel(workspace.networkProfile)}</dd></dl>${warning}<nav class="detail-actions" aria-label="Workspace sections"><a href="/dashboard/workspaces/${encodeURIComponent(workspace.workspaceId)}/files">Files</a><a href="/dashboard/workspaces/${encodeURIComponent(workspace.workspaceId)}/runtime">Runtime</a></nav><div class="danger-zone"><button id="close-workspace" class="danger" type="button" ${workspace.version ? '' : 'disabled'}>Close workspace</button>${workspace.version ? '' : '<p>Close is unavailable until lifecycle fencing is ready.</p>'}</div>`;
 }
 
 export function renderProjectIndex(projects) {
@@ -1116,7 +1236,7 @@ export function renderArtifactIndex(artifacts, cursor) {
     id: 'snapshot-dialog', title: 'Create snapshot',
     description: 'Copy one workspace file into retained, bounded storage. The snapshot expires at the retention you set, or at the server default.',
     formId: 'snapshot-form', submitId: 'snapshot-submit', submitLabel: 'Create retained snapshot',
-    body: '<label for="snapshot-workspace">Workspace ID</label><input id="snapshot-workspace" name="workspaceId" required pattern="ws_[A-Za-z0-9_-]{20,80}"><label for="snapshot-path">Workspace path</label><input id="snapshot-path" name="path" required maxlength="1024"><label for="snapshot-name">Logical name</label><input id="snapshot-name" name="logicalName" required maxlength="128"><label for="snapshot-retention">Retention in seconds</label><input id="snapshot-retention" name="retentionSeconds" type="number" min="60" max="2592000" placeholder="Use server default">'
+    body: '<label for="snapshot-workspace">Workspace ID</label><input id="snapshot-workspace" name="workspaceId" required pattern="ws_[A-Za-z0-9_\\-]{20,80}"><label for="snapshot-path">Workspace path</label><input id="snapshot-path" name="path" required maxlength="1024"><label for="snapshot-name">Logical name</label><input id="snapshot-name" name="logicalName" required maxlength="128"><label for="snapshot-retention">Retention in seconds</label><input id="snapshot-retention" name="retentionSeconds" type="number" min="60" max="2592000" placeholder="Use server default">'
   })}`;
 }
 
@@ -1412,13 +1532,14 @@ export function renderOAuthSettings(view, loadError) {
 }
 
 /**
- * The four workspace lifecycle settings in display order. `unit` is the unit the operator edits:
+ * The five workspace lifecycle settings in display order. `unit` is the unit the operator edits:
  * the quota is a count and the durations are whole minutes over the runner's integer seconds.
  */
 export const WORKSPACE_LIFECYCLE_FIELDS = [
   { name: 'maxActiveWorkspacesPerOwner', id: 'settings-lifecycle-max-active', label: 'Max active workspaces per principal', unit: 'count' },
   { name: 'idleTtlSeconds', id: 'settings-lifecycle-idle', label: 'Idle timeout (minutes)', unit: 'minutes' },
-  { name: 'wallTtlSeconds', id: 'settings-lifecycle-wall', label: 'Maximum workspace lifetime (minutes)', unit: 'minutes' },
+  { name: 'wallTtlSeconds', id: 'settings-lifecycle-wall', label: 'Default workspace lifetime (minutes)', unit: 'minutes' },
+  { name: 'maxWallTtlSeconds', id: 'settings-lifecycle-max-wall', label: 'Maximum requestable lifetime (minutes)', unit: 'minutes' },
   { name: 'recoverableGraceSeconds', id: 'settings-lifecycle-grace', label: 'Recoverable grace before auto-close (minutes)', unit: 'minutes' }
 ];
 
@@ -1475,6 +1596,7 @@ export function renderWorkspaceLifecycleSettings(view) {
   const quota = settings.maxActiveWorkspacesPerOwner.value;
   const idle = settings.idleTtlSeconds.value;
   const wall = settings.wallTtlSeconds.value;
+  const maxWall = settings.maxWallTtlSeconds.value;
   const grace = settings.recoverableGraceSeconds.value;
 
   const field = (definition, help) => {
@@ -1492,14 +1614,16 @@ export function renderWorkspaceLifecycleSettings(view) {
     : '';
   const quotaHelp = `<dl class="facts"><dt>Your active workspaces</dt><dd><span class="mono">${escape(usage.counted ?? 0)} / ${escape(usage.limit ?? quota)}</span> counted against the effective limit</dd><dt>Expired, recoverable</dt><dd>${escape(usage.recoverable ?? 0)} (not counted; their checkouts still use disk)</dd></dl><p class="warning">Each executor is capped at ${ceilingText}. These are ceilings, not reservations, and they multiply with every concurrent workspace, so this per-principal quota does not guarantee the host has capacity.${atLimit}</p><p class="field-help">The limit is enforced at the next open, recover, or lease renew. Lowering it below current usage blocks new opens but never closes an existing workspace.</p>`;
   const idleHelp = '<p class="field-help">A workspace expires after this long without activity. Tool calls that operate on the workspace refresh the idle lease: exec, files, git, shell, session, and task operations, <span class="mono">workspace_lease_renew</span>, and resuming with <span class="mono">workspace_recover</span>. <span class="mono">workspace_list</span>, <span class="mono">workspace_status</span>, and Dashboard polling or metadata reads do not keep a workspace alive.</p>';
-  const wallHelp = `<p class="field-help">A hard deadline counted from creation; activity never extends it. The effective active lifetime is the earlier of the idle expiry and this deadline (now: idle ${escape(lifecycleDurationLabel(idle))}, hard deadline ${escape(lifecycleDurationLabel(wall))}). The idle timeout may not exceed the lifetime.</p>`;
+  const wallHelp = `<p class="field-help">The lifetime a workspace receives when <span class="mono">workspace_open</span> requests none. It is a hard deadline counted from creation; activity never extends it. The effective active lifetime is the earlier of the idle expiry and this deadline (now: idle ${escape(lifecycleDurationLabel(idle))}, hard deadline ${escape(lifecycleDurationLabel(wall))}). The idle timeout may not exceed the default lifetime.</p>`;
+  const maxWallHelp = `<p class="field-help">Callers may request a longer lifetime with <span class="mono">workspace_open</span> <span class="mono">ttlSeconds</span> up to this ceiling; a longer request is clamped to it. It cannot be below the default lifetime (now ${escape(lifecycleDurationLabel(wall))}); when no ceiling is configured it follows the default lifetime.</p>`;
   const graceHelp = `<p class="field-help">How long an expired workspace stays recoverable before the reaper may close it. It closes at about expiry + grace + up to one reaper interval (${escape(reaper)}).</p><div id="settings-lifecycle-ack-block" class="lifecycle-ack"${grace === 0 ? '' : ' hidden'}><p><strong>A grace of 0 closes clean expired workspaces on the next reaper pass.</strong> There is no window to recover them after expiry.</p><label class="checkbox-label" for="settings-lifecycle-ack"><input id="settings-lifecycle-ack" name="acknowledgeImmediateClose" type="checkbox" aria-describedby="settings-lifecycle-ack-error"><span>I understand expired workspaces close without a recovery window</span></label><p id="settings-lifecycle-ack-error" class="field-error"></p></div>`;
 
-  const timeline = `<ol class="lifecycle lifecycle-states" aria-label="Workspace lifecycle states"><li><strong class="mono">ACTIVE</strong>Counts against the quota. Expires at the earlier of ${escape(lifecycleDurationLabel(idle))} idle or ${escape(lifecycleDurationLabel(wall))} after creation.</li><li><strong class="mono">EXPIRED_RECOVERABLE</strong>Frees its active slot, but its checkout still uses disk. Recoverable with <span class="mono">workspace_recover</span> for ${escape(lifecycleDurationLabel(grace))}.</li><li><strong class="mono">CLOSED</strong>Auto-closed at about expiry + ${escape(lifecycleDurationLabel(grace))} + up to ${escape(reaper)}. Auto-close never deletes uncommitted, untracked, stashed, or unpushed work, nor a workspace with running agents (Git-ignored files are not checked): those stay recoverable until closed explicitly with <span class="mono">workspace_close</span> or recovered.</li></ol><dl class="facts"><dt>Retained by auto-close</dt><dd>${escape(usage.autoCloseDeferred ?? 0)} of your workspaces</dd><dt>Last changed</dt><dd>${view.updatedAt ? time(view.updatedAt) : 'Never changed in this dashboard'} <span class="mono">rev ${escape(view.revision)}</span></dd></dl>`;
+  const timeline = `<ol class="lifecycle lifecycle-states" aria-label="Workspace lifecycle states"><li><strong class="mono">ACTIVE</strong>Counts against the quota. Expires at the earlier of ${escape(lifecycleDurationLabel(idle))} idle or ${escape(lifecycleDurationLabel(wall))} after creation (or the requested lifetime, up to ${escape(lifecycleDurationLabel(maxWall))}).</li><li><strong class="mono">EXPIRED_RECOVERABLE</strong>Frees its active slot, but its checkout still uses disk. Recoverable with <span class="mono">workspace_recover</span> for ${escape(lifecycleDurationLabel(grace))}.</li><li><strong class="mono">CLOSED</strong>Auto-closed at about expiry + ${escape(lifecycleDurationLabel(grace))} + up to ${escape(reaper)}. Auto-close never deletes uncommitted, untracked, stashed, or unpushed work, nor a workspace with running agents (Git-ignored files are not checked): those stay recoverable until closed explicitly with <span class="mono">workspace_close</span> or recovered.</li></ol><dl class="facts"><dt>Retained by auto-close</dt><dd>${escape(usage.autoCloseDeferred ?? 0)} of your workspaces</dd><dt>Last changed</dt><dd>${view.updatedAt ? time(view.updatedAt) : 'Never changed in this dashboard'} <span class="mono">rev ${escape(view.revision)}</span></dd></dl>`;
 
   const disclosure = '<p class="page-note"><strong>Not retroactive.</strong> Idle timeout, lifetime, and grace changes apply only to newly opened workspaces; open workspaces keep the policy they were opened with. The quota applies to the next open, recover, or renew. These are separate from the MCP OAuth session lifetime and from agent task TTLs.</p>';
 
-  const form = `<form id="settings-lifecycle-form" class="stack-form lifecycle-form" novalidate>${field(WORKSPACE_LIFECYCLE_FIELDS[0], quotaHelp)}${field(WORKSPACE_LIFECYCLE_FIELDS[1], idleHelp)}${field(WORKSPACE_LIFECYCLE_FIELDS[2], wallHelp)}${field(WORKSPACE_LIFECYCLE_FIELDS[3], graceHelp)}<div class="form-row-actions"><button id="save-settings-lifecycle" class="accent-btn" type="submit">Save lifecycle settings</button><button id="reset-settings-lifecycle" type="button">Reset to runner values</button></div></form>`;
+  const help = { maxActiveWorkspacesPerOwner: quotaHelp, idleTtlSeconds: idleHelp, wallTtlSeconds: wallHelp, maxWallTtlSeconds: maxWallHelp, recoverableGraceSeconds: graceHelp };
+  const form = `<form id="settings-lifecycle-form" class="stack-form lifecycle-form" novalidate>${WORKSPACE_LIFECYCLE_FIELDS.map((definition) => field(definition, help[definition.name])).join('')}<div class="form-row-actions"><button id="save-settings-lifecycle" class="accent-btn" type="submit">Save lifecycle settings</button><button id="reset-settings-lifecycle" type="button">Reset to runner values</button></div></form>`;
 
   return `<section id="settings-lifecycle-panel" class="panel" aria-labelledby="settings-lifecycle-heading"><h2 id="settings-lifecycle-heading">Workspace limits &amp; lifecycle</h2><p>Instance-wide quota and lifetimes for workspaces. Effective values below are what the runner reports.</p>${disclosure}${timeline}${form}<p id="settings-lifecycle-status" class="status-message" aria-live="polite"></p></section>`;
 }
@@ -1524,16 +1648,63 @@ export function renderRuntime(data) {
   return `<p class="eyebrow">CURRENT RUNTIME STATE</p><p>Not retained across runner restart.</p><section><h2>Tasks</h2>${records(data.tasks, 'task')}</section><section><h2>Named sessions</h2>${records(data.sessions, 'session')}</section>`;
 }
 
-export function renderFileList(workspaceId, data) {
+/**
+ * A Files tab link. In a repository-scoped view paths are relative to that checkout, so the selected
+ * repository rides along on every link; without one the link keeps the workspace-root form unchanged.
+ * Every component is URI-encoded, so the result is safe inside an attribute as written.
+ */
+export function filesHref(workspaceId, path, { file = false, repository = '' } = {}) {
+  return `/dashboard/workspaces/${encodeURIComponent(workspaceId)}/files?path=${encodeURIComponent(path)}${file ? '&file=1' : ''}${repository ? `&repository=${encodeURIComponent(repository)}` : ''}`;
+}
+const filesRootLabel = (repository) => (repository ? `Repository root (${repository})` : 'Workspace root');
+
+export function renderFileList(workspaceId, data, { repository = '' } = {}) {
   const path = data.path ?? '.';
-  const items = data.entries.length ? data.entries.map((entry) => `<li><a href="/dashboard/workspaces/${encodeURIComponent(workspaceId)}/files?path=${encodeURIComponent(join(path, entry.name))}${entry.type === 'file' ? '&file=1' : ''}">${escape(entry.name)}</a><span>${escape(entry.type)}</span></li>`).join('') : '<li>No files in this folder.</li>';
-  return `<nav aria-label="Breadcrumb"><a href="/dashboard/workspaces/${encodeURIComponent(workspaceId)}/files?path=.">Workspace root</a><span class="mono wrap">${escape(path)}</span></nav><h2>Files</h2><ul class="file-list">${items}</ul><form id="folder-form"><label for="folder-path">New folder path</label><input id="folder-path" name="path" required><button type="submit">Create folder</button></form><form id="move-form"><label for="move-source">Source</label><input id="move-source" name="source" required><label for="move-destination">Destination</label><input id="move-destination" name="destination" required><button type="submit">Move</button></form>`;
+  const items = data.entries.length ? data.entries.map((entry) => `<li><a href="${filesHref(workspaceId, join(path, entry.name), { file: entry.type === 'file', repository })}">${escape(entry.name)}</a><span>${escape(entry.type)}</span></li>`).join('') : '<li>No files in this folder.</li>';
+  return `<nav aria-label="Breadcrumb"><a href="${filesHref(workspaceId, '.', { repository })}">${escape(filesRootLabel(repository))}</a><span class="mono wrap">${escape(path)}</span></nav><h2>Files</h2><ul class="file-list">${items}</ul><form id="folder-form"><label for="folder-path">New folder path</label><input id="folder-path" name="path" required><button type="submit">Create folder</button></form><form id="move-form"><label for="move-source">Source</label><input id="move-source" name="source" required><label for="move-destination">Destination</label><input id="move-destination" name="destination" required><button type="submit">Move</button></form>`;
 }
 
-export function renderFile(workspaceId, data) {
-  return `<nav aria-label="Breadcrumb"><a href="/dashboard/workspaces/${encodeURIComponent(workspaceId)}/files?path=.">Workspace root</a></nav><h2 class="mono wrap">${escape(data.path)}</h2><p>Version <span class="mono wrap">${escape(data.sha256)}</span></p><pre><code>${escape(data.content)}</code></pre><form id="file-editor"><label for="file-content">File content</label><textarea id="file-content" name="content" spellcheck="false">${escape(data.content)}</textarea><input type="hidden" name="sha" value="${escape(data.sha256)}"><button type="submit">Save file</button><button id="delete-file" class="danger" type="button">Delete file</button></form><form id="patch-form"><label for="old-text">Text to replace</label><textarea id="old-text" name="oldText" spellcheck="false"></textarea><label for="new-text">Replacement text</label><textarea id="new-text" name="newText" spellcheck="false"></textarea><button type="submit">Apply text patch</button></form>`;
+/**
+ * Whether a `files_read` result holds the whole file. Its `sha256` always covers the whole file, so a
+ * whole-file save of a partial window would pass the conflict fence and cut the file short.
+ */
+export const isWholeFileRead = (data) => data?.eof === true;
+
+/**
+ * Whether the runner reported the file as binary (a NUL byte or invalid UTF-8): `content` is then a
+ * lossy decoding of the bytes `sha256` covers, so saving it would pass the fence and corrupt the file.
+ * Only an explicit `binary: true` counts; an older runner omits the field and keeps the prior behaviour.
+ */
+export const isBinaryFileRead = (data) => data?.binary === true;
+
+/** Whether the editor may save `content` back as the whole file. */
+export const isSavableFileRead = (data) => isWholeFileRead(data) && !isBinaryFileRead(data);
+
+export function renderFile(workspaceId, data, { repository = '' } = {}) {
+  const binary = isBinaryFileRead(data);
+  const savable = isSavableFileRead(data);
+  const loaded = Number.isFinite(data.bytesReturned) && Number.isFinite(data.totalBytes)
+    ? `Showing the first ${formatBytes(data.bytesReturned)} of ${formatBytes(data.totalBytes)}.`
+    : 'The runner did not confirm this is the whole file.';
+  const noticeId = binary ? 'file-binary-notice' : 'file-partial-notice';
+  const notice = savable ? ''
+    : binary
+      ? `<p class="warning" id="${noticeId}">This file is binary or not valid UTF-8 text, so the editor shows a lossy preview. Saving it is turned off so the file is not corrupted.</p>`
+      : `<p class="warning" id="${noticeId}">${escape(loaded)} Saving the whole file is turned off so the rest of it is not lost. Use the text patch below, which edits the full file on the server.</p>`;
+  const readOnlyLabel = binary ? ' (read-only, binary)' : ' (read-only, partial)';
+  return `<nav aria-label="Breadcrumb"><a href="${filesHref(workspaceId, '.', { repository })}">${escape(filesRootLabel(repository))}</a></nav><h2 class="mono wrap">${escape(data.path)}</h2><p>Version <span class="mono wrap">${escape(data.sha256)}</span></p>${notice}<pre><code>${escape(data.content)}</code></pre><form id="file-editor"><label for="file-content">File content${savable ? '' : readOnlyLabel}</label><textarea id="file-content" name="content" spellcheck="false"${savable ? '' : ` readonly aria-describedby="${noticeId}"`}>${escape(data.content)}</textarea><input type="hidden" name="sha" value="${escape(data.sha256)}">${savable ? '<button type="submit">Save file</button>' : ''}<button id="delete-file" class="danger" type="button">Delete file</button></form><form id="patch-form"><label for="old-text">Text to replace</label><textarea id="old-text" name="oldText" spellcheck="false"></textarea><label for="new-text">Replacement text</label><textarea id="new-text" name="newText" spellcheck="false"></textarea><button type="submit">Apply text patch</button></form>`;
 }
 
+const workspaceRepositories = (workspace) => Array.isArray(workspace.repositories) ? workspace.repositories : [];
+const repositoryAliases = (workspace) => workspaceRepositories(workspace).map((entry) => entry.alias).join(' ');
+// A multi-repository workspace is titled by its primary repository; the count tells the rest apart.
+const renderRepositoryCount = (workspace) => workspaceRepositories(workspace).length > 1 ? ` <span class="tag-badge">${escape(workspaceRepositories(workspace).length)} repositories</span>` : '';
+const renderRepositoryFacts = (workspace) => {
+  const entries = workspaceRepositories(workspace);
+  if (entries.length < 2) return '';
+  const items = entries.map((entry) => `<li><strong>${escape(entry.alias)}</strong> <span class="mono">${escape(entry.path)}</span> ${escape(repositoryName(entry.repositoryUrl))}${entry.ref ? ` @ ${escape(entry.ref)}` : ''}${entry.access === 'read-only' ? ' <span class="tag-badge">Read-only</span>' : ''}${entry.primary ? ' <span class="tag-badge">Primary</span>' : ''}</li>`).join('');
+  return `<dt>Repositories</dt><dd><ul class="repository-list">${items}</ul></dd>`;
+};
 export const repositoryName = (url) => { try { return new URL(url).pathname.replace(/^\//, '').replace(/\.git$/, ''); } catch { return 'Repository'; } };
 const join = (base, name) => base === '.' ? name : `${base}/${name}`;
 const statusLabelRuntime = (status) => ({ queued: 'Queued', running: 'Running', succeeded: 'Succeeded', failed: 'Failed', cancelled: 'Cancelled', blocked: 'Blocked' })[status] ?? 'Unknown';
@@ -2666,4 +2837,715 @@ export function renderPaletteResults(entries, activeIndex) {
     const selected = index === activeIndex;
     return `<li id="palette-opt-${index}" class="palette-option${selected ? ' selected' : ''}" role="option" aria-selected="${selected}" data-palette-index="${index}" data-href="${escape(entry.href)}"><span class="palette-option-label">${escape(entry.label)}</span><span class="palette-option-group">${escape(entry.group)}</span><span class="palette-option-hint mono wrap">${escape(entry.hint)}</span></li>`;
   }).join('');
+}
+
+/*
+ * Webhook automations. The data shapes are the Dashboard BFF payloads owned by
+ * `packages/contracts/src/automations-api.ts`. Repository, label, result, error and
+ * outcome strings come from a provider webhook or the agent, so every one is treated
+ * as untrusted text: escaped on output, and a provider URL becomes a link only when it
+ * parses as https.
+ */
+export const AUTOMATION_SECTIONS = [
+  { id: 'runs', label: 'Runs', route: '/dashboard/automations' },
+  { id: 'rules', label: 'Rules', route: '/dashboard/automations/rules' },
+  { id: 'connections', label: 'Connections', route: '/dashboard/automations/connections' },
+  { id: 'deliveries', label: 'Deliveries', route: '/dashboard/automations/deliveries' },
+  { id: 'metrics', label: 'Metrics', route: '/dashboard/automations/metrics' }
+];
+export const AUTOMATION_WORKFLOW_STATES = ['QUEUED', 'STARTING', 'RUNNING', 'WAITING_FOR_HUMAN', 'COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'];
+export const AUTOMATION_DELIVERY_STATES = ['RECEIVED', 'PROCESSED', 'IGNORED', 'QUARANTINED'];
+export const AUTOMATION_PUBLISH_STATES = ['NONE', 'PENDING', 'DELIVERED', 'FAILED'];
+/** Mirrors `AutomationProviderSchema`; the connection fixes a rule's provider. */
+export const AUTOMATION_PROVIDERS = [['github', 'GitHub'], ['linear', 'Linear'], ['jira', 'Jira'], ['custom', 'Custom webhook']];
+/** Mirrors `AutomationEventTypeSchema`, grouped by provider, for the Test event form. */
+export const AUTOMATION_PROVIDER_EVENT_TYPES = {
+  github: ['github.issue.label_added', 'github.pull_request.label_added'],
+  linear: ['linear.issue.label_added', 'linear.issue.state_changed'],
+  jira: ['jira.issue.label_added', 'jira.issue.status_changed'],
+  custom: ['custom.event']
+};
+/** The state trigger each provider's match uses beside `label_added`. */
+export const AUTOMATION_STATE_TRIGGERS = { linear: ['state_changed', 'Moved to a workflow state'], jira: ['status_changed', 'Moved to a status'] };
+export const AUTOMATION_METRICS_WINDOWS = [1, 7, 30];
+export const automationProviderLabel = (provider) => AUTOMATION_PROVIDERS.find(([id]) => id === provider)?.[1] ?? String(provider ?? 'Unknown');
+/** A rule's provider: GitHub matches stored before the provider tag carry none. */
+export const automationMatchProvider = (match) => (typeof match?.provider === 'string' ? match.provider : 'github');
+const AUTOMATION_TERMINAL_STATES = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED']);
+/** Mirrors `AgentProxyOperationSchema`; the first five are the contract's read-only default. */
+// Mirrors the contract's read-only automation operation set; the runner rejects anything else.
+export const AUTOMATION_PROXY_OPERATIONS = ['files_list', 'files_read', 'grep_search', 'symbols_search', 'symbols_references'];
+export const AUTOMATION_DEFAULT_PROXY_OPERATIONS = [...AUTOMATION_PROXY_OPERATIONS];
+export const AUTOMATION_GITHUB_EVENTS = [['issues', 'Issues'], ['pull_request', 'Pull requests']];
+export const AUTOMATION_SENDER_TYPES = ['User', 'Bot', 'Organization'];
+export const AUTOMATION_RULE_DEFAULTS = { ttlSeconds: 900, maxInputTokens: 200_000, maxOutputTokens: 32_000, maxCostMicros: 2_000_000, cooldownSeconds: 300, maxConcurrent: 1 };
+export const AUTOMATIONS_DISABLED_COPY = 'Automations are disabled on this instance (set AUTOMATIONS_ENABLED=true on api and runner).';
+
+const AUTOMATION_WORKFLOW_STATE = {
+  QUEUED: ['Queued', 'queued'], STARTING: ['Starting', 'creating'], RUNNING: ['Running', 'running'],
+  WAITING_FOR_HUMAN: ['Waiting for approval', 'pending'], COMPLETED: ['Completed', 'succeeded'],
+  FAILED: ['Failed', 'failed'], CANCELLED: ['Cancelled', ''], EXPIRED: ['Expired', 'expired']
+};
+const AUTOMATION_DELIVERY_STATE = { RECEIVED: ['Received', 'info'], PROCESSED: ['Processed', 'succeeded'], IGNORED: ['Ignored', ''], QUARANTINED: ['Quarantined', 'failed'] };
+const AUTOMATION_PUBLISH_STATE = { NONE: ['Not published', ''], PENDING: ['Publishing', 'pending'], DELIVERED: ['Comment posted', 'succeeded'], FAILED: ['Publish failed', 'failed'] };
+const automationPill = (table, value) => {
+  const [label, className] = table[value] ?? ['Unknown', ''];
+  return `<span class="status${className ? ` ${className}` : ''}">${escape(label)}</span>`;
+};
+const automationList = (value) => (Array.isArray(value) ? value : []);
+const automationText = (value, empty = '—') => (value === null || value === undefined || value === '' ? empty : escape(value));
+
+export function automationWorkflowStateLabel(state) {
+  return (AUTOMATION_WORKFLOW_STATE[state] ?? ['Unknown'])[0];
+}
+
+export function automationWorkflowIsTerminal(state) {
+  return AUTOMATION_TERMINAL_STATES.has(state);
+}
+
+/** The section a pathname selects, or `undefined` for a path this page does not own. */
+export function automationSectionForPath(pathname) {
+  const path = String(pathname ?? '').replace(/\/$/, '');
+  if (/^\/dashboard\/automations\/runs\/wfl_[a-f0-9]{32}$/.test(path)) return 'runs';
+  return AUTOMATION_SECTIONS.find((section) => section.route === path)?.id;
+}
+
+/**
+ * Which blocked state an error puts the page in. The BFF answers 503 both when the
+ * feature is switched off and when the runner is briefly unreachable; only the first
+ * is a configuration the operator must change, so the two read differently.
+ */
+export function automationBlockedState(error) {
+  if (error?.status === 403) return 'denied';
+  if (error?.status !== 503) return undefined;
+  const message = String(error.message ?? '').toLowerCase();
+  return message.startsWith('automations are disabled') || message.startsWith('automations are not available') ? 'disabled' : 'unavailable';
+}
+
+export function renderAutomationBlocked(state) {
+  if (state === 'disabled') {
+    return `<div class="empty automation-blocked" role="status"><h3>Automations are disabled on this instance</h3><p>${escape(AUTOMATIONS_DISABLED_COPY)}</p><p>Set <code>AUTOMATIONS_ENABLED=true</code> for both the api and runner services and restart them to create connections and rules.</p></div>`;
+  }
+  if (state === 'denied') {
+    return '<div class="empty automation-blocked" role="status"><h3>You cannot manage automations</h3><p>Your signed-in identity does not have permission to view or change webhook automations on this instance.</p></div>';
+  }
+  return '<div class="empty automation-blocked" role="status"><h3>Automations are temporarily unavailable</h3><p>The runner did not answer. Try again in a moment.</p><button type="button" data-automation-retry>Try again</button></div>';
+}
+
+export function renderAutomationLoading() {
+  return '<p class="empty-note" role="status">Loading automations…</p>';
+}
+
+/** Section links for the shell's `#context-nav`; the current section carries `aria-current`. */
+export function renderAutomationTabs(current) {
+  return AUTOMATION_SECTIONS.map((section) => `<a href="${escape(section.route)}"${section.id === current ? ' aria-current="page"' : ''}>${escape(section.label)}</a>`).join('');
+}
+
+/** A provider resource URL becomes a link only when it is a well-formed https URL. */
+export function automationResourceHref(value) {
+  try {
+    const url = new URL(String(value ?? ''));
+    return url.protocol === 'https:' ? url.toString() : undefined;
+  } catch { return undefined; }
+}
+
+/** The payload URL GitHub posts to: the dashboard's public origin plus the connection's relative path. */
+export function automationWebhookUrl(origin, webhookPath) {
+  const path = String(webhookPath ?? '');
+  if (!path.startsWith('/') || path.startsWith('//')) return path;
+  try { return new URL(path, String(origin ?? '')).toString(); } catch { return path; }
+}
+
+/**
+ * The source a run or delivery is about: `owner/name#12` for GitHub, and the provider
+ * reference with the checked-out repository (`ENG-12 · acme/widgets`) for the others.
+ */
+export function automationResourceText(item) {
+  const repository = item?.repository || '';
+  const ref = item?.resourceRef || (item?.resourceNumber ? `#${item.resourceNumber}` : '');
+  if (!ref) return repository || 'Unknown resource';
+  if (ref.startsWith('#')) return `${repository || 'Unknown repository'}${ref}`;
+  return repository ? `${ref} · ${repository}` : ref;
+}
+
+function automationResource(workflow) {
+  const text = automationResourceText(workflow);
+  const href = automationResourceHref(workflow?.resourceUrl);
+  return href ? `<a class="mono" href="${escape(href)}" target="_blank" rel="noopener noreferrer">${escape(text)}</a>` : `<span class="mono">${escape(text)}</span>`;
+}
+
+const automationWorkspacePath = (workspaceId) => `/dashboard/workspaces/${encodeURIComponent(workspaceId)}/agents`;
+/** Tables show a short id; the link's accessible name and the detail view carry the full one. */
+const automationIdText = (value, full) => (full ? String(value) : `${String(value).slice(0, 14)}…`);
+function automationWorkspaceLinks(workflow, full = false) {
+  if (!workflow?.workspaceId) return '<span>Not opened</span>';
+  const path = escape(automationWorkspacePath(workflow.workspaceId));
+  const agent = workflow.agentId ? `<br><a class="mono wrap" href="${path}" aria-label="Open agent ${escape(workflow.agentId)}">${escape(automationIdText(workflow.agentId, full))}</a>` : '';
+  return `<a class="mono wrap" href="${path}" aria-label="Open workspace ${escape(workflow.workspaceId)}">${escape(automationIdText(workflow.workspaceId, full))}</a>${agent}`;
+}
+
+function automationUsage(usage) {
+  if (!usage) return 'Not reported';
+  return `${escape(countOf(usage.inputTokens))} in · ${escape(countOf(usage.outputTokens))} out · ${escape(costOf(usage.costMicros))}`;
+}
+
+const automationRunPath = (id) => `/dashboard/automations/runs/${encodeURIComponent(id)}`;
+const automationShortId = (id) => String(id ?? '').slice(0, 12);
+
+export function renderAutomationRuns({ workflows = [], rules = [], filters = {} } = {}) {
+  const list = automationList(workflows);
+  const ruleNames = new Map(automationList(rules).map((rule) => [rule.id, rule.name]));
+  const ruleName = (workflow) => escape(ruleNames.get(workflow.ruleId) ?? workflow.ruleId);
+  const stateOptions = AUTOMATION_WORKFLOW_STATES.map((state) => `<option value="${state}"${filters.state === state ? ' selected' : ''}>${escape(automationWorkflowStateLabel(state))}</option>`).join('');
+  const ruleOptions = automationList(rules).map((rule) => `<option value="${escape(rule.id)}"${filters.ruleId === rule.id ? ' selected' : ''}>${escape(rule.name)}</option>`).join('');
+  const runLink = (workflow) => `<a class="mono" href="${escape(automationRunPath(workflow.id))}" aria-label="Open run ${escape(workflow.id)}">${escape(automationShortId(workflow.id))}</a>`;
+  const statePill = (workflow) => `${automationPill(AUTOMATION_WORKFLOW_STATE, workflow.state)}${workflow.agentStatus ? `<small class="mono">${escape(workflow.agentStatus)}</small>` : ''}`;
+  const rows = list.length ? list.map((workflow) => `<tr>
+        <th scope="row">${runLink(workflow)}</th>
+        <td>${statePill(workflow)}</td>
+        <td>${automationResource(workflow)}</td>
+        <td class="mono">${escape(workflow.label)}</td>
+        <td>${ruleName(workflow)}</td>
+        <td>${automationWorkspaceLinks(workflow)}</td>
+        <td class="mono wrap">${automationText(workflow.errorCode)}</td>
+        <td>${automationPill(AUTOMATION_PUBLISH_STATE, workflow.publishState)}</td>
+        <td class="nowrap">${automationUsage(workflow.usage)}</td>
+        <td>${time(workflow.createdAt)}<small>Updated ${time(workflow.updatedAt)}</small></td>
+      </tr>`).join('') : '<tr><td colspan="10">No automation runs yet.</td></tr>';
+  const cards = list.length ? list.map((workflow) => `<li><h3>${automationResource(workflow)}</h3><dl><dt>Run</dt><dd>${runLink(workflow)}</dd><dt>State</dt><dd>${statePill(workflow)}</dd><dt>Label</dt><dd class="mono wrap">${escape(workflow.label)}</dd><dt>Rule</dt><dd>${ruleName(workflow)}</dd><dt>Workspace</dt><dd>${automationWorkspaceLinks(workflow)}</dd><dt>Error</dt><dd class="mono wrap">${automationText(workflow.errorCode)}</dd><dt>Publish</dt><dd>${automationPill(AUTOMATION_PUBLISH_STATE, workflow.publishState)}</dd><dt>Usage</dt><dd>${automationUsage(workflow.usage)}</dd><dt>Created</dt><dd>${time(workflow.createdAt)}</dd></dl></li>`).join('')
+    : '<li class="empty"><h3>No automation runs yet.</h3><p>A run starts when a delivery matches an enabled rule.</p></li>';
+  const publishOptions = AUTOMATION_PUBLISH_STATES.map((state) => `<option value="${state}"${filters.publishState === state ? ' selected' : ''}>${escape(AUTOMATION_PUBLISH_STATE[state][0])}</option>`).join('');
+  return renderResourcePage({
+    filters: `<form id="automation-runs-filter" aria-label="Filter runs"><label for="automation-runs-state">State</label><select id="automation-runs-state" name="state"><option value="">All states</option>${stateOptions}</select><label for="automation-runs-rule">Rule</label><select id="automation-runs-rule" name="ruleId"><option value="">All rules</option>${ruleOptions}</select><label for="automation-runs-publish">Publish</label><select id="automation-runs-publish" name="publishState"><option value="">Any publish state</option>${publishOptions}</select><button type="submit">Apply filters</button></form>`,
+    body: `<section class="automation-runs" aria-labelledby="automation-runs-heading"><div class="record-heading"><div><h2 id="automation-runs-heading">Runs</h2><p>Each run opens one workspace and runs one agent for a delivery that matched a rule. Filter by Failed or Publish failed to triage runs that need attention.</p></div></div><div class="desktop-table"><table><caption>${escape(list.length)} automation runs</caption><thead><tr><th>Run</th><th>State</th><th>Resource</th><th>Label</th><th>Rule</th><th>Workspace / agent</th><th>Error</th><th>Publish</th><th>Usage</th><th>Created</th></tr></thead><tbody>${rows}</tbody></table></div><ul class="mobile-list">${cards}</ul></section>`
+  });
+}
+
+/** One line per receipt outcome: what the action produced, or why it stopped. */
+function automationActionOutcome(outcome) {
+  if (!outcome || typeof outcome !== 'object') return '';
+  const parts = [];
+  if (outcome.exitCode !== undefined && outcome.exitCode !== null) parts.push(`exit ${outcome.exitCode}`);
+  if (outcome.commitSha) parts.push(String(outcome.commitSha).slice(0, 12));
+  if (outcome.prNumber) parts.push(`PR #${outcome.prNumber}`);
+  if (outcome.artifactId) parts.push(String(outcome.artifactId));
+  if (outcome.errorCode) parts.push(String(outcome.errorCode));
+  return parts.join(' · ');
+}
+
+/**
+ * Coding runs: the publish phase, what was published, and the brokered actions' receipts, newest
+ * first. The runner pages receipts; `actionsCursor` names the next, older page.
+ */
+function automationCodingSection(coding, actions, actionsCursor) {
+  if (!coding) return '';
+  const prHref = automationResourceHref(coding.prUrl);
+  const pr = coding.prNumber ? (prHref ? `<a class="mono" href="${escape(prHref)}" target="_blank" rel="noopener noreferrer">#${escape(coding.prNumber)}</a>` : `<span class="mono">#${escape(coding.prNumber)}</span>`) : 'Not opened';
+  const receipts = automationList(actions);
+  const decision = (action) => `${escape(action.decision)}<small>${escape(action.reasonCode)}</small>`;
+  const rows = receipts.length ? receipts.map((action) => `<tr>
+        <td>${time(action.createdAt)}</td>
+        <td class="mono">${escape(action.origin)}</td>
+        <th scope="row" class="mono">${escape(action.step)}</th>
+        <td class="mono">${escape(action.actionClass)}</td>
+        <td class="mono wrap">${decision(action)}</td>
+        <td class="mono">${escape(action.state)}</td>
+        <td class="mono wrap">${escape(automationActionOutcome(action.outcome))}</td>
+      </tr>`).join('') : '<tr><td colspan="7">No actions recorded yet.</td></tr>';
+  const cards = receipts.length ? receipts.map((action) => `<li><h3 class="mono">${escape(action.step)}</h3><dl><dt>Time</dt><dd>${time(action.createdAt)}</dd><dt>Origin</dt><dd class="mono">${escape(action.origin)}</dd><dt>Class</dt><dd class="mono">${escape(action.actionClass)}</dd><dt>Decision</dt><dd class="mono wrap">${decision(action)}</dd><dt>State</dt><dd class="mono">${escape(action.state)}</dd><dt>Outcome</dt><dd class="mono wrap">${escape(automationActionOutcome(action.outcome))}</dd></dl></li>`).join('')
+    : '<li class="empty"><h3>No actions recorded yet.</h3></li>';
+  const older = typeof actionsCursor === 'string' && actionsCursor
+    ? `<div class="row-actions"><button type="button" data-automation-older-actions="${escape(actionsCursor)}">Show older actions</button></div>`
+    : '';
+  return `
+    <section class="panel" aria-labelledby="automation-coding-heading">
+      <h2 id="automation-coding-heading" tabindex="-1">Coding</h2>
+      <p>The runner commits, pushes and opens the pull request itself after the agent finishes and verification passes. It never merges.</p>
+      <dl class="facts">
+        <dt>Phase</dt><dd class="mono">${escape(coding.phase)}</dd>
+        <dt>Project</dt><dd class="mono wrap">${escape(coding.projectId)}</dd>
+        <dt>Branch</dt><dd class="mono wrap">${automationText(coding.branch, 'Not created')}</dd>
+        <dt>Commit</dt><dd class="mono wrap">${automationText(coding.commitSha, 'None')}</dd>
+        <dt>Pull request</dt><dd>${pr}</dd>
+      </dl>
+      <div class="desktop-table"><table><caption>${escape(receipts.length)} brokered actions</caption><thead><tr><th>Time</th><th>Origin</th><th>Step</th><th>Class</th><th>Decision</th><th>State</th><th>Outcome</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <ul class="mobile-list">${cards}</ul>${older}
+    </section>`;
+}
+
+export function renderAutomationRunDetail({ workflow, result = null, transitions = [], ruleName, actions = [], actionsCursor = null } = {}) {
+  if (!workflow) return '<div class="empty"><h3>Automation run not found.</h3><p>It may have been purged after the retention window or belong to another identity.</p></div>';
+  const cancel = automationWorkflowIsTerminal(workflow.state) ? '' : `<div class="row-actions"><button class="danger" type="button" data-automation-cancel="${escape(workflow.id)}">Cancel run</button></div>`;
+  const resultBody = typeof result === 'string' && result
+    ? `<pre class="automation-result"><code>${escape(result)}</code></pre>`
+    : `<p class="empty-note">${automationWorkflowIsTerminal(workflow.state) ? 'This run recorded no result.' : 'The result appears here when the agent finishes.'}</p>`;
+  const steps = automationList(transitions);
+  const timeline = steps.length ? steps.map((step) => `<li class="activity-event"><div class="record-heading"><span class="mono">${time(step.at)}</span>${automationPill(AUTOMATION_WORKFLOW_STATE, step.toState)}</div><p><strong>${step.fromState ? `${escape(automationWorkflowStateLabel(step.fromState))} → ` : ''}${escape(automationWorkflowStateLabel(step.toState))}</strong></p><p class="activity-meta">${step.actor === 'owner' ? 'Owner' : 'System'}${step.code ? ` · <span class="mono wrap">${escape(step.code)}</span>` : ''}</p></li>`).join('')
+    : '<li class="empty">No transitions recorded.</li>';
+  return `
+    <nav aria-label="Breadcrumb"><a href="/dashboard/automations">Automations</a><span>Run ${escape(automationShortId(workflow.id))}</span></nav>
+    <div class="record-heading">
+      <div><h2 id="automation-run-heading">${automationResource(workflow)}</h2><p>${automationPill(AUTOMATION_WORKFLOW_STATE, workflow.state)} ${renderCopyChip({ value: workflow.id, label: 'Run ID' })}</p></div>
+      ${cancel}
+    </div>
+    <section class="panel" aria-labelledby="automation-run-facts-heading">
+      <h2 id="automation-run-facts-heading">Run</h2>
+      <dl class="facts">
+        <dt>Label</dt><dd class="mono wrap">${escape(workflow.label)}</dd>
+        <dt>Event</dt><dd class="mono">${escape(workflow.eventType)}</dd>
+        <dt>Rule</dt><dd>${escape(ruleName ?? workflow.ruleId)} <span class="mono">(generation ${escape(workflow.ruleGeneration)})</span></dd>
+        <dt>Delivery</dt><dd class="mono wrap">${escape(workflow.deliveryId)}</dd>
+        <dt>Workspace / agent</dt><dd>${automationWorkspaceLinks(workflow, true)}</dd>
+        <dt>Agent status</dt><dd class="mono">${automationText(workflow.agentStatus, 'Not started')}</dd>
+        <dt>Trace</dt><dd>${/^agent_[A-Za-z0-9_-]{20,80}$/.test(String(workflow.agentId ?? '')) ? `<a href="/dashboard/traces?agentId=${encodeURIComponent(workflow.agentId)}">View trace</a>` : 'Not started'}</dd>
+        <dt>Error</dt><dd class="mono wrap">${automationText(workflow.errorCode, 'None')}</dd>
+        ${workflow.state === 'WAITING_FOR_HUMAN' ? '<dt>Approval</dt><dd>Waiting for your decision. <a href="/dashboard/approvals">Review it on the Approvals page</a>.</dd>' : ''}
+        <dt>Publish</dt><dd>${automationPill(AUTOMATION_PUBLISH_STATE, workflow.publishState)}</dd>
+        <dt>Usage</dt><dd>${automationUsage(workflow.usage)}</dd>
+        <dt>Created</dt><dd>${time(workflow.createdAt)}</dd>
+        <dt>Updated</dt><dd>${time(workflow.updatedAt)}</dd>
+        <dt>Finished</dt><dd>${workflow.terminalAt ? time(workflow.terminalAt) : 'Not finished'}</dd>
+      </dl>
+    </section>${automationCodingSection(workflow.coding, actions, actionsCursor)}
+    <section class="panel" aria-labelledby="automation-result-heading">
+      <h2 id="automation-result-heading">Result</h2>
+      <p>The agent's answer, shown as plain text exactly as recorded.</p>
+      ${resultBody}
+    </section>
+    <section class="panel" aria-labelledby="automation-transitions-heading">
+      <h2 id="automation-transitions-heading">Transitions</h2>
+      <ol class="activity-list automation-transitions">${timeline}</ol>
+    </section>
+  `;
+}
+
+const automationEventsText = (events) => automationList(events).map((event) => (AUTOMATION_GITHUB_EVENTS.find(([id]) => id === event)?.[1] ?? event)).join(', ');
+
+/** One rule's trigger in a sentence, for every provider's match shape. */
+export function automationMatchSummary(rule) {
+  const match = rule?.match ?? {};
+  const provider = automationMatchProvider(match);
+  const filters = `${match.ignoreBots === false ? ' · bots allowed' : ''}${automationList(match.actorAllowlist).length ? ` · ${escape(match.actorAllowlist.length)} allowed actors` : ''}`;
+  const labelText = match.label ? `label <span class="mono">${escape(match.label)}</span>` : '';
+  if (provider === 'github') {
+    return `<span class="mono wrap">${escape(match.repository)}</span><small>${escape(automationEventsText(match.events))} · ${labelText}${filters}</small>`;
+  }
+  const checkout = rule?.action?.repository ? ` · checks out <span class="mono">${escape(rule.action.repository)}</span>` : '';
+  if (provider === 'custom') {
+    return `<span class="mono wrap">${escape(match.event)}</span><small>Custom event${labelText ? ` · ${labelText}` : ''}${checkout}</small>`;
+  }
+  const scope = provider === 'jira' ? match.projectKey : match.teamKey;
+  const target = provider === 'jira' ? match.toStatus : match.toState;
+  const trigger = match.trigger === 'label_added' ? labelText : `moved to ${target ? `<span class="mono">${escape(target)}</span>` : 'any state'}`;
+  return `<span class="mono wrap">${escape(automationProviderLabel(provider))} ${escape(scope ?? 'any team')}</span><small>${trigger}${filters}${checkout}</small>`;
+}
+
+function automationRuleActions(rule) {
+  const id = escape(rule.id);
+  const generation = escape(rule.generation);
+  return `<div class="row-actions">
+          <button type="button" data-automation-rule-edit="${id}">Edit</button>
+          <button type="button" data-automation-rule-toggle="${id}" data-next-enabled="${rule.enabled ? 'false' : 'true'}" data-generation="${generation}">${rule.enabled ? 'Disable' : 'Enable'}</button>
+          <button type="button" data-automation-rule-test="${id}">Test event</button>
+          <button class="danger" type="button" data-automation-rule-delete="${id}" data-generation="${generation}" data-rule-name="${escape(rule.name)}">Delete</button>
+        </div>`;
+}
+
+export function renderAutomationRules({ rules = [], connections = [], profiles = [] } = {}) {
+  const list = automationList(rules);
+  const connectionNames = new Map(automationList(connections).map((connection) => [connection.id, connection.name]));
+  const profileNames = new Map(automationList(profiles).map((profile) => [profile.id, profile.displayName]));
+  const enabledPill = (rule) => `<span class="status${rule.enabled ? ' enabled' : ''}">${rule.enabled ? 'Enabled' : 'Disabled'}</span>`;
+  const match = (rule) => automationMatchSummary(rule);
+  const agent = (rule) => `${escape(profileNames.get(rule.action?.profileId) ?? rule.action?.profileId)}<small>${rule.action?.publishComment ? 'Posts a comment' : 'No comment'} · ${rule.action?.coding ? 'Coding: opens a pull request' : `${escape(automationList(rule.action?.proxyOperations).length)} operations`}</small>`;
+  const connection = (rule) => escape(connectionNames.get(rule.connectionId) ?? rule.connectionId);
+  const rows = list.length ? list.map((rule) => `<tr>
+        <th scope="row">${escape(rule.name)}<small class="mono wrap">${escape(rule.id)}</small></th>
+        <td class="wrap">${connection(rule)}</td>
+        <td>${match(rule)}</td>
+        <td class="wrap">${agent(rule)}</td>
+        <td>${enabledPill(rule)}</td>
+        <td>${time(rule.updatedAt)}</td>
+        <td>${automationRuleActions(rule)}</td>
+      </tr>`).join('') : '<tr><td colspan="7">No rules yet.</td></tr>';
+  const cards = list.length ? list.map((rule) => `<li><h3>${escape(rule.name)}</h3><dl><dt>Connection</dt><dd>${connection(rule)}</dd><dt>Match</dt><dd>${match(rule)}</dd><dt>Agent</dt><dd>${agent(rule)}</dd><dt>Status</dt><dd>${enabledPill(rule)}</dd></dl>${automationRuleActions(rule)}</li>`).join('')
+    : '<li class="empty"><h3>No rules yet.</h3><p>A rule says which event starts an agent, and what that agent is told to do.</p></li>';
+  const note = automationList(connections).length
+    ? ''
+    : '<div class="page-note"><strong>Create a connection first.</strong> Rules listen to a webhook connection (GitHub, Linear, Jira or a custom sender). <a href="/dashboard/automations/connections">Open Connections</a> to create one.</div>';
+  const profileNote = automationList(profiles).length
+    ? ''
+    : '<p class="warning" role="status">No model profiles are available. Add one on <a href="/dashboard/models">Models &amp; Budgets</a> before saving a rule.</p>';
+  return `${renderResourcePage({
+    note: `${note}${profileNote}`,
+    body: `<section class="automation-rules" aria-labelledby="automation-rules-heading"><div class="record-heading"><div><h2 id="automation-rules-heading">Rules</h2><p>Rules match exactly on their connection's provider: a GitHub repository and label, a Linear team or Jira project label or state change, or a custom event name. New rules start disabled until you enable them.</p></div></div><div class="desktop-table"><table><caption>${escape(list.length)} automation rules</caption><thead><tr><th>Name</th><th>Connection</th><th>Match</th><th>Agent</th><th>Status</th><th>Updated</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div><ul class="mobile-list">${cards}</ul></section>`
+  })}<div id="automation-dialog-host"></div>`;
+}
+
+const automationChecked = (value) => (value ? ' checked' : '');
+const automationNumberField = ({ id, name, label, value, min, max, step = 1, help }) => `<label for="${id}">${escape(label)}<input id="${id}" name="${name}" type="number" inputmode="${step === 1 ? 'numeric' : 'decimal'}" min="${min}" max="${max}" step="${step}" value="${escape(value)}" required></label>${help ? `<p class="field-help">${escape(help)}</p>` : ''}`;
+const automationTextField = ({ id, name, label, value, required = false, maxlength = 100, placeholder = '', help }) => `<label for="${id}">${escape(label)}<input id="${id}" name="${name}"${required ? ' required' : ''} maxlength="${maxlength}" autocomplete="off" spellcheck="false"${placeholder ? ` placeholder="${escape(placeholder)}"` : ''} value="${escape(value ?? '')}"></label>${help ? `<p class="field-help">${help}</p>` : ''}`;
+const automationProviderOf = (connections, connectionId) => automationList(connections).find((connection) => connection.id === connectionId)?.provider ?? 'github';
+
+/** The bot and actor filters every provider except custom shares. */
+function automationActorFields(match, provider) {
+  const github = provider === 'github';
+  const bots = github ? "Ignore bot senders (this harness's own GitHub App is always ignored when its slug is configured)" : 'Ignore bot and integration actors';
+  return `<label class="checkbox-label"><input type="checkbox" name="ignoreBots"${automationChecked(match.ignoreBots !== false)}><span>${escape(bots)}</span></label>
+      ${automationTextField({ id: 'automation-rule-actors', name: 'actorAllowlist', label: 'Allowed actors (optional)', value: automationList(match.actorAllowlist).join(', '), maxlength: 13000, placeholder: github ? 'octocat, hubot' : provider === 'jira' ? 'account id' : 'user id or email',
+    help: github ? 'Comma-separated GitHub logins. Leave empty to let anyone who can label trigger the rule.' : `Comma-separated ${provider === 'jira' ? 'Jira account ids' : 'Linear user ids or emails'}; display names never match. Leave empty to let anyone trigger the rule.` })}`;
+}
+
+/**
+ * The provider-specific "When" fields of a rule, plus the checkout repository every non-GitHub
+ * rule must pin. The dialog swaps this block when a new rule's connection changes provider.
+ */
+export function renderAutomationRuleMatchFields(provider = 'github', match = {}, action = {}) {
+  if (provider === 'github') {
+    const events = automationList(match.events).length ? match.events : ['issues'];
+    const eventBoxes = AUTOMATION_GITHUB_EVENTS.map(([id, label]) => `<label class="checkbox-label"><input type="checkbox" name="events" value="${id}"${automationChecked(events.includes(id))}><span>${escape(label)} <code class="mono">${id}</code></span></label>`).join('');
+    return `<label for="automation-rule-repository">Repository<input id="automation-rule-repository" name="repository" required maxlength="140" autocomplete="off" spellcheck="false" placeholder="owner/name" value="${escape(match.repository ?? '')}"></label>
+      <p class="field-help">Exact GitHub <code>owner/name</code>, without <code>.git</code>.</p>
+      <div role="group" aria-label="Events">${eventBoxes}</div>
+      <label for="automation-rule-label">Added label<input id="automation-rule-label" name="label" required maxlength="100" autocomplete="off" value="${escape(match.label ?? '')}"></label>
+      ${automationActorFields(match, provider)}`;
+  }
+  const checkout = automationTextField({ id: 'automation-rule-checkout', name: 'checkoutRepository', label: 'Repository to check out', value: action.repository, required: true, maxlength: 140, placeholder: 'owner/name',
+    help: `The GitHub <code>owner/name</code> the workspace opens. ${escape(automationProviderLabel(provider))} events never choose a repository.` });
+  if (provider === 'custom') {
+    return `${automationTextField({ id: 'automation-rule-event', name: 'event', label: 'Event name', value: match.event, required: true, maxlength: 64, placeholder: 'deploy.finished', help: 'Exact <code>event</code> field of the signed payload: letters, digits and <code>. _ : -</code>.' })}
+      ${automationTextField({ id: 'automation-rule-label', name: 'label', label: 'Label (optional)', value: match.label, help: 'When set, the event must also carry this label.' })}
+      ${checkout}`;
+  }
+  const [stateTrigger, stateLabel] = AUTOMATION_STATE_TRIGGERS[provider] ?? ['state_changed', 'Moved to a state'];
+  const jira = provider === 'jira';
+  const trigger = match.trigger === stateTrigger ? stateTrigger : 'label_added';
+  const triggerOptions = [['label_added', 'Label added'], [stateTrigger, stateLabel]].map(([id, label]) => `<option value="${id}"${trigger === id ? ' selected' : ''}>${escape(label)}</option>`).join('');
+  const scope = jira
+    ? automationTextField({ id: 'automation-rule-scope', name: 'projectKey', label: 'Project key', value: match.projectKey, required: true, maxlength: 20, placeholder: 'ENG', help: 'The <code>ENG</code> of <code>ENG-123</code>.' })
+    : automationTextField({ id: 'automation-rule-scope', name: 'teamKey', label: 'Team key (optional)', value: match.teamKey, maxlength: 16, placeholder: 'ENG', help: 'The <code>ENG</code> of <code>ENG-123</code>. Leave empty to match every team the webhook covers.' });
+  return `${scope}
+      <label for="automation-rule-trigger">Trigger<select id="automation-rule-trigger" name="trigger">${triggerOptions}</select></label>
+      ${automationTextField({ id: 'automation-rule-label', name: 'label', label: 'Added label', value: match.label, help: 'Used when the trigger is Label added.' })}
+      ${automationTextField({ id: 'automation-rule-to-state', name: 'toState', label: jira ? 'Status (optional)' : 'Workflow state (optional)', value: jira ? match.toStatus : match.toState, help: `Used when the trigger is ${escape(stateLabel)}. Leave empty to match any ${jira ? 'status' : 'state'}.` })}
+      ${automationActorFields(match, provider)}
+      ${checkout}`;
+}
+
+/** The create/edit form for one rule. An edit cannot move a rule to another connection, so that field is fixed. */
+export function renderAutomationRuleDialog({ rule, connections = [], profiles = [] } = {}) {
+  const editing = Boolean(rule);
+  const match = rule?.match ?? {};
+  const action = rule?.action ?? {};
+  const provider = editing ? automationMatchProvider(match) : automationProviderOf(connections, automationList(connections)[0]?.id);
+  const budget = { ...AUTOMATION_RULE_DEFAULTS, ...(action.budget ?? {}) };
+  const operations = automationList(action.proxyOperations).length ? action.proxyOperations : AUTOMATION_DEFAULT_PROXY_OPERATIONS;
+  const connectionOptions = automationList(connections).map((connection) => `<option value="${escape(connection.id)}" data-provider="${escape(connection.provider ?? 'github')}"${rule?.connectionId === connection.id ? ' selected' : ''}>${escape(connection.name)} · ${escape(automationProviderLabel(connection.provider ?? 'github'))}${connection.enabled ? '' : ' (disabled)'}</option>`).join('');
+  const profileList = automationList(profiles);
+  const missingProfile = action.profileId && !profileList.some((profile) => profile.id === action.profileId)
+    ? `<option value="${escape(action.profileId)}" selected>${escape(action.profileId)} (not found)</option>` : '';
+  const profileOptions = profileList.map((profile) => `<option value="${escape(profile.id)}"${action.profileId === profile.id ? ' selected' : ''}>${escape(profile.displayName)} (${escape(profile.id)})${profile.status && profile.status !== 'ACTIVE' ? ` - ${escape(String(profile.status).toLowerCase())}` : ''}</option>`).join('');
+  const operationBoxes = AUTOMATION_PROXY_OPERATIONS.map((operation) => `<label class="checkbox-label"><input type="checkbox" name="proxyOperations" value="${operation}"${automationChecked(operations.includes(operation))}><span><code class="mono">${operation}</code></span></label>`).join('');
+  const costUsd = Number.isFinite(budget.maxCostMicros) ? String(budget.maxCostMicros / 1_000_000) : '2';
+  const body = `
+    <input type="hidden" name="ruleId" value="${escape(rule?.id ?? '')}">
+    <input type="hidden" name="expectedGeneration" value="${escape(rule?.generation ?? '')}">
+    <label for="automation-rule-name">Rule name<input id="automation-rule-name" name="name" required maxlength="100" autocomplete="off" value="${escape(rule?.name ?? '')}"></label>
+    <label for="automation-rule-connection">Connection<select id="automation-rule-connection" name="connectionId" required${editing ? ' disabled' : ''}>${connectionOptions}</select></label>
+    ${editing ? '<p class="field-help">A rule stays on the connection it was created for.</p>' : ''}
+    <fieldset class="automation-fieldset"><legend>When</legend>
+      <div id="automation-rule-match" class="automation-match" data-provider="${escape(provider)}">${renderAutomationRuleMatchFields(provider, match, action)}</div>
+    </fieldset>
+    <fieldset class="automation-fieldset"><legend>Then</legend>
+      <label for="automation-rule-ref">Branch or tag (optional)<input id="automation-rule-ref" name="ref" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Default branch" value="${escape(action.ref ?? '')}"></label>
+      <label for="automation-rule-profile">Model profile<select id="automation-rule-profile" name="profileId" required>${missingProfile}${profileOptions}</select></label>
+      <label for="automation-rule-instructions">Instructions<textarea id="automation-rule-instructions" name="instructions" required maxlength="16000" spellcheck="true">${escape(action.instructions ?? '')}</textarea></label>
+      <p class="field-help">The agent also receives the source issue, pull request or ticket title and body as untrusted context.</p>
+      <div role="group" aria-label="Allowed operations">${operationBoxes}</div>
+      <label class="checkbox-label"><input type="checkbox" name="publishComment"${automationChecked(action.publishComment === true)}><span>Post the agent's answer as one comment on the source issue, pull request or ticket</span></label>
+      <p class="field-help">Linear and Jira comments need the connection's outbound credential.</p>
+    </fieldset>
+    <fieldset class="automation-fieldset"><legend>Coding (optional)</legend>
+      <p class="field-help">Fill all three to let the agent change code. The project's execution policy decides every action, the allowed operations above are replaced by the coding tool set, and the runner opens a pull request on an <code>agent/</code> branch after the verify command passes. It never merges. Needs <code>AGENT_CODING_ENABLED=true</code> on the runner.</p>
+      <label for="automation-rule-coding-project">Policy project<input id="automation-rule-coding-project" name="codingProjectId" maxlength="84" autocomplete="off" spellcheck="false" placeholder="prj_…" value="${escape(action.coding?.projectId ?? '')}"></label>
+      <label for="automation-rule-coding-verify">Verify command<input id="automation-rule-coding-verify" name="codingVerifyCommand" maxlength="512" autocomplete="off" spellcheck="false" placeholder="npm test" value="${escape(action.coding?.verifyCommand ?? '')}"></label>
+      <p class="field-help">Plain space-separated words without shell syntax. It must pass before anything is committed.</p>
+      <label for="automation-rule-coding-base">Pull request base branch<input id="automation-rule-coding-base" name="codingBaseBranch" maxlength="200" autocomplete="off" spellcheck="false" placeholder="main" value="${escape(action.coding?.baseBranch ?? '')}"></label>
+    </fieldset>
+    <fieldset class="automation-fieldset"><legend>Limits</legend>
+      ${automationNumberField({ id: 'automation-rule-ttl', name: 'ttlSeconds', label: 'Time limit (seconds)', value: budget.ttlSeconds, min: 60, max: 7200 })}
+      ${automationNumberField({ id: 'automation-rule-input-tokens', name: 'maxInputTokens', label: 'Max input tokens', value: budget.maxInputTokens, min: 1, max: 2000000 })}
+      ${automationNumberField({ id: 'automation-rule-output-tokens', name: 'maxOutputTokens', label: 'Max output tokens', value: budget.maxOutputTokens, min: 1, max: 2000000 })}
+      ${automationNumberField({ id: 'automation-rule-cost', name: 'maxCostUsd', label: 'Max cost (USD)', value: costUsd, min: 0, max: 100, step: 0.000001 })}
+      ${automationNumberField({ id: 'automation-rule-cooldown', name: 'cooldownSeconds', label: 'Cooldown (seconds)', value: action.cooldownSeconds ?? AUTOMATION_RULE_DEFAULTS.cooldownSeconds, min: 0, max: 86400, help: 'A repeat trigger on the same resource is ignored for this long after a run ends.' })}
+      ${automationNumberField({ id: 'automation-rule-concurrency', name: 'maxConcurrent', label: 'Max concurrent runs', value: action.maxConcurrent ?? AUTOMATION_RULE_DEFAULTS.maxConcurrent, min: 1, max: 5 })}
+    </fieldset>
+    <label class="checkbox-label"><input type="checkbox" name="enabled"${automationChecked(rule?.enabled === true)}><span>Enabled</span></label>`;
+  return renderFormDialog({
+    id: 'automation-rule-dialog', title: editing ? 'Edit rule' : 'New rule',
+    description: 'A matching delivery opens a workspace and runs one agent with these instructions.',
+    formId: 'automation-rule-form', submitId: 'automation-rule-submit', submitLabel: editing ? 'Save rule' : 'Create rule', body
+  });
+}
+
+/** The sample's scope prefilled from the rule: team or project key, or the custom event name. */
+const automationPreviewScope = (provider, match) => (provider === 'jira' ? match.projectKey : provider === 'custom' ? match.event : match.teamKey) ?? '';
+
+/**
+ * A sample delivery checked against one saved rule without starting anything. GitHub keeps its
+ * original sample; every other provider sends the normalized sample the runner matches on.
+ */
+export function renderAutomationPreviewDialog(rule, provider = automationMatchProvider(rule?.match)) {
+  const match = rule?.match ?? {};
+  const intro = { id: 'automation-preview-dialog', title: 'Test event', description: `Check whether a sample delivery would match "${rule?.name ?? 'this rule'}". Nothing is started.`, formId: 'automation-preview-form', submitId: 'automation-preview-submit', submitLabel: 'Test event' };
+  const head = `<input type="hidden" name="ruleId" value="${escape(rule?.id ?? '')}"><input type="hidden" name="provider" value="${escape(provider)}">`;
+  const result = '<div id="automation-preview-result" class="automation-preview-result" aria-live="polite"></div>';
+  if (provider === 'github') {
+    const firstEvent = automationList(match.events)[0] ?? 'issues';
+    const eventOptions = AUTOMATION_GITHUB_EVENTS.map(([id, label]) => `<option value="${id}"${id === firstEvent ? ' selected' : ''}>${escape(label)}</option>`).join('');
+    const senderOptions = AUTOMATION_SENDER_TYPES.map((type) => `<option value="${type}">${type}</option>`).join('');
+    return renderFormDialog({
+      ...intro,
+      body: `${head}
+      <label for="automation-preview-event">Event<select id="automation-preview-event" name="event">${eventOptions}</select></label>
+      <label for="automation-preview-repository">Repository<input id="automation-preview-repository" name="repository" required autocomplete="off" spellcheck="false" value="${escape(match.repository ?? '')}"></label>
+      <label for="automation-preview-label">Added label<input id="automation-preview-label" name="label" required maxlength="100" autocomplete="off" value="${escape(match.label ?? '')}"></label>
+      <label for="automation-preview-sender">Sender login<input id="automation-preview-sender" name="senderLogin" required maxlength="45" autocomplete="off" spellcheck="false" placeholder="octocat"></label>
+      <label for="automation-preview-sender-type">Sender type<select id="automation-preview-sender-type" name="senderType">${senderOptions}</select></label>
+      ${result}`
+    });
+  }
+  const stateTrigger = AUTOMATION_STATE_TRIGGERS[provider]?.[0];
+  const eventTypes = AUTOMATION_PROVIDER_EVENT_TYPES[provider] ?? [];
+  const selected = stateTrigger && match.trigger === stateTrigger ? eventTypes.find((type) => type.endsWith(stateTrigger)) : eventTypes[0];
+  const eventOptions = eventTypes.map((type) => `<option value="${escape(type)}"${type === selected ? ' selected' : ''}>${escape(type)}</option>`).join('');
+  const stateFields = stateTrigger ? `
+      ${automationTextField({ id: 'automation-preview-from-state', name: 'fromState', label: 'From state (optional)', value: '' })}
+      ${automationTextField({ id: 'automation-preview-to-state', name: 'toState', label: 'To state (optional)', value: provider === 'jira' ? match.toStatus : match.toState, help: 'Used by state and status events.' })}` : '';
+  const scopeLabel = provider === 'jira' ? 'Project key' : provider === 'custom' ? 'Event name' : 'Team key';
+  return renderFormDialog({
+    ...intro,
+    body: `${head}
+      <label for="automation-preview-event-type">Event type<select id="automation-preview-event-type" name="eventType">${eventOptions}</select></label>
+      ${automationTextField({ id: 'automation-preview-scope', name: 'scope', label: scopeLabel, value: automationPreviewScope(provider, match) || (provider === 'linear' ? 'ENG' : ''), required: true, maxlength: 200 })}
+      ${automationTextField({ id: 'automation-preview-label', name: 'label', label: provider === 'custom' ? 'Label (optional)' : 'Added label (optional)', value: match.label })}
+      ${stateFields}
+      ${automationTextField({ id: 'automation-preview-actor', name: 'actorLogin', label: 'Actor', value: '', required: true, maxlength: 254, placeholder: 'user id or email' })}
+      <label class="checkbox-label"><input type="checkbox" name="actorIsBot"><span>The actor is a bot or integration</span></label>
+      ${result}`
+  });
+}
+
+export function renderAutomationPreviewResult(preview) {
+  const matched = preview?.matched === true;
+  return `<p><span class="status${matched ? ' succeeded' : ' failed'}">${matched ? 'Would match' : 'Would not match'}</span> <span class="wrap">${escape(preview?.reason ?? '')}</span></p>`;
+}
+
+const automationCountsText = (counts) => (counts
+  ? AUTOMATION_DELIVERY_STATES.map((state) => `${escape(countOf(counts[state] ?? 0))} ${escape(AUTOMATION_DELIVERY_STATE[state][0].toLowerCase())}`).join(' · ')
+  : 'Not reported');
+
+/** Health facts for one connection, or one line saying health could not be read. */
+function automationHealthFacts(health, available) {
+  if (!available) return '<dt>Health</dt><dd>Not available right now</dd>';
+  if (!health) return '';
+  const quarantine = health.lastQuarantine
+    ? `<span class="mono wrap">${escape(health.lastQuarantine.reason)}</span><small>${time(health.lastQuarantine.at)}</small>`
+    : 'None';
+  return `<dt>Last 24 hours</dt><dd>${automationCountsText(health.last24h)}</dd><dt>Last 7 days</dt><dd>${automationCountsText(health.last7d)}</dd><dt>Last quarantine</dt><dd>${quarantine}</dd>`;
+}
+
+/** Whether results can be posted back: GitHub uses the harness App, the others a stored credential. */
+function automationOutboundText(connection) {
+  if (connection.provider === 'github') return 'Uses the GitHub App when one is installed';
+  if (connection.provider === 'custom') return 'Not supported';
+  return connection.outboundConfigured ? '<span class="status enabled">Configured</span>' : '<span class="status">Not configured</span>';
+}
+
+/** Linear and Jira keep a stored outbound credential; Clear is offered only while one is set. */
+function automationCredentialActions(connection, id, generation) {
+  if (connection.provider !== 'linear' && connection.provider !== 'jira') return '';
+  const name = escape(connection.name);
+  const clear = connection.outboundConfigured
+    ? `<button class="danger" type="button" data-automation-credentials-clear="${id}" data-generation="${generation}" data-connection-name="${name}">Clear credentials</button>`
+    : '';
+  return `
+        <button type="button" data-automation-credentials-edit="${id}" data-provider="${escape(connection.provider)}" data-generation="${generation}" data-connection-name="${name}">Outbound credentials</button>${clear}`;
+}
+
+/**
+ * Replaces a connection's stored outbound credential. The inputs are write-only: no value attribute,
+ * so nothing stored is ever rendered, and the loader clears them as soon as the form is sent.
+ */
+export function renderAutomationCredentialsDialog(connection) {
+  const jira = connection?.provider === 'jira';
+  const fields = jira
+    ? `<label for="automation-credentials-email">Account email<input id="automation-credentials-email" name="email" type="email" required maxlength="254" autocomplete="off" spellcheck="false"></label>
+      ${automationSecretField({ id: 'automation-credentials-token', name: 'apiToken', label: 'API token', help: 'Replaces the stored credential. Stored sealed in the runner and never shown again.' })}`
+    : automationSecretField({ id: 'automation-credentials-key', name: 'apiKey', label: 'API key', help: 'Replaces the stored credential. Stored sealed in the runner and never shown again.' });
+  return renderFormDialog({
+    id: 'automation-credentials-dialog', title: 'Outbound credentials',
+    description: `Used only to post the agent's answer back as a comment on ${connection?.name ?? 'this connection'}'s ${jira ? 'Jira site' : 'Linear workspace'}.`,
+    formId: 'automation-credentials-form', submitId: 'automation-credentials-submit', submitLabel: 'Save credentials',
+    body: fields
+  });
+}
+
+function automationConnectionCard(connection, origin, health, healthAvailable) {
+  const id = escape(connection.id);
+  const generation = escape(connection.generation);
+  const url = automationWebhookUrl(origin, connection.webhookPath);
+  const baseUrl = connection.config?.baseUrl ? `<dt>Jira site</dt><dd class="mono wrap">${escape(connection.config.baseUrl)}</dd>` : '';
+  return `<li class="panel automation-connection"><div class="record-heading"><div><h3>${escape(connection.name)}</h3><p><span class="status${connection.enabled ? ' enabled' : ''}">${connection.enabled ? 'Enabled' : 'Disabled'}</span> <span>${escape(automationProviderLabel(connection.provider))}</span></p></div><div class="row-actions">
+        <button type="button" data-automation-connection-toggle="${id}" data-next-enabled="${connection.enabled ? 'false' : 'true'}" data-generation="${generation}">${connection.enabled ? 'Disable' : 'Enable'}</button>
+        <button type="button" data-automation-connection-rotate="${id}" data-generation="${generation}" data-connection-name="${escape(connection.name)}">Rotate secret</button>${automationCredentialActions(connection, id, generation)}
+        <button class="danger" type="button" data-automation-connection-delete="${id}" data-generation="${generation}" data-connection-name="${escape(connection.name)}">Delete</button>
+      </div></div><dl class="facts"><dt>Provider</dt><dd class="mono">${escape(connection.provider)}</dd><dt>Webhook URL</dt><dd>${renderCopyChip({ value: url, label: 'Webhook URL' })}</dd><dt>Webhook path</dt><dd class="mono wrap">${escape(connection.webhookPath)}</dd>${baseUrl}<dt>Post back</dt><dd>${automationOutboundText(connection)}</dd><dt>Connection ID</dt><dd class="mono wrap">${id}</dd><dt>Secret rotated</dt><dd>${optionalTime(connection.secretRotatedAt)}</dd><dt>Last delivery</dt><dd>${optionalTime(health?.lastDeliveryAt ?? connection.lastDeliveryAt)}</dd>${automationHealthFacts(health, healthAvailable)}<dt>Created</dt><dd>${optionalTime(connection.createdAt)}</dd></dl></li>`;
+}
+
+/** A write-only credential input: a password field with no value attribute, cleared after submit. */
+const automationSecretField = ({ id, name, label, help }) => `<label for="${id}">${escape(label)}<input id="${id}" name="${name}" type="password" minlength="8" maxlength="1024" autocomplete="new-password" spellcheck="false" data-write-only></label><p class="field-help">${escape(help)}</p>`;
+
+/** The create form: provider fields sit in disabled, hidden fieldsets so only the chosen provider's fields submit. */
+function renderAutomationConnectionDialog() {
+  const providerOptions = AUTOMATION_PROVIDERS.map(([id, label]) => `<option value="${id}"${id === 'github' ? ' selected' : ''}>${escape(label)}</option>`).join('');
+  const body = `<label for="automation-connection-name">Connection name<input id="automation-connection-name" name="name" required maxlength="100" autocomplete="off" placeholder="acme GitHub"></label>
+    <label for="automation-connection-provider">Provider<select id="automation-connection-provider" name="provider" required>${providerOptions}</select></label>
+    <fieldset class="automation-fieldset" data-automation-provider-fields="linear" hidden disabled><legend>Linear</legend>
+      ${automationSecretField({ id: 'automation-connection-linear-key', name: 'apiKey', label: 'API key (optional)', help: 'Only used to post the agent\'s answer back as a comment. Stored sealed in the runner and never shown again.' })}
+    </fieldset>
+    <fieldset class="automation-fieldset" data-automation-provider-fields="jira" hidden disabled><legend>Jira</legend>
+      <label for="automation-connection-jira-site">Site URL<input id="automation-connection-jira-site" name="baseUrl" type="url" required maxlength="300" autocomplete="off" spellcheck="false" placeholder="https://example.atlassian.net"></label>
+      <label for="automation-connection-jira-email">Account email (optional)<input id="automation-connection-jira-email" name="email" type="email" maxlength="254" autocomplete="off" spellcheck="false"></label>
+      ${automationSecretField({ id: 'automation-connection-jira-token', name: 'apiToken', label: 'API token (optional)', help: 'Set with the account email to post answers back as comments. Stored sealed in the runner and never shown again.' })}
+    </fieldset>`;
+  return renderFormDialog({
+    id: 'automation-connection-dialog', title: 'New connection',
+    description: 'The signing secret is shown once after the connection is created and cannot be recovered.',
+    formId: 'automation-connection-form', submitId: 'automation-connection-submit', submitLabel: 'Create connection', body
+  });
+}
+
+/**
+ * `health` is the `connection_health` list, or `null` when it could not be read; the page still
+ * renders every connection either way.
+ */
+export function renderAutomationConnections({ connections = [], origin = '', health = [] } = {}) {
+  const list = automationList(connections);
+  const healthAvailable = health !== null;
+  const byId = new Map(automationList(health).map((entry) => [entry.connectionId, entry]));
+  const items = list.length ? list.map((connection) => automationConnectionCard(connection, origin, byId.get(connection.id), healthAvailable)).join('')
+    : '<li class="empty"><h3>No connections yet.</h3><p>Create a webhook connection to get a payload URL and a signing secret for GitHub, Linear, Jira or your own sender.</p></li>';
+  return `${renderResourcePage({
+    body: `<section aria-labelledby="automation-connections-heading"><div class="record-heading"><div><h2 id="automation-connections-heading">Connections</h2><p>Each connection is one webhook endpoint for one provider, with its own signing secret. Deliveries with a bad signature are refused and not recorded.</p></div></div><ul class="record-list automation-connection-list">${items}</ul></section>`
+  })}${renderAutomationConnectionDialog()}<div id="automation-dialog-host"></div>`;
+}
+
+/** Where to paste the URL and secret, per provider. */
+function automationSecretInstructions(connection) {
+  const name = `<strong>${escape(connection?.name ?? 'this connection')}</strong>`;
+  switch (connection?.provider) {
+    case 'linear':
+      return `<p>In Linear, a webhook made on the settings page signs with Linear's own secret, so create the webhook for ${name} through Linear's GraphQL API instead: as a workspace admin, call <code>webhookCreate</code> with this URL as <code>url</code>, this secret as <code>secret</code>, <code>resourceTypes: ["Issue"]</code>, and a <code>teamId</code> or <code>allPublicTeams: true</code>. After a rotation, set the new secret with <code>webhookUpdate</code>. Linear posts <code>application/json</code>.</p>`;
+    case 'jira':
+      return `<p>In Jira, as an admin, open <strong>Settings → System → WebHooks → Create a WebHook</strong> for ${name}, paste this URL and this secret into its <strong>Secret</strong> field, and select the <strong>Issue updated</strong> event. Jira posts <code>application/json</code>.</p>`;
+    case 'custom':
+      return `<p>Your sender posts <code>application/json</code> to this URL for ${name} with the <code>x-cloudharness-delivery</code>, <code>x-cloudharness-timestamp</code> and <code>x-cloudharness-signature</code> headers, signed with this secret.</p>`;
+    default:
+      return `<p>In GitHub, open the repository's <strong>Settings → Webhooks → Add webhook</strong> for ${name}. Use content type <code>application/json</code> and select the <strong>Issues</strong> and/or <strong>Pull requests</strong> events.</p>`;
+  }
+}
+
+/**
+ * The one-time reveal for a new or rotated signing secret. The secret itself is never
+ * rendered into markup: the loader writes it into the read-only field afterwards and
+ * clears it on dismissal, the same rule the API-key reveal follows.
+ */
+export function renderAutomationSecretPanel({ connection, origin = '', rotated = false } = {}) {
+  const url = automationWebhookUrl(origin, connection?.webhookPath);
+  const provider = automationProviderLabel(connection?.provider ?? 'github');
+  return `<section id="automation-secret-panel" class="panel automation-secret-panel" aria-labelledby="automation-secret-heading" tabindex="-1">
+      <h2 id="automation-secret-heading">${rotated ? 'Copy the new signing secret now' : 'Copy the webhook secret now'}</h2>
+      <p class="warning"><strong>This secret is shown once.</strong> It cannot be recovered after you dismiss this panel or leave the page. ${rotated ? `The previous secret no longer verifies deliveries, so update the ${escape(provider)} webhook now.` : 'Rotate the secret if you lose it.'}</p>
+      ${automationSecretInstructions(connection)}
+      <label for="automation-webhook-url">Payload URL</label>
+      <div class="automation-copy-row"><input id="automation-webhook-url" class="mono" readonly value="${escape(url)}"><button type="button" id="copy-automation-webhook-url">Copy URL</button></div>
+      <label for="automation-webhook-secret">Secret</label>
+      <div class="automation-copy-row"><input id="automation-webhook-secret" class="mono" readonly autocomplete="off" spellcheck="false"><button type="button" id="copy-automation-webhook-secret">Copy secret</button></div>
+      <p id="automation-secret-status" class="form-status" aria-live="polite"></p>
+      <div class="row-actions"><button type="button" class="accent-btn" id="dismiss-automation-secret">I saved the secret</button></div>
+    </section>`;
+}
+
+const automationDeliveryReplay = (delivery) => (delivery.replayable
+  ? `<button type="button" data-automation-delivery-replay="${escape(delivery.id)}" data-state="${escape(delivery.state)}">Replay</button>`
+  : '');
+
+export function renderAutomationDeliveries({ deliveries = [], connections = [], filters = {} } = {}) {
+  const list = automationList(deliveries);
+  const connectionNames = new Map(automationList(connections).map((connection) => [connection.id, connection.name]));
+  const connectionOptions = automationList(connections).map((connection) => `<option value="${escape(connection.id)}"${filters.connectionId === connection.id ? ' selected' : ''}>${escape(connection.name)}</option>`).join('');
+  const stateOptions = AUTOMATION_DELIVERY_STATES.map((state) => `<option value="${state}"${filters.state === state ? ' selected' : ''}>${escape(state === 'QUARANTINED' ? 'Quarantined (dead letter)' : AUTOMATION_DELIVERY_STATE[state][0])}</option>`).join('');
+  const resource = (delivery) => (delivery.repository || delivery.resourceRef ? `<span class="mono wrap">${escape(automationResourceText(delivery))}</span>` : '—');
+  const event = (delivery) => `<span class="mono">${escape(delivery.providerEvent)}</span>${delivery.eventType ? `<small class="mono">${escape(delivery.eventType)}</small>` : ''}`;
+  const empty = filters.state ? 'No deliveries in this state.' : 'No deliveries received yet.';
+  const rows = list.length ? list.map((delivery) => `<tr>
+        <th scope="row">${time(delivery.receivedAt)}</th>
+        <td class="wrap">${escape(connectionNames.get(delivery.connectionId) ?? delivery.connectionId)}</td>
+        <td>${event(delivery)}</td>
+        <td>${resource(delivery)}</td>
+        <td class="mono wrap">${automationText(delivery.label)}</td>
+        <td>${automationPill(AUTOMATION_DELIVERY_STATE, delivery.state)}</td>
+        <td class="mono wrap">${automationText(delivery.outcome)}</td>
+        <td class="mono">${escape(countOf(delivery.workflowsCreated))}</td>
+        <td class="mono wrap">${escape(delivery.providerDeliveryId)}</td>
+        <td>${automationDeliveryReplay(delivery)}</td>
+      </tr>`).join('') : `<tr><td colspan="10">${empty}</td></tr>`;
+  const cards = list.length ? list.map((delivery) => `<li><h3>${time(delivery.receivedAt)}</h3><dl><dt>Event</dt><dd>${event(delivery)}</dd><dt>Resource</dt><dd>${resource(delivery)}</dd><dt>Label</dt><dd class="mono wrap">${automationText(delivery.label)}</dd><dt>State</dt><dd>${automationPill(AUTOMATION_DELIVERY_STATE, delivery.state)}</dd><dt>Outcome</dt><dd class="mono wrap">${automationText(delivery.outcome)}</dd><dt>Runs</dt><dd class="mono">${escape(countOf(delivery.workflowsCreated))}</dd></dl>${delivery.replayable ? `<div class="row-actions">${automationDeliveryReplay(delivery)}</div>` : ''}</li>`).join('')
+    : `<li class="empty"><h3>${empty}</h3><p>Deliveries appear once a provider posts to a connection's webhook URL with a valid signature.</p></li>`;
+  return renderResourcePage({
+    filters: `<form id="automation-deliveries-filter" aria-label="Filter deliveries"><label for="automation-deliveries-connection">Connection</label><select id="automation-deliveries-connection" name="connectionId"><option value="">All connections</option>${connectionOptions}</select><label for="automation-deliveries-state">State</label><select id="automation-deliveries-state" name="state"><option value="">All states</option>${stateOptions}</select><button type="submit">Apply filter</button></form>`,
+    body: `<section aria-labelledby="automation-deliveries-heading"><div class="record-heading"><div><h2 id="automation-deliveries-heading">Recent deliveries</h2><p>Signed inbound webhooks, newest first. Deliveries are kept for 30 days. Quarantined deliveries verified but could not be read. Replay matches a stored event against the rules as they are now; a rule that already ran for that delivery is skipped.</p></div></div><div class="desktop-table"><table><caption>${escape(list.length)} deliveries</caption><thead><tr><th>Received</th><th>Connection</th><th>Event</th><th>Resource</th><th>Label</th><th>State</th><th>Outcome</th><th>Runs</th><th>Delivery ID</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div><ul class="mobile-list">${cards}</ul></section>`
+  });
+}
+
+const automationRate = (value) => (Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : 'No finished runs');
+const automationLatency = (value) => {
+  if (!Number.isFinite(value)) return '—';
+  return value < 1_000 ? `${value} ms` : value < 120_000 ? `${(value / 1_000).toFixed(1)} s` : `${(value / 60_000).toFixed(1)} min`;
+};
+const automationOutcomes = (entry) => `${escape(countOf(entry.completed))} completed · ${escape(countOf(entry.failed))} failed · ${escape(countOf(entry.cancelled + entry.expired))} cancelled or expired${entry.active ? ` · ${escape(countOf(entry.active))} active` : ''}`;
+const automationTokens = (entry) => `${escape(countOf(entry.inputTokens))} in · ${escape(countOf(entry.outputTokens))} out`;
+const automationLatencyText = (entry) => `p50 ${escape(automationLatency(entry.latencyP50Ms))} · p95 ${escape(automationLatency(entry.latencyP95Ms))}`;
+
+function automationMetricsTable({ id, title, caption, entries, nameOf }) {
+  const rows = entries.map((entry) => `<tr>
+        <th scope="row">${nameOf(entry)}</th>
+        <td class="mono">${escape(countOf(entry.workflows))}</td>
+        <td>${automationOutcomes(entry)}</td>
+        <td class="mono">${escape(automationRate(entry.successRate))}</td>
+        <td class="mono">${escape(costOf(entry.costMicros))}</td>
+        <td class="mono nowrap">${automationTokens(entry)}</td>
+        <td class="mono nowrap">${automationLatencyText(entry)}</td>
+      </tr>`).join('');
+  const cards = entries.map((entry) => `<li><h3>${nameOf(entry)}</h3><dl><dt>Runs</dt><dd class="mono">${escape(countOf(entry.workflows))}</dd><dt>Outcomes</dt><dd>${automationOutcomes(entry)}</dd><dt>Success rate</dt><dd class="mono">${escape(automationRate(entry.successRate))}</dd><dt>Cost</dt><dd class="mono">${escape(costOf(entry.costMicros))}</dd><dt>Tokens</dt><dd class="mono">${automationTokens(entry)}</dd><dt>Latency</dt><dd class="mono">${automationLatencyText(entry)}</dd></dl></li>`).join('');
+  return `<section class="panel" aria-labelledby="${id}"><h2 id="${id}">${escape(title)}</h2><div class="desktop-table"><table><caption>${escape(caption)}</caption><thead><tr><th>${escape(title === 'By provider' ? 'Provider' : 'Rule')}</th><th>Runs</th><th>Outcomes</th><th>Success rate</th><th>Cost</th><th>Tokens</th><th>Latency</th></tr></thead><tbody>${rows}</tbody></table></div><ul class="mobile-list">${cards}</ul></section>`;
+}
+
+/**
+ * Outcomes, cost and latency of runs created in the chosen window, per provider and per rule.
+ * `error` renders the read failure in place, keeping the window picker usable.
+ */
+export function renderAutomationMetrics({ metrics, windowDays = 7, error } = {}) {
+  const windowOptions = AUTOMATION_METRICS_WINDOWS.map((days) => `<option value="${days}"${Number(windowDays) === days ? ' selected' : ''}>${days === 1 ? 'Last 24 hours' : `Last ${days} days`}</option>`).join('');
+  const filters = `<form id="automation-metrics-filter" aria-label="Metrics window"><label for="automation-metrics-window">Window</label><select id="automation-metrics-window" name="windowDays">${windowOptions}</select><button type="submit">Apply</button></form>`;
+  const providers = automationList(metrics?.providers);
+  const rules = automationList(metrics?.rules);
+  const intro = `<div class="record-heading"><div><h2 id="automation-metrics-heading">Metrics</h2><p>Runs created${metrics?.since ? ` since ${time(metrics.since)}` : ' in the window'}. Success rate counts completed runs among finished ones; latency is the time from a run's creation to its end, for completed runs only.</p></div></div>`;
+  const body = error
+    ? `<div class="empty" role="alert"><h3>Metrics could not be loaded.</h3><p>${escape(error.message ?? 'The request could not be completed.')}</p><button type="button" data-automation-retry>Try again</button></div>`
+    : providers.length
+    ? `${automationMetricsTable({ id: 'automation-metrics-providers', title: 'By provider', caption: `${providers.length} providers`, entries: providers, nameOf: (entry) => escape(automationProviderLabel(entry.provider)) })}${automationMetricsTable({ id: 'automation-metrics-rules', title: 'By rule', caption: `${rules.length} rules, busiest first`, entries: rules, nameOf: (entry) => `${escape(entry.name)}<small>${escape(automationProviderLabel(entry.provider))}${entry.deleted ? ' · deleted' : ''}</small>` })}`
+    : '<div class="empty" role="status"><h3>No runs in this window.</h3><p>Metrics appear once a delivery matches an enabled rule and starts a run.</p></div>';
+  return renderResourcePage({ filters, body: `<section class="automation-metrics" aria-labelledby="automation-metrics-heading">${intro}${body}</section>` });
 }

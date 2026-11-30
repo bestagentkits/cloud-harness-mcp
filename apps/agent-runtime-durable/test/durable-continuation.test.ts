@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseStep } from '@earendil-works/pi-ai';
-import { AgentProxyOperationSchema, RunnerAgentsConfigSchema, type RunnerResponse } from '@cloud-harness/contracts';
+import { AgentProxyOperationSchema, BROKERED_ONLY_PROXY_OPERATIONS, RunnerAgentsConfigSchema, type RunnerResponse } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InputRecordSchema } from '../../agent-runtime/src/protocol-schemas.js';
 import { createRedactor } from '../../agent-runtime/src/redaction.js';
@@ -19,7 +19,8 @@ import { StateStore, type WorkspaceRecord } from '../../runner/src/state-store.j
 import { runDurableWorker } from '../src/durable-worker.js';
 import type { DurableInputRecord, DurableStartRecord, DurableWorker } from '../src/protocol.js';
 
-const ALL_OPERATIONS = AgentProxyOperationSchema.options;
+// Every operation an ordinary agent may be granted; the brokered-only ones need a coding workflow.
+const ALL_OPERATIONS = AgentProxyOperationSchema.options.filter((operation) => !(BROKERED_ONLY_PROXY_OPERATIONS as readonly string[]).includes(operation));
 const LEASE = `bearer_${'x'.repeat(48)}`;
 const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
 

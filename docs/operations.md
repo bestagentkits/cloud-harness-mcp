@@ -42,6 +42,12 @@ Interactive shell, session, and Dashboard Terminal streams remain in-memory, whi
 and dependency graphs are durable in SQLite. Startup reconciles in-flight tasks
 from prior process boots to `FAILED` with `error_code: "RUNNER_RESTARTED"` while
 preserving completed task metadata and file logs.
+Startup also restarts each retained workspace executor. One that will not
+restart is replaced from its kept checkout; if that fails too, only that
+workspace moves to `EXPIRED_RECOVERABLE` for `workspace_recover` (or closes, if
+its checkout is gone), the runner logs a warning naming it, and startup
+continues for the others
+([troubleshooting](troubleshooting.md#containers-and-cleanup)).
 Workspace clones are operational, TTL-bound data and are deleted on
 close/expiry; they are not a durable source control remote or a backup.
 The same state database also owns the stable random runner-instance identity
@@ -98,9 +104,8 @@ the `secrets:rekey` package script or its compiled runner command.
 
 That command re-encrypts secret versions, workspace secret snapshots,
 downstream MCP OAuth grants and pending flows, MCP Events webhook secrets, and
-GitHub user authorizations. A grant or authorization is rewritten only while
-its generation is unchanged (rekey itself never changes the generation), so a
-concurrent token refresh is never overwritten.
+webhook automation connection secrets and outbound credentials, and GitHub user authorizations. A grant or authorization is rewritten only while
+its generation is unchanged (rekey itself never changes the generation), so a concurrent token refresh is never overwritten.
 
 The command is interruptible and safe to resume; verify that it completes,
 take a new coherent backup, and keep old decrypt keys through the release and
@@ -120,7 +125,8 @@ filesystem, and Docker inventories, scoped to the configured runner instance.
 
 ### Expired workspaces and auto-close
 
-The quota, idle TTL, wall TTL, and recoverable grace are set in Dashboard →
+The quota, idle TTL, wall TTL (default lifetime), maximum requestable lifetime,
+and recoverable grace are set in Dashboard →
 Settings → **Workspace limits & lifecycle**, falling back to the runner
 environment ([configuration](configuration.md#workspace-and-repository-policy)).
 The panel also shows the reaper interval, your counted, recoverable, and
@@ -390,6 +396,69 @@ row exists unless data loss is explicitly allowed. A lossy downgrade discards
 every subscription and undelivered event; clients must subscribe again after a
 later upgrade, and nothing replays the lost events.
 
+## Webhook automation state
+
+Automation connections, rules, deliveries, workflows, and transitions live in
+additive, unversioned tables in the runner state database
+([`apps/runner/src/automation-schema.ts`](../apps/runner/src/automation-schema.ts)).
+The normal state backup covers them. Raw webhook payloads are never stored;
+a delivery keeps only bounded normalized fields, which is what replay re-matches.
+
+Adding the Linear, Jira, and custom providers rebuilt `automation_connections`
+in place to widen its provider check and added nullable columns. A code-only
+rollback to a GitHub-only release still reads and writes GitHub rows unchanged,
+but that release's response schemas accept only GitHub connections, rule
+matches, deliveries, and workflows, so any other provider's row makes its
+connection, rule, delivery, or run lists fail. Before such a rollback, delete
+every non-GitHub connection on the Dashboard (and remove the matching provider
+webhooks). Deleting a connection removes its rules, deliveries, runs, and their
+transitions with it, and is refused with `CONFLICT` while any of its runs is
+queued, running, still publishing, or still closing its workspace: cancel those
+runs from their run pages and wait for cleanup first. A run whose
+`workspace_close` keeps failing stops retrying 25 hours after it ended (the
+longest configurable wall TTL plus an hour), when the workspace is past its hard
+deadline and the runner reaper owns it; the runner logs
+`automation_cleanup_released` with the last error code, and the run then no
+longer blocks deletion
+([`apps/runner/src/automation-service.ts`](../apps/runner/src/automation-service.ts)). A GitHub rule whose match
+was saved with an explicit `"provider": "github"` also fails the older strict
+match schema; save it again without that field before rolling back.
+
+To stop new runs, disable the connection (its deliveries then return `401`) or
+the rule (its queued workflows are cancelled) on the Dashboard. A workflow that
+already holds a workspace keeps running until it ends or is cancelled from its
+run page, which also cancels the agent and closes the workspace. Cancel running
+workflows before unsetting `AUTOMATIONS_ENABLED`: with the flag off the runner's
+engine does not tick, so an in-flight workflow is left until the flag returns
+and its workspace is reclaimed only by normal expiry. After a suspected secret leak, use **Rotate secret** on
+the connection and update the provider's webhook at once (for Linear, through
+its API's `webhookUpdate`): rotation has no grace window, so deliveries signed
+with the old secret return `401` until the provider has the new one. A leaked
+Linear API key or Jira API token is revoked at the provider; replace it with
+**Outbound credentials** on the connection card, or remove it with **Clear
+credentials**.
+
+Coding workflows add the `coding_actions` receipt table and coding columns on
+the workflow row, also additive. To stop coding at once, set
+`AGENT_CODING_ENABLED=false` and restart the runner: each running coding
+workflow fails with `CODING_DISABLED` at its next step, before anything more
+is published, and is cleaned up like any other workflow
+([configuration](configuration.md#coding-automations)). A workflow that failed
+with `EFFECT_UNKNOWN` stopped because GitHub could not confirm whether its push
+or pull request happened. Check the repository for its `agent/` branch and
+pull request before labelling the issue again; the harness never retries that
+step on its own.
+
+Owner approvals of held coding steps (`AGENT_APPROVALS_ENABLED`) add the
+`agent_action_approvals` table and approval columns on the workflow row, and
+the first start rebuilds the workflow table once to admit the
+`WAITING_FOR_HUMAN` state, keeping every row and index. Before a code-only
+rollback to a release without approvals, set `AGENT_APPROVALS_ENABLED=false`
+and let one engine pass fail the waiting runs with `APPROVALS_DISABLED`: an
+older runner does not know the waiting state and would leave such a run and
+its workspace until the workspace expires. Pending approvals are listed on the
+Dashboard **Approvals** page; there is no MCP tool to decide them.
+
 ## Model catalog state schema rollback
 
 The model catalog adds runner state schema v14: one table of last-good catalog
@@ -467,7 +536,7 @@ cap as `unreconciled`, because the lease may exist.
 ## Agent session persistence and the durable engine
 
 Both are off by default, and `pi-coding` stays the default engine; the reasons
-and measurements are in [ADR 0006](adr/0006-agent-session-persistence.md). The
+and measurements are in [ADR 0010](adr/0010-agent-session-persistence.md). The
 flags are described in [configuration](configuration.md#managed-agents).
 
 ### Canary
@@ -572,8 +641,9 @@ from configuration. After a release that ships or changes events:
 
 1. Deploy through the normal release path and confirm readiness.
 2. Confirm `server/discover` on the remote `/mcp` endpoint advertises
-   `capabilities.events` and that `events/list` returns the four
-   `cloudharness.*` events.
+   `capabilities.events` and that `events/list` returns every
+   `cloudharness.*` event in `MCP_EVENT_NAMES`
+   ([`packages/contracts/src/events-api.ts`](../packages/contracts/src/events-api.ts)).
 3. From ChatGPT with the Cloud Harness connector, subscribe to a task or agent
    event, so ChatGPT supplies its own callback URL and secret. Confirm the
    subscription appears in `GET /dashboard/api/v1/event-subscriptions` with
@@ -684,7 +754,7 @@ To verify live provider connectivity and obtain the operational receipts require
 
 - Verify exact release SHA, image digests, and staging deployment status.
 - Prepare a disposable test repository (no private secrets, PII, or customer data).
-- Ensure workspace uses `networkMode: "none"`.
+- Open the workspace with `networkProfile: "network-none"` (agents refuse any other profile).
 - Configure an operator profile in `/etc/cloud-harness-model-gateway/profiles.json` with low hard caps (`maxCostMicros: 500000`, approximately $0.50 maximum spending ceiling).
 - Mount the provider API key exclusively into Model Gateway (`/etc/cloud-harness-model-gateway/provider-api-key`).
 

@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { AgentIdSchema, IdempotencyKeySchema, WorkspaceIdSchema, WorkspaceNetworkExposureSchema } from './identifiers.js';
-import { ToolResultSchema } from './mcp-results.js';
+import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
 export const RunnerOperationSchema = z.enum([
   'workspace_open', 'workspace_list', 'workspace_status', 'workspace_capabilities', 'workspace_close',
   'workspace_lease_renew', 'workspace_recover', 'workspace_context', 'workspace_set_active',
-  'workspace_finalize',
+  'workspace_finalize', 'workspace_repos_finalize', 'workspace_repos_list', 'workspace_repo_status', 'workspace_repo_add', 'workspace_repo_remove',
   'files_list', 'files_read', 'files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move', 'files_mkdir', 'grep_search',
   'symbols_search', 'symbols_references',
   'exec_run', 'bash', 'shell_open', 'shell_io', 'shell_close',
@@ -27,7 +27,8 @@ export const RunnerOperationSchema = z.enum([
   'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list',
   'model_provider_list', 'model_catalog_search', 'model_connection_verify',
   'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
-  'model_spend_summary'
+  'model_spend_summary',
+  'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
 
 export const ExternalPrincipalSchema = z.object({
@@ -67,6 +68,48 @@ export type ExternalPrincipal = z.infer<typeof ExternalPrincipalSchema>;
 export type RunnerPrincipalSelector = z.infer<typeof RunnerPrincipalSelectorSchema>;
 export type RunnerRequest = z.infer<typeof RunnerRequestSchema>;
 export type RunnerResponse = z.infer<typeof RunnerResponseSchema>;
+
+/** Durable state of one finalize or pull-request step of `workspace_repos_finalize`. */
+export const ReposFinalizeStepStatusSchema = z.enum(['PENDING', 'SUCCEEDED', 'FAILED', 'SKIPPED']);
+const ReposFinalizeStepErrorSchema = z.object({ code: ErrorCodeSchema, message: z.string().max(2_000), retryable: z.boolean() }).strict();
+/**
+ * The `data` of a `workspace_repos_finalize` result. The flow is never atomic: `status` is `succeeded` only
+ * when every requested step succeeded, `failed` when no repository was finalized, and `partial` otherwise,
+ * and earlier pushes stay in place when a later step fails.
+ */
+export const ReposFinalizeDataSchema = z.object({
+  workspaceId: z.string(),
+  status: z.enum(['succeeded', 'partial', 'failed']),
+  atomic: z.literal(false),
+  replayed: z.boolean(),
+  continueOnFailure: z.boolean(),
+  repositories: z.array(z.object({
+    repositoryId: z.string(),
+    alias: z.string(),
+    status: ReposFinalizeStepStatusSchema,
+    finalize: z.object({
+      status: ReposFinalizeStepStatusSchema,
+      commitSha: z.string().optional(),
+      branch: z.string().optional(),
+      pushed: z.boolean().optional(),
+      alreadyFinalized: z.boolean().optional(),
+      reason: z.string().max(2_000).optional(),
+      error: ReposFinalizeStepErrorSchema.optional()
+    }).strict(),
+    pullRequest: z.object({
+      status: ReposFinalizeStepStatusSchema,
+      number: z.number().int().positive().optional(),
+      url: z.string().optional(),
+      base: z.string(),
+      head: z.string().optional(),
+      reconciled: z.boolean().optional(),
+      reason: z.string().max(2_000).optional(),
+      error: ReposFinalizeStepErrorSchema.optional()
+    }).strict().optional()
+  }).strict())
+}).strict();
+export type ReposFinalizeStepStatus = z.infer<typeof ReposFinalizeStepStatusSchema>;
+export type ReposFinalizeData = z.infer<typeof ReposFinalizeDataSchema>;
 
 export const RepositoryCapabilitiesSchema = z.object({
   read: z.boolean(),
@@ -138,10 +181,26 @@ export const RepositoryOperationsSchema = z.object({
   deploymentsRun: z.boolean()
 }).passthrough();
 
+/**
+ * The lifetime a workspace_open request can receive on this instance. `maxWorkspaceLifetimeSeconds` is
+ * the ceiling a requested `ttlSeconds` is clamped to; it is never below the default lifetime.
+ */
+export const WorkspaceLifetimeCapabilitySchema = z.object({
+  defaultLifetimeSeconds: z.number().int(),
+  maxWorkspaceLifetimeSeconds: z.number().int(),
+  minLifetimeSeconds: z.number().int(),
+  defaultIdleTtlSeconds: z.number().int()
+}).strict();
+export type WorkspaceLifetimeCapability = z.infer<typeof WorkspaceLifetimeCapabilitySchema>;
+
 export const WorkspaceCapabilityResultSchema = z.object({
   workspaceId: z.string(),
   repository: z.string().nullable(),
   repositoryUrl: z.string(),
+  repositoryId: z.string().optional().describe('The repository of a multi-repository workspace these capabilities describe'),
+  repositoryAlias: z.string().optional(),
+  repositoryAccess: z.enum(['read-write', 'read-only']).optional()
+    .describe('read-only clamps every brokered write capability of this repository to false'),
   capabilities: z.object({
     repository: RepositoryCapabilitiesSchema,
     workspace: WorkspaceCapabilitiesSchema
@@ -156,7 +215,9 @@ export const WorkspaceCapabilityResultSchema = z.object({
     gated: z.array(z.string())
   }).strict().optional().describe('Which GitHub actions are read-only (served by the read-only-annotated github_read, which clients may group or pre-allow) and which stay gated on github_action'),
   githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema.optional()
-    .describe('Principal-level availability of github_repository_create; independent of the workspace repository')
+    .describe('Principal-level availability of github_repository_create; independent of the workspace repository'),
+  workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional()
+    .describe('Lifetime limits for the next workspace_open on this instance')
 }).passthrough();
 
 /**
@@ -166,7 +227,8 @@ export const WorkspaceCapabilityResultSchema = z.object({
 export const PrincipalCapabilityResultSchema = z.object({
   workspaceId: z.null(),
   repository: z.null(),
-  githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema
+  githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema,
+  workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional()
 }).strict();
 
 export type RepositoryCapabilities = z.infer<typeof RepositoryCapabilitiesSchema>;
@@ -298,7 +360,10 @@ export const AgentProxyOperationSchema = z.enum([
   'files_mkdir',
   'grep_search',
   'symbols_search',
-  'symbols_references'
+  'symbols_references',
+  'exec_run',
+  'git_status',
+  'git_diff'
 ]);
 
 /**
@@ -315,11 +380,15 @@ export const AGENT_PROXY_REPLAY_CLASS = {
   grep_search: 'read-safe',
   symbols_search: 'read-safe',
   symbols_references: 'read-safe',
+  git_status: 'read-safe',
+  git_diff: 'read-safe',
   files_write: 'conditional-write',
   files_apply_patch: 'conditional-write',
   files_mkdir: 'conditional-write',
   files_delete: 'destructive',
-  files_move: 'destructive'
+  files_move: 'destructive',
+  // A command's effect cannot be observed afterwards, so a lost outcome always stays unknown.
+  exec_run: 'destructive'
 } as const satisfies Record<z.infer<typeof AgentProxyOperationSchema>, AgentProxyReplayClass>;
 
 /**

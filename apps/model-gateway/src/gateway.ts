@@ -53,6 +53,8 @@ function errorResponse(
   message = code.replaceAll('_', ' '),
   details: Record<string, string | number> = {}
 ): void {
+  // A stream the upstream already ended with its own in-band error stays as sent.
+  if (response.writableEnded) return;
   if (response.headersSent || response.destroyed) {
     response.destroy();
     return;
@@ -259,7 +261,7 @@ export function createGatewayRuntime(
           return;
         }
         if (error instanceof BudgetExhaustedError) {
-          errorResponse(response, 429, error.code, error.message, { dimension: error.dimension, requested: error.requested, remaining: error.remaining });
+          errorResponse(response, 429, error.code, error.code + ': ' + error.message, { type: 'budget_exceeded', dimension: error.dimension, requested: error.requested, remaining: error.remaining });
           logger.warn({
             requestId, agentId, profileId, status: 429, durationMs: Date.now() - startedAt, reasonCode: 429,
             errorCode: error.code, remaining: error.remaining, requested: error.requested
@@ -268,10 +270,9 @@ export function createGatewayRuntime(
         }
         const reason = error instanceof Error ? error.message : 'gateway request failed';
         const status = reason.includes('too large') || reason.includes('limit exceeded') ? 413 :
-          reason.includes('budget') || reason.includes('cost') ? 429 :
           reason.includes('request body') ? 400 :
           reason.includes('cancel') || reason.includes('downstream closed') ? 499 : 502;
-        const code = status === 429 ? 'model_budget_exhausted' : status === 413 ? 'model_bound_exceeded' :
+        const code = status === 413 ? 'model_bound_exceeded' :
           status === 400 ? 'invalid_model_request' : 'model_gateway_failed';
         errorResponse(response, status, code);
         const errorCode = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
