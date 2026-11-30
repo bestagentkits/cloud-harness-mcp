@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { DASHBOARD_COMPAT_REDIRECTS, DASHBOARD_SHELL_PATHS } from '../src/dashboard-assets.js';
 import {
@@ -169,5 +169,16 @@ describe('dashboard parity matrix', () => {
     const keys = new Set([...section.matchAll(/^\| `\/dashboard(?:[^|\\]|\\.)*\| ([a-z-]+) \//gmu)].map((match) => match[1]));
     expect(keys.size).toBeGreaterThan(0);
     for (const page of DASHBOARD_PAGES) expect(keys, page.id).toContain(page.id);
+  });
+
+  // The classic shell is frozen (ADR 0005): a new classic module is a new surface React
+  // would have to port, so it cannot appear without an owner row in the matrix conventions.
+  it('names every classic shell file in the conventions owner table', () => {
+    const matrix = readFileSync(new URL('../../../docs/dashboard-parity-matrix.md', import.meta.url), 'utf8');
+    const conventions = matrix.slice(matrix.indexOf('## Conventions'), matrix.indexOf('## 1. Non-negotiable invariants'));
+    const owned = new Set([...conventions.matchAll(/`apps\/api\/dashboard\/([^`]+)`/gu)].map((match) => match[1]));
+    const files = readdirSync(new URL('../dashboard/', import.meta.url));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) expect(owned, file).toContain(file);
   });
 });
