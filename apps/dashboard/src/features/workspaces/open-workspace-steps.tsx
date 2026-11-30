@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/select';
 import { durationLabel } from '@/features/settings/lifecycle-model';
 import {
-  type AgentkitId, type InstanceLifetimes, type LicensedKit, LIFETIME_UNITS, type LifetimeErrors, lifetimeLabel, type LifetimeUnit,
+  type AgentkitId, type InstanceLifetimes, type LicensedKit, LIFETIME_UNITS, type LifetimeErrors, defaultIdleSeconds, lifetimeLabel, type LifetimeUnit,
   NETWORK_PROFILES, type NetworkProfile, type OpenWorkspaceDraft, type PresetToolkit, type PresetToolkitId, type SkillConflict,
   type SkillPreview, type SkillSet
 } from './open-workspace-model';
@@ -64,7 +64,11 @@ export function RepositoryStep({ draft, patch, urlError, instance, lifetimeError
   );
 }
 
-/** A whole number with its unit; the hard deadline it sets is fixed once the workspace opens. */
+/**
+ * A whole number with its unit; the hard deadline it sets is fixed once the workspace opens. A text
+ * input keeps what was typed, so a non-number shows an error and blocks launch instead of a number
+ * input silently reporting it as empty, which would mean the instance default.
+ */
 function LifetimeField({ label, description, value, unit, error, onChange }: {
   label: string;
   description: string;
@@ -76,7 +80,7 @@ function LifetimeField({ label, description, value, unit, error, onChange }: {
   return (
     <div className="grid grid-cols-[1fr_auto] items-start gap-2">
       <Field label={label} optional description={description} error={error}>
-        <Input type="number" inputMode="numeric" min={1} step={1} autoComplete="off" placeholder="Default" value={value} onChange={(event) => onChange(event.target.value, unit)} />
+        <Input type="text" inputMode="numeric" autoComplete="off" spellCheck={false} placeholder="Default" value={value} onChange={(event) => onChange(event.target.value, unit)} />
       </Field>
       <NativeSelect aria-label={`${label} unit`} className="mt-6" value={unit} onChange={(event) => onChange(value, event.target.value as LifetimeUnit)}>
         {LIFETIME_UNITS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
@@ -213,7 +217,7 @@ export function ReviewStep({ draft, sets, presets, licensed, preview, toolkitChe
         { label: 'Resolved skills', value: preview ? String(preview.resolved) : draft.skillSetIds.length ? 'Not resolved yet' : 'None' },
         { label: 'Toolkits', value: toolkitNames.length ? toolkitNames.join(', ') : 'None' },
         { label: 'Lifetime', value: lifetimeLabel(draft.ttl, draft.ttlUnit, instance?.defaultSeconds) },
-        { label: 'Idle timeout', value: lifetimeLabel(draft.idleTtl, draft.idleTtlUnit, instance?.defaultIdleSeconds) }
+        { label: 'Idle timeout', value: lifetimeLabel(draft.idleTtl, draft.idleTtlUnit, defaultIdleSeconds(draft, instance)) }
       ]} />
       {toolkitCheck ? <p className="text-xs text-muted-foreground" aria-live="polite">{toolkitCheck}</p> : null}
       <p className="text-xs text-muted-foreground">The workspace is TTL-limited and has a fixed hard deadline that no renewal extends. The runner grants at most the instance ceiling.</p>

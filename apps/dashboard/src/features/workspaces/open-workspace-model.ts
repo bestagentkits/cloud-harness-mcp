@@ -296,6 +296,17 @@ export function lifetimeErrors(draft: OpenWorkspaceDraft, instance: InstanceLife
   return errors;
 }
 
+/**
+ * The idle timeout the runner grants when none is requested: the instance default, never longer
+ * than the requested lifetime or, without one, the instance default lifetime.
+ */
+export function defaultIdleSeconds(draft: OpenWorkspaceDraft, instance: InstanceLifetimes | undefined): number | undefined {
+  if (!instance) return undefined;
+  const ttl = lifetimeSeconds(draft.ttl, draft.ttlUnit);
+  const lifetime = ttl !== undefined && Number.isFinite(ttl) ? ttl : instance.defaultSeconds;
+  return Math.min(instance.defaultIdleSeconds, lifetime);
+}
+
 /** The lifetime as the review step reads it. */
 export function lifetimeLabel(raw: string, unit: LifetimeUnit, instanceDefault: number | undefined): string {
   const seconds = lifetimeSeconds(raw, unit);

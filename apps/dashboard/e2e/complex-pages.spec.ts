@@ -1,4 +1,4 @@
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type Locator, type Page, test } from '@playwright/test';
 import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, watchConsole } from './support';
 import { activeWorkspace, WORKSPACE_ID, workspacesList } from './fixtures/workspaces';
 import { ARTIFACT, PACKAGES } from './fixtures/artifacts-packages';
@@ -20,6 +20,8 @@ const openWizard = async (page: Page) => {
   await expect(page.getByLabel('Search workspaces')).toBeVisible();
   await page.getByTestId('primary-action').click();
 };
+// The value the review step shows for a label.
+const reviewed = (scope: Locator, label: string) => scope.locator('dt').getByText(label, { exact: true }).locator('xpath=following-sibling::dd');
 const stored = (page: Page) => page.evaluate((key) => sessionStorage.getItem(key) ?? '', RESTORE);
 
 const WIZARD_READS: Record<string, ReadHandler> = {
@@ -159,35 +161,42 @@ test('open workspace: a requested lifetime is checked against the instance ceili
   await dialog.getByLabel('Repository HTTPS URL').fill(REPO);
   await expect(dialog).toContainText('Empty uses the instance default (15 min). This instance grants up to 240 min (4 h).');
   // Above the readable ceiling: refused before anything is sent, and the step does not advance.
-  await dialog.getByRole('spinbutton', { name: /^Workspace lifetime/ }).fill('5');
+  await dialog.getByRole('textbox', { name: /^Workspace lifetime/ }).fill('5');
   await expect(dialog.getByRole('alert')).toContainText('This instance grants at most 240 min (4 h).');
   await dialog.getByRole('button', { name: 'Next' }).click();
   await expect(dialog.getByLabel('Repository HTTPS URL')).toBeVisible();
-  await dialog.getByRole('spinbutton', { name: /^Workspace lifetime/ }).fill('3');
-  await dialog.getByRole('spinbutton', { name: /^Idle timeout/ }).fill('30');
+  // Text that is not a whole number is refused, never read as an empty field meaning the default.
+  await dialog.getByRole('textbox', { name: /^Workspace lifetime/ }).fill('2.5h');
+  await expect(dialog.getByRole('alert')).toContainText('Enter whole minutes or hours');
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await expect(dialog.getByLabel('Repository HTTPS URL')).toBeVisible();
+  await dialog.getByRole('textbox', { name: /^Workspace lifetime/ }).fill('3');
+  await dialog.getByRole('textbox', { name: /^Idle timeout/ }).fill('30');
   await expect(dialog.getByRole('alert')).toHaveCount(0);
   await expectNoSeriousA11yViolations(page);
 
   // The typed lifetime and its unit survive a reload.
   await page.reload();
-  await expect(dialog.getByRole('spinbutton', { name: /^Workspace lifetime/ })).toHaveValue('3');
+  await expect(dialog.getByRole('textbox', { name: /^Workspace lifetime/ })).toHaveValue('3');
   await expect(dialog.getByLabel('Workspace lifetime unit')).toHaveValue('hours');
   await expect(dialog.getByLabel('Idle timeout unit')).toHaveValue('minutes');
 
   await dialog.getByRole('button', { name: 'Next' }).click();
   await dialog.getByRole('button', { name: 'Next' }).click();
   await expect(dialog).toContainText('180 min (3 h)');
+  await expect(reviewed(dialog, 'Idle timeout')).toHaveText('30 min');
   await dialog.getByRole('button', { name: 'Launch workspace' }).click();
   await expect(dialog.getByRole('alert')).toBeVisible();
 
   // Clearing the lifetime is a changed intent: a new key, and no lifetime fields at all.
   await dialog.getByRole('button', { name: 'Back' }).click();
   await dialog.getByRole('button', { name: 'Back' }).click();
-  await dialog.getByRole('spinbutton', { name: /^Workspace lifetime/ }).fill('');
-  await dialog.getByRole('spinbutton', { name: /^Idle timeout/ }).fill('');
+  await dialog.getByRole('textbox', { name: /^Workspace lifetime/ }).fill('');
+  await dialog.getByRole('textbox', { name: /^Idle timeout/ }).fill('');
   await dialog.getByRole('button', { name: 'Next' }).click();
   await dialog.getByRole('button', { name: 'Next' }).click();
-  await expect(dialog).toContainText('Instance default (15 min)');
+  await expect(reviewed(dialog, 'Lifetime')).toHaveText('Instance default (15 min)');
+  await expect(reviewed(dialog, 'Idle timeout')).toHaveText('Instance default (5 min)');
   await dialog.getByRole('button', { name: 'Launch workspace' }).click();
   await expect(page).toHaveURL(new RegExp(`/workspaces/${WORKSPACE_ID}$`));
 
@@ -197,6 +206,42 @@ test('open workspace: a requested lifetime is checked against the instance ceili
   expect(launches[1]).not.toHaveProperty('ttlSeconds');
   expect(launches[1]).not.toHaveProperty('idleTtlSeconds');
   expect(launches[1]!.idempotencyKey).not.toBe(launches[0]!.idempotencyKey);
+  expect(writes.every((entry) => entry.csrf)).toBe(true);
+});
+
+test('open workspace: a short lifetime bounds the default idle timeout, and a capped grant is reported', async ({ page }) => {
+  // The ceiling the wizard read allows 10 h; the runner, which decides, grants less (its ceiling
+  // changed after the read), and the launch toast says so.
+  const ceiling = lifecycle();
+  ceiling.settings.maxWallTtlSeconds = { value: 86_400, source: 'environment', runnerValue: 86_400, min: 60, max: 86_400 };
+  const writes = await stubBff(page, {
+    reads: { ...WIZARD_READS, '/settings': answer(200, settingsBody({ workspaceLifecycle: ceiling })) },
+    writes: { 'POST /workspaces': answer(200, { data: {
+      workspaceId: WORKSPACE_ID, status: 'ACTIVE', version: 1, lifetime: { requestedSeconds: 36_000, grantedSeconds: 14_400, capped: true }
+    } }) }
+  });
+  await page.goto('/dashboard/workspaces');
+  await openWizard(page);
+  const dialog = page.getByRole('dialog', { name: 'Open new workspace' });
+  await dialog.getByLabel('Repository HTTPS URL').fill(REPO);
+  // The runner grants min(default idle, lifetime): a 2 min lifetime never idles for the 5 min default.
+  await dialog.getByRole('textbox', { name: /^Workspace lifetime/ }).fill('2');
+  await dialog.getByLabel('Workspace lifetime unit').selectOption('minutes');
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await expect(reviewed(dialog, 'Lifetime')).toHaveText('2 min');
+  await expect(reviewed(dialog, 'Idle timeout')).toHaveText('Instance default (2 min)');
+
+  await dialog.getByRole('button', { name: 'Back' }).click();
+  await dialog.getByRole('button', { name: 'Back' }).click();
+  await dialog.getByRole('textbox', { name: /^Workspace lifetime/ }).fill('10');
+  await dialog.getByLabel('Workspace lifetime unit').selectOption('hours');
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await dialog.getByRole('button', { name: 'Launch workspace' }).click();
+  await expect(page).toHaveURL(new RegExp(`/workspaces/${WORKSPACE_ID}$`));
+  await expect(toastTitled(page, 'Workspace opened. The runner capped the lifetime at 240 min (4 h), the instance ceiling.')).toBeVisible();
+  expect(writesTo(writes, 'POST', '/workspaces').map((entry) => entry.body)).toEqual([expect.objectContaining({ ttlSeconds: 36_000 })]);
   expect(writes.every((entry) => entry.csrf)).toBe(true);
 });
 

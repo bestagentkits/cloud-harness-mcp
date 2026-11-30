@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  activeOverrides, cappedLifetimeNotice, initialOpenWorkspaceDraft, instanceLifetimesOf, launchBlocked, launchIntentOf, lifetimeErrors, lifetimeLabel,
+  activeOverrides, cappedLifetimeNotice, defaultIdleSeconds, initialOpenWorkspaceDraft, instanceLifetimesOf, launchBlocked, launchIntentOf, lifetimeErrors, lifetimeLabel,
   lifetimeSeconds, openWorkspaceRequest, parseOpenWorkspaceDraft, repositoryError, restorableRepositoryUrl, serializeOpenWorkspaceDraft,
   skillPreviewOf, skillSetsOf, toolkitsOf
 } from './open-workspace-model';
@@ -152,12 +152,25 @@ describe('open workspace requested lifetime', () => {
     expect(parseOpenWorkspaceDraft({ ttl: '9'.repeat(40) })?.ttl).toHaveLength(12);
   });
 
+  it('shows the idle timeout the runner grants: the default, never longer than the lifetime', () => {
+    expect(defaultIdleSeconds(draft(), instance)).toBe(300);
+    expect(defaultIdleSeconds(draft({ ttl: '2', ttlUnit: 'minutes' }), instance)).toBe(120);
+    expect(defaultIdleSeconds(draft({ ttl: '2', ttlUnit: 'hours' }), instance)).toBe(300);
+    expect(defaultIdleSeconds(draft({ ttl: 'abc' }), instance)).toBe(300);
+    expect(defaultIdleSeconds(draft(), undefined)).toBeUndefined();
+    expect(lifetimeLabel('', 'minutes', defaultIdleSeconds(draft({ ttl: '2', ttlUnit: 'minutes' }), instance))).toBe('Instance default (2 min)');
+  });
+
   it('labels the lifetime for review and reports a capped grant', () => {
     expect(lifetimeLabel('', 'hours', 900)).toBe('Instance default (15 min)');
     expect(lifetimeLabel('', 'hours', undefined)).toBe('Instance default');
     expect(lifetimeLabel('2', 'hours', 900)).toBe('120 min (2 h)');
-    expect(cappedLifetimeNotice({ lifetime: { requestedSeconds: 36_000, grantedSeconds: 14_400, capped: true } })).toMatch(/240 min \(4 h\)/);
-    expect(cappedLifetimeNotice({ lifetime: { requestedSeconds: 3_600, grantedSeconds: 3_600, capped: false } })).toBeUndefined();
-    expect(cappedLifetimeNotice({})).toBeUndefined();
+    // The BFF `workspace_open` projection: the workspace fields plus only these three lifetime fields.
+    const opened = (lifetime: Record<string, unknown>) => ({ workspaceId: 'ws_1', status: 'ACTIVE', version: 1, lifetime });
+    expect(cappedLifetimeNotice(opened({ requestedSeconds: 36_000, grantedSeconds: 14_400, capped: true }))).toMatch(/240 min \(4 h\)/);
+    expect(cappedLifetimeNotice(opened({ requestedSeconds: 3_600, grantedSeconds: 3_600, capped: false }))).toBeUndefined();
+    // A default lifetime has no requested value in the projection and is never capped.
+    expect(cappedLifetimeNotice(opened({ grantedSeconds: 900, capped: false }))).toBeUndefined();
+    expect(cappedLifetimeNotice({ workspaceId: 'ws_1', status: 'ACTIVE' })).toBeUndefined();
   });
 });
