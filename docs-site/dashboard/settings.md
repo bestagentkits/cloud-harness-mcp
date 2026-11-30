@@ -112,5 +112,5 @@ The last panel stores your write-only TypeSafe API key and shows whether it is c
 
 ## Agent policies
 
-**Agent policies** in the page header opens the global execution policy for coding
-agents. See [Agent Policies](/dashboard/agent-policies).
+**Agent policies** at the top of the page opens the global execution policy for
+coding agents. See [Agent Policies](/dashboard/agent-policies).

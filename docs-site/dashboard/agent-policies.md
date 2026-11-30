@@ -20,7 +20,7 @@ saved policy changes only what **Simulate an action** returns.
   global policy and lists every project that has its own.
 - **Project > Agent policies** (`/dashboard/projects/<id>/agent-policies`)
   edits one project's policy. Open a project and use **Agent policies** in the
-  page header.
+  project summary.
 
 Both pages are always reachable. Editing, checking and simulating need the
 runner to run with `AGENT_POLICIES_ENABLED=true`; while it is off, the page
@@ -70,7 +70,8 @@ needs three things:
 3. **Let the advisor clear Advisor or approval actions** ticked in the global
    policy.
 
-Without all three, nothing is sent to TypeSafe. Every **Advisor or approval**
+The global page shows whether your TypeSafe key is configured, with a link to
+manage it. Without all three, nothing is sent to TypeSafe. Every **Advisor or approval**
 action then waits for you, or is denied if the policy enables the advisor and
 its fallback is **Deny**.
 
@@ -139,7 +140,8 @@ so when there are more; open a project to see a policy that is not listed.
 ## Editing and saving
 
 Edit the policy in the form, or switch to **JSON** to edit the document
-directly. **Load JSON into form** checks your JSON and shows it in the form.
+directly. Switching back to **Form** checks that the JSON parses and shows it
+in the form; invalid JSON stays in the JSON view and is never sent.
 
 **Check changes** asks the runner to validate the draft. It shows invalid
 fields, refused widenings, changes that weaken the effective policy, a field by
@@ -196,6 +198,8 @@ trust there. The workspace container's restrictions are what contain them. A com
 that runs `git push` is also judged as **Publish branch**, and the stricter
 decision applies.
 Tick **Evaluate the unsaved editor draft** to try a change before saving it.
+A **Requires approval** answer links to [Approvals](/dashboard/approvals), where
+a real action with that outcome would wait; a simulation creates no request.
 Simulations are read-only and are not recorded in the audit log.
 
 ## History and rollback
