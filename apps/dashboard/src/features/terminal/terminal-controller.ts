@@ -149,8 +149,11 @@ export class TerminalController {
     return session;
   }
 
-  /** Open a new shell, or re-attach to `attachTo`, which is still running. */
-  async start(attachTo?: TerminalView): Promise<void> {
+  /**
+   * Open a new shell, or re-attach to `attachTo`, which is still running. A new shell in a
+   * multi-repository workspace starts in the checkout `repositoryId` names.
+   */
+  async start(attachTo?: TerminalView, { repositoryId }: { repositoryId?: string } = {}): Promise<void> {
     if (this.snapshot.starting) return;
     this.publish({ phase: 'connecting', starting: true, message: undefined, interrupted: false, terminal: attachTo, exitCode: undefined });
     try {
@@ -160,7 +163,7 @@ export class TerminalController {
       if (attachTo) session.attach(attachTo);
       else {
         const { cols, rows } = emulator.fit();
-        await session.open({ cols, rows });
+        await session.open({ cols, rows, ...(repositoryId ? { repositoryId } : {}) });
       }
       this.fitAndResize();
       if (this.mounted) emulator.focus();

@@ -20,6 +20,7 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import { COCKPIT_TABS, type CockpitSearch } from './cockpit-tab-registry';
 import { CockpitTabNav } from './cockpit-tab-nav';
 import { FinalizeDialog, type FinalizeValues } from './finalize-dialog';
+import { repositoriesPath, repositoryRegistryOf } from './repository-scope';
 import { unavailableDetail, workspaceAttention, workspaceLeaseState } from './workspace-lease';
 
 /**
@@ -56,8 +57,8 @@ export function WorkspaceCockpit({ workspaceId, tab, search, onSearch }: {
         const Tab = entry.component;
         return (
           <div className="grid gap-(--stack-gap)">
-            <CockpitHeader workspace={workspace} />
-            <CockpitTabNav workspaceId={workspaceId} tab={tab} />
+            <CockpitHeader workspace={workspace} repository={search.repository} />
+            <CockpitTabNav workspaceId={workspaceId} tab={tab} repository={search.repository} />
             <div key={tab} className="animate-in fade-in-0 duration-(--motion-base) motion-reduce:animate-none" data-testid="cockpit-tab" data-tab={tab}>
               {entry.live && workspace.status !== 'ACTIVE' ? (
                 <EmptyState
@@ -78,7 +79,7 @@ export function WorkspaceCockpit({ workspaceId, tab, search, onSearch }: {
   );
 }
 
-function CockpitHeader({ workspace }: { workspace: Workspace }) {
+function CockpitHeader({ workspace, repository }: { workspace: Workspace; repository: string | undefined }) {
   const lease = workspaceLeaseState(workspace);
   const attention = workspaceAttention(workspace);
   const navigate = useNavigate();
@@ -101,8 +102,9 @@ function CockpitHeader({ workspace }: { workspace: Workspace }) {
     errorTitle: 'Recovery was not requested'
   });
   const finalize = useBffMutation<FinalizeValues, unknown>({
-    mutationFn: ({ commitMessage, push, idempotencyKey }) => apiClient.request(`${base}/finalize`, { method: 'POST', body: { all: true, push, commitMessage, idempotencyKey } }),
-    invalidate: [...invalidate, `${base}/git/status`, `${base}/git/log`, `${base}/git/diff`],
+    // A multi-repository workspace finalizes the checkout chosen in the dialog.
+    mutationFn: ({ commitMessage, push, idempotencyKey, repositoryId }) => apiClient.request(`${base}/finalize`, { method: 'POST', body: { all: true, push, commitMessage, idempotencyKey, ...(repositoryId ? { repositoryId } : {}) } }),
+    invalidate: [...invalidate, `${base}/git/status`, `${base}/git/log`, `${base}/git/diff`, repositoriesPath(workspace.workspaceId)],
     successToast: 'Workspace finalized.'
   });
   const generation = workspace.version;
@@ -114,6 +116,8 @@ function CockpitHeader({ workspace }: { workspace: Workspace }) {
     errorTitle: 'The workspace was not closed',
     onSuccess: () => { void navigate({ to: '/' }); }
   });
+  // The record lists the checkouts of a multi-repository workspace; a single repository lists none.
+  const repositories = repositoryRegistryOf({ multiRepository: true, repositories: workspace.repositories }).repositories;
   const canOpen = workspaceHasAction(workspace, 'workspace_open');
   const canFinalize = workspaceHasAction(workspace, 'workspace_finalize');
   const canRecover = workspaceHasAction(workspace, 'workspace_recover');
@@ -154,7 +158,17 @@ function CockpitHeader({ workspace }: { workspace: Workspace }) {
         <div><dt className="text-xs text-muted-foreground">Lease</dt><dd data-lease={lease.state} className={lease.state === 'expired' ? 'font-medium text-destructive' : lease.state === 'soon' ? 'font-medium text-warning' : undefined}>{lease.label}</dd></div>
         <div><dt className="text-xs text-muted-foreground">Attention</dt><dd>{attention.length ? `${attention.length} item(s) need attention` : 'Nothing needs attention'}</dd></div>
       </dl>
-      {canFinalize ? <FinalizeDialog open={finalizing} onOpenChange={setFinalizing} onSubmit={(values) => finalize.mutateAsync(values)} /> : null}
+      {canFinalize ? (
+        <FinalizeDialog
+          // A new selection is a new default for the next finalize, so the dialog starts over.
+          key={repository ?? ''}
+          open={finalizing}
+          onOpenChange={setFinalizing}
+          onSubmit={(values) => finalize.mutateAsync(values)}
+          repositories={repositories}
+          selected={repository ?? ''}
+        />
+      ) : null}
       {canClose ? (
         <ConfirmDialog
           open={closing}
