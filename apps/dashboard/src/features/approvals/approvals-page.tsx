@@ -1,13 +1,16 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { PackageIcon, ShieldCheckIcon } from 'lucide-react';
+import { type UseQueryResult, useQuery, useQueryClient } from '@tanstack/react-query';
+import { BotIcon, PackageIcon, ShieldCheckIcon } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { AsyncStatus } from '@/components/feedback/async-status';
 import { EmptyState } from '@/components/feedback/empty-state';
+import { ErrorState } from '@/components/feedback/error-state';
+import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { toast } from '@/components/ui/toast-store';
-import { apiClient } from '@/lib/api-client';
+import { ApiError, apiClient } from '@/lib/api-client';
 import { bffPrefix } from '@/lib/bff-mutation';
+import { bffQuery } from '@/lib/bff-query';
 import { Callout } from '../shared/callout';
 import { usePageData } from '../shared/feature-read';
 import { formatTime } from '../shared/format';
@@ -15,17 +18,21 @@ import { reportActionError } from '../shared/report-error';
 import { Section } from '../shared/section';
 import { type BadgeTone, StatusBadge } from '../shared/status-badge';
 import {
+  AGENT_APPROVAL_PATHS_SHOWN, AGENT_APPROVALS_DISABLED_COPY, type AgentApproval, agentAdvisorText, agentApprovalIsActionable, agentApprovalsFrom,
+  agentApprovalStateLabel, agentApprovalStepLabel, agentCommandText, agentDecisionErrorText, agentDiffText, agentGateReasons, agentRunHref,
   APPROVAL_READS, approvalsApi, ECOSYSTEM_LABELS, formatPackageBytes, grantIsActionable, grantStatusLabel, type PackagePlan,
   type PackagePlans, planCanWithdraw, planIsActionable, planRisks, planStatusLabel, type PrivilegeGrant, runtimeText, shortDigest
 } from './approvals-model';
 
 const GRANT_TONES: Record<string, BadgeTone> = { Pending: 'warning', Approved: 'success', Rejected: 'danger', Used: 'neutral', Expired: 'neutral' };
 const PLAN_TONES: Record<string, BadgeTone> = { Pending: 'warning', 'Approved, awaiting apply': 'info', Rejected: 'danger', Expired: 'neutral', Applied: 'success' };
+const AGENT_TONES: Record<string, BadgeTone> = { Pending: 'warning', 'Approved, resuming': 'info', Denied: 'danger', Expired: 'neutral', 'Approved and used': 'success' };
 const NOT_REPORTED = 'Not reported';
 
 type Decision =
   | { kind: 'grant'; decision: 'approve' | 'reject'; grant: PrivilegeGrant }
-  | { kind: 'plan'; decision: 'approve' | 'reject'; plan: PackagePlan };
+  | { kind: 'plan'; decision: 'approve' | 'reject'; plan: PackagePlan }
+  | { kind: 'agent'; decision: 'approve' | 'deny'; approval: AgentApproval };
 
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -150,7 +157,128 @@ function PackagePlansSection({ plans, onDecide }: { plans: PackagePlans | undefi
   );
 }
 
+function Mono({ children }: { children: ReactNode }) {
+  return <code className="font-mono text-xs break-all">{children}</code>;
+}
+
+function AgentApprovalCard({ approval, onDecide }: { approval: AgentApproval; onDecide: (decision: Decision) => void }) {
+  const label = agentApprovalStateLabel(approval);
+  const step = agentApprovalStepLabel(approval);
+  const descriptor = approval.descriptor ?? {};
+  const paths = Array.isArray(descriptor.paths) ? descriptor.paths : [];
+  const reasons = agentGateReasons(approval.gate);
+  const runHref = agentRunHref(approval.workflowId);
+  return (
+    <Card testId="agent-approval-card" data-approval-id={approval.approvalId}>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="grid gap-1 min-w-0">
+          <h3 className="text-sm font-semibold">{step}</h3>
+          <p className="text-xs text-muted-foreground">
+            Run{' '}
+            {runHref
+              ? <a className="font-mono underline underline-offset-2" href={runHref}>{approval.workflowId}</a>
+              : <code className="font-mono">{approval.workflowId || NOT_REPORTED}</code>}
+          </p>
+        </div>
+        <StatusBadge tone={AGENT_TONES[label] ?? 'neutral'}>{label}</StatusBadge>
+      </div>
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <Fact label="Action class"><Mono>{descriptor.actionClass || NOT_REPORTED}</Mono></Fact>
+        <Fact label="Repository"><Mono>{descriptor.repository || NOT_REPORTED}</Mono></Fact>
+        {descriptor.branch ? <Fact label="Branch"><Mono>{descriptor.branch}</Mono></Fact> : null}
+        {Array.isArray(descriptor.command) && descriptor.command.length > 0
+          ? <Fact label="Command"><Mono>{agentCommandText(descriptor.command)}</Mono></Fact>
+          : null}
+        {paths.length > 0 ? (
+          <Fact label="Paths">
+            <Mono>{paths.slice(0, AGENT_APPROVAL_PATHS_SHOWN).join(', ')}</Mono>
+            {paths.length > AGENT_APPROVAL_PATHS_SHOWN ? <> and {paths.length - AGENT_APPROVAL_PATHS_SHOWN} more</> : null}
+          </Fact>
+        ) : null}
+        {descriptor.package ? <Fact label="Package"><Mono>{`${descriptor.package.ecosystem ?? '?'}:${descriptor.package.name ?? '?'} from ${descriptor.package.registry ?? '?'}`}</Mono></Fact> : null}
+        {descriptor.host ? <Fact label="Host"><Mono>{descriptor.host}</Mono></Fact> : null}
+        <Fact label="Why it waits">
+          {reasons.length
+            ? <ul className="grid gap-0.5">{reasons.map((reason, index) => <li key={`${reason.code}-${index}`}><Mono>{reason.code}</Mono>{reason.detail ? `: ${reason.detail}` : null}</li>)}</ul>
+            : NOT_REPORTED}
+        </Fact>
+        <Fact label="Advisor">{agentAdvisorText(approval.gate)}</Fact>
+        <Fact label="Change">
+          {agentDiffText(approval.diff)}
+          {approval.diff?.artifactId ? <> · diff artifact <Mono>{approval.diff.artifactId}</Mono></> : null}
+        </Fact>
+        <Fact label="Requested">{formatTime(approval.createdAt, NOT_REPORTED)}</Fact>
+        <Fact label="Expires">{formatTime(approval.expiresAt, NOT_REPORTED)}</Fact>
+        {approval.decidedAt
+          ? <Fact label="Decided">{formatTime(approval.decidedAt, NOT_REPORTED)} by {approval.decidedBy === 'owner' ? 'you' : approval.decidedBy === 'system' ? 'the system' : 'an unreported actor'}</Fact>
+          : null}
+        {approval.consumedAt ? <Fact label="Used">{formatTime(approval.consumedAt, NOT_REPORTED)}</Fact> : null}
+        <Fact label="Action digest"><Digest value={approval.descriptorDigest} label="Action digest" /></Fact>
+      </dl>
+      {agentApprovalIsActionable(approval) ? (
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" aria-haspopup="dialog" aria-label={`Approve: ${step}`} onClick={() => onDecide({ kind: 'agent', decision: 'approve', approval })}>Approve</Button>
+          <Button size="sm" variant="outline" className="text-destructive" aria-haspopup="dialog" aria-label={`Deny: ${step}`} onClick={() => onDecide({ kind: 'agent', decision: 'deny', approval })}>Deny</Button>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
+/**
+ * Policy-held coding steps. Disabled (`enabled: false`), unreadable (a failed or malformed read) and
+ * empty are three different states, so the page never says "nothing is waiting" when it could not ask.
+ */
+function AgentActionsSection({ query, onDecide }: {
+  query: UseQueryResult<unknown>;
+  onDecide: (decision: Decision) => void;
+}) {
+  const list = query.data === undefined ? undefined : agentApprovalsFrom(query.data);
+  let body: ReactNode;
+  if (query.isPending) {
+    body = <div role="status" aria-label="Loading agent actions"><Skeleton className="h-24 w-full" /></div>;
+  } else if (list === undefined) {
+    body = (
+      <div className="grid gap-2" data-testid="agent-approvals-unavailable">
+        <p className="text-sm">Agent action approvals could not be loaded, so held runs may be waiting.</p>
+        <ErrorState error={query.error ?? new Error('unreadable')} onRetry={() => query.refetch()} />
+      </div>
+    );
+  } else {
+    body = (
+      <>
+        {list.enabled ? null : <Callout title="Agent action approvals are off." testId="agent-approvals-disabled">{AGENT_APPROVALS_DISABLED_COPY}</Callout>}
+        {query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : null}
+        {list.approvals.length === 0
+          ? <EmptyState icon={BotIcon} title="No agent actions are waiting." description="A coding run whose policy requires approval for a step pauses here until you approve or deny it. Decided and expired requests stay listed, without actions." />
+          : <ul className="grid gap-3">{list.approvals.map((approval) => <AgentApprovalCard key={approval.approvalId} approval={approval} onDecide={onDecide} />)}</ul>}
+      </>
+    );
+  }
+  return (
+    <Section title="Agent actions" testId="agent-approvals" description="Coding steps the execution policy held for your decision. Approving lets exactly the action shown run once; the policy is checked again when it runs.">
+      <div aria-busy={query.isFetching || undefined} className="grid gap-3">{body}</div>
+    </Section>
+  );
+}
+
 function confirmCopy(decision: Decision) {
+  if (decision.kind === 'agent') {
+    const step = agentApprovalStepLabel(decision.approval);
+    const target = `Action digest ${decision.approval.descriptorDigest ?? ''}`;
+    const command = decision.approval.descriptor?.command;
+    const details = (
+      <dl className="grid gap-1 rounded-md border p-2 text-xs" data-testid="agent-decision-descriptor">
+        <div className="flex gap-2"><dt className="text-muted-foreground">Action class</dt><dd className="font-mono break-all">{decision.approval.descriptor?.actionClass ?? NOT_REPORTED}</dd></div>
+        <div className="flex gap-2"><dt className="text-muted-foreground">Repository</dt><dd className="font-mono break-all">{decision.approval.descriptor?.repository ?? NOT_REPORTED}</dd></div>
+        {decision.approval.descriptor?.branch ? <div className="flex gap-2"><dt className="text-muted-foreground">Branch</dt><dd className="font-mono break-all">{decision.approval.descriptor.branch}</dd></div> : null}
+        {Array.isArray(command) && command.length ? <div className="flex gap-2"><dt className="text-muted-foreground">Command</dt><dd className="font-mono break-all">{agentCommandText(command)}</dd></div> : null}
+      </dl>
+    );
+    return decision.decision === 'approve'
+      ? { title: `Approve: ${step}?`, description: 'The coding run resumes and performs exactly this action once. The policy is checked again when it runs, so a deny added since still wins. The decision is audited.', confirmLabel: 'Approve', pendingLabel: 'Approving…', destructive: false, target, details, success: `Approved: ${step}.`, failure: `${step} could not be approved` }
+      : { title: `Deny: ${step}?`, description: 'The coding run fails and the action is not performed; the diff stays available. The decision is audited.', confirmLabel: 'Deny', pendingLabel: 'Denying…', destructive: true, target, details, success: `Denied: ${step}.`, failure: `${step} could not be denied` };
+  }
   if (decision.kind === 'grant') {
     return decision.decision === 'approve'
       ? { title: 'Approve this privilege request?', description: 'The command may then run in that workspace under your identity. The decision is audited.', confirmLabel: 'Approve', pendingLabel: 'Approving…', destructive: false, target: decision.grant.command, success: 'Privilege request approved.', failure: 'The privilege request could not be approved' }
@@ -171,11 +299,14 @@ export function ApprovalsPage() {
     queryFn: async () => ((await apiClient.request('/package-plans')) as { data: PackagePlans }).data,
     retry: false
   });
+  // Same key as the approvals badge and Activity summary (`approvalsQueries`), so one request serves all.
+  const agentApprovals = useQuery({ ...bffQuery<unknown>('/agent-approvals'), retry: false });
   const [pending, setPending] = useState<Decision | undefined>();
   const copy = pending ? confirmCopy(pending) : undefined;
   const refresh = () => Promise.all(APPROVAL_READS.map((path) => queryClient.invalidateQueries({ queryKey: bffPrefix(path) })));
   return (
     <div className="grid gap-(--stack-gap)" data-testid="approvals-page">
+      <AgentActionsSection query={agentApprovals} onDecide={setPending} />
       <Callout title="Privilege grants.">Approving lets one command run in a workspace under your identity. Both decisions are audited.</Callout>
       <AsyncStatus query={grants} label="approvals">
         {({ grants: list }) => (
@@ -193,19 +324,24 @@ export function ApprovalsPage() {
         title={copy?.title ?? ''}
         description={copy?.description ?? ''}
         target={copy?.target ?? ''}
+        details={copy && 'details' in copy ? copy.details : undefined}
         confirmLabel={copy?.confirmLabel ?? ''}
         pendingLabel={copy?.pendingLabel ?? 'Working…'}
         destructive={copy?.destructive ?? true}
         onConfirm={async () => {
           if (!pending || !copy) return;
-          if (pending.kind === 'grant') await approvalsApi.decideGrant(pending.grant, pending.decision);
+          if (pending.kind === 'agent') await approvalsApi.decideAgentApproval(pending.approval, pending.decision);
+          else if (pending.kind === 'grant') await approvalsApi.decideGrant(pending.grant, pending.decision);
           else if (pending.decision === 'approve') await approvalsApi.approvePlan(pending.plan);
           else await approvalsApi.rejectPlan(pending.plan);
           toast({ title: copy.success, variant: 'success' });
           await refresh();
         }}
         onError={(error) => {
-          if (copy) reportActionError(copy.failure, error);
+          // A stale, already-decided or expired request is refreshed so the card shows what the runner holds now.
+          const agentText = pending?.kind === 'agent' && error instanceof ApiError ? agentDecisionErrorText(error.code) : undefined;
+          if (copy && agentText) toast({ title: copy.failure, description: agentText, variant: 'destructive' });
+          else if (copy) reportActionError(copy.failure, error);
           void refresh();
         }}
       />

@@ -2,6 +2,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '@/lib/api-client';
 import type * as ApiClientModule from '@/lib/api-client';
 import {
+  type AgentApproval,
+  agentAdvisorText,
+  agentApprovalIsActionable,
+  agentApprovalsFrom,
+  agentApprovalStateLabel,
+  agentCommandText,
+  agentDecisionErrorText,
+  agentDiffText,
+  agentGateReasons,
+  agentRunHref,
   APPROVAL_READS,
   approvalsApi,
   type PackagePlan,
@@ -150,8 +160,83 @@ describe('pendingApprovals', () => {
   it('counts only actionable grants and actionable plans for the nav badge', () => {
     const grants = [grant(), grant({ id: 'g2', expiresAt: PAST }), grant({ id: 'g3', status: 'APPROVED' })];
     const plans = [plan(), plan({ planId: 'p2', status: 'APPROVED' }), plan({ planId: 'p3', expiresAt: PAST })];
-    expect(pendingApprovals(grants, plans, NOW)).toBe(2);
-    expect(pendingApprovals([], [], NOW)).toBe(0);
+    expect(pendingApprovals(grants, plans, [], NOW)).toBe(2);
+    expect(pendingApprovals([], [], [], NOW)).toBe(0);
+  });
+
+  it('adds actionable agent actions to the badge count', () => {
+    expect(pendingApprovals([], [], [agent(), agent({ state: 'DENIED' }), agent({ expiresAt: new Date(PAST).toISOString() })], NOW)).toBe(1);
+  });
+});
+
+const APV = `apv_${'a'.repeat(32)}`;
+const WFL = `wfl_${'b'.repeat(32)}`;
+function agent(overrides: Partial<AgentApproval> = {}): AgentApproval {
+  return {
+    approvalId: APV, workflowId: WFL, step: 'push', state: 'PENDING', descriptorDigest: 'c'.repeat(64),
+    expiresAt: new Date(NOW + 60_000).toISOString(), ...overrides
+  };
+}
+
+describe('agent action approvals', () => {
+  it('is actionable only while PENDING, unexpired, and with a well-formed id and digest', () => {
+    expect(agentApprovalIsActionable(agent(), NOW)).toBe(true);
+    expect(agentApprovalIsActionable(agent({ expiresAt: 'not a date' }), NOW)).toBe(true);
+    for (const overrides of [{ state: 'APPROVED' }, { state: 'EXPIRED' }, { expiresAt: new Date(NOW).toISOString() }, { descriptorDigest: 'short' }, { descriptorDigest: null }, { approvalId: 'apv_x' }]) {
+      expect(agentApprovalIsActionable(agent(overrides), NOW)).toBe(false);
+    }
+    expect(agentApprovalIsActionable(undefined, NOW)).toBe(false);
+  });
+
+  it('labels a lapsed PENDING request Expired and an unknown state Unknown', () => {
+    expect(agentApprovalStateLabel(agent(), NOW)).toBe('Pending');
+    expect(agentApprovalStateLabel(agent({ expiresAt: new Date(PAST).toISOString() }), NOW)).toBe('Expired');
+    expect(agentApprovalStateLabel(agent({ state: 'CONSUMED' }), NOW)).toBe('Approved and used');
+    expect(agentApprovalStateLabel(agent({ state: 'SOMETHING' }), NOW)).toBe('Unknown');
+  });
+
+  it('prints argv unambiguously, like the classic Dashboard', () => {
+    expect(agentCommandText(['npm', 'test'])).toBe('npm test');
+    expect(agentCommandText(['a,b'])).toBe('"a,b"');
+    expect(agentCommandText(['a', 'b'])).toBe('a b');
+    expect(agentCommandText(['echo', 'two words', '', 'q"uote', 'back\\slash'])).toBe('echo "two words" "" "q\\"uote" "back\\\\slash"');
+  });
+
+  it('lists gate reasons, falling back to the reason code', () => {
+    expect(agentGateReasons({ reasons: [{ code: 'a', detail: 'why' }, { code: 'b' }] })).toEqual([{ code: 'a', detail: 'why' }, { code: 'b', detail: undefined }]);
+    expect(agentGateReasons({ reasons: [], reasonCode: 'class_requires_approval' })).toEqual([{ code: 'class_requires_approval', detail: undefined }]);
+    expect(agentGateReasons(null)).toEqual([]);
+  });
+
+  it('describes the advisor without ever presenting it as a decision', () => {
+    expect(agentAdvisorText({ advisor: { consulted: true, effect: 'escalate', risk: 0.8, confidence: 0.95, decisionId: 'dec_1' } })).toBe('escalate · risk 0.80 · confidence 0.95 · dec_1');
+    expect(agentAdvisorText({ advisor: { consulted: false, fallbackReason: 'timeout' } })).toBe('Not consulted · fallback timeout');
+    expect(agentAdvisorText(undefined)).toBe('Not consulted');
+  });
+
+  it('says plainly when the diff could not be read', () => {
+    expect(agentDiffText({ artifactId: null, files: null, additions: null, deletions: null })).toBe('The change could not be read when the run paused.');
+    expect(agentDiffText({ files: 1, additions: 4, deletions: 0 })).toBe('1 file, +4 −0');
+    expect(agentDiffText(undefined)).toBe('The change could not be read when the run paused.');
+  });
+
+  it('links only a well-formed run id to the run detail path the notifications use', () => {
+    expect(agentRunHref(WFL)).toBe(`/dashboard/automations/runs/${WFL}`);
+    expect(agentRunHref('javascript:alert(1)')).toBeUndefined();
+    expect(agentRunHref(null)).toBeUndefined();
+  });
+
+  it('explains each typed refusal and leaves the rest to the generic text', () => {
+    for (const code of ['approval_stale', 'approval_already_decided', 'approval_expired', 'approval_not_found', 'feature_disabled']) expect(agentDecisionErrorText(code)).toBeTruthy();
+    expect(agentDecisionErrorText('invalid_request')).toBeUndefined();
+    expect(agentDecisionErrorText(undefined)).toBeUndefined();
+  });
+
+  it('treats a body without an approvals list as unreadable, not as empty', () => {
+    expect(agentApprovalsFrom({ data: { enabled: true, approvals: [agent(), null, { nope: 1 }] } })).toEqual({ enabled: true, approvals: [agent()] });
+    expect(agentApprovalsFrom({ data: { enabled: false, approvals: [] } })).toEqual({ enabled: false, approvals: [] });
+    expect(agentApprovalsFrom({ data: { items: [] } })).toBeUndefined();
+    expect(agentApprovalsFrom(undefined)).toBeUndefined();
   });
 });
 
@@ -172,7 +257,18 @@ describe('approvalsApi', () => {
     expect(request).toHaveBeenNthCalledWith(2, '/package-plans/plan-2/reject', { method: 'POST', body: {} });
   });
 
+  it('decides an agent action with exactly { decision, expectedDigest } and refuses a malformed one locally', async () => {
+    request.mockResolvedValue(undefined);
+    await approvalsApi.decideAgentApproval(agent(), 'approve');
+    await approvalsApi.decideAgentApproval(agent(), 'deny');
+    expect(request).toHaveBeenNthCalledWith(1, `/agent-approvals/${APV}/decision`, { method: 'POST', body: { decision: 'approve', expectedDigest: 'c'.repeat(64) } });
+    expect(request).toHaveBeenNthCalledWith(2, `/agent-approvals/${APV}/decision`, { method: 'POST', body: { decision: 'deny', expectedDigest: 'c'.repeat(64) } });
+    await expect(approvalsApi.decideAgentApproval(agent({ descriptorDigest: null }), 'approve')).rejects.toThrow();
+    await expect(approvalsApi.decideAgentApproval(agent({ approvalId: '../grants' }), 'approve')).rejects.toThrow();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it('names the read paths it invalidates', () => {
-    expect(APPROVAL_READS).toEqual(['/privilege-grants', '/package-plans']);
+    expect(APPROVAL_READS).toEqual(['/privilege-grants', '/package-plans', '/agent-approvals']);
   });
 });

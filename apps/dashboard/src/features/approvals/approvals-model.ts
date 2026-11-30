@@ -1,4 +1,5 @@
 import { apiClient } from '@/lib/api-client';
+import { agentApprovalIsActionable } from '@/lib/approvals-summary';
 
 export type GrantStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CONSUMED' | 'EXPIRED';
 export type PrivilegeGrant = {
@@ -112,9 +113,169 @@ export function planRisks(plan: PackagePlan): string[] {
   return risks;
 }
 
-/** The approvals count the nav badge shows: actionable grants plus actionable plans. */
-export function pendingApprovals(grants: readonly PrivilegeGrant[], plans: readonly PackagePlan[], now = Date.now()): number {
-  return grants.filter((grant) => grantIsActionable(grant, now)).length + plans.filter((plan) => planIsActionable(plan, now)).length;
+/** The approvals count the nav badge shows: actionable grants, plans and agent actions. */
+export function pendingApprovals(
+  grants: readonly PrivilegeGrant[], plans: readonly PackagePlan[], agentApprovals: readonly AgentApproval[] = [], now = Date.now()
+): number {
+  return grants.filter((grant) => grantIsActionable(grant, now)).length + plans.filter((plan) => planIsActionable(plan, now)).length
+    + agentApprovals.filter((approval) => agentApprovalIsActionable(approval, now)).length;
+}
+
+// ---------------------------------------------------------------------------
+// Agent action approvals: coding workflow steps the execution policy held for the owner. The shape is
+// `AgentApprovalSummarySchema` (`packages/contracts/src/agent-approvals-api.ts`), which the BFF parses
+// strictly before answering; every field is still treated as possibly missing so a partial answer
+// renders as "Not reported" instead of breaking the page.
+
+export type AgentApprovalState = 'PENDING' | 'APPROVED' | 'DENIED' | 'EXPIRED' | 'CONSUMED';
+export type AgentApprovalDescriptor = {
+  actionClass?: string | null;
+  repository?: string | null;
+  branch?: string | null;
+  paths?: string[] | null;
+  command?: string[] | null;
+  package?: { ecosystem?: string; name?: string; registry?: string } | null;
+  host?: string | null;
+};
+export type AgentApprovalGate = {
+  decision?: string | null;
+  reasonCode?: string | null;
+  reasons?: Array<{ code?: string | null; source?: string | null; detail?: string | null }> | null;
+  matchedRules?: string[] | null;
+  advisor?: {
+    required?: boolean | null;
+    consulted?: boolean | null;
+    effect?: string | null;
+    decisionId?: string | null;
+    risk?: number | null;
+    confidence?: number | null;
+    fallbackReason?: string | null;
+  } | null;
+};
+export type AgentApproval = {
+  approvalId: string;
+  workflowId?: string | null;
+  actionId?: string | null;
+  step?: string | null;
+  state: AgentApprovalState | string;
+  descriptor?: AgentApprovalDescriptor | null;
+  descriptorDigest?: string | null;
+  gate?: AgentApprovalGate | null;
+  generation?: number | null;
+  diff?: { artifactId?: string | null; files?: number | null; additions?: number | null; deletions?: number | null } | null;
+  expiresAt?: string | null;
+  decidedAt?: string | null;
+  decidedBy?: 'owner' | 'system' | string | null;
+  consumedAt?: string | null;
+  createdAt?: string | null;
+};
+export type AgentApprovals = { enabled: boolean; approvals: AgentApproval[] };
+
+export const AGENT_APPROVAL_ID = /^apv_[a-f0-9]{32}$/u;
+export const AGENT_WORKFLOW_ID = /^wfl_[a-f0-9]{32}$/u;
+export const AGENT_APPROVAL_DIGEST = /^[a-f0-9]{64}$/u;
+/** The longest path list a card prints before it says how many more there are. */
+export const AGENT_APPROVAL_PATHS_SHOWN = 20;
+
+export const AGENT_APPROVALS_DISABLED_COPY = 'A step that needs approval fails instead of waiting. Operators enable them with AGENT_APPROVALS_ENABLED=true on the runner.';
+
+export const AGENT_APPROVAL_STEP_LABELS: Record<string, string> = {
+  verify: 'Run the verify command', path_check: 'Commit the changed paths', commit: 'Commit the change',
+  push: 'Push the branch', open_pr: 'Open the pull request'
+};
+export const AGENT_APPROVAL_STATE_LABELS: Record<string, string> = {
+  PENDING: 'Pending', APPROVED: 'Approved, resuming', DENIED: 'Denied', EXPIRED: 'Expired', CONSUMED: 'Approved and used'
+};
+
+export const agentApprovalStepLabel = (approval: AgentApproval): string => AGENT_APPROVAL_STEP_LABELS[approval.step ?? ''] ?? 'Coding step';
+
+/**
+ * Only an unexpired PENDING approval with a well-formed id and digest offers Approve and Deny and counts
+ * toward the badge. One definition, shared with the badge count in `@/lib/approvals-summary`.
+ */
+export { agentApprovalIsActionable };
+
+/** A PENDING approval that can no longer be decided reads "Expired"; an unknown state says so. */
+export function agentApprovalStateLabel(approval: AgentApproval, now = Date.now()): string {
+  if (approval.state === 'PENDING' && !agentApprovalIsActionable(approval, now)) return 'Expired';
+  return AGENT_APPROVAL_STATE_LABELS[approval.state] ?? 'Unknown';
+}
+
+/**
+ * An argv as the owner should read it: one token per word, and a token that is empty or holds
+ * whitespace, quotes, a backslash or a comma is JSON-quoted, so `["a,b"]` and `["a", "b"]` never look
+ * alike. Same rule as the classic `commandText`.
+ */
+export function agentCommandText(command: readonly unknown[] | unknown): string {
+  const tokens = Array.isArray(command) ? command : [command];
+  return tokens.map((token) => {
+    const value = String(token ?? '');
+    return value === '' || /[\s"'\\,]/u.test(value) ? JSON.stringify(value) : value;
+  }).join(' ');
+}
+
+/** The gate's reasons, one line each; the top-level reason code when it listed none. */
+export function agentGateReasons(gate: AgentApprovalGate | null | undefined): Array<{ code: string; detail: string | undefined }> {
+  const reasons = Array.isArray(gate?.reasons) ? gate.reasons : [];
+  if (reasons.length) return reasons.map((reason) => ({ code: String(reason?.code ?? 'unknown'), detail: reason?.detail ? String(reason.detail) : undefined }));
+  return gate?.reasonCode ? [{ code: String(gate.reasonCode), detail: undefined }] : [];
+}
+
+/** What the advisor said, in the classic Dashboard's words; never a decision. */
+export function agentAdvisorText(gate: AgentApprovalGate | null | undefined): string {
+  const advisor = gate?.advisor;
+  if (!advisor?.consulted) return advisor?.fallbackReason ? `Not consulted · fallback ${advisor.fallbackReason}` : 'Not consulted';
+  const parts = [advisor.effect ?? 'No answer'];
+  if (typeof advisor.risk === 'number') parts.push(`risk ${advisor.risk.toFixed(2)}`);
+  if (typeof advisor.confidence === 'number') parts.push(`confidence ${advisor.confidence.toFixed(2)}`);
+  if (advisor.fallbackReason) parts.push(`fallback ${advisor.fallbackReason}`);
+  if (advisor.decisionId) parts.push(advisor.decisionId);
+  return parts.join(' · ');
+}
+
+/** The snapshotted change; a diff the runner could not read is said plainly. */
+export function agentDiffText(diff: AgentApproval['diff']): string {
+  if (!diff || diff.files === null || diff.files === undefined) return 'The change could not be read when the run paused.';
+  let text = `${diff.files} ${diff.files === 1 ? 'file' : 'files'}`;
+  if (typeof diff.additions === 'number') text += `, +${diff.additions}`;
+  if (typeof diff.deletions === 'number') text += ` −${diff.deletions}`;
+  return text;
+}
+
+/**
+ * The run detail lives at `/dashboard/automations/runs/:id`, the same path the runner's notifications
+ * link to. It is a plain document link, not a client route: the React shell serves it once Automations
+ * is ported, and until then the server's not-found page offers the classic Dashboard for that path.
+ */
+export function agentRunHref(workflowId: string | null | undefined): string | undefined {
+  return workflowId && AGENT_WORKFLOW_ID.test(workflowId) ? `/dashboard/automations/runs/${encodeURIComponent(workflowId)}` : undefined;
+}
+
+/**
+ * The owner-facing explanation of a refused decision, keyed by the BFF's error code
+ * (`apps/api/src/dashboard-action-approvals-router.ts`). Undefined means "use the generic text".
+ */
+export function agentDecisionErrorText(code: string | undefined): string | undefined {
+  switch (code) {
+    case 'approval_stale': return 'The run changed since this request was shown, so the decision was refused. The list was refreshed; review the current request.';
+    case 'approval_already_decided': return 'This request was already decided, possibly from another tab. The list was refreshed.';
+    case 'approval_expired': return 'This request expired before the decision arrived, so the run failed. The list was refreshed.';
+    case 'approval_not_found': return 'This request no longer exists. The list was refreshed.';
+    case 'feature_disabled': return 'Agent action approvals were turned off on the runner, so no decision can be recorded.';
+    default: return undefined;
+  }
+}
+
+/** Reads the list body; anything that is not `{ enabled, approvals[] }` is treated as unreadable. */
+export function agentApprovalsFrom(body: unknown): AgentApprovals | undefined {
+  const data = body && typeof body === 'object' ? (body as { data?: unknown }).data : undefined;
+  if (!data || typeof data !== 'object') return undefined;
+  const { enabled, approvals } = data as { enabled?: unknown; approvals?: unknown };
+  if (!Array.isArray(approvals)) return undefined;
+  return {
+    enabled: enabled === true,
+    approvals: approvals.filter((item): item is AgentApproval => Boolean(item) && typeof item === 'object' && typeof (item as AgentApproval).approvalId === 'string')
+  };
 }
 
 /** Bodies match the classic Dashboard: `{}` for grant decisions and plan rejection, `{ planDigest }` to approve a plan. */
@@ -124,7 +285,19 @@ export const approvalsApi = {
   approvePlan: (plan: PackagePlan) =>
     apiClient.request(`/package-plans/${encodeURIComponent(plan.planId)}/approve`, { method: 'POST', body: { planDigest: plan.planDigest } }),
   rejectPlan: (plan: PackagePlan) =>
-    apiClient.request(`/package-plans/${encodeURIComponent(plan.planId)}/reject`, { method: 'POST', body: {} })
+    apiClient.request(`/package-plans/${encodeURIComponent(plan.planId)}/reject`, { method: 'POST', body: {} }),
+  /**
+   * The exact BFF body `{ decision, expectedDigest }`: the digest is the one shown on the card, so a
+   * decision can never cover an action the owner did not see. The runner alone decides whether it holds.
+   */
+  decideAgentApproval: (approval: AgentApproval, decision: 'approve' | 'deny') => {
+    if (!AGENT_APPROVAL_ID.test(approval.approvalId) || !AGENT_APPROVAL_DIGEST.test(String(approval.descriptorDigest ?? ''))) {
+      return Promise.reject(new Error('This request cannot be decided.'));
+    }
+    return apiClient.request(`/agent-approvals/${encodeURIComponent(approval.approvalId)}/decision`, {
+      method: 'POST', body: { decision, expectedDigest: approval.descriptorDigest }
+    });
+  }
 };
 
-export const APPROVAL_READS = ['/privilege-grants', '/package-plans'] as const;
+export const APPROVAL_READS = ['/privilege-grants', '/package-plans', '/agent-approvals'] as const;

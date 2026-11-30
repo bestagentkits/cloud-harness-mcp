@@ -36,10 +36,20 @@ Each held action shows:
 - when it was requested and when it expires, and the **action digest**, shortened. Focus
   it, or hover it, to read the full value.
 
+The run link opens the run's detail page, the same address the inbox notification uses.
+Until the Automations page moves to the new dashboard, that address offers the classic
+Dashboard for the run. Values the runner could not report read **Not reported**, and a path
+list longer than 20 entries ends with how many more there are, so nothing is hidden silently.
+
+The section tells three situations apart: approvals are **off** on the runner (the note
+above), the list **could not be loaded** (an error with **Retry**; held runs may still be
+waiting, so the badge shows **!** rather than nothing), and **nothing is waiting**.
+
 ### Deciding an agent action
 
 **Approve** and **Deny** appear only on a pending action that has not expired, and both
-ask for confirmation. Approving posts the digest shown on the row: the run resumes and
+ask for confirmation. The confirmation repeats the action class, repository, branch and
+command and shows the full action digest the decision will name. Approving posts the digest shown on the row: the run resumes and
 performs exactly that action once, on exactly the change shown in the diff artifact. A diff
 larger than 1 MiB is shown cut short, and says so, with its file count but without line
 counts; the approval still covers the whole change. If the change in the workspace differs
@@ -50,7 +60,9 @@ a deny. If the run's workspace is closed or recreated while it waits, the run fa
 `APPROVAL_STALE` straight away instead of at the deadline. Denying
 fails the run with `APPROVAL_DENIED`; the diff artifact stays. A decision is accepted
 once: a second click, or a decision for an action that changed, expired, or belongs to
-another identity, is refused and changes nothing. Both decisions are audited and, when notifications are on, reach
+another identity, is refused and changes nothing. The page then says why (changed since
+shown, already decided in another tab, or expired) and reloads the list so you see what the
+runner holds now. An advisor's answer is information only; it never decides for you. Both decisions are audited and, when notifications are on, reach
 your [inbox](/dashboard/inbox).
 
 An undecided action expires at the earliest of `AGENT_APPROVAL_TTL_MINUTES` (60 by
