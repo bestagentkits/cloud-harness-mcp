@@ -21,7 +21,10 @@ URLs, or raw command content into tickets or shared logs.
 | TLS hostname/certificate error | Certbot has not issued/installed the dedicated hostname certificate, nginx is serving another site's default certificate, or DNS points elsewhere. Check `certbot certificates`, `nginx -T`, DNS, and the [TLS install step](deployment.md#obtain-https-with-the-existing-nginx). Do not disable certificate verification. |
 | `401` with `WWW-Authenticate: Bearer` in owner-bearer mode | The MCP bearer is missing or differs from `MCP_BEARER_TOKEN`. Check that the client names an exported local variable, then restart it after changing the value. |
 | MCP `401` in Access mode | The public request did not arrive with a valid Access assertion for the configured issuer/audience, or the Access OAuth credential is expired/revoked. Check the Access application, policy, discovery flow, and sanitized edge logs; do not add an origin bearer bypass. |
-| OAuth DCR error: `redirect_uri is not allowed by the account configuration` | Claude Desktop, Codex App, ChatGPT Web, or another OAuth MCP client failed during Dynamic Client Registration. Cloudflare Access Managed OAuth requires whitelisting allowed callback URLs in the Access Application. In Cloudflare Zero Trust, edit the application for the MCP hostname, go to **Advanced settings → Managed OAuth → Allowed redirect URIs**, and add the target client callback URLs: for Claude Desktop, add `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback`; for Codex App and loopback clients, pin `mcp_oauth_callback_port = 3118` in `~/.codex/config.toml` and add `http://127.0.0.1:3118/callback/*`, `http://127.0.0.1:3118/*`, `http://localhost:3118/callback/*`, and `http://localhost:3118/*`; for ChatGPT Web, add `https://chatgpt.com/connector/oauth/*`, `https://chatgpt.com/connector_platform_oauth_redirect`, and `https://chatgpt.com/api/aip/p/oauth/callback`. |
+| `401` with `error="invalid_token"` in oidc mode | The bearer token failed verification: wrong issuer, an `aud` that is not exactly `OIDC_AUDIENCE` (a token issued for another instance, or one whose audience carries a trailing slash or `/mcp`), an expired token, a non-RS256 algorithm, or a `kid` absent from `OIDC_JWKS_URL`. The API logs the sanitized reason; have the client obtain a new token for this instance's canonical URL. See [OIDC bearer tokens](configuration.md#oidc-bearer-tokens). |
+| `403` with `error="insufficient_scope"` in oidc mode | The token is valid but its `scope` claim lacks `OIDC_REQUIRED_SCOPE`. The issuer must grant that scope when it authorizes the person. |
+| OAuth DCR error: `redirect_uri is not allowed by the account configuration` | Claude Desktop, Codex App, ChatGPT Web, Gemini, or another OAuth MCP client failed during Dynamic Client Registration. Cloudflare Access Managed OAuth requires whitelisting allowed callback URLs in the Access Application. With the Cloudflare API integration in read-write mode, tick the client under **Dashboard → Settings → MCP OAuth sessions → Allowed redirect URIs** and save. Otherwise, in Cloudflare Zero Trust, edit the application for the MCP hostname, go to **Advanced settings → Managed OAuth → Allowed redirect URIs**, and add the target client callback URLs: for Claude Desktop, add `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback`; for Codex App and loopback clients, pin `mcp_oauth_callback_port = 3118` in `~/.codex/config.toml` and add `http://127.0.0.1:3118/callback/*`, `http://127.0.0.1:3118/*`, `http://localhost:3118/callback/*`, and `http://localhost:3118/*`; for ChatGPT Web, add `https://chatgpt.com/connector/oauth/*`, `https://chatgpt.com/connector_platform_oauth_redirect`, and `https://chatgpt.com/api/aip/p/oauth/callback`; for Gemini, add `https://oauth-redirect.googleusercontent.com/r/*`. |
+| Gemini web app: "automatic registration failed" after the Gemini callback is allowlisted, or "you must link the account" after signing in | Gemini's own registration fails against Cloudflare Managed OAuth for a reason not yet identified; Cloudflare accepts standard registrations for the same callback. Create a client in **Dashboard → Settings → MCP OAuth sessions → Connect Gemini** with Gemini's exact redirect URI (from **Copy redirect URI**), or register one by hand with `token_endpoint_auth_method: client_secret_post`, then paste its ID and secret into Gemini's advanced settings. Cloudflare enforces the registered method, and Gemini sends the secret in the body, so a `client_secret_basic` client fails the token exchange with `invalid_client` and Gemini reports that the account must be linked. If **Create Gemini client** answers that it needs `CLOUDFLARE_ACCESS_ISSUER`, the runner's runtime environment lacks the team domain. Steps: [`docs-site/ai-tools/gemini.md`](../docs-site/ai-tools/gemini.md). |
 | Frequent MCP sign-out or re-authentication prompts in AI tools | Managed OAuth clients (`https://harness.zuey.me/mcp`) sign in again when their OAuth grant expires. Lengthen the grant in **Dashboard → Settings → MCP OAuth sessions** (or, without the [Cloudflare API integration](configuration.md#managed-oauth-session-settings), under **Advanced settings → Managed OAuth** in Cloudflare Zero Trust); keep the access-token lifetime short, because a longer token does not reduce sign-ins. Static-header clients (Claude Code, Cursor, Codex, etc.) can use the API-key gateway `https://api.harness.zuey.me/mcp` with a key from `/dashboard/api-keys` instead. |
 | Client cannot connect with static token or header | The client is configured with a static Bearer token/env var but pointed to the OAuth endpoint `https://harness.zuey.me/mcp`. Static-header clients must point to the dedicated API key gateway `https://api.harness.zuey.me/mcp` and use a managed API key generated from `/dashboard/api-keys`. |
 | API-key gateway returns JSON `401 authentication_failed` | The Worker reached the origin, but the path-scoped Access assertion did not match the configured audience/subject or the managed key was malformed, unknown, expired, or revoked. Check the distinct Access application, exact pinned service subject, feature configuration, and dashboard metadata without printing the key. All invalid key classes intentionally share this response. |
@@ -132,9 +135,59 @@ Never paste tokens, authorization codes, or callback URLs carrying `code` or
   to the repository, and a valid PEM key. The optional path is not considered
   live-verified merely because configuration loads.
 - In Access mode, GitHub login is not repository authorization. If the
-  dashboard shows no grant, complete the principal-bound GitHub App setup. If
+  dashboard shows no grant, complete the principal-bound GitHub App setup:
+  **Connect GitHub App**, then authorize with GitHub as the installation's
+  personal account or an organization owner. If GitHub saved the installation
+  but the dashboard never asked you to authorize, GitHub did not return to the
+  Setup URL ([GitHub App setup](github-app-private-repositories.md)). If the
+  dashboard disables **Connect GitHub App** and says GitHub user authorization is
+  not configured, set `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_CLIENT_SECRET_FILE`
+  for the runner and register the dashboard's `/dashboard/integrations/github`
+  page as the App's Callback URL. A refused binding names whom to sign in as
+  ([dashboard binding](github-app-private-repositories.md#dashboard-binding-access-mode)). If
   reconcile reports removal or suspension, correct the installation at GitHub
   and reconcile again; do not substitute another principal's installation.
+- A private clone that fails with `remote: Write access to repository not
+  granted.` (or another GitHub 403) names the credential in the error, for
+  example `repository clone failed (credential: principal-global-secret)`. The
+  value is `github-app`, `github-user`, `principal-global-secret`,
+  `runner-environment`, or `none`; the token itself is never printed. When the
+  credential was a fallback token (not a GitHub App token or a `github-user`
+  token, whose outcome is final) and the principal has an installation on the repository
+  owner, the runner reconciles that installation and retries once with an App
+  token; the error adds `GitHub App token unavailable: ...` when that mint
+  failed. If the source is a global secret, remember that `GH_TOKEN` shadows
+  `GITHUB_TOKEN`, so a wrong `GH_TOKEN` hides a correct `GITHUB_TOKEN`. A
+  fine-grained personal access token covers one resource owner (a personal
+  account or one organization), so it is refused for repositories of any other
+  owner. A token for an organization that requires approval of fine-grained
+  tokens yields the same 403 until an owner approves it. Fix the secret, or
+  install the GitHub App on the repository owner.
+- A member's operation fails with `GITHUB_USER_AUTHORIZATION_REQUIRED`: GitHub no
+  longer accepts the saved GitHub user authorization (the App was revoked on
+  GitHub, or the refresh token expired), and a fallback secret is deliberately
+  not used instead. Reconnect it in Dashboard → Integrations → GitHub → GitHub
+  user, or Disconnect to return to the legacy fallback secret. If the runner
+  crashed while GitHub was rotating the refresh token, that refresh token is
+  lost and the same Reconnect fixes it. A SAML single-sign-on refusal is a
+  different, per-organization error (`GITHUB_PERMISSION_MISSING` naming
+  `https://github.com/orgs/<org>/sso`): start an SSO session for that
+  organization and retry; nothing was revoked. For a connected member whose
+  repository owner has no installation the user can reach, `github_action`
+  returns `REPOSITORY_OPERATION_NOT_AUTHORIZED`; ask an owner of that account to
+  install the App
+  ([GitHub user authorization](github-app-private-repositories.md#connect-your-github-user-members)).
+- A member's GitHub credential request fails with a non-retryable `UNAVAILABLE`
+  naming `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` and
+  `SECRET_KEYRING`: the runner holds a `connected` authorization but lacks the
+  OAuth client credentials or the keyring, so it fails closed (no PAT is tried)
+  and Disconnect is unavailable too. Restore that configuration and restart the
+  runner; the authorization works again unchanged. A **Connect** that reports
+  the same cause also needs it restored first. If a Disconnect lands while a
+  connection is completing, the completion is discarded, its token pair is
+  revoked at GitHub, and the dashboard asks you to start the connection again.
+  An owner with no reachable installation is terminal: a failed anonymous clone
+  is not retried with an App token.
 
 Replay the same `workspace_open` idempotency key or call `workspace_list` after
 a lost response; do not create a second key until the first result is resolved.
@@ -310,6 +363,13 @@ and its evidence are in
   (without `continueFrom`), free budget by closing workspaces whose sessions are
   no longer needed, or ask the operator to raise the cap within its bounds
   ([configuration](configuration.md#managed-agents)).
+- `agent_spawn` with `continueFrom` of a `pi-coding` agent is refused with
+  `LIMIT_EXCEEDED` (`persisted agent sessions would exceed the workspace session
+  byte budget`) after the durable engine was turned off: leftover durable
+  lineage databases still count toward the session budgets. Raising
+  `AGENT_DURABLE_MAX_LINEAGE_BYTES` does not help; see the
+  [kill switch](operations.md#kill-switch-and-rollback) for how to reclaim the
+  space and what closing the workspace discards.
 - A continuation's model sees a tool result with `EFFECT_UNKNOWN`: the earlier
   run was stopped while a write, delete, or move was in flight, and the runner
   could not establish from the workspace whether it landed. The call was not

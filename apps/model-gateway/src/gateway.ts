@@ -4,7 +4,7 @@ import type { DynamicGatewayRegistry } from './control.js';
 import type { Server as NetServer } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
-import { BUDGET_REFUSAL_CODE, BudgetRefusalError, ModelRequestError, noOpBudgetHooks, reconcileBudget, reserveBudget, settleFailedRequest, type BudgetHooks, type ReconcileResult } from './budget.js';
+import { BudgetExhaustedError, ModelRequestError, noOpBudgetHooks, reconcileBudget, reserveBudget, settleFailedRequest, type BudgetHooks, type ReconcileResult } from './budget.js';
 import { startControlServer } from './control.js';
 import { LeaseRegistry } from './lease-registry.js';
 import { startUpstreamRequest, UpstreamError, type UpstreamHandle } from './upstream.js';
@@ -46,14 +46,20 @@ export interface GatewayRuntime {
   close(): Promise<void>;
 }
 
-function errorResponse(response: ServerResponse, status: number, code: string, message = code.replaceAll('_', ' '), type?: string): void {
+function errorResponse(
+  response: ServerResponse,
+  status: number,
+  code: string,
+  message = code.replaceAll('_', ' '),
+  details: Record<string, string | number> = {}
+): void {
   // A stream the upstream already ended with its own in-band error stays as sent.
   if (response.writableEnded) return;
   if (response.headersSent || response.destroyed) {
     response.destroy();
     return;
   }
-  const body = Buffer.from(JSON.stringify({ error: type === undefined ? { code, message } : { code, type, message } }));
+  const body = Buffer.from(JSON.stringify({ error: { code, message, ...details } }));
   response.writeHead(status, {
     'content-type': 'application/json',
     'content-length': String(body.byteLength),
@@ -254,9 +260,12 @@ export function createGatewayRuntime(
           logger.warn({ requestId, agentId, profileId, status: 400, durationMs: Date.now() - startedAt, reasonCode: 400 }, 'model request failed');
           return;
         }
-        if (error instanceof BudgetRefusalError) {
-          errorResponse(response, 429, 'model_budget_exhausted', `${BUDGET_REFUSAL_CODE}: model budget exhausted`, BUDGET_REFUSAL_CODE);
-          logger.warn({ requestId, agentId, profileId, status: 429, durationMs: Date.now() - startedAt, reasonCode: 429 }, 'model request failed');
+        if (error instanceof BudgetExhaustedError) {
+          errorResponse(response, 429, error.code, error.code + ': ' + error.message, { type: 'budget_exceeded', dimension: error.dimension, requested: error.requested, remaining: error.remaining });
+          logger.warn({
+            requestId, agentId, profileId, status: 429, durationMs: Date.now() - startedAt, reasonCode: 429,
+            errorCode: error.code, remaining: error.remaining, requested: error.requested
+          }, 'model request refused by lease budget');
           return;
         }
         const reason = error instanceof Error ? error.message : 'gateway request failed';

@@ -87,6 +87,13 @@ docker run --rm --ipc=host -v "$PWD:/work" -w /work mcr.microsoft.com/playwright
 Review the changed images under `apps/dashboard/e2e/visual.spec.ts-snapshots/`
 before committing them.
 
+A few runner tests exercise mechanisms the production runner and executor only
+have on Linux, and skip themselves elsewhere: the workspace and repository skill
+tiers need `/proc/self/fd` (`skill-extension-workspace.test.ts`), the terminal
+session kill needs procps `pkill -s` (`terminal-session-scripts.test.ts`), and
+the non-UTF-8 file name case needs a file system that accepts such names. On
+macOS they report as skipped; Linux CI runs them all.
+
 The dashboard `build` script ends with
 [`apps/dashboard/scripts/verify-build-output.mjs`](../apps/dashboard/scripts/verify-build-output.mjs),
 so CI fails a build that breaks the shell contract or the gzip budget read from
@@ -97,6 +104,13 @@ ships fonts without their `OFL.txt` licence. The limits live in
 [`build-output-check.mjs`](../apps/dashboard/scripts/build-output-check.mjs);
 the API serves the same manifest through
 [`apps/api/src/dashboard-react-assets.ts`](../apps/api/src/dashboard-react-assets.ts).
+
+The GitHub App connection stores a per-flow nonce in an HttpOnly cookie with the
+`__Host-` prefix, which requires the `Secure` attribute. Chrome and Firefox
+accept it on `http://localhost`; Safari does not store `__Host-`/`Secure`
+cookies on plain-HTTP `localhost`, so **Connect GitHub App** fails there with
+"Finish the GitHub authorization in the browser that started it". Test the
+GitHub binding flow in Chrome or Firefox, or behind HTTPS.
 
 The root `package.json` `overrides` pin a single React 19 copy across the
 workspace, because the docs site's VitePress dependencies would otherwise pull a
@@ -199,6 +213,16 @@ are the test authority:
 - CI order and trusted-event behavior:
   [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 
+CI runs the parts of `npm run verify` and the Dashboard Chromium suite as
+parallel jobs, with the Vitest and Playwright suites sharded by file, and
+starts `docker-integration` alongside them rather than after them. The
+required `quality` check is an aggregate that passes only when every one of
+those gates passed, so branch protection still covers the same work while a PR
+waits for the slowest job instead of their sum. `docker-integration` builds
+its images with a per-image BuildKit layer cache, except the executor image,
+which installs unpinned `latest` tools and is always built fresh. Locally, `npm run verify`
+remains the single gate.
+
 After a failed Docker test, inspect managed leftovers without deleting
 unrelated containers:
 
@@ -220,7 +244,12 @@ same worker with session persistence, and the opt-in durable engine, the last tw
 behind the real runner state, continuation, effect-receipt and durable session
 store code. It needs no Docker, network or credentials, so it also
 runs inside `npm test`. `AGENT_RUNTIME_BENCHMARK_REPS` sets the repetitions
-(default 20) and `AGENT_RUNTIME_BENCHMARK_OUT` writes the JSON report.
+(default 20; the test timeout grows with them) and `AGENT_RUNTIME_BENCHMARK_OUT`
+writes the JSON report. Every counter except byte and token sizes must match
+across repetitions, so the benchmark keeps wall-clock timing out of them: the
+durable engine's throttled partial-message commits, whose number depends on how
+long a stream takes, are disabled there, and storage rows count only the commits
+every run makes.
 
 The live mode is opt-in (`RUN_AGENT_RUNTIME_BENCHMARK=live`) and never runs by
 default. It spawns real agents through the MCP endpoint of a local Compose stack

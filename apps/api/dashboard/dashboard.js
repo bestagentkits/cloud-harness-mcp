@@ -67,8 +67,9 @@ import {
 import {
   escapeHtml,
   launchBlockedByConflicts,
-  renderApiKeyIndex, renderArtifactIndex, renderAuditIndex, renderFile, renderFileList, renderGitHub, renderGlobalSecrets, renderOverview, renderOverviewSkeleton,
-  renderProjectDetail, renderProfile, renderProjectIndex, renderWorkspaceDetail, renderWorkspaceIndex, renderSettings, repositoryName,
+  renderApiKeyIndex, renderArtifactIndex, renderAuditIndex, renderFile, renderFileList, renderGitHub, githubRefusalMessage, GITHUB_USER_AUTHORIZATION_REQUIRED_CODE, GITHUB_USER_AUTHORIZATION_REQUIRED_MESSAGE, renderGlobalSecrets, renderOverview, renderOverviewSkeleton,
+  renderChangelog, renderProjectDetail, renderProfile, renderProjectIndex, renderWorkspaceDetail, renderWorkspaceIndex, renderSettings, repositoryName,
+  parseRedirectUriLines, redirectPresetState, toggleRedirectPreset, GEMINI_REDIRECT_URI_PATTERN,
   renderKnowledgeIndex, renderKnowledgeDetail, renderKnowledgeGraph, renderMarkdown, renderPaletteResults, profileDisplayName,
   renderMcpServersIndex, renderMcpServerDetail,
   renderSkillsLibraryCards, renderSkillsLibraryRows, renderSkillsRegistryRows,
@@ -204,9 +205,91 @@ export function conflictRecovery(localContent, actions) {
   return { reviewLatest: () => actions.reviewLatest(), copyChanges: () => actions.copyChanges(localContent), cancel: () => actions.cancel() };
 }
 
+const GITHUB_STATE_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
+const GITHUB_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,256}$/;
+const GITHUB_INSTALLATION_PATTERN = /^[1-9][0-9]{0,19}$/;
+
+/**
+ * Classifies GitHub's callback query. Precedence: code, error, installation+state,
+ * installation alone, nothing. Raw error text/descriptions are never returned.
+ */
 export function githubCallbackParameters(search) {
-  const parameters = new URLSearchParams(search); const state = parameters.get('state'); const installationId = parameters.get('installation_id');
-  return state && installationId ? { state, installationId } : undefined;
+  const parameters = new URLSearchParams(search);
+  const state = parameters.get('state');
+  const code = parameters.get('code');
+  const installationId = parameters.get('installation_id');
+  const validState = state !== null && GITHUB_STATE_PATTERN.test(state);
+  const validInstallation = installationId !== null && GITHUB_INSTALLATION_PATTERN.test(installationId);
+  if (code !== null) {
+    return validState && GITHUB_CODE_PATTERN.test(code) ? { kind: 'complete', state, code } : { kind: 'malformed' };
+  }
+  if (parameters.has('error')) {
+    const error = parameters.get('error');
+    return { kind: 'refused', reason: error === 'access_denied' || error === 'redirect_uri_mismatch' ? error : 'other' };
+  }
+  if (validInstallation && validState) return { kind: 'authorize', installationId, state };
+  if (validInstallation) return { kind: 'verify', installationId };
+  return { kind: 'none' };
+}
+
+/**
+ * Acts on a classified GitHub callback and returns what the page must show: the GitHub status, and a
+ * notice when something needs the operator's attention. Resolves `{ redirected: true }` once the
+ * browser was sent to GitHub. Dependencies are injected so the flow can be exercised without a DOM.
+ *
+ * - OAuth return: complete the connection.
+ * - Fresh install: authorize with the setup state; an expired or invalid state (403) falls back to
+ *   the Verify prompt for the same installation instead of ending in an error.
+ * - Already-installed App (no state): a Verify prompt, unless this identity already has the
+ *   installation, which needs no user proof and is reconciled instead.
+ */
+export async function resolveGitHubCallback({ callback, origin, read, post, authorize, announce, reportError, showPending }) {
+  let notice;
+  if (callback.kind === 'complete') {
+    showPending();
+    try {
+      await post('/github/complete', { state: callback.state, code: callback.code });
+      announce('GitHub connection completed.');
+    } catch (error) {
+      notice = { kind: 'message', text: error instanceof Error ? error.message : 'GitHub connection failed.' };
+      reportError(error);
+    }
+  } else if (callback.kind === 'malformed') {
+    notice = { kind: 'message', text: 'The GitHub authorization callback was malformed. Start the connection again.' };
+  } else if (callback.kind === 'refused') {
+    notice = { kind: 'message', text: githubRefusalMessage(callback.reason, origin) };
+  } else if (callback.kind === 'authorize') {
+    showPending();
+    try {
+      await authorize({ installationId: callback.installationId, state: callback.state });
+      return { redirected: true };
+    } catch (error) {
+      // Only the runner's own refusal means the state expired; a BFF 403 (origin, session, CSRF) is a real error.
+      if (error?.status === 403 && error?.code === 'forbidden') {
+        notice = { kind: 'verify', installationId: callback.installationId, expired: true };
+      } else {
+        notice = { kind: 'message', text: error instanceof Error ? error.message : 'GitHub authorization failed.' };
+        reportError(error);
+      }
+    }
+  } else if (callback.kind === 'verify') {
+    notice = { kind: 'verify', installationId: callback.installationId };
+  }
+  let result = await read();
+  if (notice?.kind === 'verify') {
+    const bound = [result.data.installation, ...(result.data.installations ?? [])].some((item) => item && String(item.installationId) === notice.installationId);
+    if (bound) {
+      try {
+        await post('/github/reconcile', { installationId: notice.installationId });
+        announce('GitHub installation reconciled.');
+        result = await read();
+      } catch (error) { reportError(error); }
+      notice = undefined;
+    } else {
+      notice = { ...notice, unavailable: result.data.userAuthorizationConfigured === false };
+    }
+  }
+  return { redirected: false, status: result.data, notice };
 }
 
 export function resetWriteOnlyFields(form) {
@@ -1414,6 +1497,139 @@ export function initializeDashboard() {
     for (const link of sidebar.querySelectorAll('a[data-feature="notifications"]')) link.hidden = !available;
     updateInboxBadge(available ? unread : 0);
   });
+
+  // The dock is outside route-owned content; hiding/detaching never terminates a shell.
+  // Each tab owns its own terminal pane, even when multiple tabs share one workspace.
+  const dock = document.querySelector('#global-terminal-dock');
+  const dockToggle = document.querySelector('#global-terminal-toggle');
+  const dockSelect = document.querySelector('#global-terminal-workspace');
+  const dockTabs = document.querySelector('#global-terminal-tabs');
+  const dockPanels = document.querySelector('#global-terminal-panes');
+  const dockDetach = document.querySelector('#global-terminal-detach');
+  const dockSessions = new Map();
+  let activeDockTab = '';
+  let nextDockTab = 0;
+  // Explicit signal prevents route navigation from aborting terminal polling and attach.
+  const persistentApi = (path, options = {}) => api(path, {
+    ...options, signal: options.signal ?? new globalThis.AbortController().signal
+  });
+
+  function renderDockTabs() {
+    dockTabs.replaceChildren();
+    for (const [tabId, entry] of dockSessions) {
+      const button = document.createElement('button');
+      button.id = 'global-terminal-tab-' + tabId;
+      button.type = 'button';
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-controls', entry.element.id);
+      button.setAttribute('aria-selected', String(tabId === activeDockTab));
+      button.textContent = entry.label;
+      button.addEventListener('click', () => selectDockTab(tabId));
+      dockTabs.append(button);
+      entry.element.hidden = tabId !== activeDockTab;
+    }
+    dockDetach.disabled = !dockSessions.has(activeDockTab);
+    if (dockSessions.size === 0) {
+      dockPanels.replaceChildren();
+      const note = document.createElement('p');
+      note.textContent = 'Choose an active workspace to open or re-attach a terminal. A dock terminal never runs on the host.';
+      dockPanels.append(note);
+    }
+  }
+
+  function selectDockTab(tabId) {
+    if (!dockSessions.has(tabId)) return;
+    activeDockTab = tabId;
+    renderDockTabs();
+  }
+
+  async function refreshDockWorkspaces() {
+    const previous = dockSelect.value;
+    try {
+      const result = await persistentApi('/workspaces');
+      const workspaces = (result.data?.workspaces ?? []).filter((w) => w.status === 'ACTIVE');
+      dockSelect.replaceChildren(new globalThis.Option('Select active workspace', ''));
+      for (const workspace of workspaces) {
+        dockSelect.add(new globalThis.Option(repositoryName(workspace.repositoryUrl) + ' · ' + workspace.workspaceId.slice(0, 12), workspace.workspaceId));
+      }
+      if (workspaces.some((w) => w.workspaceId === previous)) dockSelect.value = previous;
+      else if (workspaces.length) dockSelect.value = workspaces[0].workspaceId;
+    } catch (error) { showError(error); }
+  }
+
+  async function addDockTab(workspaceId) {
+    if (!/^ws_[A-Za-z0-9_-]{20,80}$/.test(workspaceId)) return;
+    const tabId = String(++nextDockTab);
+    const holder = document.createElement('div');
+    holder.id = 'global-terminal-pane-' + tabId;
+    holder.className = 'global-terminal-workspace';
+    holder.setAttribute('role', 'tabpanel');
+    holder.setAttribute('aria-labelledby', 'global-terminal-tab-' + tabId);
+    if (dockSessions.size === 0) dockPanels.replaceChildren(holder);
+    else dockPanels.append(holder);
+    const label = dockSelect.selectedOptions[0]?.textContent ?? workspaceId.slice(0, 12);
+    dockSessions.set(tabId, { element: holder, workspaceId, label, pane: undefined });
+    selectDockTab(tabId);
+    try {
+      const result = await persistentApi('/workspaces/' + encodeURIComponent(workspaceId) + '/terminals');
+      if (!dockSessions.has(tabId)) return; // detached during request
+      const terminals = Array.isArray(result.data?.terminals) ? result.data.terminals : [];
+      const idPrefix = 'dock-' + tabId + '-';
+      insertRendered(holder, renderTerminalPanel({ workspaceId, terminals, idPrefix }));
+      const pane = mountTerminalPane({
+        root: holder.querySelector('#' + idPrefix + 'terminal-panel'),
+        workspaceId, idPrefix, api: persistentApi, announce, onError: showError, terminals
+      });
+      if (!dockSessions.has(tabId)) { pane.dispose(); return; }
+      dockSessions.get(tabId).pane = pane;
+    } catch (error) {
+      if (dockSessions.has(tabId)) {
+        dockSessions.get(tabId).pane?.dispose();
+        dockSessions.delete(tabId);
+        holder.remove();
+        if (activeDockTab === tabId) activeDockTab = dockSessions.keys().next().value ?? '';
+        renderDockTabs();
+      }
+      showError(error);
+    }
+  }
+
+  function hideDock() {
+    dock.hidden = true;
+    dockToggle.setAttribute('aria-expanded', 'false');
+    dockToggle.focus();
+  }
+  function showDock() {
+    dock.hidden = false;
+    dockToggle.setAttribute('aria-expanded', 'true');
+    void refreshDockWorkspaces();
+  }
+  dockToggle.addEventListener('click', () => { if (dock.hidden) showDock(); else hideDock(); });
+  document.querySelector('#global-terminal-dismiss').addEventListener('click', hideDock);
+  document.querySelector('#global-terminal-refresh').addEventListener('click', () => { void refreshDockWorkspaces(); });
+  document.querySelector('#global-terminal-add').addEventListener('click', () => { void addDockTab(dockSelect.value); });
+  dockDetach.addEventListener('click', () => {
+    const entry = dockSessions.get(activeDockTab);
+    if (!entry) return;
+    entry.pane?.dispose();
+    entry.element.remove();
+    dockSessions.delete(activeDockTab);
+    activeDockTab = dockSessions.keys().next().value ?? '';
+    renderDockTabs();
+  });
+  const expandDock = document.querySelector('#global-terminal-fullscreen');
+  expandDock.addEventListener('click', () => {
+    const expanded = dock.classList.toggle('is-expanded');
+    expandDock.setAttribute('aria-pressed', String(expanded));
+    expandDock.textContent = expanded ? 'Restore' : 'Expand';
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.ctrlKey && event.shiftKey && event.code === 'Backquote' &&
+        !event.target?.closest?.('.terminal-surface')) {
+      event.preventDefault();
+      if (dock.hidden) showDock(); else hideDock();
+    }
+  });
   const dialog = document.querySelector('#confirm-dialog'); const menuButton = document.querySelector('#menu-button');
   const revealDialog = document.querySelector('#api-key-reveal-dialog');
   const confirm = createAsyncDialogController({ dialog, cancelButton: dialog.querySelector('[data-cancel]'), actionButton: document.querySelector('#confirm-action'), status: document.querySelector('#confirm-status'), reportError: showError });
@@ -1552,6 +1768,7 @@ export function initializeDashboard() {
   }
   let apiKeyPageData;
   const errorText = (error) => (error.status === 401 ? 'Your dashboard session ended. Sign in again.'
+    : error.status === 403 && error.code === GITHUB_USER_AUTHORIZATION_REQUIRED_CODE ? GITHUB_USER_AUTHORIZATION_REQUIRED_MESSAGE
     : error.status === 409 ? 'This item changed after you opened it. Review the latest version before trying again.' : error.message);
   function showError(error) {
     document.querySelector('.page-header').removeAttribute('data-shell-pending');
@@ -1666,6 +1883,7 @@ export function initializeDashboard() {
     'api-keys': loadApiKeys,
     settings: loadSettings,
     'agent-policies': () => loadAgentPolicies(),
+    changelog: loadChangelog,
     profile: loadProfile
   };
   let loadQueue = Promise.resolve();
@@ -1684,7 +1902,15 @@ export function initializeDashboard() {
     loadQueue = queued;
     return queued;
   }
+  // The Connect Gemini panel's one-time credentials live only in its two inputs. Every
+  // navigation, Settings re-render, dismiss, and pagehide wipes them and bumps the
+  // generation, so a registration answer that arrives afterwards is never shown.
+  let geminiGeneration = 0;
+  let wipeGeminiInputs = () => {};
+  const clearGeminiCredentials = () => { geminiGeneration += 1; wipeGeminiInputs(); };
+  globalThis.addEventListener('pagehide', clearGeminiCredentials);
   async function performLoad(signal) {
+    clearGeminiCredentials();
     alertBox.hidden = true; setBusy(true);
     try {
       const pathname = location.pathname;
@@ -2733,36 +2959,76 @@ export function initializeDashboard() {
   async function loadGitHub() {
     selectNavigation('integrations'); document.querySelector('#command-surface').hidden = true;
     const callback = githubCallbackParameters(location.search);
-    if (callback) {
-      insertRendered(content, renderGitHub({ configured: true, installation: null, repositories: [] }, true));
-      try {
-        await api('/github/complete', { method: 'POST', body: requestBody(callback) });
-        announce('GitHub App connection completed.');
-      } catch (error) {
-        showError(error);
-      } finally {
-        history.replaceState({}, '', '/dashboard/integrations/github');
-      }
-    }
-    const result = await api('/github'); insertRendered(content, renderGitHub(result.data));
-    setPageActions(renderGitHubActions(result.data));
+    if (location.search) history.replaceState({}, '', '/dashboard/integrations/github');
+    const outcome = await resolveGitHubCallback({
+      callback, origin: location.origin,
+      read: () => api('/github'), post: (path, body) => api(path, { method: 'POST', body: requestBody(body) }),
+      authorize: authorizeGitHub, announce, reportError: showError,
+      showPending: () => insertRendered(content, renderGitHub({ configured: true, installation: null, repositories: [] }, true))
+    });
+    if (outcome.redirected) return;
+    // The query was already replaced, so a re-render can never resend one-time state/code.
+    insertRendered(content, renderGitHub(outcome.status, false, outcome.notice, location.origin));
+    setPageActions(renderGitHubActions(outcome.status));
     bindGitHubControls();
   }
+  /** GitHub's pages are followed only over HTTPS on github.com itself, with no embedded credentials or port. */
+  function githubDestination(value, message) {
+    let destination;
+    try {
+      destination = new URL(value);
+    } catch {
+      throw new Error(message);
+    }
+    if (destination.protocol !== 'https:' || destination.hostname !== 'github.com' || destination.username || destination.password || destination.port) throw new Error(message);
+    return destination.toString();
+  }
+  async function authorizeGitHub(body) {
+    const result = await api('/github/authorize', { method: 'POST', body: requestBody(body) });
+    location.assign(githubDestination(result.data.url, 'GitHub authorization URL was invalid.'));
+  }
   function bindGitHubControls() {
+    const userConnect = document.querySelector('#github-user-connect');
+    if (userConnect) {
+      userConnect.addEventListener('click', async (event) => {
+        const button = event.currentTarget; const originalText = button.textContent;
+        button.disabled = true; button.textContent = 'Opening GitHub…';
+        // The body is exactly the user purpose; the runner reads the purpose of the return from its stored state.
+        try { await authorizeGitHub({ purpose: 'user' }); }
+        catch (error) { showError(error); button.disabled = false; button.textContent = originalText; }
+      });
+    }
+    const userDisconnect = document.querySelector('#github-user-disconnect');
+    if (userDisconnect) {
+      userDisconnect.addEventListener('click', (event) => confirmAction({
+        title: 'Disconnect GitHub user authorization?',
+        description: 'Cloud Harness will stop using your GitHub account and delete the stored authorization. You can connect again at any time.',
+        target: `@${userDisconnect.dataset.login}`,
+        label: 'Disconnect',
+        pendingLabel: 'Disconnecting…',
+        action: async () => {
+          await api('/github/user/disconnect', { method: 'POST', body: requestBody({}) });
+          announce('GitHub user disconnected.');
+          await loadGitHub();
+        }
+      }, event.currentTarget));
+    }
+    const verifyButton = document.querySelector('#github-verify');
+    if (verifyButton) {
+      verifyButton.addEventListener('click', async (event) => {
+        const button = event.currentTarget; const originalText = button.textContent;
+        button.disabled = true; button.textContent = 'Verifying…';
+        try { await authorizeGitHub({ installationId: button.dataset.installationId }); }
+        catch (error) { showError(error); button.disabled = false; button.textContent = originalText; }
+      });
+    }
     const form = document.querySelector('#github-setup-form');
     if (form) {
       form.addEventListener('submit', (event) => {
         event.preventDefault(); const values = new FormData(form); const expectedAccountId = String(values.get('expectedAccountId') ?? '').trim();
         void submitForm(form, 'Preparing connection…', async () => {
           const result = await api('/github/setup', { method: 'POST', body: requestBody(expectedAccountId ? { expectedAccountId } : {}) });
-          let destination;
-          try {
-            destination = new URL(result.data.url);
-          } catch {
-            throw new Error('GitHub setup URL was invalid.');
-          }
-          if (destination.protocol !== 'https:') throw new Error('GitHub setup URL was invalid.');
-          location.assign(destination.toString());
+          location.assign(githubDestination(result.data.url, 'GitHub setup URL was invalid.'));
         }, async () => {});
       });
     }
@@ -2801,6 +3067,10 @@ export function initializeDashboard() {
         }
       }, event.currentTarget));
     }
+  }
+  async function loadChangelog() {
+    selectNavigation('changelog'); document.querySelector('#command-surface').hidden = true;
+    const result = await api('/changelog'); insertRendered(content, renderChangelog({ ...result.data, truncated: result.truncated === true }));
   }
   async function loadProfile() {
     selectNavigation('profile'); document.querySelector('#command-surface').hidden = true;
@@ -2877,10 +3147,13 @@ export function initializeDashboard() {
     await createAgentPolicyEditor({ root, insert: insertRendered, api, announce, confirm: confirmAction, scope: projectId ? 'project' : 'global', projectId: projectId ?? null, projectNames }).load();
   }
   function renderSettingsView() {
+    clearGeminiCredentials();
     insertRendered(content, renderSettings(settingsPageData, settingsReadiness, settingsOAuth, settingsTypesafe));
     bindSettingsControls();
     bindLifecycleSettingsControls();
     bindOAuthSettingsControls();
+    bindOAuthRedirectControls();
+    bindGeminiClientControls();
     bindTypesafeSettingsControls();
   }
   function typesafeStatus(message) {
@@ -3009,6 +3282,109 @@ export function initializeDashboard() {
     });
     document.querySelector('#adopt-settings-oauth')?.addEventListener('click', (event) => {
       void saveOAuthSettings(event.currentTarget, { grant: { mode: 'provider-maximum' }, tokenLifetimeSeconds: bounds.defaultSeconds, expectedRevision: view.revision }, 'Default adopted: clients stay signed in for the provider maximum.');
+    });
+  }
+  /** Save the whole allowlist, then show only what the provider returned on read-back. */
+  async function postOAuthRedirects(body) {
+    const { data } = await api('/settings/oauth/redirect-uris', { method: 'POST', body: requestBody(body) });
+    settingsOAuth = { view: data };
+    renderSettingsView();
+    oauthStatus('Redirect URIs saved and confirmed by the provider.');
+  }
+  function bindOAuthRedirectControls() {
+    const view = settingsOAuth?.view;
+    const form = document.querySelector('#settings-oauth-redirects-form');
+    const redirect = view?.redirectUris;
+    if (!form || !redirect) return;
+    const field = form.querySelector('#settings-oauth-redirect-uris');
+    const presets = Array.isArray(redirect.presets) ? redirect.presets : [];
+    const boxes = [...form.querySelectorAll('input[data-preset]')].map((box) => [presets.find((preset) => preset.id === box.dataset.preset), box]).filter(([preset]) => preset);
+    // A partly listed preset shows as indeterminate, which only the DOM property can express.
+    const syncPresets = () => {
+      const uris = parseRedirectUriLines(field.value);
+      for (const [preset, box] of boxes) {
+        const state = redirectPresetState(preset, uris);
+        box.checked = state === 'on';
+        box.indeterminate = state === 'partial';
+      }
+    };
+    for (const [preset, box] of boxes) {
+      box.addEventListener('change', () => {
+        field.value = toggleRedirectPreset(parseRedirectUriLines(field.value), preset, box.checked).join('\n');
+        syncPresets();
+      });
+    }
+    field.addEventListener('input', syncPresets);
+    syncPresets();
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const saved = Array.isArray(redirect.uris) ? redirect.uris : [];
+      const uris = parseRedirectUriLines(field.value);
+      if (uris.length === saved.length && uris.every((uri) => saved.includes(uri))) {
+        oauthStatus('No changes to save.');
+        return;
+      }
+      const body = { uris, expectedRevision: view.revision };
+      const button = form.querySelector('#save-settings-oauth-redirects');
+      const removed = saved.filter((uri) => !uris.includes(uri));
+      if (removed.length === 0) {
+        void oauthAction(button, 'Saving…', () => postOAuthRedirects(body));
+        return;
+      }
+      confirmAction({
+        title: `Remove ${removed.length} redirect URI${removed.length === 1 ? '' : 's'}?`,
+        description: 'Clients that use these callbacks may no longer be able to register or complete a new sign-in, unless another listed URI or loopback setting still allows them.',
+        target: removed.join('\n'),
+        label: 'Save and remove',
+        pendingLabel: 'Saving…',
+        action: () => postOAuthRedirects(body)
+      }, button);
+    });
+  }
+  /**
+   * Creates a Gemini OAuth client and shows its ID and secret once, through DOM properties
+   * only. Dismissing, leaving the page, or any re-render of Settings drops them.
+   */
+  function bindGeminiClientControls() {
+    const form = document.querySelector('#settings-oauth-gemini-form');
+    const result = document.querySelector('#settings-oauth-gemini-result');
+    if (!form || !result) return;
+    const field = form.querySelector('#settings-oauth-gemini-uri');
+    const idField = result.querySelector('#settings-oauth-gemini-id');
+    const secretField = result.querySelector('#settings-oauth-gemini-secret');
+    wipeGeminiInputs = () => { idField.value = ''; secretField.value = ''; result.hidden = true; };
+    const clear = clearGeminiCredentials;
+    const copy = (input, label) => {
+      const failed = () => { clear(); oauthStatus(`The ${label.toLowerCase()} could not be copied, so the credentials were cleared. Create another client.`); };
+      // Without the Clipboard API (insecure context, old browser) the failure branch still clears the secret.
+      if (!globalThis.navigator.clipboard?.writeText) { failed(); return; }
+      void globalThis.navigator.clipboard.writeText(input.value).then(() => oauthStatus(`${label} copied.`), failed);
+    };
+    result.querySelector('#copy-settings-oauth-gemini-id').addEventListener('click', () => copy(idField, 'Client ID'));
+    result.querySelector('#copy-settings-oauth-gemini-secret').addEventListener('click', () => copy(secretField, 'Client secret'));
+    result.querySelector('#dismiss-settings-oauth-gemini').addEventListener('click', () => { clear(); oauthStatus('Credentials cleared from this page.'); });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const redirectUri = field.value.trim();
+      if (!GEMINI_REDIRECT_URI_PATTERN.test(redirectUri)) {
+        oauthStatus('Paste the redirect URI from Gemini: https://oauth-redirect.googleusercontent.com/r/…');
+        field.focus();
+        return;
+      }
+      const generation = geminiGeneration;
+      void oauthAction(form.querySelector('#create-settings-oauth-gemini'), 'Creating…', async () => {
+        const { data } = await api('/settings/oauth/clients', { method: 'POST', body: requestBody({ client: 'gemini', redirectUri }) });
+        // Navigation, a re-render, or a dismiss since the request started: drop the answer.
+        if (generation !== geminiGeneration || !secretField.isConnected) return;
+        if (typeof data?.clientId !== 'string' || typeof data?.clientSecret !== 'string' || data?.redirectUri !== redirectUri) {
+          throw new Error('The new client credentials were unavailable. Create another client.');
+        }
+        field.value = '';
+        idField.value = data.clientId;
+        secretField.value = data.clientSecret;
+        result.hidden = false;
+        oauthStatus('Gemini client created. Copy its ID and secret now.');
+      });
     });
   }
   function lifecycleStatus(message) {

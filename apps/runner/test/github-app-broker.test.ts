@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RunnerConfig } from '@cloud-harness/contracts';
+import { GITHUB_READ_ACTIONS, GITHUB_WRITE_ACTIONS, type RunnerConfig } from '@cloud-harness/contracts';
 
 const authMocks = vi.hoisted(() => ({
   installationAuth: vi.fn(async () => ({
@@ -70,6 +70,28 @@ describe('GitHub App broker', () => {
       installations
     })).resolves.toBe('repository-scoped-token');
     expect(authMocks.createAppAuth).toHaveBeenCalledWith(expect.objectContaining({ installationId: '777' }));
+  });
+
+  it('mints no token for a repository whose installation lacks the Contents permission', async () => {
+    const installations = new InMemoryGitHubInstallationStore();
+    const verified = {
+      appId: 123, installationId: 777, accountId: 789, accountLogin: 'example', issues: null, pullRequests: null,
+      status: 'active' as const, contents: 'none' as const
+    };
+    // The verifier records no grant for an installation without Contents.
+    installations.replaceVerified('principal-a', { ...verified, repositories: [] }, 1_000);
+    const request = {
+      config, principalId: 'principal-a', installations,
+      repositoryUrl: new URL('https://github.com/example/private-repo.git')
+    };
+    await expect(mintPrincipalRepositoryToken(request)).resolves.toBeUndefined();
+    // A grant stored before the Contents level was tracked must not mint either.
+    installations.replaceVerified('principal-a', {
+      ...verified, repositories: [{ owner: 'example', repository: 'private-repo', contents: 'read' }]
+    }, 2_000);
+    await expect(mintPrincipalRepositoryToken(request)).resolves.toBeUndefined();
+    await expect(mintPrincipalRepositoryToken({ ...request, requiredPermission: 'write' })).rejects.toThrow('not authorized');
+    expect(authMocks.installationAuth).not.toHaveBeenCalled();
   });
 
   it('denies cross-principal, removed, suspended, and insufficient grants before token creation', async () => {
@@ -311,6 +333,14 @@ describe('GitHub App broker', () => {
 
   it('reports no requirement for an action the broker does not serve', () => {
     expect(requiredGitHubPermissions('release_create')).toBeUndefined();
+  });
+
+  it('mints a read-only token for every github_read action and a write token for every gated action', () => {
+    // github_read is annotated read-only, so clients may pre-allow it; no action it accepts may mint a write token.
+    for (const action of GITHUB_READ_ACTIONS) expect(requiredGitHubPermissions(action)).toMatchObject({ write: false });
+    for (const action of GITHUB_WRITE_ACTIONS) expect(requiredGitHubPermissions(action)).toMatchObject({ write: true });
+    expect(requiredGitHubPermissions('pr_diff')).toEqual({ scope: 'pull_requests', write: false });
+    expect(requiredGitHubPermissions('file_read')).toEqual({ scope: 'contents', write: false });
   });
 
   it('mints one token carrying the scope the action needs', async () => {

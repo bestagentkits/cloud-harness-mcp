@@ -606,12 +606,12 @@ const terminalSize = (terminal) => (Number.isInteger(terminal?.cols) && Number.i
  * re-attaches a session, so visiting the tab never starts a shell by itself. Running terminals of this
  * workspace are offered for re-attach: output is replayed from the runner's bounded retention.
  */
-export function renderTerminalPanel({ workspaceId = '', terminals = [], now = Date.now() } = {}) {
+export function renderTerminalPanel({ workspaceId = '', terminals = [], now = Date.now(), idPrefix = '' } = {}) {
   const running = terminals.filter((terminal) => terminal?.status === 'running');
   const offers = running.length
     ? `<div id="terminal-reattach" class="terminal-reattach"><h3 id="terminal-reattach-heading">Running terminals</h3><p class="page-note">These shells are still running in this workspace. Re-attach to continue one; recent output is replayed.</p><ul class="record-list" aria-labelledby="terminal-reattach-heading">${running.map((terminal) => `<li><span><span class="mono">${escape(terminal.terminalId)}</span> <small>${escape(terminalSize(terminal))} · started ${escape(terminalAge(terminal.createdAt, now))} ago · idle expiry ${terminalTime(terminal.idleExpiresAt)}${terminal.cwd && terminal.cwd !== '.' ? ` · in <span class="mono">${escape(terminal.cwd)}</span>` : ''}</small></span><button class="reattach-terminal" type="button" data-terminal-id="${escape(terminal.terminalId)}">Re-attach</button></li>`).join('')}</ul></div>`
     : '';
-  return `<section id="terminal-panel" class="panel terminal-panel" aria-labelledby="terminal-heading" data-workspace-id="${escape(workspaceId)}">`
+  const markup = `<section id="terminal-panel" class="panel terminal-panel" aria-labelledby="terminal-heading" data-workspace-id="${escape(workspaceId)}">`
     + '<h2 id="terminal-heading">Terminal</h2>'
     + `<p class="page-note">An interactive shell inside this workspace's executor, with the same limits as agent commands. Keys typed in the terminal go to the shell, including Tab and Escape; press <kbd>${escape(TERMINAL_RELEASE_SHORTCUT)}</kbd> to move focus out of the terminal. <a href="/dashboard/terminals">All terminals</a></p>`
     + '<div class="terminal-toolbar">'
@@ -621,6 +621,10 @@ export function renderTerminalPanel({ workspaceId = '', terminals = [], now = Da
     + offers
     + '<div id="terminal-surface" class="terminal-surface" role="group" aria-label="Terminal" hidden></div>'
     + '</section>';
+  if (!idPrefix) return markup;
+  if (!/^[A-Za-z0-9-]+$/.test(idPrefix)) throw new Error('Invalid terminal panel ID prefix');
+  return markup.replaceAll('id="terminal-', 'id="' + idPrefix + 'terminal-')
+    .replaceAll('aria-labelledby="terminal-', 'aria-labelledby="' + idPrefix + 'terminal-');
 }
 
 /**
@@ -1280,7 +1284,70 @@ function renderInstallationCard(installation) {
   return `<li class="panel installation-card" data-installation-id="${id}"><div class="record-heading"><div><h3>${account}</h3><p><code class="mono">${id}</code> <span class="status ${installation.status === 'active' ? 'active' : ''}">${instStatus}</span></p></div><div class="row-actions"><button class="reconcile-installation" type="button" data-installation-id="${id}">Reconcile</button><button class="danger disconnect-installation" type="button" data-installation-id="${id}" data-account="${account}">Disconnect</button></div></div><dl class="facts"><dt>Account</dt><dd>${account}</dd><dt>Status</dt><dd>${instStatus}</dd><dt>Installation ID</dt><dd class="mono">${id}</dd><dt>Last checked</dt><dd>${checked}</dd></dl></li>`;
 }
 
-export function renderGitHub(status, callbackPending = false) {
+/** Fixed operator messages for GitHub OAuth refusals; never echoes attacker-controllable callback values. */
+export function githubRefusalMessage(reason, origin) {
+  if (reason === 'access_denied') return 'GitHub authorization was cancelled. The installation was not connected.';
+  if (reason === 'redirect_uri_mismatch') return `GitHub refused this dashboard's callback URL. Set the GitHub App Callback URL to ${origin}/dashboard/integrations/github, then connect again.`;
+  return 'GitHub did not authorize the connection. Start the connection again.';
+}
+
+export function githubVerifyPrompt(installationId, expired = false) {
+  if (expired) return `The connection started here has expired, and the account restriction it carried expired with it. Verify with GitHub to connect installation ${installationId}.`;
+  return `GitHub returned installation ${installationId} without a connection state. This happens when the App was already installed on the account. Verify with GitHub to connect it.`;
+}
+
+/** Shown instead of the Connect and Verify controls when the runner has no GitHub App client credentials. */
+export function githubUserAuthorizationNotice(origin) {
+  return `GitHub user authorization is not configured. An operator must set GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET on the runner and set the GitHub App Callback URL to ${origin}/dashboard/integrations/github before an installation can be connected.`;
+}
+
+/** notice: { kind: 'message', text } or { kind: 'verify', installationId, expired?, unavailable? }. */
+export function renderGitHubNotice(notice, origin = '') {
+  if (!notice) return '';
+  if (notice.kind === 'verify') {
+    const unavailable = notice.unavailable === true;
+    return `<section class="panel" id="github-verify-prompt"><p class="status-message" role="status">${escape(githubVerifyPrompt(notice.installationId, notice.expired === true))}</p>${unavailable ? `<p class="warning" id="github-user-authorization-unconfigured" role="alert">${escape(githubUserAuthorizationNotice(origin))}</p>` : ''}<button type="button" id="github-verify" data-installation-id="${escape(notice.installationId)}"${unavailable ? ' disabled' : ''}>Verify with GitHub</button></section>`;
+  }
+  return `<p class="warning" id="github-callback-message" role="alert">${escape(notice.text)}</p>`;
+}
+
+/** The BFF's 403 code, and the fixed copy shown for it, when an operation needs the person's own GitHub user authorization. */
+export const GITHUB_USER_AUTHORIZATION_REQUIRED_CODE = 'github_user_authorization_required';
+export const GITHUB_USER_AUTHORIZATION_REQUIRED_MESSAGE = 'Your GitHub user authorization is required. Reconnect it in Integrations \u2192 GitHub \u2192 GitHub user.';
+
+/** The revoked card's human reason, by the runner's reason code. */
+export function githubUserAuthorizationReason(reasonCode) {
+  if (reasonCode === 'refresh_token_expired') return 'GitHub user authorization expired because it was not renewed in time.';
+  if (reasonCode === 'bad_refresh_token') return 'GitHub rejected the stored authorization, so it was revoked.';
+  return 'GitHub user authorization is no longer valid.';
+}
+
+/**
+ * The person's own GitHub user authorization. `null` and `disconnected` offer Connect; connected shows the
+ * login, the renewal date (`refreshExpiresAt`, epoch ms) and Disconnect; revoked shows why, Reconnect and
+ * Disconnect. Connect and Reconnect start the same flow, disabled when the runner has no client credentials.
+ */
+export function renderGitHubUserCard(status, origin = '') {
+  const authorization = status?.userAuthorization ?? null;
+  const state = authorization?.status === 'connected' || authorization?.status === 'revoked' ? authorization.status : 'none';
+  const unavailable = status?.userAuthorizationConfigured === false;
+  const login = escape(authorization?.login ?? '');
+  const disconnect = `<button class="danger" id="github-user-disconnect" type="button" data-login="${login}">Disconnect</button>`;
+  const connect = (label) => `<button id="github-user-connect" type="button"${unavailable ? ' disabled' : ''}>${label}</button>`;
+  const notice = unavailable ? `<p class="warning" id="github-user-card-unconfigured" role="alert">${escape(githubUserAuthorizationNotice(origin))}</p>` : '';
+  let body;
+  if (state === 'connected') {
+    const renewal = Number.isFinite(authorization.refreshExpiresAt) ? time(authorization.refreshExpiresAt) : 'Not scheduled';
+    body = `<div id="github-user-connected"><div class="record-heading"><div><h3>@${login}</h3><p><span class="status active">connected</span></p></div><div class="row-actions">${disconnect}</div></div><dl class="facts"><dt>GitHub user</dt><dd>@${login}</dd><dt>Renewal date</dt><dd>${renewal}</dd></dl></div>`;
+  } else if (state === 'revoked') {
+    body = `<div id="github-user-revoked"><div class="record-heading"><div><h3>@${login}</h3><p><span class="status">revoked</span></p></div><div class="row-actions">${connect('Reconnect')}${disconnect}</div></div><p id="github-user-revoked-reason">${escape(githubUserAuthorizationReason(authorization.reasonCode))} Reconnect to use your GitHub access again.</p></div>`;
+  } else {
+    body = `<div id="github-user-disconnected"><p>Connect your own GitHub account so private repositories are accessed as you, not through a shared credential.</p>${connect('Connect as GitHub user')}</div>`;
+  }
+  return `<section class="panel" id="github-user"><h2>GitHub user</h2>${notice}${body}<p id="github-user-message" class="form-status" aria-live="polite"></p></section>`;
+}
+
+export function renderGitHub(status, callbackPending = false, notice = undefined, origin = '') {
   const installations = Array.isArray(status?.installations) && status.installations.length
     ? status.installations
     : (status?.installation ? [status.installation] : []);
@@ -1290,13 +1357,45 @@ export function renderGitHub(status, callbackPending = false) {
   const repositories = status?.repositories?.length ? `<ul class="record-list">${status.repositories.map((repository) => `<li><strong>${escape(repository.owner)}/${escape(repository.repository)}</strong><span>${escape(repository.status)} · Contents ${escape(repository.contents)}${repository.installationId ? ` · ID <code class="mono">${escape(repository.installationId)}</code>` : ''}</span></li>`).join('')}</ul>` : '<p>No authorized repositories reported.</p>';
   const reconcileLabel = installations.length > 1 ? 'Reconcile all installations' : 'Reconcile installation';
   void reconcileLabel;
-  return `<div class="page-note"><strong>GitHub App authorization metadata.</strong> Provider private keys and minted tokens remain runner-only and are never rendered.</div>${callbackPending ? '<p class="status-message" role="status">Completing GitHub App connection…</p>' : ''}<section class="panel"><h2>Installation status</h2>${installationView}<p id="github-status-message" class="form-status" aria-live="polite"></p></section><section class="panel"><h2>Connect GitHub App</h2><form id="github-setup-form" class="stack-form"><label for="github-account-id">Expected account ID <span class="optional">Optional</span></label><input id="github-account-id" name="expectedAccountId" maxlength="100"><button type="submit">Connect GitHub App</button><p class="form-status" aria-live="polite"></p></form></section><section><h2>Authorized repositories</h2>${repositories}</section>`;
+  const unavailable = status?.userAuthorizationConfigured === false;
+  return `<div class="page-note"><strong>GitHub App authorization metadata.</strong> Provider private keys and minted tokens remain runner-only and are never rendered.</div>${callbackPending ? '<p class="status-message" role="status">Completing GitHub connection…</p>' : ''}${renderGitHubNotice(notice, origin)}${renderGitHubUserCard(status, origin)}<section class="panel"><h2>Installation status</h2>${installationView}<p id="github-status-message" class="form-status" aria-live="polite"></p></section><section class="panel"><h2>Connect GitHub App</h2>${unavailable && notice?.kind !== 'verify' ? `<p class="warning" id="github-user-authorization-unconfigured" role="alert">${escape(githubUserAuthorizationNotice(origin))}</p>` : ''}<form id="github-setup-form" class="stack-form"><label for="github-account-id">Expected account ID <span class="optional">Optional</span></label><input id="github-account-id" name="expectedAccountId" maxlength="100"><button type="submit"${unavailable ? ' disabled' : ''}>Connect GitHub App</button><p class="form-status" aria-live="polite"></p></form></section><section><h2>Authorized repositories</h2>${repositories}</section>`;
 }
 export function profileDisplayName(profile) {
   const preferred = typeof profile?.preferences?.displayName === 'string' ? profile.preferences.displayName.trim() : '';
   if (preferred) return preferred;
   const identity = profile?.identity ?? {};
   return identity.name ?? identity.email ?? 'Signed in';
+}
+
+/** Inline changelog text: link segments carry only server-allowlisted GitHub URLs; all text is escaped. */
+function changelogSegments(segments) {
+  return (Array.isArray(segments) ? segments : []).map((segment) => {
+    const text = escape(segment?.text);
+    return typeof segment?.href === 'string' && segment.href.startsWith('https://github.com/')
+      ? `<a href="${escape(segment.href)}" target="_blank" rel="noopener noreferrer">${text}</a>`
+      : text;
+  }).join('');
+}
+
+export function renderChangelog(changelog) {
+  const version = String(changelog?.version ?? 'unknown');
+  const releases = Array.isArray(changelog?.releases) ? changelog.releases : [];
+  const note = `<p class="page-note"><strong>Server version <span class="mono">v${escape(version)}</span>.</strong> Release notes shipped with this build, newest first. Changes merged after this release are listed once the next release is published.</p>`;
+  if (!changelog?.available || !releases.length) {
+    return `${note}<div class="empty"><h3>No release notes available.</h3><p>This server build does not include a changelog.</p></div>`;
+  }
+  const items = releases.map((release, index) => {
+    const id = `changelog-release-${index}`;
+    const current = release.version === version ? '<span class="status active">Running</span>' : '';
+    const date = release.date ? `<p><time datetime="${escape(release.date)}">${escape(release.date)}</time></p>` : '';
+    const sections = (Array.isArray(release.sections) ? release.sections : []).map((section) => `<h3>${escape(section.title)}</h3><ul class="changelog-items">${(Array.isArray(section.items) ? section.items : []).map((item) => `<li>${item.scope ? `<span class="changelog-scope">${escape(item.scope)}:</span> ` : ''}${changelogSegments(item.segments)}</li>`).join('')}</ul>`).join('');
+    const compare = typeof release.compareUrl === 'string' && release.compareUrl.startsWith('https://github.com/')
+      ? `<p class="changelog-compare"><a href="${escape(release.compareUrl)}" target="_blank" rel="noopener noreferrer">Compare with the previous release</a></p>`
+      : '';
+    return `<li class="panel changelog-release" aria-labelledby="${id}"><div class="record-heading"><div><h2 id="${id}" class="mono">v${escape(release.version)}</h2>${date}</div>${current}</div>${sections || '<p>No notable changes listed.</p>'}${compare}</li>`;
+  }).join('');
+  const more = changelog.truncated ? '<p class="empty-note">Older releases are listed in <code>CHANGELOG.md</code> in the repository.</p>' : '';
+  return `${note}<ol class="changelog-list" aria-label="Releases">${items}</ol>${more}`;
 }
 
 export function renderProfile(profile) {
@@ -1317,6 +1416,57 @@ export function oauthDurationLabel(seconds) {
   if (seconds >= 3_600 && seconds % 3_600 === 0) return plural(seconds / 3_600, 'hour');
   if (seconds % 60 === 0) return plural(seconds / 60, 'minute');
   return plural(seconds, 'second');
+}
+
+/** Gemini's per-account OAuth callback; mirrors `GEMINI_REDIRECT_URI_PATTERN` in the contracts package. */
+export const GEMINI_REDIRECT_URI_PATTERN = /^https:\/\/oauth-redirect\.googleusercontent\.com\/r\/[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Connect Gemini: registers an OAuth client for one Google account's callback. The answer's
+ * ID and secret are written into `#settings-oauth-gemini-result` by the controller through
+ * DOM properties, shown once, and dropped on dismiss or the next render.
+ */
+function renderGeminiClient() {
+  return '<div class="oauth-redirects"><h3 id="settings-oauth-gemini-heading">Connect Gemini</h3><p>If Gemini reports that automatic registration failed and asks for a client ID and secret, create them here. First allow Gemini\'s callback: tick "Gemini custom apps" under Allowed redirect URIs, or add https://oauth-redirect.googleusercontent.com/r/* in Cloudflare Zero Trust. Each Google account has its own redirect URI, so each Gemini user creates their own client.</p><form id="settings-oauth-gemini-form" class="stack-form" novalidate><label for="settings-oauth-gemini-uri">Gemini redirect URI</label><input id="settings-oauth-gemini-uri" class="mono" type="text" autocomplete="off" spellcheck="false" placeholder="https://oauth-redirect.googleusercontent.com/r/…" aria-describedby="settings-oauth-gemini-help"><p id="settings-oauth-gemini-help" class="field-help">In the Gemini connector dialog, click "Copy redirect URI" and paste it here.</p><div class="form-row-actions"><button id="create-settings-oauth-gemini" class="accent-btn" type="submit">Create Gemini client</button></div></form><div id="settings-oauth-gemini-result" hidden><p class="warning">Paste both values into Gemini\'s advanced settings now. The secret is shown only this once and cannot be recovered; if you lose it, create another client.</p><label for="settings-oauth-gemini-id">OAuth client ID</label><input id="settings-oauth-gemini-id" class="mono" type="text" readonly autocomplete="off" spellcheck="false"><label for="settings-oauth-gemini-secret">OAuth client secret</label><input id="settings-oauth-gemini-secret" class="mono" type="text" readonly autocomplete="off" spellcheck="false"><div class="form-row-actions"><button id="copy-settings-oauth-gemini-id" type="button">Copy client ID</button><button id="copy-settings-oauth-gemini-secret" type="button" class="accent-btn">Copy client secret</button><button id="dismiss-settings-oauth-gemini" type="button">I have saved them</button></div></div></div>';
+}
+
+/** One URI per line; blank lines and repeats are dropped, order is kept. */
+export function parseRedirectUriLines(text) {
+  return [...new Set(String(text ?? '').split('\n').map((line) => line.trim()).filter(Boolean))];
+}
+
+export function redirectPresetState(preset, uris) {
+  const present = preset.uris.filter((uri) => uris.includes(uri)).length;
+  if (present === 0) return 'off';
+  return present === preset.uris.length ? 'on' : 'partial';
+}
+
+/** Turning a preset on appends its missing URIs; turning it off removes all of them. */
+export function toggleRedirectPreset(uris, preset, on) {
+  return on ? [...uris, ...preset.uris.filter((uri) => !uris.includes(uri))] : uris.filter((uri) => !preset.uris.includes(uri));
+}
+
+/**
+ * The dynamic-client-registration redirect allowlist from the OAuth read-back. The runner
+ * validates every line; the preset checkboxes are synced to the textarea by the controller.
+ */
+function renderOAuthRedirectUris(redirect) {
+  if (!redirect || typeof redirect !== 'object') return '';
+  const flag = (value, on, off) => (value === true ? on : value === false ? off : 'Not set');
+  const saved = Array.isArray(redirect.uris) ? redirect.uris : [];
+  const intro = '<h3 id="settings-oauth-redirects-heading">Allowed redirect URIs</h3><p>An MCP client connects only when its OAuth callback is listed here. A trailing <span class="mono">/*</span> matches every sub-path; an origin-wide wildcard is refused.</p>';
+  const facts = `<dl class="facts"><dt>Dynamic client registration</dt><dd>${flag(redirect.dynamicRegistrationEnabled, 'On', 'Off — clients cannot register themselves')}</dd><dt>Any localhost callback</dt><dd>${flag(redirect.allowAnyOnLocalhost, 'Allowed', 'Not allowed')}</dd><dt>Any 127.0.0.1 callback</dt><dd>${flag(redirect.allowAnyOnLoopback, 'Allowed', 'Not allowed')}</dd></dl>`;
+  const notice = redirect.readOnlyReason ? `<p class="warning">${escape(redirect.readOnlyReason)}</p>` : '';
+  if (!redirect.canWrite) {
+    const list = saved.length
+      ? `<ul class="redirect-uri-list">${saved.map((uri) => `<li class="mono">${escape(uri)}</li>`).join('')}</ul>`
+      : notice ? '' : `<p>${redirect.uris === null || redirect.uris === undefined ? 'Not available.' : 'No redirect URIs are listed.'}</p>`;
+    return `<div class="oauth-redirects">${intro}${facts}${notice}${list}</div>`;
+  }
+  const presets = (Array.isArray(redirect.presets) ? redirect.presets : []).map((preset) => `<label class="checkbox-label" for="settings-oauth-preset-${escape(preset.id)}"><input id="settings-oauth-preset-${escape(preset.id)}" type="checkbox" data-preset="${escape(preset.id)}"><span>${escape(preset.label)} <span class="mono">${escape((preset.uris ?? []).join('  '))}</span></span></label>`).join('');
+  const rows = Math.min(12, Math.max(4, saved.length + 1));
+  const form = `<form id="settings-oauth-redirects-form" class="stack-form" novalidate><fieldset><legend>Known clients</legend>${presets}</fieldset><label for="settings-oauth-redirect-uris">Redirect URIs (one per line)</label><textarea id="settings-oauth-redirect-uris" rows="${rows}" spellcheck="false">${escape(saved.join('\n'))}</textarea><p class="field-help">Copy a client's exact callback from its connector dialog when it is not a known client.</p><div class="form-row-actions"><button id="save-settings-oauth-redirects" class="accent-btn" type="submit">Save redirect URIs</button></div></form>`;
+  return `<div class="oauth-redirects">${intro}${facts}${form}</div>`;
 }
 
 const OAUTH_STATE_LABELS = {
@@ -1355,7 +1505,7 @@ export function renderOAuthSettings(view, loadError) {
     : 'Never';
   const facts = `<dl class="facts"><dt>Provider</dt><dd>${escape(view.provider?.label ?? 'Not configured')}</dd><dt>Stay signed in</dt><dd>${effective?.grantIsProviderMaximum ? 'On — provider maximum' : effective ? 'Custom duration' : 'Not available'}</dd><dt>Grant duration (effective)</dt><dd>${grantFact}</dd><dt>Access-token lifetime (effective)</dt><dd>${tokenFact}</dd><dt>Management</dt><dd>${escape(OAUTH_STATE_LABELS[management.state] ?? 'Unknown')}${managedNote}</dd><dt>Last provider sync</dt><dd>${lastSync}</dd></dl>`;
   const notice = view.readOnlyReason ? `<p class="warning">${escape(view.readOnlyReason)}</p>` : '';
-  const intro = '<p>How long an MCP client such as ChatGPT or Claude stays connected after one sign-in. Access tokens stay short and refresh silently; every refresh re-checks your access policy, so revoking access still takes effect at the next refresh. This is separate from the browser session for this dashboard.</p>';
+  const intro = '<p>How long an MCP client such as ChatGPT or Claude stays connected after one sign-in, and which client callbacks may register. Access tokens stay short and refresh silently; every refresh re-checks your access policy, so revoking access still takes effect at the next refresh. This is separate from the browser session for this dashboard.</p>';
   let form = '';
   if (capabilities.canWriteGrantConfiguration) {
     const persistent = desired ? desired.grant?.mode === 'provider-maximum' : (effective?.grantIsProviderMaximum ?? true) || (management.state === 'unmanaged' && effective?.grantSeconds === null);
@@ -1377,7 +1527,8 @@ export function renderOAuthSettings(view, loadError) {
   } else if (view.provider?.id !== 'none') {
     form = '<div class="form-row-actions"><button id="reload-settings-oauth" type="button">Reload from provider</button></div>';
   }
-  return `<section class="panel" aria-labelledby="settings-oauth-heading"><h2 id="settings-oauth-heading">MCP OAuth sessions</h2>${intro}${facts}${notice}${form}<p id="settings-oauth-status" class="status-message" aria-live="polite"></p></section>`;
+  const redirects = view.provider?.id !== 'none' ? renderOAuthRedirectUris(view.redirectUris) : '';
+  return `<section class="panel" aria-labelledby="settings-oauth-heading"><h2 id="settings-oauth-heading">MCP OAuth sessions</h2>${intro}${facts}${notice}${form}${redirects}${renderGeminiClient()}<p id="settings-oauth-status" class="status-message" aria-live="polite"></p></section>`;
 }
 
 /**

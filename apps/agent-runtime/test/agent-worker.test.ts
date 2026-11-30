@@ -107,6 +107,10 @@ describe('AgentSession worker lifecycle', () => {
   it('maps gateway budget/bound errors and output-token exhaustion to LIMIT_EXCEEDED', async () => {
     const failures = [
       { stopReason: 'error', errorMessage: '429 budget_exceeded: model budget exhausted' },
+      { stopReason: 'error', errorMessage: '429 model_budget_exhausted: model budget exhausted' },
+      { stopReason: 'error', errorMessage: '429 model_input_budget_exhausted: input tokens budget exhausted: requested 5000, remaining 4000' },
+      { stopReason: 'error', errorMessage: '429 model_output_budget_exhausted: output tokens budget exhausted: requested 1, remaining 0' },
+      { stopReason: 'error', errorMessage: '429 model_cost_budget_exhausted: cost budget exhausted: requested 4000, remaining 1' },
       { stopReason: 'error', errorMessage: '413 model_bound_exceeded' },
       { stopReason: 'error', errorMessage: '413 model bound exceeded' },
       { stopReason: 'error', errorMessage: 'model_bound_exceeded: model output bound exceeded' },
@@ -122,6 +126,10 @@ describe('AgentSession worker lifecycle', () => {
       await worker.completion;
       await writer.close();
       expect(records()).toContainEqual(expect.objectContaining({ type: 'terminal', state: 'LIMIT_EXCEEDED' }));
+      if (failure.errorMessage?.includes(': requested ')) {
+        // The exhausted dimension and counts reach the terminal error unchanged.
+        expect(records()).toContainEqual(expect.objectContaining({ type: 'terminal', error: expect.stringContaining('budget exhausted: requested') }));
+      }
     }
   });
 

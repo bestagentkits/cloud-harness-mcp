@@ -23,6 +23,8 @@ Resolution order for `github_action` and private Git operations (clone, fetch, p
 
 In `cloudflare-access` mode step 2 is refused entirely: a single operator-wide credential must never stand in for a different principal's App grant. Use step 3 there.
 
+In `cloudflare-access` and `oidc` modes a member can also [connect their own GitHub user](#connect-your-github-user). While that is connected, the user's token is used after step 1 and step 3 is not; a revoked authorization answers `GITHUB_USER_AUTHORIZATION_REQUIRED` instead of falling back to a secret. Step 3 applies only to a member with no GitHub user authorization, or one who disconnected it.
+
 Setting the runner environment credential:
 
 ```bash
@@ -38,6 +40,8 @@ Or create it in the dashboard under **Secrets**, which requires no restart and i
 - Resolved credentials are passed over `stdin` to ephemeral helpers and are registered with the ingest-time redactor. They are never written to results, logs, audit payloads, or the Git remote.
 - `workspace_capabilities` reports GitHub read/write capability when either an App or a fallback credential is available.
 - A personal access token is **not** repository-scoped and cannot be limited by an installation grant. Prefer a GitHub App, or the narrowest fine-grained token.
+- `GH_TOKEN` shadows `GITHUB_TOKEN`: only the first usable name is sent. A fine-grained token covers a single resource owner, and one pending organization approval is refused with a 403.
+- If a clone with a fallback credential fails and you have an installation on the repository owner, the runner reconciles it and retries once with an App token. Clone errors name the credential source (`github-app`, `github-user`, `principal-global-secret`, `runner-environment`, `none`), never the token. A `github-user` credential is never retried with an App token or a secret.
 - The environment credential authenticates **harness-side** operations only; it is never placed in an executor environment. To authenticate the workspace's own `gh` CLI, create a global runtime secret named `GH_TOKEN`/`GITHUB_TOKEN` (see [Secrets & Credentials](secrets.md#github-credentials-in-workspaces)).
 
 ---
@@ -79,12 +83,17 @@ Before creating the App in GitHub, choose the minimum required permission level:
 | **Review pull requests (reviews, inline comments, threads, reviewers, draft/ready)** | **Pull requests: Read and write** + **Contents: Read-only** |
 | **Merge pull requests or enable auto-merge** | **Pull requests: Read and write** + **Contents: Read and write** |
 | **List/compare commits, releases, and tags through `github_read`/`github_action`** | **Contents: Read-only** |
+| **Read a pull request's patches (`github_read` `pr_diff`) or a file at a revision (`file_read`)** | `pr_diff`: **Pull requests: Read-only** + **Contents: Read-only**; `file_read`: **Contents: Read-only** |
 | **Read or post commit statuses (`commit_status_get`, `commit_status_create`)** | **Commit statuses: Read-only** or **Read and write** + **Contents: Read-only** |
 | **List check runs for a commit (`check_runs_list`)** | **Checks: Read-only** + **Contents: Read-only** |
 | **Create or update check runs (`check_run_create`, `check_run_update`), including the check run a pull request [automation](/dashboard/automations) reports** | **Checks: Read and write** + **Contents: Read-only** |
 | **Read workflow runs, dispatch workflows, re-run failed jobs** | **Actions: Read-only** or **Read and write** + **Contents: Read-only** |
 | **Use a branch as a merge-train lock (`git_push` leases)** | **Contents: Read and write** |
 | **Create organization repositories (`github_repository_create`)** | **Administration: Read and write** (organization installation only) |
+
+::: warning Installation without Contents
+An installation lacking the **Contents** permission lists no readable repositories, mints no token for clones, and `workspace_capabilities` reports `repositoryAccessReason`: "GitHub App installation lacks the Contents permission; an owner must approve it". Approve the permission request, then reconcile.
+:::
 
 ::: tip Principle of Least Privilege
 Leave every other repository, organization, and user permission set to **No access**.
@@ -105,18 +114,25 @@ issue and pull-request permissions cannot mint an action-scoped token.
 3. Fill in the basic details:
    - **GitHub App name:** `Cloud-Harness-<YourName>` (must be globally unique across GitHub).
    - **Homepage URL:** `https://harness.agentkit.best` (or your repository URL).
-   - **Callback URL:** Leave empty (unless using Access SSO OAuth redirect).
-   - **Setup URL:** `https://<your-dashboard-domain>/dashboard/integrations/github`, with
-     **Redirect on setup** checked. GitHub returns here after installation so the
-     dashboard can finish connecting the installation. An App registered earlier with
-     `/dashboard/github` still works; that path redirects here and keeps the setup
-     callback parameters.
+   - **Callback URL:** `https://<your-dashboard-domain>/dashboard/integrations/github`. The
+     dashboard asks you to authorize with GitHub before it connects an installation, and
+     GitHub only returns to a registered Callback URL. Leave **Request user authorization
+     (OAuth) during installation** unchecked.
+   - **Setup URL:** the same `https://<your-dashboard-domain>/dashboard/integrations/github`,
+     and check **Redirect on update**. GitHub returns to the Setup URL after a new installation;
+     **Redirect on update** also returns there after you change an existing installation, which
+     is how an account that already has the App installed gets connected (GitHub opens
+     **Configure** instead of **Install** for it). An App registered earlier with
+     `/dashboard/github` still works; that path redirects here and keeps the setup callback
+     parameters.
 4. **Webhook:**
    - Uncheck **Active** under the Webhook section (Cloud Harness does not require webhooks). [Automations](/dashboard/automations) use a separate repository or organisation webhook pointed at their connection, not the App's webhook.
 5. **Repository permissions:**
    - Set **Contents** to **Read and write** (or Read-only).
    - (Optional) Set **Workflows** to **Read and write** if your agents need to edit GitHub Actions.
-   - (Optional) Set **Commit statuses**, **Checks**, or **Actions** when an automated routine posts statuses, reads or writes check runs, or dispatches and re-runs workflows.6. **Where can this GitHub App be installed?:**
+   - (Optional) Set **Commit statuses**, **Checks**, or **Actions** when an automated routine posts statuses, reads check runs, or dispatches and re-runs workflows.
+   - For an App that organizations connect from the dashboard, set **Organization permissions → Members** to **Read-only**. GitHub needs it to confirm that the person connecting is an organization owner.
+6. **Where can this GitHub App be installed?:**
    - Select **Only on this account**.
 7. Click **Create GitHub App**.
 
@@ -128,7 +144,9 @@ After creating the App:
 
 1. **App ID:** Copy the numeric **App ID** displayed at the top of the General settings page (e.g. `123456`).
 2. **App Slug / Name:** Note the URL slug of your app (e.g. `cloud-harness-operator`).
-3. **Generate Private Key:**
+3. **Client ID and client secret** (needed to connect installations from the dashboard): copy the
+   **Client ID**, then click **Generate a new client secret** and save the value; GitHub shows it once.
+4. **Generate Private Key:**
    - Scroll down to the **Private keys** section.
    - Click **Generate a private key**.
    - A `.pem` file will automatically download to your machine. Keep this file secure; GitHub does not store it.
@@ -165,6 +183,13 @@ sudo install -d -m 700 -o root -g root /etc/cloud-harness-mcp
 sudo install -m 600 -o root -g root /path/to/downloaded-key.pem /etc/cloud-harness-mcp/github-app-private-key.pem
 ```
 
+For dashboard connections, store the client secret the same way, without echoing it:
+
+```bash
+sudo install -m 600 -o root -g root /dev/null /etc/cloud-harness-mcp/github-app-client-secret
+sudoedit /etc/cloud-harness-mcp/github-app-client-secret
+```
+
 ### 2. Update Environment Variables (`.env`)
 
 In your server's `.env` or `/etc/cloud-harness-mcp/runtime.env`:
@@ -176,8 +201,13 @@ GITHUB_APP_ID=123456
 # In owner-bearer mode: provide the numeric installation ID
 GITHUB_APP_INSTALLATION_ID=78901234
 
-# In cloudflare-access mode: provide the app slug for dashboard linking
+# In cloudflare-access or oidc mode: provide the app slug for dashboard linking
 GITHUB_APP_SLUG=cloud-harness-operator
+
+# In cloudflare-access or oidc mode: the App's OAuth client, used to prove that the
+# GitHub user connecting an installation owns it (runner-only)
+GITHUB_APP_CLIENT_ID=Iv23exampleclientid
+GITHUB_APP_CLIENT_SECRET_FILE=/run/cloud-harness-secrets/github-app-client-secret
 
 # Container mount path to the private key (inside the runner)
 GITHUB_APP_PRIVATE_KEY_FILE=/run/cloud-harness-secrets/github-app-private-key.pem
@@ -193,12 +223,48 @@ docker compose down && docker compose up -d
 
 ---
 
-## Step 6: Link in Operator Dashboard
+## Step 6: Connect in Operator Dashboard
 
-1. Open the Operator Dashboard at `https://harness.zuey.me/dashboard`.
-2. Navigate to **GitHub** in the left navigation rail.
-3. If not already bound, click **Install / Link GitHub App**.
-4. Authorize the application. The dashboard will display your active installation ID and bound repositories.
+1. Open the Operator Dashboard at `https://<your-dashboard-domain>/dashboard`.
+2. Navigate to **Integrations → GitHub**.
+3. Click **Connect GitHub App** and finish within 10 minutes:
+   - **App not installed yet:** GitHub shows **Install**. Choose the repositories and install;
+     GitHub returns to the dashboard, which sends you straight on to authorize with GitHub.
+   - **App already installed on that account:** GitHub shows **Configure**. Save the
+     installation; GitHub returns with the installation ID only, and the dashboard shows
+     **Verify with GitHub**. Click it.
+4. Authorize the App on GitHub **as the account that owns the installation**: the personal
+   account itself, or an owner of the organization. Organization members who are not owners
+   are refused. The dashboard then shows the installation and its repositories.
+
+GitHub only proves who you are here; the user token is used once on the server, revoked at
+GitHub right after, and never stored or shown. If the operator has not set
+`GITHUB_APP_CLIENT_ID` and `GITHUB_APP_CLIENT_SECRET`, **Connect GitHub App** and **Verify
+with GitHub** are disabled and the page says so. If this identity already has the
+installation, returning from **Configure** just refreshes it. If the installation was bound
+earlier to a different Cloud Harness identity (older releases did not verify ownership),
+authorizing as the account owner or an organization owner moves it to you; the previous
+identity loses it and the audit log records the change.
+
+## Connect your GitHub user
+
+In `cloudflare-access` and `oidc` deployments, **Integrations → GitHub** has a **GitHub user** card. It lets you use your own GitHub access, which is the way to reach an organization's repositories when you are a member rather than an owner and so cannot connect its installation. It needs the same `GITHUB_APP_CLIENT_ID`/`GITHUB_APP_CLIENT_SECRET` as above, plus the runner's secret keyring (`SECRET_KEYRING_FILE`) to store the token. It needs no extra App setting: Cloud Harness asks GitHub for a renewable token on each authorization.
+
+1. Click **Connect as GitHub user**. If the operator has not configured the App's OAuth client, the button is disabled and the card says why.
+2. Authorize the App on GitHub as the account you want to use. You return to the dashboard, and the card shows `@your-login`, `connected`, and a **Renewal date**.
+
+| Card shows | Meaning | What you can do |
+| --- | --- | --- |
+| **Connect as GitHub user** | No authorization, or you disconnected it. | Connect. Until you do, a global `GH_TOKEN`/`GITHUB_TOKEN` secret is used if you have one. |
+| `@login` `connected`, **Renewal date** | Your token is used for repositories whose owner has this App installed and reachable by you. The access token renews itself shortly before it expires; the **Renewal date** is when the saved authorization itself stops working. | **Disconnect**, or connect again before the renewal date. |
+| `@login` `revoked`, a reason | GitHub no longer accepts the saved authorization: you revoked the App on GitHub, or it was not renewed in time. | **Reconnect** (the same authorization as Connect), or **Disconnect**. |
+
+What to expect:
+
+- **No fallback.** While connected, a refusal (you cannot access the repository, a read-only push, SAML) is reported as is: Cloud Harness never retries with an App token or a secret. While `revoked`, repository operations fail with `GITHUB_USER_AUTHORIZATION_REQUIRED` even if you also saved a `GH_TOKEN` secret. Only **Disconnect** returns you to that secret.
+- **Owner must have the App.** If the owner of a repository has no installation of this App that your GitHub user can reach, no credential applies: public repositories still clone and `github_action` returns `REPOSITORY_OPERATION_NOT_AUTHORIZED`. Ask an owner of that account to install the App.
+- **Disconnect** revokes the saved token at GitHub and deletes it; it does not remove your authorization of the App on GitHub.
+- **Scope.** One saved authorization covers every repository the App is installed on and your account can access, for up to 8 hours per token. See the [security model](/security-model).
 
 ---
 
@@ -238,6 +304,18 @@ Test opening a private repository through your AI client (Cursor, Claude Code, e
 | **`commit_status_create`, `check_runs_list`, or `workflow_*` returns `FORBIDDEN` with `permission_not_granted`** | The installation does not grant **Commit statuses**, **Checks**, or **Actions**. | Add the permission to the App, then approve the updated permissions on the installation. |
 | **`Token minting: UNAVAILABLE`** | App ID or Private Key mismatch. | Verify `GITHUB_APP_ID` matches GitHub App ID, and that the `.pem` file corresponds to that exact App. |
 | **Key rotation** | Need to rotate an existing key. | Generate a second key in GitHub first, update the `.pem` file on host, restart runner, then delete the old key in GitHub. |
+| **Dashboard shows "No GitHub App installation is bound to this identity" after installing or saving on GitHub** | GitHub did not return to the dashboard: the App has no **Setup URL**, or **Redirect on update** is off for an App that was already installed. | Set the Setup URL and **Redirect on update** as in [Step 2](#step-2-register-the-github-app), then click **Connect GitHub App** again. For an already-installed App, save on **Configure** and click **Verify with GitHub** when the dashboard asks. |
+| **"GitHub user authorization is unavailable"** | `GITHUB_APP_CLIENT_ID`/`GITHUB_APP_CLIENT_SECRET_FILE` are missing, or the App's **Callback URL** is not this dashboard's `/dashboard/integrations/github` page. | Set both values for the runner and restart it, and register the Callback URL as in [Step 2](#step-2-register-the-github-app). |
+| **"Your GitHub account cannot access installation …" or "Only the owner of the GitHub account …"** | You authorized as a different GitHub user than the one that owns the installation. | Switch GitHub accounts (or sign out of GitHub), then **Connect GitHub App** again. |
+| **"GitHub did not confirm that you are an owner of the … organization"** | You are not an organization owner, or the App lacks **Members: Read-only**. | Ask an organization owner to connect it; add **Members: Read-only** to the App and approve it on the installation. |
+| **"GitHub authorization was cancelled"** or **"… is invalid or expired"** | You declined on GitHub, took longer than 10 minutes, or reused an old link. | Click **Connect GitHub App** again. |
+| **"GitHub user authorization is not configured"** or a disabled **Connect GitHub App** | The runner has no `GITHUB_APP_CLIENT_ID`/`GITHUB_APP_CLIENT_SECRET`. | Set both and the App's Callback URL (`<origin>/dashboard/integrations/github`), then restart the runner. |
+| **An installation is bound to the wrong identity, or you cannot reach it** | Releases before user verification let a setup link bind an installation without proving ownership. | Authorize as the account owner or an organization owner from the identity that should hold it; the binding moves and the audit log records `github.rebound`. The previous holder's audit shows `github.unbound`. |
+| **`GITHUB_USER_AUTHORIZATION_REQUIRED`**, or the card shows `revoked` | GitHub no longer accepts your saved GitHub user authorization (you revoked the App, or it expired), or the runner crashed while GitHub was rotating the refresh token and the new one was never saved. | Click **Reconnect** on the **GitHub user** card (or **Disconnect** to use a `GH_TOKEN` secret again). A crash during renewal loses the refresh token, which is accepted; reconnecting fixes it. |
+| **A clone or `github_action` is refused with a SAML single sign-on message** (`GITHUB_PERMISSION_MISSING` naming `https://github.com/orgs/<org>/sso`) | The organization enforces SAML SSO and your GitHub user has no SSO session for it. Nothing was revoked, and other organizations still work. | Open the SSO link, sign in, and retry. If GitHub still refuses, revoke this App under [github.com/settings/applications](https://github.com/settings/applications) and connect again. |
+| **`REPOSITORY_OPERATION_NOT_AUTHORIZED`: "No GitHub credential applies to …"** | You are connected, but the repository owner has no installation of this App that your GitHub user can reach. | Ask an owner of that account to install the App. |
+| **A non-retryable `UNAVAILABLE` naming `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` and `SECRET_KEYRING`** | Your authorization is `connected`, but the runner lost its OAuth client credentials or keyring, so GitHub access fails closed (no secret is used) and **Disconnect** is unavailable. | Ask the operator to restore that configuration; nothing needs reconnecting afterwards. |
+| **"Start the connection again"** | A **Disconnect** landed while you were authorizing, so that authorization was discarded and its token revoked at GitHub. | Click **Connect as GitHub user** again. |
 
 ## Where this page lives now
 
@@ -249,8 +327,9 @@ their own rail entry, [MCP Servers](/dashboard/mcp-servers).
 
 ## Callback in the new dashboard
 
-The [new dashboard](index.md#new-dashboard-preview) completes the GitHub App installation
-itself: when GitHub sends you back to `/dashboard/integrations/github` with `state` and
-`installation_id`, the page links the installation once, removes both values from the
-address, and shows the result. A malformed value is ignored, and a reused or expired one is
-refused by the server.
+Both dashboards handle GitHub's returns themselves. A setup return with `installation_id`
+continues to GitHub's authorize page (automatically after a new installation, or through
+**Verify with GitHub** for an existing one); the authorize return with `code` and `state`
+connects the installation once. The page removes these values from the address after
+handling them. A malformed value is ignored, a cancelled authorization says so, and a reused
+or expired one is refused by the server.

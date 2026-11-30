@@ -312,7 +312,12 @@ Copy \`.env.example\` to \`.env\` and replace all \`change-me\` placeholder secr
 
 for (const entry of envEntries) {
   const reqStr = entry.optional ? 'Optional' : '**Required**';
-  const desc = entry.description.replaceAll('|', '\\|');
+  // Vue compiles the page, so a bare `<origin>` outside a code span would parse as an element.
+  const desc = entry.description
+    .split('`')
+    .map((part, index) => (index % 2 === 0 ? part.replaceAll('<', '&lt;') : part))
+    .join('`')
+    .replaceAll('|', '\\|');
   envMd += `| \`${entry.name}\` | \`${entry.defaultValue}\` | ${reqStr} | ${desc} |\n`;
 }
 
@@ -350,7 +355,7 @@ const llmsTxt = `# Cloud Harness MCP Documentation
 - [Claude Code](https://docs.harness.agentkit.best/ai-tools/claude-code.md): Local authorization header connection.
 - [Cursor](https://docs.harness.agentkit.best/ai-tools/cursor.md): Global or project-level MCP setup.
 - [Codex](https://docs.harness.agentkit.best/ai-tools/codex.md): config.toml configuration.
-- [Gemini CLI](https://docs.harness.agentkit.best/ai-tools/gemini.md): CLI setup.
+- [Gemini](https://docs.harness.agentkit.best/ai-tools/gemini.md): Gemini web app over Managed OAuth and Gemini CLI setup.
 - [Google Antigravity](https://docs.harness.agentkit.best/ai-tools/antigravity.md): IDE configuration.
 - [Grok / xAI](https://docs.harness.agentkit.best/ai-tools/grok.md): Responses API MCP integration.
 

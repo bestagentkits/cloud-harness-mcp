@@ -1,6 +1,6 @@
 {
   "name": "cloud-harness-mcp",
-  "version": "0.80.0-beta.7",
+  "version": "2.5.0",
   "private": true,
   "type": "module",
   "bin": {
@@ -62,6 +62,7 @@
     "bench:multi-repository": "npm run build -w @cloud-harness/contracts && RUN_MULTI_REPOSITORY_BENCHMARK=true vitest run --reporter=verbose test/benchmarks/multi-repository.bench.test.ts"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "@semantic-release/changelog": "7.0.0",
     "@semantic-release/commit-analyzer": "13.0.1",
     "@semantic-release/exec": "7.1.0",

@@ -129,6 +129,7 @@ export const DASHBOARD_SHELL_PATHS: string[] = [
   '/automations/runs/:workflowId',
   '/settings',
   '/settings/agent-policies',
+  '/changelog',
   '/profile',
 ];
 

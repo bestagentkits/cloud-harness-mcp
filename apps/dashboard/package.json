@@ -1,6 +1,6 @@
 {
   "name": "@cloud-harness/dashboard",
-  "version": "0.80.0-beta.7",
+  "version": "2.5.0",
   "private": true,
   "type": "module",
   "scripts": {

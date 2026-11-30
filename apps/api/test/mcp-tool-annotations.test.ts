@@ -71,7 +71,7 @@ describe('MCP tool annotations', () => {
   it('marks only inspection tools read-only', async () => {
     const tools = await listTools(createCloudHarnessServerFactory(runner, undefined, { enabled: true })({ era: 'modern', authInfo } as never));
     const readOnly = tools.filter((tool) => tool.annotations?.readOnlyHint === true).map((tool) => tool.name);
-    const inspectionVerb = /_(list|status|capabilities|context|read|search|references|summary|validate|get|spans|export|logs|graph|wait|diff|log|repo_status|repos_list)$|^(github_read|grep_search|model_catalog_search)$/;
+    const inspectionVerb = /_(list|status|capabilities|context|read|search|references|summary|validate|get|spans|export|logs|graph|wait|diff|log|repo_status|repos_list)$|^(github_read|grep_search|model_catalog_search|agent_result)$/;
     expect(readOnly.filter((name) => !inspectionVerb.test(name))).toEqual([]);
   });
 

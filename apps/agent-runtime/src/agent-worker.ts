@@ -30,7 +30,7 @@ function isLimitExceeded(error: unknown): boolean {
     const record = current as Record<string, unknown>;
     const code = typeof record.code === 'string' ? record.code : '';
     const message = typeof record.message === 'string' ? record.message : '';
-    if (/\bbudget_exceeded\b|\bmodel[\s_](?:budget[\s_]exhausted|bound[\s_]exceeded)\b/i.test(`${code} ${message}`)) return true;
+    if (/\bbudget_exceeded\b|\bmodel[\s_](?:(?:(?:input|output|cost)[\s_])?budget[\s_]exhausted|bound[\s_]exceeded)\b/i.test(`${code} ${message}`)) return true;
     current = record.cause;
   }
   return false;
