@@ -212,7 +212,7 @@ test('an import polls the job until it is terminal and then stops', async ({ pag
 
 test('cancelling an import sends the schema minimum fence the BFF projection allows and leaving the tab stops the poll', async ({ page }) => {
   let polls = 0;
-  // The BFF job projection has no generation field, so the page falls back to 1.
+  // The stubbed job omits the generation the real projection carries, so the page falls back to 1, the schema minimum.
   await stubReads(page, reads({ [`/skill-imports/${IMPORT_JOB}`]: (route) => { polls += 1; return answer(200, importJob('running'))(route); } }));
   await captureMutation(page, '/skill-imports', importJob('queued'));
   const cancel = await captureMutation(page, `/skill-imports/${IMPORT_JOB}/cancel`, importJob('cancelled'));
