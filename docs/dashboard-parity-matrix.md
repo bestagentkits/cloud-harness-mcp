@@ -717,20 +717,21 @@ there.
 ## 10. Known legacy defects
 
 Found by reading code, not confirmed in a browser. React must not copy them.
-A defect that should be fixed on the legacy shell before cutover gets its own
-issue instead of widening an epic PR.
+The legacy shell is frozen (ADR 0005, React-first freeze): only a critical
+security or data-integrity defect is fixed there, in its own issue; every other
+defect is fixed by the React port.
 
-| ID | Severity | Defect | Owner | React handling | Separate legacy issue? |
+| ID | Severity | Defect | Owner | React handling | Classic fix allowed? |
 | --- | --- | --- | --- | --- | --- |
 | R4 | high | Launch-workspace dialog: it opens and previews skill sets, but submit and cancel have no handler; the form has no `method`/`action`, so a submit may become a GET with the fields in the query string | `index.html` `open-workspace-form`, launch wiring in `dashboard.js` | implement on `POST /workspaces` (idem) | fixed in the legacy shell (#638): submit and cancel are wired |
-| R1 | medium-high | Workspace filter navigates to `/dashboard?q=` (Overview) and ignores `q`/`status`; `#clear-filters` does the same | `#workspace-filter` submit, `loadIndex` | filters are search params of `/dashboard/workspaces` | yes |
-| R5 | medium | Idempotency key regenerated per submit (agent message, session) | agent message and open-session handlers | key per intent, kept across retries | optional |
-| R7 | medium | Skill import poller not stopped on navigation; unhandled rejections | `createImportPollingController` | query-owned poller | optional |
-| R8 | medium | Orphan PTY on dispose during open | `createTerminalSession.open` | close immediately when disposed | optional |
+| R1 | medium-high | Workspace filter navigates to `/dashboard?q=` (Overview) and ignores `q`/`status`; `#clear-filters` does the same | `#workspace-filter` submit, `loadIndex` | filters are search params of `/dashboard/workspaces` | no (frozen; React fixes it) |
+| R5 | medium | Idempotency key regenerated per submit (agent message, session) | agent message and open-session handlers | key per intent, kept across retries | no (frozen; React fixes it) |
+| R7 | medium | Skill import poller not stopped on navigation; unhandled rejections | `createImportPollingController` | query-owned poller | no (frozen; React fixes it) |
+| R8 | medium | Orphan PTY on dispose during open | `createTerminalSession.open` | close immediately when disposed | no (frozen; React fixes it) |
 | R2 | low-medium | Refresh tears down the terminal view | `#refresh`, `load` | app-level terminal | no |
-| R9 | low-medium | Import cancel sends a hard-coded `expectedGeneration` | import cancel handler | read the generation from the job | optional |
+| R9 | low-medium | Import cancel sends a hard-coded `expectedGeneration` | import cancel handler | read the generation from the job | no (frozen; React fixes it) |
 | R10 | low-medium | No dirty-form guard; "Load current server version" discards the knowledge draft in one click | knowledge editor and conflict dialog | block navigation on dirty forms (not for secret forms: they keep no drafts) | no |
-| R6 | low | MCP dialog keeps typed values after close; header value not masked | `openMcpDialog` | reset on close; masked input | optional |
+| R6 | low | MCP dialog keeps typed values after close; header value not masked | `openMcpDialog` | reset on close; masked input | no (frozen; React fixes it) |
 | R11 | low | Stacked `once` listeners on the file-conflict dialog | `openFileConflict` | Radix Dialog | no |
 | R12 | low | Git checkout/merge/rebase and the `start` action have no confirm | advanced git action handler | add a confirm | no |
 | R13 | low | Stale approvals badge | `refreshApprovalsBadge` | query invalidation | no |

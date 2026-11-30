@@ -86,42 +86,57 @@ function serverAllows(path: string): boolean {
   return reactAllowlist.some((route) => route === '/' ? path === '/' : path === route || path.startsWith(`${route}/`));
 }
 
+/** Matrix statuses that mean a port is still owed. */
+const OPEN_STATUSES = new Set(['open', 'partial', 'blocked']);
+
 /**
  * Whether React renders a page at `path` (relative to `/dashboard`): the server must
  * answer it with the shell, a route must match the whole path (a partial match renders
- * the not-found page), the route must name a registry page, and the route's own
- * `beforeLoad` must neither reject the params nor 404. A redirect to another React route
- * (the legacy `/summary` tab) counts as served.
+ * the not-found page), the route must name a registry page, and no matched route's
+ * `beforeLoad` may reject the params or 404. A redirect is followed to its target, which
+ * must itself be served (the legacy `/summary` tab lands on the workspace page).
  */
-function reactServes(path: string): boolean {
-  const target = concrete(path);
+function reactServes(path: string, depth = 0): boolean {
+  if (depth > 3) throw new Error(`Redirect loop at ${path}`);
+  const target = path.includes(':') ? concrete(path) : path;
   if (!serverAllows(target)) return false;
   const matches = router.matchRoutes(target, {});
   const leaf = matches.at(-1);
   if (!leaf || leaf.routeId === '__root__') return false;
   if (leaf.pathname.replace(/\/$/, '') !== target.replace(/\/$/, '')) return false;
-  const route = router.routesById[leaf.routeId as keyof typeof router.routesById];
-  if (!route.options.staticData?.pageId) return false;
-  const beforeLoad = route.options.beforeLoad as ((context: unknown) => unknown) | undefined;
-  try {
-    beforeLoad?.({ params: leaf.params, search: {}, context: {}, location: {} });
-  } catch (error) {
-    if (isRedirect(error)) return true;
-    if (isNotFound(error)) return false;
-    throw error;
+  const leafRoute = router.routesById[leaf.routeId as keyof typeof router.routesById];
+  if (!leafRoute.options.staticData?.pageId) return false;
+  for (const match of matches) {
+    const route = router.routesById[match.routeId as keyof typeof router.routesById];
+    const beforeLoad = route.options.beforeLoad as ((context: unknown) => unknown) | undefined;
+    try {
+      beforeLoad?.({ params: leaf.params, search: {}, context: {}, location: {} });
+    } catch (error) {
+      if (isRedirect(error)) {
+        const { to, params } = error.options as unknown as { to?: string; params?: Record<string, string> };
+        if (!to) return false;
+        const next = to.replace(/\$([A-Za-z]+)/g, (_match, name: string) => params?.[name] ?? `$${name}`);
+        return reactServes(next, depth + 1);
+      }
+      if (isNotFound(error)) return false;
+      throw error;
+    }
   }
   return true;
 }
 
-/** Section 12.5 rows as `issue number -> status cell`. */
+/** Section 12.5 rows as `issue number -> status cell`; one row per issue. */
 function classicOnlyLedger(): Map<number, string> {
   const start = matrix.indexOf('### 12.5');
   expect(start, 'parity matrix section 12.5').toBeGreaterThan(-1);
+  const end = matrix.indexOf('\n## ', start);
   const rows = new Map<number, string>();
-  for (const line of matrix.slice(start).split('\n')) {
+  for (const line of matrix.slice(start, end === -1 ? undefined : end).split('\n')) {
     const cells = line.split('|').map((cell) => cell.trim());
     const issue = /issues\/(\d+)\)\s*$/.exec(cells.at(-2) ?? '');
-    if (issue) rows.set(Number(issue[1]), cells.at(-3) ?? '');
+    if (!issue) continue;
+    expect(rows.has(Number(issue[1])), `#${issue[1]} has more than one row in section 12.5`).toBe(false);
+    rows.set(Number(issue[1]), cells.at(-3) ?? '');
   }
   return rows;
 }
@@ -162,7 +177,7 @@ describe('React-first route parity with the frozen classic shell', () => {
       expect(DASHBOARD_SHELL_PATHS, `${path} is not a classic path any more`).toContain(path);
       expect(reactServes(path), `${path} is served by React now; remove it from CLASSIC_ONLY_ROUTES`).toBe(false);
       expect(ledger.has(issue), `#${issue} needs a row in parity matrix section 12.5`).toBe(true);
-      expect(ledger.get(issue), `#${issue} is marked done in section 12.5 but ${path} is still classic-only`).not.toBe('done');
+      expect(OPEN_STATUSES.has(ledger.get(issue) ?? ''), `#${issue} must be open, partial or blocked in section 12.5 while ${path} is classic-only`).toBe(true);
     }
   });
 

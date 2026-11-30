@@ -49,8 +49,8 @@ fixes ([ADR 0005](adr/0005-dashboard-react-rewrite.md#react-first-freeze-2026-11
 When you port a Classic page, remove its entry from `CLASSIC_ONLY_ROUTES` in
 [`src/app/classic-parity.test.ts`](../apps/dashboard/src/app/classic-parity.test.ts)
 and mark its row in [the parity matrix](dashboard-parity-matrix.md) in the same
-PR. When the server starts producing a new Dashboard link, add it to that
-test's `SERVER_DEEP_LINKS`.
+PR. The test checks only the curated `SERVER_DEEP_LINKS` list, so when the
+server starts producing a new Dashboard link, add it there in the same PR.
 
 The Vite dev server proxies `/dashboard/api` to `DASHBOARD_DEV_API_ORIGIN`. The
 Playwright suites in [`apps/dashboard/e2e/`](../apps/dashboard/e2e/) build the

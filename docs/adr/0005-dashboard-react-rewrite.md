@@ -178,12 +178,15 @@ it; it is not a second product.
   for parity.
 - Drift is checked in CI, not by review alone:
   `apps/dashboard/src/app/classic-parity.test.ts` requires every Classic shell
-  path, legacy redirect target and server-produced Dashboard link to open a
+  path, legacy redirect target and server-produced Dashboard link in its curated
+  `SERVER_DEEP_LINKS` list to open a
   React page, or to be listed with an open port issue that matrix section 12.5
   tracks. `apps/api/test/dashboard-pages.test.ts` requires a matrix row for
   every Classic page and Classic file. The tests check routes, not behaviour:
   action-level parity is recorded in the matrix and proved by each port's own
-  tests.
+  tests. A new server link is caught only once it is added to
+  `SERVER_DEEP_LINKS`, and the ban on new Classic actions is enforced by code
+  review, not CI.
 
 Release gates for making React the default (all required, in this order):
 

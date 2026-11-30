@@ -5,5 +5,5 @@ import { afterEach } from 'vitest';
 afterEach(() => {
   cleanup();
   // Absent in suites that opt into the node environment.
-  globalThis.localStorage?.clear();
+  if (typeof window !== 'undefined') window.localStorage.clear();
 });

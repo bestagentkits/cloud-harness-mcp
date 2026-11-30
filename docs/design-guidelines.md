@@ -14,7 +14,10 @@ owns the **what** (every token and rule). The static UI contract is enforced by
 > use a framework, self-hosted Geist fonts and non-secret browser storage as
 > ADR 0005 allows. Page-by-page ownership is tracked in the
 > [parity matrix](dashboard-parity-matrix.md). Security rules apply to both
-> shells without exception.
+> shells without exception. The legacy shell is frozen: new pages, actions and
+> design changes go to React only, and the legacy shell takes only critical
+> security or data-integrity fixes
+> ([React-first freeze](adr/0005-dashboard-react-rewrite.md#react-first-freeze-2026-11-30)).
 
 ## Direction
 
@@ -714,8 +717,9 @@ destructive mutation needs an explicit operator click.
 
 For the React app, edit the tokens and components under `apps/dashboard/src/`
 and run the Dashboard lint, typecheck, unit and Playwright suites plus
-`npm run verify`. For the legacy shell, edit `dashboard.css` (and the dashboard JS/render only when structure must
-change). Keep the contract tokens and rules the UI test asserts, run
+`npm run verify`. The legacy shell is frozen, so change it only for a critical
+security or data-integrity fix; for such a fix, edit `dashboard.css` (and the
+dashboard JS/render only when structure must change). Keep the contract tokens and rules the UI test asserts, run
 `npx vitest run dashboard`, then `npm run verify`, and re-check both light and
 dark themes plus 375px in a browser before shipping.
 

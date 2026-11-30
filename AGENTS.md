@@ -92,7 +92,8 @@ shell is a frozen rollback fallback, not a second product (ADR 0005,
   PR and the [parity matrix](docs/dashboard-parity-matrix.md). MCP-only
   operations and anything that would reveal a secret get no artificial UI.
 - `apps/dashboard/src/app/classic-parity.test.ts` fails when a Classic path, a
-  legacy redirect target or a server-produced Dashboard link has no React route
+  legacy redirect target or a server-produced Dashboard link listed in its
+  curated `SERVER_DEEP_LINKS` has no React route
   and no open port issue in matrix section 12.5, and when a ported path stays
   listed as Classic-only. Port a page by removing its entry there in the same
   PR.
