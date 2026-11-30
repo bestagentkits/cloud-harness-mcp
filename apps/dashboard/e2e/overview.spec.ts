@@ -16,7 +16,8 @@ const READS: Record<string, ReadHandler> = {
   '/server': answer(200, serverInfo),
   // The sidebar approvals badge's reads: an empty inbox.
   '/privilege-grants': answer(200, { data: { grants: [] } }),
-  '/package-plans': answer(200, { data: { plans: [] } })
+  '/package-plans': answer(200, { data: { plans: [] } }),
+  '/agent-approvals': answer(200, { data: { enabled: true, approvals: [] } })
 };
 
 /** Every GET under the BFF, as `path?query`, in order. The session handshake is the shell's, not the page's. */
@@ -80,10 +81,10 @@ test('leads with decision tiles that link to the filtered lists, reading each en
   await expect(page.locator('main [style]')).toHaveCount(0);
 
   // The classic reads, each once: /overview, /metrics?window=24h, /reliability, /server, the shared
-  // /profile, and the approvals badge's two reads (`refreshApprovalsBadge` ran on every Overview load).
+  // /profile, and the approvals badge's three reads (`refreshApprovalsBadge` ran on every Overview load).
   await expect(page.getByRole('table', { name: 'MCP reliability by server' })).toBeVisible();
-  await expect.poll(() => reads.length).toBe(7);
-  expect([...reads].sort()).toEqual(['/metrics?window=24h', '/overview', '/package-plans', '/privilege-grants', '/profile', '/reliability', '/server']);
+  await expect.poll(() => reads.length).toBe(8);
+  expect([...reads].sort()).toEqual(['/agent-approvals', '/metrics?window=24h', '/overview', '/package-plans', '/privilege-grants', '/profile', '/reliability', '/server']);
   await expectNoSeriousA11yViolations(page);
   expect(problems).toEqual([]);
 });

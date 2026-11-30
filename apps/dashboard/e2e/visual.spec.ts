@@ -49,6 +49,7 @@ const READS: Record<string, ReadHandler> = {
   '/activity': answer(200, ACTIVITY),
   '/privilege-grants': answer(200, GRANTS),
   '/package-plans': answer(200, PLANS),
+  '/agent-approvals': answer(200, { data: { enabled: true, approvals: [] } }),
   '/audit': answer(200, AUDIT_PAGE_1),
   '/projects': answer(200, projectsList),
   '/knowledge': answer(200, knowledgeList),

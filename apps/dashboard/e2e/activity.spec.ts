@@ -1,5 +1,6 @@
 import { expect, type Page, test } from '@playwright/test';
 import { ACTIVITY, AGENT_ID, EMPTY_ACTIVITY, GRANTS, PLANS } from './fixtures/activity';
+import { NO_AGENT_APPROVALS } from './fixtures/agent-approvals';
 import { workspacesList } from './fixtures/workspaces';
 import { answer, expectNoSeriousA11yViolations, expectPage, stubReads, watchConsole } from './support';
 
@@ -21,7 +22,10 @@ function recordReads(page: Page): string[] {
 }
 
 async function stubActivity(page: Page, overrides: Parameters<typeof stubReads>[1] = {}) {
-  return stubReads(page, { '/activity': answer(200, ACTIVITY), '/privilege-grants': answer(200, GRANTS), '/package-plans': answer(200, PLANS), ...overrides });
+  return stubReads(page, {
+    '/activity': answer(200, ACTIVITY), '/privilege-grants': answer(200, GRANTS), '/package-plans': answer(200, PLANS),
+    '/agent-approvals': answer(200, NO_AGENT_APPROVALS), ...overrides
+  });
 }
 
 test('labels live rows apart from retained ones, links only to known in-app routes, and reads like the classic page', async ({ page }) => {
@@ -51,7 +55,7 @@ test('labels live rows apart from retained ones, links only to known in-app rout
   // Approvals: read-only count with a link to the inbox; deciding lives on the Approvals page.
   const summary = page.getByTestId('approvals-summary');
   await expect(summary).toContainText('2 approvals are waiting.');
-  await expect(summary).toContainText('1 privilege request · 1 package plan');
+  await expect(summary).toContainText('1 privilege request · 1 package plan · 0 agent actions');
   await expect(page.getByRole('link', { name: 'Open approvals' })).toHaveAttribute('href', '/dashboard/approvals');
   await expect(page.getByRole('button', { name: /approve|reject/i })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Full audit history' })).toHaveAttribute('href', '/dashboard/audit');
@@ -60,8 +64,8 @@ test('labels live rows apart from retained ones, links only to known in-app rout
   await expect(page.locator('main [style]')).toHaveCount(0);
   await expectNoSeriousA11yViolations(page);
 
-  // The classic page made exactly these three reads: no duplicate, no extra fan-out.
-  expect([...reads].sort()).toEqual(['/activity', '/package-plans', '/privilege-grants']);
+  // The classic page made exactly these four reads (`loadActivity` plus `refreshApprovalsBadge`): no duplicate, no extra fan-out.
+  expect([...reads].sort()).toEqual(['/activity', '/agent-approvals', '/package-plans', '/privilege-grants']);
 
   await open.click();
   await expect(page).toHaveURL(new RegExp(`/dashboard/agents/${AGENT_ID}$`));
@@ -144,7 +148,9 @@ test('loading, empty and error states', async ({ page }) => {
 
 test('a failed approvals read says so without hiding the timeline', async ({ page }) => {
   const problems = watchConsole(page, { allow: [/Failed to load resource/] });
-  await stubActivity(page, { '/privilege-grants': answer(403, { error: 'forbidden' }), '/package-plans': answer(403, { error: 'forbidden' }) });
+  await stubActivity(page, {
+    '/privilege-grants': answer(403, { error: 'forbidden' }), '/package-plans': answer(403, { error: 'forbidden' }), '/agent-approvals': answer(403, { error: 'forbidden' })
+  });
   await page.goto('/dashboard/activity');
   await expectPage(page, 'activity');
   await expect(page.getByTestId('activity-event')).toHaveCount(5);
