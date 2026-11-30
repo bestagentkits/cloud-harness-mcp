@@ -120,7 +120,7 @@ export function createCloudHarnessServer(
   }
 
   const server = new McpServer(
-    { name: 'cloud-harness-mcp', version: '2.6.0-beta.1' },
+    { name: 'cloud-harness-mcp', version: '2.6.0' },
     { instructions }
   );
 
