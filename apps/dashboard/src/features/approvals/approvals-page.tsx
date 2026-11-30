@@ -8,7 +8,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { toast } from '@/components/ui/toast-store';
-import { ApiError, apiClient } from '@/lib/api-client';
+import { ApiError } from '@/lib/api-client';
 import { bffPrefix } from '@/lib/bff-mutation';
 import { bffQuery } from '@/lib/bff-query';
 import { Callout } from '../shared/callout';
@@ -294,11 +294,9 @@ export function ApprovalsPage() {
   const queryClient = useQueryClient();
   const grants = usePageData<{ grants: PrivilegeGrant[] }>('approvals');
   // A package-plan read failure must not hide the grants, matching the classic page.
-  const plans = useQuery({
-    queryKey: ['bff', '/package-plans', {}],
-    queryFn: async () => ((await apiClient.request('/package-plans')) as { data: PackagePlans }).data,
-    retry: false
-  });
+  // The badge and Activity summary cache this key as the `{ data }` envelope (`bffQuery`), so the
+  // page reads the same shape and unwraps it with `select` instead of caching a second shape.
+  const plans = useQuery({ ...bffQuery<PackagePlans>('/package-plans'), select: (body) => body.data, retry: false });
   // Same key as the approvals badge and Activity summary (`approvalsQueries`), so one request serves all.
   const agentApprovals = useQuery({ ...bffQuery<unknown>('/agent-approvals'), retry: false });
   const [pending, setPending] = useState<Decision | undefined>();
