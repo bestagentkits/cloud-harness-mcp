@@ -16,6 +16,8 @@ import { type BffEnvelope, bffPath, bffQuery } from '@/lib/bff-query';
 import { mutationErrorText, useBffMutation } from '@/lib/bff-mutation';
 import { formatDateTime } from '@/lib/format';
 import type { CockpitTabProps } from '../cockpit-tab-registry';
+import { inRepository, withRepository } from '../repository-scope';
+import { RepositoryScoped } from '../repository-selector';
 import { GIT_ACTIONS, GIT_CONFIRM_COPY, type GitAction, gitActionBody, gitCommitsOf, gitDiffOf, gitStatusOf, type Worktree, worktreesOf } from '../git-model';
 
 const dataOf = (body: unknown) => (body as BffEnvelope<unknown>).data;
@@ -26,20 +28,31 @@ const preClass = 'max-h-96 overflow-auto rounded-md border bg-muted/40 p-3 font-
  * param), the last 20 commits, managed worktrees and the advanced operations. Finalize stays
  * the happy path in the cockpit header. Checkout, merge and rebase confirm first (R12), as
  * does removing a worktree; nothing here resolves a conflict automatically.
+ *
+ * A multi-repository workspace has no workspace-root Git state: nothing is read until a repository
+ * is chosen, and every read and operation then carries it as `repositoryId`.
  */
-export default function GitTab({ workspaceId, search, onSearch }: CockpitTabProps) {
+export default function GitTab(props: CockpitTabProps) {
+  return (
+    <RepositoryScoped workspaceId={props.workspaceId} tab="git" requested={props.search.repository}>
+      {({ repository }) => <GitPanel key={repository} {...props} repository={repository} />}
+    </RepositoryScoped>
+  );
+}
+
+function GitPanel({ workspaceId, search, onSearch, repository }: CockpitTabProps & { repository: string }) {
   const base = bffPath('workspaces', workspaceId);
   const staged = search.staged === true;
-  const status = useQuery(bffQuery<unknown>(`${base}/git/status`, {}));
-  const diff = useQuery(bffQuery<unknown>(`${base}/git/diff`, { staged: staged ? 'true' : 'false' }));
-  const log = useQuery(bffQuery<unknown>(`${base}/git/log`, { limit: 20 }));
-  const worktrees = useQuery(bffQuery<unknown>(`${base}/worktrees`, {}));
+  const status = useQuery(bffQuery<unknown>(`${base}/git/status`, withRepository({}, repository)));
+  const diff = useQuery(bffQuery<unknown>(`${base}/git/diff`, withRepository({ staged: staged ? 'true' : 'false' }, repository)));
+  const log = useQuery(bffQuery<unknown>(`${base}/git/log`, withRepository({ limit: 20 }, repository)));
+  const worktrees = useQuery(bffQuery<unknown>(`${base}/worktrees`, withRepository({}, repository)));
   // Every Git write can move the branch, the index and the log, so each refetches all four reads.
   const reads: QueryKey[] = [`${base}/git/status`, `${base}/git/diff`, `${base}/git/log`, `${base}/worktrees`].map((path) => ['bff', path]);
 
   return (
     <div className="grid gap-(--stack-gap)">
-      <p className="text-sm text-muted-foreground"><strong className="font-medium text-foreground">Workspace Git.</strong> Finalize stages, commits and pushes in one confirmed step. Advanced operations stay collapsed until you need them.</p>
+      <p className="text-sm text-muted-foreground"><strong className="font-medium text-foreground">{repository ? <>Git for <span className="font-mono">{repository}</span>.</> : 'Workspace Git.'}</strong> Finalize stages, commits and pushes in one confirmed step. Advanced operations stay collapsed until you need them.</p>
       <AsyncStatus query={status} label="Git status">
         {(body) => {
           const value = gitStatusOf(dataOf(body));
@@ -105,26 +118,26 @@ export default function GitTab({ workspaceId, search, onSearch }: CockpitTabProp
           }}
         </AsyncStatus>
       </Section>
-      <Worktrees workspaceId={workspaceId} query={worktrees} reads={reads} />
-      <AdvancedGit workspaceId={workspaceId} reads={reads} />
+      <Worktrees workspaceId={workspaceId} repository={repository} query={worktrees} reads={reads} />
+      <AdvancedGit workspaceId={workspaceId} repository={repository} reads={reads} />
     </div>
   );
 }
 
-function Worktrees({ workspaceId, query, reads }: { workspaceId: string; query: UseQueryResult<BffEnvelope<unknown>>; reads: QueryKey[] }) {
+function Worktrees({ workspaceId, repository, query, reads }: { workspaceId: string; repository: string; query: UseQueryResult<BffEnvelope<unknown>>; reads: QueryKey[] }) {
   const base = bffPath('workspaces', workspaceId);
   const [name, setName] = useState('');
   const [ref, setRef] = useState('');
   const [removing, setRemoving] = useState<Worktree>();
   const create = useBffMutation<{ name: string; ref: string }, unknown>({
-    mutationFn: (body) => apiClient.request(`${base}/worktrees`, { method: 'POST', body }),
+    mutationFn: (body) => apiClient.request(`${base}/worktrees`, { method: 'POST', body: inRepository(body, repository) }),
     invalidate: reads,
     successToast: 'Worktree created.',
     errorTitle: 'The worktree was not created',
     onSuccess: () => { setName(''); setRef(''); }
   });
   const remove = useBffMutation<string, unknown>({
-    mutationFn: (tree) => apiClient.request(`${base}/worktrees/${encodeURIComponent(tree)}`, { method: 'DELETE', body: {} }),
+    mutationFn: (tree) => apiClient.request(`${base}/worktrees/${encodeURIComponent(tree)}`, { method: 'DELETE', body: inRepository({}, repository) }),
     invalidate: reads,
     successToast: 'Worktree removed.'
   });
@@ -175,7 +188,7 @@ function Worktrees({ workspaceId, query, reads }: { workspaceId: string; query: 
   );
 }
 
-function AdvancedGit({ workspaceId, reads }: { workspaceId: string; reads: QueryKey[] }) {
+function AdvancedGit({ workspaceId, repository, reads }: { workspaceId: string; repository: string; reads: QueryKey[] }) {
   const base = bffPath('workspaces', workspaceId);
   const [action, setAction] = useState<GitAction>('fetch');
   const [argument, setArgument] = useState('');
@@ -183,7 +196,7 @@ function AdvancedGit({ workspaceId, reads }: { workspaceId: string; reads: Query
   const [output, setOutput] = useState<{ action: GitAction; text: string }>();
   const selected = GIT_ACTIONS.find((entry) => entry.id === action) ?? GIT_ACTIONS[0];
   const run = useBffMutation<{ action: GitAction; argument: string }, BffEnvelope<{ output?: string }>>({
-    mutationFn: (input) => apiClient.request(`${base}/git/${input.action}`, { method: 'POST', body: gitActionBody(input.action, input.argument) }),
+    mutationFn: (input) => apiClient.request(`${base}/git/${input.action}`, { method: 'POST', body: inRepository(gitActionBody(input.action, input.argument), repository) }),
     invalidate: reads,
     successToast: (_result, input) => `Git ${input.action} completed.`,
     onSuccess: (result, input) => setOutput({ action: input.action, text: result.data?.output ?? '' })

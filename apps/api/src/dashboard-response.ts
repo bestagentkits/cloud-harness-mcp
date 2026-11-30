@@ -65,6 +65,22 @@ function cleanWorkspace(value: unknown): Record<string, unknown> {
   return clean;
 }
 
+/**
+ * The lifetime the runner granted a `workspace_open`, so the launch can say when a requested lifetime
+ * was capped at the instance ceiling. Only the requested and granted seconds and the capped flag pass;
+ * a block without a finite granted value and a boolean flag is dropped.
+ */
+function openedLifetimeProjection(value: unknown): Record<string, unknown> | undefined {
+  const lifetime = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const seconds = (entry: unknown) => typeof entry === 'number' && Number.isFinite(entry) && entry >= 0;
+  if (!seconds(lifetime.grantedSeconds) || typeof lifetime.capped !== 'boolean') return undefined;
+  return {
+    ...(seconds(lifetime.requestedSeconds) ? { requestedSeconds: lifetime.requestedSeconds } : {}),
+    grantedSeconds: lifetime.grantedSeconds,
+    capped: lifetime.capped
+  };
+}
+
 const repositoryKeys = ['repositoryId', 'alias', 'repositoryUrl', 'ref', 'access', 'primary', 'path'] as const;
 /** The runner bounds a workspace to its configured repository limit; the projection never forwards more. */
 const MAX_PROJECTED_REPOSITORIES = 20;
@@ -512,7 +528,11 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
     const workspaces = Array.isArray(data.workspaces) ? data.workspaces.map(cleanWorkspace) : [];
     return { workspaces };
   }
-  if (operation === 'workspace_open' || operation === 'workspace_status' || operation === 'workspace_detail' || operation === 'workspace_close' || operation === 'workspace_lease_renew' || operation === 'workspace_recover') return cleanWorkspace(data);
+  if (operation === 'workspace_open') {
+    const lifetime = openedLifetimeProjection(data.lifetime);
+    return { ...cleanWorkspace(data), ...(lifetime ? { lifetime } : {}) };
+  }
+  if (operation === 'workspace_status' || operation === 'workspace_detail' || operation === 'workspace_close' || operation === 'workspace_lease_renew' || operation === 'workspace_recover') return cleanWorkspace(data);
   if (operation === 'workspace_context') return workspaceContextProjection(data);
   if (operation === 'workspace_finalize') return workspaceFinalizeProjection(data);
   if (operation === 'workspace_repos_list' || operation === 'workspace_repo_status') {
