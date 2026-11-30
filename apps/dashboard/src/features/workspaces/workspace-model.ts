@@ -17,6 +17,8 @@ export type Workspace = {
   leaseCapped?: boolean;
   leaseState?: string;
   availableActions?: string[];
+  /** The checkouts of a multi-repository workspace (`repositoryKeys`); absent for a single repository. */
+  repositories?: Array<Record<string, unknown>>;
   error?: string;
 };
 

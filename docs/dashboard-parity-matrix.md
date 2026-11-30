@@ -685,7 +685,7 @@ tests; nothing is removed without a replacement.
 | `dashboard-traces-ui` | P4c | Query and formatting helpers can stay unit tests |
 | `dashboard-automations-ui` | P4c | Rule input parsing can stay a unit test |
 | `dashboard-policies-ui` | P4c | Form-to-document mapping can stay a unit test |
-| `dashboard-multi-repository` | P4c | Its BFF part stays (a) |
+| `dashboard-multi-repository` | P4c | Its BFF part stays (a); the browser behaviour is covered by `e2e/workspace-multi-repository.spec.ts` |
 | `dashboard-skill-run-approval` | P4c | |
 
 Fake-DOM harnesses: `apps/api/test/dashboard-test-dom.ts` (used by several
@@ -920,10 +920,10 @@ for all of them.
 | Traces | route `/dashboard/traces[/:trc_id]`, the agent detail Traces panel, section 4.14 trace rows, T16 | open | [#555](https://github.com/bestagentkits/cloud-harness-mcp/issues/555) |
 | Automations | route `/dashboard/automations[/…]`, section 4.14 automation rows, section 8 signing secret row | open | [#556](https://github.com/bestagentkits/cloud-harness-mcp/issues/556) |
 | Agent policies | routes `/dashboard/settings/agent-policies`, `/dashboard/projects/:prj_id/agent-policies`, section 4.14 policy rows | open | [#558](https://github.com/bestagentkits/cloud-harness-mcp/issues/558) |
-| Repository scope | cockpit `?repository=`, section 4.14 repository rows | open | [#559](https://github.com/bestagentkits/cloud-harness-mcp/issues/559) |
+| Repository scope | cockpit `?repository=` on Files, Git and Terminal, the Summary repository explorer, finalize `repositoryId`, section 4.14 repository rows; `repository-scope.test.ts`, `e2e/workspace-multi-repository.spec.ts` | done | [#559](https://github.com/bestagentkits/cloud-harness-mcp/issues/559) |
 | Skill run privilege grant | cockpit Automation, section 4.14 skill run row | open | [#565](https://github.com/bestagentkits/cloud-harness-mcp/issues/565) |
 | Files editor partial read | cockpit Files: `files_read` returns a 64 KiB window but hashes the whole file, so the editor stays read-only unless `eof` (#525); `files-tab.test.tsx` | done | [#550](https://github.com/bestagentkits/cloud-harness-mcp/issues/550) |
-| Cockpit and Models fixes made on `dev` | Done: Models wizard retained operations, skill `contentSha256`, failed skill run result (#515), manual run of an inactive hook (`automation-tab.test.tsx`, `models-wizard-state.test.ts`). Open: finalize `repositoryId` (`workspace-cockpit.tsx` sends none; needs the repository scope from #559) and the hook badge that reads "Active" when the runner omits `active` | partial | [#575](https://github.com/bestagentkits/cloud-harness-mcp/issues/575) |
+| Cockpit and Models fixes made on `dev` | Done: Models wizard retained operations, skill `contentSha256`, failed skill run result (#515), manual run of an inactive hook (`automation-tab.test.tsx`, `models-wizard-state.test.ts`). Finalize `repositoryId` landed with the repository scope (#559). Open: the hook badge that reads "Active" when the runner omits `active` | partial | [#575](https://github.com/bestagentkits/cloud-harness-mcp/issues/575) |
 | Policy-held agent action approvals | Approvals "Agent actions": decide with `expectedDigest`, gate and advisor reasons, diff, held verify command shown token by token, approvals badge count (`dashboard-action-approvals.js`); React Approvals reads only privilege grants and package plans | open | [#700](https://github.com/bestagentkits/cloud-harness-mcp/issues/700) |
 | Persistent terminal dock and hub | Workspace terminal dock on every page with its header toggle and the Ctrl+Shift+backtick shortcut (#426); React has the Terminals page and cockpit tab only | open | [#701](https://github.com/bestagentkits/cloud-harness-mcp/issues/701) |
 | TypeSafe key writes | Settings save, rotate (`expectedGeneration`) and remove of the TypeSafe integration credential, ported to React with the same bodies, generation fences, 409 reload and confirm-before-remove (`typesafe-section.tsx`) | done | [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) |
