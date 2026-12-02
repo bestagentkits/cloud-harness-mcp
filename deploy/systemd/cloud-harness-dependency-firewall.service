@@ -1,0 +1,21 @@
+[Unit]
+Description=Cloud Harness dependency-access host firewall
+Documentation=file:///opt/cloud-harness-mcp/repo/docs/troubleshooting.md
+# iptables rules do not survive a reboot. Re-provision the managed chains and
+# jumps after Docker (and Tailscale, which prepends its own INPUT rule) and
+# before the runner can accept a dependency-access open.
+Requires=docker.service
+After=docker.service network-online.target tailscaled.service
+Wants=network-online.target
+Before=cloud-harness-mcp.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Optional DEPENDENCY_* overrides shared with the runner.
+EnvironmentFile=-/etc/cloud-harness-mcp/runtime.env
+ExecStart=/usr/local/sbin/cloud-harness-dependency-firewall
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

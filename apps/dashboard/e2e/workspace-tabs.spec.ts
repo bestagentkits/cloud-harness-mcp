@@ -64,6 +64,46 @@ test('files: delete confirms and is fenced by the version the operator opened', 
   await expect(page).toHaveURL(/path=\./);
 });
 
+// A partial read's digest covers the whole file and a binary read's content is a lossy
+// preview, so saving either would truncate or corrupt the file: both open read-only.
+const UNSAVABLE_READS = [
+  {
+    kind: 'partial',
+    file: { path: 'src/main.ts', content: 'export const answer', sha256: SHA, bytesReturned: 19, totalBytes: 4096, eof: false, binary: false },
+    label: 'File content (read-only, partial)',
+    title: 'Only part of this file is loaded',
+    notice: 'Saving the whole file is turned off so the rest of it is not lost.'
+  },
+  {
+    kind: 'binary',
+    file: { path: 'src/main.ts', content: '\uFFFDPNG\uFFFD', sha256: SHA, bytesReturned: 5, totalBytes: 5, eof: true, binary: true },
+    label: 'File content (read-only, binary)',
+    title: 'This file is not editable text',
+    notice: 'Saving it is turned off so the file is not corrupted.'
+  }
+] as const;
+
+for (const { kind, file, label, title, notice } of UNSAVABLE_READS) {
+  test(`files: a ${kind} read opens read-only with its notice and never writes`, async ({ page }) => {
+    const writes = await stubBff(page, { reads: { ...READS, [`${base}/files/content`]: answer(200, { data: file }) } });
+    await page.goto(`/dashboard${base}/files?file=src%2Fmain.ts`);
+    await expectPage(page, 'workspace');
+    const editor = page.getByLabel(label);
+    await expect(editor).toHaveValue(file.content);
+    await expect(editor).not.toBeEditable();
+    await expect(page.getByText(title, { exact: true })).toBeVisible();
+    await expect(page.getByText(notice)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save file' })).toHaveCount(0);
+
+    // Typing into the read-only editor changes nothing and sends nothing.
+    await editor.press('End');
+    await page.keyboard.type(' edited');
+    await expect(editor).toHaveValue(file.content);
+    expect(writes.filter((entry) => entry.method === 'PUT')).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+}
+
 test('git: status, the staged diff as a URL param, and advanced operations in contract shape', async ({ page }) => {
   const writes = await stubBff(page, { reads: READS, writes: { [`POST ${base}/git/fetch`]: answer(200, { data: { output: 'From origin' } }) } });
   await page.goto(`/dashboard${base}/git`);

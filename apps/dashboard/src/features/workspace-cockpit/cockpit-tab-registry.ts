@@ -2,6 +2,7 @@ import { type ComponentType, lazy, type LazyExoticComponent } from 'react';
 import type { WorkspaceTab } from '@/app/page-registry';
 import type { Workspace } from '@/features/workspaces/workspace-model';
 import { exact, flag, matching, text } from '@/lib/search-params';
+import { REPOSITORY_SELECTOR_PATTERN } from './repository-scope';
 import { RUNTIME_ID_PATTERN } from './runtime-model';
 
 type RawSearch = Record<string, unknown>;
@@ -11,11 +12,16 @@ type RawSearch = Record<string, unknown>;
  * raw value never survives the router's merge. A new tab with deep-link params adds one line
  * here and passes it to its entry below; the `$tab` route and `CockpitSearch` follow.
  */
+/** `repository`: the checkout of a multi-repository workspace that Terminal, Files and Git act on. */
+const repository = (raw: RawSearch) => matching(raw, 'repository', REPOSITORY_SELECTOR_PATTERN);
+
 const TAB_SEARCH = {
-  /** Files: `path` (directory) and `file` (open file). */
-  files: (raw: RawSearch) => exact({ path: text(raw, 'path', 1_024), file: text(raw, 'file', 1_024) }),
-  /** Git: `staged` (show the staged diff). */
-  git: (raw: RawSearch) => exact({ staged: flag(raw, 'staged') }),
+  /** Files: `path` (directory), `file` (open file) and `repository`. */
+  files: (raw: RawSearch) => exact({ path: text(raw, 'path', 1_024), file: text(raw, 'file', 1_024), repository: repository(raw) }),
+  /** Git: `staged` (show the staged diff) and `repository`. */
+  git: (raw: RawSearch) => exact({ staged: flag(raw, 'staged'), repository: repository(raw) }),
+  /** Terminal: `repository` (where a new shell starts). */
+  terminal: (raw: RawSearch) => exact({ repository: repository(raw) }),
   /** Runtime: `task` (the task whose output is open). */
   runtime: (raw: RawSearch) => exact({ task: matching(raw, 'task', RUNTIME_ID_PATTERN) })
 } satisfies Partial<Record<WorkspaceTab, (raw: RawSearch) => Record<string, unknown>>>;
@@ -65,7 +71,7 @@ export const COCKPIT_TABS: Record<WorkspaceTab, CockpitTabEntry> = {
   summary: tab('summary', 'Summary', false, () => import('./tabs/summary-tab')),
   agents: tab('agents', 'Agents', false, () => import('./tabs/agents-tab')),
   runtime: tab('runtime', 'Runtime', true, () => import('./tabs/runtime-tab'), TAB_SEARCH.runtime),
-  terminal: tab('terminal', 'Terminal', true, () => import('./tabs/terminal-tab')),
+  terminal: tab('terminal', 'Terminal', true, () => import('./tabs/terminal-tab'), TAB_SEARCH.terminal),
   files: tab('files', 'Files', true, () => import('./tabs/files-tab'), TAB_SEARCH.files),
   git: tab('git', 'Git', true, () => import('./tabs/git-tab'), TAB_SEARCH.git),
   automation: tab('automation', 'Automation', true, () => import('./tabs/automation-tab')),

@@ -1,3 +1,31 @@
+# [2.7.0-beta.3](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.2...v2.7.0-beta.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deploy:** restore the dependency-access firewall after a host reboot ([#721](https://github.com/bestagentkits/cloud-harness-mcp/issues/721)) ([fd07a85](https://github.com/bestagentkits/cloud-harness-mcp/commit/fd07a8540267c7242a2490b68c559f965de790a6)), closes [#600](https://github.com/bestagentkits/cloud-harness-mcp/issues/600)
+
+# [2.7.0-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.1...v2.7.0-beta.2) (2026-12-02)
+
+
+### Features
+
+* **dashboard:** port policy-held agent action approvals to React ([#720](https://github.com/bestagentkits/cloud-harness-mcp/issues/720)) ([5974f30](https://github.com/bestagentkits/cloud-harness-mcp/commit/5974f3057748d8db281d1c31932f45d607a87909)), closes [#700](https://github.com/bestagentkits/cloud-harness-mcp/issues/700) [#714](https://github.com/bestagentkits/cloud-harness-mcp/issues/714) [#719](https://github.com/bestagentkits/cloud-harness-mcp/issues/719)
+
+# [2.7.0-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.6.0...v2.7.0-beta.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **dashboard:** escape the hyphen in the React profile id input pattern ([#707](https://github.com/bestagentkits/cloud-harness-mcp/issues/707)) ([f5a8db3](https://github.com/bestagentkits/cloud-harness-mcp/commit/f5a8db3a7dc8f857719b5db9a408dbab8ad05561)), closes [#705](https://github.com/bestagentkits/cloud-harness-mcp/issues/705)
+
+
+### Features
+
+* **dashboard:** repository scope for multi-repository workspaces in the React cockpit ([#718](https://github.com/bestagentkits/cloud-harness-mcp/issues/718)) ([bfece2e](https://github.com/bestagentkits/cloud-harness-mcp/commit/bfece2e012e2a61b0a7979a30302268f83d3ce11))
+* **dashboard:** request a workspace lifetime in the open-workspace wizard ([#708](https://github.com/bestagentkits/cloud-harness-mcp/issues/708)) ([b178fb1](https://github.com/bestagentkits/cloud-harness-mcp/commit/b178fb13e4e50b63b312b37e4df0e92ba8ee0539)), closes [#704](https://github.com/bestagentkits/cloud-harness-mcp/issues/704)
+* **dashboard:** save, rotate and remove the TypeSafe key in React Settings ([#713](https://github.com/bestagentkits/cloud-harness-mcp/issues/713)) ([1e54ab8](https://github.com/bestagentkits/cloud-harness-mcp/commit/1e54ab8482e8f0922ce775fd58682c2d72de0afe)), closes [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703)
+
 # [2.6.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.5.0...v2.6.0) (2026-11-30)
 
 

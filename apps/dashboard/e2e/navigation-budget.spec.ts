@@ -19,7 +19,7 @@ const SHELL_READS = new Set(['/session', '/profile', '/preferences']);
  */
 const LEGACY_READS: Record<'overview' | 'workspaces' | 'agents' | 'agent' | 'activity' | 'skills', readonly string[]> = {
   // `loadOverview` plus `refreshApprovalsBadge`.
-  overview: ['/server', '/overview', '/metrics', '/reliability', '/privilege-grants', '/package-plans'],
+  overview: ['/server', '/overview', '/metrics', '/reliability', '/privilege-grants', '/package-plans', '/agent-approvals'],
   // `loadIndex`.
   workspaces: ['/workspaces'],
   // `loadAgents`.
@@ -27,7 +27,7 @@ const LEGACY_READS: Record<'overview' | 'workspaces' | 'agents' | 'agent' | 'act
   // `loadAgents(agentId)`: the detail and its log tail.
   agent: [`/agents/${PARENT_ID}`, `/agents/${PARENT_ID}/logs`],
   // `loadActivity` plus `refreshApprovalsBadge`.
-  activity: ['/activity', '/privilege-grants', '/package-plans'],
+  activity: ['/activity', '/privilege-grants', '/package-plans', '/agent-approvals'],
   // `loadSkills`: the library rows.
   skills: ['/skills']
 };
@@ -65,6 +65,7 @@ const READS = {
   '/activity': answer(200, ACTIVITY),
   '/privilege-grants': answer(200, GRANTS),
   '/package-plans': answer(200, PLANS),
+  '/agent-approvals': answer(200, { data: { enabled: true, approvals: [] } }),
   '/skills': answer(200, skillsBody),
   '/skill-sets': answer(200, skillSets),
   '/toolkit-registry': answer(200, registry),

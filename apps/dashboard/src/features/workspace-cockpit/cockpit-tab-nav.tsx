@@ -1,9 +1,15 @@
 import { WORKSPACE_TABS, type WorkspaceTab } from '@/app/page-registry';
 import { NavLink } from '@/components/layouts/nav-link';
 import { COCKPIT_TABS } from './cockpit-tab-registry';
+import { REPOSITORY_SCOPED_TABS } from './repository-scope';
 
-/** Cockpit sections as links: each tab is its own URL (`/workspaces/:id/:tab`), so Back, reload and sharing work. */
-export function CockpitTabNav({ workspaceId, tab }: { workspaceId: string; tab: WorkspaceTab }) {
+const scoped = (tab: WorkspaceTab) => (REPOSITORY_SCOPED_TABS as readonly string[]).includes(tab);
+
+/**
+ * Cockpit sections as links: each tab is its own URL (`/workspaces/:id/:tab`), so Back, reload and
+ * sharing work. A selected repository rides along to the other repository-scoped tabs.
+ */
+export function CockpitTabNav({ workspaceId, tab, repository }: { workspaceId: string; tab: WorkspaceTab; repository?: string | undefined }) {
   return (
     <nav aria-label="Workspace sections" className="overflow-x-auto border-b">
       <ul className="flex gap-1">
@@ -13,6 +19,7 @@ export function CockpitTabNav({ workspaceId, tab }: { workspaceId: string; tab: 
             <li key={value}>
               <NavLink
                 to={value === 'summary' ? `/workspaces/${workspaceId}` : `/workspaces/${workspaceId}/${value}`}
+                search={repository && scoped(value) ? { repository } : undefined}
                 current={value === tab}
                 data-tab={value}
                 onPointerEnter={() => { void entry.load(); }}

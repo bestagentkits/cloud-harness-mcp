@@ -80,6 +80,27 @@ self-hosted Geist fonts under `font-src 'self'`, and browser storage for
 non-secret preferences and UI restore are allowed there. The legacy shell in
 `apps/api/dashboard/` keeps its own rules and contract tests until cutover.
 
+React (`apps/dashboard/`) is the only Dashboard that gets new work; the Classic
+shell is a frozen rollback fallback, not a second product (ADR 0005,
+"React-first freeze"; epic #551):
+
+- Build every new Dashboard page, action or flow in React. Change Classic only
+  to fix a critical security or data-integrity regression while the rollback
+  window lasts, and never add a Classic page, module, route or action.
+- A backend change with an operator-facing effect ships its React UI, tests and
+  docs in the same PR, or names a tracked deferral issue with the reason in the
+  PR and the [parity matrix](docs/dashboard-parity-matrix.md). MCP-only
+  operations and anything that would reveal a secret get no artificial UI.
+- `apps/dashboard/src/app/classic-parity.test.ts` fails when a Classic path, a
+  legacy redirect target or a server-produced Dashboard link listed in its
+  curated `SERVER_DEEP_LINKS` has no React route
+  and no open port issue in matrix section 12.5, and when a ported path stays
+  listed as Classic-only. Port a page by removing its entry there in the same
+  PR.
+- Do not change the default shell or delete Classic outside
+  [#576](https://github.com/bestagentkits/cloud-harness-mcp/issues/576) and its
+  release gates in ADR 0005.
+
 Every security rule still applies to both shells: no `unsafe-inline`, no
 `unsafe-eval`, no CDN or remote assets, no secret, API key, OAuth token,
 terminal output or owner ID in browser storage or persisted caches, the BFF
@@ -87,10 +108,9 @@ session cookie and CSRF header on every mutation, Host/Origin checks, and
 redacted principal-scoped projections. A UI affordance never grants a
 capability. Replace a markup-coupled test with a behavioural test when its
 page moves; never delete coverage. Track page ownership in the
-[parity matrix](docs/dashboard-parity-matrix.md). Until the legacy shell is
-removed, a page or BFF route added to it also gets a matrix row and a React
-port issue in the same PR; `apps/api/test/dashboard-pages.test.ts` fails when a
-legacy page has no row.
+[parity matrix](docs/dashboard-parity-matrix.md);
+`apps/api/test/dashboard-pages.test.ts` fails when a legacy page has no section
+2 row or a Classic file has no owner row.
 
 ## Deploy failure lessons
 

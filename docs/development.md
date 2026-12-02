@@ -43,6 +43,15 @@ npm run dev -w @cloud-harness/dashboard
 npm run test -w @cloud-harness/dashboard
 ```
 
+React is the only Dashboard that takes new work; the Classic shell in
+`apps/api/dashboard/` is frozen except for critical security or data-integrity
+fixes ([ADR 0005](adr/0005-dashboard-react-rewrite.md#react-first-freeze-2026-11-30)).
+When you port a Classic page, remove its entry from `CLASSIC_ONLY_ROUTES` in
+[`src/app/classic-parity.test.ts`](../apps/dashboard/src/app/classic-parity.test.ts)
+and mark its row in [the parity matrix](dashboard-parity-matrix.md) in the same
+PR. The test checks only the curated `SERVER_DEEP_LINKS` list, so when the
+server starts producing a new Dashboard link, add it there in the same PR.
+
 The Vite dev server proxies `/dashboard/api` to `DASHBOARD_DEV_API_ORIGIN`. The
 Playwright suites in [`apps/dashboard/e2e/`](../apps/dashboard/e2e/) build the
 API and dashboard, serve them through the real Express app with an offline
@@ -85,7 +94,11 @@ docker run --rm --ipc=host -v "$PWD:/work" -w /work mcr.microsoft.com/playwright
 ```
 
 Review the changed images under `apps/dashboard/e2e/visual.spec.ts-snapshots/`
-before committing them.
+before committing them. A change to a page usually moves its baselines at every
+width and theme, even ones still within the diff tolerance. Commit all of that
+page's regenerated images, not only the ones that failed. The spec serves the
+shell with a fixed server version, so the sidebar version label no longer moves
+baselines on a release bump.
 
 A few runner tests exercise mechanisms the production runner and executor only
 have on Linux, and skip themselves elsewhere: the workspace and repository skill
