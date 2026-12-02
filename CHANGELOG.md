@@ -1,3 +1,10 @@
+# [2.7.0-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.1...v2.7.0-beta.2) (2026-12-02)
+
+
+### Features
+
+* **dashboard:** port policy-held agent action approvals to React ([#720](https://github.com/bestagentkits/cloud-harness-mcp/issues/720)) ([5974f30](https://github.com/bestagentkits/cloud-harness-mcp/commit/5974f3057748d8db281d1c31932f45d607a87909)), closes [#700](https://github.com/bestagentkits/cloud-harness-mcp/issues/700) [#714](https://github.com/bestagentkits/cloud-harness-mcp/issues/714) [#719](https://github.com/bestagentkits/cloud-harness-mcp/issues/719)
+
 # [2.7.0-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.6.0...v2.7.0-beta.1) (2026-11-30)
 
 

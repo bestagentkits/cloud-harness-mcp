@@ -94,7 +94,11 @@ docker run --rm --ipc=host -v "$PWD:/work" -w /work mcr.microsoft.com/playwright
 ```
 
 Review the changed images under `apps/dashboard/e2e/visual.spec.ts-snapshots/`
-before committing them.
+before committing them. A change to a page usually moves its baselines at every
+width and theme, even ones still within the diff tolerance. Commit all of that
+page's regenerated images, not only the ones that failed. The spec serves the
+shell with a fixed server version, so the sidebar version label no longer moves
+baselines on a release bump.
 
 A few runner tests exercise mechanisms the production runner and executor only
 have on Linux, and skip themselves elsewhere: the workspace and repository skill
