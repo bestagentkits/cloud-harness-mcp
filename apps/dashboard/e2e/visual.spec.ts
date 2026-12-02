@@ -106,7 +106,9 @@ for (const { name, path } of PAGES) {
           const response = await route.fetch();
           const shell = await response.text();
           expect(shell).toMatch(VERSION_META);
-          await route.fulfill({ response, body: shell.replace(VERSION_META, `$1${VISUAL_VERSION}$2`) });
+          // The body length changes with the version, so let Playwright set Content-Length.
+          const headers = Object.fromEntries(Object.entries(response.headers()).filter(([name]) => name !== 'content-length'));
+          await route.fulfill({ response, headers, body: shell.replace(VERSION_META, `$1${VISUAL_VERSION}$2`) });
         });
         await page.goto(path);
         await expect(page.getByTestId('page-frame')).toBeVisible();
