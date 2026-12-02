@@ -490,3 +490,76 @@ abandon_prebuild ${code}
     expect(result.trace).toEqual(expectedTrace);
   });
 });
+
+function runFirewallInstall(options: { hasUnit: boolean; failOn?: string; masked?: boolean }) {
+  const directory = mkdtempSync(join(tmpdir(), 'cloud-harness-firewall-'));
+  const trace = join(directory, 'trace');
+  const script = `
+set -euo pipefail
+cd "$1"; trace_path="$2"
+mkdir -p deploy/scripts; touch deploy/scripts/setup-dependency-firewall.sh
+${options.hasUnit ? 'mkdir -p deploy/systemd; touch deploy/systemd/cloud-harness-dependency-firewall.service' : ''}
+install() { echo "install:\${@: -1}" >> "$trace_path"; }
+systemctl() {
+  echo "systemctl:$*" >> "$trace_path"
+  if [[ $1 == is-enabled ]]; then echo ${options.masked ? 'masked' : 'enabled'}; return 0; fi
+  [[ $1 != "${options.failOn ?? 'none'}" ]]
+}
+${extractFunction('install_dependency_firewall')}
+install_dependency_firewall
+echo finished >> "$trace_path"
+`;
+  const result = spawnSync('bash', ['-c', script, 'bash', directory, trace], { encoding: 'utf8' });
+  return { ...result, trace: existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [] };
+}
+
+describe.skipIf(process.platform === 'win32')('dependency-access firewall across reboots', () => {
+  it('installs, enables and re-applies the boot unit on every deploy', () => {
+    const result = runFirewallInstall({ hasUnit: true });
+    expect(result.status).toBe(0);
+    expect(result.trace).toEqual([
+      'systemctl:is-enabled cloud-harness-dependency-firewall.service',
+      'install:/usr/local/sbin/cloud-harness-dependency-firewall',
+      'install:/etc/systemd/system/cloud-harness-dependency-firewall.service',
+      'systemctl:daemon-reload',
+      'systemctl:enable cloud-harness-dependency-firewall.service',
+      'systemctl:restart cloud-harness-dependency-firewall.service',
+      'finished'
+    ]);
+  });
+
+  it.each(['restart', 'enable', 'daemon-reload'])('warns without failing the deploy when %s fails', (failOn) => {
+    const result = runFirewallInstall({ hasUnit: true, failOn });
+    expect(result.status).toBe(0);
+    expect(result.trace.at(-1)).toBe('finished');
+    expect(result.stderr).toContain('DEPENDENCY_EGRESS_UNAVAILABLE');
+    expect(result.stderr).toContain('journalctl -u cloud-harness-dependency-firewall.service');
+  });
+
+  it('leaves a masked unit and the host firewall alone', () => {
+    const result = runFirewallInstall({ hasUnit: true, masked: true });
+    expect(result.status).toBe(0);
+    expect(result.trace).toEqual(['systemctl:is-enabled cloud-harness-dependency-firewall.service', 'finished']);
+    expect(result.stderr).toContain('masked');
+  });
+
+  it('does nothing for a release that predates the unit', () => {
+    const result = runFirewallInstall({ hasUnit: false });
+    expect(result.status).toBe(0);
+    expect(result.trace).toEqual(['finished']);
+  });
+
+  it('provisions the firewall before the release starts, and the unit orders itself the same way at boot', () => {
+    const source = readFileSync(deployScript, 'utf8');
+    const call = source.indexOf('\ninstall_dependency_firewall\n');
+    expect(call).toBeGreaterThan(0);
+    expect(call).toBeLessThan(source.indexOf('\nsystemctl enable --now cloud-harness-mcp.service\n'));
+    const unit = readFileSync(join(process.cwd(), 'deploy/systemd/cloud-harness-dependency-firewall.service'), 'utf8');
+    expect(unit).toMatch(/^Before=cloud-harness-mcp\.service$/m);
+    expect(unit).toMatch(/^Requires=docker\.service$/m);
+    expect(unit).toMatch(/^After=.*\bdocker\.service\b.*\btailscaled\.service\b/m);
+    expect(unit).toMatch(/^RemainAfterExit=yes$/m);
+    expect(unit).toMatch(/^ExecStart=\/usr\/local\/sbin\/cloud-harness-dependency-firewall$/m);
+    expect(unit).toMatch(/^WantedBy=multi-user\.target$/m);
+  });
+});
