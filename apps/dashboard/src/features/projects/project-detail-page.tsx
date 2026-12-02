@@ -133,6 +133,7 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
             id="project-summary"
             actions={(
               <>
+                <Button asChild size="sm" variant="outline"><Link to="/projects/$projectId/agent-policies" params={{ projectId }}>Agent policies</Link></Button>
                 <Button size="sm" variant="outline" onClick={() => openName({ kind: 'rename-project' })}>Rename project</Button>
                 <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" onClick={() => openConfirm({ kind: 'delete-project' })}>Delete project</Button>
               </>

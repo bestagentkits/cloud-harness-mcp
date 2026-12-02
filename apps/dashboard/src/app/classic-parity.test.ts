@@ -28,9 +28,7 @@ const CLASSIC_ONLY_ROUTES: Readonly<Record<string, number>> = {
   '/automations/connections': 556,
   '/automations/deliveries': 556,
   '/automations/metrics': 556,
-  '/automations/runs/:workflowId': 556,
-  '/settings/agent-policies': 558,
-  '/projects/:projectId/agent-policies': 558
+  '/automations/runs/:workflowId': 556
 };
 
 /**
@@ -149,7 +147,7 @@ describe('React-first route parity with the frozen classic shell', () => {
     expect(reactServes('/workspaces/:workspaceId/not-a-tab')).toBe(false);
     expect(reactServes('/not-a-page')).toBe(false);
     // `/settings` matches as a prefix only: React shows its not-found page there.
-    expect(reactServes('/settings/agent-policies')).toBe(false);
+    expect(reactServes('/settings/not-a-page')).toBe(false);
     expect(Object.keys(SAMPLE_PARAMS).filter((name) => name in RESOURCE_ID_PATTERNS).every((name) =>
       RESOURCE_ID_PATTERNS[name as keyof typeof RESOURCE_ID_PATTERNS].test(SAMPLE_PARAMS[name] ?? ''))).toBe(true);
   });

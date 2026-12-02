@@ -13,7 +13,7 @@ type LegacyPage = { id: string; label: string; group: string; title: string; nav
 // until cutover; a variable specifier keeps TypeScript from resolving the browser module.
 const legacyUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '../../../api/dashboard/dashboard-pages.js')).href;
 const legacy = await import(/* @vite-ignore */ legacyUrl) as { DASHBOARD_PAGES: LegacyPage[] };
-const CLASSIC_ONLY_PAGES = new Set(['inbox', 'traces', 'automations', 'agent-policies']);
+const CLASSIC_ONLY_PAGES = new Set(['inbox', 'traces', 'automations']);
 
 describe('page registry', () => {
   it('lists every page id exactly once', () => {
