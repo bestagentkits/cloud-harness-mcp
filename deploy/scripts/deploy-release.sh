@@ -113,6 +113,24 @@ install_deploy_tooling() {
   printf '%s\n' "$release_sha" > "$tooling_release_file"
 }
 
+# The managed dependency-access firewall lives only in the kernel, so a reboot
+# drops it. A boot-ordered unit re-provisions it before the release starts, and
+# every deploy re-applies it (the setup script is idempotent). A failure only
+# warns: attestation keeps dependency-access opens failing closed until it
+# succeeds, and network-none workspaces and the control plane are unaffected.
+install_dependency_firewall() {
+  if [[ ! -f deploy/systemd/cloud-harness-dependency-firewall.service || ! -f deploy/scripts/setup-dependency-firewall.sh ]]; then
+    return 0
+  fi
+  install -m 0755 deploy/scripts/setup-dependency-firewall.sh /usr/local/sbin/cloud-harness-dependency-firewall
+  install -m 0644 deploy/systemd/cloud-harness-dependency-firewall.service /etc/systemd/system/cloud-harness-dependency-firewall.service
+  systemctl daemon-reload
+  systemctl enable cloud-harness-dependency-firewall.service
+  if ! systemctl restart cloud-harness-dependency-firewall.service; then
+    echo "warning: the dependency-access host firewall could not be provisioned; dependency-access opens fail closed with DEPENDENCY_EGRESS_UNAVAILABLE until it is. Inspect: journalctl -u cloud-harness-dependency-firewall.service" >&2
+  fi
+}
+
 if [[ $release_sha == --recover ]]; then
   recover_interrupted_deploy
   exit 0
@@ -237,6 +255,7 @@ if [[ -f deploy/scripts/release-runtime.sh ]]; then
   source deploy/scripts/release-runtime.sh
 fi
 compose --profile images build executor-image agent-image network-guard-image api runner model-gateway
+install_dependency_firewall
 systemctl enable --now cloud-harness-mcp.service
 wait_ready
 verify_running_images

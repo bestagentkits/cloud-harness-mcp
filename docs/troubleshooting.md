@@ -276,7 +276,11 @@ a lost response; do not create a second key until the first result is resolved.
   setting, so it returns a host with the egress default to `dependency-access`.
   The provisioning script is safe to re-run on every redeploy: it keeps one
   copy of each managed jump at rule 1 and leaves foreign chains such as
-  `ts-input` in place below it. To roll the egress profile back, make
+  `ts-input` in place below it.
+  The rules do not survive a reboot; `cloud-harness-dependency-firewall.service`
+  (installed and enabled by every deploy) re-runs the script at boot before the
+  release starts. A reason saying a managed jump `is missing` means it did not
+  run on this boot: read `journalctl -u cloud-harness-dependency-firewall.service`. To roll the egress profile back, make
   `network-none` the instance default first; then removing the managed jumps
   and `CHM-*-v1` chains only quarantines the remaining `dependency-access`
   workspaces instead of exposing the host, because attestation fails closed.

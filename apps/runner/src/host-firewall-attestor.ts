@@ -94,6 +94,9 @@ export class HostFirewallAttestor {
     }
     const firstInput = inputRules[0]!.replace(/\s+/g, ' ').trim();
     const inputPrefix = `-A INPUT -i ${this.bridgeInterface} -j `;
+    if (!hasRuleWithPrefix(inputRules, inputPrefix)) {
+      return { ok: false, reason: `managed INPUT jump for '${this.bridgeInterface}' is missing; the host firewall is not provisioned (run deploy/scripts/setup-dependency-firewall.sh)` };
+    }
     if (!firstInput.startsWith(inputPrefix)) {
       return { ok: false, reason: `managed INPUT jump for '${this.bridgeInterface}' must be the first INPUT rule, found '${firstInput}'` };
     }
@@ -130,6 +133,9 @@ export class HostFirewallAttestor {
     }
     const firstEgress = dockerUserRules[0]!.replace(/\s+/g, ' ').trim();
     const egressPrefix = `-A DOCKER-USER -i ${this.bridgeInterface} -j `;
+    if (!hasRuleWithPrefix(dockerUserRules, egressPrefix)) {
+      return { ok: false, reason: `managed DOCKER-USER jump for '${this.bridgeInterface}' is missing; the host firewall is not provisioned (run deploy/scripts/setup-dependency-firewall.sh)` };
+    }
     if (!firstEgress.startsWith(egressPrefix)) {
       return { ok: false, reason: `managed DOCKER-USER jump for '${this.bridgeInterface}' must be the first DOCKER-USER rule, found '${firstEgress}'` };
     }
@@ -426,4 +432,8 @@ function filterSection(lines: string[]): string[] | undefined {
   if (start === -1) return undefined;
   const end = lines.indexOf('COMMIT', start);
   return lines.slice(start + 1, end === -1 ? undefined : end);
+}
+
+function hasRuleWithPrefix(rules: string[], prefix: string): boolean {
+  return rules.some((rule) => rule.replace(/\s+/g, ' ').trim().startsWith(prefix));
 }

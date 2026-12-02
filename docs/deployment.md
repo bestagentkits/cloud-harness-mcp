@@ -58,7 +58,9 @@ The generated `/etc/cloud-harness-mcp/runtime.env` pins
 `WORKSPACE_NETWORK_PROFILE=dependency-access`, so a fresh host opens workspaces
 with public DNS and TCP 80/443 egress for the GitHub API and the bundled `gh`
 CLI. Provision the host firewall with `deploy/scripts/setup-dependency-firewall.sh`
-before the first workspace open, or set that variable to `network-none` for an
+before the first workspace open (later deploys install the
+`cloud-harness-dependency-firewall.service` boot unit that re-applies it after
+every reboot), or set that variable to `network-none` for an
 air-gapped host; an unattested egress profile fails the open closed rather than
 downgrading it. An existing runtime file is never rewritten: an upgraded host
 keeps the value it already has and changes it from the dashboard Settings page or

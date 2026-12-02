@@ -330,6 +330,36 @@ COMMIT
       expect(res2.reason).toContain('must be the first DOCKER-USER rule');
     });
 
+    it('names a missing managed jump instead of blaming rule order', () => {
+      // After a reboot without re-provisioning: only foreign INPUT rules remain.
+      const noInputJump = `
+*filter
+-A FORWARD -j DOCKER-USER
+-A INPUT -j ts-input
+-A DOCKER-USER -i chm-egress0 -j CHM-EGRESS-v1
+-A CHM-EGRESS-v1 -j REJECT
+COMMIT
+      `;
+      const input = attestor.parseFirewallRules(noInputJump);
+      expect(input.ok).toBe(false);
+      expect(input.reason).toContain("managed INPUT jump for 'chm-egress0' is missing");
+      expect(input.reason).not.toContain('must be the first');
+      expect(attestor.planOrderingRepair(noInputJump)).toBeUndefined();
+
+      const noEgressJump = `
+*filter
+-A FORWARD -j DOCKER-USER
+-A INPUT -i chm-egress0 -j CHM-INPUT-v1
+-A CHM-INPUT-v1 -j REJECT
+-A DOCKER-USER -j RETURN
+COMMIT
+      `;
+      const egress = attestor.parseFirewallRules(noEgressJump);
+      expect(egress.ok).toBe(false);
+      expect(egress.reason).toContain("managed DOCKER-USER jump for 'chm-egress0' is missing");
+      expect(attestor.planOrderingRepair(noEgressJump)).toBeUndefined();
+    });
+
     it('rejects broad unconstrained NAT masquerade', () => {
       const broadNat = `
 *filter
