@@ -1,3 +1,10 @@
+# [2.7.0-beta.4](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.3...v2.7.0-beta.4) (2026-12-02)
+
+
+### Features
+
+* **dashboard:** port agent policies to React ([#716](https://github.com/bestagentkits/cloud-harness-mcp/issues/716)) ([610b3ef](https://github.com/bestagentkits/cloud-harness-mcp/commit/610b3ef748fdb351f57b0229eb3f79fba98f41f6))
+
 # [2.7.0-beta.3](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.2...v2.7.0-beta.3) (2026-12-02)
 
 
