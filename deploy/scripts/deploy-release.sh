@@ -115,19 +115,25 @@ install_deploy_tooling() {
 
 # The managed dependency-access firewall lives only in the kernel, so a reboot
 # drops it. A boot-ordered unit re-provisions it before the release starts, and
-# every deploy re-applies it (the setup script is idempotent). A failure only
-# warns: attestation keeps dependency-access opens failing closed until it
+# every deploy re-applies it (the setup script is idempotent). Any failure here
+# only warns: attestation keeps dependency-access opens failing closed until it
 # succeeds, and network-none workspaces and the control plane are unaffected.
+# An operator who masked the unit (to roll the egress profile back) is respected.
 install_dependency_firewall() {
-  if [[ ! -f deploy/systemd/cloud-harness-dependency-firewall.service || ! -f deploy/scripts/setup-dependency-firewall.sh ]]; then
+  local unit=cloud-harness-dependency-firewall.service
+  if [[ ! -f deploy/systemd/$unit || ! -f deploy/scripts/setup-dependency-firewall.sh ]]; then
     return 0
   fi
-  install -m 0755 deploy/scripts/setup-dependency-firewall.sh /usr/local/sbin/cloud-harness-dependency-firewall
-  install -m 0644 deploy/systemd/cloud-harness-dependency-firewall.service /etc/systemd/system/cloud-harness-dependency-firewall.service
-  systemctl daemon-reload
-  systemctl enable cloud-harness-dependency-firewall.service
-  if ! systemctl restart cloud-harness-dependency-firewall.service; then
-    echo "warning: the dependency-access host firewall could not be provisioned; dependency-access opens fail closed with DEPENDENCY_EGRESS_UNAVAILABLE until it is. Inspect: journalctl -u cloud-harness-dependency-firewall.service" >&2
+  if [[ $(systemctl is-enabled "$unit" 2>/dev/null || true) == masked ]]; then
+    echo "$unit is masked; leaving the dependency-access host firewall as it is" >&2
+    return 0
+  fi
+  if ! { install -m 0755 deploy/scripts/setup-dependency-firewall.sh /usr/local/sbin/cloud-harness-dependency-firewall &&
+    install -m 0644 "deploy/systemd/$unit" "/etc/systemd/system/$unit" &&
+    systemctl daemon-reload &&
+    systemctl enable "$unit" &&
+    systemctl restart "$unit"; }; then
+    echo "warning: the dependency-access host firewall could not be provisioned; dependency-access opens fail closed with DEPENDENCY_EGRESS_UNAVAILABLE until it is. Inspect: journalctl -u $unit" >&2
   fi
 }
 

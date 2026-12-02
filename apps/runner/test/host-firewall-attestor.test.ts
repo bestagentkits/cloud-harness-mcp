@@ -358,6 +358,12 @@ COMMIT
       expect(egress.ok).toBe(false);
       expect(egress.reason).toContain("managed DOCKER-USER jump for 'chm-egress0' is missing");
       expect(attestor.planOrderingRepair(noEgressJump)).toBeUndefined();
+
+      // Without Tailscale a rebooted host has empty INPUT and DOCKER-USER chains.
+      const emptyInput = attestor.parseFirewallRules('*filter\n-A FORWARD -j DOCKER-USER\nCOMMIT\n');
+      expect(emptyInput.reason).toContain("managed INPUT jump for 'chm-egress0' is missing");
+      const emptyEgress = attestor.parseFirewallRules('*filter\n-A FORWARD -j DOCKER-USER\n-A INPUT -i chm-egress0 -j CHM-INPUT-v1\n-A CHM-INPUT-v1 -j REJECT\nCOMMIT\n');
+      expect(emptyEgress.reason).toContain("managed DOCKER-USER jump for 'chm-egress0' is missing");
     });
 
     it('rejects broad unconstrained NAT masquerade', () => {

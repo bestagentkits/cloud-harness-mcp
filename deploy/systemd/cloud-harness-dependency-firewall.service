@@ -1,6 +1,6 @@
 [Unit]
 Description=Cloud Harness dependency-access host firewall
-Documentation=file:///opt/cloud-harness-mcp/repo/docs/operations.md
+Documentation=file:///opt/cloud-harness-mcp/repo/docs/troubleshooting.md
 # iptables rules do not survive a reboot. Re-provision the managed chains and
 # jumps after Docker (and Tailscale, which prepends its own INPUT rule) and
 # before the runner can accept a dependency-access open.
