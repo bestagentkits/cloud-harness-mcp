@@ -1,3 +1,10 @@
+# [2.7.0-beta.3](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.2...v2.7.0-beta.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deploy:** restore the dependency-access firewall after a host reboot ([#721](https://github.com/bestagentkits/cloud-harness-mcp/issues/721)) ([fd07a85](https://github.com/bestagentkits/cloud-harness-mcp/commit/fd07a8540267c7242a2490b68c559f965de790a6)), closes [#600](https://github.com/bestagentkits/cloud-harness-mcp/issues/600)
+
 # [2.7.0-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.1...v2.7.0-beta.2) (2026-12-02)
 
 
