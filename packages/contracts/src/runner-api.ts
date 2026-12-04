@@ -435,6 +435,23 @@ export const AgentUsageSchema = z.object({
   wallTimeMs: z.number().int().nonnegative()
 }).strict();
 
+/**
+ * What ended an agent, classified from its persisted terminal reason. A client branches on this
+ * instead of parsing the reason text. `UNCLASSIFIED` is honest: a reason the runner did not write
+ * itself and that names no structured refusal code cannot be classified at read time.
+ */
+export const AgentTerminalReasonCodeSchema = z.enum([
+  'TTL_EXPIRED',
+  'OUTPUT_BYTES_EXHAUSTED',
+  'USAGE_RECORDS_EXHAUSTED',
+  'SESSION_SIZE_EXCEEDED',
+  'GATEWAY_BUDGET_REFUSED',
+  'RUNTIME_EXITED',
+  'RUNNER_STOPPING',
+  'RUNNER_RESTART',
+  'UNCLASSIFIED'
+]);
+
 const instant = z.iso.datetime({ offset: true });
 
 /**
@@ -505,6 +522,7 @@ export const AgentLiveStatusDataSchema = z.object({
   // never does.
   lease: AgentLeaseAccountingSchema.nullable(),
   terminalReason: z.string().max(2_000).nullable(),
+  terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
   // Present only for agents spawned with session persistence on.
   session: AgentSessionStatusSchema.optional(),
@@ -605,6 +623,7 @@ export const AgentResultDataSchema = z.object({
   outcome: AgentOutcomeSchema.nullable(),
   nextAction: AgentNextActionSchema,
   terminalReason: z.string().max(2_000).nullable(),
+  terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
   startedAt: instant.nullable(),
   terminalAt: instant.nullable(),
@@ -628,6 +647,7 @@ export type AgentMessageDeliveryState = z.infer<typeof AgentMessageDeliveryState
 export type AgentBudget = z.infer<typeof AgentBudgetSchema>;
 export type AgentUsage = z.infer<typeof AgentUsageSchema>;
 export type AgentLeaseAccounting = z.infer<typeof AgentLeaseAccountingSchema>;
+export type AgentTerminalReasonCode = z.infer<typeof AgentTerminalReasonCodeSchema>;
 export type AgentStatusData = z.infer<typeof AgentStatusDataSchema>;
 export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
 export type AgentSpawnData = z.infer<typeof AgentSpawnDataSchema>;
