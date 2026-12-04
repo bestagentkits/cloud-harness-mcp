@@ -839,11 +839,11 @@ export class AgentManager {
       expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: message.slice(0, 2_000)
     });
     if (!cancelling) return;
-    await this.cancelDescendants(cancelling, message);
-    const context = this.runtimes.get(record.id);
-    const cleanup = this.cleanup(cancelling, context, message, 'FAILED');
-    if (context) context.cleanup = cleanup;
-    await cleanup;
+    await this.claimSettlement(record.id, 'FAILED', async (claim) => {
+      await this.cancelDescendants(cancelling, message);
+      const { decided, runtime } = claim();
+      return await this.cleanup(cancelling, runtime, message, decided);
+    });
   }
   private status(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
     const record = this.lookup(ownerId, workspaceId, input);
@@ -1410,6 +1410,52 @@ export class AgentManager {
     await context.channel.send({ type: 'tool_result', requestId, final: true, isError, content: [{ type: 'text', text }] });
   }
 
+  /**
+   * Records the first terminal decision for a runtime and returns it. A later decision — including the
+   * worker's own terminal record — reuses the first one, so a runner-imposed limit is never overwritten
+   * by a state the worker reported while the runner's cancellation was still in flight.
+   */
+  private decideTerminal(context: RuntimeContext | undefined, terminal: TerminalAgentStatus): TerminalAgentStatus {
+    if (!context) return terminal;
+    context.cleanupTerminal ??= terminal;
+    return context.cleanupTerminal;
+  }
+
+  /**
+   * Claims the right to settle one agent and returns that settlement. The claim is published on the
+   * runtime context before `settle` runs, so a second settler — a worker terminal record landing while
+   * a cancellation is still awaiting the launch or the descendant cascade — awaits the same settlement
+   * instead of starting a second cleanup that would settle the run with its own state.
+   *
+   * `claim()` is idempotent and safe to call again after an await, which matters when the runtime only
+   * appears once the launch has settled.
+   */
+  private claimSettlement(
+    agentId: string,
+    terminal: TerminalAgentStatus,
+    settle: (claim: () => { decided: TerminalAgentStatus; runtime: RuntimeContext | undefined }) => Promise<void>
+  ): Promise<void> {
+    const claimed = this.runtimes.get(agentId);
+    if (claimed?.cleanup) return claimed.cleanup;
+    let resolveSettlement!: () => void;
+    let rejectSettlement!: (error: unknown) => void;
+    const settlement = new Promise<void>((resolve, reject) => {
+      resolveSettlement = resolve;
+      rejectSettlement = reject;
+    });
+    const claim = (): { decided: TerminalAgentStatus; runtime: RuntimeContext | undefined } => {
+      const runtime = this.runtimes.get(agentId);
+      if (runtime) {
+        this.decideTerminal(runtime, terminal);
+        if (!runtime.cleanup) runtime.cleanup = settlement;
+      }
+      return { decided: this.decideTerminal(runtime, terminal), runtime };
+    };
+    claim();
+    void settle(claim).then(() => resolveSettlement(), (error: unknown) => { rejectSettlement(error); });
+    return settlement;
+  }
+
   private async cancelOne(
     record: AgentRecord,
     reason: string,
@@ -1424,13 +1470,13 @@ export class AgentManager {
       now: this.now(), cleanupReason: reason.slice(0, 2_000)
     });
     if (!cancelling) return;
-    await this.launches.get(current.id);
-    if (cascade) await this.cancelDescendants(cancelling, reason);
-    const runtime = this.runtimes.get(current.id);
-    if (runtime?.cleanup) return await runtime.cleanup;
-    const cleanup = this.cleanup(cancelling, runtime, reason, terminal);
-    if (runtime) runtime.cleanup = cleanup;
-    await cleanup;
+    await this.claimSettlement(current.id, terminal, async (claim) => {
+      await this.launches.get(current.id);
+      // The runtime may only exist once the launch has settled, so the claim is retaken here.
+      const { decided, runtime } = claim();
+      if (cascade) await this.cancelDescendants(cancelling, reason);
+      return await this.cleanup(cancelling, runtime, reason, decided);
+    });
   }
   private async cancelDescendants(record: AgentRecord, reason: string): Promise<void> {
     const descendants = this.repository.descendants(record.ownerId, record.workspaceId, record.id)
@@ -1553,21 +1599,22 @@ export class AgentManager {
   }
 
   private async finishTerminal(context: RuntimeContext, state: AgentStatus, reason: string | null): Promise<void> {
-    if (context.cleanup) return await context.cleanup;
-    const current = this.repository.findAgent(context.record.ownerId, context.record.workspaceId, context.record.id);
-    if (!current || terminalStatuses.has(current.status)) return;
-    if (current.status !== 'CANCELLING') {
-      const cancelling = this.repository.transitionStatus({
-        ownerId: current.ownerId, workspaceId: current.workspaceId, agentId: current.id, generation: current.generation,
-        expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: reason ?? 'agent settled'
-      });
-      if (!cancelling) return;
-      context.record = cancelling;
-    } else context.record = current;
-    await this.cancelDescendants(context.record, reason ?? `parent agent ${state.toLowerCase()}`);
-    const terminal = state === 'SPAWNING' || state === 'RUNNING' || state === 'CANCELLING' ? 'FAILED' : state;
-    context.cleanup = this.cleanup(context.record, context, reason ?? `agent ${terminal.toLowerCase()}`, terminal);
-    await context.cleanup;
+    const reported: TerminalAgentStatus = state === 'SPAWNING' || state === 'RUNNING' || state === 'CANCELLING' ? 'FAILED' : state;
+    await this.claimSettlement(context.record.id, reported, async (claim) => {
+      const { decided } = claim();
+      const current = this.repository.findAgent(context.record.ownerId, context.record.workspaceId, context.record.id);
+      if (!current || terminalStatuses.has(current.status)) return;
+      if (current.status !== 'CANCELLING') {
+        const cancelling = this.repository.transitionStatus({
+          ownerId: current.ownerId, workspaceId: current.workspaceId, agentId: current.id, generation: current.generation,
+          expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: reason ?? 'agent settled'
+        });
+        if (!cancelling) return;
+        context.record = cancelling;
+      } else context.record = current;
+      await this.cancelDescendants(context.record, reason ?? `parent agent ${state.toLowerCase()}`);
+      return await this.cleanup(context.record, context, reason ?? `agent ${decided.toLowerCase()}`, decided);
+    });
   }
 
   private async interrupt(record: AgentRecord, reason: string): Promise<void> {
@@ -1579,11 +1626,11 @@ export class AgentManager {
         expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: reason.slice(0, 2_000)
       });
       if (!cancelling) return;
-      await this.cancelDescendants(cancelling, reason);
-      const runtime = this.runtimes.get(record.id);
-      const cleanup = this.cleanup(cancelling, runtime, reason, 'INTERRUPTED');
-      if (runtime) runtime.cleanup = cleanup;
-      await cleanup.catch(() => undefined);
+      await this.claimSettlement(record.id, 'INTERRUPTED', async (claim) => {
+        await this.cancelDescendants(cancelling, reason);
+        const { decided, runtime } = claim();
+        return await this.cleanup(cancelling, runtime, reason, decided);
+      }).catch(() => undefined);
     }
   }
 

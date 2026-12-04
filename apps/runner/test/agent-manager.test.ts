@@ -396,6 +396,51 @@ describe('AgentManager', () => {
     ]);
   });
 
+  it('keeps a runner-imposed limit when the worker reports its own terminal state meanwhile', async () => {
+    const { manager, record, launcher, gateway, repository } = setup();
+    const parentSpawn = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const parentId = (parentSpawn.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, parentId)?.status).toBe('RUNNING'));
+    const childSpawn = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, {
+      idempotencyKey: 'child-key',
+      parentAgentId: parentId
+    }));
+    const childId = (childSpawn.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, childId)?.status).toBe('RUNNING'));
+    const parentLeaseId = repository.findAgent(record.ownerId, record.id, parentId)!.gatewayLeaseId;
+
+    // Holding the lease drain keeps the runner's cancellation inside its descendant cascade, which is
+    // exactly the window in which the worker's own terminal record used to win the settlement. The
+    // gate is released in a finally, so a failed assertion reports itself instead of hanging afterEach.
+    const drain = Promise.withResolvers<void>();
+    gateway.revokeGate = drain.promise;
+    try {
+      // The output byte cap makes the runner decide LIMIT_EXCEEDED for the parent.
+      for (let sequence = 1; sequence <= 8; sequence++) {
+        launcher.outputs[0]!.write(`${JSON.stringify({ type: 'event', sequence, event: { kind: 'notice', message: 'x'.repeat(60_000) } })}\n`);
+      }
+      await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, parentId)?.status).toBe('CANCELLING'));
+
+      // The worker now claims it succeeded, while the runner's cancellation is still in flight.
+      launcher.outputs[0]!.write(`${JSON.stringify({
+        type: 'terminal',
+        state: 'SUCCEEDED',
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2, cost: 0 }
+      })}\n`);
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+    } finally {
+      drain.resolve();
+    }
+
+    await vi.waitFor(
+      () => expect(repository.findAgent(record.ownerId, record.id, parentId)?.status).toBe('LIMIT_EXCEEDED'),
+      { timeout: 5_000 }
+    );
+    expect(repository.findAgent(record.ownerId, record.id, childId)?.status).toBe('CANCELLED');
+    // One settlement, so the parent's lease is drained once and not once per settler.
+    expect(gateway.revoked.filter((leaseId) => leaseId === parentLeaseId)).toHaveLength(1);
+  }, 30_000);
+
   it('keeps cleanup failures nonterminal with durable retry metadata', async () => {
     const { manager, record, launcher, repository } = setup();
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
