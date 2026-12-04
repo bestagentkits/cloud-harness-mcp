@@ -755,7 +755,11 @@ export class AgentManager {
       if (!running) throw new HarnessError('CONFLICT', 'agent launch lost its lifecycle fence', 409, true);
       context.record = running;
       const deadlineMs = Math.max(1_000, running.expiresAt - this.now());
-      context.deadline = setTimeout(() => { void this.cancelOne(running, 'agent TTL expired', 'TIMED_OUT'); }, deadlineMs);
+      context.deadline = setTimeout(() => {
+        // `cleanup` rethrows so a durable retry can be scheduled, and the timer has no caller to
+        // observe that rejection. Swallow it here; the retry row and the audit trail carry the failure.
+        void this.cancelOne(running, 'agent TTL expired', 'TIMED_OUT').catch(() => undefined);
+      }, deadlineMs);
       context.deadline.unref();
       // A coding continuation learns what became of the tool calls its predecessor left unanswered
       // before its first turn, so it never issues an applied mutation again under a new tool call
@@ -1746,7 +1750,9 @@ export class AgentManager {
     } catch (error) {
       if (error instanceof HarnessError && error.code === 'LIMIT_EXCEEDED') {
         this.traced(record, (traces) => traces.budget(traceKey(record), { phase: 'limit', limit: 'output_bytes', at: this.now() }));
-        void this.cancelOne(record, error.message, 'LIMIT_EXCEEDED');
+        // `cleanup` rethrows so a durable retry can be scheduled, and this write path has no caller to
+        // observe that rejection. Swallow it here; the retry row and the audit trail carry the failure.
+        void this.cancelOne(record, error.message, 'LIMIT_EXCEEDED').catch(() => undefined);
         return;
       }
       throw error;
