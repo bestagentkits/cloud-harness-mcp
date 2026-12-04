@@ -1,3 +1,13 @@
+# [2.7.0-beta.7](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.6...v2.7.0-beta.7) (2026-12-04)
+
+
+### Bug Fixes
+
+* **dashboard:** keep enabled out of the classic MCP server update body ([#492](https://github.com/bestagentkits/cloud-harness-mcp/issues/492)) ([#739](https://github.com/bestagentkits/cloud-harness-mcp/issues/739)) ([3de520c](https://github.com/bestagentkits/cloud-harness-mcp/commit/3de520c44b1fb54806cda046dc6083f7cea05426))
+* **models:** return the credential generation the rotate and delete fences check ([#493](https://github.com/bestagentkits/cloud-harness-mcp/issues/493)) ([#735](https://github.com/bestagentkits/cloud-harness-mcp/issues/735)) ([7477a28](https://github.com/bestagentkits/cloud-harness-mcp/commit/7477a282b63dfa530d4c9f4fc58c2c23b945f666))
+* **runner:** bound the usage records an agent may report ([#544](https://github.com/bestagentkits/cloud-harness-mcp/issues/544)) ([#738](https://github.com/bestagentkits/cloud-harness-mcp/issues/738)) ([db27eb9](https://github.com/bestagentkits/cloud-harness-mcp/commit/db27eb9af39793c7c85843526975164aaa86f203))
+* **worker:** end a git_diff page on a UTF-8 character boundary ([#612](https://github.com/bestagentkits/cloud-harness-mcp/issues/612)) ([#736](https://github.com/bestagentkits/cloud-harness-mcp/issues/736)) ([b5b410f](https://github.com/bestagentkits/cloud-harness-mcp/commit/b5b410f1f5afea3dbf8d83d224de13676358ae26))
+
 # [2.7.0-beta.6](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.5...v2.7.0-beta.6) (2026-12-04)
 
 
