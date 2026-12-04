@@ -218,6 +218,12 @@ export type AgentSpawnReservation = {
    * concurrent spawns are serialised. Throwing refuses the spawn and rolls back
    * whatever it wrote.
    */
+  /**
+   * Optional O(1) lookup of an ancestor agent's persisted spend lineage root by its gateway lease
+   * ID, used inside `reserveSpawn` so arbitrarily deep chains resolve in one primary-key lookup
+   * rather than walking historical rows.
+   */
+  lookupSpendLineageRoot?: (leaseId: string) => string | null;
   admit?: (context: { lineageRootId: string }) => void;
 };
 export type AgentStatusTransition = {
@@ -829,8 +835,12 @@ export class AgentStateRepository {
           );
         }
       }
-      const continuationRoot = predecessor ? this.spendLineageRoot(predecessor.predecessor.id) : undefined;
-      const parentRoot = input.parentAgentId !== undefined ? this.spendLineageRoot(input.parentAgentId) : undefined;
+      const continuationRoot = predecessor
+        ? this.spendLineageRoot(input.ownerId, input.workspaceId, predecessor.predecessor.id, input.lookupSpendLineageRoot)
+        : undefined;
+      const parentRoot = input.parentAgentId !== undefined
+        ? this.spendLineageRoot(input.ownerId, input.workspaceId, input.parentAgentId, input.lookupSpendLineageRoot)
+        : undefined;
       if (continuationRoot !== undefined && parentRoot !== undefined && continuationRoot !== parentRoot) {
         throw new HarnessError('INVALID_INPUT', 'agent parent and continued session belong to different lineages');
       }
@@ -1131,33 +1141,56 @@ export class AgentStateRepository {
   }
 
   /**
-   * The cumulative spend lineage root of an agent, walking both continuation chains
-   * (`agent_sessions.root_agent_id`) and delegation trees (`agents.parent_agent_id`). Kept separate
-   * from `lineageRoot` so durable session-store paths remain scoped strictly to session chains.
+   * The cumulative spend lineage root of an agent, scoped to `(ownerId, workspaceId)`.
+   *
+   * When `lookupPersistedRoot` is supplied (backed by `model_spend_ledger`'s `lease_id` primary
+   * key), an ancestor with a persisted `lineage_root_id` resolves in O(1) regardless of chain
+   * depth. Otherwise it walks both continuation chains (`agent_sessions.root_agent_id`) and
+   * delegation trees (`agents.parent_agent_id`), failing closed if the walk cannot reach a root
+   * within the safety bound rather than silently returning an intermediate node that would reset
+   * cumulative spend. Kept separate from `lineageRoot` so durable session-store paths remain scoped
+   * strictly to session chains.
    */
-  spendLineageRoot(agentId: string): string {
+  spendLineageRoot(
+    ownerId: string,
+    workspaceId: string,
+    agentId: string,
+    lookupPersistedRoot?: (leaseId: string) => string | null
+  ): string {
     let current = agentId;
     const visited = new Set<string>([current]);
-    for (let depth = 0; depth < 64; depth += 1) {
-      const session = this.database.prepare('SELECT root_agent_id FROM agent_sessions WHERE agent_id=?')
-        .get(current) as { root_agent_id: string } | undefined;
+    for (let depth = 0; depth < 256; depth += 1) {
+      const agent = this.database.prepare(
+        'SELECT parent_agent_id, gateway_lease_id FROM agents WHERE owner_id=? AND workspace_id=? AND id=?'
+      ).get(ownerId, workspaceId, current) as { parent_agent_id: string | null; gateway_lease_id: string } | undefined;
+      if (agent && lookupPersistedRoot) {
+        const persisted = lookupPersistedRoot(agent.gateway_lease_id);
+        if (persisted) return persisted;
+      }
+      const session = this.database.prepare(
+        'SELECT root_agent_id FROM agent_sessions WHERE owner_id=? AND workspace_id=? AND agent_id=?'
+      ).get(ownerId, workspaceId, current) as { root_agent_id: string } | undefined;
       const nextFromSession = session?.root_agent_id;
-      if (nextFromSession && nextFromSession !== current && !visited.has(nextFromSession)) {
+      if (nextFromSession && nextFromSession !== current) {
+        if (visited.has(nextFromSession)) {
+          throw new HarnessError('CONFLICT', 'agent spend lineage contains a cycle', 409, false);
+        }
         visited.add(nextFromSession);
         current = nextFromSession;
         continue;
       }
-      const agent = this.database.prepare('SELECT parent_agent_id FROM agents WHERE id=?')
-        .get(current) as { parent_agent_id: string | null } | undefined;
       const nextFromParent = agent?.parent_agent_id ?? undefined;
-      if (nextFromParent && nextFromParent !== current && !visited.has(nextFromParent)) {
+      if (nextFromParent && nextFromParent !== current) {
+        if (visited.has(nextFromParent)) {
+          throw new HarnessError('CONFLICT', 'agent spend lineage contains a cycle', 409, false);
+        }
         visited.add(nextFromParent);
         current = nextFromParent;
         continue;
       }
-      break;
+      return current;
     }
-    return current;
+    throw new HarnessError('LIMIT_EXCEEDED', 'agent spend lineage depth limit exceeded', 429, false);
   }
 
   findEffect(key: AgentEffectKey): AgentEffectRecord | undefined {

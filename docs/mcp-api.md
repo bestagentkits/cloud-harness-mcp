@@ -468,8 +468,10 @@ Agent calls do not refresh the parent workspace idle TTL.
   timeout and for a `LIMIT_EXCEEDED` run whose `terminalReasonCode` is
   `OUTPUT_BYTES_EXHAUSTED`, `USAGE_RECORDS_EXHAUSTED`, or
   `GATEWAY_BUDGET_REFUSED`; provider throttling, a per-request bound or any
-  other limit gets `INSPECT_LOGS`. A compacted agent has lost its evidence: it
-  reports `ready: true` with `outcome: null`, `terminalReasonCode: null`,
+  other limit gets `INSPECT_LOGS`. Live results include the same `lease` and
+  `lineageSpend` projections as `agent_status`. A compacted agent has lost its
+  evidence: it reports `ready: true` with `outcome: null`,
+  `terminalReasonCode: null`, `lease: null`, `lineageSpend: null`,
   `outcomeUnknown: true` and `evidence: null`, whatever its status. The mapping
   is owned by `agentVerdict` in
   [`apps/runner/src/agent-manager.ts`](../apps/runner/src/agent-manager.ts).

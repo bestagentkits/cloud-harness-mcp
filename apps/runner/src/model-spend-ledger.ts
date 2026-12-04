@@ -195,7 +195,13 @@ export function initializeModelSpendSchema(database: DatabaseSync): void {
   if (!columns.some((column) => column.name === 'lineage_root_id')) {
     database.exec('ALTER TABLE model_spend_ledger ADD COLUMN lineage_root_id TEXT');
   }
-  database.exec('CREATE INDEX IF NOT EXISTS model_spend_ledger_lineage ON model_spend_ledger(principal_id, lineage_root_id)');
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS model_spend_ledger_lineage
+      ON model_spend_ledger(principal_id, lineage_root_id);
+    CREATE INDEX IF NOT EXISTS model_spend_ledger_legacy_agent
+      ON model_spend_ledger(principal_id, agent_id)
+      WHERE lineage_root_id IS NULL;
+  `);
 }
 
 export function utcDayKey(now: number): string {
@@ -474,15 +480,32 @@ export class ModelSpendLedger {
     return Number(result.changes);
   }
 
-  /** The estimated cumulative spend across every run in one principal's agent lineage. */
+  /**
+   * The estimated cumulative spend across every run in one principal's agent lineage. Uses two
+   * disjoint equality-indexed branches (`model_spend_ledger_lineage` and the partial
+   * `model_spend_ledger_legacy_agent` index) so admission never scans a principal's retained rows.
+   */
   lineageTotals(principalId: string, lineageRootId: string): ModelSpendWindowTotals {
     const row = this.database.prepare(`SELECT
-        COALESCE(SUM(CASE WHEN state='settled' THEN charged_micros ELSE 0 END), 0) AS settled,
-        COALESCE(SUM(CASE WHEN state IN ('reserved', 'issuing') THEN reserved_micros ELSE 0 END), 0) AS reserved,
-        COALESCE(SUM(CASE WHEN state='unreconciled' THEN charged_micros ELSE 0 END), 0) AS unreconciled
-      FROM model_spend_ledger
-      WHERE principal_id=? AND (lineage_root_id=? OR (lineage_root_id IS NULL AND agent_id=?))`)
-      .get(principalId, lineageRootId, lineageRootId) as { settled: number; reserved: number; unreconciled: number };
+        COALESCE(SUM(settled), 0) AS settled,
+        COALESCE(SUM(reserved), 0) AS reserved,
+        COALESCE(SUM(unreconciled), 0) AS unreconciled
+      FROM (
+        SELECT
+          CASE WHEN state='settled' THEN charged_micros ELSE 0 END AS settled,
+          CASE WHEN state IN ('reserved', 'issuing') THEN reserved_micros ELSE 0 END AS reserved,
+          CASE WHEN state='unreconciled' THEN charged_micros ELSE 0 END AS unreconciled
+        FROM model_spend_ledger
+        WHERE principal_id=? AND lineage_root_id=?
+        UNION ALL
+        SELECT
+          CASE WHEN state='settled' THEN charged_micros ELSE 0 END AS settled,
+          CASE WHEN state IN ('reserved', 'issuing') THEN reserved_micros ELSE 0 END AS reserved,
+          CASE WHEN state='unreconciled' THEN charged_micros ELSE 0 END AS unreconciled
+        FROM model_spend_ledger
+        WHERE principal_id=? AND lineage_root_id IS NULL AND agent_id=?
+      )`)
+      .get(principalId, lineageRootId, principalId, lineageRootId) as { settled: number; reserved: number; unreconciled: number };
     return {
       settledMicros: row.settled,
       reservedMicros: row.reserved,

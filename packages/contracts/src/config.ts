@@ -187,8 +187,12 @@ export const RunnerAgentLimitsSchema = z.object({
   // Stored tool-result bytes (receipts) one agent lineage may hold; past it only hashes are kept.
   maxReceiptBytesPerLineage: positiveBoundedInteger(1_073_741_824, 33_554_432),
   // Optional cumulative estimated cost ceiling across one agent lineage (root, continuations, and
-  // delegated children). Unset preserves existing per-run and spend-policy behavior.
-  maxCostMicrosPerLineage: z.coerce.number().int().min(0).max(MODEL_SPEND_LIMIT_MAX_MICROS).optional()
+  // delegated children). Unset preserves existing per-run and spend-policy behavior. Reject blank
+  // strings rather than letting z.coerce.number() turn them into 0.
+  maxCostMicrosPerLineage: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? Number.NaN : value),
+    z.coerce.number().int().min(0).max(MODEL_SPEND_LIMIT_MAX_MICROS).optional()
+  )
 }).strict().superRefine((limits, context) => {
   if (limits.minTtlSeconds > limits.maxTtlSeconds) {
     context.addIssue({ code: 'custom', path: ['minTtlSeconds'], message: 'minimum agent TTL cannot exceed maximum agent TTL' });

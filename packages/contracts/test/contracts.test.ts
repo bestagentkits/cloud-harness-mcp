@@ -1182,6 +1182,8 @@ describe('contracts', () => {
     expect(RunnerAgentLimitsSchema.parse({}).maxCostMicrosPerLineage).toBeUndefined();
     expect(RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '500000' }).maxCostMicrosPerLineage).toBe(500_000);
     expect(RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: 0 }).maxCostMicrosPerLineage).toBe(0);
+    expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '' })).toThrow();
+    expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '   ' })).toThrow();
     expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: -1 })).toThrow();
   });
 

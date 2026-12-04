@@ -603,6 +603,7 @@ export class AgentManager {
       } : {}),
       // The run's whole cost cap is reserved against every applicable spend policy. The gateway
       // still enforces the cap itself; a policy only bounds how many caps may be outstanding.
+      lookupSpendLineageRoot: (leaseId: string) => this.spendLedger.find(leaseId)?.lineageRootId ?? null,
       admit: ({ lineageRootId }) => {
         crossings = this.spendLedger.admit({
           leaseId: gatewayLeaseId,
@@ -2043,7 +2044,12 @@ export class AgentManager {
   private lineageSpend(record: AgentRecord): AgentLineageSpend | null {
     const entry = this.spendLedger.find(record.gatewayLeaseId);
     if (!entry) return null;
-    const lineageRootId = entry.lineageRootId ?? this.repository.spendLineageRoot(record.id);
+    const lineageRootId = entry.lineageRootId ?? this.repository.spendLineageRoot(
+      record.ownerId,
+      record.workspaceId,
+      record.id,
+      (leaseId) => this.spendLedger.find(leaseId)?.lineageRootId ?? null
+    );
     const totals = this.spendLedger.lineageTotals(record.ownerId, lineageRootId);
     const limitMicros = this.config.limits.maxCostMicrosPerLineage ?? null;
     return {

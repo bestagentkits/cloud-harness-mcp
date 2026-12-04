@@ -433,4 +433,45 @@ describe('ModelSpendLedger', () => {
     // Reject invalid negative ceiling.
     expect(() => ledger.admit(admission({ lineageLimitMicros: -1 }))).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }));
   });
+
+  it('clamps headroom at zero after an overrun settlement and refuses even zero-cost spawns', () => {
+    const { ledger } = ledgerFixture();
+    const rootId = `agent_${'k'.repeat(24)}`;
+    const first = admission({ agentId: rootId, lineageRootId: rootId, reservedMicros: 500, lineageLimitMicros: 600 });
+    ledger.admit(first);
+    ledger.markIssuing(first.leaseId);
+    // Gateway settlement reports an overrun above both the run reservation and the lineage ceiling.
+    ledger.settle(first.leaseId, {
+      revoked: true,
+      gatewayBootId: 'boot-1',
+      settlement: settlement(first.leaseId, { costMicros: 750, overrunCostMicros: 250 })
+    }, NOW);
+    expect(ledger.lineageTotals('principal-a', rootId)).toEqual({
+      settledMicros: 750, reservedMicros: 0, unreconciledMicros: 0, committedMicros: 750
+    });
+    expect(() => ledger.admit(admission({ agentId: `agent_${'l'.repeat(24)}`, lineageRootId: rootId, reservedMicros: 0, lineageLimitMicros: 600 })))
+      .toThrow(expect.objectContaining({
+        code: 'LIMIT_EXCEEDED',
+        status: 429,
+        retryable: false,
+        message: expect.stringContaining('so at most 0 micros of headroom remain')
+      }));
+  });
+
+  it('uses exact index seeks for both lineageTotals branches without scanning principal history', () => {
+    const { database } = ledgerFixture();
+    const rootId = `agent_${'m'.repeat(24)}`;
+    const plan = database.prepare(`EXPLAIN QUERY PLAN
+      SELECT COALESCE(SUM(settled), 0) FROM (
+        SELECT CASE WHEN state='settled' THEN charged_micros ELSE 0 END AS settled
+        FROM model_spend_ledger WHERE principal_id=? AND lineage_root_id=?
+        UNION ALL
+        SELECT CASE WHEN state='settled' THEN charged_micros ELSE 0 END AS settled
+        FROM model_spend_ledger WHERE principal_id=? AND lineage_root_id IS NULL AND agent_id=?
+      )`).all('principal-a', rootId, 'principal-a', rootId) as Array<{ detail: string }>;
+    const details = plan.map((row) => row.detail).join('\n');
+    expect(details).toContain('USING INDEX model_spend_ledger_lineage');
+    expect(details).toContain('USING INDEX model_spend_ledger_legacy_agent');
+    expect(details).not.toContain('SCAN model_spend_ledger');
+  });
 });

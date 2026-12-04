@@ -281,8 +281,8 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
         workspaceSessionBytes: process.env.AGENT_WORKSPACE_SESSION_BYTES,
         maxDurableLineageBytes: process.env.AGENT_DURABLE_MAX_LINEAGE_BYTES,
         maxReceiptBytesPerLineage: process.env.AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE,
-        // An empty value must not coerce to 0, which would refuse every paid agent spawn.
-        maxCostMicrosPerLineage: process.env.AGENT_MAX_COST_MICROS_PER_LINEAGE || undefined
+        // An empty or whitespace value must not coerce to 0, which would refuse every paid agent spawn.
+        maxCostMicrosPerLineage: process.env.AGENT_MAX_COST_MICROS_PER_LINEAGE?.trim() || undefined
       }
     } : undefined,
     agentPoliciesEnabled: process.env.AGENT_POLICIES_ENABLED,
