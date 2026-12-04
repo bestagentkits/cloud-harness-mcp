@@ -34,8 +34,8 @@ See [execution and tasks](execution-and-tasks.md).
 `tasks_status` `tasks_cancel` `tasks_graph` `operation_status`
 `operation_cancel` `operation_wait`
 
-Coding agents: `agent_spawn` `agent_status` `agent_logs` `agent_message`
-`agent_cancel` `agent_list`.
+Coding agents: `agent_spawn` `agent_status` `agent_result` `agent_logs` `agent_events`
+`agent_message` `agent_cancel` `agent_list`.
 
 ## Agent traces
 

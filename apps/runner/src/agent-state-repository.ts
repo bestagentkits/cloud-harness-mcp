@@ -651,6 +651,20 @@ export class AgentStateRepository {
     return row ? agentFromRow(row) : undefined;
   }
 
+  /** Principal-scoped lookup by agent ID when the caller (e.g. governance EventStore) has no workspace handle. */
+  findAgentForPrincipal(ownerId: string, agentId: string): AgentRecord | undefined {
+    const row = this.database.prepare('SELECT * FROM agents WHERE owner_id=? AND id=?')
+      .get(ownerId, agentId) as AgentRow | undefined;
+    return row ? agentFromRow(row) : undefined;
+  }
+
+  logWatermark(ownerId: string, workspaceId: string, agentId: string, generation: number): { retainedBaseCursor: number; nextCursor: number } | undefined {
+    const row = this.database.prepare(`SELECT retained_base_cursor, next_cursor FROM agent_log_watermarks
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=?`)
+      .get(ownerId, workspaceId, agentId, generation) as { retained_base_cursor: number; next_cursor: number } | undefined;
+    return row ? { retainedBaseCursor: row.retained_base_cursor, nextCursor: row.next_cursor } : undefined;
+  }
+
   findByIdempotency(ownerId: string, workspaceId: string, idempotencyKey: string): AgentRecord | undefined {
     const row = this.database.prepare('SELECT * FROM agents WHERE owner_id=? AND workspace_id=? AND idempotency_key=?')
       .get(ownerId, workspaceId, idempotencyKey) as AgentRow | undefined;
@@ -1422,6 +1436,98 @@ export class AgentStateRepository {
       this.enforceLogCaps(ownerId, workspaceId, agentId, generation);
       return { cursor: String(watermark.next_cursor), nextCursor: String(cursorEnd), timestamp: now, type: eventType, content: redacted };
     });
+  }
+
+  /**
+   * Appends a runner- or governance-originated event into `agent_log_chunks` on the shared
+   * `agent_log_watermarks` cursor stream, applying redaction, per-event size bounds, and retention
+   * eviction without checking or charging `agent.max_output_bytes` (ADR 0007: observation events
+   * never terminate otherwise valid work).
+   */
+  appendSystemEvent(ownerId: string, workspaceId: string, agentId: string, generation: number, eventType: string, content: string, now: number): AgentLogEvent {
+    if (!/^[a-z][a-z0-9._-]{0,63}$/.test(eventType)) throw new HarnessError('INVALID_INPUT', 'invalid agent log event type');
+    const redacted = redactLogContent(content);
+    const byteLength = Buffer.byteLength(redacted, 'utf8');
+    if (byteLength === 0) throw new HarnessError('INVALID_INPUT', 'agent log event content cannot be empty');
+    if (byteLength > this.limits.maxLogEventBytes) throw new HarnessError('LIMIT_EXCEEDED', 'agent log event exceeds configured size', 413, false);
+    return immediate(this.database, () => {
+      const agent = this.database.prepare(`SELECT id FROM agents WHERE owner_id=? AND workspace_id=? AND id=? AND generation=?`)
+        .get(ownerId, workspaceId, agentId, generation);
+      if (!agent) throw notFound();
+      const watermark = this.database.prepare(`SELECT retained_base_cursor, next_cursor, retained_bytes, retained_events
+        FROM agent_log_watermarks WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=?`)
+        .get(ownerId, workspaceId, agentId, generation) as {
+          retained_base_cursor: number; next_cursor: number; retained_bytes: number; retained_events: number;
+        } | undefined;
+      if (!watermark) throw new HarnessError('NOT_FOUND', 'agent event stream is no longer retained', 404, false);
+      const cursorEnd = watermark.next_cursor + byteLength;
+      if (!Number.isSafeInteger(cursorEnd)) throw new HarnessError('LIMIT_EXCEEDED', 'agent log cursor capacity is exhausted', 429, false);
+      this.database.prepare(`INSERT INTO agent_log_chunks
+        (owner_id, workspace_id, agent_id, agent_generation, cursor_start, cursor_end, created_at, event_type, content, byte_length)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(ownerId, workspaceId, agentId, generation, watermark.next_cursor, cursorEnd, now, eventType, redacted, byteLength);
+      this.database.prepare(`UPDATE agent_log_watermarks SET next_cursor=?, retained_bytes=retained_bytes+?, retained_events=retained_events+1
+        WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=?`)
+        .run(cursorEnd, byteLength, ownerId, workspaceId, agentId, generation);
+      this.enforceLogCaps(ownerId, workspaceId, agentId, generation);
+      return { cursor: String(watermark.next_cursor), nextCursor: String(cursorEnd), timestamp: now, type: eventType, content: redacted };
+    });
+  }
+
+  /**
+   * Reads a bounded window of raw chunks from `agent_log_chunks` using the `agent_log_watermarks`
+   * cursor, scoped strictly to `(ownerId, workspaceId, agentId, generation)`. Used by `AgentEventStore`
+   * for typed event projection and filtered pagination without duplicating table ownership.
+   */
+  readLogChunkWindow(
+    ownerId: string,
+    workspaceId: string,
+    agentId: string,
+    generation: number,
+    cursor: string,
+    maxRows: number
+  ): {
+    requested: number;
+    start: number;
+    retainedBaseCursor: number;
+    watermarkNextCursor: number;
+    rows: Array<{ cursorStart: number; cursorEnd: number; createdAt: number; eventType: string; content: string; byteLength: number }>;
+  } {
+    if (!/^(?:0|[1-9]\d*)$/.test(cursor) || Number(cursor) > Number.MAX_SAFE_INTEGER) {
+      throw new HarnessError('INVALID_INPUT', 'agent event cursor is invalid');
+    }
+    if (!Number.isInteger(maxRows) || maxRows < 1 || maxRows > 1_000) {
+      throw new HarnessError('INVALID_INPUT', 'agent event scan bound is out of range');
+    }
+    const agent = this.database.prepare(`SELECT id FROM agents WHERE owner_id=? AND workspace_id=? AND id=? AND generation=?`)
+      .get(ownerId, workspaceId, agentId, generation);
+    if (!agent) throw notFound();
+    const watermark = this.database.prepare(`SELECT retained_base_cursor, next_cursor FROM agent_log_watermarks
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=?`)
+      .get(ownerId, workspaceId, agentId, generation) as { retained_base_cursor: number; next_cursor: number } | undefined;
+    if (!watermark) throw new HarnessError('NOT_FOUND', 'agent event stream is no longer retained', 404, false);
+    const requested = Number(cursor);
+    const start = Math.max(requested, watermark.retained_base_cursor);
+    const rows = this.database.prepare(`SELECT cursor_start, cursor_end, created_at, event_type, content, byte_length
+      FROM agent_log_chunks WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? AND cursor_end>?
+      ORDER BY cursor_start ASC LIMIT ?`)
+      .all(ownerId, workspaceId, agentId, generation, start, maxRows) as Array<{
+        cursor_start: number; cursor_end: number; created_at: number; event_type: string; content: string; byte_length: number;
+      }>;
+    return {
+      requested,
+      start,
+      retainedBaseCursor: watermark.retained_base_cursor,
+      watermarkNextCursor: watermark.next_cursor,
+      rows: rows.map((row) => ({
+        cursorStart: row.cursor_start,
+        cursorEnd: row.cursor_end,
+        createdAt: row.created_at,
+        eventType: row.event_type,
+        content: row.content,
+        byteLength: row.byte_length
+      }))
+    };
   }
 
   readLogs(ownerId: string, workspaceId: string, agentId: string, generation: number, cursor: string, limitBytes: number): AgentLogPage {

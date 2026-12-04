@@ -17,6 +17,7 @@ import {
 } from './model-tool-schemas.js';
 import { ModelCatalogSearchInputSchema } from './model-catalog-schemas.js';
 import { AgentTraceExportInputSchema, AgentTraceGetInputSchema, AgentTraceSpansInputSchema, AgentTracesListInputSchema } from './agent-traces-api.js';
+import { AgentEventTypeSchema } from './agent-events-api.js';
 import { PackagesApplyInputSchema, PackagesListInputSchema, PackagesPlanInputSchema, PackagesRemoveInputSchema, PackagesRollbackInputSchema, PackagesStatusInputSchema } from './package-schemas.js';
 import {
   JournalTypeSchema,
@@ -1466,6 +1467,16 @@ const schemas = {
     cursor: decimalCursor.default('0'),
     limitBytes: z.number().int().min(1_024).max(262_144).default(65_536)
   }).strict(),
+  agent_events: z.object({
+    ...workspace,
+    agentId: AgentIdSchema,
+    cursor: decimalCursor.default('0'),
+    limit: z.number().int().min(1).max(200).default(50),
+    limitBytes: z.number().int().min(1_024).max(262_144).default(65_536),
+    types: z.array(AgentEventTypeSchema).min(1).max(AgentEventTypeSchema.options.length)
+      .refine((values) => new Set(values).size === values.length, 'event types must be unique')
+      .optional()
+  }).strict(),
   agent_message: z.object({
     ...workspace,
     agentId: AgentIdSchema,
@@ -1528,6 +1539,7 @@ const titles: Record<RunnerOperation, string> = {
   agent_status: 'Read coding agent status',
   agent_result: 'Read coding agent result',
   agent_logs: 'Read coding agent logs',
+  agent_events: 'Read coding agent events',
   agent_message: 'Message coding agent',
   agent_cancel: 'Cancel coding agent',
   agent_list: 'List coding agents'
@@ -1645,6 +1657,7 @@ const descriptions: Record<RunnerOperation, string> = {
   agent_status: 'Read the execution state, budgets, and terminal summary of one coding agent.',
   agent_result: 'Read the runner verdict on one coding agent: outcome (never VERIFIED on the model\'s word), effect-ledger evidence, usage, and the next action. Needs AGENT_AUTONOMY_ENABLED on the instance.',
   agent_logs: 'Read bounded streaming diagnostic and tool events from one coding agent.',
+  agent_events: 'Read typed, principal-scoped canonical events from one coding agent using monotonic byte-offset cursors, optional event-type filtering, and retention-gap reporting. Needs AGENT_EVENTS_V2 on the instance.',
   agent_message: 'Send an idempotent steering or follow-up message to a running coding agent.',
   agent_cancel: 'Cancel an in-flight coding agent and cascade cancellation to all its child agents.',
   agent_list: 'List coding agents in a workspace with bounded pagination.',
@@ -1664,7 +1677,7 @@ const readOnly = new Set<RunnerOperation>([
   'knowledge_read', 'knowledge_list', 'knowledge_search', 'knowledge_graph', 'deployments_list',
   'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read',
   'packages_list', 'packages_status',
-  'agent_status', 'agent_result', 'agent_logs', 'agent_list',
+  'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_list',
   'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_spend_summary',
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
@@ -1693,7 +1706,7 @@ const idempotent = new Set<RunnerOperation>([
   'deployments_list',
   'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read',
   'packages_apply', 'packages_list', 'packages_status', 'packages_rollback',
-  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list',
+  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list',
   'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
   'model_spend_summary',
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'

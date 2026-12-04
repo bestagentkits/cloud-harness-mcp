@@ -114,3 +114,23 @@ pushed to a collector. `truncated: true` means the document hit its size bound.
 <!-- cloudharness-example:agent_trace_export
 {"traceId":"trc_aaaaaaaaaaaaaaaaaaaaaaaaaa","format":"otlp-json"}
 -->
+
+<!-- cloudharness-tool:agent_events -->
+### `agent_events`
+
+Read typed, principal-scoped canonical events from one coding agent over the
+existing `agent_log_watermarks` byte-offset cursor (refused with `NOT_SUPPORTED`
+unless the owner enabled `AGENT_EVENTS_V2`; fall back to `agent_logs`).
+
+- Required: `agentId`. Optional: `workspaceId`, `cursor` (default `"0"`),
+  `limit` (1–200, default 50), `limitBytes` (1024–262144, default 65536),
+  `types` (unique subset of `lifecycle`, `text_delta`, `tool`, `queue`,
+  `notice`, `repository_context`, `stderr`, `gate_decision`, `unknown`).
+- Returns `identity` (`missionId`, `lineageRootId`, `runId`, `attemptId`,
+  `agentId`, `generation`, `workspaceId`), `events`, `nextCursor`,
+  `retainedBaseCursor`, `truncated` (retention gap), and `hasMore`. Continue
+  polling with `nextCursor` even when a filtered page returns zero events.
+
+<!-- cloudharness-example:agent_events
+{"agentId":"agent_aaaaaaaaaaaaaaaaaaaa","cursor":"0","limit":50,"types":["lifecycle","tool"]}
+-->

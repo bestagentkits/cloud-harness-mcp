@@ -9,6 +9,7 @@ import {
   resolveEffectivePricing,
   TOOL_SCHEMA_BY_NAME,
   type AgentBudget,
+  type AgentEventType,
   type AgentLeaseAccounting,
   type AgentLineageSpend,
   type AgentModelProfile,
@@ -49,6 +50,7 @@ import {
   type EffectDispatchState,
   type EffectStateReader
 } from './agent-effect-reconciler.js';
+import { AgentEventStore } from './agent-event-store.js';
 import type { ModelProfileStateRepository } from './model-profile-state-repository.js';
 import {
   DockerAgentGatewayControl,
@@ -102,6 +104,7 @@ const AGENT_OPERATIONS: Readonly<Partial<Record<RunnerOperation, true>>> = {
   agent_status: true,
   agent_result: true,
   agent_logs: true,
+  agent_events: true,
   agent_message: true,
   agent_cancel: true,
   agent_list: true
@@ -198,6 +201,7 @@ export type AgentManagerDependencies = {
   repositoryGuidance?: AgentRepositoryGuidance | undefined;
   modelProfiles?: ModelProfileStateRepository | undefined;
   spendLedger?: ModelSpendLedger | undefined;
+  eventStore?: AgentEventStore | undefined;
   /** Runner-side session stores of durable-runtime agents; absent means no store, so durable runs cannot start. */
   durableSessions?: DurableSessionStore | undefined;
   now?: (() => number) | undefined;
@@ -316,6 +320,7 @@ export class AgentManager {
   private readonly launcher: AgentLauncher;
   private readonly modelProfiles?: ModelProfileStateRepository | undefined;
   private readonly spendLedger: ModelSpendLedger;
+  private readonly eventStore: AgentEventStore;
   private readonly durableSessions: DurableSessionStore;
   private readonly adapters: Readonly<Record<AgentRuntimeKind, AgentRuntimeAdapter>>;
   private lastSpendSweepAt = 0;
@@ -343,6 +348,7 @@ export class AgentManager {
     this.now = dependencies.now ?? Date.now;
     // The ledger shares the state database so that admission commits atomically with the spawn.
     this.spendLedger = dependencies.spendLedger ?? new ModelSpendLedger(store.database);
+    this.eventStore = dependencies.eventStore ?? new AgentEventStore(this.repository);
     this.durableSessions = dependencies.durableSessions ?? new DurableSessionStore({ stateDir: undefined, enabled: false });
     this.adapters = { 'pi-coding': piCodingAdapter, 'pi-durable': piDurableAdapter(this.durableSessions) };
     // Durable lineage databases count toward the same aggregate session byte budgets as persisted logs.
@@ -459,6 +465,7 @@ export class AgentManager {
       case 'agent_status': return this.status(ownerId, workspace.id, validated);
       case 'agent_result': return this.result(ownerId, workspace.id, validated);
       case 'agent_logs': return this.logs(ownerId, workspace.id, validated);
+      case 'agent_events': return this.events(ownerId, workspace.id, validated);
       case 'agent_message': return await this.message(ownerId, workspace.id, validated);
       case 'agent_cancel': return await this.cancel(ownerId, workspace.id, validated.agentId as string, (validated.reason as string | undefined) ?? 'cancelled by owner');
       case 'agent_list': return this.list(ownerId, workspace.id, validated);
@@ -993,6 +1000,32 @@ export class AgentManager {
       ...page,
       events: page.events.map((event) => ({ ...event, timestamp: new Date(event.timestamp).toISOString() }))
     }, page.truncated);
+  }
+
+  private events(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
+    if (!this.config.eventsV2Enabled) {
+      throw new HarnessError('NOT_SUPPORTED', 'agent_events needs AGENT_EVENTS_V2, which is off on this instance', 400, false);
+    }
+    const record = this.requireAgent(ownerId, workspaceId, input.agentId as string);
+    const entry = this.spendLedger.find(record.gatewayLeaseId);
+    const lineageRootId = entry?.lineageRootId ?? this.repository.spendLineageRoot(
+      record.ownerId,
+      record.workspaceId,
+      record.id,
+      (leaseId) => this.spendLedger.find(leaseId)?.lineageRootId ?? null
+    );
+    const page = this.eventStore.readPage({
+      ownerId,
+      workspaceId,
+      agentId: record.id,
+      generation: record.generation,
+      lineageRootId,
+      cursor: input.cursor as string,
+      limit: input.limit as number,
+      limitBytes: input.limitBytes as number,
+      types: input.types as readonly AgentEventType[] | undefined
+    });
+    return success('Agent events', page, page.truncated);
   }
 
   private async message(ownerId: string, workspaceId: string, input: Record<string, unknown>): Promise<RunnerResponse> {

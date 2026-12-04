@@ -256,6 +256,9 @@ export const RunnerAgentsConfigSchema = z.object({
   // Owner switch for the autonomous-agent surface, off by default. It gates `agent_result` now
   // and later autonomy features; off refuses them with NOT_SUPPORTED and changes nothing else.
   autonomyEnabled: enabled,
+  // Owner switch for the canonical typed agent event stream (`agent_events`), off by default.
+  // Off refuses `agent_events` with NOT_SUPPORTED while preserving existing `agent_logs` and webhooks.
+  eventsV2Enabled: enabled,
   limits: RunnerAgentLimitsSchema.default(DEFAULT_RUNNER_AGENT_LIMITS)
 }).strict();
 
