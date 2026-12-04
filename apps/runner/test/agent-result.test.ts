@@ -6,7 +6,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { AgentListDataSchema, AgentResultDataSchema, AgentStatusDataSchema, RunnerAgentsConfigSchema, TOOL_SCHEMA_BY_NAME } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager, agentVerdict, classifyTerminalReason, type AgentToolExecutor } from '../src/agent-manager.js';
-import type { AgentGatewayControl, AgentLeaseGrant } from '../src/agent-gateway-control.js';
+import type { AgentGatewayControl, AgentLeaseGrant, AgentLeaseRevocation } from '../src/agent-gateway-control.js';
 import type { AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
 import { AgentStateRepository, type AgentEffectState } from '../src/agent-state-repository.js';
 import { ModelSpendLedger } from '../src/model-spend-ledger.js';
@@ -35,10 +35,23 @@ afterEach(() => {
 });
 
 class FakeGateway implements AgentGatewayControl {
+  settledCostByLease = new Map<string, number>();
   async issue(input: Omit<AgentLeaseGrant, 'lease' | 'gatewayBootId'>): Promise<AgentLeaseGrant> {
-    return { ...input, lease: `bearer_${'x'.repeat(48)}` };
+    return { ...input, lease: `bearer_${'x'.repeat(48)}`, gatewayBootId: 'boot-test' };
   }
-  async revokeAndDrain(): Promise<void> {}
+  async revokeAndDrain(leaseId: string): Promise<AgentLeaseRevocation | undefined> {
+    const costMicros = this.settledCostByLease.get(leaseId);
+    if (costMicros === undefined) return undefined;
+    return {
+      revoked: true,
+      gatewayBootId: 'boot-test',
+      settlement: {
+        leaseId, reason: 'revoked', settledAt: Date.now(), initialInputTokens: 10_000, initialOutputTokens: 2_000,
+        initialCostMicros: 1_000_000, costMicros, overrunCostMicros: 0, promptTokens: 10, cacheReadTokens: 0,
+        cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0, requests: 1, requestsWithoutUsage: 0
+      }
+    };
+  }
   async cancelAndDrain(): Promise<void> {}
 }
 
@@ -57,8 +70,17 @@ class FakeLauncher implements AgentLauncher {
   }
 }
 
-function setup(autonomyEnabled = true) {
-  const config = RunnerAgentsConfigSchema.parse({ ...baseConfig, autonomyEnabled });
+function setup(options: boolean | { autonomyEnabled?: boolean; sessionPersistenceEnabled?: boolean; maxCostMicrosPerLineage?: number } = true) {
+  const opts = typeof options === 'boolean' ? { autonomyEnabled: options } : options;
+  const config = RunnerAgentsConfigSchema.parse({
+    ...baseConfig,
+    autonomyEnabled: opts.autonomyEnabled ?? true,
+    sessionPersistenceEnabled: opts.sessionPersistenceEnabled ?? false,
+    limits: {
+      ...baseConfig.limits,
+      ...(opts.maxCostMicrosPerLineage !== undefined ? { maxCostMicrosPerLineage: opts.maxCostMicrosPerLineage } : {})
+    }
+  });
   const directory = mkdtempSync(join(tmpdir(), 'agent-result-'));
   directories.push(directory);
   const store = new StateStore(join(directory, 'state.db'));
@@ -75,22 +97,29 @@ function setup(autonomyEnabled = true) {
   store.create(record);
   const repository = new AgentStateRepository(store.database, config.limits);
   const launcher = new FakeLauncher();
+  const gateway = new FakeGateway();
   const toolExecutor = vi.fn<AgentToolExecutor>(async () => ({ ok: true as const, message: 'ok', data: { content: 'ok' }, truncated: false }));
   const manager = new AgentManager(config, store, {
-    repository, launcher, gateway: new FakeGateway(), toolExecutor,
+    repository, launcher, gateway, toolExecutor,
     spendLedger: new ModelSpendLedger(store.database, { log: vi.fn() })
   });
-  return { store, record, repository, launcher, manager, toolExecutor };
+  return { store, record, repository, launcher, gateway, manager, toolExecutor };
 }
 
 type Context = ReturnType<typeof setup>;
 
-async function spawnRunning(context: Context, idempotencyKey = 'spawn-key'): Promise<string> {
+async function spawnRunning(
+  context: Context,
+  idempotencyKey = 'spawn-key',
+  overrides: { maxCostMicros?: number; parentAgentId?: string; continueFrom?: string } = {}
+): Promise<string> {
   const { manager, record, repository } = context;
   const response = await manager.dispatch(record.ownerId, record, 'agent_spawn', {
     workspaceId: record.id, prompt: 'inspect the repository', idempotencyKey, profileId: 'default',
     proxyOperations: ['files_read', 'files_write'], ttlSeconds: 30, maxOutputBytes: 262_144,
-    maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000
+    maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: overrides.maxCostMicros ?? 1_000_000,
+    ...(overrides.parentAgentId ? { parentAgentId: overrides.parentAgentId } : {}),
+    ...(overrides.continueFrom ? { continueFrom: overrides.continueFrom } : {})
   });
   const agentId = (response.data as { agentId: string }).agentId;
   await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('RUNNING'));
@@ -208,7 +237,206 @@ describe('agent_result', () => {
     store.updateFenced(record.id, record.generation, ['ACTIVE'], { status: 'CLOSED' });
     expect(repository.compactClosedWorkspace(record.ownerId, record.id, record.generation, Date.now() + 2_000)).toBe(1);
     expect(await result(context, agentId)).toMatchObject({
-      status: 'SUCCEEDED', ready: true, outcome: null, terminalReasonCode: null, outcomeUnknown: true, evidence: null, compacted: true
+      status: 'SUCCEEDED', ready: true, outcome: null, terminalReasonCode: null, lineageSpend: null, outcomeUnknown: true, evidence: null, compacted: true
+    });
+  });
+
+  it('tracks cumulative lineageSpend across delegated children and enforces maxCostMicrosPerLineage', async () => {
+    const context = setup({ maxCostMicrosPerLineage: 1_000 });
+    const rootId = await spawnRunning(context, 'spawn-root-lineage', { maxCostMicros: 400 });
+    const childId = await spawnRunning(context, 'spawn-child-lineage', { parentAgentId: rootId, maxCostMicros: 500 });
+
+    const rootStatus = AgentStatusDataSchema.parse((await context.manager.dispatch(context.record.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId: rootId })).data);
+    expect(rootStatus).toMatchObject({
+      lineageSpend: {
+        lineageRootId: rootId, settledMicros: 0, reservedMicros: 900, unreconciledMicros: 0,
+        committedMicros: 900, limitMicros: 1_000, remainingMicros: 100
+      }
+    });
+
+    const childResult = await result(context, childId);
+    expect(childResult).toMatchObject({
+      lineageSpend: {
+        lineageRootId: rootId, settledMicros: 0, reservedMicros: 900, unreconciledMicros: 0,
+        committedMicros: 900, limitMicros: 1_000, remainingMicros: 100
+      }
+    });
+
+    // A grandchild requesting 101 micros exceeds the 100-micro headroom and is refused before creation.
+    await expect(context.manager.dispatch(context.record.ownerId, context.record, 'agent_spawn', {
+      workspaceId: context.record.id, prompt: 'grandchild', idempotencyKey: 'spawn-grandchild-over',
+      profileId: 'default', proxyOperations: ['files_read'], ttlSeconds: 30, maxOutputBytes: 262_144,
+      maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 101, parentAgentId: childId
+    })).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', status: 429, retryable: false });
+    await expect(context.manager.dispatch(context.record.ownerId, context.record, 'agent_status', {
+      workspaceId: context.record.id, idempotencyKey: 'spawn-grandchild-over'
+    })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('never resets cumulative lineage spend on continuation and rejects conflicting parent/continuation lineages', async () => {
+    const context = setup({ sessionPersistenceEnabled: true, maxCostMicrosPerLineage: 1_000 });
+    const rootId = await spawnRunning(context, 'spawn-cont-root', { maxCostMicros: 600 });
+    const rootRecord = context.repository.findAgent(context.record.ownerId, context.record.id, rootId)!;
+    context.gateway.settledCostByLease.set(rootRecord.gatewayLeaseId, 450);
+    await finish(context, 0, rootId, 'SUCCEEDED');
+
+    // Settled root cost (450) carries into the continuation: 551 micros is refused, 550 micros fits.
+    await expect(context.manager.dispatch(context.record.ownerId, context.record, 'agent_spawn', {
+      workspaceId: context.record.id, prompt: 'continue over cap', idempotencyKey: 'spawn-cont-over',
+      profileId: 'default', proxyOperations: ['files_read'], ttlSeconds: 30, maxOutputBytes: 262_144,
+      maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 551, continueFrom: rootId
+    })).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', status: 429, retryable: false });
+
+    const contId = await spawnRunning(context, 'spawn-cont-ok', { continueFrom: rootId, maxCostMicros: 550 });
+    expect(await result(context, contId)).toMatchObject({
+      lineageSpend: {
+        lineageRootId: rootId, settledMicros: 450, reservedMicros: 550, unreconciledMicros: 0,
+        committedMicros: 1_000, limitMicros: 1_000, remainingMicros: 0
+      }
+    });
+
+    // A separate lineage's root cannot be combined as parentAgentId with rootId's continuation.
+    const otherRoot = await spawnRunning(context, 'spawn-other-root', { maxCostMicros: 100 });
+    const contRecord = context.repository.findAgent(context.record.ownerId, context.record.id, contId)!;
+    context.gateway.settledCostByLease.set(contRecord.gatewayLeaseId, 50);
+    await finish(context, 1, contId, 'SUCCEEDED');
+    await expect(context.manager.dispatch(context.record.ownerId, context.record, 'agent_spawn', {
+      workspaceId: context.record.id, prompt: 'mixed lineages', idempotencyKey: 'spawn-mixed-lineage',
+      profileId: 'default', proxyOperations: ['files_read'], ttlSeconds: 30, maxOutputBytes: 262_144,
+      maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 100, parentAgentId: otherRoot, continueFrom: contId
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+  });
+
+  it('preserves session lineageRoot isolation for continued children and handles >64-hop chains without resetting spend', async () => {
+    const context = setup({ sessionPersistenceEnabled: true, maxCostMicrosPerLineage: 1_000 });
+    const rootId = await spawnRunning(context, 'spawn-deep-root', { maxCostMicros: 100 });
+    const childId = await spawnRunning(context, 'spawn-deep-child', { parentAgentId: rootId, maxCostMicros: 100 });
+    const childRecord = context.repository.findAgent(context.record.ownerId, context.record.id, childId)!;
+    context.gateway.settledCostByLease.set(childRecord.gatewayLeaseId, 100);
+    await finish(context, 1, childId, 'SUCCEEDED');
+
+    // Continuing a delegated child charges to root's spend lineage while keeping session lineageRoot at childId.
+    const childContId = await spawnRunning(context, 'spawn-deep-child-cont', { continueFrom: childId, maxCostMicros: 100 });
+    expect(context.repository.lineageRoot(childContId)).toBe(childId);
+    expect(await result(context, childContId)).toMatchObject({
+      lineageSpend: { lineageRootId: rootId, settledMicros: 100, reservedMicros: 200, committedMicros: 300, limitMicros: 1_000, remainingMicros: 700 }
+    });
+
+    // Build a 70-hop chain directly through reserveSpawn + spendLedger (testing O(1) persisted lineage_root_id)
+    // and confirm cumulative spend never resets past 64 hops.
+    const ledger = new ModelSpendLedger(context.store.database, { log: vi.fn() });
+    let parentId = childContId;
+    const now = Date.now();
+    for (let hop = 0; hop < 70; hop += 1) {
+      const nextId = `agent_${String(hop + 1).padStart(24, '0')}`;
+      const leaseId = `lease_deep_${String(hop + 1).padStart(16, '0')}`;
+      context.repository.reserveSpawn({
+        id: nextId,
+        ownerId: context.record.ownerId,
+        workspaceId: context.record.id,
+        workspaceGeneration: context.record.generation,
+        parentAgentId: parentId,
+        idempotencyKey: `deep-hop-key-${hop}`,
+        payloadHash: `hash-${hop}`,
+        promptHash: `prompt-${hop}`,
+        profileId: 'default',
+        proxyOperations: ['files_read'],
+        budget: { ttlSeconds: 30, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 10 },
+        containerName: `ch-deep-${hop}`,
+        networkName: `ch-deep-net-${hop}`,
+        gatewayLeaseId: leaseId,
+        now,
+        expiresAt: now + 30_000,
+        lookupSpendLineageRoot: (id) => ledger.find(id)?.lineageRootId ?? null,
+        admit: ({ lineageRootId }) => {
+          ledger.admit({
+            leaseId,
+            principalId: context.record.ownerId,
+            profileKey: 'static:default',
+            revisionId: null,
+            agentId: nextId,
+            lineageRootId,
+            lineageLimitMicros: 1_000,
+            workspaceId: context.record.id,
+            reservedMicros: 10,
+            now
+          });
+        }
+      });
+      // Move nextId to RUNNING and complete the previous hop so active capacity stays bounded.
+      context.repository.transitionStatus({
+        ownerId: context.record.ownerId, workspaceId: context.record.id, agentId: nextId, generation: 1,
+        expectedStatuses: ['SPAWNING'], status: 'RUNNING', now
+      });
+      if (parentId !== childContId) {
+        context.repository.transitionStatus({
+          ownerId: context.record.ownerId, workspaceId: context.record.id, agentId: parentId, generation: 1,
+          expectedStatuses: ['RUNNING'], status: 'CANCELLING', now
+        });
+        context.repository.transitionStatus({
+          ownerId: context.record.ownerId, workspaceId: context.record.id, agentId: parentId, generation: 1,
+          expectedStatuses: ['CANCELLING'], status: 'SUCCEEDED', now
+        });
+      }
+      ledger.markIssuing(leaseId);
+      ledger.settle(leaseId, {
+        revoked: true,
+        gatewayBootId: 'boot-test',
+        settlement: {
+          leaseId, reason: 'revoked', settledAt: now, initialInputTokens: 100, initialOutputTokens: 100,
+          initialCostMicros: 10, costMicros: 1, overrunCostMicros: 0, promptTokens: 1, cacheReadTokens: 0,
+          cacheWriteTokens: 0, outputTokens: 1, reasoningTokens: 0, requests: 1, requestsWithoutUsage: 0
+        }
+      }, now);
+      parentId = nextId;
+    }
+    // 70 hops × 1 settled micro + 300 from root/child/childCont = 370 committed under rootId (never reset at hop 64).
+    expect(ledger.lineageTotals(context.record.ownerId, rootId)).toEqual({
+      settledMicros: 170, reservedMicros: 200, unreconciledMicros: 0, committedMicros: 370
+    });
+    expect(context.repository.spendLineageRoot(context.record.ownerId, context.record.id, parentId, (id) => ledger.find(id)?.lineageRootId ?? null)).toBe(rootId);
+  });
+
+  it('clamps remainingMicros to zero on overrun settlement, serializes concurrent spawns, and allows idempotent replay at ceiling', async () => {
+    const context = setup({ maxCostMicrosPerLineage: 500 });
+    const rootId = await spawnRunning(context, 'spawn-race-root', { maxCostMicros: 300 });
+
+    // Two concurrent children each requesting 200 micros race for 200 micros of headroom: exactly one wins.
+    const [first, second] = await Promise.allSettled([
+      context.manager.dispatch(context.record.ownerId, context.record, 'agent_spawn', {
+        workspaceId: context.record.id, prompt: 'race-a', idempotencyKey: 'spawn-race-a',
+        profileId: 'default', proxyOperations: ['files_read'], ttlSeconds: 30, maxOutputBytes: 262_144,
+        maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 200, parentAgentId: rootId
+      }),
+      context.manager.dispatch(context.record.ownerId, context.record, 'agent_spawn', {
+        workspaceId: context.record.id, prompt: 'race-b', idempotencyKey: 'spawn-race-b',
+        profileId: 'default', proxyOperations: ['files_read'], ttlSeconds: 30, maxOutputBytes: 262_144,
+        maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 200, parentAgentId: rootId
+      })
+    ]);
+    const fulfilled = [first, second].filter((entry) => entry.status === 'fulfilled');
+    const rejected = [first, second].filter((entry) => entry.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ code: 'LIMIT_EXCEEDED', status: 429 });
+
+    // Replaying the winning key while committed === 500/500 succeeds idempotently without double-charging.
+    const winnerKey = first.status === 'fulfilled' ? 'spawn-race-a' : 'spawn-race-b';
+    const winnerPrompt = first.status === 'fulfilled' ? 'race-a' : 'race-b';
+    const replay = await context.manager.dispatch(context.record.ownerId, context.record, 'agent_spawn', {
+      workspaceId: context.record.id, prompt: winnerPrompt, idempotencyKey: winnerKey,
+      profileId: 'default', proxyOperations: ['files_read'], ttlSeconds: 30, maxOutputBytes: 262_144,
+      maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 200, parentAgentId: rootId
+    });
+    expect(replay.data).toMatchObject({ replayed: true });
+
+    // Overrun settlement past limitMicros clamps remainingMicros to 0 on status and result.
+    const rootRecord = context.repository.findAgent(context.record.ownerId, context.record.id, rootId)!;
+    context.gateway.settledCostByLease.set(rootRecord.gatewayLeaseId, 650);
+    await finish(context, 0, rootId, 'SUCCEEDED');
+    const overrunResult = await result(context, rootId);
+    expect(overrunResult).toMatchObject({
+      lineageSpend: { lineageRootId: rootId, settledMicros: 650, limitMicros: 500, remainingMicros: 0 }
     });
   });
 

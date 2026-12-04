@@ -5,6 +5,7 @@ import { BUILDABLE_PACKAGE_ECOSYSTEMS, BuildablePackageEcosystemSchema } from '.
 import { SecretNameSchema } from './secret-policy.js';
 import { ImplementedDecisionPurposeSchema } from './decision-plane.js';
 import { DEFAULT_RECOVERABLE_GRACE_SECONDS, WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
+import { MODEL_SPEND_LIMIT_MAX_MICROS } from './model-spend-schemas.js';
 const token = z.string().min(32).max(512).refine((value) => !value.startsWith('change-me'), 'placeholder secret is forbidden');
 
 const httpsUrl = z.url().refine((value) => {
@@ -184,7 +185,14 @@ export const RunnerAgentLimitsSchema = z.object({
   // database above it ends the run as LIMIT_EXCEEDED, and the lineage accepts no further commit.
   maxDurableLineageBytes: z.coerce.number().int().min(1_048_576).max(4_294_967_296).default(268_435_456),
   // Stored tool-result bytes (receipts) one agent lineage may hold; past it only hashes are kept.
-  maxReceiptBytesPerLineage: positiveBoundedInteger(1_073_741_824, 33_554_432)
+  maxReceiptBytesPerLineage: positiveBoundedInteger(1_073_741_824, 33_554_432),
+  // Optional cumulative estimated cost ceiling across one agent lineage (root, continuations, and
+  // delegated children). Unset preserves existing per-run and spend-policy behavior. Reject blank
+  // strings rather than letting z.coerce.number() turn them into 0.
+  maxCostMicrosPerLineage: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? Number.NaN : value),
+    z.coerce.number().int().min(0).max(MODEL_SPEND_LIMIT_MAX_MICROS).optional()
+  )
 }).strict().superRefine((limits, context) => {
   if (limits.minTtlSeconds > limits.maxTtlSeconds) {
     context.addIssue({ code: 'custom', path: ['minTtlSeconds'], message: 'minimum agent TTL cannot exceed maximum agent TTL' });

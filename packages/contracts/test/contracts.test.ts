@@ -1087,6 +1087,15 @@ describe('contracts', () => {
         tokens: { prompt: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
         settledAt: null
       },
+      lineageSpend: {
+        lineageRootId: agentId,
+        settledMicros: 0,
+        reservedMicros: 1_000_000,
+        unreconciledMicros: 0,
+        committedMicros: 1_000_000,
+        limitMicros: 2_000_000,
+        remainingMicros: 1_000_000
+      },
       terminalReason: null,
       terminalReasonCode: null,
       outcomeUnknown: false
@@ -1094,18 +1103,23 @@ describe('contracts', () => {
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'GATEWAY_BUDGET_REFUSED' })).not.toThrow();
     // The ledger can hold no row for a lease, which the projection reports rather than inventing.
-    expect(() => AgentStatusDataSchema.parse({ ...data, lease: null })).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, lease: null, lineageSpend: null })).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, lineageSpend: { ...data.lineageSpend, limitMicros: null, remainingMicros: null } })).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, ownerId: 'must-not-be-public' })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, status: 'UNKNOWN' })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'NOT_A_CODE' })).toThrow();
     const withoutCode: Record<string, unknown> = { ...data };
     delete withoutCode.terminalReasonCode;
     expect(() => AgentStatusDataSchema.parse(withoutCode)).toThrow();
-    // The projection is strict: a lease block that omits its state is not silently defaulted.
+    const withoutLineageSpend: Record<string, unknown> = { ...data };
+    delete withoutLineageSpend.lineageSpend;
+    expect(() => AgentStatusDataSchema.parse(withoutLineageSpend)).toThrow();
+    // The projection is strict: a lease or lineageSpend block that omits fields is not silently defaulted.
     expect(() => AgentStatusDataSchema.parse({ ...data, lease: { reservedMicros: 1 } })).toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, lineageSpend: { committedMicros: 1 } })).toThrow();
   });
 
-  it('validates agent result payload including strict terminalReasonCode', () => {
+  it('validates agent result payload including strict terminalReasonCode and lineageSpend', () => {
     const workspaceId = `ws_${'a'.repeat(24)}`;
     const agentId = `agent_${'b'.repeat(24)}`;
     const data = {
@@ -1125,6 +1139,7 @@ describe('contracts', () => {
       budget: { ttlSeconds: 1_800, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
       usage: { inputTokens: 10, outputTokens: 5, costMicros: 20, outputBytes: 100, eventCount: 2, toolTimeMs: 5, wallTimeMs: 50 },
       lease: null,
+      lineageSpend: null,
       evidence: { effects: { intent: 0, dispatched: 0, applied: 0, rejected: 0, unknown: 0 }, reads: 1 }
     };
     expect(() => AgentResultDataSchema.parse(data)).not.toThrow();
@@ -1132,12 +1147,15 @@ describe('contracts', () => {
     expect(() => AgentResultDataSchema.parse({
       agentId, workspaceId, generation: 1, status: 'FAILED', ready: true, outcome: null, nextAction: 'NONE',
       terminalReason: null, terminalReasonCode: null, outcomeUnknown: true,
-      startedAt: null, terminalAt: null, durationMs: null, budget: null, usage: null, lease: null, evidence: null,
+      startedAt: null, terminalAt: null, durationMs: null, budget: null, usage: null, lease: null, lineageSpend: null, evidence: null,
       compacted: true
     })).not.toThrow();
     const withoutCode: Record<string, unknown> = { ...data };
     delete withoutCode.terminalReasonCode;
     expect(() => AgentResultDataSchema.parse(withoutCode)).toThrow();
+    const withoutLineageSpend: Record<string, unknown> = { ...data };
+    delete withoutLineageSpend.lineageSpend;
+    expect(() => AgentResultDataSchema.parse(withoutLineageSpend)).toThrow();
     expect(() => AgentResultDataSchema.parse({ ...data, terminalReasonCode: 'UNKNOWN_CODE' })).toThrow();
   });
 
@@ -1156,7 +1174,17 @@ describe('contracts', () => {
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, ownerId: 'must-not-be-public' })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: null })).toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, lineageSpend: null })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, compacted: false })).toThrow();
+  });
+
+  it('validates optional maxCostMicrosPerLineage in runner agent limits', () => {
+    expect(RunnerAgentLimitsSchema.parse({}).maxCostMicrosPerLineage).toBeUndefined();
+    expect(RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '500000' }).maxCostMicrosPerLineage).toBe(500_000);
+    expect(RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: 0 }).maxCostMicrosPerLineage).toBe(0);
+    expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '' })).toThrow();
+    expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '   ' })).toThrow();
+    expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: -1 })).toThrow();
   });
 
   it('validates secret-free fixed-gateway agent configuration', () => {

@@ -395,9 +395,15 @@ Agent calls do not refresh the parent workspace idle TTL.
   requests them is refused with `FORBIDDEN` (403, not retryable) before any
   agent exists.
   When the owner has set an aggregate model spend policy (daily or monthly,
-  for the principal or for one model profile), the spawn also reserves its
-  whole `maxCostMicros` against it. A spawn that would take any applicable
-  policy over its limit is refused with `LIMIT_EXCEEDED` (429, not
+  for the principal or for one model profile) or configured
+  `AGENT_MAX_COST_MICROS_PER_LINEAGE`, the spawn also reserves its
+  whole `maxCostMicros` against those bounds inside the spawn transaction. A
+  lineage spans the root agent, its `continueFrom` continuations, and its
+  delegated `parentAgentId` children (passing a `parentAgentId` and
+  `continueFrom` from different lineages is refused with `INVALID_INPUT`), so
+  continuations and child agents never reset cumulative spend. A spawn that
+  would take any applicable
+  policy or lineage ceiling over its limit is refused with `LIMIT_EXCEEDED` (429, not
   retryable: an unchanged retry right away fails the same way) before any
   agent exists. The message names the policy and the remaining headroom, so
   lower `maxCostMicros` or wait for open runs to settle. Aggregate spend is
@@ -427,7 +433,11 @@ Agent calls do not refresh the parent workspace idle TTL.
   what the provider billed; `lease` reports the bound a gateway refusal actually
   compares against, so an exhausted lease bound is distinguishable from an
   exhausted provider credit. `lease` is null when the ledger holds no row for
-  the agent's lease.
+  the agent's lease. `lineageSpend` reports the cumulative estimated spend
+  across the agent's lineage (`lineageRootId`, `settledMicros`,
+  `reservedMicros`, `unreconciledMicros`, `committedMicros`, plus `limitMicros`
+  and `remainingMicros` when `AGENT_MAX_COST_MICROS_PER_LINEAGE` is configured;
+  null when the ledger holds no row for the lease).
   `SPAWNING`, `RUNNING`, and `CANCELLING` are nonterminal; `SUCCEEDED`,
   `FAILED`, `CANCELLED`, `TIMED_OUT`, `LIMIT_EXCEEDED`, and `INTERRUPTED` are
   terminal. `LIMIT_EXCEEDED` means a harness limit stopped the run, for
@@ -458,8 +468,10 @@ Agent calls do not refresh the parent workspace idle TTL.
   timeout and for a `LIMIT_EXCEEDED` run whose `terminalReasonCode` is
   `OUTPUT_BYTES_EXHAUSTED`, `USAGE_RECORDS_EXHAUSTED`, or
   `GATEWAY_BUDGET_REFUSED`; provider throttling, a per-request bound or any
-  other limit gets `INSPECT_LOGS`. A compacted agent has lost its evidence: it
-  reports `ready: true` with `outcome: null`, `terminalReasonCode: null`,
+  other limit gets `INSPECT_LOGS`. Live results include the same `lease` and
+  `lineageSpend` projections as `agent_status`. A compacted agent has lost its
+  evidence: it reports `ready: true` with `outcome: null`,
+  `terminalReasonCode: null`, `lease: null`, `lineageSpend: null`,
   `outcomeUnknown: true` and `evidence: null`, whatever its status. The mapping
   is owned by `agentVerdict` in
   [`apps/runner/src/agent-manager.ts`](../apps/runner/src/agent-manager.ts).
@@ -477,7 +489,7 @@ Agent calls do not refresh the parent workspace idle TTL.
   target. Its bounded result identifies the affected agents; terminal agents
   are not restarted.
 - `agent_list` returns a bounded workspace-scoped page of live `agent_status`
-  entries (including `lease` and `terminalReasonCode`) without log payloads.
+  entries (including `lease`, `lineageSpend`, and `terminalReasonCode`) without log payloads.
   Its cursor is opaque (unlike a log cursor), and optional parent/status
   filters narrow the page.
 
