@@ -1,3 +1,10 @@
+# [2.7.0-beta.11](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.10...v2.7.0-beta.11) (2026-12-04)
+
+
+### Features
+
+* **missions:** add Track A content-addressed dirty-work checkpoint contract over ArtifactStore ([#682](https://github.com/bestagentkits/cloud-harness-mcp/issues/682)) ([#746](https://github.com/bestagentkits/cloud-harness-mcp/issues/746)) ([da0cb8e](https://github.com/bestagentkits/cloud-harness-mcp/commit/da0cb8e8b607f8ec14c16f7c9f0a137f6a8b9ed1))
+
 # [2.7.0-beta.10](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.9...v2.7.0-beta.10) (2026-12-04)
 
 
