@@ -1,3 +1,10 @@
+# [2.7.0-beta.8](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.7...v2.7.0-beta.8) (2026-12-04)
+
+
+### Features
+
+* **gateway,runner:** report the enforced lease bound and what it had reserved ([#540](https://github.com/bestagentkits/cloud-harness-mcp/issues/540)) ([#740](https://github.com/bestagentkits/cloud-harness-mcp/issues/740)) ([da7bace](https://github.com/bestagentkits/cloud-harness-mcp/commit/da7bace32d728d20c83df954a691714f55709568))
+
 # [2.7.0-beta.7](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.6...v2.7.0-beta.7) (2026-12-04)
 
 
