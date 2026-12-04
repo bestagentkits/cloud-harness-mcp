@@ -124,6 +124,26 @@ async function safeRecursiveCreatePath(input) {
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
 /**
+ * The exclusive end of a byte page that never splits a UTF-8 character. Each page is decoded on its
+ * own, so a seam inside a multi-byte sequence yields U+FFFD on both sides and joining the pages no
+ * longer reproduces the source. A page ending at the buffer end is already a boundary.
+ *
+ * A limit smaller than one character would step back to the page start and never advance, so the
+ * page extends forward to the next boundary instead; a UTF-8 character is at most four bytes.
+ */
+function utf8PageEnd(buffer, offset, limit) {
+  const totalBytes = buffer.length;
+  const requested = Math.min(totalBytes, offset + limit);
+  if (requested >= totalBytes) return requested;
+  let boundary = requested;
+  while (boundary > offset && (buffer[boundary] & 0xc0) === 0x80) boundary -= 1;
+  if (boundary > offset) return boundary;
+  boundary = requested;
+  while (boundary < totalBytes && (buffer[boundary] & 0xc0) === 0x80) boundary += 1;
+  return boundary;
+}
+
+/**
  * Stops a command and everything it started by signalling its process group. Windows has no process
  * groups, so there only the direct child is stopped.
  */
@@ -1307,7 +1327,7 @@ const handlers = {
     }
 
     const effectiveLimit = input.readAll ? 1_048_576 : (input.limit ?? 65_536);
-    const end = Math.min(totalBytes, offset + effectiveLimit);
+    const end = utf8PageEnd(buffer, offset, effectiveLimit);
     const sliceBuffer = buffer.subarray(offset, end);
     const sliceText = sliceBuffer.toString('utf8');
     const isTruncated = end < totalBytes;
