@@ -143,6 +143,10 @@ type RuntimeContext = {
   session: AgentRuntimeSession;
   proxy: Map<string, { controller: AbortController; completion: Promise<void> }>;
   lastUsage: { input: number; output: number; costMicros: number; wallAt: number };
+  /** Usage records this runtime has reported, counted against the same per-agent record budget as log events. */
+  usageRecords: number;
+  /** Set once the usage-record budget has ended the run, so the limit span and the cancel happen once. */
+  usageRecordsExceeded: boolean;
   terminalSeen: boolean;
   cleanup?: Promise<void>;
   cleanupTerminal?: TerminalAgentStatus;
@@ -736,6 +740,8 @@ export class AgentManager {
       const context: RuntimeContext = {
         record, process: runtime, channel, lease, session, proxy: new Map(),
         lastUsage: { input: 0, output: 0, costMicros: 0, wallAt: this.now() }, terminalSeen: false,
+        usageRecords: 0,
+        usageRecordsExceeded: false,
         messageChain: Promise.resolve(),
         pendingMessages: 0,
         pendingMessageBytes: 0
@@ -1009,6 +1015,20 @@ export class AgentManager {
       return;
     }
     if (output.type === 'usage') {
+      // Each usage record is its own write against the state database, so an executor that streams
+      // them without bound can hold the write lock and slow every other runner write. The per-agent
+      // record budget that already caps log events caps these too; past it the run ends
+      // LIMIT_EXCEEDED and further records are dropped. The terminal record still reconciles
+      // cumulative usage once, so the ledger keeps the run's real totals.
+      context.usageRecords += 1;
+      if (context.usageRecords > this.config.limits.maxLogEventsPerAgent) {
+        if (!context.usageRecordsExceeded) {
+          context.usageRecordsExceeded = true;
+          this.traced(context.record, (traces) => traces.budget(traceKey(context.record), { phase: 'limit', limit: 'usage_records', at: this.now() }));
+          void this.cancelOne(context.record, 'agent usage record budget exhausted', 'LIMIT_EXCEEDED').catch(() => undefined);
+        }
+        return;
+      }
       this.reconcileUsage(context, output.usage);
       return;
     }

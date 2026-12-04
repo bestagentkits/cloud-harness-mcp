@@ -451,6 +451,28 @@ describe('AgentManager', () => {
     expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toMatchObject({ attempts: 1 });
   });
 
+  it('ends an agent that reports more usage records than its record budget allows', async () => {
+    const config = RunnerAgentsConfigSchema.parse({
+      ...agentsConfig,
+      limits: { ...agentsConfig.limits, maxLogEventsPerAgent: 3 }
+    });
+    const { manager, record, launcher, repository } = setup('network-none', config);
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+
+    // An honest worker reports usage once per turn, so it can never reach this budget. An executor
+    // that streams usage records without bound would otherwise hold the state database's write lock.
+    for (let sequence = 1; sequence <= 6; sequence++) {
+      launcher.outputs[0]!.write(`${JSON.stringify({
+        type: 'usage', sequence,
+        usage: { input: sequence, output: 0, cacheRead: 0, cacheWrite: 0, total: sequence, cost: 0 }
+      })}\n`);
+    }
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('LIMIT_EXCEEDED'));
+    // The first three records were counted, so the run's totals still reconcile to them.
+    expect(repository.usage(record.ownerId, record.id, agentId, 1).inputTokens).toBe(3);
+  }, 30_000);
+
   it('keeps backing off cleanup retries once the retry limit is reached', async () => {
     let now = Date.now();
     const config = RunnerAgentsConfigSchema.parse({

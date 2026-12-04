@@ -94,10 +94,11 @@ export type TraceUsageDelta = {
 export type TraceLedgerTotals = { inputTokens: number; outputTokens: number; costMicros: number };
 
 /**
- * The limit that ended a run: the agent's output byte budget, or a Model Gateway refusal because the
- * lease's token or cost budget could not cover a model request.
+ * The limit that ended a run: the agent's output byte budget, a Model Gateway refusal because the
+ * lease's token or cost budget could not cover a model request, or the per-agent record budget that
+ * caps how many usage records an executor may report.
  */
-type TraceLimit = 'output_bytes' | 'model_budget';
+type TraceLimit = 'output_bytes' | 'model_budget' | 'usage_records';
 
 /**
  * One budget event of a run, recorded as a `budget` span: the spawn's cost reservation, the gateway
