@@ -16,6 +16,7 @@ import {
   type AgentOutcome,
   type AgentRuntimeKind,
   type AgentStatus,
+  type AgentTerminalReasonCode,
   type GuidanceProfile,
   type RepositoryGuidanceSnapshot,
   type RunnerAgentsConfig,
@@ -209,8 +210,43 @@ export type AgentManagerDependencies = {
   permitsBrokeredOperations?: ((ownerId: string, workspaceId: string) => boolean) | undefined;
 };
 
-/** Terminal reasons that a larger agent budget fixes: a spent gateway lease, or the output byte budget. */
-const BUDGET_EXHAUSTED_REASON = /budget exhausted: requested|output byte budget is exhausted/;
+/**
+ * A Model Gateway budget refusal, recognised by the structured refusal code the gateway puts in its
+ * error envelope — the same code the runtime's own `classifyModelError` matches — and, for
+ * compatibility with strings that carry only the gateway's message, by that message's shape.
+ *
+ * Both are kept deliberately. The code match makes the classification independent of the gateway's
+ * wording; the message match preserves every string that classified correctly before this code
+ * existed. Dropping the message match would be a behaviour change that cannot be verified without a
+ * live gateway refusal, so it is not made here.
+ */
+const GATEWAY_BUDGET_REFUSAL = /\b(?:budget_exceeded|model_(?:(?:input|output|cost)_)?budget_exhausted)\b|budget exhausted: requested/u;
+
+/**
+ * Classifies what ended an agent from its persisted terminal reason, so a client branches on a code
+ * instead of parsing the text.
+ *
+ * Only reasons the runner writes itself, and the gateway's structured refusal codes, can be named at
+ * read time. A reason the runner did not write — a launch failure or a runtime error carries the
+ * underlying message — is `UNCLASSIFIED` rather than guessed at. That is the honest limit of
+ * read-time classification, and it is why a persisted reason code is the durable fix.
+ */
+export function classifyTerminalReason(record: Pick<AgentRecord, 'status' | 'terminalReason'>): AgentTerminalReasonCode | null {
+  const reason = record.terminalReason;
+  if (reason === null || reason === '') return null;
+  if (reason === 'agent TTL expired') return 'TTL_EXPIRED';
+  if (reason.includes('agent output byte budget is exhausted') || reason.includes('agent log event exceeds configured size')) return 'OUTPUT_BYTES_EXHAUSTED';
+  if (reason.includes('agent usage record budget exhausted')) return 'USAGE_RECORDS_EXHAUSTED';
+  if (reason.includes('durable agent session exceeded its size limit or a session byte budget')) return 'SESSION_SIZE_EXCEEDED';
+  if (GATEWAY_BUDGET_REFUSAL.test(reason)) return 'GATEWAY_BUDGET_REFUSED';
+  if (reason.startsWith('agent runtime exited before terminal record') || reason.startsWith('agent runtime failed')) return 'RUNTIME_EXITED';
+  if (reason === 'runner stopping') return 'RUNNER_STOPPING';
+  if (reason.startsWith('runner restart')) return 'RUNNER_RESTART';
+  return 'UNCLASSIFIED';
+}
+
+/** Reason codes a larger agent budget fixes: a spent gateway lease, an output byte bound, a record budget. */
+const RAISE_BUDGET_CODES: readonly AgentTerminalReasonCode[] = ['OUTPUT_BYTES_EXHAUSTED', 'USAGE_RECORDS_EXHAUSTED', 'GATEWAY_BUDGET_REFUSED'];
 
 /**
  * Maps a terminal agent to its outcome and next action. A mutation still DISPATCHED or UNKNOWN after
@@ -233,8 +269,10 @@ export function agentVerdict(
     case 'TIMED_OUT':
       // The runner ends a run TIMED_OUT only when its TTL, part of the agent budget, expires.
       return { outcome, nextAction: 'RAISE_BUDGET' };
-    case 'LIMIT_EXCEEDED':
-      return { outcome, nextAction: BUDGET_EXHAUSTED_REASON.test(record.terminalReason ?? '') ? 'RAISE_BUDGET' : 'INSPECT_LOGS' };
+    case 'LIMIT_EXCEEDED': {
+      const code = classifyTerminalReason(record);
+      return { outcome, nextAction: code !== null && RAISE_BUDGET_CODES.includes(code) ? 'RAISE_BUDGET' : 'INSPECT_LOGS' };
+    }
     case 'INTERRUPTED':
       return { outcome, nextAction: continuable ? 'CONTINUE' : 'INSPECT_LOGS' };
     case 'CANCELLED':
@@ -874,7 +912,7 @@ export class AgentManager {
       return success('Agent result', {
         agentId: record.agentId, workspaceId: record.workspaceId, generation: record.generation, status: record.status,
         ready: true, outcome: null, nextAction: 'NONE',
-        terminalReason: null, outcomeUnknown: true,
+        terminalReason: null, terminalReasonCode: null, outcomeUnknown: true,
         startedAt: null, terminalAt: null, durationMs: null,
         budget: null, usage: null, lease: null, evidence: null,
         compacted: true as const
@@ -892,6 +930,7 @@ export class AgentManager {
       ready: terminal,
       ...verdict,
       terminalReason: record.terminalReason,
+      terminalReasonCode: classifyTerminalReason(record),
       // True when the record or the effect ledger leaves a mutation's outcome unknown.
       outcomeUnknown: record.outcomeUnknown || verdict.outcome === 'UNKNOWN_EFFECTS',
       startedAt: record.startedAt === null ? null : new Date(record.startedAt).toISOString(),
@@ -1940,6 +1979,7 @@ export class AgentManager {
       usage: this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation),
       lease: this.leaseAccounting(record),
       terminalReason: record.terminalReason,
+      terminalReasonCode: classifyTerminalReason(record),
       outcomeUnknown: record.outcomeUnknown,
       ...this.sessionStatus(record),
       // Only a non-default engine is named, so the status of a coding-runtime agent is unchanged.
