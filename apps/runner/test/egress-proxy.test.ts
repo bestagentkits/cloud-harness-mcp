@@ -1,5 +1,14 @@
-import { describe, expect, it } from 'vitest';
-import { isForbiddenIp, parsePackagesProxyHosts, resolveAndValidateHost } from '../../../deploy/provisioning-proxy.mjs';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// `resolveAndValidateHost` performs a real `lookup()` from `node:dns/promises`, so the suite used to
+// depend on live DNS and could time out inside the 5s unit-test budget. The resolver is mocked so the
+// allow-list and forbidden-IP decisions are exercised deterministically; real resolution stays covered
+// by the Docker suites, which treat network access as an explicit prerequisite.
+const dnsLookup = vi.hoisted(() => vi.fn());
+
+vi.mock('node:dns/promises', () => ({ lookup: dnsLookup }));
+
+const { isForbiddenIp, parsePackagesProxyHosts, resolveAndValidateHost } = await import('../../../deploy/provisioning-proxy.mjs');
 
 describe('Provisioning Egress Proxy IP Validation', () => {
   it('rejects loopback and current network IPv4 addresses', () => {
@@ -58,6 +67,11 @@ describe('Provisioning Egress Proxy IP Validation', () => {
 });
 
 describe('Provisioning Egress Proxy Host Resolution and Validation', () => {
+  beforeEach(() => {
+    dnsLookup.mockReset();
+    dnsLookup.mockResolvedValue([{ address: '140.82.121.4', family: 4 }]);
+  });
+
   it('allows allowlisted hosts that resolve to public IPs', async () => {
     const result = await resolveAndValidateHost('github.com');
     expect(result).not.toBeNull();
@@ -67,14 +81,33 @@ describe('Provisioning Egress Proxy Host Resolution and Validation', () => {
     }
   });
 
-  it('rejects hosts not in allowlist', async () => {
+  it('rejects an allowlisted host that resolves to a forbidden address', async () => {
+    dnsLookup.mockResolvedValueOnce([{ address: '10.0.0.1', family: 4 }]);
+    expect(await resolveAndValidateHost('api.github.com')).toBeNull();
+  });
+
+  it('rejects an allowlisted host when any resolved address is forbidden', async () => {
+    dnsLookup.mockResolvedValueOnce([{ address: '140.82.121.4', family: 4 }, { address: '169.254.169.254', family: 4 }]);
+    expect(await resolveAndValidateHost('github.com')).toBeNull();
+  });
+
+  it('rejects an allowlisted host whose resolution fails or returns nothing', async () => {
+    dnsLookup.mockRejectedValueOnce(new Error('ENOTFOUND'));
+    expect(await resolveAndValidateHost('github.com')).toBeNull();
+    dnsLookup.mockResolvedValueOnce([]);
+    expect(await resolveAndValidateHost('github.com')).toBeNull();
+  });
+
+  it('rejects hosts not in allowlist without resolving them', async () => {
     const result = await resolveAndValidateHost('evil-attacker.com');
     expect(result).toBeNull();
+    expect(dnsLookup).not.toHaveBeenCalled();
   });
 
   it('rejects localhost and invalid hosts', async () => {
     expect(await resolveAndValidateHost('localhost')).toBeNull();
     expect(await resolveAndValidateHost('')).toBeNull();
+    expect(dnsLookup).not.toHaveBeenCalled();
   });
 });
 
