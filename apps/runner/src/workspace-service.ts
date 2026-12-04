@@ -133,6 +133,9 @@ import {
   resolveGitHubFallbackToken
 } from './github-credential-fallback.js';
 import { AgentManager, type AgentManagerDependencies } from './agent-manager.js';
+import { AgentCheckpointStore } from './agent-checkpoints.js';
+import { AgentStateRepository } from './agent-state-repository.js';
+import { ModelSpendLedger } from './model-spend-ledger.js';
 import { AgentTraceStore, executeAgentTraceOperation } from './agent-trace-store.js';
 import { AgentTraceRecorder, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
 import type { CodingActionBroker } from './agent-governance/action-broker.js';
@@ -733,6 +736,7 @@ export class WorkspaceService {
 
   public readonly networkProfileManager: NetworkProfileManager;
   private readonly agentManager?: AgentManager | undefined;
+  private readonly agentCheckpoints?: AgentCheckpointStore | undefined;
   /** Present only when agent traces are enabled; the trace tools report FEATURE_DISABLED otherwise. */
   private readonly traceStore: AgentTraceStore | undefined;
   private readonly tracePurger: AgentTraceStore;
@@ -776,11 +780,26 @@ export class WorkspaceService {
       ? new AgentTraceRecorder(this.traceStore, { maxSpansPerTrace: traceConfig.maxSpansPerTrace, previewBytes: traceConfig.previewBytes })
       : undefined);
     this.actionTraces = traceRecorder instanceof AgentTraceRecorder ? traceRecorder : undefined;
+    const agentRepository = managerDependencies.repository ?? (config.agents
+      ? new AgentStateRepository(store.database, config.agents.limits, store.instanceId())
+      : undefined);
+    const agentSpendLedger = managerDependencies.spendLedger ?? (config.agents
+      ? new ModelSpendLedger(store.database)
+      : undefined);
+    this.agentCheckpoints = managerDependencies.checkpoints ?? (config.agents && this.artifacts && agentRepository && agentSpendLedger
+      ? new AgentCheckpointStore(store.database, this.artifacts, agentRepository, agentSpendLedger, {
+          missionsEnabled: config.agents.missionsEnabled,
+          sessionRetentionMs: config.agents.limits.sessionRetentionMs
+        })
+      : undefined);
     this.agentManager = manager ?? (config.agents
       ? new AgentManager(config.agents, store, {
           workflowFor: (ownerId, workspaceId) => this.codingBroker?.workflowFor(ownerId, workspaceId) ?? null,
           permitsBrokeredOperations: (ownerId, workspaceId) => this.codingBroker?.permitsBrokeredSpawn(ownerId, workspaceId) === true,
           ...managerDependencies,
+          repository: agentRepository,
+          spendLedger: agentSpendLedger,
+          checkpoints: this.agentCheckpoints,
           traceRecorder,
           // Durable-runtime session stores sit beside the state database. The store loads the
           // experimental storage code only while the durable runtime is enabled; with it off it
@@ -7398,6 +7417,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
             database, principalId, 'artifact.expired', 'artifact', artifact.artifactId, artifact.generation
           );
         });
+        this.agentCheckpoints?.reapExpired(now);
       } catch { /* ignore sweep error */ }
     }
     try {

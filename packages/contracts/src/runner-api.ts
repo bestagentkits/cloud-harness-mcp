@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AgentIdSchema, IdempotencyKeySchema, WorkspaceIdSchema, WorkspaceNetworkExposureSchema } from './identifiers.js';
 import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
+import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
 export const RunnerOperationSchema = z.enum([
   'workspace_open', 'workspace_list', 'workspace_status', 'workspace_capabilities', 'workspace_close',
   'workspace_lease_renew', 'workspace_recover', 'workspace_context', 'workspace_set_active',
@@ -655,6 +656,8 @@ export const AgentResultDataSchema = z.object({
   run: AgentRunStatusSchema.optional(),
   continuedFrom: AgentIdSchema.nullable().optional(),
   runtime: AgentRuntimeKindSchema.optional(),
+  // Present only when AGENT_MISSIONS_ENABLED is on; null when no active checkpoint exists or after compaction.
+  latestCheckpoint: AgentCheckpointSummarySchema.nullable().optional(),
   compacted: z.literal(true).optional()
 }).strict();
 

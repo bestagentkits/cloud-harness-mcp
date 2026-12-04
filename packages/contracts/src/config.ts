@@ -259,6 +259,9 @@ export const RunnerAgentsConfigSchema = z.object({
   // Owner switch for the canonical typed agent event stream (`agent_events`), off by default.
   // Off refuses `agent_events` with NOT_SUPPORTED while preserving existing `agent_logs` and webhooks.
   eventsV2Enabled: enabled,
+  // Owner switch for Track A durable agent checkpoints and later Phase 4 mission features (#682),
+  // off by default. Off omits checkpoint projections and refuses checkpoint sealing/restore.
+  missionsEnabled: enabled,
   limits: RunnerAgentLimitsSchema.default(DEFAULT_RUNNER_AGENT_LIMITS)
 }).strict();
 
