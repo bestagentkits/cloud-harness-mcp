@@ -1,3 +1,10 @@
+# [2.7.0-beta.10](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.9...v2.7.0-beta.10) (2026-12-04)
+
+
+### Features
+
+* **agents:** add EventStore port, AgentEvent contract, and read-only agent_events tool ([#416](https://github.com/bestagentkits/cloud-harness-mcp/issues/416)) ([#745](https://github.com/bestagentkits/cloud-harness-mcp/issues/745)) ([30a85e8](https://github.com/bestagentkits/cloud-harness-mcp/commit/30a85e84ebd2b714423ddcaaea75688db2b646e9))
+
 # [2.7.0-beta.9](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.8...v2.7.0-beta.9) (2026-12-04)
 
 
