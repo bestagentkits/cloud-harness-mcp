@@ -261,10 +261,17 @@ export function createGatewayRuntime(
           return;
         }
         if (error instanceof BudgetExhaustedError) {
-          errorResponse(response, 429, error.code, error.code + ': ' + error.message, { type: 'budget_exceeded', dimension: error.dimension, requested: error.requested, remaining: error.remaining });
+          errorResponse(response, 429, error.code, error.code + ': ' + error.message, {
+            type: 'budget_exceeded',
+            dimension: error.dimension,
+            requested: error.requested,
+            remaining: error.remaining,
+            limit: error.limit,
+            used: error.used
+          });
           logger.warn({
             requestId, agentId, profileId, status: 429, durationMs: Date.now() - startedAt, reasonCode: 429,
-            errorCode: error.code, remaining: error.remaining, requested: error.requested
+            errorCode: error.code, remaining: error.remaining, requested: error.requested, limit: error.limit, used: error.used
           }, 'model request refused by lease budget');
           return;
         }

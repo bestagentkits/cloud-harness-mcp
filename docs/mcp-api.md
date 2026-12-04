@@ -410,7 +410,16 @@ Agent calls do not refresh the parent workspace idle TTL.
   [Models & Budgets](../docs-site/dashboard/models.md#spend-policies).
 - `agent_status` accepts exactly one of the agent ID or spawn idempotency key.
   While full state is retained, it reports lineage, configured policy and
-  budgets, usage, timestamps, terminal reason, and `outcomeUnknown`.
+  budgets, usage, timestamps, terminal reason, and `outcomeUnknown`. It also
+  reports `lease`, the gateway lease accounting the runner enforces: its
+  `state` (`reserved`, `issuing`, `settled`, `unreconciled` or `released`),
+  `reservedMicros`, `chargedMicros`, the settlement's token dimensions
+  (`prompt`, `cacheRead`, `cacheWrite`, `output`, `reasoning`, null until the
+  gateway's frozen settlement records them) and `settledAt`. `usage` reports
+  what the provider billed; `lease` reports the bound a gateway refusal actually
+  compares against, so an exhausted lease bound is distinguishable from an
+  exhausted provider credit. `lease` is null when the ledger holds no row for
+  the agent's lease.
   `SPAWNING`, `RUNNING`, and `CANCELLING` are nonterminal; `SUCCEEDED`,
   `FAILED`, `CANCELLED`, `TIMED_OUT`, `LIMIT_EXCEEDED`, and `INTERRUPTED` are
   terminal. `LIMIT_EXCEEDED` means a harness limit stopped the run, for

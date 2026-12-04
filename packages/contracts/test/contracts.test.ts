@@ -1079,12 +1079,23 @@ describe('contracts', () => {
       expiresAt: '2026-08-17T00:30:00.000Z',
       budget: { ttlSeconds: 1_800, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
       usage: { inputTokens: 10, outputTokens: 5, costMicros: 20, outputBytes: 100, eventCount: 2, toolTimeMs: 5, wallTimeMs: 50 },
+      lease: {
+        state: 'issuing',
+        reservedMicros: 1_000_000,
+        chargedMicros: null,
+        tokens: { prompt: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        settledAt: null
+      },
       terminalReason: null,
       outcomeUnknown: false
     };
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
+    // The ledger can hold no row for a lease, which the projection reports rather than inventing.
+    expect(() => AgentStatusDataSchema.parse({ ...data, lease: null })).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, ownerId: 'must-not-be-public' })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, status: 'UNKNOWN' })).toThrow();
+    // The projection is strict: a lease block that omits its state is not silently defaulted.
+    expect(() => AgentStatusDataSchema.parse({ ...data, lease: { reservedMicros: 1 } })).toThrow();
   });
 
   it('validates bounded compacted agent outcome evidence', () => {

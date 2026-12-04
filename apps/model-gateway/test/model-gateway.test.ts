@@ -311,6 +311,31 @@ describe('model gateway security boundary', () => {
     expect(reservation.costMicros).toBeLessThanOrEqual(1_000);
   });
 
+  it('reports the lease limit and what it had already reserved for each exhausted dimension', () => {
+    const configured = profile(new URL('https://localhost:443/v1/chat/completions'));
+
+    // Nothing reserved yet, so `used` is zero and `used + remaining` is the whole bound.
+    const fresh = grant(configured.id, 100, 500, 1_000);
+    expect(() => reserveBudget({ messages: [] }, 200, fresh, configured)).toThrowError(
+      expect.objectContaining({ dimension: 'input_tokens', limit: 100, used: 0, remaining: 100 })
+    );
+
+    // After one reservation the bound is partly spent, so the refusal names both numbers.
+    const spent = grant(configured.id, 100, 500, 1_000);
+    reserveBudget({ messages: [], max_tokens: 1 }, 40, spent, configured);
+    expect(() => reserveBudget({ messages: [] }, 200, spent, configured)).toThrowError(
+      expect.objectContaining({ dimension: 'input_tokens', limit: 100, used: 40, remaining: 60 })
+    );
+
+    // The cost dimension reports the lease's cost bound the same way. At this refusal the remaining
+    // cost already excludes this request's input, so `used` is what the lease would hold once that
+    // input is charged: the bound is fully spoken for.
+    const tight = grant(configured.id, 100_000, 500, 1);
+    expect(() => reserveBudget({ messages: [], max_tokens: 500 }, 40, tight, configured)).toThrowError(
+      expect.objectContaining({ dimension: 'cost', limit: 1, remaining: 0, used: 1 })
+    );
+  });
+
   itWithTls('names the exhausted lease bound in structured refusal fields without calling the provider', async () => {
     let providerCalls = 0;
     const provider = await fakeProvider((_request, response) => { providerCalls += 1; response.end(); });
@@ -323,6 +348,9 @@ describe('model gateway security boundary', () => {
     const body = await refused.json() as { error: Record<string, unknown> };
     expect(body.error).toMatchObject({ code: 'model_input_budget_exhausted', dimension: 'input_tokens', remaining: 10 });
     expect(body.error.requested).toBeGreaterThan(10);
+    // The bound and what it had already reserved, so a caller can tell raising the bound from
+    // narrowing its requests without guessing from `remaining` alone.
+    expect(body.error).toMatchObject({ limit: 10, used: 0 });
     expect(providerCalls).toBe(0);
   });
 

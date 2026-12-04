@@ -8,6 +8,7 @@ import {
   resolveEffectivePricing,
   TOOL_SCHEMA_BY_NAME,
   type AgentBudget,
+  type AgentLeaseAccounting,
   type AgentModelProfile,
   type AgentModelProfileMetadata,
   type AgentProxyOperation,
@@ -875,7 +876,7 @@ export class AgentManager {
         ready: true, outcome: null, nextAction: 'NONE',
         terminalReason: null, outcomeUnknown: true,
         startedAt: null, terminalAt: null, durationMs: null,
-        budget: null, usage: null, evidence: null,
+        budget: null, usage: null, lease: null, evidence: null,
         compacted: true as const
       });
     }
@@ -898,6 +899,7 @@ export class AgentManager {
       durationMs: record.startedAt === null || record.terminalAt === null ? null : Math.max(0, record.terminalAt - record.startedAt),
       budget: record.budget,
       usage: this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation),
+      lease: this.leaseAccounting(record),
       evidence: {
         effects: {
           intent: mutations.INTENT, dispatched: mutations.DISPATCHED, applied: mutations.APPLIED,
@@ -1936,6 +1938,7 @@ export class AgentManager {
       expiresAt: new Date(record.expiresAt).toISOString(),
       budget: record.budget,
       usage: this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation),
+      lease: this.leaseAccounting(record),
       terminalReason: record.terminalReason,
       outcomeUnknown: record.outcomeUnknown,
       ...this.sessionStatus(record),
@@ -1945,6 +1948,24 @@ export class AgentManager {
   }
 
   /** Session fields appear only for an agent spawned with session persistence. */
+  /**
+   * The enforced gateway lease accounting for one agent. `usage` reports what the provider billed;
+   * this reports the reservation the runner admitted and what the gateway's frozen settlement
+   * charged, so a caller can tell an exhausted lease bound from an exhausted provider credit.
+   * Null when the ledger holds no row for the lease.
+   */
+  private leaseAccounting(record: AgentRecord): AgentLeaseAccounting | null {
+    const entry = this.spendLedger.find(record.gatewayLeaseId);
+    if (!entry) return null;
+    return {
+      state: entry.state,
+      reservedMicros: entry.reservedMicros,
+      chargedMicros: entry.chargedMicros,
+      tokens: entry.tokens,
+      settledAt: entry.settledAt === null ? null : new Date(entry.settledAt).toISOString()
+    };
+  }
+
   private sessionStatus(record: AgentRecord) {
     const session = this.repository.findSession(record.id);
     if (!session) return {};

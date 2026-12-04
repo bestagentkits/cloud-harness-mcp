@@ -438,6 +438,26 @@ export const AgentUsageSchema = z.object({
 const instant = z.iso.datetime({ offset: true });
 
 /**
+ * The gateway lease accounting the runner enforces for one agent, as the spend ledger holds it.
+ * `usage` reports what the provider billed; this reports the reservation the runner admitted and
+ * what the gateway's frozen settlement charged, which is the bound a refusal actually compares
+ * against. The token dimensions are null until the settlement records them.
+ */
+export const AgentLeaseAccountingSchema = z.object({
+  state: z.enum(['reserved', 'issuing', 'settled', 'unreconciled', 'released']),
+  reservedMicros: z.number().int().nonnegative(),
+  chargedMicros: z.number().int().nonnegative().nullable(),
+  tokens: z.object({
+    prompt: z.number().int().nonnegative().nullable(),
+    cacheRead: z.number().int().nonnegative().nullable(),
+    cacheWrite: z.number().int().nonnegative().nullable(),
+    output: z.number().int().nonnegative().nullable(),
+    reasoning: z.number().int().nonnegative().nullable()
+  }).strict(),
+  settledAt: instant.nullable()
+}).strict();
+
+/**
  * A persisted Pi session. `continuable` means a new agent may continue the conversation through
  * `agent_spawn.continueFrom`; it never means interrupted work was restored.
  */
@@ -481,6 +501,9 @@ export const AgentLiveStatusDataSchema = z.object({
   expiresAt: instant,
   budget: AgentBudgetSchema,
   usage: AgentUsageSchema,
+  // Null when the ledger holds no row for this agent's lease, which a compacted agent's tombstone
+  // never does.
+  lease: AgentLeaseAccountingSchema.nullable(),
   terminalReason: z.string().max(2_000).nullable(),
   outcomeUnknown: z.boolean(),
   // Present only for agents spawned with session persistence on.
@@ -589,6 +612,7 @@ export const AgentResultDataSchema = z.object({
   // Null once the agent is compacted: its usage and effect evidence are gone.
   budget: AgentBudgetSchema.nullable(),
   usage: AgentUsageSchema.nullable(),
+  lease: AgentLeaseAccountingSchema.nullable(),
   evidence: z.object({ effects: AgentEffectCountsSchema, reads: z.number().int().nonnegative() }).strict().nullable(),
   session: AgentSessionStatusSchema.optional(),
   run: AgentRunStatusSchema.optional(),
@@ -603,6 +627,7 @@ export type AgentMessageMode = z.infer<typeof AgentMessageModeSchema>;
 export type AgentMessageDeliveryState = z.infer<typeof AgentMessageDeliveryStateSchema>;
 export type AgentBudget = z.infer<typeof AgentBudgetSchema>;
 export type AgentUsage = z.infer<typeof AgentUsageSchema>;
+export type AgentLeaseAccounting = z.infer<typeof AgentLeaseAccountingSchema>;
 export type AgentStatusData = z.infer<typeof AgentStatusDataSchema>;
 export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
 export type AgentSpawnData = z.infer<typeof AgentSpawnDataSchema>;

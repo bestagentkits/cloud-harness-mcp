@@ -793,6 +793,46 @@ describe('agent spend ledger enforcement', () => {
     await manager.stop();
   });
 
+  it('projects the enforced gateway lease accounting on agent_status and agent_result', async () => {
+    const config = RunnerAgentsConfigSchema.parse({ ...agentsConfig, autonomyEnabled: true });
+    const { manager, record, repository, gateway } = setup('network-none', config);
+    gateway.bootId = 'boot-1';
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    const leaseId = leaseOf(repository, record, agentId);
+
+    // While the run is live the lease is admitted but unsettled, so its token dimensions are null.
+    // This is the bound a gateway refusal actually compares against, which provider usage alone
+    // cannot show.
+    const running = await manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId });
+    expect((running.data as { lease: unknown }).lease).toMatchObject({
+      state: 'issuing',
+      reservedMicros: 1_000_000,
+      chargedMicros: null,
+      settledAt: null,
+      tokens: { prompt: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null }
+    });
+
+    gateway.settlements.set(leaseId, {
+      costMicros: 1_200_000, overrunCostMicros: 200_000, requests: 2,
+      promptTokens: 900, cacheReadTokens: 40, cacheWriteTokens: 10, outputTokens: 120, reasoningTokens: 30
+    });
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
+
+    const settled = await manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId });
+    const lease = (settled.data as { lease: { settledAt: string | null } }).lease;
+    expect(lease).toMatchObject({
+      state: 'settled',
+      reservedMicros: 1_000_000,
+      chargedMicros: 1_200_000,
+      tokens: { prompt: 900, cacheRead: 40, cacheWrite: 10, output: 120, reasoning: 30 }
+    });
+    expect(lease.settledAt).not.toBeNull();
+
+    const result = await manager.dispatch(record.ownerId, record, 'agent_result', { workspaceId: record.id, agentId });
+    expect((result.data as { lease: unknown }).lease).toMatchObject({ state: 'settled', chargedMicros: 1_200_000 });
+  });
+
   it('charges the reservation when a request reported no usage', async () => {
     const { manager, record, repository, gateway, spendLedger } = setup();
     gateway.bootId = 'boot-1';

@@ -40,6 +40,14 @@ export type ModelSpendLedgerEntry = {
   reservedMicros: number;
   state: ModelSpendLedgerState;
   chargedMicros: number | null;
+  /** The gateway's frozen settlement, null until it settles; each dimension is null when it reported none. */
+  tokens: {
+    prompt: number | null;
+    cacheRead: number | null;
+    cacheWrite: number | null;
+    output: number | null;
+    reasoning: number | null;
+  };
   gatewayBootId: string | null;
   createdAt: number;
   settledAt: number | null;
@@ -109,6 +117,11 @@ type LedgerRow = {
   reserved_micros: number;
   state: ModelSpendLedgerState;
   charged_micros: number | null;
+  prompt_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  output_tokens: number | null;
+  reasoning_tokens: number | null;
   gateway_boot_id: string | null;
   created_at: number;
   settled_at: number | null;
@@ -194,6 +207,13 @@ function entryFromRow(row: LedgerRow): ModelSpendLedgerEntry {
     reservedMicros: row.reserved_micros,
     state: row.state,
     chargedMicros: row.charged_micros,
+    tokens: {
+      prompt: row.prompt_tokens,
+      cacheRead: row.cache_read_tokens,
+      cacheWrite: row.cache_write_tokens,
+      output: row.output_tokens,
+      reasoning: row.reasoning_tokens
+    },
     gatewayBootId: row.gateway_boot_id,
     createdAt: row.created_at,
     settledAt: row.settled_at
