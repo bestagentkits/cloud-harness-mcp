@@ -1,3 +1,11 @@
+# [2.7.0-beta.9](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.8...v2.7.0-beta.9) (2026-12-04)
+
+
+### Features
+
+* **runner:** expose structured terminalReasonCode on agent status and result ([#726](https://github.com/bestagentkits/cloud-harness-mcp/issues/726)) ([#743](https://github.com/bestagentkits/cloud-harness-mcp/issues/743)) ([f72f208](https://github.com/bestagentkits/cloud-harness-mcp/commit/f72f20835ae4869494e2a60e98d9d2b278ca9a8a))
+* **runner:** track and enforce lineage-scoped cumulative model spend ([#727](https://github.com/bestagentkits/cloud-harness-mcp/issues/727)) ([#744](https://github.com/bestagentkits/cloud-harness-mcp/issues/744)) ([228d961](https://github.com/bestagentkits/cloud-harness-mcp/commit/228d96169b886c63be6289cf2c5c7fe40e37bb80))
+
 # [2.7.0-beta.8](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.7...v2.7.0-beta.8) (2026-12-04)
 
 
