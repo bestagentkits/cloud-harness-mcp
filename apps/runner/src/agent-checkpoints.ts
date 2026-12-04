@@ -85,13 +85,30 @@ function sha256Hex(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+function assertValidTimestamp(value: number, label = 'checkpoint timestamp'): void {
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_TIMESTAMP_MS) {
+    throw new HarnessError('INVALID_INPUT', `${label} is out of bounds`);
+  }
+}
+
+/**
+ * Redacts workspace secret snapshots and common credential shapes from unified diffs and status
+ * summaries before hashing or writing to `ArtifactStore`:
+ * - PEM private keys;
+ * - Bearer tokens;
+ * - Double- or single-quoted assignments (JSON, JS/TS, YAML, shell env) with optional key prefixes
+ *   such as `GITHUB_TOKEN="..."`, `OPENAI_API_KEY = '...'`, `"github_token": "..."`, `password: '...'`;
+ * - Unquoted `key=value` / `key: value` assignments with optional key prefixes (`GITHUB_TOKEN=...`).
+ */
 function redactCheckpointText(text: string, redactor?: SecretSnapshotRedactor): string {
   const afterSnapshot = redactor ? redactor.sanitizeString(text) : text;
+  const key = '(?!REDACTED_SECRET\\b)[A-Za-z0-9_.-]{0,40}(?:api[_-]?key|token|secret|password)';
   return afterSnapshot
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]')
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gi, '$1[REDACTED]')
-    .replace(/("(?:api[_-]?key|token|secret|password)"\s*:\s*")[^"\\]{8,}(")/gi, '$1[REDACTED]$2')
-    .replace(/\b((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;'"}\]]{8,}/gi, '$1[REDACTED]');
+    .replace(/\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/-]{16,}=*/gi, '$1[REDACTED]')
+    .replace(new RegExp(`(["']?\\b${key}["']?\\s*[:=]\\s*")(?!\\[REDACTED)[^"\\r\\n\\\\]{8,}(")`, 'gi'), '$1[REDACTED]$2')
+    .replace(new RegExp(`(["']?\\b${key}["']?\\s*[:=]\\s*')(?!\\[REDACTED)[^'\\r\\n\\\\]{8,}(')`, 'gi'), '$1[REDACTED]$2')
+    .replace(new RegExp(`(\\b${key}\\s*[:=]\\s*)(?!\\[REDACTED)[^\\s,;'"}\\]]{8,}`, 'gi'), '$1[REDACTED]');
 }
 
 function mapArtifactError(error: unknown): never {
@@ -161,9 +178,10 @@ export type VerifyRestorePreconditionsInput = {
 /**
  * Track A durable dirty-work checkpoint store (#682).
  *
- * Seals redacted, SHA-256 content-addressed dirty-work manifests in the existing `ArtifactStore`,
- * bound to #416's `AgentExecutionIdentity`, #416's event watermark cursor, and #727's cumulative
- * lineage spend. Retention reuses `AGENT_SESSION_RETENTION_MS` clamped to `ArtifactStore.maxRetentionMs`.
+ * Seals redacted, SHA-256 content-addressed dirty-work manifests in the existing `ArtifactStore`
+ * inside a single atomic transaction alongside the `agent_checkpoints` metadata index, bound to
+ * #416's `AgentExecutionIdentity`, #416's event watermark cursor, and #727's cumulative lineage
+ * spend. Retention reuses `AGENT_SESSION_RETENTION_MS` clamped to `ArtifactStore.maxRetentionMs`.
  */
 export class AgentCheckpointStore {
   constructor(
@@ -181,16 +199,14 @@ export class AgentCheckpointStore {
 
   /**
    * Seals a verified, credential-free dirty-work checkpoint into `ArtifactStore` and indexes its
-   * identity/provenance metadata in `agent_checkpoints`.
+   * identity/provenance metadata in `agent_checkpoints` inside one atomic SQLite transaction.
    */
   seal(input: SealAgentCheckpointInput): AgentCheckpointSummary {
     if (!this.options.missionsEnabled) {
       throw new HarnessError('NOT_SUPPORTED', 'agent checkpoints need AGENT_MISSIONS_ENABLED, which is off on this instance', 400, false);
     }
     const now = input.now ?? Date.now();
-    if (!Number.isSafeInteger(now) || now < 0 || now > MAX_TIMESTAMP_MS) {
-      throw new HarnessError('INVALID_INPUT', 'checkpoint timestamp is out of bounds');
-    }
+    assertValidTimestamp(now);
     if (input.workspace.ownerId !== input.principalId) {
       throw new HarnessError('NOT_FOUND', 'workspace was not found', 404, false);
     }
@@ -230,9 +246,7 @@ export class AgentCheckpointStore {
     const checkpointId = AgentCheckpointIdSchema.parse(`chk_${randomBytes(18).toString('base64url')}`);
     const retentionMs = Math.min(this.options.sessionRetentionMs, this.artifacts.maxRetentionMs);
     const expiresAt = now + retentionMs;
-    if (!Number.isSafeInteger(expiresAt) || expiresAt > MAX_TIMESTAMP_MS) {
-      throw new HarnessError('INVALID_INPUT', 'checkpoint expiry is out of bounds');
-    }
+    assertValidTimestamp(expiresAt, 'checkpoint expiry');
 
     const manifest = AgentCheckpointManifestSchema.parse({
       contractVersion: AGENT_CHECKPOINT_CONTRACT_VERSION,
@@ -265,9 +279,10 @@ export class AgentCheckpointStore {
     });
 
     const content = Buffer.from(JSON.stringify(manifest), 'utf8');
-    let artifact: ReturnType<ArtifactStore['create']>;
     try {
-      artifact = this.artifacts.create(input.principalId, {
+      // Artifact creation and checkpoint metadata insert run inside ArtifactStore.create's single
+      // BEGIN IMMEDIATE transaction, so any DB failure rolls back both and discards the staged file.
+      this.artifacts.create(input.principalId, {
         logicalName: `checkpoint-${checkpointId}.json`,
         content,
         workspaceId: input.workspace.id,
@@ -275,32 +290,24 @@ export class AgentCheckpointStore {
         ...(input.repositoryAlias ? { repositoryAlias: input.repositoryAlias } : {}),
         retentionMs,
         now
+      }, (database, principalId, artifact) => {
+        database.prepare(`INSERT INTO agent_checkpoints
+          (checkpoint_id, principal_id, workspace_id, workspace_generation, lineage_root_id, run_id,
+           attempt_id, agent_id, agent_generation, artifact_id, artifact_sha256, base_head_oid, branch,
+           has_changes, truncated, outcome_unknown, event_cursor, lineage_committed_micros, mission_id,
+           created_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(
+            checkpointId, principalId, input.workspace.id, input.workspace.generation,
+            identity.lineageRootId, identity.runId, identity.attemptId, identity.agentId, identity.generation,
+            artifact.artifactId, artifact.sha256, manifest.baseHeadOid, manifest.branch,
+            manifest.dirtyWork.hasChanges ? 1 : 0, manifest.dirtyWork.truncated ? 1 : 0,
+            manifest.outcomeUnknown ? 1 : 0, manifest.eventCursor, manifest.lineageCommittedMicros,
+            identity.missionId, now, expiresAt
+          );
       });
     } catch (error) {
       mapArtifactError(error);
-    }
-
-    try {
-      this.database.exec('BEGIN IMMEDIATE');
-      this.database.prepare(`INSERT INTO agent_checkpoints
-        (checkpoint_id, principal_id, workspace_id, workspace_generation, lineage_root_id, run_id,
-         attempt_id, agent_id, agent_generation, artifact_id, artifact_sha256, base_head_oid, branch,
-         has_changes, truncated, outcome_unknown, event_cursor, lineage_committed_micros, mission_id,
-         created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(
-          checkpointId, input.principalId, input.workspace.id, input.workspace.generation,
-          identity.lineageRootId, identity.runId, identity.attemptId, identity.agentId, identity.generation,
-          artifact.artifactId, artifact.sha256, manifest.baseHeadOid, manifest.branch,
-          manifest.dirtyWork.hasChanges ? 1 : 0, manifest.dirtyWork.truncated ? 1 : 0,
-          manifest.outcomeUnknown ? 1 : 0, manifest.eventCursor, manifest.lineageCommittedMicros,
-          identity.missionId, now, expiresAt
-        );
-      this.database.exec('COMMIT');
-    } catch (error) {
-      try { this.database.exec('ROLLBACK'); } catch { /* ignore */ }
-      try { this.artifacts.delete(input.principalId, artifact.artifactId, artifact.generation); } catch { /* best-effort orphan cleanup */ }
-      throw error;
     }
 
     const row = this.database.prepare('SELECT * FROM agent_checkpoints WHERE principal_id=? AND checkpoint_id=?')
@@ -308,29 +315,47 @@ export class AgentCheckpointStore {
     return summaryFromRow(row);
   }
 
-  /** Latest active checkpoint summary for one agent, or null when absent/expired. */
+  /** Latest active checkpoint summary for one agent whose backing artifact still exists, or null. */
   latestForAgent(principalId: string, workspaceId: string, agentId: string, now = Date.now()): AgentCheckpointSummary | null {
-    const row = this.database.prepare(`SELECT * FROM agent_checkpoints
-      WHERE principal_id=? AND workspace_id=? AND agent_id=? AND expires_at > ?
-      ORDER BY created_at DESC, checkpoint_id DESC LIMIT 1`)
-      .get(principalId, workspaceId, agentId, now) as CheckpointRow | undefined;
+    if (!this.options.missionsEnabled) return null;
+    assertValidTimestamp(now);
+    const row = this.database.prepare(`SELECT agent_checkpoints.* FROM agent_checkpoints
+      WHERE agent_checkpoints.principal_id=? AND agent_checkpoints.workspace_id=?
+        AND agent_checkpoints.agent_id=? AND agent_checkpoints.expires_at > ?
+        AND EXISTS (
+          SELECT 1 FROM artifacts a
+          WHERE a.id = agent_checkpoints.artifact_id
+            AND a.principal_id = agent_checkpoints.principal_id
+            AND a.expires_at > ?
+        )
+      ORDER BY agent_checkpoints.created_at DESC, agent_checkpoints.checkpoint_id DESC LIMIT 1`)
+      .get(principalId, workspaceId, agentId, now, now) as CheckpointRow | undefined;
     return row ? summaryFromRow(row) : null;
   }
 
-  /** Latest active checkpoint summary for one spend/execution lineage, or null when absent/expired. */
+  /** Latest active checkpoint summary for one lineage whose backing artifact still exists, or null. */
   latestForLineage(principalId: string, lineageRootId: string, now = Date.now()): AgentCheckpointSummary | null {
-    const row = this.database.prepare(`SELECT * FROM agent_checkpoints
-      WHERE principal_id=? AND lineage_root_id=? AND expires_at > ?
-      ORDER BY created_at DESC, checkpoint_id DESC LIMIT 1`)
-      .get(principalId, lineageRootId, now) as CheckpointRow | undefined;
+    if (!this.options.missionsEnabled) return null;
+    assertValidTimestamp(now);
+    const row = this.database.prepare(`SELECT agent_checkpoints.* FROM agent_checkpoints
+      WHERE agent_checkpoints.principal_id=? AND agent_checkpoints.lineage_root_id=?
+        AND agent_checkpoints.expires_at > ?
+        AND EXISTS (
+          SELECT 1 FROM artifacts a
+          WHERE a.id = agent_checkpoints.artifact_id
+            AND a.principal_id = agent_checkpoints.principal_id
+            AND a.expires_at > ?
+        )
+      ORDER BY agent_checkpoints.created_at DESC, agent_checkpoints.checkpoint_id DESC LIMIT 1`)
+      .get(principalId, lineageRootId, now, now) as CheckpointRow | undefined;
     return row ? summaryFromRow(row) : null;
   }
 
   /**
    * Loads and cryptographically verifies one checkpoint for `principalId`:
-   * - enforces principal isolation and retention expiry;
+   * - enforces flag gating, principal isolation, and retention expiry;
    * - verifies artifact on-disk SHA-256 via `ArtifactStore.readPayload` and compares it to `row.artifact_sha256`;
-   * - parses the manifest strictly and cross-checks identity, workspace generation, base HEAD, and `patchSha256`.
+   * - parses the manifest strictly and cross-checks EVERY indexed metadata column against the manifest.
    */
   loadVerified(principalId: string, checkpointId: string, now = Date.now()): {
     summary: AgentCheckpointSummary;
@@ -339,6 +364,7 @@ export class AgentCheckpointStore {
     if (!this.options.missionsEnabled) {
       throw new HarnessError('NOT_SUPPORTED', 'agent checkpoints need AGENT_MISSIONS_ENABLED, which is off on this instance', 400, false);
     }
+    assertValidTimestamp(now);
     const row = this.database.prepare('SELECT * FROM agent_checkpoints WHERE principal_id=? AND checkpoint_id=? AND expires_at > ?')
       .get(principalId, checkpointId, now) as CheckpointRow | undefined;
     if (!row) {
@@ -362,6 +388,7 @@ export class AgentCheckpointStore {
     const computedPatchSha = sha256Hex(manifest.dirtyWork.unifiedPatch);
     if (
       manifest.checkpointId !== row.checkpoint_id
+      || manifest.identity.missionId !== row.mission_id
       || manifest.identity.agentId !== row.agent_id
       || manifest.identity.generation !== row.agent_generation
       || manifest.identity.lineageRootId !== row.lineage_root_id
@@ -370,6 +397,14 @@ export class AgentCheckpointStore {
       || manifest.identity.workspaceId !== row.workspace_id
       || manifest.workspaceGeneration !== row.workspace_generation
       || manifest.baseHeadOid !== row.base_head_oid
+      || manifest.branch !== row.branch
+      || manifest.dirtyWork.hasChanges !== (row.has_changes === 1)
+      || manifest.dirtyWork.truncated !== (row.truncated === 1)
+      || manifest.outcomeUnknown !== (row.outcome_unknown === 1)
+      || manifest.eventCursor !== row.event_cursor
+      || manifest.lineageCommittedMicros !== row.lineage_committed_micros
+      || manifest.sealedAt !== new Date(row.created_at).toISOString()
+      || manifest.expiresAt !== new Date(row.expires_at).toISOString()
       || manifest.dirtyWork.patchSha256 !== computedPatchSha
     ) {
       throw new HarnessError('CONFLICT', 'agent checkpoint integrity verification failed', 409, false);
@@ -379,20 +414,26 @@ export class AgentCheckpointStore {
 
   /**
    * Verifies every fail-closed precondition before restoring a checkpoint into a target workspace:
-   * principal ownership, SHA-256 + manifest integrity, active target workspace, workspace generation
-   * fence (`STALE_GENERATION`), resolved effects (`outcomeUnknown === false`), complete patch
-   * (`truncated === false`), clean target tree (`CONFLICT`), and exact base commit (`STALE_HEAD`).
+   * principal ownership, SHA-256 + manifest integrity, active and unexpired target workspace,
+   * workspace generation fence (`STALE_GENERATION`), resolved effects (`outcomeUnknown === false`),
+   * complete patch (`truncated === false`), clean target tree (`CONFLICT`), and exact base commit
+   * (`STALE_HEAD`).
    */
   verifyRestorePreconditions(principalId: string, input: VerifyRestorePreconditionsInput): {
     summary: AgentCheckpointSummary;
     manifest: AgentCheckpointManifest;
   } {
-    const loaded = this.loadVerified(principalId, input.checkpointId, input.now);
+    const now = input.now ?? Date.now();
+    assertValidTimestamp(now);
+    const loaded = this.loadVerified(principalId, input.checkpointId, now);
     if (input.targetWorkspace.ownerId !== principalId) {
       throw new HarnessError('NOT_FOUND', 'workspace was not found', 404, false);
     }
     if (input.targetWorkspace.status !== 'ACTIVE') {
       throw new HarnessError('CONFLICT', 'target workspace must be ACTIVE to restore a checkpoint', 409, false);
+    }
+    if (input.targetWorkspace.expiresAt <= now || input.targetWorkspace.hardExpiresAt <= now) {
+      throw new HarnessError('EXPIRED', 'target workspace has expired and cannot restore a checkpoint', 410, false);
     }
     if (input.targetWorkspace.generation !== input.expectedWorkspaceGeneration) {
       throw new HarnessError('STALE_GENERATION', 'target workspace generation changed before checkpoint restore', 409, false);
@@ -414,6 +455,7 @@ export class AgentCheckpointStore {
 
   /** Deletes expired metadata rows (their underlying artifacts are reaped by `ArtifactStore.reapExpired`). */
   reapExpired(now = Date.now()): number {
+    assertValidTimestamp(now);
     const result = this.database.prepare('DELETE FROM agent_checkpoints WHERE expires_at <= ?').run(now);
     return Number(result.changes);
   }
