@@ -38,6 +38,10 @@ export class ArtifactStore {
     this.paths = new ArtifactStoragePaths(options.root, database);
   }
 
+  get maxRetentionMs(): number {
+    return this.options.maxRetentionMs;
+  }
+
   create(principalId: string, input: {
     logicalName: string;
     content: Uint8Array;

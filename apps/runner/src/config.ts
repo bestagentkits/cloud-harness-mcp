@@ -147,6 +147,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     'AGENT_DURABLE_RUNTIME_ENABLED',
     'AGENT_AUTONOMY_ENABLED',
     'AGENT_EVENTS_V2',
+    'AGENT_MISSIONS_ENABLED',
     'AGENT_DURABLE_MAX_LINEAGE_BYTES',
     'AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE',
     'AGENT_MAX_COST_MICROS_PER_LINEAGE'
@@ -250,6 +251,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
       durableRuntimeEnabled: process.env.AGENT_DURABLE_RUNTIME_ENABLED,
       autonomyEnabled: process.env.AGENT_AUTONOMY_ENABLED,
       eventsV2Enabled: process.env.AGENT_EVENTS_V2,
+      missionsEnabled: process.env.AGENT_MISSIONS_ENABLED,
       limits: {
         globalActive: process.env.AGENT_GLOBAL_ACTIVE,
         principalActive: process.env.AGENT_PRINCIPAL_ACTIVE,

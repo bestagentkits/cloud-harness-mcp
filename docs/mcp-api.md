@@ -469,7 +469,17 @@ Agent calls do not refresh the parent workspace idle TTL.
   `OUTPUT_BYTES_EXHAUSTED`, `USAGE_RECORDS_EXHAUSTED`, or
   `GATEWAY_BUDGET_REFUSED`; provider throttling, a per-request bound or any
   other limit gets `INSPECT_LOGS`. Live results include the same `lease` and
-  `lineageSpend` projections as `agent_status`. A compacted agent has lost its
+  `lineageSpend` projections as `agent_status`. When the owner also set
+  `AGENT_MISSIONS_ENABLED`, `agent_result` includes `latestCheckpoint`
+  (`AgentCheckpointSummarySchema` in
+  [`packages/contracts/src/agent-checkpoints-api.ts`](../packages/contracts/src/agent-checkpoints-api.ts);
+  `null` when no active checkpoint exists or on compacted records). Track A
+  checkpoints store redacted, SHA-256 verified dirty-work manifests in the
+  existing `ArtifactStore` (reusing `AGENT_SESSION_RETENTION_MS`, clamped to
+  `ArtifactStore`'s maximum retention; stored checkpoint artifacts follow
+  normal principal-scoped artifact visibility/deletion until Phase 4 Mission
+  Control UI in #681) and fail closed on unknown effects, truncated patches,
+  `STALE_GENERATION`, dirty target trees, or `STALE_HEAD`. A compacted agent has lost its
   evidence: it reports `ready: true` with `outcome: null`,
   `terminalReasonCode: null`, `lease: null`, `lineageSpend: null`,
   `outcomeUnknown: true` and `evidence: null`, whatever its status. The mapping

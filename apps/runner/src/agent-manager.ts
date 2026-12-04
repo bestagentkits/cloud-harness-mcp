@@ -51,6 +51,7 @@ import {
   type EffectStateReader
 } from './agent-effect-reconciler.js';
 import { AgentEventStore } from './agent-event-store.js';
+import type { AgentCheckpointStore } from './agent-checkpoints.js';
 import type { ModelProfileStateRepository } from './model-profile-state-repository.js';
 import {
   DockerAgentGatewayControl,
@@ -202,6 +203,7 @@ export type AgentManagerDependencies = {
   modelProfiles?: ModelProfileStateRepository | undefined;
   spendLedger?: ModelSpendLedger | undefined;
   eventStore?: AgentEventStore | undefined;
+  checkpoints?: AgentCheckpointStore | undefined;
   /** Runner-side session stores of durable-runtime agents; absent means no store, so durable runs cannot start. */
   durableSessions?: DurableSessionStore | undefined;
   now?: (() => number) | undefined;
@@ -321,6 +323,7 @@ export class AgentManager {
   private readonly modelProfiles?: ModelProfileStateRepository | undefined;
   private readonly spendLedger: ModelSpendLedger;
   private readonly eventStore: AgentEventStore;
+  private readonly checkpoints?: AgentCheckpointStore | undefined;
   private readonly durableSessions: DurableSessionStore;
   private readonly adapters: Readonly<Record<AgentRuntimeKind, AgentRuntimeAdapter>>;
   private lastSpendSweepAt = 0;
@@ -349,6 +352,7 @@ export class AgentManager {
     // The ledger shares the state database so that admission commits atomically with the spawn.
     this.spendLedger = dependencies.spendLedger ?? new ModelSpendLedger(store.database);
     this.eventStore = dependencies.eventStore ?? new AgentEventStore(this.repository);
+    this.checkpoints = dependencies.checkpoints;
     this.durableSessions = dependencies.durableSessions ?? new DurableSessionStore({ stateDir: undefined, enabled: false });
     this.adapters = { 'pi-coding': piCodingAdapter, 'pi-durable': piDurableAdapter(this.durableSessions) };
     // Durable lineage databases count toward the same aggregate session byte budgets as persisted logs.
@@ -955,6 +959,7 @@ export class AgentManager {
         terminalReason: null, terminalReasonCode: null, outcomeUnknown: true,
         startedAt: null, terminalAt: null, durationMs: null,
         budget: null, usage: null, lease: null, lineageSpend: null, evidence: null,
+        ...(this.config.missionsEnabled ? { latestCheckpoint: null } : {}),
         compacted: true as const
       });
     }
@@ -988,7 +993,10 @@ export class AgentManager {
         reads
       },
       ...session,
-      ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime })
+      ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime }),
+      ...(this.config.missionsEnabled ? {
+        latestCheckpoint: this.checkpoints?.latestForAgent(record.ownerId, record.workspaceId, record.id, this.now()) ?? null
+      } : {})
     });
   }
 
