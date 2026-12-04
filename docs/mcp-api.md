@@ -410,7 +410,15 @@ Agent calls do not refresh the parent workspace idle TTL.
   [Models & Budgets](../docs-site/dashboard/models.md#spend-policies).
 - `agent_status` accepts exactly one of the agent ID or spawn idempotency key.
   While full state is retained, it reports lineage, configured policy and
-  budgets, usage, timestamps, terminal reason, and `outcomeUnknown`. It also
+  budgets, usage, timestamps, terminal reason, `terminalReasonCode`, and
+  `outcomeUnknown`. `terminalReasonCode` is the runner's structured read-time
+  classification of `terminalReason` (`AgentTerminalReasonCodeSchema` in
+  [`packages/contracts/src/runner-api.ts`](../packages/contracts/src/runner-api.ts),
+  owned by `classifyTerminalReason` in
+  [`apps/runner/src/agent-manager.ts`](../apps/runner/src/agent-manager.ts)):
+  `null` while non-terminal, on `SUCCEEDED`, or when no reason is recorded, and
+  `UNCLASSIFIED` for runtime/provider errors or custom cancel text that the
+  runner cannot classify honestly at read time. It also
   reports `lease`, the gateway lease accounting the runner enforces: its
   `state` (`reserved`, `issuing`, `settled`, `unreconciled` or `released`),
   `reservedMicros`, `chargedMicros`, the settlement's token dimensions
@@ -447,12 +455,13 @@ Agent calls do not refresh the parent workspace idle TTL.
   read-safe calls (`files_read`, `files_list` and the searches) only count in
   `evidence.reads` and never change the outcome. An operation without a known
   replay class counts as a mutation. `RAISE_BUDGET` is advised for a TTL
-  timeout and for a run ended by an exhausted lease or output byte budget;
-  provider throttling, a per-request bound or any other limit gets
-  `INSPECT_LOGS`. A compacted agent has lost its evidence: it reports
-  `ready: true` with `outcome: null`, `outcomeUnknown: true` and
-  `evidence: null`, whatever its status. The mapping is owned by
-  `agentVerdict` in
+  timeout and for a `LIMIT_EXCEEDED` run whose `terminalReasonCode` is
+  `OUTPUT_BYTES_EXHAUSTED`, `USAGE_RECORDS_EXHAUSTED`, or
+  `GATEWAY_BUDGET_REFUSED`; provider throttling, a per-request bound or any
+  other limit gets `INSPECT_LOGS`. A compacted agent has lost its evidence: it
+  reports `ready: true` with `outcome: null`, `terminalReasonCode: null`,
+  `outcomeUnknown: true` and `evidence: null`, whatever its status. The mapping
+  is owned by `agentVerdict` in
   [`apps/runner/src/agent-manager.ts`](../apps/runner/src/agent-manager.ts).
 - `agent_logs` uses a nonnegative decimal byte cursor. Continue with
   `nextCursor` while `hasMore` is true. `truncated` means the requested cursor

@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { AgentResultDataSchema, RunnerAgentsConfigSchema, TOOL_SCHEMA_BY_NAME } from '@cloud-harness/contracts';
+import { AgentListDataSchema, AgentResultDataSchema, AgentStatusDataSchema, RunnerAgentsConfigSchema, TOOL_SCHEMA_BY_NAME } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentManager, agentVerdict, type AgentToolExecutor } from '../src/agent-manager.js';
+import { AgentManager, agentVerdict, classifyTerminalReason, type AgentToolExecutor } from '../src/agent-manager.js';
 import type { AgentGatewayControl, AgentLeaseGrant } from '../src/agent-gateway-control.js';
 import type { AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
 import { AgentStateRepository, type AgentEffectState } from '../src/agent-state-repository.js';
@@ -97,8 +97,8 @@ async function spawnRunning(context: Context, idempotencyKey = 'spawn-key'): Pro
   return agentId;
 }
 
-async function finish(context: Context, index: number, agentId: string, state: string): Promise<void> {
-  context.launcher.outputs[index]!.write(`${JSON.stringify({ type: 'terminal', state, usage })}\n`);
+async function finish(context: Context, index: number, agentId: string, state: string, error?: string): Promise<void> {
+  context.launcher.outputs[index]!.write(`${JSON.stringify({ type: 'terminal', state, usage, ...(error !== undefined ? { error } : {}) })}\n`);
   await vi.waitFor(() => expect(context.repository.findAgent(context.record.ownerId, context.record.id, agentId)?.status).toBe(state));
 }
 
@@ -138,7 +138,9 @@ describe('agent_result', () => {
     const context = setup();
     const agentId = await spawnRunning(context);
     const data = await result(context, agentId);
-    expect(data).toMatchObject({ agentId, status: 'RUNNING', ready: false, outcome: null, nextAction: 'WAIT', terminalAt: null, durationMs: null });
+    expect(data).toMatchObject({ agentId, status: 'RUNNING', ready: false, outcome: null, nextAction: 'WAIT', terminalReasonCode: null, terminalAt: null, durationMs: null });
+    const status = AgentStatusDataSchema.parse((await context.manager.dispatch(context.record.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId })).data);
+    expect(status).toMatchObject({ agentId, status: 'RUNNING', terminalReasonCode: null });
   });
 
   it('reports a successful run as UNVERIFIED, never VERIFIED, and counts reads apart from mutations', async () => {
@@ -149,9 +151,11 @@ describe('agent_result', () => {
     await finish(context, 0, agentId, 'SUCCEEDED');
     const data = await result(context, agentId);
     expect(data).toMatchObject({
-      status: 'SUCCEEDED', ready: true, outcome: 'UNVERIFIED', nextAction: 'NONE', outcomeUnknown: false,
+      status: 'SUCCEEDED', ready: true, outcome: 'UNVERIFIED', nextAction: 'NONE', terminalReasonCode: null, outcomeUnknown: false,
       evidence: { effects: { intent: 0, dispatched: 0, applied: 1, rejected: 0, unknown: 0 }, reads: 1 }
     });
+    const status = AgentStatusDataSchema.parse((await context.manager.dispatch(context.record.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId })).data);
+    expect(status).toMatchObject({ status: 'SUCCEEDED', terminalReasonCode: null });
     expect(data.durationMs).toEqual(expect.any(Number));
     expect(data.usage).toMatchObject({ inputTokens: expect.any(Number) });
   });
@@ -204,8 +208,74 @@ describe('agent_result', () => {
     store.updateFenced(record.id, record.generation, ['ACTIVE'], { status: 'CLOSED' });
     expect(repository.compactClosedWorkspace(record.ownerId, record.id, record.generation, Date.now() + 2_000)).toBe(1);
     expect(await result(context, agentId)).toMatchObject({
-      status: 'SUCCEEDED', ready: true, outcome: null, outcomeUnknown: true, evidence: null, compacted: true
+      status: 'SUCCEEDED', ready: true, outcome: null, terminalReasonCode: null, outcomeUnknown: true, evidence: null, compacted: true
     });
+  });
+
+  it('exposes classified terminalReasonCode across agent_status, agent_list and agent_result', async () => {
+    const context = setup();
+    const agentId = await spawnRunning(context, 'spawn-key-reason-code');
+    await finish(context, 0, agentId, 'LIMIT_EXCEEDED', 'model_input_budget_exhausted: input tokens budget exhausted: requested 900, remaining 10');
+
+    const status = AgentStatusDataSchema.parse((await context.manager.dispatch(context.record.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId })).data);
+    expect(status).toMatchObject({ status: 'LIMIT_EXCEEDED', terminalReasonCode: 'GATEWAY_BUDGET_REFUSED' });
+
+    const listed = AgentListDataSchema.parse((await context.manager.dispatch(context.record.ownerId, context.record, 'agent_list', { workspaceId: context.record.id })).data);
+    expect(listed.agents.find((entry) => entry.agentId === agentId)).toMatchObject({ terminalReasonCode: 'GATEWAY_BUDGET_REFUSED' });
+
+    expect(await result(context, agentId)).toMatchObject({
+      status: 'LIMIT_EXCEEDED', outcome: 'FAILED', nextAction: 'RAISE_BUDGET', terminalReasonCode: 'GATEWAY_BUDGET_REFUSED'
+    });
+  });
+});
+
+describe('classifyTerminalReason', () => {
+  it('returns null for non-terminal statuses, SUCCEEDED runs, and empty reasons', () => {
+    for (const status of ['SPAWNING', 'RUNNING', 'CANCELLING'] as const) {
+      expect(classifyTerminalReason({ status, terminalReason: 'agent TTL expired' })).toBeNull();
+    }
+    expect(classifyTerminalReason({ status: 'SUCCEEDED', terminalReason: 'agent succeeded' })).toBeNull();
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: null })).toBeNull();
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: '' })).toBeNull();
+  });
+
+  it('classifies every runner-owned, worker-owned and gateway budget reason code', () => {
+    expect(classifyTerminalReason({ status: 'TIMED_OUT', terminalReason: 'agent TTL expired' })).toBe('TTL_EXPIRED');
+    expect(classifyTerminalReason({ status: 'TIMED_OUT', terminalReason: 'agent deadline exceeded' })).toBe('TTL_EXPIRED');
+
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'agent output byte budget is exhausted' })).toBe('OUTPUT_BYTES_EXHAUSTED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'agent log event exceeds configured size' })).toBe('OUTPUT_BYTES_EXHAUSTED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'output byte limit exceeded' })).toBe('OUTPUT_BYTES_EXHAUSTED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'event byte limit exceeded' })).toBe('OUTPUT_BYTES_EXHAUSTED');
+
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'agent usage record budget exhausted' })).toBe('USAGE_RECORDS_EXHAUSTED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'durable agent session exceeded its size limit or a session byte budget' })).toBe('SESSION_SIZE_EXCEEDED');
+
+    for (const gatewayReason of [
+      'budget_exceeded: request denied',
+      'model_budget_exhausted',
+      'model_input_budget_exhausted',
+      'model_output_budget_exhausted',
+      'model_cost_budget_exhausted',
+      'model gateway: input tokens budget exhausted: requested 900, remaining 10'
+    ]) {
+      expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: gatewayReason })).toBe('GATEWAY_BUDGET_REFUSED');
+      expect(classifyTerminalReason({ status: 'FAILED', terminalReason: gatewayReason })).toBe('GATEWAY_BUDGET_REFUSED');
+    }
+    // Custom cancellation text mentioning a budget keyword is not a gateway refusal.
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'user cancelled after budget_exceeded note' })).toBe('UNCLASSIFIED');
+
+    expect(classifyTerminalReason({ status: 'INTERRUPTED', terminalReason: 'agent runtime exited before terminal record (1)' })).toBe('RUNTIME_EXITED');
+    expect(classifyTerminalReason({ status: 'INTERRUPTED', terminalReason: 'agent runtime failed' })).toBe('RUNTIME_EXITED');
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'runner stopping' })).toBe('RUNNER_STOPPING');
+    expect(classifyTerminalReason({ status: 'INTERRUPTED', terminalReason: 'runner restart interrupted agent execution' })).toBe('RUNNER_RESTART');
+  });
+
+  it('returns UNCLASSIFIED for non-runner errors rather than guessing', () => {
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: '429 Rate limit reached for requests' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: '413 model_bound_exceeded' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'cancelled by owner' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: 'docker launch failed' })).toBe('UNCLASSIFIED');
   });
 });
 
@@ -222,6 +292,8 @@ describe('agentVerdict', () => {
       .toEqual({ outcome: 'PARTIAL', nextAction: 'RAISE_BUDGET' });
     expect(verdict('LIMIT_EXCEEDED', none, false, false, 'cost budget exhausted: requested 4000, remaining 0')).toEqual({ outcome: 'FAILED', nextAction: 'RAISE_BUDGET' });
     expect(verdict('LIMIT_EXCEEDED', none, false, false, 'agent output byte budget is exhausted')).toEqual({ outcome: 'FAILED', nextAction: 'RAISE_BUDGET' });
+    expect(verdict('LIMIT_EXCEEDED', none, false, false, 'output byte limit exceeded')).toEqual({ outcome: 'FAILED', nextAction: 'RAISE_BUDGET' });
+    expect(verdict('LIMIT_EXCEEDED', none, false, false, 'agent usage record budget exhausted')).toEqual({ outcome: 'FAILED', nextAction: 'RAISE_BUDGET' });
     // Provider throttling, a per-request bound and an unclassified limit are not fixed by a larger budget.
     expect(verdict('LIMIT_EXCEEDED', none, false, false, '429 Rate limit reached for requests')).toEqual({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });
     expect(verdict('LIMIT_EXCEEDED', none, false, false, '413 model_bound_exceeded')).toEqual({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });

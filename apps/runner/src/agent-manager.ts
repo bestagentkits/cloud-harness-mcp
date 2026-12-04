@@ -232,13 +232,19 @@ const GATEWAY_BUDGET_REFUSAL = /\b(?:budget_exceeded|model_(?:(?:input|output|co
  * read-time classification, and it is why a persisted reason code is the durable fix.
  */
 export function classifyTerminalReason(record: Pick<AgentRecord, 'status' | 'terminalReason'>): AgentTerminalReasonCode | null {
+  if (!terminalStatuses.has(record.status) || record.status === 'SUCCEEDED') return null;
   const reason = record.terminalReason;
   if (reason === null || reason === '') return null;
-  if (reason === 'agent TTL expired') return 'TTL_EXPIRED';
-  if (reason.includes('agent output byte budget is exhausted') || reason.includes('agent log event exceeds configured size')) return 'OUTPUT_BYTES_EXHAUSTED';
+  if (reason === 'agent TTL expired' || reason === 'agent deadline exceeded') return 'TTL_EXPIRED';
+  if (
+    reason.includes('agent output byte budget is exhausted')
+    || reason.includes('agent log event exceeds configured size')
+    || reason.includes('output byte limit exceeded')
+    || reason.includes('event byte limit exceeded')
+  ) return 'OUTPUT_BYTES_EXHAUSTED';
   if (reason.includes('agent usage record budget exhausted')) return 'USAGE_RECORDS_EXHAUSTED';
   if (reason.includes('durable agent session exceeded its size limit or a session byte budget')) return 'SESSION_SIZE_EXCEEDED';
-  if (GATEWAY_BUDGET_REFUSAL.test(reason)) return 'GATEWAY_BUDGET_REFUSED';
+  if ((record.status === 'LIMIT_EXCEEDED' || record.status === 'FAILED') && GATEWAY_BUDGET_REFUSAL.test(reason)) return 'GATEWAY_BUDGET_REFUSED';
   if (reason.startsWith('agent runtime exited before terminal record') || reason.startsWith('agent runtime failed')) return 'RUNTIME_EXITED';
   if (reason === 'runner stopping') return 'RUNNER_STOPPING';
   if (reason.startsWith('runner restart')) return 'RUNNER_RESTART';

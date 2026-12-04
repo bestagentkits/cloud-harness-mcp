@@ -8,6 +8,7 @@ import {
   AgentEffectErrorCodeSchema,
   AgentProxyOperationSchema,
   AgentProxyReplayClassSchema,
+  AgentResultDataSchema,
   AgentStatusDataSchema,
   ApiConfigSchema,
   DEFAULT_RUNNER_AGENT_LIMITS,
@@ -1087,15 +1088,54 @@ describe('contracts', () => {
         settledAt: null
       },
       terminalReason: null,
+      terminalReasonCode: null,
       outcomeUnknown: false
     };
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'GATEWAY_BUDGET_REFUSED' })).not.toThrow();
     // The ledger can hold no row for a lease, which the projection reports rather than inventing.
     expect(() => AgentStatusDataSchema.parse({ ...data, lease: null })).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, ownerId: 'must-not-be-public' })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, status: 'UNKNOWN' })).toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'NOT_A_CODE' })).toThrow();
     // The projection is strict: a lease block that omits its state is not silently defaulted.
     expect(() => AgentStatusDataSchema.parse({ ...data, lease: { reservedMicros: 1 } })).toThrow();
+  });
+
+  it('validates agent result payload including strict terminalReasonCode', () => {
+    const workspaceId = `ws_${'a'.repeat(24)}`;
+    const agentId = `agent_${'b'.repeat(24)}`;
+    const data = {
+      agentId,
+      workspaceId,
+      generation: 1,
+      status: 'LIMIT_EXCEEDED',
+      ready: true,
+      outcome: 'FAILED',
+      nextAction: 'RAISE_BUDGET',
+      terminalReason: 'model_input_budget_exhausted: input tokens budget exhausted: requested 900, remaining 10',
+      terminalReasonCode: 'GATEWAY_BUDGET_REFUSED',
+      outcomeUnknown: false,
+      startedAt: '2026-08-17T00:00:01.000Z',
+      terminalAt: '2026-08-17T00:00:10.000Z',
+      durationMs: 9_000,
+      budget: { ttlSeconds: 1_800, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
+      usage: { inputTokens: 10, outputTokens: 5, costMicros: 20, outputBytes: 100, eventCount: 2, toolTimeMs: 5, wallTimeMs: 50 },
+      lease: null,
+      evidence: { effects: { intent: 0, dispatched: 0, applied: 0, rejected: 0, unknown: 0 }, reads: 1 }
+    };
+    expect(() => AgentResultDataSchema.parse(data)).not.toThrow();
+    expect(() => AgentResultDataSchema.parse({ ...data, terminalReasonCode: null })).not.toThrow();
+    expect(() => AgentResultDataSchema.parse({
+      agentId, workspaceId, generation: 1, status: 'FAILED', ready: true, outcome: null, nextAction: 'NONE',
+      terminalReason: null, terminalReasonCode: null, outcomeUnknown: true,
+      startedAt: null, terminalAt: null, durationMs: null, budget: null, usage: null, lease: null, evidence: null,
+      compacted: true
+    })).not.toThrow();
+    const withoutCode: Record<string, unknown> = { ...data };
+    delete withoutCode.terminalReasonCode;
+    expect(() => AgentResultDataSchema.parse(withoutCode)).toThrow();
+    expect(() => AgentResultDataSchema.parse({ ...data, terminalReasonCode: 'UNKNOWN_CODE' })).toThrow();
   });
 
   it('validates bounded compacted agent outcome evidence', () => {
