@@ -414,7 +414,10 @@ Agent calls do not refresh the parent workspace idle TTL.
   `SPAWNING`, `RUNNING`, and `CANCELLING` are nonterminal; `SUCCEEDED`,
   `FAILED`, `CANCELLED`, `TIMED_OUT`, `LIMIT_EXCEEDED`, and `INTERRUPTED` are
   terminal. `LIMIT_EXCEEDED` means a harness limit stopped the run, for
-  example its output, event, or tool-result byte bounds, a model turn that
+  example its output, event, or tool-result byte bounds, its per-agent record
+  budget (a run that reports more `usage` records than `AGENT_MAX_LOG_EVENTS`
+  ends `LIMIT_EXCEEDED` and further usage records are dropped, while its
+  terminal record still reconciles cumulative usage once), a model turn that
   stopped at its output token cap, or a Model Gateway budget refusal or request
   bound recognised by the gateway's own error code. A run the provider
   throttled or rejected (a provider 429, rate limit, quota, or provider 413)
