@@ -1,3 +1,10 @@
+# [2.7.0-beta.6](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.5...v2.7.0-beta.6) (2026-12-04)
+
+
+### Bug Fixes
+
+* **runner:** let the first decided terminal own the settlement ([#553](https://github.com/bestagentkits/cloud-harness-mcp/issues/553)) ([#734](https://github.com/bestagentkits/cloud-harness-mcp/issues/734)) ([7a7f123](https://github.com/bestagentkits/cloud-harness-mcp/commit/7a7f123d15c4a7bcceca551ee784b74a4e3be384))
+
 # [2.7.0-beta.5](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.4...v2.7.0-beta.5) (2026-12-04)
 
 
