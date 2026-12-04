@@ -220,34 +220,54 @@ export type AgentManagerDependencies = {
  * existed. Dropping the message match would be a behaviour change that cannot be verified without a
  * live gateway refusal, so it is not made here.
  */
-const GATEWAY_BUDGET_REFUSAL = /\b(?:budget_exceeded|model_(?:(?:input|output|cost)_)?budget_exhausted)\b|budget exhausted: requested/u;
+const GATEWAY_BUDGET_REFUSAL = /\b(?:budget_exceeded|model[\s_](?:(?:input|output|cost)[\s_])?budget[\s_]exhausted)\b|budget exhausted: requested/iu;
 
 /**
- * Classifies what ended an agent from its persisted terminal reason, so a client branches on a code
- * instead of parsing the text.
+ * Classifies what ended an agent from its persisted terminal status and reason, so a client
+ * branches on a code instead of parsing text.
  *
- * Only reasons the runner writes itself, and the gateway's structured refusal codes, can be named at
- * read time. A reason the runner did not write — a launch failure or a runtime error carries the
- * underlying message — is `UNCLASSIFIED` rather than guessed at. That is the honest limit of
- * read-time classification, and it is why a persisted reason code is the durable fix.
+ * Every branch is gated by its owning terminal status and uses exact matching for fixed
+ * runner/worker literals, so caller-supplied cancel text or wrapped upstream error prose cannot
+ * spoof a runner code or advise `RAISE_BUDGET`. Unrecognised reasons — including provider errors,
+ * custom cancel reasons, and worker limits without a dedicated code (`event count limit exceeded`,
+ * `model output token limit exceeded`, `tool result exceeds job byte limit`) — return
+ * `UNCLASSIFIED` honestly at read time rather than guessing.
  */
 export function classifyTerminalReason(record: Pick<AgentRecord, 'status' | 'terminalReason'>): AgentTerminalReasonCode | null {
   if (!terminalStatuses.has(record.status) || record.status === 'SUCCEEDED') return null;
   const reason = record.terminalReason;
   if (reason === null || reason === '') return null;
-  if (reason === 'agent TTL expired' || reason === 'agent deadline exceeded') return 'TTL_EXPIRED';
+  if (record.status === 'TIMED_OUT' && (reason === 'agent TTL expired' || reason === 'agent deadline exceeded')) {
+    return 'TTL_EXPIRED';
+  }
   if (
-    reason.includes('agent output byte budget is exhausted')
-    || reason.includes('agent log event exceeds configured size')
-    || reason.includes('output byte limit exceeded')
-    || reason.includes('event byte limit exceeded')
+    record.status === 'LIMIT_EXCEEDED'
+    && (
+      reason === 'agent output byte budget is exhausted'
+      || reason === 'agent log event exceeds configured size'
+      || reason === 'output byte limit exceeded'
+      || reason === 'event byte limit exceeded'
+    )
   ) return 'OUTPUT_BYTES_EXHAUSTED';
-  if (reason.includes('agent usage record budget exhausted')) return 'USAGE_RECORDS_EXHAUSTED';
-  if (reason.includes('durable agent session exceeded its size limit or a session byte budget')) return 'SESSION_SIZE_EXCEEDED';
-  if ((record.status === 'LIMIT_EXCEEDED' || record.status === 'FAILED') && GATEWAY_BUDGET_REFUSAL.test(reason)) return 'GATEWAY_BUDGET_REFUSED';
-  if (reason.startsWith('agent runtime exited before terminal record') || reason.startsWith('agent runtime failed')) return 'RUNTIME_EXITED';
-  if (reason === 'runner stopping') return 'RUNNER_STOPPING';
-  if (reason.startsWith('runner restart')) return 'RUNNER_RESTART';
+  if (record.status === 'LIMIT_EXCEEDED' && reason === 'agent usage record budget exhausted') {
+    return 'USAGE_RECORDS_EXHAUSTED';
+  }
+  if (
+    record.status === 'LIMIT_EXCEEDED'
+    && (
+      reason === 'durable agent session exceeded its size limit or a session byte budget'
+      || reason === 'agent session storage exceeded its size limit'
+    )
+  ) return 'SESSION_SIZE_EXCEEDED';
+  if ((record.status === 'LIMIT_EXCEEDED' || record.status === 'FAILED') && GATEWAY_BUDGET_REFUSAL.test(reason)) {
+    return 'GATEWAY_BUDGET_REFUSED';
+  }
+  if (
+    record.status === 'INTERRUPTED'
+    && (reason.startsWith('agent runtime exited before terminal record') || reason === 'agent runtime failed')
+  ) return 'RUNTIME_EXITED';
+  if (record.status === 'CANCELLED' && reason === 'runner stopping') return 'RUNNER_STOPPING';
+  if (record.status === 'INTERRUPTED' && reason.startsWith('runner restart')) return 'RUNNER_RESTART';
   return 'UNCLASSIFIED';
 }
 

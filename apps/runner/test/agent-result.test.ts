@@ -239,7 +239,7 @@ describe('classifyTerminalReason', () => {
     expect(classifyTerminalReason({ status: 'FAILED', terminalReason: '' })).toBeNull();
   });
 
-  it('classifies every runner-owned, worker-owned and gateway budget reason code', () => {
+  it('classifies each named runner/worker terminal literal and gateway budget refusal under its valid status', () => {
     expect(classifyTerminalReason({ status: 'TIMED_OUT', terminalReason: 'agent TTL expired' })).toBe('TTL_EXPIRED');
     expect(classifyTerminalReason({ status: 'TIMED_OUT', terminalReason: 'agent deadline exceeded' })).toBe('TTL_EXPIRED');
 
@@ -250,6 +250,7 @@ describe('classifyTerminalReason', () => {
 
     expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'agent usage record budget exhausted' })).toBe('USAGE_RECORDS_EXHAUSTED');
     expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'durable agent session exceeded its size limit or a session byte budget' })).toBe('SESSION_SIZE_EXCEEDED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'agent session storage exceeded its size limit' })).toBe('SESSION_SIZE_EXCEEDED');
 
     for (const gatewayReason of [
       'budget_exceeded: request denied',
@@ -257,13 +258,12 @@ describe('classifyTerminalReason', () => {
       'model_input_budget_exhausted',
       'model_output_budget_exhausted',
       'model_cost_budget_exhausted',
+      'Model input budget exhausted',
       'model gateway: input tokens budget exhausted: requested 900, remaining 10'
     ]) {
       expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: gatewayReason })).toBe('GATEWAY_BUDGET_REFUSED');
       expect(classifyTerminalReason({ status: 'FAILED', terminalReason: gatewayReason })).toBe('GATEWAY_BUDGET_REFUSED');
     }
-    // Custom cancellation text mentioning a budget keyword is not a gateway refusal.
-    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'user cancelled after budget_exceeded note' })).toBe('UNCLASSIFIED');
 
     expect(classifyTerminalReason({ status: 'INTERRUPTED', terminalReason: 'agent runtime exited before terminal record (1)' })).toBe('RUNTIME_EXITED');
     expect(classifyTerminalReason({ status: 'INTERRUPTED', terminalReason: 'agent runtime failed' })).toBe('RUNTIME_EXITED');
@@ -271,9 +271,23 @@ describe('classifyTerminalReason', () => {
     expect(classifyTerminalReason({ status: 'INTERRUPTED', terminalReason: 'runner restart interrupted agent execution' })).toBe('RUNNER_RESTART');
   });
 
-  it('returns UNCLASSIFIED for non-runner errors rather than guessing', () => {
+  it('rejects status-mismatched cancel text and wrapped upstream prose so callers cannot spoof codes', () => {
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'agent TTL expired' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'runner restart planned' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'agent runtime failed' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'cancelled after output byte limit exceeded' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'user cancelled after budget_exceeded note' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: 'upstream said: output byte limit exceeded' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: '413 model_bound_exceeded: output byte limit exceeded' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: 'runner stopping' })).toBe('UNCLASSIFIED');
+  });
+
+  it('returns UNCLASSIFIED for non-runner errors and uncoded worker limits rather than guessing', () => {
     expect(classifyTerminalReason({ status: 'FAILED', terminalReason: '429 Rate limit reached for requests' })).toBe('UNCLASSIFIED');
     expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: '413 model_bound_exceeded' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'event count limit exceeded' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'model output token limit exceeded' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'tool result exceeds job byte limit' })).toBe('UNCLASSIFIED');
     expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'cancelled by owner' })).toBe('UNCLASSIFIED');
     expect(classifyTerminalReason({ status: 'FAILED', terminalReason: 'docker launch failed' })).toBe('UNCLASSIFIED');
   });

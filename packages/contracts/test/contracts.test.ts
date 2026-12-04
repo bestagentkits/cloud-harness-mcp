@@ -1098,6 +1098,9 @@ describe('contracts', () => {
     expect(() => AgentStatusDataSchema.parse({ ...data, ownerId: 'must-not-be-public' })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, status: 'UNKNOWN' })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'NOT_A_CODE' })).toThrow();
+    const withoutCode: Record<string, unknown> = { ...data };
+    delete withoutCode.terminalReasonCode;
+    expect(() => AgentStatusDataSchema.parse(withoutCode)).toThrow();
     // The projection is strict: a lease block that omits its state is not silently defaulted.
     expect(() => AgentStatusDataSchema.parse({ ...data, lease: { reservedMicros: 1 } })).toThrow();
   });
@@ -1152,6 +1155,7 @@ describe('contracts', () => {
     };
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, ownerId: 'must-not-be-public' })).toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: null })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, compacted: false })).toThrow();
   });
 

@@ -476,7 +476,8 @@ Agent calls do not refresh the parent workspace idle TTL.
 - `agent_cancel` is idempotent and cancels descendants in post-order before the
   target. Its bounded result identifies the affected agents; terminal agents
   are not restarted.
-- `agent_list` returns a bounded workspace-scoped page without log payloads.
+- `agent_list` returns a bounded workspace-scoped page of live `agent_status`
+  entries (including `lease` and `terminalReasonCode`) without log payloads.
   Its cursor is opaque (unlike a log cursor), and optional parent/status
   filters narrow the page.
 

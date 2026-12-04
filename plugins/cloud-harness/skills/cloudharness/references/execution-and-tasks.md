@@ -239,7 +239,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 <!-- cloudharness-tool:agent_status -->
 ### `agent_status`
 
-Read the execution state, budgets, and terminal summary of one coding agent.
+Read the execution state, budgets, lease accounting, and terminal summary (including structured `terminalReasonCode`) of one coding agent.
 
 - Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`.
 <!-- cloudharness-example:agent_status
@@ -282,7 +282,7 @@ Cancel an in-flight coding agent and cascade cancellation to all its child agent
 <!-- cloudharness-tool:agent_list -->
 ### `agent_list`
 
-List coding agents in a workspace with bounded pagination.
+List coding agents in a workspace with bounded pagination (each entry uses the live `agent_status` projection including `terminalReasonCode`).
 
 - Optional: `workspaceId`, `parentAgentId`, `status`, `cursor`, `limit`.
 
