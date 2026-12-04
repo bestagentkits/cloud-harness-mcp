@@ -574,6 +574,26 @@ export function bindAutomationSecretReveal({ secret, secretField, urlField, copy
 }
 
 /**
+ * The create or update body for the MCP server dialog. `McpGatewayUpdateInputSchema` is strict and has
+ * no `enabled`, so an edit must omit it: a changed state is applied through its own lane
+ * (`POST /mcp-servers/:id/enabled`) with the generation the update returned. A create still carries it.
+ */
+export function mcpServerFormInput(values, editing) {
+  const description = String(values.description ?? '').trim();
+  const payload = {
+    name: String(values.name ?? '').trim(),
+    ...(description ? { description } : (editing ? { description: null } : {})),
+    transport: values.transport,
+    endpoint: String(values.endpoint ?? '').trim(),
+    headers: values.headers
+  };
+  if (!editing) payload.enabled = Boolean(values.enabled);
+  if (values.oauth) payload.oauth = values.oauth;
+  else if (editing) payload.oauth = null;
+  return payload;
+}
+
+/**
  * The workspace lifecycle write for the edited panel values, or the field errors that block it. Only fields
  * whose value changed are sent, in seconds, with the revision the panel loaded so a concurrent save from
  * elsewhere surfaces as a conflict instead of being overwritten. The runner re-validates every rule here.
@@ -4350,6 +4370,9 @@ export function initializeDashboard() {
     form.elements.transport.value = server?.transport ?? 'streamable-http';
     form.elements.endpoint.value = server ? mcpServerEndpoint(server) : '';
     form.elements.enabled.checked = server ? server.enabled !== false : true;
+    // The strict update schema has no `enabled`, so a changed state goes through its own lane after
+    // the update. Remember what the dialog opened with to decide whether that call is needed.
+    form.dataset.initialEnabled = String(form.elements.enabled.checked);
     const oauthSecret = form.elements.oauthClientSecretRef;
     oauthSecret.replaceChildren(mcpOption('None (public client)', ''));
     for (const name of new Set([...secrets.map((secret) => secret.name), ...(server?.oauth?.clientSecretRef ? [server.oauth.clientSecretRef] : [])])) oauthSecret.appendChild(mcpOption(name, name));
@@ -4471,20 +4494,28 @@ export function initializeDashboard() {
         return;
       }
       const serverId = form.elements.serverId.value;
-      const description = String(form.elements.description.value ?? '').trim();
-      const payload = {
-        name: form.elements.name.value.trim(),
-        ...(description ? { description } : (serverId ? { description: null } : {})),
+      const editing = Boolean(serverId);
+      const enabled = form.elements.enabled.checked;
+      const expectedGeneration = Number(form.elements.expectedGeneration.value);
+      const payload = mcpServerFormInput({
+        name: form.elements.name.value,
+        description: form.elements.description.value,
         transport: form.elements.transport.value,
-        endpoint: form.elements.endpoint.value.trim(),
+        endpoint: form.elements.endpoint.value,
         headers: mcpHeadersFromForm(form),
-        enabled: form.elements.enabled.checked
-      };
-      const oauthConfig = mcpOAuthFromForm(form);
-      if (oauthConfig) payload.oauth = oauthConfig;
-      else if (serverId) payload.oauth = null;
-      const action = serverId
-        ? () => updateMcpServer(serverId, { ...payload, expectedGeneration: Number(form.elements.expectedGeneration.value) })
+        oauth: mcpOAuthFromForm(form),
+        enabled
+      }, editing);
+      const action = editing
+        ? async () => {
+          const updated = await updateMcpServer(serverId, { ...payload, expectedGeneration });
+          // `enabled` is not part of the strict update schema: it has its own lane and its own
+          // generation fence, so a changed state is applied there with the generation the update
+          // just returned. Sending it in the PATCH body is refused as invalid input.
+          if (enabled !== (form.dataset.initialEnabled === 'true')) {
+            await setMcpServerEnabled(serverId, enabled, Number(updated?.data?.generation));
+          }
+        }
         : () => createMcpServer({ ...payload, permissionDefault: 'allow', expectedGeneration: 0 });
       void submitForm(form, 'Saving…', action, async () => {
         document.querySelector('#mcp-server-dialog')?.close();

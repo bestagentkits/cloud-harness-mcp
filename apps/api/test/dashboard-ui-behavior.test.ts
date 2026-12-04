@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { McpGatewayUpdateInputSchema } from '@cloud-harness/contracts';
 import {
-  apiKeyCreateInput, conflictRecovery, createApiKeyRevealController, createAsyncDialogController, createModalController, githubCallbackParameters, resolveGitHubCallback,
+  apiKeyCreateInput, conflictRecovery, createApiKeyRevealController, createAsyncDialogController, createModalController, githubCallbackParameters, mcpServerFormInput, resolveGitHubCallback,
   parseDotEnv, renderWorkspaceDrawer, resetWriteOnlyFields, submitPatchEdit, submitPatchForm, validateSecretClient,
   THEME_ORDER, nextTheme, themeActionLabel,
   PALETTE_BATCH_SIZE, chunkPaletteRequests, isPaletteHotkey, buildPaletteIndex, rankPaletteMatches,
@@ -10,6 +11,44 @@ import { githubRefusalMessage, githubUserAuthorizationReason, renderApiKeyIndex,
 import { FakeElement } from './dashboard-test-dom.js';
 
 describe('dashboard UI behavior', () => {
+  it('keeps enabled out of the MCP server update body, where the strict schema would refuse it', () => {
+    const values = {
+      name: ' docs-server ',
+      description: '  ',
+      transport: 'streamable-http',
+      endpoint: ' https://example.test/mcp ',
+      headers: [{ name: 'x-team', value: 'platform' }],
+      oauth: null,
+      enabled: false
+    };
+
+    // An edit goes to PATCH, whose schema is strict and has no `enabled`; sending it is invalid input.
+    expect(mcpServerFormInput(values, true)).toEqual({
+      name: 'docs-server',
+      description: null,
+      transport: 'streamable-http',
+      endpoint: 'https://example.test/mcp',
+      headers: [{ name: 'x-team', value: 'platform' }],
+      oauth: null
+    });
+    expect(mcpServerFormInput(values, true)).not.toHaveProperty('enabled');
+    // The reason the edit body must omit it: the strict update schema refuses the key outright, so the
+    // body the classic shell used to send could never have saved.
+    expect(() => McpGatewayUpdateInputSchema.parse({ ...mcpServerFormInput(values, true), expectedGeneration: 3, enabled: false })).toThrow();
+    expect(McpGatewayUpdateInputSchema.parse({ ...mcpServerFormInput(values, true), expectedGeneration: 3 })).toBeTruthy();
+
+    // A create still carries it, and keeps a description instead of nulling it.
+    expect(mcpServerFormInput({ ...values, description: ' Docs ' }, false)).toEqual({
+      name: 'docs-server',
+      description: 'Docs',
+      transport: 'streamable-http',
+      endpoint: 'https://example.test/mcp',
+      headers: [{ name: 'x-team', value: 'platform' }],
+      enabled: false
+    });
+    expect(mcpServerFormInput({ ...values, oauth: { clientId: 'abc' } }, true).oauth).toEqual({ clientId: 'abc' });
+  });
+
   it('cycles the three theme states in order and names the next action', () => {
     expect(THEME_ORDER).toEqual(['system', 'light', 'dark']);
     expect(nextTheme('system')).toBe('light');
