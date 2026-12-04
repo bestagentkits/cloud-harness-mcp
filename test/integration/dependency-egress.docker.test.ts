@@ -39,6 +39,23 @@ function inputRules(): string[] {
     .split('\n').filter((line) => line.startsWith('-A INPUT'));
 }
 
+function forwardRules(): string[] {
+  return execFileSync('bash', ['-c', `${SUDO_PREFIX}$sudo iptables -w 10 -t filter -S FORWARD`], { encoding: 'utf8' })
+    .split('\n').filter((line) => line.startsWith('-A FORWARD'));
+}
+
+/**
+ * Polls until `predicate` holds, so a reaper-driven repair is awaited instead of raced. The reaper
+ * interval is 1s and one attestation is a container round trip, so 30s leaves room for several passes.
+ */
+async function waitFor(predicate: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 60; i++) {
+    if (predicate()) return;
+    await sleep(500);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
 let directory: string;
 let store: StateStore;
 let service: WorkspaceService;
@@ -159,17 +176,30 @@ describe.skipIf(!enabled)('dependency-access egress boundary', () => {
   it('repairs Tailscale-style head jumps inserted after setup and survives a redeploy re-run', async () => {
     // tailscaled head-inserts its own jumps whenever it starts; ts-input accepts
     // traffic on every interface, so it must never sit above the managed jump.
-    execFileSync('bash', ['-c',
-      SUDO_PREFIX +
-      `$sudo iptables -w 10 -N ${FOREIGN_INPUT} 2>/dev/null || true\n` +
-      `$sudo iptables -w 10 -F ${FOREIGN_INPUT}\n` +
-      `$sudo iptables -w 10 -A ${FOREIGN_INPUT} -p udp --dport 41641 -j ACCEPT\n` +
-      `$sudo iptables -w 10 -N ${FOREIGN_FORWARD} 2>/dev/null || true\n` +
-      `$sudo iptables -w 10 -F ${FOREIGN_FORWARD}\n` +
-      `$sudo iptables -w 10 -I INPUT 1 -j ${FOREIGN_INPUT}\n` +
-      `$sudo iptables -w 10 -I FORWARD 1 -j ${FOREIGN_FORWARD}`
-    ], { stdio: 'inherit' });
-    expect(inputRules()[0]).toBe(`-A INPUT -j ${FOREIGN_INPUT}`);
+    // The reaper tick is held while this test writes the host ruleset: a 1s tick would otherwise
+    // attest a half-applied ruleset mid-mutation and fence a healthy workspace for drift that the
+    // next attestation repairs. Attestation inside workspace_open and the reaper itself are untouched.
+    service.setReaperPaused(true);
+    try {
+      execFileSync('bash', ['-c',
+        SUDO_PREFIX +
+        `$sudo iptables -w 10 -N ${FOREIGN_INPUT} 2>/dev/null || true\n` +
+        `$sudo iptables -w 10 -F ${FOREIGN_INPUT}\n` +
+        `$sudo iptables -w 10 -A ${FOREIGN_INPUT} -p udp --dport 41641 -j ACCEPT\n` +
+        `$sudo iptables -w 10 -N ${FOREIGN_FORWARD} 2>/dev/null || true\n` +
+        `$sudo iptables -w 10 -F ${FOREIGN_FORWARD}\n` +
+        `$sudo iptables -w 10 -I INPUT 1 -j ${FOREIGN_INPUT}\n` +
+        `$sudo iptables -w 10 -I FORWARD 1 -j ${FOREIGN_FORWARD}`
+      ], { stdio: 'inherit' });
+      expect(inputRules()[0]).toBe(`-A INPUT -j ${FOREIGN_INPUT}`);
+    } finally {
+      service.setReaperPaused(false);
+    }
+
+    // The reaper now sees the displaced jumps with no host writer in flight, so it has to repair the
+    // ordering defect itself rather than quarantine the already-running dependency workspace.
+    await waitFor(() => forwardRules()[0] === '-A FORWARD -j DOCKER-USER', 'the reaper to repair the FORWARD ordering defect');
+    expect(store.byId(depWorkspaceId!)?.status, `quarantined: ${store.byId(depWorkspaceId!)?.error}`).not.toBe('NETWORK_QUARANTINED');
 
     const opened = await service.execute('owner', 'workspace_open', {
       repositoryUrl: 'https://github.com/bestagentkits/cloud-harness-mcp.git',
@@ -190,15 +220,25 @@ describe.skipIf(!enabled)('dependency-access egress boundary', () => {
       await service.execute('owner', 'workspace_close', { workspaceId }).catch(() => undefined);
     }
 
-    // A redeploy re-runs provisioning; it must keep exactly one managed jump at rule 1.
-    provisionFirewall();
+    // A redeploy re-runs provisioning; it must keep exactly one managed jump at rule 1. The reaper
+    // tick is held across the re-run so it cannot attest a ruleset the script is still rewriting.
+    service.setReaperPaused(true);
+    try {
+      provisionFirewall();
+    } finally {
+      service.setReaperPaused(false);
+    }
     const rules = inputRules();
     expect(rules[0]).toBe(MANAGED_INPUT_JUMP);
     expect(rules.filter((rule) => rule === MANAGED_INPUT_JUMP)).toHaveLength(1);
     expect(rules).toContain(`-A INPUT -j ${FOREIGN_INPUT}`);
-    // The reaper repairs the same ordering defect instead of quarantining the
-    // already-running dependency workspace.
-    expect(store.byId(depWorkspaceId!)?.status).not.toBe('NETWORK_QUARANTINED');
+    // Let a full reaper pass attest the settled ruleset: it must leave the running dependency
+    // workspace alone. The record's error is asserted alongside the status so a future failure
+    // names the attestation reason in the CI log instead of only "expected not to be
+    // NETWORK_QUARANTINED".
+    await waitFor(() => forwardRules()[0] === '-A FORWARD -j DOCKER-USER', 'the reaper to settle the FORWARD chain after the redeploy');
+    await sleep(2_000);
+    expect(store.byId(depWorkspaceId!)?.status, `quarantined: ${store.byId(depWorkspaceId!)?.error}`).not.toBe('NETWORK_QUARANTINED');
   }, 180_000);
 
   it('quarantines the workspace when the host firewall drifts and stops all containers', async () => {

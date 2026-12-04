@@ -715,6 +715,8 @@ export class WorkspaceService {
   private readonly repairingExecutors = new Set<string>();
   private reaper?: NodeJS.Timeout | undefined;
   private reaperRunning = false;
+  /** While true the periodic reaper tick is skipped; an in-flight pass still finishes. Test seam only. */
+  private reaperPaused = false;
   /** Toolbox containers this runner is running now; the semaphore count and the sweep's exclusion list. */
   private readonly liveToolboxContainers = new Set<string>();
   /** With DOCKER_ON_DEMAND, when a reaper pass last saw Docker activity; startup reconciliation counts as activity. */
@@ -1111,7 +1113,7 @@ export class WorkspaceService {
     await this.reconcileJobDirectories();
     await this.agentManager?.start();
     this.reaper = setInterval(() => {
-      if (this.reaperRunning) return;
+      if (this.reaperRunning || this.reaperPaused) return;
       this.reaperRunning = true;
       void this.reapExpired().catch(() => undefined).finally(() => { this.reaperRunning = false; });
     }, this.config.reaperIntervalSeconds * 1_000);
@@ -1213,6 +1215,17 @@ export class WorkspaceService {
 
   beginShutdown(): void {
     this.agentManager?.fence();
+  }
+
+  /**
+   * Suspends or resumes the periodic reaper tick. A host-side test that mutates iptables directly
+   * cannot otherwise keep the reaper from attesting a half-applied ruleset and fencing a healthy
+   * workspace for drift it is about to repair itself. Attestation inside `workspace_open` and every
+   * other call path stays active, so quarantine on genuine drift is unchanged; only the background
+   * tick is held. A pass already running is allowed to finish.
+   */
+  setReaperPaused(paused: boolean): void {
+    this.reaperPaused = paused;
   }
 
   async stop(): Promise<void> {
@@ -7290,6 +7303,17 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
               error: `host firewall policy drift detected: ${attestation.reason}`
             });
             if (!fenced) continue;
+            // The reason decides whether this was real drift, a repair that did not converge, or an
+            // attestation that could not observe the host at all, so it has to reach the runner log
+            // and not only the workspace record.
+            process.stderr.write(`${JSON.stringify({
+              level: 'warn',
+              time: now,
+              msg: 'dependency-access workspace quarantined by the reaper',
+              workspaceId: fenced.id,
+              networkProfile: record.networkProfile,
+              reason: attestation.reason
+            })}\n`);
             this.operations.stopWorkspaceTerminals(fenced.id, 'workspace quarantined');
 
             // 2. Stop and remove all containers carrying this workspace's label, including privileged ephemerals
