@@ -1,3 +1,11 @@
+# [2.7.0-beta.5](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.4...v2.7.0-beta.5) (2026-12-04)
+
+
+### Bug Fixes
+
+* **runner:** make the egress reaper repair test deterministic ([#676](https://github.com/bestagentkits/cloud-harness-mcp/issues/676)) ([#731](https://github.com/bestagentkits/cloud-harness-mcp/issues/731)) ([e8c7705](https://github.com/bestagentkits/cloud-harness-mcp/commit/e8c77052e46ebcb5df43a906e19125bbb5b44a99))
+* **runner:** stop agent TTL timers and cancel rejections leaking ([#449](https://github.com/bestagentkits/cloud-harness-mcp/issues/449), [#574](https://github.com/bestagentkits/cloud-harness-mcp/issues/574)) ([#733](https://github.com/bestagentkits/cloud-harness-mcp/issues/733)) ([c3272b9](https://github.com/bestagentkits/cloud-harness-mcp/commit/c3272b9c485c6fb5c70f582905768e2b314fa50f))
+
 # [2.7.0-beta.4](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.3...v2.7.0-beta.4) (2026-12-02)
 
 
