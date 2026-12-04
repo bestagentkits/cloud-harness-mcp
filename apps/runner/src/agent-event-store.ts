@@ -125,12 +125,16 @@ export class AgentEventStore implements EventStore {
    * charging `agent.max_output_bytes`. Scoped strictly to `event.principalId`.
    */
   append(event: { principalId: string; runId: string; type: string; decision?: GateDecision; occurredAt: number }): void {
+    const eventType = event.type.trim();
+    if (eventType.length === 0 || eventType.length > 128) {
+      throw new HarnessError('INVALID_INPUT', 'agent event type must be between 1 and 128 characters');
+    }
     const record = this.repository.findAgentForPrincipal(event.principalId, event.runId);
     if (!record) {
       throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
     }
     const payload = JSON.stringify({
-      eventType: event.type,
+      eventType,
       ...(event.decision !== undefined ? { decision: event.decision } : {})
     });
     this.repository.appendSystemEvent(

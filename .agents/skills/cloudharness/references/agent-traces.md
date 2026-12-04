@@ -11,12 +11,14 @@ redacted preview (off by default, at most 512 bytes).
 
 Use traces to answer "where did the time and money go" after a run, to compare
 model profiles, and to explain a failed, cancelled, or timed-out run. Use
-`agent_status` and `agent_logs` while a run is still in progress.
+`agent_status`, `agent_logs`, and (when `AGENT_EVENTS_V2` is enabled)
+`agent_events` while a run is still in progress.
 
 ## Rules
 
-- All four tools are read-only and scoped to your identity. Another identity's
-  trace is reported as `NOT_FOUND`, exactly like a missing one.
+- All four trace tools (and `agent_events`) are read-only and scoped to your
+  identity. Another identity's trace or event stream is reported as `NOT_FOUND`,
+  exactly like a missing one.
 - `FEATURE_DISABLED` means the operator has not enabled traces. Do not retry;
   fall back to `agent_status` usage.
 - A trace outlives its workspace until retention removes it. `TRACE_EXPIRED`

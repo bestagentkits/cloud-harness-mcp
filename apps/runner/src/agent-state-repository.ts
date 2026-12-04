@@ -607,11 +607,14 @@ function nonnegativeInteger(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value < 0) throw new HarnessError('INVALID_INPUT', `${name} must be a nonnegative safe integer`);
 }
 
+const MAX_LOG_TIMESTAMP_MS = 8_640_000_000_000_000;
+
 function redactLogContent(content: string): string {
   return content
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gi, '$1[REDACTED]')
-    .replace(/\b((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;]{8,}/gi, '$1[REDACTED]');
+    .replace(/("(?:api[_-]?key|token|secret|password)"\s*:\s*")[^"\\]{8,}(")/gi, '$1[REDACTED]$2')
+    .replace(/\b((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;'"}\]]{8,}/gi, '$1[REDACTED]');
 }
 
 export class AgentStateRepository {
@@ -1446,6 +1449,9 @@ export class AgentStateRepository {
    */
   appendSystemEvent(ownerId: string, workspaceId: string, agentId: string, generation: number, eventType: string, content: string, now: number): AgentLogEvent {
     if (!/^[a-z][a-z0-9._-]{0,63}$/.test(eventType)) throw new HarnessError('INVALID_INPUT', 'invalid agent log event type');
+    if (!Number.isSafeInteger(now) || now < 0 || now > MAX_LOG_TIMESTAMP_MS) {
+      throw new HarnessError('INVALID_INPUT', 'agent log event timestamp is out of bounds');
+    }
     const redacted = redactLogContent(content);
     const byteLength = Buffer.byteLength(redacted, 'utf8');
     if (byteLength === 0) throw new HarnessError('INVALID_INPUT', 'agent log event content cannot be empty');
