@@ -1026,6 +1026,9 @@ describe('contracts', () => {
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, idempotencyKey: 'spawn-key-1234' })).not.toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, agentId, idempotencyKey: 'spawn-key-1234' })).toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_logs.parse({ workspaceId, agentId, cursor: '-1' })).toThrow();
+    expect(() => TOOL_SCHEMA_BY_NAME.agent_events.parse({ workspaceId, agentId, cursor: '0', limit: 25, types: ['lifecycle', 'tool'] })).not.toThrow();
+    expect(() => TOOL_SCHEMA_BY_NAME.agent_events.parse({ workspaceId, agentId, types: ['tool', 'tool'] })).toThrow();
+    expect(() => TOOL_SCHEMA_BY_NAME.agent_events.parse({ workspaceId, agentId, limit: 201 })).toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_message.parse({
       workspaceId, agentId, idempotencyKey: 'message-key-1234', mode: 'steer', message: ''
     })).toThrow();
@@ -1035,13 +1038,13 @@ describe('contracts', () => {
   it('publishes exact truthful agent annotations', () => {
     const specs = Object.fromEntries(TOOL_SPECS.filter(({ name }) => name.startsWith('agent_')).map((spec) => [spec.name, spec]));
     expect(Object.keys(specs).sort()).toEqual([
-      'agent_cancel', 'agent_list', 'agent_logs', 'agent_message', 'agent_result', 'agent_spawn', 'agent_status',
+      'agent_cancel', 'agent_events', 'agent_list', 'agent_logs', 'agent_message', 'agent_result', 'agent_spawn', 'agent_status',
       'agent_trace_export', 'agent_trace_get', 'agent_trace_spans', 'agent_traces_list'
     ].sort());
     expect(specs.agent_spawn).toMatchObject({ title: 'Spawn coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_message).toMatchObject({ title: 'Message coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_cancel).toMatchObject({ title: 'Cancel coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: false });
-    for (const name of ['agent_status', 'agent_result', 'agent_logs', 'agent_list', 'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export']) {
+    for (const name of ['agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_list', 'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export']) {
       expect(specs[name]).toMatchObject({ readOnly: true, destructive: false, idempotent: true, openWorld: false });
     }
   });

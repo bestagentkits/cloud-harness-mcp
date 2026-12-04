@@ -479,6 +479,19 @@ Agent calls do not refresh the parent workspace idle TTL.
   `nextCursor` while `hasMore` is true. `truncated` means the requested cursor
   predates `retainedBaseCursor`; it can also coexist with another bounded page,
   so neither flag should be treated as the other.
+- `agent_events` is a read-only, principal-scoped typed event reader over the
+  same `agent_log_watermarks` byte-offset cursor, refused with `NOT_SUPPORTED`
+  unless the owner set `AGENT_EVENTS_V2`. Each page returns canonical
+  `identity` (`missionId`, `lineageRootId`, `runId`, deterministic `attemptId`,
+  `agentId`, `generation`, `workspaceId`) and schema-versioned `AgentEvent`
+  records (`AgentEventSchema` in
+  [`packages/contracts/src/agent-events-api.ts`](../packages/contracts/src/agent-events-api.ts),
+  backed by `AgentEventStore` in
+  [`apps/runner/src/agent-event-store.ts`](../apps/runner/src/agent-event-store.ts)
+  without forking `AgentTraceStore`). Optional `types` filtering advances
+  `nextCursor` across scanned chunks so pagination never stalls; `truncated`
+  signals a retention gap before `retainedBaseCursor`. Existing `agent_logs`
+  and MCP Events webhook names/payloads remain unchanged.
 - `agent_message` accepts a bounded `steer` or `followUp` message and a
   message-specific idempotency key. `RESERVED` means delivery was durably
   admitted, `SENT` means it was written to the live worker channel (not that

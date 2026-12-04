@@ -922,6 +922,14 @@
       "openWorld": false
     },
     {
+      "name": "agent_events",
+      "title": "Read coding agent events",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
       "name": "agent_message",
       "title": "Message coding agent",
       "readOnly": false,

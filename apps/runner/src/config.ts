@@ -146,6 +146,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     'AGENT_WORKSPACE_SESSION_BYTES',
     'AGENT_DURABLE_RUNTIME_ENABLED',
     'AGENT_AUTONOMY_ENABLED',
+    'AGENT_EVENTS_V2',
     'AGENT_DURABLE_MAX_LINEAGE_BYTES',
     'AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE',
     'AGENT_MAX_COST_MICROS_PER_LINEAGE'
@@ -248,6 +249,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
       sessionPersistenceEnabled: process.env.AGENT_SESSION_PERSISTENCE_ENABLED,
       durableRuntimeEnabled: process.env.AGENT_DURABLE_RUNTIME_ENABLED,
       autonomyEnabled: process.env.AGENT_AUTONOMY_ENABLED,
+      eventsV2Enabled: process.env.AGENT_EVENTS_V2,
       limits: {
         globalActive: process.env.AGENT_GLOBAL_ACTIVE,
         principalActive: process.env.AGENT_PRINCIPAL_ACTIVE,
