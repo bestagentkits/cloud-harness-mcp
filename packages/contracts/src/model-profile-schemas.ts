@@ -71,6 +71,9 @@ export const ProviderCredentialMetadataSchema = z.object({
   provider: ModelProviderKindSchema,
   authMode: ProviderAuthModeSchema,
   activeVersion: z.number().int().positive(),
+  // The fence rotate and delete check. Clients must send the generation they last read, so a
+  // projection that omitted it made every fence compare against a guessed 1.
+  generation: z.number().int().positive(),
   status: ProviderCredentialStatusSchema,
   syncStatus: ProviderCredentialSyncStatusSchema,
   createdAt: z.number().int(),
