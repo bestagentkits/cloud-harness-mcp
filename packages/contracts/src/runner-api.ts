@@ -475,6 +475,22 @@ export const AgentLeaseAccountingSchema = z.object({
 }).strict();
 
 /**
+ * Cumulative estimated spend across an agent lineage (the root agent, its continuations, and its
+ * delegated children) from the durable spend ledger. Null when the ledger holds no row for the
+ * agent's lease or after compaction. `limitMicros` and `remainingMicros` are null unless the
+ * operator configured `AGENT_MAX_COST_MICROS_PER_LINEAGE`.
+ */
+export const AgentLineageSpendSchema = z.object({
+  lineageRootId: AgentIdSchema,
+  settledMicros: z.number().int().nonnegative(),
+  reservedMicros: z.number().int().nonnegative(),
+  unreconciledMicros: z.number().int().nonnegative(),
+  committedMicros: z.number().int().nonnegative(),
+  limitMicros: z.number().int().nonnegative().nullable(),
+  remainingMicros: z.number().int().nonnegative().nullable()
+}).strict();
+
+/**
  * A persisted Pi session. `continuable` means a new agent may continue the conversation through
  * `agent_spawn.continueFrom`; it never means interrupted work was restored.
  */
@@ -521,6 +537,7 @@ export const AgentLiveStatusDataSchema = z.object({
   // Null when the ledger holds no row for this agent's lease, which a compacted agent's tombstone
   // never does.
   lease: AgentLeaseAccountingSchema.nullable(),
+  lineageSpend: AgentLineageSpendSchema.nullable(),
   terminalReason: z.string().max(2_000).nullable(),
   terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
@@ -632,6 +649,7 @@ export const AgentResultDataSchema = z.object({
   budget: AgentBudgetSchema.nullable(),
   usage: AgentUsageSchema.nullable(),
   lease: AgentLeaseAccountingSchema.nullable(),
+  lineageSpend: AgentLineageSpendSchema.nullable(),
   evidence: z.object({ effects: AgentEffectCountsSchema, reads: z.number().int().nonnegative() }).strict().nullable(),
   session: AgentSessionStatusSchema.optional(),
   run: AgentRunStatusSchema.optional(),
@@ -647,6 +665,7 @@ export type AgentMessageDeliveryState = z.infer<typeof AgentMessageDeliveryState
 export type AgentBudget = z.infer<typeof AgentBudgetSchema>;
 export type AgentUsage = z.infer<typeof AgentUsageSchema>;
 export type AgentLeaseAccounting = z.infer<typeof AgentLeaseAccountingSchema>;
+export type AgentLineageSpend = z.infer<typeof AgentLineageSpendSchema>;
 export type AgentTerminalReasonCode = z.infer<typeof AgentTerminalReasonCodeSchema>;
 export type AgentStatusData = z.infer<typeof AgentStatusDataSchema>;
 export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;

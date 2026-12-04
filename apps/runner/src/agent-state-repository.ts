@@ -218,7 +218,7 @@ export type AgentSpawnReservation = {
    * concurrent spawns are serialised. Throwing refuses the spawn and rolls back
    * whatever it wrote.
    */
-  admit?: () => void;
+  admit?: (context: { lineageRootId: string }) => void;
 };
 export type AgentStatusTransition = {
   ownerId: string;
@@ -829,7 +829,13 @@ export class AgentStateRepository {
           );
         }
       }
-      input.admit?.();
+      const continuationRoot = predecessor ? this.spendLineageRoot(predecessor.predecessor.id) : undefined;
+      const parentRoot = input.parentAgentId !== undefined ? this.spendLineageRoot(input.parentAgentId) : undefined;
+      if (continuationRoot !== undefined && parentRoot !== undefined && continuationRoot !== parentRoot) {
+        throw new HarnessError('INVALID_INPUT', 'agent parent and continued session belong to different lineages');
+      }
+      const lineageRootId = continuationRoot ?? parentRoot ?? input.id;
+      input.admit?.({ lineageRootId });
 
       this.database.prepare(`INSERT INTO agents
         (id, owner_id, workspace_id, workspace_generation, parent_agent_id, parent_generation,
@@ -1122,6 +1128,36 @@ export class AgentStateRepository {
   lineageRoot(agentId: string): string {
     const row = this.database.prepare('SELECT root_agent_id FROM agent_sessions WHERE agent_id=?').get(agentId) as { root_agent_id: string } | undefined;
     return row?.root_agent_id ?? agentId;
+  }
+
+  /**
+   * The cumulative spend lineage root of an agent, walking both continuation chains
+   * (`agent_sessions.root_agent_id`) and delegation trees (`agents.parent_agent_id`). Kept separate
+   * from `lineageRoot` so durable session-store paths remain scoped strictly to session chains.
+   */
+  spendLineageRoot(agentId: string): string {
+    let current = agentId;
+    const visited = new Set<string>([current]);
+    for (let depth = 0; depth < 64; depth += 1) {
+      const session = this.database.prepare('SELECT root_agent_id FROM agent_sessions WHERE agent_id=?')
+        .get(current) as { root_agent_id: string } | undefined;
+      const nextFromSession = session?.root_agent_id;
+      if (nextFromSession && nextFromSession !== current && !visited.has(nextFromSession)) {
+        visited.add(nextFromSession);
+        current = nextFromSession;
+        continue;
+      }
+      const agent = this.database.prepare('SELECT parent_agent_id FROM agents WHERE id=?')
+        .get(current) as { parent_agent_id: string | null } | undefined;
+      const nextFromParent = agent?.parent_agent_id ?? undefined;
+      if (nextFromParent && nextFromParent !== current && !visited.has(nextFromParent)) {
+        visited.add(nextFromParent);
+        current = nextFromParent;
+        continue;
+      }
+      break;
+    }
+    return current;
   }
 
   findEffect(key: AgentEffectKey): AgentEffectRecord | undefined {

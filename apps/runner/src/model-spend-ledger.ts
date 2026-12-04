@@ -34,6 +34,7 @@ export type ModelSpendLedgerEntry = {
   profileKey: string;
   revisionId: string | null;
   agentId: string;
+  lineageRootId: string | null;
   workspaceId: string;
   dayKey: string;
   monthKey: string;
@@ -73,6 +74,10 @@ export type ModelSpendAdmission = {
   profileKey: string;
   revisionId: string | null;
   agentId: string;
+  /** Lineage root shared across continuations and delegated children; defaults to `agentId`. */
+  lineageRootId?: string;
+  /** Optional cumulative lineage ceiling enforced atomically inside admission. */
+  lineageLimitMicros?: number;
   workspaceId: string;
   reservedMicros: number;
   now: number;
@@ -111,6 +116,7 @@ type LedgerRow = {
   profile_key: string;
   revision_id: string | null;
   agent_id: string;
+  lineage_root_id: string | null;
   workspace_id: string;
   day_key: string;
   month_key: string;
@@ -152,6 +158,7 @@ export function initializeModelSpendSchema(database: DatabaseSync): void {
       profile_key TEXT NOT NULL,
       revision_id TEXT,
       agent_id TEXT NOT NULL,
+      lineage_root_id TEXT,
       workspace_id TEXT NOT NULL,
       day_key TEXT NOT NULL,
       month_key TEXT NOT NULL,
@@ -184,6 +191,11 @@ export function initializeModelSpendSchema(database: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS model_spend_policies_scope
       ON model_spend_policies(principal_id, COALESCE(profile_id, ''), period);
   `);
+  const columns = database.prepare('PRAGMA table_info(model_spend_ledger)').all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === 'lineage_root_id')) {
+    database.exec('ALTER TABLE model_spend_ledger ADD COLUMN lineage_root_id TEXT');
+  }
+  database.exec('CREATE INDEX IF NOT EXISTS model_spend_ledger_lineage ON model_spend_ledger(principal_id, lineage_root_id)');
 }
 
 export function utcDayKey(now: number): string {
@@ -201,6 +213,7 @@ function entryFromRow(row: LedgerRow): ModelSpendLedgerEntry {
     profileKey: row.profile_key,
     revisionId: row.revision_id,
     agentId: row.agent_id,
+    lineageRootId: row.lineage_root_id,
     workspaceId: row.workspace_id,
     dayKey: row.day_key,
     monthKey: row.month_key,
@@ -295,6 +308,24 @@ export class ModelSpendLedger {
     if (!Number.isSafeInteger(input.reservedMicros) || input.reservedMicros < 0) {
       throw new HarnessError('INVALID_INPUT', 'model spend reservation must be a nonnegative safe integer');
     }
+    if (input.lineageLimitMicros !== undefined && (!Number.isSafeInteger(input.lineageLimitMicros) || input.lineageLimitMicros < 0)) {
+      throw new HarnessError('INVALID_INPUT', 'model spend lineage ceiling must be a nonnegative safe integer');
+    }
+    const lineageRootId = input.lineageRootId ?? input.agentId;
+    if (input.lineageLimitMicros !== undefined) {
+      const committed = this.lineageTotals(input.principalId, lineageRootId).committedMicros;
+      if (committed + input.reservedMicros > input.lineageLimitMicros) {
+        const headroom = Math.max(0, input.lineageLimitMicros - committed);
+        throw new HarnessError(
+          'LIMIT_EXCEEDED',
+          `agent lineage spend ceiling would be exceeded; estimated committed ${committed} of ${input.lineageLimitMicros} micros for lineage ${lineageRootId}, `
+            + `so at most ${headroom} micros of headroom remain for this run's maxCostMicros of ${input.reservedMicros}. `
+            + 'Lower maxCostMicros, wait for open runs in this lineage to settle, or start a new lineage; aggregate spend is an estimate',
+          429,
+          false
+        );
+      }
+    }
     const dayKey = utcDayKey(input.now);
     const monthKey = utcMonthKey(input.now);
     const crossings: ModelSpendThresholdCrossing[] = [];
@@ -317,11 +348,11 @@ export class ModelSpendLedger {
       }
     }
     this.database.prepare(`INSERT INTO model_spend_ledger
-      (lease_id, principal_id, profile_key, revision_id, agent_id, workspace_id, day_key, month_key,
+      (lease_id, principal_id, profile_key, revision_id, agent_id, lineage_root_id, workspace_id, day_key, month_key,
        reserved_micros, state, charged_micros, gateway_boot_id, created_at, settled_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL, NULL, ?, NULL)`)
-      .run(input.leaseId, input.principalId, input.profileKey, input.revisionId, input.agentId, input.workspaceId,
-        dayKey, monthKey, input.reservedMicros, input.now);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', NULL, NULL, ?, NULL)`)
+      .run(input.leaseId, input.principalId, input.profileKey, input.revisionId, input.agentId, lineageRootId,
+        input.workspaceId, dayKey, monthKey, input.reservedMicros, input.now);
     return crossings;
   }
 
@@ -441,6 +472,23 @@ export class ModelSpendLedger {
       WHERE state IN ('settled', 'unreconciled', 'released') AND settled_at < ?`)
       .run(now - MODEL_SPEND_RETENTION_MS);
     return Number(result.changes);
+  }
+
+  /** The estimated cumulative spend across every run in one principal's agent lineage. */
+  lineageTotals(principalId: string, lineageRootId: string): ModelSpendWindowTotals {
+    const row = this.database.prepare(`SELECT
+        COALESCE(SUM(CASE WHEN state='settled' THEN charged_micros ELSE 0 END), 0) AS settled,
+        COALESCE(SUM(CASE WHEN state IN ('reserved', 'issuing') THEN reserved_micros ELSE 0 END), 0) AS reserved,
+        COALESCE(SUM(CASE WHEN state='unreconciled' THEN charged_micros ELSE 0 END), 0) AS unreconciled
+      FROM model_spend_ledger
+      WHERE principal_id=? AND (lineage_root_id=? OR (lineage_root_id IS NULL AND agent_id=?))`)
+      .get(principalId, lineageRootId, lineageRootId) as { settled: number; reserved: number; unreconciled: number };
+    return {
+      settledMicros: row.settled,
+      reservedMicros: row.reserved,
+      unreconciledMicros: row.unreconciled,
+      committedMicros: row.settled + row.reserved + row.unreconciled
+    };
   }
 
   /** The estimated spend of one window, for the principal or one of its profiles. */

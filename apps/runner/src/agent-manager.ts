@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   AGENT_PROXY_REPLAY_CLASS,
+  AgentIdSchema,
   AgentProxyOperationSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   HarnessError,
@@ -9,6 +10,7 @@ import {
   TOOL_SCHEMA_BY_NAME,
   type AgentBudget,
   type AgentLeaseAccounting,
+  type AgentLineageSpend,
   type AgentModelProfile,
   type AgentModelProfileMetadata,
   type AgentProxyOperation,
@@ -601,13 +603,17 @@ export class AgentManager {
       } : {}),
       // The run's whole cost cap is reserved against every applicable spend policy. The gateway
       // still enforces the cap itself; a policy only bounds how many caps may be outstanding.
-      admit: () => {
+      admit: ({ lineageRootId }) => {
         crossings = this.spendLedger.admit({
           leaseId: gatewayLeaseId,
           principalId: ownerId,
           profileKey: profile.spendProfileKey,
           revisionId: profile.revisionId,
           agentId,
+          lineageRootId,
+          ...(this.config.limits.maxCostMicrosPerLineage !== undefined
+            ? { lineageLimitMicros: this.config.limits.maxCostMicrosPerLineage }
+            : {}),
           workspaceId: workspace.id,
           reservedMicros: budget.maxCostMicros,
           now
@@ -940,7 +946,7 @@ export class AgentManager {
         ready: true, outcome: null, nextAction: 'NONE',
         terminalReason: null, terminalReasonCode: null, outcomeUnknown: true,
         startedAt: null, terminalAt: null, durationMs: null,
-        budget: null, usage: null, lease: null, evidence: null,
+        budget: null, usage: null, lease: null, lineageSpend: null, evidence: null,
         compacted: true as const
       });
     }
@@ -965,6 +971,7 @@ export class AgentManager {
       budget: record.budget,
       usage: this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation),
       lease: this.leaseAccounting(record),
+      lineageSpend: this.lineageSpend(record),
       evidence: {
         effects: {
           intent: mutations.INTENT, dispatched: mutations.DISPATCHED, applied: mutations.APPLIED,
@@ -2004,6 +2011,7 @@ export class AgentManager {
       budget: record.budget,
       usage: this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation),
       lease: this.leaseAccounting(record),
+      lineageSpend: this.lineageSpend(record),
       terminalReason: record.terminalReason,
       terminalReasonCode: classifyTerminalReason(record),
       outcomeUnknown: record.outcomeUnknown,
@@ -2029,6 +2037,23 @@ export class AgentManager {
       chargedMicros: entry.chargedMicros,
       tokens: entry.tokens,
       settledAt: entry.settledAt === null ? null : new Date(entry.settledAt).toISOString()
+    };
+  }
+
+  private lineageSpend(record: AgentRecord): AgentLineageSpend | null {
+    const entry = this.spendLedger.find(record.gatewayLeaseId);
+    if (!entry) return null;
+    const lineageRootId = entry.lineageRootId ?? this.repository.spendLineageRoot(record.id);
+    const totals = this.spendLedger.lineageTotals(record.ownerId, lineageRootId);
+    const limitMicros = this.config.limits.maxCostMicrosPerLineage ?? null;
+    return {
+      lineageRootId: AgentIdSchema.parse(lineageRootId),
+      settledMicros: totals.settledMicros,
+      reservedMicros: totals.reservedMicros,
+      unreconciledMicros: totals.unreconciledMicros,
+      committedMicros: totals.committedMicros,
+      limitMicros,
+      remainingMicros: limitMicros === null ? null : Math.max(0, limitMicros - totals.committedMicros)
     };
   }
 
