@@ -21,7 +21,7 @@ export type RestoreTargets = { workspaces: Workspace[]; incomplete: boolean };
 
 /**
  * The active workspaces a restore can target: every `/workspaces` page, followed by its
- * cursor, filtered to ACTIVE (the runner accepts only an active workspace). The key sits
+ * cursor, filtered to ACTIVE (the runner accepts only an active workspace) and deduplicated by id. The key sits
  * under the `/workspaces` prefix, so a workspace change elsewhere refetches it.
  */
 export function restoreTargetsQuery() {
@@ -39,7 +39,17 @@ export function restoreTargetsQuery() {
         cursor = typeof body.cursor === 'string' && body.cursor ? body.cursor : undefined;
         if (!cursor) break;
       }
-      return { workspaces, incomplete };
+      // Offset paging can repeat a workspace across pages when the list shifts between reads.
+      const unique = [...new Map(workspaces.map((workspace) => [workspace.workspaceId, workspace])).values()];
+      return { workspaces: unique, incomplete };
     }
   });
+}
+
+/**
+ * Whether the restore targets are unusable: the read failed and no list was ever loaded. A
+ * failed background refetch keeps the cached list on screen, so it must not block a restore.
+ */
+export function restoreTargetsFailed(read: { isError: boolean; data: RestoreTargets | undefined }): boolean {
+  return read.isError && read.data === undefined;
 }

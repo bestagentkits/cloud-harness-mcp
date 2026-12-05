@@ -134,6 +134,7 @@ describe('artifact restore dialog', () => {
     const conflict = screen.getByTestId('restore-conflict');
     expect(conflict).toHaveTextContent('The restore was refused: artifact hash mismatch');
     expect(conflict).toHaveTextContent('reload the artifacts list');
+    expect(conflict).toHaveTextContent('If the refusal persists, this snapshot cannot be restored.');
     expect(conflict).not.toHaveTextContent('confirm replacing');
   });
 
@@ -157,6 +158,28 @@ describe('artifact restore dialog', () => {
     await user.click(replace());
     await user.selectOptions(screen.getByRole('combobox', { name: 'Target workspace' }), OTHER);
     expect(replace()).not.toBeChecked();
+  });
+
+  it('guards a discard once the target workspace differs from where it started', async () => {
+    const user = userEvent.setup();
+    render(<Harness onSubmit={vi.fn()} />);
+    await user.keyboard('{Escape}');
+    expect(dialog()).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Reopen' }));
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Target workspace' }), OTHER);
+    await user.keyboard('{Escape}');
+    expect(dialog()).not.toBeNull();
+    expect(screen.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toBeInTheDocument();
+  });
+
+  it('starts clean when the source workspace is adopted after the list arrives', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<Harness onSubmit={vi.fn()} loading />);
+    rerender(<Harness onSubmit={vi.fn()} workspaces={WORKSPACES} />);
+    expect(screen.getByRole('combobox', { name: 'Target workspace' })).toHaveValue(SOURCE);
+    await user.keyboard('{Escape}');
+    expect(dialog()).toBeNull();
   });
 
   it('adopts the source workspace when the list arrives after the dialog opened', () => {

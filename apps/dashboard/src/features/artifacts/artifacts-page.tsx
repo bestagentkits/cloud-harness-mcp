@@ -14,7 +14,7 @@ import { useBffMutation } from '@/lib/bff-mutation';
 import { formatBytes, formatDateTime } from '@/lib/format';
 import { usePagePrimaryAction } from '@/lib/page-primary-action';
 import { type Artifact, artifactDeletable, artifactDownloadHref, artifactRestorable, artifactsPage, restoreBody, type RestoreValues, snapshotBody, type SnapshotValues } from './artifacts-model';
-import { artifactsPageQuery, restoreTargetsQuery } from './artifacts-query';
+import { artifactsPageQuery, restoreTargetsFailed, restoreTargetsQuery } from './artifacts-query';
 import { RestoreDialog } from './restore-dialog';
 import { SnapshotDialog } from './snapshot-dialog';
 
@@ -29,7 +29,8 @@ const linkButton = 'inline-flex h-8 items-center rounded-md border px-3 text-sm 
  * changed since the page loaded is refused with a 409 and the list refetches. "Restore"
  * copies a snapshot into an active workspace (every page of the owner's `/workspaces` list,
  * read only while the dialog is open); an existing file is replaced only after an explicit
- * confirmation, and a success refetches the target workspace's file and Git views.
+ * confirmation, and a success refetches the target workspace's file and Git views (and the
+ * artifact list, which a refused restore refetches too).
  */
 export function ArtifactsPage({ search, onCursor }: { search: ArtifactsSearch; onCursor: (cursor: string | undefined) => void }) {
   const read = useQuery(artifactsPageQuery(search.cursor));
@@ -54,10 +55,12 @@ export function ArtifactsPage({ search, onCursor }: { search: ArtifactsSearch; o
 
   const restore = useBffMutation<{ artifact: Artifact; values: RestoreValues }, unknown>({
     mutationFn: ({ artifact, values }) => apiClient.request(bffPath('artifacts', artifact.artifactId, 'restore'), { method: 'POST', body: restoreBody(artifact, values) }),
-    // The artifact itself is unchanged; the target workspace's files and Git state are not.
+    // A success changes the target workspace's files and Git state, not the artifact. These
+    // targets also refetch on a 409, so a hash mismatch or store conflict reloads the list the
+    // dialog then points at.
     invalidate: ({ values }) => {
       const base = bffPath('workspaces', values.workspaceId);
-      return [`${base}/files`, `${base}/files/content`, `${base}/git/status`, `${base}/git/diff`];
+      return ['/artifacts', `${base}/files`, `${base}/files/content`, `${base}/git/status`, `${base}/git/diff`];
     },
     successToast: 'Artifact restored to the workspace.'
   });
@@ -120,7 +123,7 @@ export function ArtifactsPage({ search, onCursor }: { search: ArtifactsSearch; o
         artifact={restoring}
         workspaces={targets.data?.workspaces}
         workspacesIncomplete={targets.data?.incomplete ?? false}
-        workspacesError={targets.isError}
+        workspacesError={restoreTargetsFailed(targets)}
         onOpenChange={(open) => { if (!open) setRestoring(undefined); }}
         onSubmit={(artifact, values) => restore.mutateAsync({ artifact, values })}
       />

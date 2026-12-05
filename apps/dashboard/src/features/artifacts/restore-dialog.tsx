@@ -14,7 +14,7 @@ import { formatBytes } from '@/lib/format';
 import { type Artifact, isDestinationExists, restorePathError, type RestoreValues } from './artifacts-model';
 
 const EXISTS_HELP = 'Choose another path, or confirm replacing the existing file and restore again.';
-const STALE_HELP = 'The artifact list is out of date. Close this dialog, reload the artifacts list, and try again.';
+const STALE_HELP = 'The listed snapshot may be out of date. Close this dialog, reload the artifacts list, and try again. If the refusal persists, this snapshot cannot be restored.';
 
 /**
  * "Restore to workspace": copies one retained snapshot into an active workspace. The target
@@ -56,7 +56,10 @@ function RestoreForm({ artifact, workspaces, workspacesIncomplete, workspacesErr
   const formId = useId();
   const overwriteId = useId();
   const defaultPath = artifact.logicalName;
-  const [workspaceId, setWorkspaceId] = useState(() => (artifact.workspaceId && workspaces?.some((workspace) => workspace.workspaceId === artifact.workspaceId) ? artifact.workspaceId : ''));
+  const sourceListed = (list: readonly Workspace[]) => Boolean(artifact.workspaceId && list.some((workspace) => workspace.workspaceId === artifact.workspaceId));
+  // The starting target; the discard guard compares the current choice against it.
+  const [initialWorkspaceId, setInitialWorkspaceId] = useState(() => (workspaces && sourceListed(workspaces) ? artifact.workspaceId ?? '' : ''));
+  const [workspaceId, setWorkspaceId] = useState(initialWorkspaceId);
   const [path, setPath] = useState(defaultPath);
   const [overwrite, setOverwrite] = useState(false);
   const [errors, setErrors] = useState<{ workspaceId?: string | undefined; path?: string | undefined }>({});
@@ -69,7 +72,10 @@ function RestoreForm({ artifact, workspaces, workspacesIncomplete, workspacesErr
   const [adopted, setAdopted] = useState(workspaces !== undefined);
   if (!adopted && workspaces !== undefined) {
     setAdopted(true);
-    if (!workspaceId && artifact.workspaceId && workspaces.some((workspace) => workspace.workspaceId === artifact.workspaceId)) setWorkspaceId(artifact.workspaceId);
+    if (!workspaceId && sourceListed(workspaces)) {
+      setWorkspaceId(artifact.workspaceId ?? '');
+      setInitialWorkspaceId(artifact.workspaceId ?? '');
+    }
   }
 
   function edited() { setConflict(undefined); setFailure(''); }
@@ -95,7 +101,7 @@ function RestoreForm({ artifact, workspaces, workspacesIncomplete, workspacesErr
     }
   }
 
-  const dirty = path !== defaultPath || overwrite;
+  const dirty = workspaceId !== initialWorkspaceId || path !== defaultPath || overwrite;
   return (
     <ManagedDialog open onOpenChange={onOpenChange} guard={{ dirty: dirty && !pending, locked: pending }}>
       <DialogHeader>
