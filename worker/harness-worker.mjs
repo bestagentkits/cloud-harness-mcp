@@ -1021,25 +1021,12 @@ const handlers = {
       }
     }
 
-    if (input.readAll) {
-      const maxReadAllBytes = 1_048_576;
-      const end = pageEnd(0, maxReadAllBytes);
-      const isTruncated = end < totalBytes;
-      return ok(isTruncated ? `Read ${end} of ${totalBytes} bytes (truncated; continue with the cursor)` : `Read ${end} bytes`, {
-        path: input.path,
-        content: value.subarray(0, end).toString('utf8'),
-        sha256: fileSha,
-        bytesReturned: end,
-        totalBytes,
-        eof: !isTruncated,
-        binary
-      }, isTruncated ? { truncated: true, cursor: `${end}:${fileTag}` } : { truncated: false });
-    }
-
-    const limit = input.limit ?? 65_536;
+    // readAll is a 1 MiB page that honours offset and cursor like any other, so a truncated readAll
+    // continues from its cursor instead of returning the first page again.
+    const limit = input.readAll ? 1_048_576 : (input.limit ?? 65_536);
     const end = pageEnd(offset, limit);
     const isTruncated = end < totalBytes;
-    return ok(`Read ${end - offset} bytes`, {
+    return ok(isTruncated ? `Read ${end - offset} of ${totalBytes} bytes (truncated; continue with the cursor)` : `Read ${end - offset} bytes`, {
       path: input.path,
       content: value.subarray(offset, end).toString('utf8'),
       sha256: fileSha,

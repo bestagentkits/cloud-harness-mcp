@@ -65,9 +65,9 @@ describe('files_read UTF-8 page seams', () => {
     });
   }
 
-  it('ends a truncated readAll on a character boundary and continues from the cursor', async () => {
-    // One leading ASCII byte puts every three-byte character across the 1 MiB cap.
-    const content = `x${'日'.repeat(400_000)}`;
+  it('ends a truncated readAll on a character boundary and continues from its cursor', async () => {
+    // 1 MiB is not a multiple of three, so the cap falls inside a three-byte character.
+    const content = '日'.repeat(400_000);
     workspaceWith('big.txt', content);
 
     const first = await executeWorkerRequest('files_read', { path: 'big.txt', readAll: true });
@@ -75,13 +75,15 @@ describe('files_read UTF-8 page seams', () => {
     expect(first.truncated).toBe(true);
     expect(first.message).toMatch(/truncated/);
     const head = first.data as ReadData;
-    expect(head.content).not.toContain('�');
+    expect(head.content).not.toContain('\uFFFD');
     expect(head.bytesReturned).toBe(Buffer.byteLength(head.content, 'utf8'));
-    expect(head.bytesReturned).toBeLessThanOrEqual(1_048_576);
+    expect(head.bytesReturned).toBeLessThan(1_048_576);
     expect(Number(String(first.cursor).split(':')[0])).toBe(head.bytesReturned);
 
-    const rest = await executeWorkerRequest('files_read', { path: 'big.txt', cursor: first.cursor, limit: 2_000_000 });
+    // A readAll with the cursor continues instead of returning the first page again.
+    const rest = await executeWorkerRequest('files_read', { path: 'big.txt', readAll: true, cursor: first.cursor });
     expect(rest.ok).toBe(true);
+    expect(rest.truncated).toBe(false);
     expect(head.content + (rest.data as ReadData).content).toBe(content);
   });
 
