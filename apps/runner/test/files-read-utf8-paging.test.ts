@@ -116,5 +116,29 @@ describe('files_read offset bounds', () => {
     const tag = String(first.cursor).split(':')[1];
     const result = await executeWorkerRequest('files_read', { path: 'ten.txt', cursor: `11:${tag}` });
     expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    expect(result.message).toContain('beyond the end of the file');
+  });
+
+  it('reads offset 0 of an empty file and refuses offset 1', async () => {
+    workspaceWith('empty.txt', '');
+    const first = await executeWorkerRequest('files_read', { path: 'empty.txt', offset: 0 });
+    expect(first.data).toMatchObject({ content: '', bytesReturned: 0, totalBytes: 0, eof: true });
+    const past = await executeWorkerRequest('files_read', { path: 'empty.txt', offset: 1 });
+    expect(past).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+  });
+
+  it('refuses readAll and binary reads past the end of the file', async () => {
+    workspaceWith('ten.txt', '0123456789');
+    const readAll = await executeWorkerRequest('files_read', { path: 'ten.txt', offset: 11, readAll: true });
+    expect(readAll).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    workspaceWith('blob.bin', Buffer.from([0, 1, 2, 3, 0xff]));
+    const binary = await executeWorkerRequest('files_read', { path: 'blob.bin', offset: 6 });
+    expect(binary).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+  });
+
+  it('refuses an offset that is not a non-negative integer with a plain message', async () => {
+    workspaceWith('ten.txt', '0123456789');
+    const result = await executeWorkerRequest('files_read', { path: 'ten.txt', offset: 1.5 });
+    expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', message: 'invalid offset' } });
   });
 });

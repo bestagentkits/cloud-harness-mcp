@@ -1266,7 +1266,8 @@ and
   runner) keeps the previous behaviour.
 - `files_read` at an `offset` (or cursor offset) equal to `totalBytes` returns
   an empty final page with `eof: true`; an offset past the end is refused with
-  `INVALID_INPUT`.
+  `INVALID_INPUT`. `artifact_read` differs: it returns an empty `eof` page for
+  any offset at or past the end.
 - `skills_run` behind a privilege grant answers `PRIVILEGE_APPROVAL_REQUIRED` with a
   `grantRequest`. The grant binds the skill, script and bundle digest, plus the source, a
   non-default timeout and any arguments, so the approved retry must resend the identical
