@@ -54,6 +54,7 @@ import {
   type RunnerResponse,
   type WorkspaceCapabilityResult,
   type GitHubRepositoryCreateInput,
+  type GitHubRepositoriesListInput,
   type PrincipalCapabilityResult,
   type WorkspaceLifetimeCapability,
   type ToolkitSelection,
@@ -119,6 +120,7 @@ import type { EncryptedSecret } from './secret-keyring.js';
 import { opaqueId } from './metadata-records.js';
 import { classifyGitHubFailure } from './github-error-classifier.js';
 import { GitHubRepositoryCreator } from './github-repository-creator.js';
+import { GitHubRepositoryLister } from './github-repository-lister.js';
 import type { GitHubUserAuthorizationService, GitHubUserLane } from './github-user-authorization-service.js';
 import { readGitHubUserAuthorization, type GitHubUserAuthorizationRecord } from './github-user-authorization-store.js';
 import {
@@ -748,6 +750,8 @@ export class WorkspaceService {
   private failureIntelligence?: FailureIntelligence | undefined;
   /** Workspace-independent organization repository creation through the principal's App installation. */
   readonly repositoryCreator: GitHubRepositoryCreator;
+  /** Workspace-independent listing of the GitHub repositories the principal can open. */
+  readonly repositoryLister: GitHubRepositoryLister;
   constructor(
     private readonly config: RunnerConfig,
     private readonly store: StateStore,
@@ -857,6 +861,24 @@ export class WorkspaceService {
         ? async (principalId, installationId) => {
             await this.githubBinding!.reconcile(principalId, this.installationReconcileAudit(principalId), installationId);
           }
+        : undefined
+    });
+    this.repositoryLister = new GitHubRepositoryLister({
+      config: this.config,
+      installations: this.githubInstallations,
+      reconcileInstallation: this.githubBinding
+        ? async (principalId, installationId, deadline) => {
+            await this.githubBinding!.reconcile(principalId, this.installationReconcileAudit(principalId), installationId, { deadline });
+          }
+        : undefined,
+      discoverInstallation: this.githubBinding ? async (installationId, limits) => await this.githubBinding!.discoverInstallation(installationId, limits) : undefined,
+      userAuthorization: (principalId) => {
+        const record = readGitHubUserAuthorization(this.store.database, principalId);
+        return record ? { status: record.status, generation: record.generation } : undefined;
+      },
+      bindingLifetime: this.githubBinding ? (installationId) => this.githubBinding!.bindingLifetime(installationId) : undefined,
+      userRepositories: this.githubBinding?.userAuthorizations
+        ? async (principalId, options) => await this.githubBinding!.userAuthorizations!.accessibleRepositories(principalId, options)
         : undefined
     });
     // A running terminal is active work: reads, input, and resizes refresh the lease (throttled by the
@@ -4628,15 +4650,17 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
   }
 
   /**
-   * `internal` is never reachable from the public API: only in-process callers (the coding engine) pass
-   * it. `pushVerifier` makes a `git_push` decide the staged commit before anything is sent.
+   * `pushVerifier` is never reachable from the public API: only in-process callers (the coding engine) pass
+   * it, and it makes a `git_push` decide the staged commit before anything is sent. `budgetMs` is how long the
+   * API waits for this request (the only field the HTTP route sets), so work that answers with partial results,
+   * such as repository listing, can finish inside it.
    */
   async execute(
     principal: PrincipalSelector | string,
     operation: RunnerOperation,
     input: Record<string, unknown>,
     signal?: AbortSignal,
-    internal: { pushVerifier?: PushVerifier } = {}
+    internal: { pushVerifier?: PushVerifier; budgetMs?: number | undefined } = {}
   ): Promise<RunnerResponse> {
     const ownerId = this.store.resolvePrincipal(typeof principal === 'string' ? { kind: 'owner', ownerId: principal } : principal);
     RunnerOperationSchema.parse(operation);
@@ -4646,6 +4670,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     // Repository creation is not bound to a workspace: the repository does not exist yet.
     if (operation === 'github_repository_create') {
       return await this.repositoryCreator.create(ownerId, validated as GitHubRepositoryCreateInput, signal);
+    }
+    if (operation === 'github_repositories_list') {
+      return await this.repositoryLister.list(ownerId, validated as GitHubRepositoriesListInput, { budgetMs: internal.budgetMs });
     }
     if (operation === 'secrets_list') return this.secretsList(ownerId, validated);
     if (operation === 'bash' && validated.target === 'toolbox') return await this.runToolbox(ownerId, validated, signal);

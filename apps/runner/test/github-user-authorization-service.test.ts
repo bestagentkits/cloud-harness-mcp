@@ -286,3 +286,42 @@ describe('GitHub user installation owners', () => {
     expect(authorizer.userInstallationOwners).toHaveBeenNthCalledWith(2, 'ghu_access_two');
   });
 });
+
+describe('GitHub user repository listing within a deadline', () => {
+  it('starts no renewal that could not finish before the caller deadline', async () => {
+    const { service, authorizer, principalId, clock, connect } = open();
+    await connect('one', { accessExpiresAt: clock.now + MINUTE });
+    await expect(service.accessibleRepositories(principalId, { renew: true, deadline: clock.now + 9_000 }))
+      .rejects.toMatchObject({ code: 'TIMEOUT', retryable: true });
+    expect(authorizer.refresh).not.toHaveBeenCalled();
+    expect(authorizer.userRepositoryListing).not.toHaveBeenCalled();
+  });
+
+  it('does not recover a rejected token when the deadline leaves too little time', async () => {
+    const { service, authorizer, principalId, clock, connect } = open();
+    await connect('one');
+    authorizer.userRepositoryListing.mockImplementationOnce(async () => {
+      clock.now += 40_000;
+      throw new GitHubUserTokenRejectedError();
+    });
+    await expect(service.accessibleRepositories(principalId, { renew: true, deadline: clock.now + 45_000 }))
+      .rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(authorizer.refresh).not.toHaveBeenCalled();
+  });
+
+  it('hands its deadline to the listing', async () => {
+    const { service, authorizer, principalId, clock, connect } = open();
+    await connect('one');
+    const deadline = clock.now + 45_000;
+    await service.accessibleRepositories(principalId, { renew: true, deadline });
+    expect(authorizer.userRepositoryListing).toHaveBeenCalledWith('ghu_access_one', 'alice', { deadline });
+  });
+
+  it('reserves time for revoking a pair a racing reconnect would discard, not just for the renewal itself', async () => {
+    const { service, authorizer, principalId, clock, connect } = open();
+    await connect('one', { accessExpiresAt: clock.now + MINUTE });
+    await expect(service.accessibleRepositories(principalId, { renew: true, deadline: clock.now + 12_000 }))
+      .rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(authorizer.refresh).not.toHaveBeenCalled();
+  });
+});

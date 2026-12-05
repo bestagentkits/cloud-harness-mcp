@@ -22,12 +22,13 @@ export async function executeInternalRunnerOperation(
   request: unknown,
   controls?: DashboardControlService,
   oauth?: OAuthSettingsOperations,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { budgetMs?: number | undefined } = {}
 ): Promise<InternalRunnerResponse> {
   const operation = request && typeof request === 'object' ? (request as { operation?: unknown }).operation : undefined;
   if (MetadataRunnerOperationSchema.safeParse(operation).success) {
     if (!controls) throw new Error('dashboard controls are unavailable');
-    return await controls.execute(MetadataRunnerRequestSchema.parse(request));
+    return await controls.execute(MetadataRunnerRequestSchema.parse(request), options);
   }
   const parsed = InternalRunnerRequestSchema.parse(request);
   if (parsed.operation === 'oauth_settings_get' || parsed.operation === 'oauth_settings_update' || parsed.operation === 'oauth_redirect_uris_update') {

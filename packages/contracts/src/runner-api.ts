@@ -3,6 +3,14 @@ import { AgentIdSchema, IdempotencyKeySchema, WorkspaceIdSchema, WorkspaceNetwor
 import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
 import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
+
+/**
+ * The API tells the runner how long it waits for one request (its `requestTimeoutMs`), so work that answers with
+ * partial results, such as repository listing, can finish inside that wait. A request without it gets the
+ * operation's own default.
+ */
+export const RUNNER_REQUEST_BUDGET_HEADER = 'x-cloud-harness-request-budget-ms';
+
 export const RunnerOperationSchema = z.enum([
   'workspace_open', 'workspace_list', 'workspace_status', 'workspace_capabilities', 'workspace_close',
   'workspace_lease_renew', 'workspace_recover', 'workspace_context', 'workspace_set_active',
@@ -22,7 +30,7 @@ export const RunnerOperationSchema = z.enum([
   'knowledge_create', 'knowledge_read', 'knowledge_update', 'knowledge_delete', 'knowledge_list', 'knowledge_search', 'knowledge_link', 'knowledge_unlink', 'knowledge_graph',
   'deployments_list', 'deployments_run',
   'artifacts_snapshot', 'artifacts_list', 'artifacts_read', 'artifacts_restore', 'artifacts_delete',
-  'github_action', 'github_read', 'github_repository_create',
+  'github_action', 'github_read', 'github_repository_create', 'github_repositories_list',
   'secrets_list',
   'packages_plan', 'packages_apply', 'packages_list', 'packages_status', 'packages_rollback', 'packages_remove',
   'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list',

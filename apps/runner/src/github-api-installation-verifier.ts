@@ -39,8 +39,32 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     this.#timeoutMs = positiveLimit(limits.timeoutMs, 10_000, 'time');
   }
 
-  async verifyInstallation(installationId: string): Promise<VerifiedGitHubInstallation> {
-    const deadline = this.now() + this.#timeoutMs;
+  /**
+   * Verifies an installation and its complete repository set, for reconciliation: it fails closed
+   * (`LIMIT_EXCEEDED`, or an invalid or incomplete page) rather than return a partial set, because a
+   * missing repository would be written as a removed grant.
+   */
+  async verifyInstallation(installationId: string, options: { deadline?: number } = {}): Promise<VerifiedGitHubInstallation> {
+    // A caller's end-to-end deadline, when sooner, bounds this verification too.
+    const deadline = Math.min(this.now() + this.#timeoutMs, options.deadline ?? Number.POSITIVE_INFINITY);
+    const { installation, token } = await this.authenticate(installationId, deadline);
+    const repositories = await this.getAllRepositories(token, deadline);
+    return installationFacts(installation, repositories);
+  }
+
+  /**
+   * Reads an installation and at most `maxRepositories` of its repositories by `deadline`, for read-only
+   * discovery. Unlike `verifyInstallation` it never fails for size: a bound, a later page that fails, or the
+   * deadline returns the pages already read with `complete: false`. Nothing it returns may be stored as grants.
+   */
+  async discoverInstallation(installationId: string, limits: { maxRepositories: number; deadline: number }): Promise<DiscoveredGitHubInstallation> {
+    const { installation, token } = await this.authenticate(installationId, limits.deadline);
+    const { repositories, complete } = await this.someRepositories(token, limits.deadline, limits.maxRepositories);
+    return { installation: installationFacts(installation, repositories), complete };
+  }
+
+  /** The App JWT, the installation record, and an installation token, all within `deadline`. */
+  private async authenticate(installationId: string, deadline: number): Promise<{ installation: InstallationPayload; token: string }> {
     const boundedRequest = octokitRequest.defaults({
       request: {
         fetch: async (input: string | URL | Request, init?: RequestInit) => {
@@ -56,7 +80,7 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     });
     let appAuthentication;
     try {
-      appAuthentication = await this.withinDeadline(auth({ type: 'app' }), deadline);
+      appAuthentication = await this.withinDeadline(() => auth({ type: 'app' }), deadline);
     } catch (error) {
       if (error instanceof HarnessError) throw error;
       const msg = error instanceof Error ? error.message : 'GitHub App authentication failed';
@@ -70,48 +94,69 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     let installationAuthentication;
     try {
       installationAuthentication = await this.withinDeadline(
-        auth({ type: 'installation', installationId: Number(installationId) }), deadline
+        () => auth({ type: 'installation', installationId: Number(installationId) }), deadline
       );
     } catch (error) {
       if (error instanceof HarnessError) throw error;
       const msg = error instanceof Error ? error.message : 'GitHub installation token creation failed';
       throw new HarnessError('UNAVAILABLE', `GitHub installation token creation failed: ${msg}`, 502, true);
     }
-    const repositories = await this.getAllRepositories(installationAuthentication.token, deadline);
-    if (!installation.id || !installation.app_id || !installation.account?.id || !installation.account.login) {
-      throw new HarnessError('UNAVAILABLE', 'GitHub returned an invalid installation record', 502, true);
+    return { installation, token: installationAuthentication.token };
+  }
+
+  /**
+   * Up to `maxRepositories` repositories. The first page must succeed; a later page that fails or is malformed ends
+   * the read early and keeps the pages before it. The set is complete only when it holds exactly the total GitHub
+   * declared, and that total stayed the same on every page.
+   */
+  private async someRepositories(token: string, deadline: number, maxRepositories: number): Promise<{ repositories: NonNullable<RepositoriesPayload['repositories']>; complete: boolean }> {
+    const collected: NonNullable<RepositoriesPayload['repositories']> = [];
+    const repositoryKeys = new Set<string>();
+    const partial = () => ({ repositories: collected, complete: false });
+    // GitHub's total as the first page declared it: a later page declaring another one means the set changed while
+    // it was read, so offsets shifted and rows may be missing or stale.
+    let declaredTotal: number | undefined;
+    for (let page = 1; ; page += 1) {
+      if (collected.length >= maxRepositories) return partial();
+      let total: number;
+      let rows: Array<{ owner: string; name: string; repository: NonNullable<RepositoriesPayload['repositories']>[number] }>;
+      try {
+        const payload = await this.get<RepositoriesPayload>(`/installation/repositories?per_page=${PAGE_SIZE}&page=${page}`, token, deadline);
+        // The JSON value itself must be a count: coercion would read `null` as 0 and `true` as 1.
+        if (typeof payload.total_count !== 'number' || !Number.isSafeInteger(payload.total_count) || payload.total_count < 0 || !Array.isArray(payload.repositories)) {
+          throw invalidProviderResponse('GitHub returned an invalid repository page');
+        }
+        total = payload.total_count;
+        // A page is taken whole or not at all: one malformed row makes the page unreadable.
+        rows = payload.repositories.map((repository) => {
+          if (!repository || typeof repository.owner?.login !== 'string' || !repository.owner.login || typeof repository.name !== 'string' || !repository.name) {
+            throw invalidProviderResponse('GitHub returned an invalid repository record');
+          }
+          return { owner: repository.owner.login, name: repository.name, repository };
+        });
+      } catch (error) {
+        if (page === 1) throw error;
+        return partial();
+      }
+      declaredTotal ??= total;
+      if (total !== declaredTotal) return partial();
+      let read = 0;
+      for (const row of rows) {
+        if (collected.length >= maxRepositories) break;
+        read += 1;
+        const key = `${row.owner.toLowerCase()}\0${row.name.toLowerCase()}`;
+        if (repositoryKeys.has(key)) continue;
+        repositoryKeys.add(key);
+        collected.push(row.repository);
+      }
+      // A page cut short by the bound leaves repositories unread, whatever page it was.
+      if (read < rows.length) return partial();
+      if (rows.length < PAGE_SIZE || collected.length >= total) {
+        // Complete only when what was kept is exactly GitHub's declared total: a short last page, duplicates, or more
+        // rows than declared all mean the pages did not describe one consistent set.
+        return { repositories: collected, complete: collected.length === total };
+      }
     }
-    // Real installation payloads always carry `permissions`; without them only repository-level facts exist.
-    const installationContentsLevel = installation.permissions ? permissionLevel(installation.permissions.contents) : undefined;
-    return {
-      appId: installation.app_id,
-      installationId: installation.id,
-      accountId: installation.account.id,
-      accountLogin: installation.account.login,
-      issues: permissionLevel(installation.permissions?.issues),
-      pullRequests: permissionLevel(installation.permissions?.pull_requests),
-      administration: permissionLevel(installation.permissions?.administration),
-      ...(installation.account.type === 'Organization' || installation.account.type === 'User' ? { accountType: installation.account.type } : {}),
-      status: installation.suspended_at ? 'suspended' : 'active',
-      ...(installationContentsLevel !== undefined ? { contents: installationContentsLevel } : {}),
-      // A repository the installation cannot read through git gets no grant: a token minted for
-      // it is refused with 403, so the runner must not report or hand out access it lacks.
-      repositories: repositories.flatMap((repository) => {
-        const permissions = repository.permissions;
-        const repositoryWrite = permissions?.contents === 'write' || permissions?.push === true;
-        // The installation level is authoritative when GitHub reported it; repository facts decide only without it.
-        const contents: GitHubPermissionLevel = installationContentsLevel === 'none'
-          ? 'none'
-          : installationContentsLevel === 'write' || repositoryWrite
-            ? 'write'
-            : installationContentsLevel === 'read' || permissions?.contents === 'read'
-              ? 'read'
-              : 'none';
-        return contents === 'none'
-          ? []
-          : [{ owner: repository.owner!.login!, repository: repository.name!, contents } as const];
-      })
-    };
   }
 
   private async getAllRepositories(token: string, deadline: number): Promise<NonNullable<RepositoriesPayload['repositories']>> {
@@ -169,7 +214,11 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     }
     if (this.now() >= deadline) throw verificationTimedOut();
     if (!response.ok) {
-      if (response.status === 404) throw new HarnessError('NOT_FOUND', 'GitHub installation not found', 404, false);
+      // Only the installation record's own 404 says the installation is gone. A 404 for a page of its repositories
+      // says nothing about the installation, and reading it as "uninstalled" would remove every grant.
+      if (response.status === 404 && /^\/app\/installations\/[^/]+$/.test(path)) {
+        throw new HarnessError('NOT_FOUND', 'GitHub installation not found', 404, false);
+      }
       throw new HarnessError('UNAVAILABLE', 'GitHub installation verification failed', 502, true);
     }
     const payload = await response.json() as T;
@@ -177,13 +226,19 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
     return payload;
   }
 
-  private async withinDeadline<T>(operation: Promise<T>, deadline: number): Promise<T> {
+  /**
+   * Runs `operation` only while time remains, and gives up on it at `deadline`. The operation's promise always has
+   * a handler, so one that rejects after the deadline already answered never surfaces as an unhandled rejection.
+   */
+  private async withinDeadline<T>(operation: () => Promise<T>, deadline: number): Promise<T> {
     const remainingMs = deadline - this.now();
     if (remainingMs <= 0) throw verificationTimedOut();
+    const running = operation();
+    running.catch(() => undefined);
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
-        operation,
+        running,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(verificationTimedOut()), remainingMs);
           timer.unref();
@@ -193,6 +248,48 @@ export class GitHubApiInstallationVerifier implements GitHubInstallationVerifier
       if (timer) clearTimeout(timer);
     }
   }
+}
+
+/** What read-only discovery found: the installation, its repositories so far, and whether that is all of them. */
+export type DiscoveredGitHubInstallation = { installation: VerifiedGitHubInstallation; complete: boolean };
+
+/** The installation facts and the repositories git can read through it, as reconciliation and discovery share them. */
+function installationFacts(installation: InstallationPayload, repositories: NonNullable<RepositoriesPayload['repositories']>): VerifiedGitHubInstallation {
+  if (!installation.id || !installation.app_id || !installation.account?.id || !installation.account.login) {
+    throw new HarnessError('UNAVAILABLE', 'GitHub returned an invalid installation record', 502, true);
+  }
+  // Real installation payloads always carry `permissions`; without them only repository-level facts exist.
+  const installationContentsLevel = installation.permissions ? permissionLevel(installation.permissions.contents) : undefined;
+  return {
+    appId: installation.app_id,
+    installationId: installation.id,
+    accountId: installation.account.id,
+    accountLogin: installation.account.login,
+    issues: permissionLevel(installation.permissions?.issues),
+    pullRequests: permissionLevel(installation.permissions?.pull_requests),
+    administration: permissionLevel(installation.permissions?.administration),
+    ...(installation.account.type === 'Organization' || installation.account.type === 'User' ? { accountType: installation.account.type } : {}),
+    status: installation.suspended_at ? 'suspended' : 'active',
+    ...(installationContentsLevel !== undefined ? { contents: installationContentsLevel } : {}),
+    // A repository the installation cannot read through git gets no grant: a token minted for
+    // it is refused with 403, so the runner must not report or hand out access it lacks.
+    repositories: repositories.flatMap((repository) => {
+      const permissions = repository.permissions;
+      const repositoryWrite = permissions?.contents === 'write' || permissions?.push === true;
+      // The installation level is authoritative when GitHub reported it: a token never exceeds it, whatever a
+      // repository's own permissions say. Repository facts decide only without it.
+      const contents: GitHubPermissionLevel = installationContentsLevel !== undefined
+        ? installationContentsLevel
+        : repositoryWrite
+          ? 'write'
+          : permissions?.contents === 'read'
+            ? 'read'
+            : 'none';
+      return contents === 'none'
+        ? []
+        : [{ owner: repository.owner!.login!, repository: repository.name!, contents } as const];
+    })
+  };
 }
 
 export function permissionLevel(granted: string | undefined): GitHubPermissionLevel {
