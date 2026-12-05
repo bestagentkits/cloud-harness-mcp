@@ -308,6 +308,41 @@ test('artifacts: create a retained snapshot and delete one, each fenced by its g
   expect(writes.every((entry) => entry.csrf)).toBe(true);
 });
 
+test('artifacts: restore into an active workspace refuses an existing file until replacing is confirmed', async ({ page }) => {
+  const restorePath = '/artifacts/art_page_01/restore';
+  const writes = await stubBff(page, {
+    reads: { '/artifacts': answer(200, { data: { artifacts: [ARTIFACT] } }), '/workspaces': answer(200, workspacesList) },
+    writes: {
+      [`POST ${restorePath}`]: [
+        answer(409, { error: 'conflict', message: 'destination file already exists' }),
+        answer(200, { data: { artifactId: ARTIFACT.artifactId, workspaceId: WORKSPACE_ID, path: 'report.json', sizeBytes: 512, sha256: ARTIFACT.sha256 } })
+      ]
+    }
+  });
+  await page.goto('/dashboard/artifacts');
+  await expectPage(page, 'artifacts');
+  await page.getByRole('button', { name: 'Restore report.json' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Restore to workspace' });
+  const target = dialog.getByLabel('Target workspace');
+  await expect(target).toHaveValue(WORKSPACE_ID);
+  // A closed workspace cannot take a restore, so it is not offered.
+  await expect(target.locator('option')).toHaveCount(3);
+  await expect(dialog.getByLabel('Destination path')).toHaveValue('report.json');
+  await expectNoSeriousA11yViolations(page);
+
+  await dialog.getByRole('button', { name: 'Restore to workspace' }).click();
+  await expect(dialog.getByTestId('restore-conflict')).toContainText('destination file already exists');
+  await dialog.getByLabel('Replace an existing file at this path').check();
+  await dialog.getByRole('button', { name: 'Restore and replace file' }).click();
+  await expect(toastTitled(page, 'Artifact restored to the workspace.')).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  expect(writesTo(writes, 'POST', restorePath).map((entry) => entry.body)).toEqual([
+    { workspaceId: WORKSPACE_ID, path: 'report.json', overwrite: false, expectedSha256: ARTIFACT.sha256 },
+    { workspaceId: WORKSPACE_ID, path: 'report.json', overwrite: true, expectedSha256: ARTIFACT.sha256 }
+  ]);
+  expect(writes.every((entry) => entry.csrf)).toBe(true);
+});
+
 
 test('packages: roll back and uninstall confirm with the classic copy and are fenced by the binding generation', async ({ page }) => {
   const writes = await stubBff(page, { reads: { '/packages': answer(200, PACKAGES) } });

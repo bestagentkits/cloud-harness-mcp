@@ -371,7 +371,7 @@ descriptions with empty values and revokes its object URL immediately.
 | GET / POST | `/artifacts` | control router | POST **gen0**, strict | — | artifacts page, snapshot dialog, palette | `artifacts` | P4 |
 | GET | `/artifacts/:artifactId` | control router | offset, limit | — | **none** | `artifacts` | P4 (decide) |
 | GET | `/artifacts/:artifactId/download` | control router | — | — | native download link | `artifacts` | P4 |
-| POST | `/artifacts/:artifactId/restore` | control router | path wins | — | **none** | `artifacts` | P4 (decide) |
+| POST | `/artifacts/:artifactId/restore` | control router | path wins; `overwrite` off unless confirmed, `expectedSha256` | — | React restore dialog only (Classic: none) | `artifacts` | re-host (#512) |
 | DELETE | `/artifacts/:artifactId` | control router | **gen**, confirm | — | artifacts page | `artifacts` | P4 |
 | GET / POST | `/knowledge` | control router | POST **gen0** | — | `listKnowledge`, `createKnowledgeItem` | `knowledge` | P3 |
 | GET / PUT / DELETE | `/knowledge/:id` | control router | PUT revision, 409 → D8; DELETE **gen** | PUT yes | `getKnowledgeItem`, `updateKnowledgeItem`, `deleteKnowledgeItem` | `knowledge` | P3 |
@@ -890,7 +890,7 @@ Section 4.13 decisions for P4b routes:
 | `GET /toolkits`, `POST /toolkits/preview` | re-host | Toolkit step and the review check of the wizard |
 | `POST /workspaces/:id/hooks/{activate,deactivate}` | drop | Hook state comes from the repository manifest; the tab shows it read-only, as legacy did |
 | `GET /artifacts/:artifactId` | drop | The list row carries every field the page shows; download is the native link |
-| `POST /artifacts/:artifactId/restore` | defer (#512) | Restoring writes into a workspace and needs a target-path design |
+| `POST /artifacts/:artifactId/restore` | re-host (#512) | `features/artifacts/restore-dialog.tsx`: an active owner workspace (every `GET /workspaces` page, following the cursor) and a path relative to its root, starting at the logical name. `overwrite` is false until the operator confirms replacing, and changing the workspace or path clears the confirmation; the listed `expectedSha256` pins the bytes (no valid digest: Restore disabled); a 409 keeps the dialog open, offering to replace only for an existing file and asking for a reload otherwise (persistent refusal: the snapshot cannot be restored). A success or a 409 refetches the artifact list and the target workspace's file and Git reads; a failed background refetch of the workspace list keeps the cached targets usable, and repeated workspaces across pages are dropped. The route takes no idempotency key: repeating the same restore writes the same bytes. Tests: `restore-dialog.test.tsx`, `artifacts-model.test.ts`, `artifacts-query.test.ts`, `e2e/complex-pages.spec.ts`, `e2e/complex-write-security.spec.ts` |
 
 ### 12.4 P5b status
 
@@ -973,7 +973,8 @@ parity:
 | Neither shell lets the open-workspace wizard request a lifetime (`workspace_open` accepts one up to the ceiling) | add to React only; not a cutover blocker | [#704](https://github.com/bestagentkits/cloud-harness-mcp/issues/704) |
 | React profile id `pattern` has an unescaped `-`, ignored under the `v` flag (the JavaScript check still refuses bad ids) | fix | [#705](https://github.com/bestagentkits/cloud-harness-mcp/issues/705) |
 | No Playwright case for partial or binary file reads | add | [#706](https://github.com/bestagentkits/cloud-harness-mcp/issues/706) |
-| Agent runtime settings (#681), event subscriptions and decision-plane status (#494), artifact restore (#512), agent spawn (#393) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
+| Agent runtime settings (#681), event subscriptions and decision-plane status (#494), agent spawn (#393) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
+| Artifact restore (#512) | not a Classic gap (Classic has no UI); added to React only | `features/artifacts/restore-dialog.tsx` |
 
 Server-produced Dashboard links (`SERVER_DEEP_LINKS` in
 `classic-parity.test.ts`): runner notifications link to agents, approvals,

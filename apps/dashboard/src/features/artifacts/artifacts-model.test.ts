@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { artifactDeletable, artifactDownloadHref, artifactsPage, snapshotBody, snapshotSchema } from './artifacts-model';
+import { artifactDeletable, artifactDownloadHref, artifactRestorable, artifactsPage, isDestinationExists, restoreBody, restorePathError, snapshotBody, snapshotSchema } from './artifacts-model';
 
 describe('artifacts model', () => {
   it('reads a page with its cursor and drops records without an id', () => {
@@ -25,5 +25,33 @@ describe('artifacts model', () => {
     expect(snapshotSchema.safeParse({ ...values, logicalName: '-x' }).success).toBe(false);
     expect(snapshotBody(values)).toEqual({ workspaceId: values.workspaceId, path: 'dist/app.tgz', logicalName: 'app.tgz', expectedGeneration: 0 });
     expect(snapshotBody({ ...values, retentionSeconds: '3600' })).toMatchObject({ retentionSeconds: 3600 });
+  });
+
+  it('accepts only a relative file path inside the workspace as a restore target', () => {
+    expect(restorePathError(' dist/app.tgz ')).toBeUndefined();
+    expect(restorePathError('  ')).toBe('Give the destination path inside the workspace.');
+    expect(restorePathError('/etc/passwd')).toBe('Use a path relative to the workspace root.');
+    expect(restorePathError('C:\\x')).toBe('Use a path relative to the workspace root.');
+    expect(restorePathError('a/../../b')).toBe('The path cannot leave the workspace.');
+    expect(restorePathError('dist/')).toBe('Name a file, not a directory.');
+    expect(restorePathError('a'.repeat(1_025))).toBe('Use at most 1024 characters.');
+  });
+
+  it('pins the listed hash, sends overwrite only as chosen, and offers no restore without a valid hash', () => {
+    const sha = 'a'.repeat(64);
+    const artifact = { artifactId: 'art_1', logicalName: 'r.json', sha256: sha };
+    const values = { workspaceId: 'ws_1', path: ' out/r.json ', overwrite: false };
+    expect(restoreBody(artifact, values)).toEqual({ workspaceId: 'ws_1', path: 'out/r.json', overwrite: false, expectedSha256: sha });
+    expect(restoreBody(artifact, { ...values, overwrite: true })).toMatchObject({ overwrite: true, expectedSha256: sha });
+    expect(artifactRestorable(artifact)).toBe(true);
+    expect(artifactRestorable({ ...artifact, sha256: 'short' })).toBe(false);
+    expect(artifactRestorable({ ...artifact, sha256: '' })).toBe(false);
+    expect(artifactRestorable({ ...artifact, sha256: 'A'.repeat(64) })).toBe(false);
+  });
+
+  it('treats only the existing-destination refusal as resolvable by replacing', () => {
+    expect(isDestinationExists('destination file already exists')).toBe(true);
+    expect(isDestinationExists('artifact hash mismatch')).toBe(false);
+    expect(isDestinationExists('This item changed after you opened it.')).toBe(false);
   });
 });
