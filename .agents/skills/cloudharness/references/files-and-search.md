@@ -119,7 +119,11 @@ Move or rename one entry below the workspace root.
 - Required: `workspaceId`, `source`, `destination`; `overwrite` defaults to
   `false`.
 - Existing destinations cause `CONFLICT` unless file overwrite is explicitly
-  allowed. Directory overwrite is not supported.
+  allowed. Directory overwrite is not supported. Without `overwrite`, an entry
+  that appears at the destination during the move is never replaced.
+- A move without `overwrite` that is interrupted (for example by a runner
+  restart) can leave both names; a retry then returns `CONFLICT`, so check both
+  paths before retrying.
 - Moving an entry to the same path succeeds without changing it.
 
 <!-- cloudharness-tool:files_mkdir -->
