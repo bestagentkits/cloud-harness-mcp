@@ -94,3 +94,27 @@ describe('files_read UTF-8 page seams', () => {
     expect(pages.map((page) => page.bytesReturned)).toEqual([3, 3, 2]);
   });
 });
+
+describe('files_read offset bounds', () => {
+  it('reads an empty final page at the end of the file', async () => {
+    workspaceWith('ten.txt', '0123456789');
+    const result = await executeWorkerRequest('files_read', { path: 'ten.txt', offset: 10 });
+    expect(result.ok).toBe(true);
+    expect(result.data).toMatchObject({ content: '', bytesReturned: 0, totalBytes: 10, eof: true });
+  });
+
+  it('refuses an offset past the end of the file instead of a negative length', async () => {
+    workspaceWith('ten.txt', '0123456789');
+    const result = await executeWorkerRequest('files_read', { path: 'ten.txt', offset: 15 });
+    expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    expect(result.message).toContain('beyond the end of the file');
+  });
+
+  it('refuses a cursor offset past the end of the file the same way', async () => {
+    workspaceWith('ten.txt', '0123456789');
+    const first = await executeWorkerRequest('files_read', { path: 'ten.txt', limit: 4 });
+    const tag = String(first.cursor).split(':')[1];
+    const result = await executeWorkerRequest('files_read', { path: 'ten.txt', cursor: `11:${tag}` });
+    expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+  });
+});

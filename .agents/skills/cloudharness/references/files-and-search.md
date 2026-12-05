@@ -27,6 +27,8 @@ Read a byte range from one file.
 - Input: `workspaceId`, `path`; `offset` defaults to 0; `limit` defaults to
   65,536 bytes and permits 1–1,048,576. `readAll: true` returns up to
   1,048,576 bytes in one call, from `offset` or `cursor` like any other page.
+  An offset past `totalBytes` fails with `INVALID_INPUT`; an offset equal to it
+  returns an empty page with `eof: true`.
 - Returns text `content`, `bytesReturned`, the file's `totalBytes`, `eof`,
   `binary`, and the lowercase `sha256` of the whole file, not of the returned
   window.
