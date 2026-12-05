@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type * as FsPromises from 'node:fs/promises';
@@ -6,12 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // A concurrent writer is simulated by creating the destination right after the worker
 // writes its temporary file, which is after its existence check and before placement.
-const race = vi.hoisted(() => ({ destination: undefined as string | undefined, content: '' }));
+const race = vi.hoisted(() => ({ destination: undefined as string | undefined, content: '', linkError: undefined as string | undefined }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof FsPromises>();
   return {
     ...actual,
+    link: async (...args: Parameters<typeof actual.link>) => {
+      if (race.linkError) throw Object.assign(new Error(`${race.linkError}: link refused`), { code: race.linkError });
+      return actual.link(...args);
+    },
     writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
       await actual.writeFile(...args);
       if (race.destination && String(args[0]).endsWith('.tmp')) {
@@ -28,6 +32,7 @@ const temporaryDirectories: string[] = [];
 afterEach(() => {
   delete process.env.CH_WORKSPACE_ROOT;
   race.destination = undefined;
+  race.linkError = undefined;
   for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
@@ -71,6 +76,42 @@ describe('artifacts_restore placement', () => {
     const result = await restore('report.txt', 'artifact bytes');
     expect(result).toMatchObject({ ok: false, error: { code: 'CONFLICT', message: 'destination file already exists' } });
     expect(readFileSync(join(directory, 'report.txt'), 'utf8')).toBe('written by a running agent');
+    expect(readdirSync(directory)).toEqual(['report.txt']);
+  });
+
+  it('falls back to an exclusive copy where hard links are unavailable', async () => {
+    const directory = workspace();
+    race.linkError = 'EPERM';
+    const result = await restore('report.txt', 'artifact bytes');
+    expect(result.ok).toBe(true);
+    expect(readFileSync(join(directory, 'report.txt'), 'utf8')).toBe('artifact bytes');
+    expect(readdirSync(directory)).toEqual(['report.txt']);
+  });
+
+  it('keeps the exclusive create in the copy fallback when a file appears during the restore', async () => {
+    const directory = workspace();
+    race.linkError = 'EPERM';
+    race.destination = join(directory, 'report.txt');
+    race.content = 'written by a running agent';
+    const result = await restore('report.txt', 'artifact bytes');
+    expect(result).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+    expect(readFileSync(join(directory, 'report.txt'), 'utf8')).toBe('written by a running agent');
+    expect(readdirSync(directory)).toEqual(['report.txt']);
+  });
+
+  it('surfaces other placement errors and removes the temporary file', async () => {
+    const directory = workspace();
+    race.linkError = 'EACCES';
+    const result = await restore('report.txt', 'artifact bytes');
+    expect(result.ok).toBe(false);
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('refuses a dangling symlink at the destination instead of replacing it', async () => {
+    const directory = workspace();
+    symlinkSync(join(directory, 'missing-target'), join(directory, 'report.txt'));
+    const result = await restore('report.txt', 'artifact bytes');
+    expect(result).toMatchObject({ ok: false, error: { code: 'CONFLICT', message: 'destination file already exists' } });
     expect(readdirSync(directory)).toEqual(['report.txt']);
   });
 

@@ -1080,7 +1080,7 @@ const handlers = {
     }
     let exists = false;
     try {
-      const st = await stat(target);
+      const st = await lstat(target);
       exists = true;
       if (st.isDirectory()) return fail('INVALID_INPUT', 'destination path is a directory');
     } catch (err) {
