@@ -8,13 +8,16 @@ import { EmptyState } from '@/components/feedback/empty-state';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { DataTable, type DataTableColumn } from '@/components/ui/data-table';
+import { type Workspace } from '@/features/workspaces/workspace-model';
 import { apiClient } from '@/lib/api-client';
-import { bffPath } from '@/lib/bff-query';
+import { type BffEnvelope, bffPath } from '@/lib/bff-query';
 import { useBffMutation } from '@/lib/bff-mutation';
 import { formatBytes, formatDateTime } from '@/lib/format';
 import { usePagePrimaryAction } from '@/lib/page-primary-action';
-import { type Artifact, artifactDeletable, artifactDownloadHref, artifactsPage, snapshotBody, type SnapshotValues } from './artifacts-model';
+import { pageReadQuery } from '@/lib/page-read';
+import { type Artifact, artifactDeletable, artifactDownloadHref, artifactsPage, restoreBody, type RestoreValues, snapshotBody, type SnapshotValues } from './artifacts-model';
 import { artifactsPageQuery } from './artifacts-query';
+import { RestoreDialog } from './restore-dialog';
 import { SnapshotDialog } from './snapshot-dialog';
 
 export type ArtifactsSearch = { cursor?: string | undefined };
@@ -25,12 +28,19 @@ const linkButton = 'inline-flex h-8 items-center rounded-md border px-3 text-sm 
  * Retained artifact snapshots (`GET /artifacts?limit=50`), paged forward by the opaque
  * cursor in the URL. "Create snapshot" is the page's primary action (generation 0, a new
  * record); a delete confirms and is fenced by the record's generation, so a snapshot that
- * changed since the page loaded is refused with a 409 and the list refetches.
+ * changed since the page loaded is refused with a 409 and the list refetches. "Restore"
+ * copies a snapshot into an active workspace (the owner's `/workspaces` list, read only while
+ * the dialog is open); an existing file is replaced only after an explicit confirmation.
  */
 export function ArtifactsPage({ search, onCursor }: { search: ArtifactsSearch; onCursor: (cursor: string | undefined) => void }) {
   const read = useQuery(artifactsPageQuery(search.cursor));
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<Artifact & { generation: number }>();
+  const [restoring, setRestoring] = useState<Artifact>();
+  const workspacesRead = useQuery({ ...pageReadQuery('workspaces', {}), enabled: restoring !== undefined });
+  const activeWorkspaces = workspacesRead.data === undefined
+    ? undefined
+    : ((workspacesRead.data as BffEnvelope<{ workspaces?: Workspace[] }>).data?.workspaces ?? []).filter((workspace) => workspace.status === 'ACTIVE');
   usePagePrimaryAction('artifacts', { onSelect: useCallback(() => setCreating(true), []) });
 
   const create = useBffMutation<SnapshotValues, unknown>({
@@ -46,6 +56,12 @@ export function ArtifactsPage({ search, onCursor }: { search: ArtifactsSearch; o
     errorTitle: 'The artifact was not deleted'
   });
 
+  const restore = useBffMutation<{ artifact: Artifact; values: RestoreValues }, unknown>({
+    mutationFn: ({ artifact, values }) => apiClient.request(bffPath('artifacts', artifact.artifactId, 'restore'), { method: 'POST', body: restoreBody(artifact, values) }),
+    invalidate: ['/artifacts'],
+    successToast: 'Artifact restored to the workspace.'
+  });
+
   const columns: DataTableColumn<Artifact>[] = [
     {
       id: 'name', header: 'Name', cell: (artifact) => (
@@ -53,7 +69,9 @@ export function ArtifactsPage({ search, onCursor }: { search: ArtifactsSearch; o
           <span className="truncate font-medium">{artifact.logicalName}</span>
           <span className="truncate font-mono text-xs text-muted-foreground">{artifact.artifactId}</span>
         </div>
-      )
+      ),
+      // Three row actions would otherwise squeeze the name to a few characters.
+      className: 'min-w-40'
     },
     { id: 'size', header: 'Size', cell: (artifact) => formatBytes(artifact.sizeBytes), className: 'whitespace-nowrap tabular-nums' },
     { id: 'sha', header: 'SHA-256', cell: (artifact) => <span className="font-mono text-xs break-all">{artifact.sha256}</span>, className: 'hidden lg:table-cell' },
@@ -62,6 +80,7 @@ export function ArtifactsPage({ search, onCursor }: { search: ArtifactsSearch; o
       id: 'actions', header: <span className="sr-only">Actions</span>, cell: (artifact) => (
         <div className="flex justify-end gap-2">
           <a className={linkButton} href={artifactDownloadHref(artifact.artifactId)} download={artifact.logicalName}>Download<span className="sr-only"> {artifact.logicalName}</span></a>
+          <Button size="sm" variant="outline" onClick={() => setRestoring(artifact)}>Restore<span className="sr-only"> {artifact.logicalName}</span></Button>
           <Button size="sm" variant="destructive" disabled={!artifactDeletable(artifact)} onClick={() => { if (artifactDeletable(artifact)) setDeleting(artifact); }}>
             Delete<span className="sr-only"> {artifact.logicalName}</span>
           </Button>
@@ -94,6 +113,13 @@ export function ArtifactsPage({ search, onCursor }: { search: ArtifactsSearch; o
         }}
       </AsyncStatus>
       <SnapshotDialog open={creating} onOpenChange={setCreating} onSubmit={(values) => create.mutateAsync(values)} />
+      <RestoreDialog
+        artifact={restoring}
+        workspaces={activeWorkspaces}
+        workspacesError={workspacesRead.isError}
+        onOpenChange={(open) => { if (!open) setRestoring(undefined); }}
+        onSubmit={(artifact, values) => restore.mutateAsync({ artifact, values })}
+      />
       <ConfirmDialog
         open={deleting !== undefined}
         onOpenChange={(open) => { if (!open) setDeleting(undefined); }}

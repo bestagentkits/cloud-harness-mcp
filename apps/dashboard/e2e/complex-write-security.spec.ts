@@ -21,6 +21,7 @@ const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; 
   { area: 'close', method: 'POST', path: `${ws}/close`, body: { expectedGeneration: 1 } },
   { area: 'open workspace', method: 'POST', path: '/workspaces', body: { repositoryUrl: 'https://github.com/acme/rocket', idempotencyKey: 'k'.repeat(16) } },
   { area: 'artifacts create', method: 'POST', path: '/artifacts', body: { workspaceId: WORKSPACE_ID, path: 'a', logicalName: 'a', expectedGeneration: 0 } },
+  { area: 'artifacts restore', method: 'POST', path: '/artifacts/art_1/restore', body: { workspaceId: WORKSPACE_ID, path: 'a.txt', overwrite: false } },
   { area: 'artifacts delete', method: 'DELETE', path: '/artifacts/art_1', body: { expectedGeneration: 1 } },
   { area: 'packages', method: 'POST', path: '/packages/rollback', body: { bindingId: 'pkb_1', releaseId: 'pkr_1', expectedGeneration: 1 } },
   { area: 'agent policy save', method: 'PUT', path: '/agent-policies/global', body: { document: { version: 1 }, expectedVersion: 0, confirmWeakening: false } },

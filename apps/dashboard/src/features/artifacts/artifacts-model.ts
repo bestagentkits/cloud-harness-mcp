@@ -69,3 +69,34 @@ export function snapshotBody(values: SnapshotValues): Record<string, unknown> {
     expectedGeneration: 0
   };
 }
+
+/**
+ * The restore target: a path relative to the workspace root, within the `artifact_restore`
+ * contract's bound. The worker refuses a path that escapes the workspace; this check only
+ * catches the obvious cases before anything is sent.
+ */
+export function restorePathError(path: string): string | undefined {
+  const value = path.trim();
+  if (!value) return 'Give the destination path inside the workspace.';
+  if (value.length > 1_024) return 'Use at most 1024 characters.';
+  if (value.startsWith('/') || value.startsWith('\\') || /^[A-Za-z]:/.test(value)) return 'Use a path relative to the workspace root.';
+  if (value.split(/[/\\]/).some((segment) => segment === '..')) return 'The path cannot leave the workspace.';
+  if (/[/\\]$/.test(value)) return 'Name a file, not a directory.';
+  return undefined;
+}
+
+export type RestoreValues = { workspaceId: string; path: string; overwrite: boolean };
+
+/**
+ * The restore body. `overwrite` is true only after the operator's explicit confirmation, so
+ * an existing destination file is refused with a 409 by default; the artifact's SHA-256 pins
+ * the bytes the page listed, so a snapshot that no longer matches is refused too.
+ */
+export function restoreBody(artifact: Artifact, values: RestoreValues): Record<string, unknown> {
+  return {
+    workspaceId: values.workspaceId,
+    path: values.path.trim(),
+    overwrite: values.overwrite,
+    ...(/^[0-9a-f]{64}$/.test(artifact.sha256) ? { expectedSha256: artifact.sha256 } : {})
+  };
+}
