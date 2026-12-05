@@ -26,16 +26,18 @@ Read a byte range from one file.
 
 - Input: `workspaceId`, `path`; `offset` defaults to 0; `limit` defaults to
   65,536 bytes and permits 1–1,048,576. `readAll: true` returns up to
-  1,048,576 bytes in one call.
+  1,048,576 bytes in one call, from `offset` or `cursor` like any other page.
 - Returns text `content`, `bytesReturned`, the file's `totalBytes`, `eof`,
   `binary`, and the lowercase `sha256` of the whole file, not of the returned
   window.
 - `binary: true` means the file holds a NUL byte or invalid UTF-8. Treat
   `content` as a preview. Invalid bytes become replacement characters, so
   writing the preview back can corrupt the file even if the digest matches.
-- When truncated (`eof` is false), use the returned byte-offset cursor with the
-  next call's `offset`. Text characters can occupy multiple bytes, so do not
-  derive the next offset from the displayed character count.
+- When truncated (`eof` is false), pass the returned `cursor` as the next
+  call's `cursor`; it carries the byte offset and fails with `CONFLICT` if the
+  file changed. Text characters can occupy multiple bytes, so do not
+  derive the next offset from the displayed character count. A text window never
+  splits a character, so `bytesReturned` may differ slightly from `limit`.
 - Never pass a partial window to `files_write`: the hash still matches, so the
   write is accepted and the file is cut short. Use `files_apply_patch`, or read
   every page first.
