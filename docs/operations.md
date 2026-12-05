@@ -432,7 +432,9 @@ workflows before unsetting `AUTOMATIONS_ENABLED`: with the flag off the runner's
 engine does not tick, so an in-flight workflow is left until the flag returns
 and its workspace is reclaimed only by normal expiry. After a suspected secret leak, use **Rotate secret** on
 the connection and update the provider's webhook at once (for Linear, through
-its API's `webhookUpdate`): rotation has no grace window, so deliveries signed
+its API's `webhookUpdate`; a connection that stores the secret Linear issued
+needs a new Linear webhook, whose secret then goes into the rotation as
+`signingSecret`): rotation has no grace window, so deliveries signed
 with the old secret return `401` until the provider has the new one. A leaked
 Linear API key or Jira API token is revoked at the provider; replace it with
 **Outbound credentials** on the connection card, or remove it with **Clear

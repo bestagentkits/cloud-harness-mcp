@@ -14,6 +14,8 @@ import { StateStore } from '../src/state-store.js';
 const NOW = Date.parse('2026-10-17T00:00:00Z');
 const SECRET = 'linear-signing-secret';
 const API_KEY = 'lin_api_outbound_credential_value';
+/** Synthetic stand-in for the secret Linear shows for a webhook created on its settings page. */
+const LINEAR_ISSUED_SECRET = 'lin_wh_fixture_signing_secret_not_real';
 const REPO = 'acme/widgets';
 const ISSUE_ID = '2174add1-f7c8-44e3-bbf3-2d60b5ea8bc9';
 
@@ -397,6 +399,7 @@ describe('Linear provider through the service', () => {
     closers.push(() => store.close());
     const calls: { operation: RunnerOperation; input: Record<string, unknown> }[] = [];
     let agentStatus = 'RUNNING';
+    const audits: { action: string; details: Record<string, string | number | boolean> }[] = [];
     const service = new AutomationService({
       database: store.database,
       enabled: true,
@@ -417,7 +420,7 @@ describe('Linear provider through the service', () => {
       keyring: new SecretKeyring(1, [{ version: 1, key: Buffer.alloc(32, 7) }]),
       adapters: AUTOMATION_PROVIDER_ADAPTERS,
       fetch: fetchDouble,
-      audit: () => undefined,
+      audit: (_database, _principal, action, _subjectType, _subjectId, _generation, details) => { audits.push({ action, details }); },
       now: () => NOW
     });
     const owner = { kind: 'owner' as const, ownerId: 'owner' };
@@ -426,7 +429,7 @@ describe('Linear provider through the service', () => {
       if (!response.ok) throw new Error(`${response.error.code}: ${response.error.message}`);
       return response.data as T;
     };
-    return { store, service, calls, run, data, finish: () => { agentStatus = 'SUCCEEDED'; } };
+    return { store, service, calls, audits, run, data, finish: () => { agentStatus = 'SUCCEEDED'; } };
   }
 
   type Context = ReturnType<typeof setup>;
@@ -492,6 +495,54 @@ describe('Linear provider through the service', () => {
     expect(deliver(context, connection.id, 'wrong-secret', issuePayload())).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
     expect(deliver(context, connection.id, secret, issuePayload({ timestamp: NOW - 61_000 }), 'late')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
     expect(deliver(context, connection.id, secret, issuePayload({ timestamp: NOW + 61_000 }), 'early')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
+  });
+
+  it('verifies against a signing secret Linear issued, stores it sealed and never returns it', () => {
+    const context = setup(graphqlDouble(okResponses).fetch);
+    const response = context.run('connection_create', { provider: 'linear', name: 'acme', apiKey: API_KEY, signingSecret: LINEAR_ISSUED_SECRET });
+    const created = context.data<{ connection: { id: string; generation: number } }>(response);
+    expect(created).not.toHaveProperty('secret');
+    expect(JSON.stringify(response)).not.toContain(LINEAR_ISSUED_SECRET);
+    expect(JSON.stringify(context.run('connections_list', {}))).not.toContain(LINEAR_ISSUED_SECRET);
+    const stored = context.store.database.prepare('SELECT secret_json FROM automation_connections').get() as { secret_json: string };
+    expect(stored.secret_json).not.toContain(LINEAR_ISSUED_SECRET);
+    expect(JSON.stringify(context.audits)).not.toContain(LINEAR_ISSUED_SECRET);
+    expect(context.audits.at(-1)).toMatchObject({ action: 'automation.connection.created', details: { secretSupplied: true } });
+
+    context.data(context.run('rule_create', ruleInput(created.connection.id)));
+    expect(deliver(context, created.connection.id, LINEAR_ISSUED_SECRET, issuePayload())).toEqual({ ok: true, data: { outcome: 'accepted' } });
+    expect(deliver(context, created.connection.id, 'some-other-secret', issuePayload(), 'other')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
+    expect(deliver(context, created.connection.id, LINEAR_ISSUED_SECRET, issuePayload({ timestamp: NOW - 61_000 }), 'late')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
+  });
+
+  it('rotates to a supplied secret without echoing it, and back to a generated one', () => {
+    const context = setup(graphqlDouble(okResponses).fetch);
+    const { connection, secret: generated } = connect(context);
+    const rotation = context.run('connection_rotate_secret', { id: connection.id, expectedGeneration: 1, signingSecret: LINEAR_ISSUED_SECRET });
+    const rotated = context.data<{ connection: { generation: number } }>(rotation);
+    expect(rotated).not.toHaveProperty('secret');
+    expect(JSON.stringify(rotation)).not.toContain(LINEAR_ISSUED_SECRET);
+    expect(JSON.stringify(context.audits)).not.toContain(LINEAR_ISSUED_SECRET);
+    expect(context.audits.at(-1)).toMatchObject({ action: 'automation.connection.secret_rotated', details: { secretGeneration: 2, secretSupplied: true } });
+    expect(deliver(context, connection.id, generated, issuePayload(), 'old')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
+    expect(deliver(context, connection.id, LINEAR_ISSUED_SECRET, issuePayload(), 'supplied')).toEqual({ ok: true, data: { outcome: 'accepted' } });
+
+    const regenerated = context.data<{ secret: string }>(context.run('connection_rotate_secret', { id: connection.id, expectedGeneration: rotated.connection.generation }));
+    expect(regenerated.secret).toMatch(/^whsec_/u);
+    expect(deliver(context, connection.id, LINEAR_ISSUED_SECRET, issuePayload(), 'stale')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
+    expect(deliver(context, connection.id, regenerated.secret, issuePayload({ timestamp: NOW - 1_000 }), 'fresh')).toEqual({ ok: true, data: { outcome: 'accepted' } });
+  });
+
+  it('refuses a supplied signing secret on a connection of another provider without echoing it', () => {
+    const context = setup(graphqlDouble(okResponses).fetch);
+    for (const input of [{ provider: 'github', name: 'gh' }, { provider: 'custom', name: 'ci' }]) {
+      const { connection } = context.data<{ connection: { id: string } }>(context.run('connection_create', input));
+      const refused = context.run('connection_rotate_secret', { id: connection.id, expectedGeneration: 1, signingSecret: LINEAR_ISSUED_SECRET });
+      expect(refused).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+      expect(JSON.stringify(refused)).not.toContain(LINEAR_ISSUED_SECRET);
+      // Nothing changed: the generation the owner read is still current.
+      expect(context.run('connection_rotate_secret', { id: connection.id, expectedGeneration: 1 })).toMatchObject({ ok: true });
+    }
   });
 
   it('stores ignored and quarantined deliveries without starting a workflow', () => {

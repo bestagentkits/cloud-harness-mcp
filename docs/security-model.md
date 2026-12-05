@@ -434,8 +434,14 @@ cannot authenticate to Cloudflare Access. The decisions that keep that safe:
 - **The signature is the authentication.** Each connection has its own secret,
   generated server-side, sealed with the runner keyring (and re-sealed by
   `secrets:rekey`), and shown once on create or rotate. The owner pastes it into
-  the provider, never the reverse, so no provider-chosen secret is ever stored.
-  The runner checks the provider's HMAC-SHA256 signature in constant time over
+  the provider. The one exception is Linear: a webhook created on Linear's
+  settings page signs with a secret Linear issues and never changes, so a Linear
+  connection's create or rotate call may take that value as a write-only
+  `signingSecret`. It replaces the generated secret (there is never a second
+  secret to fall back to), is sealed the same way, and is never returned, logged,
+  or echoed in an error or audit record; the call then returns no secret. Its
+  bounds are owned by `packages/contracts/src/automations-api.ts`, and every
+  other provider refuses it. The runner checks the provider's HMAC-SHA256 signature in constant time over
   the exact bytes the API forwarded uninflated and unparsed; nothing is parsed
   before it verifies. Rotation takes effect immediately with no grace window. An
   unknown, disabled, or deleted connection, a provider segment that does not

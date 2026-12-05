@@ -57,8 +57,10 @@ answers back.
 
 The dialog shows the **Payload URL** and the signing **Secret** once; copy both before
 choosing **I saved the secret**. The secret cannot be shown again; **Rotate secret**
-issues a new one. Every provider uses the secret Cloud Harness generated, so you paste
-it into the provider rather than the other way round.
+issues a new one. GitHub, Jira and custom senders use the secret Cloud Harness
+generated, so you paste it into the provider rather than the other way round. A Linear
+connection can instead store the secret Linear issued (see
+[Linear](#_2-register-the-webhook-with-the-provider) below).
 
 ### 2. Register the webhook with the provider
 
@@ -68,8 +70,17 @@ webhook**, paste the payload URL and secret, set the content type to
 first `ping` should appear on **Deliveries** as ignored.
 
 **Linear.** A webhook created on Linear's settings page signs with a secret Linear
-issues, which Cloud Harness cannot verify. Create the webhook through
-[Linear's GraphQL API](https://linear.app/developers/webhooks) instead, which accepts
+issues and never changes. A Linear connection can store that secret instead of the
+generated one: the connection create and rotate calls take it as a write-only
+`signingSecret` (16 to 256 printable ASCII characters, no spaces). It is sealed like the
+generated secret, never shown again, and the call returns no secret, because Linear
+already shows it to you. The generated secret stops working once Linear's is stored,
+and rotating without a value goes back to a new generated secret. The Dashboard's
+connection form does not offer this field yet; it arrives with the Dashboard 2.0
+Automations page.
+
+Until then, create the webhook through
+[Linear's GraphQL API](https://linear.app/developers/webhooks), which accepts
 the connection's secret. Only a workspace
 admin (or an OAuth app with the `admin` scope) can create webhooks. With an admin's
 personal API key:
