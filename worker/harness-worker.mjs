@@ -66,7 +66,8 @@ const LINK_RETRY_FROM_COPY = ['EPERM', 'EXDEV'];
 // second name with link(). Where that is refused for this source only, a copy is written
 // to a temporary name and linked into place, so target appears complete or not at all;
 // on a file system without hard links the copy is written exclusively straight to target.
-// Only a regular file is copied: reading a FIFO, socket or device would block or fail.
+// Only a regular file is copied: reading a FIFO, socket, device or directory would block
+// or fail.
 async function placeEntryExclusively(source, target) {
   const metadata = await lstat(source);
   if (metadata.isSymbolicLink()) {
@@ -81,7 +82,7 @@ async function placeEntryExclusively(source, target) {
     if (!LINK_UNSUPPORTED.includes(err?.code)) throw err;
     linkError = err;
   }
-  if (!metadata.isFile()) throw new Error('cannot copy a special file (FIFO, socket or device) where hard links are refused');
+  if (!metadata.isFile()) throw new Error('cannot copy a source that is not a regular file where hard links are refused');
   if (!LINK_RETRY_FROM_COPY.includes(linkError.code)) {
     await copyFile(source, target, fsConstants.COPYFILE_EXCL);
     return lstat(target);
@@ -1316,9 +1317,15 @@ const handlers = {
     } else if ((await lstat(source)).isDirectory()) {
       // rename() replaces an empty directory, so claim the destination with an exclusive
       // mkdir() first; rename() then replaces only that placeholder, and refuses it once
-      // anything was put inside. This relies on POSIX rename(2): Windows refuses to replace
-      // a directory, so there a directory move without overwrite fails (the runner ships
-      // only on Linux). A worker stopped between the two calls leaves an empty directory.
+      // anything was put inside. A worker stopped between the two calls leaves an empty
+      // directory. This relies on POSIX rename(2). Windows will not rename a directory onto
+      // another one, and this worker also runs on the host in win32 local stdio mode, so
+      // there the directory is renamed straight onto the name found free above: an entry
+      // created at the destination in between is not guarded against on that platform.
+      if (process.platform === 'win32') {
+        await rename(source, destination);
+        return ok('Path moved', { source: input.source, destination: input.destination });
+      }
       try { await mkdir(destination, { mode: 0o700 }); }
       catch (error) {
         if (error?.code === 'EEXIST') return fail('CONFLICT', 'destination already exists');

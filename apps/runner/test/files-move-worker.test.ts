@@ -14,6 +14,7 @@ const race = vi.hoisted(() => ({
   directory: false,
   linkError: undefined as string | undefined,
   linkErrorSource: undefined as string | undefined,
+  linkCalls: [] as Array<[string, string]>,
   renameRace: undefined as { source: string; action: 'fill' | 'remove-source' } | undefined,
   rmError: undefined as { path: string; code: string; replace?: string } | undefined
 }));
@@ -35,6 +36,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
     },
     link: async (...args: Parameters<typeof actual.link>) => {
+      race.linkCalls.push([String(args[0]), String(args[1])]);
       if (race.linkError && (!race.linkErrorSource || String(args[0]) === race.linkErrorSource)) throw Object.assign(new Error(`${race.linkError}: link refused`), { code: race.linkError });
       return actual.link(...args);
     },
@@ -62,6 +64,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 const { executeWorkerRequest } = await import('../../../worker/harness-worker.mjs');
 
 const temporaryDirectories: string[] = [];
+const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
 
 afterEach(() => {
   delete process.env.CH_WORKSPACE_ROOT;
@@ -69,6 +72,8 @@ afterEach(() => {
   race.directory = false;
   race.linkError = undefined;
   race.linkErrorSource = undefined;
+  race.linkCalls = [];
+  if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
   race.renameRace = undefined;
   race.rmError = undefined;
   for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
@@ -156,6 +161,20 @@ describe('files_move placement', () => {
     expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: true });
     expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('source bytes');
     expect(readdirSync(directory)).toEqual(['b.txt']);
+    expect(race.linkCalls).toHaveLength(2);
+    expect(race.linkCalls[0]).toEqual([join(directory, 'a.txt'), join(directory, 'b.txt')]);
+    expect(race.linkCalls[1][0]).toMatch(/\.cloud-harness-\d+-[0-9a-f]{16}\.tmp$/);
+    expect(race.linkCalls[1][1]).toBe(join(directory, 'b.txt'));
+  });
+
+  it('copies exclusively straight to the destination on a file system without hard links', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    race.linkError = 'ENOTSUP';
+    expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: true });
+    expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('source bytes');
+    expect(readdirSync(directory)).toEqual(['b.txt']);
+    expect(race.linkCalls).toHaveLength(1);
   });
 
   // mkfifo is POSIX-only.
@@ -163,7 +182,7 @@ describe('files_move placement', () => {
     const directory = workspace();
     execFileSync('mkfifo', [join(directory, 'pipe')]);
     race.linkError = 'ENOTSUP';
-    expect(await move('pipe', 'pipe-moved')).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', message: expect.stringContaining('special file') } });
+    expect(await move('pipe', 'pipe-moved')).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', message: expect.stringContaining('not a regular file') } });
     expect(lstatSync(join(directory, 'pipe')).isFIFO()).toBe(true);
     expect(readdirSync(directory)).toEqual(['pipe']);
   });
@@ -234,8 +253,7 @@ describe('files_move placement', () => {
     expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('source bytes');
   });
 
-  // Windows refuses to rename a directory onto the empty placeholder directory.
-  it.skipIf(isWindows)('moves a directory and refuses to replace one', async () => {
+  it('moves a directory and refuses to replace one', async () => {
     const directory = workspace();
     mkdirSync(join(directory, 'src'));
     writeFileSync(join(directory, 'src', 'file.txt'), 'inside');
@@ -246,7 +264,7 @@ describe('files_move placement', () => {
     expect(readdirSync(directory).sort()).toEqual(['dst', 'taken']);
   });
 
-  // Windows refuses to rename a directory onto the empty placeholder directory.
+  // The placeholder guard relies on POSIX rename(2); win32 renames straight onto the free name.
   it.skipIf(isWindows)('refuses a directory move when the placeholder is filled before the rename', async () => {
     const directory = workspace();
     mkdirSync(join(directory, 'src'));
@@ -257,13 +275,25 @@ describe('files_move placement', () => {
     expect(readFileSync(join(directory, 'src', 'file.txt'), 'utf8')).toBe('inside');
   });
 
-  // Windows refuses to rename a directory onto the empty placeholder directory.
-  it.skipIf(isWindows)('removes the placeholder when the source directory vanishes before the rename', async () => {
+  it('removes the placeholder when the source directory vanishes before the rename', async () => {
     const directory = workspace();
     mkdirSync(join(directory, 'src'));
     race.renameRace = { source: join(directory, 'src'), action: 'remove-source' };
     expect(await move('src', 'dst')).toMatchObject({ ok: false });
     expect(existsSync(join(directory, 'dst'))).toBe(false);
     expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('renames a directory straight onto the free name on win32, without the placeholder guard', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'src'));
+    writeFileSync(join(directory, 'src', 'file.txt'), 'inside');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    // An empty directory created after the check is replaced there: the documented race.
+    race.destination = join(directory, 'dst');
+    race.directory = true;
+    expect(await move('src', 'dst')).toMatchObject({ ok: true });
+    expect(readFileSync(join(directory, 'dst', 'file.txt'), 'utf8')).toBe('inside');
+    expect(readdirSync(directory)).toEqual(['dst']);
   });
 });

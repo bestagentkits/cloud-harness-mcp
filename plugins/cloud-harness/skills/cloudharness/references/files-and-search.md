@@ -120,11 +120,14 @@ Move or rename one entry below the workspace root.
   `false`.
 - Existing destinations cause `CONFLICT` unless file overwrite is explicitly
   allowed. Directory overwrite is not supported. Without `overwrite`, an entry
-  that appears at the destination during the move is never replaced.
+  that appears at the destination during the move is never replaced; for a
+  directory move this guard is POSIX-only (a worker on a Windows host renames
+  straight onto the destination found free).
 - A move without `overwrite` that is interrupted (for example by a runner
   restart) can leave both names; for a directory move the leftover at the
   destination can be an empty directory. A retry then returns `CONFLICT`, so
-  check both paths before retrying (remove an empty leftover directory first).
+  check both paths before retrying (remove an empty leftover directory first
+  with `files_delete` and `recursive: true`).
 - Moving an entry to the same path succeeds without changing it.
 
 <!-- cloudharness-tool:files_mkdir -->
