@@ -171,3 +171,37 @@ describe('HostFirewallAttestor ordering repair', () => {
     expect(dockerMocks.runDocker).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('HostFirewallAttestor ordering repair observed flag', () => {
+  beforeEach(() => {
+    dockerMocks.runDocker.mockReset();
+  });
+
+  it('keeps a repair that exits non-zero an observed failure', async () => {
+    dockerMocks.runDocker
+      .mockResolvedValueOnce(ok(tailscaleFirst))
+      .mockResolvedValueOnce({ exitCode: 1, stdout: '', stderr: 'iptables-restore: line 2 failed', truncated: false });
+    const result = await attestor.attestHostKernel();
+    expect(result.ok).toBe(false);
+    expect(result.observed).not.toBe(false);
+  });
+
+  it('keeps a repair whose Docker call throws an observed failure, since the drift was already read', async () => {
+    dockerMocks.runDocker
+      .mockResolvedValueOnce(ok(tailscaleFirst))
+      .mockRejectedValueOnce(new Error('Docker operation timed out'));
+    const result = await attestor.attestHostKernel();
+    expect(result.ok).toBe(false);
+    expect(result.observed).not.toBe(false);
+    expect(result.reason).toContain('ordering repair failed');
+  });
+
+  it('marks a re-probe that cannot run after the repair as unobserved', async () => {
+    dockerMocks.runDocker
+      .mockResolvedValueOnce(ok(tailscaleFirst))
+      .mockResolvedValueOnce(ok(''))
+      .mockRejectedValueOnce(new Error('Docker operation timed out'));
+    const result = await attestor.attestHostKernel();
+    expect(result).toMatchObject({ ok: false, observed: false });
+  });
+});

@@ -94,9 +94,17 @@ export async function inspectContainer(name: string): Promise<Record<string, unk
   return parsed[0];
 }
 
+/**
+ * Returns undefined only when Docker answered that the network does not exist. Any other failure
+ * (daemon unreachable, an error response) throws, so a caller never reads "Docker could not answer"
+ * as "the network is absent".
+ */
 export async function inspectNetwork(name: string): Promise<Record<string, unknown> | undefined> {
   const result = await runDocker(['network', 'inspect', name], { timeoutMs: 10_000 });
-  if (result.exitCode !== 0) return undefined;
+  if (result.exitCode !== 0) {
+    if (/no such network|network \S+ not found/i.test(result.stderr)) return undefined;
+    throw new HarnessError('UNAVAILABLE', `Docker could not inspect network '${name}' (exit code ${result.exitCode})`, 503, true);
+  }
   try {
     const parsed = JSON.parse(result.stdout) as Record<string, unknown>[];
     return parsed[0];

@@ -821,10 +821,18 @@ untouched, and a jump that vanished since the probe fails the transaction
 unchanged. Because the readiness check and reaper run the same attestation,
 they may perform this repair, and a service that keeps re-asserting its own
 head position (Tailscale's default netfilter mode) is moved behind again on
-each attestation. On any other drift it
+each attestation. On any other observed drift it
 fences the workspace to
 `NETWORK_QUARANTINED`, stops the executor, and retains its data for recovery
-after policy reconciliation. If attestation is unavailable the profile fails
+after policy reconciliation. An attestation that could not observe the host at
+all (the probe container timed out, exited non-zero or printed nothing, or
+Docker could not inspect the network) is not drift: the reaper and startup
+reconciliation re-attest once, immediately and
+through the same serialized attestation queue, and fences only if that second
+attempt also fails, recording both reasons. A violation the probe did observe is
+fenced on the first attestation, so the confirmation never delays quarantine of
+real drift, and a persistent probe failure still fails closed within one extra
+probe. If attestation is unavailable the profile fails
 closed (`DEPENDENCY_EGRESS_UNAVAILABLE`) and never falls back to broad bridge
 egress. `dependency-access` is not an allowlisted proxy or DLP boundary: it
 still permits exfiltration and callbacks to public endpoints. Production
