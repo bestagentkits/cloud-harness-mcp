@@ -161,6 +161,13 @@ guards live in
 The nginx upgrade suite also refuses its test root when run as root, so in a
 root-only container run it as an unprivileged user.
 
+Fixture stubs that stand in for host tools (`systemctl`, `sleep`, `docker`)
+must not depend on GNU-only flags such as `sed -i`, which BSD userland on macOS
+reads differently. Run fixture scripts through
+[`test/fixture-process.ts`](../test/fixture-process.ts), which kills a script
+that runs past its deadline and fails the test with that message instead of
+letting the suite hang.
+
 `apps/runner/test/terminal-dispatch.test.ts` and `apps/runner/test/mcp-event-service.test.ts`
 also fail on Windows, but no POSIX dependency explains it yet. They are not
 skipped. [#435](https://github.com/bestagentkits/cloud-harness-mcp/issues/435)
