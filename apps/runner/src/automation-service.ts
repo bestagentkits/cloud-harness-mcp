@@ -160,6 +160,8 @@ type ConnectionRow = {
   id: string; owner_id: string; provider: AutomationProvider; name: string; enabled: number; generation: number;
   secret_generation: number; secret_json: string; secret_rotated_at: number; last_delivery_at: number | null;
   created_at: number; updated_at: number; outbound_json: string | null; config_json: string | null;
+  /** Absent before the column is added on an older database; read as generated. */
+  secret_supplied_generation?: number | null;
 };
 
 type RuleRow = {
@@ -358,6 +360,14 @@ function connectionSettings(input: AutomationConnectionCreateInput): { outbound:
 }
 
 type IngestInput = Extract<AutomationsRunnerRequest, { operation: 'webhook_ingest' }>['input'];
+type RotateSecretInput = Extract<AutomationsRunnerRequest, { operation: 'connection_rotate_secret' }>['input'];
+
+const generatedSigningSecret = (): string => `whsec_${randomBytes(32).toString('base64')}`;
+
+/** The generated signing secret is shown once; a secret the owner supplied is never echoed back. */
+function signingSecretResult(connection: AutomationConnectionSummary, secret: string, supplied: string | undefined): { connection: AutomationConnectionSummary; secret?: string } {
+  return supplied === undefined ? { connection, secret } : { connection };
+}
 
 /** The forwarded headers, or the earlier GitHub-only fields mapped onto their header names. */
 function webhookHeaders(input: IngestInput): Readonly<Record<string, string>> {
@@ -625,7 +635,7 @@ export class AutomationService {
       case 'connections_list': return { connections: this.connectionsFor(ownerId).map((row) => this.connectionSummary(row)) };
       case 'connection_create': return this.createConnection(ownerId, request.input);
       case 'connection_update': return this.updateConnection(ownerId, request.input);
-      case 'connection_rotate_secret': return this.rotateSecret(ownerId, request.input.id, request.input.expectedGeneration);
+      case 'connection_rotate_secret': return this.rotateSecret(ownerId, request.input);
       case 'connection_delete': return this.deleteConnection(ownerId, request.input.id, request.input.expectedGeneration);
       case 'rules_list': return { rules: this.rulesFor(ownerId, request.input.connectionId).map((row) => this.ruleSummary(row)) };
       case 'rule_create': return this.createRule(ownerId, request.input);
@@ -729,7 +739,7 @@ export class AutomationService {
     return adapter;
   }
 
-  private createConnection(ownerId: string, input: AutomationConnectionCreateInput): { connection: AutomationConnectionSummary; secret: string } {
+  private createConnection(ownerId: string, input: AutomationConnectionCreateInput): { connection: AutomationConnectionSummary; secret?: string } {
     this.adapterFor(input.provider);
     const keyring = this.requireKeyring();
     const now = this.now();
@@ -738,14 +748,18 @@ export class AutomationService {
       const count = this.database.prepare('SELECT COUNT(*) AS count FROM automation_connections WHERE owner_id = ?').get(ownerId) as { count: number };
       if (count.count >= AUTOMATION_LIMITS.maxConnectionsPerPrincipal) throw new AutomationsError('RESOURCE_EXHAUSTED', 'connection limit reached');
       const id = `whc_${hex(16)}`;
-      const secret = `whsec_${randomBytes(32).toString('base64')}`;
+      const supplied = input.provider === 'linear' ? input.signingSecret : undefined;
+      const secret = supplied ?? generatedSigningSecret();
       const sealed = this.seal(keyring, SECRET_CONTEXT, ownerId, id, 1, secret);
       const outbound = settings.outbound ? JSON.stringify(this.seal(keyring, OUTBOUND_CONTEXT, ownerId, id, 1, JSON.stringify(settings.outbound))) : null;
       this.database.prepare(`INSERT INTO automation_connections (id, owner_id, provider, name, enabled, generation, secret_generation,
-        secret_json, secret_rotated_at, created_at, updated_at, outbound_json, config_json) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?, ?, ?)`)
-        .run(id, ownerId, input.provider, input.name, JSON.stringify(sealed), now, now, now, outbound, settings.config ? JSON.stringify(settings.config) : null);
-      this.audit(this.database, ownerId, 'automation.connection.created', 'automation_connection', id, 1, { provider: input.provider, outboundConfigured: outbound !== null });
-      return { connection: this.connectionSummary(this.ownedConnection(ownerId, id)), secret };
+        secret_json, secret_rotated_at, created_at, updated_at, outbound_json, config_json, secret_supplied_generation)
+        VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, ownerId, input.provider, input.name, JSON.stringify(sealed), now, now, now, outbound, settings.config ? JSON.stringify(settings.config) : null,
+          supplied === undefined ? null : 1);
+      this.audit(this.database, ownerId, 'automation.connection.created', 'automation_connection', id, 1,
+        { provider: input.provider, outboundConfigured: outbound !== null, secretSupplied: supplied !== undefined });
+      return signingSecretResult(this.connectionSummary(this.ownedConnection(ownerId, id)), secret, supplied);
     });
   }
 
@@ -785,20 +799,26 @@ export class AutomationService {
     });
   }
 
-  private rotateSecret(ownerId: string, id: string, expectedGeneration: number) {
+  private rotateSecret(ownerId: string, input: RotateSecretInput) {
+    const { id, expectedGeneration, signingSecret: supplied } = input;
     const keyring = this.requireKeyring();
     return withEventSavepoint(this.database, () => {
       const row = this.ownedConnection(ownerId, id);
+      if (supplied !== undefined && row.provider !== 'linear') {
+        throw new AutomationsError('INVALID_INPUT', 'signingSecret applies only to a linear connection');
+      }
       if (row.generation !== expectedGeneration) throw new AutomationsError('CONFLICT', 'connection changed; reload and retry');
       const now = this.now();
       const generation = row.generation + 1;
       const secretGeneration = row.secret_generation + 1;
-      const secret = `whsec_${randomBytes(32).toString('base64')}`;
+      const secret = supplied ?? generatedSigningSecret();
       this.database.prepare(`UPDATE automation_connections SET secret_generation = ?, secret_json = ?, secret_rotated_at = ?,
-        generation = ?, updated_at = ? WHERE id = ?`)
-        .run(secretGeneration, JSON.stringify(this.seal(keyring, SECRET_CONTEXT, ownerId, id, secretGeneration, secret)), now, generation, now, id);
-      this.audit(this.database, ownerId, 'automation.connection.secret_rotated', 'automation_connection', id, generation, { secretGeneration });
-      return { connection: this.connectionSummary(this.ownedConnection(ownerId, id)), secret };
+        generation = ?, updated_at = ?, secret_supplied_generation = ? WHERE id = ?`)
+        .run(secretGeneration, JSON.stringify(this.seal(keyring, SECRET_CONTEXT, ownerId, id, secretGeneration, secret)), now, generation, now,
+          supplied === undefined ? null : secretGeneration, id);
+      this.audit(this.database, ownerId, 'automation.connection.secret_rotated', 'automation_connection', id, generation,
+        { secretGeneration, secretSupplied: supplied !== undefined });
+      return signingSecretResult(this.connectionSummary(this.ownedConnection(ownerId, id)), secret, supplied);
     });
   }
 
@@ -849,6 +869,7 @@ export class AutomationService {
       secretRotatedAt: iso(row.secret_rotated_at),
       lastDeliveryAt: row.last_delivery_at === null ? null : iso(row.last_delivery_at),
       outboundConfigured: row.outbound_json !== null,
+      secretSource: row.secret_supplied_generation === row.secret_generation ? 'supplied' : 'generated',
       ...(config.baseUrl === undefined ? {} : { config: { baseUrl: config.baseUrl } }),
       createdAt: iso(row.created_at),
       updatedAt: iso(row.updated_at)

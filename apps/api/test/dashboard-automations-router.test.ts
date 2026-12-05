@@ -218,6 +218,33 @@ describe('dashboard automations BFF', () => {
     }
   });
 
+  it('passes a provider-issued signing secret through on create and rotate and never echoes it', async () => {
+    const headers = await mutationHeaders();
+    const supplied = 'lin_wh_fixture_signing_secret_not_real';
+    const linear = { ...connection, provider: 'linear', webhookPath: `/integrations/webhooks/linear/${connectionId}`, secretSource: 'supplied' };
+    nextReply = (request) => ({ ok: true, data: { connection: request.operation === 'connection_create' ? linear : { ...linear, generation: 2 } } });
+    const created = await send('/api/v1/automations/connections', { method: 'POST', headers, body: JSON.stringify({ provider: 'linear', name: 'Linear', signingSecret: supplied }) });
+    expect(created.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ version: 1, principal, operation: 'connection_create', input: { provider: 'linear', name: 'Linear', signingSecret: supplied } });
+    expect(created.json.data).toEqual({ connection: linear });
+    const rotated = await send(`/api/v1/automations/connections/${connectionId}/rotate-secret`, { method: 'POST', headers, body: JSON.stringify({ expectedGeneration: 1, signingSecret: supplied }) });
+    expect(rotated.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ version: 1, principal, operation: 'connection_rotate_secret', input: { id: connectionId, expectedGeneration: 1, signingSecret: supplied } });
+    expect(JSON.stringify([created.json, rotated.json])).not.toContain(supplied);
+
+    const before = requests.length;
+    for (const [path, body] of [
+      ['/api/v1/automations/connections', { provider: 'github', name: 'Main repo', signingSecret: supplied }],
+      ['/api/v1/automations/connections', { provider: 'linear', name: 'Linear', signingSecret: 'too-short-value' }],
+      [`/api/v1/automations/connections/${connectionId}/rotate-secret`, { expectedGeneration: 1, signingSecret: `${supplied} with space` }]
+    ] as const) {
+      const response = await send(path, { method: 'POST', headers, body: JSON.stringify(body) });
+      expect(response.status, path).toBe(400);
+      expect(JSON.stringify(response.json)).not.toContain(supplied);
+    }
+    expect(requests.length).toBe(before);
+  });
+
   it('returns the signing secret only with no-store caching', async () => {
     const headers = await mutationHeaders();
     const created = await send('/api/v1/automations/connections', { method: 'POST', headers, body: JSON.stringify({ provider: 'github', name: 'Main repo' }) });

@@ -1,8 +1,8 @@
-import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { runFixture } from './fixture-process.js';
 
 const helper = resolve(import.meta.dirname, '../worker/gh-helper.sh');
 const directories: string[] = [];
@@ -15,7 +15,7 @@ function run(args: string[], stub = '') {
   const log = join(directory, 'calls.log');
   writeFileSync(join(directory, 'gh'), `#!/bin/bash\nprintf '%s\\0' "$@" >> "${log}"\nprintf '\\n--\\n' >> "${log}"\n${stub}\n`);
   chmodSync(join(directory, 'gh'), 0o755);
-  const result = spawnSync('bash', [helper, ...args], {
+  const result = runFixture('bash', [helper, ...args], {
     input: 'dummy_token\n',
     encoding: 'utf8',
     env: { PATH: `${directory}:${process.env.PATH ?? ''}`, GH_REPO: 'acme/widgets', HOME: directory, TMPDIR: directory }

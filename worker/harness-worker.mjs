@@ -1115,7 +1115,7 @@ const handlers = {
     }
     let exists = false;
     try {
-      const st = await stat(target);
+      const st = await lstat(target);
       exists = true;
       if (st.isDirectory()) return fail('INVALID_INPUT', 'destination path is a directory');
     } catch (err) {
@@ -1132,8 +1132,23 @@ const handlers = {
     const targetDir = dirname(target);
     await mkdir(targetDir, { recursive: true });
     const temporary = join(targetDir, `.cloud-harness-${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
-    await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });
-    await rename(temporary, target);
+    try {
+      await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });
+      if (input.overwrite) {
+        await rename(temporary, target);
+      } else {
+        // link() refuses an existing destination atomically, so a file created after the
+        // existence check above is never replaced when the caller did not ask to overwrite.
+        try {
+          await placeEntryExclusively(temporary, target);
+        } catch (err) {
+          if (err?.code === 'EEXIST') return fail('CONFLICT', 'destination file already exists');
+          throw err;
+        }
+      }
+    } finally {
+      await rm(temporary, { force: true });
+    }
     return ok('Artifact restored to workspace', { path: input.path, sizeBytes: content.length, sha256: contentSha });
   },
   async files_write_batch(input) {

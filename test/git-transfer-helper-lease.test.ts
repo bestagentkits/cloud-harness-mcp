@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { runFixture } from './fixture-process.js';
 
 const helper = resolve(import.meta.dirname, '../worker/git-transfer-helper.sh');
 const directories: string[] = [];
@@ -33,10 +34,10 @@ function fixture() {
   git(checkout, 'checkout', '-b', 'feature');
   git(checkout, 'commit', '--allow-empty', '-m', 'next');
   const next = git(checkout, 'rev-parse', 'HEAD');
-  expect(spawnSync('bash', [helper, 'stage-push', remote, checkout, transfer], { input: '\n', encoding: 'utf8' }).status).toBe(0);
+  expect(runFixture('bash', [helper, 'stage-push', remote, checkout, transfer], { input: '\n', encoding: 'utf8' }).status).toBe(0);
 
   const push = (refspec: string, lease = '') =>
-    spawnSync('bash', [helper, 'push', remote, checkout, transfer, refspec, lease], { input: '\n', encoding: 'utf8' });
+    runFixture('bash', [helper, 'push', remote, checkout, transfer, refspec, lease], { input: '\n', encoding: 'utf8' });
   const remoteRef = (name: string) => {
     const result = spawnSync('git', ['--git-dir', remote, 'rev-parse', '--verify', '--quiet', name], { encoding: 'utf8' });
     return result.status === 0 ? result.stdout.trim() : null;
