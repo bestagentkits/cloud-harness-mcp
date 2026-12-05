@@ -35,7 +35,7 @@ import { DurableSessionStore } from '../../../apps/runner/src/durable-session-st
 import { ModelSpendLedger } from '../../../apps/runner/src/model-spend-ledger.js';
 import { StateStore, type WorkspaceRecord } from '../../../apps/runner/src/state-store.js';
 import {
-  BENCH_LIMITS, ModelRequestCounter, WorkerRecordObserver, fauxSessionFactory,
+  BENCH_LIMITS, ModelRequestCounter, conversationMessageCount, WorkerRecordObserver, fauxSessionFactory,
   type FakeWorkspace, type Interrupt, type ModelStep, type RuntimeUnderTest, type TaskOutcome, type TaskRun, type WorkspaceCloseReport
 } from './harness.js';
 
@@ -478,7 +478,7 @@ export function createRunnerBackedRuntime(options: RunnerBackedOptions): Runtime
       const storage = runner.storage(agentId, worker);
       // The coding engine exposes its session; for the durable engine the transcript is what the
       // model saw on its last request plus the answer it gave.
-      const transcriptMessages = worker.session ? worker.session.messages.length : worker.model.requests > 0 ? worker.model.lastMessages + 1 : 0;
+      const transcriptMessages = worker.session ? conversationMessageCount(worker.session.messages) : worker.model.requests > 0 ? worker.model.lastMessages + 1 : 0;
       const transcriptBytes = worker.session ? Buffer.byteLength(JSON.stringify(worker.session.messages), 'utf8') : worker.model.lastBytes;
       return {
         state: record.status as TerminalState,

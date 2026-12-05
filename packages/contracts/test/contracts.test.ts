@@ -8,6 +8,7 @@ import {
   AgentEffectErrorCodeSchema,
   AgentProxyOperationSchema,
   AgentProxyReplayClassSchema,
+  AgentResultDataSchema,
   AgentStatusDataSchema,
   ApiConfigSchema,
   DEFAULT_RUNNER_AGENT_LIMITS,
@@ -26,6 +27,7 @@ import {
   ToolResultSchema,
   WorkspaceCapabilityResultSchema,
   WorkspaceIdSchema,
+  WORKSPACE_LIFECYCLE_BOUNDS,
   WorkspaceNetworkExposureSchema
 } from '../src/index.js';
 const commonApiConfig = {
@@ -156,6 +158,36 @@ describe('contracts', () => {
     expect(() => RunnerConfigSchema.parse({ ...runner, maxActiveWorkspacesPerOwner: 65 })).toThrow();
   });
 
+  it('bounds the lifecycle environment settings by the shared lifecycle bounds', () => {
+    const runner = {
+      serviceToken: 'runner-token-that-is-longer-than-32-characters', jobsRoot: '/jobs', stateDb: '/state/state.db',
+      executorImage: 'executor:latest', allowedGitHosts: ['github.com']
+    };
+    for (const name of ['maxActiveWorkspacesPerOwner', 'idleTtlSeconds', 'wallTtlSeconds', 'maxWallTtlSeconds', 'recoverableGraceSeconds'] as const) {
+      const { max } = WORKSPACE_LIFECYCLE_BOUNDS[name];
+      expect(RunnerConfigSchema.parse({ ...runner, [name]: max })[name]).toBe(max);
+      expect(() => RunnerConfigSchema.parse({ ...runner, [name]: max + 1 })).toThrow();
+    }
+    // The idle floor stays at 30 seconds for existing environments; the Dashboard floor is a minute.
+    expect(RunnerConfigSchema.parse({ ...runner, idleTtlSeconds: 30 }).idleTtlSeconds).toBe(30);
+    expect(RunnerConfigSchema.parse({ ...runner, wallTtlSeconds: WORKSPACE_LIFECYCLE_BOUNDS.wallTtlSeconds.min }).wallTtlSeconds).toBe(60);
+    expect(() => RunnerConfigSchema.parse({ ...runner, wallTtlSeconds: 59 })).toThrow();
+    // The lifetime ceiling is optional and may never be below the default lifetime.
+    expect(RunnerConfigSchema.parse(runner).maxWallTtlSeconds).toBeUndefined();
+    expect(RunnerConfigSchema.parse({ ...runner, wallTtlSeconds: 900, maxWallTtlSeconds: '3600' }).maxWallTtlSeconds).toBe(3_600);
+    expect(() => RunnerConfigSchema.parse({ ...runner, wallTtlSeconds: 900, maxWallTtlSeconds: 600 })).toThrow(/WORKSPACE_MAX_WALL_TTL_SECONDS/);
+  });
+
+  it('accepts a bounded workspace_open lifetime request', () => {
+    const base = { repositoryUrl: 'https://github.com/example/repo.git', idempotencyKey: 'open-lifetime-1' };
+    expect(TOOL_SCHEMA_BY_NAME.workspace_open.parse({ ...base, ttlSeconds: 3_600, idleTtlSeconds: 1_800 }))
+      .toMatchObject({ ttlSeconds: 3_600, idleTtlSeconds: 1_800 });
+    expect(TOOL_SCHEMA_BY_NAME.workspace_open.parse(base)).not.toHaveProperty('ttlSeconds');
+    for (const invalid of [{ ttlSeconds: 59 }, { ttlSeconds: 86_401 }, { ttlSeconds: 1.5 }, { idleTtlSeconds: 59 }, { idleTtlSeconds: 43_201 }]) {
+      expect(TOOL_SCHEMA_BY_NAME.workspace_open.safeParse({ ...base, ...invalid }).success).toBe(false);
+    }
+  });
+
   it('accepts only complete, unique Access principal relinks', () => {
     const runner = {
       serviceToken: 'runner-token-that-is-longer-than-32-characters', jobsRoot: '/jobs', stateDb: '/state/state.db',
@@ -245,6 +277,30 @@ describe('contracts', () => {
     expect(() => push.parse({ workspaceId, forceWithLease: true, expectedRemoteOid: oid, delete: true })).toThrow();
   });
 
+  it('advertises GitHub list limits that the per-action validation accepts', () => {
+    const workspaceId = `ws_${'a'.repeat(24)}`;
+    for (const tool of ['github_read', 'github_action'] as const) {
+      const schema = TOOL_SCHEMA_BY_NAME[tool];
+      const limit = (z.toJSONSchema(schema, { io: 'input' }) as { properties: { limit: { maximum: number; description?: string } } }).properties.limit;
+      expect(limit.maximum).toBe(250);
+      expect(limit.description).toMatch(/compare accepts up to 250/);
+      expect(limit.description).toMatch(/every other list action accepts up to 100/);
+      expect(schema.parse({ workspaceId, action: 'compare', base: 'main', head: 'dev', limit: 250 })).toMatchObject({ limit: 250 });
+      expect(() => schema.parse({ workspaceId, action: 'compare', base: 'main', head: 'dev', limit: 251 })).toThrow();
+      const sha = 'c'.repeat(40);
+      const required: Record<string, Record<string, unknown>> = {
+        issue_list: {}, pr_list: {}, commit_list: {}, release_list: {}, tag_list: {}, workflow_runs_list: {},
+        pr_review_threads: { prNumber: 3 }, commit_status_get: { sha }, check_runs_list: { sha }, workflow_run_view: { runId: 9001 }
+      };
+      for (const [action, extra] of Object.entries(required)) {
+        expect(schema.parse({ workspaceId, action, ...extra, limit: 100 })).toMatchObject({ limit: 100 });
+        for (const tooLarge of [101, 150, 250]) {
+          expect(() => schema.parse({ workspaceId, action, ...extra, limit: tooLarge })).toThrow();
+        }
+      }
+    }
+  });
+
   it('validates the merge-train GitHub actions on their tool surfaces', () => {
     const workspaceId = `ws_${'a'.repeat(24)}`;
     const sha = 'b'.repeat(40);
@@ -273,6 +329,41 @@ describe('contracts', () => {
     expect(read.parse({ workspaceId, action: 'pr_reviews', prNumber: 12 })).toMatchObject({ prNumber: 12 });
     expect(() => read.parse({ workspaceId, action: 'workflow_dispatch', workflow: 'ci.yml', ref: 'dev' })).toThrow();
     expect(() => read.parse({ workspaceId, action: 'commit_status_create', sha, state: 'success', context: 'x' })).toThrow();
+  });
+
+  it('validates check run writes: a full SHA, single-line names, a completing conclusion and bounded output', () => {
+    const workspaceId = `ws_${'a'.repeat(24)}`;
+    const sha = 'b'.repeat(40);
+    const action = TOOL_SCHEMA_BY_NAME.github_action;
+    const create = { workspaceId, action: 'check_run_create', sha, name: 'Cloud Harness: Review' };
+    expect(GITHUB_WRITE_ACTIONS).toEqual(expect.arrayContaining(['check_run_create', 'check_run_update']));
+    expect(action.parse({ ...create, title: 'Agent running', summary: 'Started.', idempotencyKey: 'check-key-1' }))
+      .toMatchObject({ status: 'in_progress', title: 'Agent running' });
+    expect(action.parse({ ...create, status: 'completed', conclusion: 'timed_out' })).toMatchObject({ conclusion: 'timed_out' });
+    expect(action.parse({ ...create, repositoryId: 'docs' })).toMatchObject({ repositoryId: 'docs' });
+    expect(() => action.parse({ ...create, sha: 'main' })).toThrow();
+    expect(() => action.parse({ ...create, sha: sha.slice(1) })).toThrow();
+    expect(() => action.parse({ ...create, name: 'a\nb' })).toThrow();
+    expect(() => action.parse({ ...create, name: 'n'.repeat(256) })).toThrow();
+    expect(() => action.parse({ ...create, status: 'completed' })).toThrow();
+    expect(() => action.parse({ ...create, conclusion: 'success' })).toThrow();
+    expect(() => action.parse({ ...create, status: 'completed', conclusion: 'action_required' })).toThrow();
+    expect(() => action.parse({ ...create, title: 'Only a title' })).toThrow();
+    expect(() => action.parse({ ...create, title: 't\nt', summary: 's' })).toThrow();
+    expect(action.parse({ ...create, title: 't', summary: 's'.repeat(65_535) })).toMatchObject({ title: 't' });
+    expect(() => action.parse({ ...create, title: 't', summary: 's'.repeat(65_536) })).toThrow();
+    // Characters within GitHub's limit can still exceed the byte bound the helper argument needs.
+    expect(() => action.parse({ ...create, title: 't', summary: 'é'.repeat(40_000) })).toThrow();
+
+    const update = { workspaceId, action: 'check_run_update', checkRunId: 42 };
+    expect(action.parse({ ...update, status: 'completed', conclusion: 'cancelled', title: 'Agent cancelled', summary: 'Cancelled.' }))
+      .toMatchObject({ checkRunId: 42, conclusion: 'cancelled' });
+    expect(action.parse({ ...update, conclusion: 'success' })).toMatchObject({ conclusion: 'success' });
+    expect(() => action.parse(update)).toThrow();
+    expect(() => action.parse({ ...update, checkRunId: 0, conclusion: 'success' })).toThrow();
+    expect(() => action.parse({ ...update, status: 'in_progress', conclusion: 'success' })).toThrow();
+    expect(() => action.parse({ ...update, status: 'completed' })).toThrow();
+    expect(() => TOOL_SCHEMA_BY_NAME.github_read.parse({ ...update, conclusion: 'success' })).toThrow();
   });
 
 
@@ -686,6 +777,11 @@ describe('contracts', () => {
       name: 'verify',
       expectedManifestSha256: 'd'.repeat(64)
     });
+    // An omitted timeoutMs stays unset so the worker applies the manifest hook's own timeout.
+    expect(TOOL_SCHEMA_BY_NAME.hooks_run.parse({ name: 'verify', expectedManifestSha256: 'd'.repeat(64) })).not.toHaveProperty('timeoutMs');
+    expect(TOOL_SCHEMA_BY_NAME.hooks_run.parse({ name: 'verify', expectedManifestSha256: 'd'.repeat(64), timeoutMs: 300_000 }).timeoutMs).toBe(300_000);
+    expect(() => TOOL_SCHEMA_BY_NAME.hooks_run.parse({ name: 'verify', expectedManifestSha256: 'd'.repeat(64), timeoutMs: 99 })).toThrow();
+    expect(() => TOOL_SCHEMA_BY_NAME.hooks_run.parse({ name: 'verify', expectedManifestSha256: 'd'.repeat(64), timeoutMs: 300_001 })).toThrow();
   });
   it('enforces capability consistency between advertised GitHub operations and exposed github_action tool', () => {
     const githubOps = [
@@ -865,7 +961,8 @@ describe('contracts', () => {
     expect(() => AgentIdSchema.parse(`agent_${'x'.repeat(19)}`)).toThrow();
     expect(AgentProxyOperationSchema.options).toEqual([
       'files_list', 'files_read', 'files_write', 'files_apply_patch', 'files_delete',
-      'files_move', 'files_mkdir', 'grep_search', 'symbols_search', 'symbols_references'
+      'files_move', 'files_mkdir', 'grep_search', 'symbols_search', 'symbols_references',
+      'exec_run', 'git_status', 'git_diff'
     ]);
     // Every proxy operation has exactly one replay class, and nothing outside the enum is classified.
     expect(Object.keys(AGENT_PROXY_REPLAY_CLASS).sort()).toEqual([...AgentProxyOperationSchema.options].sort());
@@ -873,9 +970,9 @@ describe('contracts', () => {
       expect(AgentProxyReplayClassSchema.options).toContain(AGENT_PROXY_REPLAY_CLASS[operation]);
     }
     expect(Object.entries(AGENT_PROXY_REPLAY_CLASS).filter(([, replayClass]) => replayClass === 'read-safe').map(([operation]) => operation).sort())
-      .toEqual(['files_list', 'files_read', 'grep_search', 'symbols_references', 'symbols_search']);
+      .toEqual(['files_list', 'files_read', 'git_diff', 'git_status', 'grep_search', 'symbols_references', 'symbols_search']);
     expect(Object.entries(AGENT_PROXY_REPLAY_CLASS).filter(([, replayClass]) => replayClass === 'destructive').map(([operation]) => operation).sort())
-      .toEqual(['files_delete', 'files_move']);
+      .toEqual(['exec_run', 'files_delete', 'files_move']);
     expect(AgentEffectErrorCodeSchema.options).toEqual(['EFFECT_UNKNOWN', 'EFFECT_NOT_APPLIED', 'EFFECT_RECEIPT_UNAVAILABLE']);
     expect(() => TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
       workspaceId,
@@ -929,6 +1026,9 @@ describe('contracts', () => {
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, idempotencyKey: 'spawn-key-1234' })).not.toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, agentId, idempotencyKey: 'spawn-key-1234' })).toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_logs.parse({ workspaceId, agentId, cursor: '-1' })).toThrow();
+    expect(() => TOOL_SCHEMA_BY_NAME.agent_events.parse({ workspaceId, agentId, cursor: '0', limit: 25, types: ['lifecycle', 'tool'] })).not.toThrow();
+    expect(() => TOOL_SCHEMA_BY_NAME.agent_events.parse({ workspaceId, agentId, types: ['tool', 'tool'] })).toThrow();
+    expect(() => TOOL_SCHEMA_BY_NAME.agent_events.parse({ workspaceId, agentId, limit: 201 })).toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_message.parse({
       workspaceId, agentId, idempotencyKey: 'message-key-1234', mode: 'steer', message: ''
     })).toThrow();
@@ -938,12 +1038,13 @@ describe('contracts', () => {
   it('publishes exact truthful agent annotations', () => {
     const specs = Object.fromEntries(TOOL_SPECS.filter(({ name }) => name.startsWith('agent_')).map((spec) => [spec.name, spec]));
     expect(Object.keys(specs).sort()).toEqual([
-      'agent_cancel', 'agent_list', 'agent_logs', 'agent_message', 'agent_spawn', 'agent_status'
-    ]);
+      'agent_cancel', 'agent_events', 'agent_list', 'agent_logs', 'agent_message', 'agent_result', 'agent_spawn', 'agent_status',
+      'agent_trace_export', 'agent_trace_get', 'agent_trace_spans', 'agent_traces_list'
+    ].sort());
     expect(specs.agent_spawn).toMatchObject({ title: 'Spawn coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_message).toMatchObject({ title: 'Message coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_cancel).toMatchObject({ title: 'Cancel coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: false });
-    for (const name of ['agent_status', 'agent_logs', 'agent_list']) {
+    for (const name of ['agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_list', 'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export']) {
       expect(specs[name]).toMatchObject({ readOnly: true, destructive: false, idempotent: true, openWorld: false });
     }
   });
@@ -982,12 +1083,83 @@ describe('contracts', () => {
       expiresAt: '2026-08-17T00:30:00.000Z',
       budget: { ttlSeconds: 1_800, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
       usage: { inputTokens: 10, outputTokens: 5, costMicros: 20, outputBytes: 100, eventCount: 2, toolTimeMs: 5, wallTimeMs: 50 },
+      lease: {
+        state: 'issuing',
+        reservedMicros: 1_000_000,
+        chargedMicros: null,
+        tokens: { prompt: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null },
+        settledAt: null
+      },
+      lineageSpend: {
+        lineageRootId: agentId,
+        settledMicros: 0,
+        reservedMicros: 1_000_000,
+        unreconciledMicros: 0,
+        committedMicros: 1_000_000,
+        limitMicros: 2_000_000,
+        remainingMicros: 1_000_000
+      },
       terminalReason: null,
+      terminalReasonCode: null,
       outcomeUnknown: false
     };
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'GATEWAY_BUDGET_REFUSED' })).not.toThrow();
+    // The ledger can hold no row for a lease, which the projection reports rather than inventing.
+    expect(() => AgentStatusDataSchema.parse({ ...data, lease: null, lineageSpend: null })).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, lineageSpend: { ...data.lineageSpend, limitMicros: null, remainingMicros: null } })).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, ownerId: 'must-not-be-public' })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, status: 'UNKNOWN' })).toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'NOT_A_CODE' })).toThrow();
+    const withoutCode: Record<string, unknown> = { ...data };
+    delete withoutCode.terminalReasonCode;
+    expect(() => AgentStatusDataSchema.parse(withoutCode)).toThrow();
+    const withoutLineageSpend: Record<string, unknown> = { ...data };
+    delete withoutLineageSpend.lineageSpend;
+    expect(() => AgentStatusDataSchema.parse(withoutLineageSpend)).toThrow();
+    // The projection is strict: a lease or lineageSpend block that omits fields is not silently defaulted.
+    expect(() => AgentStatusDataSchema.parse({ ...data, lease: { reservedMicros: 1 } })).toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, lineageSpend: { committedMicros: 1 } })).toThrow();
+  });
+
+  it('validates agent result payload including strict terminalReasonCode and lineageSpend', () => {
+    const workspaceId = `ws_${'a'.repeat(24)}`;
+    const agentId = `agent_${'b'.repeat(24)}`;
+    const data = {
+      agentId,
+      workspaceId,
+      generation: 1,
+      status: 'LIMIT_EXCEEDED',
+      ready: true,
+      outcome: 'FAILED',
+      nextAction: 'RAISE_BUDGET',
+      terminalReason: 'model_input_budget_exhausted: input tokens budget exhausted: requested 900, remaining 10',
+      terminalReasonCode: 'GATEWAY_BUDGET_REFUSED',
+      outcomeUnknown: false,
+      startedAt: '2026-08-17T00:00:01.000Z',
+      terminalAt: '2026-08-17T00:00:10.000Z',
+      durationMs: 9_000,
+      budget: { ttlSeconds: 1_800, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
+      usage: { inputTokens: 10, outputTokens: 5, costMicros: 20, outputBytes: 100, eventCount: 2, toolTimeMs: 5, wallTimeMs: 50 },
+      lease: null,
+      lineageSpend: null,
+      evidence: { effects: { intent: 0, dispatched: 0, applied: 0, rejected: 0, unknown: 0 }, reads: 1 }
+    };
+    expect(() => AgentResultDataSchema.parse(data)).not.toThrow();
+    expect(() => AgentResultDataSchema.parse({ ...data, terminalReasonCode: null })).not.toThrow();
+    expect(() => AgentResultDataSchema.parse({
+      agentId, workspaceId, generation: 1, status: 'FAILED', ready: true, outcome: null, nextAction: 'NONE',
+      terminalReason: null, terminalReasonCode: null, outcomeUnknown: true,
+      startedAt: null, terminalAt: null, durationMs: null, budget: null, usage: null, lease: null, lineageSpend: null, evidence: null,
+      compacted: true
+    })).not.toThrow();
+    const withoutCode: Record<string, unknown> = { ...data };
+    delete withoutCode.terminalReasonCode;
+    expect(() => AgentResultDataSchema.parse(withoutCode)).toThrow();
+    const withoutLineageSpend: Record<string, unknown> = { ...data };
+    delete withoutLineageSpend.lineageSpend;
+    expect(() => AgentResultDataSchema.parse(withoutLineageSpend)).toThrow();
+    expect(() => AgentResultDataSchema.parse({ ...data, terminalReasonCode: 'UNKNOWN_CODE' })).toThrow();
   });
 
   it('validates bounded compacted agent outcome evidence', () => {
@@ -1004,7 +1176,18 @@ describe('contracts', () => {
     };
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, ownerId: 'must-not-be-public' })).toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: null })).toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, lineageSpend: null })).toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, compacted: false })).toThrow();
+  });
+
+  it('validates optional maxCostMicrosPerLineage in runner agent limits', () => {
+    expect(RunnerAgentLimitsSchema.parse({}).maxCostMicrosPerLineage).toBeUndefined();
+    expect(RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '500000' }).maxCostMicrosPerLineage).toBe(500_000);
+    expect(RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: 0 }).maxCostMicrosPerLineage).toBe(0);
+    expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '' })).toThrow();
+    expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: '   ' })).toThrow();
+    expect(() => RunnerAgentLimitsSchema.parse({ maxCostMicrosPerLineage: -1 })).toThrow();
   });
 
   it('validates secret-free fixed-gateway agent configuration', () => {

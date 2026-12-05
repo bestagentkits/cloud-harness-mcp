@@ -12,6 +12,7 @@ export function lifecycle(overrides: Record<string, unknown> = {}) {
       maxActiveWorkspacesPerOwner: setting(3, 3, 1, 64),
       idleTtlSeconds: setting(300, 300, 60, 43_200),
       wallTtlSeconds: setting(900, 900, 60, 86_400),
+      maxWallTtlSeconds: setting(900, 900, 60, 86_400, 'default'),
       recoverableGraceSeconds: setting(3_600, 3_600, 0, 86_400, 'default')
     },
     reaperIntervalSeconds: 60,
@@ -61,6 +62,6 @@ export const OAUTH_SEVEN_DAYS = oauthBody({
 
 export const TYPESAFE_STATUS = { data: { configured: true, enabled: false, endpoint: 'https://api.typesafe.example/v1', model: 'typesafe-small' } };
 export const TYPESAFE_CREDENTIALS = {
-  data: { credentials: [{ id: 'icred_0123456789abcdef', integration: 'typesafe', label: 'TypeSafe', status: 'ACTIVE', activeVersion: 2, generation: 3, createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-02T00:00:00.000Z' }] },
+  data: { credentials: [{ id: 'icr_0123456789abcdefghij', integration: 'typesafe', label: 'TypeSafe', status: 'ACTIVE', activeVersion: 2, generation: 3, createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-02T00:00:00.000Z' }] },
   truncated: false
 };

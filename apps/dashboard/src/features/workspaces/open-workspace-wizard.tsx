@@ -9,9 +9,10 @@ import { apiClient } from '@/lib/api-client';
 import { type BffEnvelope, bffQuery } from '@/lib/bff-query';
 import { mutationErrorText, useBffMutation } from '@/lib/bff-mutation';
 import { usePagePrimaryAction } from '@/lib/page-primary-action';
+import { pageReadQuery } from '@/lib/page-read';
 import { useRestorableState } from '@/lib/restorable-state';
 import {
-  initialOpenWorkspaceDraft, launchBlocked, launchIntentOf, OPEN_WORKSPACE_STEP_LABELS, OPEN_WORKSPACE_STEPS, openedWorkspaceId,
+  cappedLifetimeNotice, initialOpenWorkspaceDraft, instanceLifetimesOf, launchBlocked, lifetimeErrors, launchIntentOf, OPEN_WORKSPACE_STEP_LABELS, OPEN_WORKSPACE_STEPS, openedWorkspaceId,
   type OpenWorkspaceDraft, openWorkspaceRequest, parseOpenWorkspaceDraft, repositoryError, serializeOpenWorkspaceDraft,
   skillPreviewOf, skillSetSelections, skillSetsOf, toolkitSelections, toolkitsOf
 } from './open-workspace-model';
@@ -38,6 +39,11 @@ export function OpenWorkspaceWizard() {
 
   const sets = useQuery({ ...bffQuery<unknown>('/skill-sets', {}), enabled: draft.open });
   const toolkits = useQuery({ ...bffQuery<unknown>('/toolkits', {}), enabled: draft.open });
+  // The lifecycle settings the Settings page reads, used only as a hint: the runner clamps and decides.
+  const settings = useQuery({ ...pageReadQuery('settings', {}), enabled: draft.open });
+  const instance = instanceLifetimesOf(dataOf(settings.data));
+  const lifetimeProblems = lifetimeErrors(draft, instance);
+  const lifetimeInvalid = Object.keys(lifetimeProblems).length > 0;
   const setList = skillSetsOf(dataOf(sets.data));
   const catalog = toolkitsOf(dataOf(toolkits.data));
   const selections = skillSetSelections(draft, setList);
@@ -61,13 +67,16 @@ export function OpenWorkspaceWizard() {
     // A conflict (a set's generation moved) refreshes the sets and the preview, so the next
     // launch carries the new generation and therefore a new intent and key.
     invalidate: ['/workspaces', '/skill-sets', ['open-workspace', 'skill-set-preview']],
-    successToast: 'Workspace opened.'
+    successToast: (result) => {
+      const notice = cappedLifetimeNotice(dataOf(result));
+      return notice ? `Workspace opened. ${notice}` : 'Workspace opened.';
+    }
   });
 
   const stepIndex = OPEN_WORKSPACE_STEPS.indexOf(draft.step);
   const resolving = selections.length > 0 && (preview.isFetching || !preview.data);
-  const blocked = resolving || launchBlocked(draft, conflicts);
-  const dirty = draft.repositoryUrl !== '' || draft.ref !== '' || draft.skillSetIds.length > 0 || draft.presets.length > 0 || draft.agentkits.length > 0;
+  const blocked = resolving || lifetimeInvalid || launchBlocked(draft, conflicts);
+  const dirty = draft.repositoryUrl !== '' || draft.ref !== '' || draft.ttl !== '' || draft.idleTtl !== '' || draft.skillSetIds.length > 0 || draft.presets.length > 0 || draft.agentkits.length > 0;
 
   function close(open: boolean) {
     if (open) return;
@@ -79,7 +88,7 @@ export function OpenWorkspaceWizard() {
     if (draft.step === 'repository') {
       const error = repositoryError(draft.repositoryUrl);
       setUrlError(error);
-      if (error) return;
+      if (error || lifetimeInvalid) return;
     }
     patch({ step: OPEN_WORKSPACE_STEPS[Math.min(stepIndex + 1, OPEN_WORKSPACE_STEPS.length - 1)] ?? 'review' });
   }
@@ -119,7 +128,7 @@ export function OpenWorkspaceWizard() {
         ))}
       </ol>
       <form id="open-workspace-form" className="grid max-h-[60vh] gap-4 overflow-y-auto" noValidate onSubmit={(event) => { event.preventDefault(); if (draft.step === 'review') { if (!blocked) void submit(); } else next(); }}>
-        {draft.step === 'repository' ? <RepositoryStep draft={draft} patch={patch} urlError={urlError} /> : null}
+        {draft.step === 'repository' ? <RepositoryStep draft={draft} patch={patch} urlError={urlError} instance={instance} lifetimeErrors={lifetimeProblems} /> : null}
         {draft.step === 'automation' ? (
           <AsyncStatus query={sets} label="skill sets">
             {() => (
@@ -135,9 +144,10 @@ export function OpenWorkspaceWizard() {
             )}
           </AsyncStatus>
         ) : null}
-        {draft.step === 'review' ? <ReviewStep draft={draft} sets={setList} presets={catalog.presets} licensed={catalog.licensed} preview={skillPreview} toolkitCheck={toolkitCheck} /> : null}
+        {draft.step === 'review' ? <ReviewStep draft={draft} instance={instance} sets={setList} presets={catalog.presets} licensed={catalog.licensed} preview={skillPreview} toolkitCheck={toolkitCheck} /> : null}
         {preview.isError && draft.step !== 'repository' ? <p className="text-sm text-destructive" role="alert">Skill sets could not be resolved: {mutationErrorText(preview.error)}</p> : null}
         {launchError ? <p className="text-sm text-destructive" role="alert">{launchError}</p> : null}
+        {draft.step === 'review' && lifetimeInvalid ? <p className="text-sm text-muted-foreground">Fix the requested lifetime in the first step before launching.</p> : null}
         {draft.step === 'review' && launchBlocked(draft, conflicts) ? <p className="text-sm text-muted-foreground">Choose a revision for every skill conflict in the previous step before launching.</p> : null}
       </form>
       <DialogFooter>

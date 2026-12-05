@@ -7,6 +7,7 @@ import type { LifecycleUpdate } from './lifecycle-model';
 import type { NetworkProfile } from './network-model';
 import type { OAuthUpdate } from './oauth-model';
 import type { RedirectUrisUpdate } from './oauth-redirect-model';
+import type { TypesafeRequest } from './typesafe-model';
 
 /**
  * The Settings page reads exactly what the classic page reads, once each: `/settings` (the
@@ -16,8 +17,10 @@ import type { RedirectUrisUpdate } from './oauth-redirect-model';
  */
 export const settingsRead = () => pageReadQuery('settings', {});
 export const oauthRead = () => bffQuery<unknown>('/settings/oauth');
-export const typesafeStatusRead = () => bffQuery<unknown>('/typesafe/status');
-export const integrationCredentialsRead = () => bffQuery<unknown>('/integration-credentials');
+const TYPESAFE_STATUS_PATH = '/typesafe/status';
+const INTEGRATION_CREDENTIALS_PATH = '/integration-credentials';
+export const typesafeStatusRead = () => bffQuery<unknown>(TYPESAFE_STATUS_PATH);
+export const integrationCredentialsRead = () => bffQuery<unknown>(INTEGRATION_CREDENTIALS_PATH);
 
 /** `POST /settings`: exactly one of the two schema fields per save, as the classic page sends. */
 export type SettingsUpdate = { defaultNetworkProfile: NetworkProfile | null } | { workspaceLifecycle: LifecycleUpdate };
@@ -43,6 +46,19 @@ export function useOAuthWrite() {
 export function useRedirectUrisWrite() {
   // Neutral: a failed answer can also mean "may or may not have been applied"; the status line says which.
   return useReadBackWrite<RedirectUrisUpdate>('/settings/oauth/redirect-uris', oauthRead().queryKey, 'The redirect URI save did not complete');
+}
+
+/**
+ * A TypeSafe key save, rotation or removal. The answer is metadata, not the panel's view, so
+ * both TypeSafe reads refetch after success and after a 409 (the panel then shows the
+ * current generation). Nothing keeps the request after the call, so the value in a save
+ * body lives only as long as the request.
+ */
+export function useTypesafeWrite() {
+  return useBffMutation<TypesafeRequest>({
+    mutationFn: ({ method, path, body }) => apiClient.request(path, { method, body }),
+    invalidate: [TYPESAFE_STATUS_PATH, INTEGRATION_CREDENTIALS_PATH]
+  });
 }
 
 /** A stale revision (409): the panel reloads the current values instead of retrying the write. */

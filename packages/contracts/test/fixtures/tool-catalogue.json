@@ -1,0 +1,1015 @@
+{
+  "note": "The client-visible MCP tool catalogue this release ships. Regenerate deliberately when a tool is added, removed, renamed or re-annotated; see tool-catalogue.test.ts for the command.",
+  "tools": [
+    {
+      "name": "workspace_open",
+      "title": "Open workspace",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "workspace_list",
+      "title": "List workspaces",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_status",
+      "title": "Workspace status",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_capabilities",
+      "title": "Workspace capabilities",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_close",
+      "title": "Close workspace",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_lease_renew",
+      "title": "Renew workspace lease",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_recover",
+      "title": "Recover workspace state",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_context",
+      "title": "Workspace context",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_set_active",
+      "title": "Set active workspace",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_repos_list",
+      "title": "List workspace repositories",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_repo_status",
+      "title": "Workspace repository status",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_repo_add",
+      "title": "Add workspace repository",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "workspace_repo_remove",
+      "title": "Remove workspace repository",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "workspace_finalize",
+      "title": "Finalize workspace commit and push",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "workspace_repos_finalize",
+      "title": "Finalize several workspace repositories in order",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "files_list",
+      "title": "List files",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "files_read",
+      "title": "Read file",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "files_write",
+      "title": "Write file",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "files_write_batch",
+      "title": "Write batch files",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "files_apply_patch",
+      "title": "Apply text patch",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "files_delete",
+      "title": "Delete file or directory",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "files_move",
+      "title": "Move file or directory",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "files_mkdir",
+      "title": "Create directory",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "grep_search",
+      "title": "Search workspace",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "symbols_search",
+      "title": "Find symbol definitions",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "symbols_references",
+      "title": "Find lexical symbol references",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "exec_run",
+      "title": "Run command",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "bash",
+      "title": "Run bash command",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "packages_plan",
+      "title": "Plan managed package change",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "packages_apply",
+      "title": "Apply managed package plan",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "packages_list",
+      "title": "List managed packages",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "packages_status",
+      "title": "Managed package status",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "packages_rollback",
+      "title": "Roll back managed package",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "packages_remove",
+      "title": "Uninstall managed package",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "model_provider_list",
+      "title": "List model providers",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "model_catalog_search",
+      "title": "Search model catalog",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "model_connection_verify",
+      "title": "Check model connection",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "model_profile_list",
+      "title": "List agent model profiles",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "model_profile_validate",
+      "title": "Dry-run agent model profile change",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "model_profile_create",
+      "title": "Create agent model profile",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "model_profile_update",
+      "title": "Update agent model profile",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "model_spend_summary",
+      "title": "Read estimated model spend",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_traces_list",
+      "title": "List agent traces",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_trace_get",
+      "title": "Read agent trace",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_trace_spans",
+      "title": "List agent trace spans",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_trace_export",
+      "title": "Export agent trace",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "shell_open",
+      "title": "Open shell",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "shell_io",
+      "title": "Use shell",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "shell_close",
+      "title": "Close shell",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "sessions_list",
+      "title": "List coding sessions",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "sessions_open",
+      "title": "Open coding session",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "sessions_io",
+      "title": "Use coding session",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "sessions_close",
+      "title": "Close coding session",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "tasks_list",
+      "title": "List tasks",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "tasks_run",
+      "title": "Run task",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "tasks_status",
+      "title": "Task status",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "tasks_cancel",
+      "title": "Cancel task",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "tasks_graph",
+      "title": "Read task dependency graph",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "operation_status",
+      "title": "Read operation status",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "operation_cancel",
+      "title": "Cancel operation",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "operation_wait",
+      "title": "Wait for operation",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "git_status",
+      "title": "Git status",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "git_diff",
+      "title": "Git diff",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "git_log",
+      "title": "Git log",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "git_branch",
+      "title": "Manage Git branches",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "git_checkout",
+      "title": "Checkout Git ref",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "git_add",
+      "title": "Stage Git changes",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "git_commit",
+      "title": "Create Git commit",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "git_identity_status",
+      "title": "Read Git author identity",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "git_identity_set",
+      "title": "Set Git author identity",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "git_fetch",
+      "title": "Fetch Git refs",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "git_pull",
+      "title": "Pull Git changes",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "git_push",
+      "title": "Push Git changes",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "git_merge",
+      "title": "Merge Git ref",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "git_rebase",
+      "title": "Manage Git rebase",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "worktrees_list",
+      "title": "List worktrees",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "worktrees_create",
+      "title": "Create worktree",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "worktrees_remove",
+      "title": "Remove worktree",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "skills_list",
+      "title": "List skills",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "skills_read",
+      "title": "Read skill",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "skills_run",
+      "title": "Run skill script",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "skill_suggest",
+      "title": "Suggest a skill",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "hooks_list",
+      "title": "List hooks",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "hooks_run",
+      "title": "Run hook",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "hooks_activate",
+      "title": "Activate lifecycle hooks",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "hooks_deactivate",
+      "title": "Deactivate lifecycle hooks",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "memories_list",
+      "title": "List memories",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "memories_read",
+      "title": "Read memory",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "memories_write",
+      "title": "Write memory",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "memories_search",
+      "title": "Search memories",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "memories_delete",
+      "title": "Delete memory note",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_create",
+      "title": "Create knowledge note or journal",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_read",
+      "title": "Read knowledge item",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_update",
+      "title": "Update knowledge item",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_delete",
+      "title": "Delete knowledge item",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_list",
+      "title": "List knowledge items",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_search",
+      "title": "Hybrid search knowledge items",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_link",
+      "title": "Link knowledge items",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_unlink",
+      "title": "Unlink knowledge items",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "knowledge_graph",
+      "title": "Query knowledge neighborhood graph",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "deployments_list",
+      "title": "List deployment targets",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "deployments_run",
+      "title": "Run deployment target",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "artifacts_snapshot",
+      "title": "Preserve workspace file snapshot",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "artifacts_list",
+      "title": "List retained artifacts",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "artifacts_read",
+      "title": "Read retained artifact chunk",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "artifacts_restore",
+      "title": "Restore artifact to workspace",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "artifacts_delete",
+      "title": "Delete retained artifact",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "github_action",
+      "title": "Create and manage GitHub issues, pull requests, native PR reviews, review threads, reviewers, merges, commit statuses, and Actions workflow runs",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "github_read",
+      "title": "Read GitHub pull requests and their diffs, reviews, review threads, issues, commits, comparisons, files at a revision, releases, tags, refs, commit statuses, check runs, and Actions workflow runs",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "github_repository_create",
+      "title": "Create a GitHub organization repository",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
+      "name": "github_repositories_list",
+      "title": "List GitHub repositories you can open",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "secrets_list",
+      "title": "List available secrets",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_spawn",
+      "title": "Spawn coding agent",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "agent_status",
+      "title": "Read coding agent status",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_result",
+      "title": "Read coding agent result",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_logs",
+      "title": "Read coding agent logs",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_events",
+      "title": "Read coding agent events",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_message",
+      "title": "Message coding agent",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
+      "name": "agent_cancel",
+      "title": "Cancel coding agent",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "agent_list",
+      "title": "List coding agents",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    }
+  ],
+  "automationTools": [
+    {
+      "name": "automation_rules_list",
+      "title": "List automation rules",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "automation_rule_create",
+      "title": "Create automation rule (disabled)",
+      "readOnly": false,
+      "destructive": false,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "automation_rule_disable",
+      "title": "Disable automation rule",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": false
+    },
+    {
+      "name": "automation_runs_list",
+      "title": "List automation runs",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "automation_run_get",
+      "title": "Read automation run",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
+      "name": "automation_run_cancel",
+      "title": "Cancel automation run",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": false
+    }
+  ]
+}

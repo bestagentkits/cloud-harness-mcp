@@ -3,6 +3,7 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import { FileIcon, FolderIcon, FolderOpenIcon } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import { Section } from '@/components/data/section';
+import { Callout } from '@/features/shared/callout';
 import { AsyncStatus } from '@/components/feedback/async-status';
 import { EmptyState } from '@/components/feedback/empty-state';
 import { Button } from '@/components/ui/button';
@@ -16,7 +17,9 @@ import { type BffEnvelope, bffPath, bffQuery } from '@/lib/bff-query';
 import { mutationErrorText, useBffMutation } from '@/lib/bff-mutation';
 import { formatBytes } from '@/lib/format';
 import type { CockpitTabProps } from '../cockpit-tab-registry';
-import { type FileContent, fileOf, joinPath, listingOf, parentPath, pathCrumbs, patchCopyText, WORKSPACE_ROOT } from '../files-model';
+import { binaryReadNotice, type FileContent, fileOf, isSavable, joinPath, listingOf, parentPath, partialReadNotice, pathCrumbs, patchCopyText, WORKSPACE_ROOT } from '../files-model';
+import { inRepository, withRepository } from '../repository-scope';
+import { RepositoryScoped } from '../repository-selector';
 import { FileConflictDialog } from './file-conflict-dialog';
 
 /**
@@ -24,33 +27,46 @@ import { FileConflictDialog } from './file-conflict-dialog';
  * Every write carries the version the operator opened (`expectedSha256`), so a save, patch
  * or delete against a file that changed meanwhile is refused with a 409 and opens the
  * conflict dialog (D2) instead of overwriting; the operator's text stays in the editor.
+ * A partial read (no `eof`) is read-only: its digest covers the whole file, so saving the
+ * window would pass the fence and truncate the file. A binary read is read-only too: its content is
+ * a lossy decoding, so saving it would corrupt the file. Patch and delete act on the whole file.
+ *
+ * In a multi-repository workspace every read and write carries the `?repository=` checkout as
+ * `repositoryId`, paths are relative to that checkout, and every link keeps the choice.
  */
 export default function FilesTab({ workspaceId, search }: CockpitTabProps) {
   const folder = search.path ?? WORKSPACE_ROOT;
   return (
-    <div className="grid gap-(--stack-gap)">
-      <Breadcrumb workspaceId={workspaceId} path={search.file ? parentPath(search.file) : folder} file={search.file} />
-      {search.file
-        ? <FileView key={search.file} workspaceId={workspaceId} path={search.file} />
-        : <FolderView workspaceId={workspaceId} path={folder} />}
-    </div>
+    <RepositoryScoped workspaceId={workspaceId} tab="files" requested={search.repository}>
+      {({ repository }) => (
+        <div className="grid gap-(--stack-gap)">
+          <Breadcrumb workspaceId={workspaceId} repository={repository} path={search.file ? parentPath(search.file) : folder} file={search.file} />
+          {search.file
+            ? <FileView key={`${repository}:${search.file}`} workspaceId={workspaceId} repository={repository} path={search.file} />
+            : <FolderView key={repository} workspaceId={workspaceId} repository={repository} path={folder} />}
+        </div>
+      )}
+    </RepositoryScoped>
   );
 }
 
+/** The Files tab's own search params for a link: the target plus the selected repository, if any. */
+const filesSearch = (repository: string, target: { path?: string; file?: string }) => (repository ? { ...target, repository } : target);
+
 const linkClass = 'rounded-sm underline-offset-2 hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none';
 
-function Breadcrumb({ workspaceId, path, file }: { workspaceId: string; path: string; file: string | undefined }) {
+function Breadcrumb({ workspaceId, repository, path, file }: { workspaceId: string; repository: string; path: string; file: string | undefined }) {
   const crumbs = pathCrumbs(path);
   return (
     <nav aria-label="Breadcrumb" className="text-sm">
       <ol className="flex flex-wrap items-center gap-1 font-mono">
-        <li><Link to="/workspaces/$workspaceId/$tab" params={{ workspaceId, tab: 'files' }} search={{ path: WORKSPACE_ROOT }} className={`${linkClass} font-sans`}>Workspace root</Link></li>
+        <li><Link to="/workspaces/$workspaceId/$tab" params={{ workspaceId, tab: 'files' }} search={filesSearch(repository, { path: WORKSPACE_ROOT })} className={`${linkClass} font-sans`}>{repository ? `${repository} root` : 'Workspace root'}</Link></li>
         {crumbs.map((crumb, index) => (
           <li key={crumb.path} className="flex items-center gap-1">
             <span aria-hidden="true" className="text-muted-foreground">/</span>
             {index === crumbs.length - 1 && !file
               ? <span aria-current="page" className="break-all">{crumb.label}</span>
-              : <Link to="/workspaces/$workspaceId/$tab" params={{ workspaceId, tab: 'files' }} search={{ path: crumb.path }} className={`${linkClass} break-all`}>{crumb.label}</Link>}
+              : <Link to="/workspaces/$workspaceId/$tab" params={{ workspaceId, tab: 'files' }} search={filesSearch(repository, { path: crumb.path })} className={`${linkClass} break-all`}>{crumb.label}</Link>}
           </li>
         ))}
         {file ? (
@@ -64,9 +80,9 @@ function Breadcrumb({ workspaceId, path, file }: { workspaceId: string; path: st
   );
 }
 
-function FolderView({ workspaceId, path }: { workspaceId: string; path: string }) {
+function FolderView({ workspaceId, repository, path }: { workspaceId: string; repository: string; path: string }) {
   const listPath = `${bffPath('workspaces', workspaceId)}/files`;
-  const read = useQuery(bffQuery<unknown>(listPath, { path }));
+  const read = useQuery(bffQuery<unknown>(listPath, withRepository({ path }, repository)));
   return (
     <>
       <AsyncStatus query={read} label="files">
@@ -85,7 +101,7 @@ function FolderView({ workspaceId, path }: { workspaceId: string; path: string }
                         <Link
                           to="/workspaces/$workspaceId/$tab"
                           params={{ workspaceId, tab: 'files' }}
-                          search={isFolder ? { path: target } : { path, file: target }}
+                          search={filesSearch(repository, isFolder ? { path: target } : { path, file: target })}
                           className={`${linkClass} flex min-w-0 items-center gap-2 font-mono`}
                         >
                           <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -101,25 +117,25 @@ function FolderView({ workspaceId, path }: { workspaceId: string; path: string }
           );
         }}
       </AsyncStatus>
-      <FolderOperations workspaceId={workspaceId} listPath={listPath} folder={path} />
+      <FolderOperations workspaceId={workspaceId} repository={repository} listPath={listPath} folder={path} />
     </>
   );
 }
 
 /** Create a folder and move a path: the classic tab's two forms, each with its own pending state. */
-function FolderOperations({ workspaceId, listPath, folder }: { workspaceId: string; listPath: string; folder: string }) {
+function FolderOperations({ workspaceId, repository, listPath, folder }: { workspaceId: string; repository: string; listPath: string; folder: string }) {
   const [newFolder, setNewFolder] = useState('');
   const [source, setSource] = useState('');
   const [destination, setDestination] = useState('');
   const makeFolder = useBffMutation<string, unknown>({
-    mutationFn: (path) => apiClient.request(`${bffPath('workspaces', workspaceId)}/files/directory`, { method: 'POST', body: { path, recursive: true } }),
+    mutationFn: (path) => apiClient.request(`${bffPath('workspaces', workspaceId)}/files/directory`, { method: 'POST', body: inRepository({ path, recursive: true }, repository) }),
     invalidate: [listPath],
     successToast: 'Folder created.',
     errorTitle: 'The folder was not created',
     onSuccess: () => setNewFolder('')
   });
   const move = useBffMutation<{ source: string; destination: string }, unknown>({
-    mutationFn: (paths) => apiClient.request(`${bffPath('workspaces', workspaceId)}/files/move`, { method: 'POST', body: { ...paths, overwrite: false } }),
+    mutationFn: (paths) => apiClient.request(`${bffPath('workspaces', workspaceId)}/files/move`, { method: 'POST', body: inRepository({ ...paths, overwrite: false }, repository) }),
     invalidate: [listPath],
     successToast: 'Path moved.',
     errorTitle: 'The path was not moved',
@@ -140,7 +156,7 @@ function FolderOperations({ workspaceId, listPath, folder }: { workspaceId: stri
     <div className="grid gap-(--stack-gap) md:grid-cols-2">
       <Section title="New folder" description="Missing parent folders are created too.">
         <form className="grid gap-3" onSubmit={submitFolder}>
-          <Field label="New folder path" description={`Relative to the workspace root, for example ${joinPath(folder, 'new-folder')}.`}>
+          <Field label="New folder path" description={`Relative to the ${repository ? 'repository' : 'workspace'} root, for example ${joinPath(folder, 'new-folder')}.`}>
             <Input required autoComplete="off" maxLength={1_024} className="font-mono" value={newFolder} onChange={(event) => setNewFolder(event.target.value)} />
           </Field>
           <div><Button type="submit" size="sm" disabled={makeFolder.isPending} aria-busy={makeFolder.isPending || undefined}>{makeFolder.isPending ? 'Creating…' : 'Create folder'}</Button></div>
@@ -163,9 +179,9 @@ function FolderOperations({ workspaceId, listPath, folder }: { workspaceId: stri
 
 type Conflict = { localContent: string } | undefined;
 
-function FileView({ workspaceId, path }: { workspaceId: string; path: string }) {
+function FileView({ workspaceId, repository, path }: { workspaceId: string; repository: string; path: string }) {
   const contentPath = `${bffPath('workspaces', workspaceId)}/files/content`;
-  const read = useQuery(bffQuery<unknown>(contentPath, { path }));
+  const read = useQuery(bffQuery<unknown>(contentPath, withRepository({ path }, repository)));
   const latest = fileOf((read.data as BffEnvelope<unknown> | undefined)?.data);
   // The version the editor is based on: every write is fenced on it, and only an explicit
   // reload (a successful write, or Review latest) moves it, so a background refetch never
@@ -194,25 +210,33 @@ function FileView({ workspaceId, path }: { workspaceId: string; path: string }) 
   }
 
   const save = useBffMutation<{ content: string; expectedSha256: string }, unknown>({
-    mutationFn: (body) => apiClient.request(contentPath, { method: 'PUT', body: { path, ...body } }),
+    mutationFn: (body) => apiClient.request(contentPath, { method: 'PUT', body: inRepository({ path, ...body }, repository) }),
     successToast: 'File saved.'
   });
   const patch = useBffMutation<{ oldText: string; newText: string; expectedSha256: string }, unknown>({
-    mutationFn: (body) => apiClient.request(contentPath, { method: 'PATCH', body: { path, ...body } }),
+    mutationFn: (body) => apiClient.request(contentPath, { method: 'PATCH', body: inRepository({ path, ...body }, repository) }),
     successToast: 'Text patch applied.',
     onSuccess: () => { setOldText(''); setNewText(''); }
   });
   const remove = useBffMutation<string, unknown>({
-    mutationFn: (expectedSha256) => apiClient.request(contentPath, { method: 'DELETE', body: { path, recursive: false, expectedSha256 } }),
+    mutationFn: (expectedSha256) => apiClient.request(contentPath, { method: 'DELETE', body: inRepository({ path, recursive: false, expectedSha256 }, repository) }),
     invalidate: [`${bffPath('workspaces', workspaceId)}/files`],
     successToast: 'File deleted.',
     // A push, so Back returns to the (now deleted) file's URL rather than skipping it.
-    onSuccess: () => { void navigate({ to: '/workspaces/$workspaceId/$tab', params: { workspaceId, tab: 'files' }, search: { path: WORKSPACE_ROOT } }); }
+    onSuccess: () => { void navigate({ to: '/workspaces/$workspaceId/$tab', params: { workspaceId, tab: 'files' }, search: filesSearch(repository, { path: WORKSPACE_ROOT }) }); }
   });
 
   function submitSave(event: FormEvent) {
     event.preventDefault();
     if (!base) return;
+    if (base.binary) {
+      toast({ title: 'The file was not saved', description: 'This file is binary or not valid UTF-8 text, so saving the lossy preview would corrupt it.', variant: 'destructive' });
+      return;
+    }
+    if (!base.whole) {
+      toast({ title: 'The file was not saved', description: 'Only part of this file was loaded, so it cannot be saved as a whole. Use the text patch instead.', variant: 'destructive' });
+      return;
+    }
     const localContent = draft;
     save.mutateAsync({ content: localContent, expectedSha256: base.sha256 }).then(reloadLatest, failed('The file was not saved', localContent));
   }
@@ -230,24 +254,30 @@ function FileView({ workspaceId, path }: { workspaceId: string; path: string }) 
       </AsyncStatus>
     );
   }
-  const dirty = draft !== base.content;
+  const savable = isSavable(base);
+  const binaryNotice = binaryReadNotice(base);
+  const notice = binaryNotice ?? partialReadNotice(base);
+  const dirty = savable && draft !== base.content;
   const busy = save.isPending || patch.isPending || remove.isPending;
   return (
     <>
       <Section
         title={base.path}
         id="file"
-        description={<>Version <span className="font-mono break-all">{base.sha256}</span>{base.bytes !== undefined ? ` · ${formatBytes(base.bytes)}` : ''}</>}
+        description={<>Version <span className="font-mono break-all">{base.sha256}</span>{base.totalBytes !== undefined ? ` · ${formatBytes(base.totalBytes)}` : ''}</>}
         actions={<Button size="sm" variant="destructive" disabled={busy} onClick={() => setDeleting(true)}>Delete file</Button>}
       >
         <form className="grid gap-3" onSubmit={submitSave}>
-          <Field label="File content" description={dirty ? 'Unsaved changes.' : 'No unsaved changes.'}>
-            <Textarea spellCheck={false} className="min-h-80 font-mono text-xs" value={draft} onChange={(event) => setDraft(event.target.value)} />
+          {notice ? <Callout tone="warning" title={binaryNotice ? 'This file is not editable text' : 'Only part of this file is loaded'}>{notice}</Callout> : null}
+          <Field label={savable ? 'File content' : binaryNotice ? 'File content (read-only, binary)' : 'File content (read-only, partial)'} description={notice ? undefined : dirty ? 'Unsaved changes.' : 'No unsaved changes.'}>
+            <Textarea spellCheck={false} readOnly={!savable} className="min-h-80 font-mono text-xs" value={draft} onChange={(event) => setDraft(event.target.value)} />
           </Field>
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" size="sm" disabled={busy || !dirty} aria-busy={save.isPending || undefined}>{save.isPending ? 'Saving…' : 'Save file'}</Button>
-            <Button type="button" size="sm" variant="outline" disabled={busy || !dirty} onClick={() => setDraft(base.content)}>Discard changes</Button>
-          </div>
+          {savable ? (
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" size="sm" disabled={busy || !dirty} aria-busy={save.isPending || undefined}>{save.isPending ? 'Saving…' : 'Save file'}</Button>
+              <Button type="button" size="sm" variant="outline" disabled={busy || !dirty} onClick={() => setDraft(base.content)}>Discard changes</Button>
+            </div>
+          ) : null}
         </form>
       </Section>
       <Section title="Replace text" description="Replaces one exact occurrence in the version you opened.">

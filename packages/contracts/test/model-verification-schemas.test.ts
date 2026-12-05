@@ -81,7 +81,7 @@ describe('model connection verification contracts', () => {
     expect(ModelLastVerificationSchema.parse(lastVerification)).toEqual(lastVerification);
     const credential = {
       id: credentialId, principalId: 'p', label: 'k', provider: 'openai', authMode: 'bearer', activeVersion: 1,
-      status: 'ACTIVE', syncStatus: 'SYNCED', createdAt: 1, updatedAt: 1
+      generation: 1, status: 'ACTIVE', syncStatus: 'SYNCED', createdAt: 1, updatedAt: 1
     };
     expect(ProviderCredentialMetadataSchema.parse(credential)).toEqual(credential);
     expect(ProviderCredentialMetadataSchema.parse({ ...credential, lastVerification })).toMatchObject({ lastVerification });

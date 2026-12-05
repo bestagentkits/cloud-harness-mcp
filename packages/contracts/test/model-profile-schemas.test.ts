@@ -53,12 +53,28 @@ describe('Model Profile & Credential Contracts', () => {
       provider: 'openai',
       authMode: 'bearer',
       activeVersion: 1,
+      generation: 1,
       status: 'ACTIVE',
       syncStatus: 'SYNCED',
       createdAt: Date.now(),
       updatedAt: Date.now()
     });
     expect(metadata.id).toBe(credId);
+    expect(metadata.generation).toBe(1);
+    // The fence is only usable when the projection carries it, so a projection without it is rejected
+    // rather than silently defaulted to 1.
+    expect(() => ProviderCredentialMetadataSchema.parse({
+      id: credId,
+      principalId: 'p_user_1',
+      label: 'OpenAI Test',
+      provider: 'openai',
+      authMode: 'bearer',
+      activeVersion: 1,
+      status: 'ACTIVE',
+      syncStatus: 'SYNCED',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    })).toThrow();
   });
 
   it('validates model profile input and revision schemas with proxy tool constraints', () => {

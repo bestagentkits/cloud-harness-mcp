@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TOOL_SCHEMA_BY_NAME, type RunnerConfig } from '@cloud-harness/contracts';
 import type { GitHubBindingService } from '../src/github-binding-service.js';
@@ -791,7 +791,16 @@ describe('the user token acts only on the workspace repository', () => {
     const tokenHolders = docker.runDocker.mock.calls.filter(([, options]) => (options as { stdin?: string } | undefined)?.stdin === `${USER_TOKEN}\n`);
     expect(tokenHolders).toHaveLength(2);
     // The token-holding helpers get no mount of the agent-written checkout either: only the transfer volume.
-    for (const [args] of tokenHolders) expect((args as string[]).filter((value) => value.includes(record.workspacePath))).toEqual([`${record.workspacePath}:/job:rw`]);
+    const transferMounts = tokenHolders.map(([args]) => {
+      const mounts = (args as string[]).flatMap((value, index, all) => value === '--volume' ? [all[index + 1]!] : []);
+      expect(mounts).toHaveLength(1);
+      const mount = mounts[0]!;
+      const transferName = /:\/job\/(git-transfer-[a-f0-9]{24}):rw$/.exec(mount)?.[1];
+      expect(transferName).toBeDefined();
+      expect(mount).toBe(`${posix.join(record.workspacePath, transferName!)}:/job/${transferName}:rw`);
+      return mount;
+    });
+    expect(new Set(transferMounts).size).toBe(2);
     expectNoVictim();
   });
 

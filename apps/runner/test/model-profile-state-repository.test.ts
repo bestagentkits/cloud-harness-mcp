@@ -62,10 +62,14 @@ describe('ModelProfileStateRepository', () => {
     expect(cred1.label).toBe('OpenAI Prod');
     expect(cred1.provider).toBe('openai');
     expect(cred1.activeVersion).toBe(1);
+    expect(cred1.generation).toBe(1);
 
     // List credentials for p1
     const list1 = repo.listCredentials(p1);
     expect('apiKey' in (list1[0] ?? {})).toBe(false);
+    // The fence rotate and delete check has to be readable from the projection, or a client that
+    // never reloads guesses 1 and is refused as a conflict after the first rotation.
+    expect(list1[0]?.generation).toBe(1);
 
     // Principal isolation: p2 sees zero credentials
     expect(repo.listCredentials(p2)).toHaveLength(0);
@@ -76,6 +80,8 @@ describe('ModelProfileStateRepository', () => {
       expectedGeneration: 1
     });
     expect(rotated.activeVersion).toBe(2);
+    expect(rotated.generation).toBe(2);
+    expect(repo.listCredentials(p1)[0]?.generation).toBe(2);
 
     // Generation conflict
     expect(() => repo.rotateCredential(p1, cred1.id, {
