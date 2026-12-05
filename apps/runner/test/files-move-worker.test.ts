@@ -1,9 +1,10 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type * as FsPromises from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { symlinksSupported } from './platform-support.js';
+import { isWindows, symlinksSupported } from './platform-support.js';
 
 // A concurrent writer is simulated by creating the destination right after the worker's
 // existence check finds it missing, which is before the move places the source.
@@ -12,6 +13,8 @@ const race = vi.hoisted(() => ({
   content: '',
   directory: false,
   linkError: undefined as string | undefined,
+  linkErrorSource: undefined as string | undefined,
+  renameRace: undefined as { source: string; action: 'fill' | 'remove-source' } | undefined,
   rmError: undefined as { path: string; code: string; replace?: string } | undefined
 }));
 
@@ -32,8 +35,16 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
     },
     link: async (...args: Parameters<typeof actual.link>) => {
-      if (race.linkError) throw Object.assign(new Error(`${race.linkError}: link refused`), { code: race.linkError });
+      if (race.linkError && (!race.linkErrorSource || String(args[0]) === race.linkErrorSource)) throw Object.assign(new Error(`${race.linkError}: link refused`), { code: race.linkError });
       return actual.link(...args);
+    },
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      if (race.renameRace && String(args[0]) === race.renameRace.source) {
+        if (race.renameRace.action === 'fill') await actual.writeFile(join(String(args[1]), 'claimed.txt'), 'written by a running agent');
+        else await actual.rm(race.renameRace.source, { recursive: true });
+        race.renameRace = undefined;
+      }
+      return actual.rename(...args);
     },
     rm: async (...args: Parameters<typeof actual.rm>) => {
       if (race.rmError && String(args[0]) === race.rmError.path) {
@@ -57,6 +68,8 @@ afterEach(() => {
   race.destination = undefined;
   race.directory = false;
   race.linkError = undefined;
+  race.linkErrorSource = undefined;
+  race.renameRace = undefined;
   race.rmError = undefined;
   for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
 });
@@ -135,6 +148,26 @@ describe('files_move placement', () => {
     expect(readdirSync(directory)).toEqual(['bin.sh']);
   });
 
+  it('links a temporary copy into place when only the source cannot be linked', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    race.linkError = 'EPERM';
+    race.linkErrorSource = join(directory, 'a.txt');
+    expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: true });
+    expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('source bytes');
+    expect(readdirSync(directory)).toEqual(['b.txt']);
+  });
+
+  // mkfifo is POSIX-only.
+  it.skipIf(isWindows)('refuses to copy a FIFO where hard links are unsupported', async () => {
+    const directory = workspace();
+    execFileSync('mkfifo', [join(directory, 'pipe')]);
+    race.linkError = 'ENOTSUP';
+    expect(await move('pipe', 'pipe-moved')).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', message: expect.stringContaining('special file') } });
+    expect(lstatSync(join(directory, 'pipe')).isFIFO()).toBe(true);
+    expect(readdirSync(directory)).toEqual(['pipe']);
+  });
+
   it('keeps the fallback exclusive against a file created after the check', async () => {
     const directory = workspace();
     writeFileSync(join(directory, 'a.txt'), 'source bytes');
@@ -201,7 +234,8 @@ describe('files_move placement', () => {
     expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('source bytes');
   });
 
-  it('moves a directory and refuses to replace one', async () => {
+  // Windows refuses to rename a directory onto the empty placeholder directory.
+  it.skipIf(isWindows)('moves a directory and refuses to replace one', async () => {
     const directory = workspace();
     mkdirSync(join(directory, 'src'));
     writeFileSync(join(directory, 'src', 'file.txt'), 'inside');
@@ -210,5 +244,26 @@ describe('files_move placement', () => {
     expect(readFileSync(join(directory, 'dst', 'file.txt'), 'utf8')).toBe('inside');
     expect(await move('dst', 'taken', true)).toMatchObject({ ok: false, error: { code: 'CONFLICT', message: 'overwrite does not replace directories' } });
     expect(readdirSync(directory).sort()).toEqual(['dst', 'taken']);
+  });
+
+  // Windows refuses to rename a directory onto the empty placeholder directory.
+  it.skipIf(isWindows)('refuses a directory move when the placeholder is filled before the rename', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'src'));
+    writeFileSync(join(directory, 'src', 'file.txt'), 'inside');
+    race.renameRace = { source: join(directory, 'src'), action: 'fill' };
+    expect(await move('src', 'dst')).toMatchObject({ ok: false, error: { code: 'CONFLICT', message: 'destination already exists' } });
+    expect(readFileSync(join(directory, 'dst', 'claimed.txt'), 'utf8')).toBe('written by a running agent');
+    expect(readFileSync(join(directory, 'src', 'file.txt'), 'utf8')).toBe('inside');
+  });
+
+  // Windows refuses to rename a directory onto the empty placeholder directory.
+  it.skipIf(isWindows)('removes the placeholder when the source directory vanishes before the rename', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'src'));
+    race.renameRace = { source: join(directory, 'src'), action: 'remove-source' };
+    expect(await move('src', 'dst')).toMatchObject({ ok: false });
+    expect(existsSync(join(directory, 'dst'))).toBe(false);
+    expect(readdirSync(directory)).toEqual([]);
   });
 });

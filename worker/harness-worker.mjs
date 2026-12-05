@@ -55,23 +55,36 @@ async function safePath(input, allowMissing = false) {
   return candidate;
 }
 const LINK_UNSUPPORTED = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'];
+// Refusals where a fresh link from a temporary copy in the target's directory can still
+// succeed: a cross-device source, or a source this process may not link (protected
+// hard links). The other codes mean the file system has no hard links at all.
+const LINK_RETRY_FROM_COPY = ['EPERM', 'EXDEV'];
 
 // Creates target as a copy of a file or symlink source, failing with EEXIST when target
 // exists, and returns the identity (dev, ino) of the entry it placed. A symlink is
 // recreated from its text (link() follows symlinks on some platforms). A file gets a
-// second name with link(); where that is refused, a copy is written to a temporary name
-// and linked into place, so target appears complete or not at all.
+// second name with link(). Where that is refused for this source only, a copy is written
+// to a temporary name and linked into place, so target appears complete or not at all;
+// on a file system without hard links the copy is written exclusively straight to target.
+// Only a regular file is copied: reading a FIFO, socket or device would block or fail.
 async function placeEntryExclusively(source, target) {
   const metadata = await lstat(source);
   if (metadata.isSymbolicLink()) {
     await symlink(await readlink(source), target);
     return lstat(target);
   }
+  let linkError;
   try {
     await link(source, target);
     return metadata;
   } catch (err) {
     if (!LINK_UNSUPPORTED.includes(err?.code)) throw err;
+    linkError = err;
+  }
+  if (!metadata.isFile()) throw new Error('cannot copy a special file (FIFO, socket or device) where hard links are refused');
+  if (!LINK_RETRY_FROM_COPY.includes(linkError.code)) {
+    await copyFile(source, target, fsConstants.COPYFILE_EXCL);
+    return lstat(target);
   }
   const temporary = join(dirname(target), `.cloud-harness-${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
   try {
@@ -1303,7 +1316,9 @@ const handlers = {
     } else if ((await lstat(source)).isDirectory()) {
       // rename() replaces an empty directory, so claim the destination with an exclusive
       // mkdir() first; rename() then replaces only that placeholder, and refuses it once
-      // anything was put inside.
+      // anything was put inside. This relies on POSIX rename(2): Windows refuses to replace
+      // a directory, so there a directory move without overwrite fails (the runner ships
+      // only on Linux). A worker stopped between the two calls leaves an empty directory.
       try { await mkdir(destination, { mode: 0o700 }); }
       catch (error) {
         if (error?.code === 'EEXIST') return fail('CONFLICT', 'destination already exists');
