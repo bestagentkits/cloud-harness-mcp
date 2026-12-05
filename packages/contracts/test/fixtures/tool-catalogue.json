@@ -1011,5 +1011,15 @@
       "idempotent": true,
       "openWorld": false
     }
+  ],
+  "appTools": [
+    {
+      "name": "workspace_show_ui",
+      "title": "Show workspace explorer",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    }
   ]
 }

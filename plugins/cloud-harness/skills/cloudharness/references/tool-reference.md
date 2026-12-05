@@ -107,6 +107,12 @@ See [retained artifacts](artifacts.md).
 `artifacts_snapshot` `artifacts_list` `artifacts_read` `artifacts_restore`
 `artifacts_delete`
 
+## Inline workspace explorer (MCP Apps)
+
+See [workspace explorer app](workspace-explorer-app.md). Remote endpoints only.
+
+`workspace_show_ui`
+
 ## Shared input rules
 
 - `workspaceId`, `shellId`, `sessionId`, `taskId`, and `operationId` are opaque

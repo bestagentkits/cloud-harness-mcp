@@ -3,6 +3,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  APP_TOOL_SPECS,
   AUTOMATION_TOOL_SCHEMA_BY_NAME,
   AUTOMATION_TOOL_SPECS,
   RunnerOperationSchema,
@@ -35,6 +36,8 @@ function toolsFrom(markdown: string) {
 /** The remote endpoints list the automation tools beside the workspace operations. */
 const automationToolNames = AUTOMATION_TOOL_SPECS.map((spec) => spec.name);
 const isAutomationTool = (name: string): name is AutomationToolName => Object.hasOwn(AUTOMATION_TOOL_SCHEMA_BY_NAME, name);
+/** The remote endpoints also list the MCP Apps render tools, which are not runner operations. */
+const appToolNames = APP_TOOL_SPECS.map((spec) => spec.name);
 
 function examplesFrom(markdown: string) {
   return [...markdown.matchAll(/<!-- cloudharness-example:([a-z_]+)\n([\s\S]*?)\n-->/g)].map((entry) => ({
@@ -51,7 +54,7 @@ describe('cloudharness skill contract', () => {
     const registeredOperations = TOOL_SPECS.map((spec) => spec.name);
 
     expect(new Set(toolNames).size).toBe(toolNames.length);
-    expect(sorted(toolNames)).toEqual(sorted([...schemaOperations, ...automationToolNames]));
+    expect(sorted(toolNames)).toEqual(sorted([...schemaOperations, ...automationToolNames, ...appToolNames]));
     expect(sorted(registeredOperations)).toEqual(sorted(schemaOperations));
   });
 

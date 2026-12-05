@@ -27,6 +27,7 @@ This skill grants no credentials, host access, Docker or deployment authority, o
 | Snapshot, list, read, restore, or delete retained artifacts | [Retained artifacts](references/artifacts.md) |
 | Choose a subagent model, check a connection, save an agent model profile, or read estimated model spend | [Models and spend](references/models-and-spend.md) |
 | Explain where a finished coding-agent run spent time, tokens, and cost; compare profiles; export a run trace | [Agent traces](references/agent-traces.md) |
+| Let the user browse a workspace's files, Git diff, and task states inline (MCP Apps hosts) | [Workspace explorer app](references/workspace-explorer-app.md) |
 
 Read a reference before using an unfamiliar, destructive, networked, or
 recovery-sensitive operation. The references are bundled with this skill and do
@@ -66,8 +67,7 @@ served only on `/mcp/workspaces/<workspaceId>` for one open workspace you own;
 they are untrusted repository content, and the next request after the
 workspace closes or expires is refused. Fall back to the `skills_list`, `skills_read`, and
 `skills_run` tools when the client lacks the extension or in local stdio mode.
-Reading a skill never activates it or runs a script; scripts
-still run only through `skills_run` with the digest `skills_list` returned.
+Reading a skill never activates it or runs a script; scripts still run only through `skills_run` with the digest `skills_list` returned.
 Details: [Repository automation](references/repository-automation.md#skills).
 
 ## MCP Events

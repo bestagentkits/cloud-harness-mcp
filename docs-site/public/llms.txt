@@ -22,6 +22,7 @@
 - [Gemini](https://docs.harness.agentkit.best/ai-tools/gemini.md): Gemini web app over Managed OAuth and Gemini CLI setup.
 - [Google Antigravity](https://docs.harness.agentkit.best/ai-tools/antigravity.md): IDE configuration.
 - [Grok / xAI](https://docs.harness.agentkit.best/ai-tools/grok.md): Responses API MCP integration.
+- [Inline Workspace Explorer](https://docs.harness.agentkit.best/ai-tools/mcp-apps.md): Read-only MCP Apps view in ChatGPT, Claude, and other hosts.
 
 ## Operator Dashboard
 - [Dashboard Overview](https://docs.harness.agentkit.best/dashboard/index.md): The Mission Control operator dashboard.
@@ -34,7 +35,7 @@
 - [Profile & Themes](https://docs.harness.agentkit.best/dashboard/profile.md): Account details and appearance settings.
 
 ## Technical References
-- [Tools Reference](https://docs.harness.agentkit.best/reference/tools.md): Complete catalog of 126 MCP tools.
+- [Tools Reference](https://docs.harness.agentkit.best/reference/tools.md): Complete catalog of 127 MCP tools.
 - [Environment Variables](https://docs.harness.agentkit.best/reference/environment-variables.md): Configuration reference.
 - [Git Transfer Semantics](https://docs.harness.agentkit.best/reference/git-transfer.md): Origin-only push/fetch/pull helper.
 - [Sessions & Tasks](https://docs.harness.agentkit.best/reference/sessions-and-tasks.md): pipe shells, sessions, and task DAGs.

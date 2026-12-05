@@ -31,6 +31,15 @@ Managed OAuth clients sign in once in the browser and then refresh short-lived a
 
 ---
 
+## Inline Workspace Explorer (MCP Apps)
+
+Hosts that render MCP Apps (`io.modelcontextprotocol/ui`), such as ChatGPT and Claude, can show a
+read-only workspace explorer inline: files with bounded previews, Git status and diffs, and task
+states. It reads only through existing read tools, authorized like any other call, and other clients
+get the same summary as text. See [Inline workspace explorer](/ai-tools/mcp-apps).
+
+---
+
 ## Native Skills Support
 
 Clients that implement the MCP Skills extension (`io.modelcontextprotocol/skills`, protocol revision

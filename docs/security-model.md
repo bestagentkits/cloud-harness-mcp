@@ -1296,6 +1296,35 @@ rejects a single skill over the served per-skill bounds with a per-item
 `LIMIT_EXCEEDED` result instead of publishing it partially. The executable
 owner is [`apps/runner/src/skill-archive.ts`](../apps/runner/src/skill-archive.ts).
 
+### MCP Apps views
+
+The [workspace explorer](mcp-api.md#mcp-apps-workspace-explorer) is an inline
+view the host renders in its own sandboxed frame. It adds no authority:
+
+- **No credentials in the view.** The server-bundled HTML carries no token,
+  key, signed URL, or session state, and declares no network allowances, so it
+  cannot reach the API or anything else directly.
+- **Existing authorization only.** Every read is an ordinary `tools/call`
+  relayed by the host and authorized like a direct model call: the principal
+  comes from the MCP session and the runner re-checks workspace ownership,
+  lifecycle, and any `repositoryId`. The workspace-bound endpoint's binding
+  scopes only the Skills extension: it is the render tool's default workspace,
+  but it does not confine the view's reads, which reach any workspace the
+  principal owns, exactly as the model's own calls do. The render tool resolves
+  its workspace through `workspace_status`, so a foreign workspace is
+  indistinguishable from a missing one.
+- **Read-only allowlist.** The view calls only inspection tools; execution,
+  writes, deletion, Git transfer, lifecycle changes, and gateway proxying are
+  out of its reach. This list constrains the shipped view, not the host, which
+  can already call any tool the session may call.
+- **Hostile content.** Repository files, diffs, task output, and messages are
+  rendered as text only, from a fixed element and attribute allowlist.
+- **CSP.** The host-enforced policy from `_meta.ui.csp` (every allowlist empty)
+  is the view's only Content Security Policy. The document sets none of its
+  own, because hosts inject bridge scripts into it that a hash-pinned
+  `script-src` would block; a build-time check keeps `</` and `<!--` out of the
+  inline script so content cannot end the script element.
+
 ### Privileged execution and operator approval grants
 
 Standard executors strictly preserve `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, and user `10001:10001`. Sudo/root execution is treated as an explicit owner-approved threat model weakening (as unrestricted executor egress would be; no raw `bridge` profile is selectable).
