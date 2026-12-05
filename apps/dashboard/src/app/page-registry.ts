@@ -100,7 +100,7 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
   {
     id: 'agents', path: '/agents', label: 'Agents', group: 'operate', title: 'Agents', icon: UsersIcon, nav: true, palette: true,
     help: 'Coding agents across your workspaces: hierarchy, status, usage, budget and control.', paletteHint: 'Coding agents, hierarchy, usage, and control',
-    read: { path: '/agents' }
+    primaryAction: 'Run Pi agent', read: { path: '/agents' }
   },
   {
     id: 'agent', path: '/agents/$agentId', label: 'Agent', group: 'operate', title: 'Agent', icon: UsersIcon, nav: false, navParent: 'agents', palette: false,

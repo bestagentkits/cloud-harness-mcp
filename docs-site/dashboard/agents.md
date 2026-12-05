@@ -9,6 +9,59 @@ description: The agent control center — hierarchy, budgets, logs, and control.
 tab renders the same view scoped to one workspace, so a filter and a fact mean the same
 thing in both places.
 
+## Run a Pi agent
+
+**Run Pi agent** (the Agents page header, or the button on a workspace's **Agents** tab)
+starts one bounded Pi run without assembling an MCP payload. It calls the same
+`agent_spawn` operation an MCP client uses, so the runner applies the same rules.
+
+A run is **bounded, not a persistent session**: the agent works on one task within its
+time, token and cost caps, then stops. While it runs you can steer it or queue a
+follow-up from its page. Once it has ended, start a new run; the dialog does not resume
+or reopen a finished agent.
+
+The dialog asks for:
+
+- **Workspace.** Agents run only in an active workspace opened with network **No
+  network** (`network-none`). Workspaces with dependency access are listed but cannot be
+  chosen; the dialog never changes a workspace's network. If none is eligible, open a new
+  workspace with **No network** from [Workspaces](./workspaces.md). From a workspace's own
+  tab, the run targets that workspace only.
+- **Model profile.** Only **ACTIVE** profiles can be chosen. Disabled profiles and
+  profiles still syncing are listed with their state. A profile that was never checked
+  against its provider, or whose last check was for an earlier revision or failed, shows a
+  warning. The run is pinned to the profile's current revision: if the profile is edited
+  or disabled after you choose it, the spawn is refused instead of running a different
+  revision. Manage profiles in [Models & Budgets](./models.md).
+- **Task.** The instruction Pi starts with. The Dashboard sends it to the runner and does
+  not store it in the browser.
+- **What the agent may do.** **Read-only** (list, read and search files), **Edit**
+  (read-only plus write, patch and create directories), or **Custom**. A preset is
+  narrowed to the operations the profile allows, and the dialog names any it left out.
+  Shell commands and Git operations are not offered: the runner grants them only to
+  coding-workflow agents.
+- **Caps.** Time limit, cost cap, and input and output tokens. They start at the
+  `agent_spawn` defaults, lowered to the profile's limits, and cannot exceed them.
+
+**Review** shows the workspace, the model and revision, every granted operation, and
+the cost. The cost cap is the hard ceiling: the gateway stops the run when it is spent.
+The preview also prices the token caps at the revision's list prices: every input token
+at the highest of the input, cache-read and cache-write prices across the prompt-size
+tiers a request of this run can reach, with an unknown cache price never below what the
+runner charges. That figure is "at most" only at list prices; if the revision has no
+list price, it is not shown. Usage is an estimate from the profile's prices, not
+provider billing, and the gateway charges a provider-reported cost instead when it is
+higher. **Spawn agent** then starts the run and opens its page. A refused spawn shows
+the runner's reason in the dialog (for example a workspace with network access, or caps
+above a spend policy). If the profile changed since you chose it, the dialog reloads the
+profiles and returns to the form so you can review the current revision; if an earlier
+attempt timed out, check the Agents list first, because that attempt may have started.
+
+Retrying from the open dialog reuses the request's idempotency key, so a lost answer
+never starts a second agent. Closing the dialog drops the key: after a lost answer, check
+the Agents list before starting again. A retry after the profile's revision changed is
+refused rather than replayed.
+
 ## The list and the hierarchy
 
 Agents are shown twice on purpose: as a nested list built from `parentAgentId` (so a

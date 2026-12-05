@@ -600,6 +600,15 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
     }));
   });
 
+  // Starts a bounded Pi run in this workspace. The body is the `agent_spawn` contract (strict, with
+  // explicit proxyOperations and a caller idempotency key); the runner alone decides eligibility
+  // (network-none workspace, ACTIVE profile, operations and budget within the profile and policy).
+  router.post('/api/v1/workspaces/:workspaceId/agents', async (request: DashboardRequest, response, next) => {
+    await call(runner, request, response, next, 'agent_spawn', withPathIds(request.body, {
+      workspaceId: workspaceId.parse(request.params.workspaceId)
+    }));
+  });
+
   // Runtime operations. The graph route is registered before the task detail route
   // so `graph` is never parsed as a task id.
   router.get('/api/v1/workspaces/:workspaceId/tasks/graph', async (request: DashboardRequest, response, next) => {
