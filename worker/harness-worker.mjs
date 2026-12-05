@@ -1005,6 +1005,10 @@ const handlers = {
     const fileSha = sha256(value);
     const fileTag = fileSha.slice(0, 16);
     const binary = isBinaryContent(value);
+    // Each page is decoded on its own, so a text page ends on a UTF-8 character boundary and joined
+    // pages reproduce the file. Binary content has no character boundaries and already decodes lossily,
+    // so its pages keep the exact requested byte length.
+    const pageEnd = (start, limit) => binary ? Math.min(totalBytes, start + limit) : utf8PageEnd(value, start, limit);
 
     let offset = input.offset ?? 0;
     if (input.cursor !== undefined) {
@@ -1019,9 +1023,9 @@ const handlers = {
 
     if (input.readAll) {
       const maxReadAllBytes = 1_048_576;
-      const end = Math.min(totalBytes, maxReadAllBytes);
-      const isTruncated = totalBytes > maxReadAllBytes;
-      return ok(`Read ${end} bytes`, {
+      const end = pageEnd(0, maxReadAllBytes);
+      const isTruncated = end < totalBytes;
+      return ok(isTruncated ? `Read ${end} of ${totalBytes} bytes (truncated; continue with the cursor)` : `Read ${end} bytes`, {
         path: input.path,
         content: value.subarray(0, end).toString('utf8'),
         sha256: fileSha,
@@ -1033,7 +1037,7 @@ const handlers = {
     }
 
     const limit = input.limit ?? 65_536;
-    const end = Math.min(totalBytes, offset + limit);
+    const end = pageEnd(offset, limit);
     const isTruncated = end < totalBytes;
     return ok(`Read ${end - offset} bytes`, {
       path: input.path,

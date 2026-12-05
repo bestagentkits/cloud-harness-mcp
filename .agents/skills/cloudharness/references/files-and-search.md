@@ -35,7 +35,8 @@ Read a byte range from one file.
   writing the preview back can corrupt the file even if the digest matches.
 - When truncated (`eof` is false), use the returned byte-offset cursor with the
   next call's `offset`. Text characters can occupy multiple bytes, so do not
-  derive the next offset from the displayed character count.
+  derive the next offset from the displayed character count. A text window never
+  splits a character, so `bytesReturned` may differ slightly from `limit`.
 - Never pass a partial window to `files_write`: the hash still matches, so the
   write is accepted and the file is cut short. Use `files_apply_patch`, or read
   every page first.

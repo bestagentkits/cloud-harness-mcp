@@ -1255,7 +1255,11 @@ and
   file holds a NUL byte or is not valid UTF-8, so `content` is not an exact copy
   and writing it back would pass the fence and corrupt the file. The flag is
   judged on the whole file, never the window, so a multi-byte character split at
-  a window edge does not mark text as binary. The dashboard projects `binary`
+  a window edge does not mark text as binary. A text window (paged or a
+  truncated `readAll`) ends on a UTF-8 character boundary, so `bytesReturned`
+  can be up to three bytes below `limit` (or above it when `limit` is smaller
+  than one character) and joined pages reproduce the file; a binary file keeps
+  exact `limit`-byte windows. The dashboard projects `binary`
   and turns save off when it is `true`; a result without the field (an older
   runner) keeps the previous behaviour.
 - `skills_run` behind a privilege grant answers `PRIVILEGE_APPROVAL_REQUIRED` with a
