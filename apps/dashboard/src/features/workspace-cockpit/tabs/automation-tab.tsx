@@ -209,7 +209,7 @@ function HookPipeline({ workspaceId, hooks, manifestSha256, repository, invalida
                 return (
                   <li key={hook.name} className="flex flex-wrap items-start justify-between gap-3 rounded-md border p-3">
                     <div className="grid min-w-0 gap-1">
-                      <span className="flex flex-wrap items-center gap-2 font-medium">{hook.name}<StatusBadge status={hook.active ? 'active' : 'inactive'} label={hook.active ? 'Active' : 'Inactive'} /></span>
+                      <span className="flex flex-wrap items-center gap-2 font-medium">{hook.name}{hook.active === undefined ? null : <StatusBadge status={hook.active ? 'active' : 'inactive'} label={hook.active ? 'Active' : 'Inactive'} />}</span>
                       {hook.description ? <p className="text-sm text-muted-foreground">{hook.description}</p> : null}
                     </div>
                     <Button size="sm" variant="outline" disabled={!runnable} onClick={() => setPending({ hook, event: group.id, eventLabel: group.label })}>
@@ -227,7 +227,7 @@ function HookPipeline({ workspaceId, hooks, manifestSha256, repository, invalida
         open={pending !== undefined}
         onOpenChange={(open) => { if (!open) setPending(undefined); }}
         title="Run this hook?"
-        description={pending ? `The hook runs now as a bounded shell command inside the executor, for the “${pending.eventLabel}” stage.${pending.hook.active ? '' : ' This hook is not active: this is a one-off run that does not activate it.'} A hook manifest changed since this page loaded is refused.` : ''}
+        description={pending ? `The hook runs now as a bounded shell command inside the executor, for the “${pending.eventLabel}” stage.${pending.hook.active === false ? ' This hook is not active: this is a one-off run that does not activate it.' : ''} A hook manifest changed since this page loaded is refused.` : ''}
         {...(pending ? { target: pending.hook.name } : {})}
         confirmLabel="Run hook"
         pendingLabel="Running…"

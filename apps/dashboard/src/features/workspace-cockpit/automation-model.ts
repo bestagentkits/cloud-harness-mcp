@@ -9,7 +9,8 @@ import { arr, text } from '@/lib/format';
 
 /** `contentSha256` is the skill bundle digest `skills_run` verifies (`expectedContentSha256`). */
 export type WorkspaceSkill = { name: string; tier?: string; description?: string; contentSha256?: string };
-export type WorkspaceHook = { name: string; events: string[]; active: boolean; description?: string; sha256?: string };
+/** `active` is absent when the runner does not report it (an older runner): the UI then shows no activation state. */
+export type WorkspaceHook = { name: string; events: string[]; active?: boolean; description?: string; sha256?: string };
 export type DeploymentTarget = { name: string; cwd: string; lastResult: string; duration: string; failure: string };
 export type RunResult = { exitCode?: number; durationMs?: number; output: string; status?: string; executionMode?: string; signal?: string };
 
@@ -44,7 +45,7 @@ export function hooksOf(data: unknown): { hooks: WorkspaceHook[]; manifestSha256
       const name = text(hook.name) || text(hook.path);
       const events = Array.isArray(hook.events) ? hook.events.filter((event): event is string => typeof event === 'string') : (typeof hook.event === 'string' ? [hook.event] : []);
       const description = optional(hook.description); const sha256 = digest(hook.sha256);
-      return { name, events, active: hook.active !== false, ...(description ? { description } : {}), ...(sha256 ? { sha256 } : {}) };
+      return { name, events, ...(typeof hook.active === 'boolean' ? { active: hook.active } : {}), ...(description ? { description } : {}), ...(sha256 ? { sha256 } : {}) };
     })
     .filter((hook) => hook.name !== '');
   const manifestSha256 = digest(record.manifestSha256);
