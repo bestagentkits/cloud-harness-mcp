@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, existsSync, realpathSync, writeFileSync } from 'node:fs';
-import { chmod, copyFile, cp, link, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, link, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -54,17 +54,66 @@ async function safePath(input, allowMissing = false) {
   }
   return candidate;
 }
-/**
- * Places a fully written temporary file at target only if target does not exist yet.
- * Prefers a hard link; a file system without hard links falls back to an exclusive copy.
- * Both fail with EEXIST when something already sits at target.
- */
-async function createExclusively(temporary, target) {
+const LINK_UNSUPPORTED = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'];
+// Refusals where a fresh link from a temporary copy in the target's directory can still
+// succeed: a cross-device source, or a source this process may not link (protected
+// hard links). The other codes mean the file system has no hard links at all.
+const LINK_RETRY_FROM_COPY = ['EPERM', 'EXDEV'];
+
+// Creates target as a copy of a file or symlink source, failing with EEXIST when target
+// exists, and returns the identity (dev, ino) of the entry it placed. A symlink is
+// recreated from its text (link() follows symlinks on some platforms). A file gets a
+// second name with link(). Where that is refused for this source only, a copy is written
+// to a temporary name and linked into place, so target appears complete or not at all;
+// on a file system without hard links the copy is written exclusively straight to target.
+// Only a regular file is copied: reading a FIFO, socket, device or directory would block
+// or fail.
+async function placeEntryExclusively(source, target) {
+  const metadata = await lstat(source);
+  if (metadata.isSymbolicLink()) {
+    await symlink(await readlink(source), target);
+    return lstat(target);
+  }
+  let linkError;
   try {
-    await link(temporary, target);
+    await link(source, target);
+    return metadata;
   } catch (err) {
-    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(err?.code)) throw err;
-    await copyFile(temporary, target, fsConstants.COPYFILE_EXCL);
+    if (!LINK_UNSUPPORTED.includes(err?.code)) throw err;
+    linkError = err;
+  }
+  if (!metadata.isFile()) throw new Error('cannot copy a source that is not a regular file where hard links are refused');
+  if (!LINK_RETRY_FROM_COPY.includes(linkError.code)) {
+    await copyFile(source, target, fsConstants.COPYFILE_EXCL);
+    return lstat(target);
+  }
+  const temporary = join(dirname(target), `.cloud-harness-${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
+  try {
+    await copyFile(source, temporary, fsConstants.COPYFILE_EXCL);
+    try {
+      await link(temporary, target);
+      return await lstat(temporary);
+    } catch (err) {
+      // No hard links at all on this file system: an exclusive copy is the best left.
+      if (!LINK_UNSUPPORTED.includes(err?.code)) throw err;
+      await copyFile(temporary, target, fsConstants.COPYFILE_EXCL);
+      return await lstat(target);
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+const MOVE_REFUSED = ['EEXIST', 'ENOTEMPTY', 'ENOTDIR', 'EISDIR'];
+
+// Undoes a placement whose source could not be removed, but only while the destination
+// is still the entry that was placed.
+async function removePlacedEntry(destination, placed) {
+  try {
+    const current = await lstat(destination);
+    if (current.dev === placed.dev && current.ino === placed.ino) await rm(destination, { force: true });
+  } catch {
+    // Leave both names rather than hide the original error.
   }
 }
 
@@ -1105,7 +1154,7 @@ const handlers = {
         // link() refuses an existing destination atomically, so a file created after the
         // existence check above is never replaced when the caller did not ask to overwrite.
         try {
-          await createExclusively(temporary, target);
+          await placeEntryExclusively(temporary, target);
         } catch (err) {
           if (err?.code === 'EEXIST') return fail('CONFLICT', 'destination file already exists');
           throw err;
@@ -1263,7 +1312,50 @@ const handlers = {
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
     }
-    await rename(source, destination);
+    if (input.overwrite) {
+      await rename(source, destination);
+    } else if ((await lstat(source)).isDirectory()) {
+      // rename() replaces an empty directory, so claim the destination with an exclusive
+      // mkdir() first; rename() then replaces only that placeholder, and refuses it once
+      // anything was put inside. A worker stopped between the two calls leaves an empty
+      // directory. This relies on POSIX rename(2). Windows will not rename a directory onto
+      // another one, and this worker also runs on the host in win32 local stdio mode, so
+      // there the directory is renamed straight onto the name found free above: an entry
+      // created at the destination in between is not guarded against on that platform.
+      if (process.platform === 'win32') {
+        await rename(source, destination);
+        return ok('Path moved', { source: input.source, destination: input.destination });
+      }
+      try { await mkdir(destination, { mode: 0o700 }); }
+      catch (error) {
+        if (error?.code === 'EEXIST') return fail('CONFLICT', 'destination already exists');
+        throw error;
+      }
+      try { await rename(source, destination); }
+      catch (error) {
+        await rmdir(destination).catch(() => {});
+        if (MOVE_REFUSED.includes(error?.code)) return fail('CONFLICT', 'destination already exists');
+        throw error;
+      }
+    } else {
+      // rename() would replace a file created after the check above, so the source is
+      // placed exclusively and then removed. A worker stopped in between leaves both
+      // names; a retry then reports CONFLICT.
+      let placed;
+      try { placed = await placeEntryExclusively(source, destination); }
+      catch (error) {
+        if (error?.code === 'EEXIST') return fail('CONFLICT', 'destination already exists');
+        throw error;
+      }
+      try { await rm(source, { force: false }); }
+      catch (error) {
+        // The source already vanished: the destination is now the only copy, keep it.
+        if (error?.code !== 'ENOENT') {
+          await removePlacedEntry(destination, placed);
+          throw error;
+        }
+      }
+    }
     return ok('Path moved', { source: input.source, destination: input.destination });
   },
   async files_mkdir(input) {
