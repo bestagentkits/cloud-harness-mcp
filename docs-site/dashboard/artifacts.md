@@ -35,9 +35,12 @@ dashboard's own API path.
 
 Restore never replaces a file silently. If a file already exists at the destination path,
 the restore is refused and the dialog shows the conflict: choose another path, or tick
-**Replace an existing file at this path** and confirm **Restore and replace file**. Every
-restore also carries the SHA-256 digest the page listed, so an artifact whose bytes no
-longer match is refused rather than copied. In a multi-repository workspace the path is
+**Replace an existing file at this path** and confirm **Restore and replace file**. Changing
+the workspace or the path clears that tick, so each destination is confirmed on its own.
+Every restore also carries the SHA-256 digest the page listed, so an artifact whose bytes no
+longer match is refused rather than copied; the dialog then asks you to reload the artifacts
+list. An artifact listed without a valid digest has **Restore** disabled. If you have more
+workspaces than the dialog can list, it says the list is incomplete. In a multi-repository workspace the path is
 relative to the workspace root; to restore into one checkout by its repository, use the
 `artifacts_restore` MCP tool with `repositoryId`.
 

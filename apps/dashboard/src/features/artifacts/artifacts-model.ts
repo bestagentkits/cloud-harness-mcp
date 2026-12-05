@@ -87,16 +87,22 @@ export function restorePathError(path: string): string | undefined {
 
 export type RestoreValues = { workspaceId: string; path: string; overwrite: boolean };
 
+/** A restore pins the listed SHA-256, so a record without a valid digest cannot be restored from here. */
+export function artifactRestorable(artifact: Artifact): boolean {
+  return /^[0-9a-f]{64}$/.test(artifact.sha256);
+}
+
 /**
  * The restore body. `overwrite` is true only after the operator's explicit confirmation, so
  * an existing destination file is refused with a 409 by default; the artifact's SHA-256 pins
- * the bytes the page listed, so a snapshot that no longer matches is refused too.
+ * the bytes the page listed, so a snapshot that no longer matches is refused too. The page
+ * offers a restore only when `artifactRestorable` holds, so the pin is always present.
  */
 export function restoreBody(artifact: Artifact, values: RestoreValues): Record<string, unknown> {
-  return {
-    workspaceId: values.workspaceId,
-    path: values.path.trim(),
-    overwrite: values.overwrite,
-    ...(/^[0-9a-f]{64}$/.test(artifact.sha256) ? { expectedSha256: artifact.sha256 } : {})
-  };
+  return { workspaceId: values.workspaceId, path: values.path.trim(), overwrite: values.overwrite, expectedSha256: artifact.sha256 };
+}
+
+/** The worker's refusal for an existing destination file: the one 409 that replacing resolves. */
+export function isDestinationExists(message: string): boolean {
+  return /destination file already exists/i.test(message);
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { artifactDeletable, artifactDownloadHref, artifactsPage, restoreBody, restorePathError, snapshotBody, snapshotSchema } from './artifacts-model';
+import { artifactDeletable, artifactDownloadHref, artifactRestorable, artifactsPage, isDestinationExists, restoreBody, restorePathError, snapshotBody, snapshotSchema } from './artifacts-model';
 
 describe('artifacts model', () => {
   it('reads a page with its cursor and drops records without an id', () => {
@@ -37,10 +37,21 @@ describe('artifacts model', () => {
     expect(restorePathError('a'.repeat(1_025))).toBe('Use at most 1024 characters.');
   });
 
-  it('pins the listed hash and sends overwrite only as chosen', () => {
+  it('pins the listed hash, sends overwrite only as chosen, and offers no restore without a valid hash', () => {
     const sha = 'a'.repeat(64);
+    const artifact = { artifactId: 'art_1', logicalName: 'r.json', sha256: sha };
     const values = { workspaceId: 'ws_1', path: ' out/r.json ', overwrite: false };
-    expect(restoreBody({ artifactId: 'art_1', logicalName: 'r.json', sha256: sha }, values)).toEqual({ workspaceId: 'ws_1', path: 'out/r.json', overwrite: false, expectedSha256: sha });
-    expect(restoreBody({ artifactId: 'art_1', logicalName: 'r.json', sha256: 'short' }, { ...values, overwrite: true })).toEqual({ workspaceId: 'ws_1', path: 'out/r.json', overwrite: true });
+    expect(restoreBody(artifact, values)).toEqual({ workspaceId: 'ws_1', path: 'out/r.json', overwrite: false, expectedSha256: sha });
+    expect(restoreBody(artifact, { ...values, overwrite: true })).toMatchObject({ overwrite: true, expectedSha256: sha });
+    expect(artifactRestorable(artifact)).toBe(true);
+    expect(artifactRestorable({ ...artifact, sha256: 'short' })).toBe(false);
+    expect(artifactRestorable({ ...artifact, sha256: '' })).toBe(false);
+    expect(artifactRestorable({ ...artifact, sha256: 'A'.repeat(64) })).toBe(false);
+  });
+
+  it('treats only the existing-destination refusal as resolvable by replacing', () => {
+    expect(isDestinationExists('destination file already exists')).toBe(true);
+    expect(isDestinationExists('artifact hash mismatch')).toBe(false);
+    expect(isDestinationExists('This item changed after you opened it.')).toBe(false);
   });
 });

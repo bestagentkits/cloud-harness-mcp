@@ -15,16 +15,19 @@ const WORKSPACES: Workspace[] = [
   { workspaceId: OTHER, repositoryUrl: 'https://github.com/acme/site.git', status: 'ACTIVE' }
 ];
 
-function Harness({ onSubmit, workspaces = WORKSPACES, artifact = ARTIFACT }: {
+function Harness({ onSubmit, workspaces = WORKSPACES, artifact = ARTIFACT, incomplete = false, error = false, loading = false }: {
   onSubmit: (artifact: Artifact, values: RestoreValues) => Promise<unknown>;
-  workspaces?: Workspace[] | undefined;
+  workspaces?: Workspace[];
   artifact?: Artifact;
+  incomplete?: boolean;
+  error?: boolean;
+  loading?: boolean;
 }) {
   const [open, setOpen] = useState<Artifact | undefined>(artifact);
   return (
     <>
       <button type="button" onClick={() => setOpen(artifact)}>Reopen</button>
-      <RestoreDialog artifact={open} workspaces={workspaces} onOpenChange={(next) => { if (!next) setOpen(undefined); }} onSubmit={onSubmit} />
+      <RestoreDialog artifact={open} workspaces={loading ? undefined : workspaces} workspacesIncomplete={incomplete} workspacesError={error} onOpenChange={(next) => { if (!next) setOpen(undefined); }} onSubmit={onSubmit} />
     </>
   );
 }
@@ -76,6 +79,7 @@ describe('artifact restore dialog', () => {
     expect(conflict).toHaveAttribute('role', 'alert');
     expect(conflict).toHaveTextContent('The restore was refused: destination file already exists');
     expect(conflict).toHaveTextContent('confirm replacing the existing file');
+    expect(conflict).not.toHaveTextContent('reload the artifacts list');
     expect(dialog()).not.toBeNull();
     expect(onSubmit).toHaveBeenCalledTimes(1);
 
@@ -120,5 +124,60 @@ describe('artifact restore dialog', () => {
     render(<Harness onSubmit={vi.fn()} workspaces={[]} />);
     expect(screen.getByText('No active workspace to restore into. Open or resume one first.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Restore to workspace' })).toBeDisabled();
+  });
+
+  it('asks for a reload instead of offering to replace when the snapshot no longer matches', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockRejectedValue(new ConflictError(409, 'artifact hash mismatch', 'conflict'));
+    render(<Harness onSubmit={onSubmit} />);
+    await user.click(screen.getByRole('button', { name: 'Restore to workspace' }));
+    const conflict = screen.getByTestId('restore-conflict');
+    expect(conflict).toHaveTextContent('The restore was refused: artifact hash mismatch');
+    expect(conflict).toHaveTextContent('reload the artifacts list');
+    expect(conflict).not.toHaveTextContent('confirm replacing');
+  });
+
+  it('asks for a reload on a store conflict too', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockRejectedValue(new ConflictError(409, 'This item changed after you opened it.', 'conflict'));
+    render(<Harness onSubmit={onSubmit} />);
+    await user.click(screen.getByRole('button', { name: 'Restore to workspace' }));
+    expect(screen.getByTestId('restore-conflict')).toHaveTextContent('reload the artifacts list');
+  });
+
+  it('clears the replace confirmation when the destination path or workspace changes', async () => {
+    const user = userEvent.setup();
+    render(<Harness onSubmit={vi.fn()} />);
+    const replace = () => screen.getByRole('checkbox', { name: 'Replace an existing file at this path' });
+    await user.click(replace());
+    expect(replace()).toBeChecked();
+    await user.type(screen.getByRole('textbox', { name: 'Destination path' }), '.bak');
+    expect(replace()).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Restore to workspace' })).toBeInTheDocument();
+    await user.click(replace());
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Target workspace' }), OTHER);
+    expect(replace()).not.toBeChecked();
+  });
+
+  it('adopts the source workspace when the list arrives after the dialog opened', () => {
+    const onSubmit = vi.fn();
+    const { rerender } = render(<Harness onSubmit={onSubmit} loading />);
+    expect(screen.getByText('Loading active workspaces…')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restore to workspace' })).toBeDisabled();
+    rerender(<Harness onSubmit={onSubmit} workspaces={WORKSPACES} />);
+    expect(screen.getByRole('combobox', { name: 'Target workspace' })).toHaveValue(SOURCE);
+    expect(screen.getByRole('button', { name: 'Restore to workspace' })).toBeEnabled();
+  });
+
+  it('says so and cannot restore when the workspace list fails to load', () => {
+    render(<Harness onSubmit={vi.fn()} loading error />);
+    expect(screen.getByText('The workspace list could not be loaded. Close the dialog and try again.')).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Target workspace' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Restore to workspace' })).toBeDisabled();
+  });
+
+  it('notes an incomplete workspace list', () => {
+    render(<Harness onSubmit={vi.fn()} incomplete />);
+    expect(screen.getByText(/The list is incomplete/)).toBeInTheDocument();
   });
 });
