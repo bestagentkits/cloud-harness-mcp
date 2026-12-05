@@ -76,6 +76,13 @@ describe('Automation tab', () => {
     }));
   });
 
+  it.each([[true, 'Active'], [false, 'Inactive']])('shows the %s activation state as %s', async (active, label) => {
+    renderTab(async () => ({ data: { exitCode: 0, output: '' } }), undefined, { name: 'format', events: ['manual'], active });
+    await screen.findByRole('button', { name: /^Run hook\s*format at Manual$/ });
+    expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.queryByText(active ? 'Inactive' : 'Active')).not.toBeInTheDocument();
+  });
+
   it('shows no activation badge for a hook whose runner does not report it', async () => {
     renderTab(async () => ({ data: { exitCode: 0, output: '' } }), undefined, { name: 'format', events: ['manual'] });
     const button = await screen.findByRole('button', { name: /^Run hook\s*format at Manual$/ });
