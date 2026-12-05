@@ -372,7 +372,7 @@ descriptions with empty values and revokes its object URL immediately.
 | GET / POST | `/artifacts` | control router | POST **gen0**, strict | — | artifacts page, snapshot dialog, palette | `artifacts` | P4 |
 | GET | `/artifacts/:artifactId` | control router | offset, limit | — | **none** | `artifacts` | P4 (decide) |
 | GET | `/artifacts/:artifactId/download` | control router | — | — | native download link | `artifacts` | P4 |
-| POST | `/artifacts/:artifactId/restore` | control router | path wins | — | **none** | `artifacts` | P4 (decide) |
+| POST | `/artifacts/:artifactId/restore` | control router | path wins; `overwrite` off unless confirmed, `expectedSha256` | — | React restore dialog only (Classic: none) | `artifacts` | re-host (#512) |
 | DELETE | `/artifacts/:artifactId` | control router | **gen**, confirm | — | artifacts page | `artifacts` | P4 |
 | GET / POST | `/knowledge` | control router | POST **gen0** | — | `listKnowledge`, `createKnowledgeItem` | `knowledge` | P3 |
 | GET / PUT / DELETE | `/knowledge/:id` | control router | PUT revision, 409 → D8; DELETE **gen** | PUT yes | `getKnowledgeItem`, `updateKnowledgeItem`, `deleteKnowledgeItem` | `knowledge` | P3 |
@@ -497,9 +497,9 @@ legend as in section 4. In the Override column, **reject** means a conflicting b
 | GET | `/traces`, `/traces/:traceId/spans` | traces router | strict query | — | traces page, agent detail panel | `traces` | P4c (#555) | Unknown query parameters are refused |
 | GET | `/traces/:traceId` | traces router | trace id schema | — | traces page, agent detail panel | `traces` | P4c (#555) | Reads only the path id; the query is ignored |
 | GET | `/traces/:traceId/export` | traces router | strict query | — | native download link | `traces` | P4c (#555) | Sent as an attachment with its own media type, never inline |
-| GET / POST | `/automations/connections` | control router | schema parse | — | automations page | `automations` | P4c (#556) | POST returns the signing secret once (section 8) |
+| GET / POST | `/automations/connections` | control router | schema parse | — | automations page | `automations` | P4c (#556) | POST returns the signing secret once (section 8), or none when a Linear connection supplies Linear's write-only `signingSecret`; the summary's non-secret `secretSource` says which. Classic has no field for either (frozen), the React port adds them |
 | PATCH / DELETE | `/automations/connections/:id` | control router | **gen**; DELETE confirm | **reject** | automations page | `automations` | P4c (#556) | |
-| POST | `/automations/connections/:id/rotate-secret` | control router | **gen**; confirm | **reject** | automations page | `automations` | P4c (#556) | Returns the new signing secret once |
+| POST | `/automations/connections/:id/rotate-secret` | control router | **gen**; confirm | **reject** | automations page | `automations` | P4c (#556) | Returns the new signing secret once, or none for a supplied Linear `signingSecret` (write-only; React port adds the field) |
 | GET / POST | `/automations/rules` | control router | schema parse | — | automations page | `automations` | P4c (#556) | |
 | PATCH / DELETE | `/automations/rules/:id` | control router | **gen**; DELETE confirm | **reject** | automations page | `automations` | P4c (#556) | |
 | POST | `/automations/rules/:id/preview` | control router | schema parse | **reject** | rule preview dialog | `automations` | P4c (#556) | Dry run, no side effect |
@@ -891,7 +891,7 @@ Section 4.13 decisions for P4b routes:
 | `GET /toolkits`, `POST /toolkits/preview` | re-host | Toolkit step and the review check of the wizard |
 | `POST /workspaces/:id/hooks/{activate,deactivate}` | drop | Hook state comes from the repository manifest; the tab shows it read-only, as legacy did |
 | `GET /artifacts/:artifactId` | drop | The list row carries every field the page shows; download is the native link |
-| `POST /artifacts/:artifactId/restore` | defer (#512) | Restoring writes into a workspace and needs a target-path design |
+| `POST /artifacts/:artifactId/restore` | re-host (#512) | `features/artifacts/restore-dialog.tsx`: an active owner workspace (every `GET /workspaces` page, following the cursor) and a path relative to its root, starting at the logical name. `overwrite` is false until the operator confirms replacing, and changing the workspace or path clears the confirmation; the listed `expectedSha256` pins the bytes (no valid digest: Restore disabled); a 409 keeps the dialog open, offering to replace only for an existing file and asking for a reload otherwise (persistent refusal: the snapshot cannot be restored). A success or a 409 refetches the artifact list and the target workspace's file and Git reads; a failed background refetch of the workspace list keeps the cached targets usable, and repeated workspaces across pages are dropped. The route takes no idempotency key: repeating the same restore writes the same bytes. Tests: `restore-dialog.test.tsx`, `artifacts-model.test.ts`, `artifacts-query.test.ts`, `e2e/complex-pages.spec.ts`, `e2e/complex-write-security.spec.ts` |
 
 ### 12.4 P5b status
 
@@ -923,7 +923,7 @@ for all of them.
 | --- | --- | --- | --- |
 | Inbox and notification preferences | route `/dashboard/inbox`, section 4.14 inbox rows, T17 | open | [#554](https://github.com/bestagentkits/cloud-harness-mcp/issues/554) |
 | Traces | route `/dashboard/traces[/:trc_id]`, the agent detail Traces panel, section 4.14 trace rows, T16 | open | [#555](https://github.com/bestagentkits/cloud-harness-mcp/issues/555) |
-| Automations | route `/dashboard/automations[/…]`, section 4.14 automation rows, section 8 signing secret row | open | [#556](https://github.com/bestagentkits/cloud-harness-mcp/issues/556) |
+| Automations | route `/dashboard/automations[/…]`, section 4.14 automation rows, section 8 signing secret row; the write-only Linear `signingSecret` field on connection create and rotate (BFF and runner accept it; no Dashboard offers it yet) | open | [#556](https://github.com/bestagentkits/cloud-harness-mcp/issues/556) |
 | Agent policies | routes `/dashboard/settings/agent-policies`, `/dashboard/projects/:prj_id/agent-policies`, section 4.14 policy rows | done: `apps/dashboard/src/features/agent-policies/`; `e2e/agent-policies.spec.ts` (`expectedVersion` on save, remove and rollback; 409 keeps the draft; `weakeningDigest` confirmation and the 428 re-prompt; validate and simulate before save; history paging and diff; axe), `e2e/complex-write-security.spec.ts` (CSRF and Origin) | [#558](https://github.com/bestagentkits/cloud-harness-mcp/issues/558) |
 | Repository scope | cockpit `?repository=` on Files, Git and Terminal, the Summary repository explorer, finalize `repositoryId`, section 4.14 repository rows; `repository-scope.test.ts`, `e2e/workspace-multi-repository.spec.ts` | done | [#559](https://github.com/bestagentkits/cloud-harness-mcp/issues/559) |
 | Skill run privilege grant | cockpit Automation, section 4.14 skill run row | open | [#565](https://github.com/bestagentkits/cloud-harness-mcp/issues/565) |
@@ -974,7 +974,9 @@ parity:
 | Neither shell lets the open-workspace wizard request a lifetime (`workspace_open` accepts one up to the ceiling) | add to React only; not a cutover blocker | [#704](https://github.com/bestagentkits/cloud-harness-mcp/issues/704) |
 | React profile id `pattern` has an unescaped `-`, ignored under the `v` flag (the JavaScript check still refuses bad ids) | fix | [#705](https://github.com/bestagentkits/cloud-harness-mcp/issues/705) |
 | No Playwright case for partial or binary file reads | add | [#706](https://github.com/bestagentkits/cloud-harness-mcp/issues/706) |
-| Agent runtime settings (#681), event subscriptions and decision-plane status (#494), artifact restore (#512) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
+| Agent runtime settings (#681), event subscriptions and decision-plane status (#494) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
+| Artifact restore (#512) | not a Classic gap (Classic has no UI); added to React only | `features/artifacts/restore-dialog.tsx` |
+| Agent spawn (#393) | not a Classic gap (Classic has no UI); added to React only | `features/agents/run-agent-dialog.tsx` |
 
 Server-produced Dashboard links (`SERVER_DEEP_LINKS` in
 `classic-parity.test.ts`): runner notifications link to agents, approvals,

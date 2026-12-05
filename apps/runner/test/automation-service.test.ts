@@ -296,6 +296,7 @@ describe('AutomationService ingest', () => {
     const context = setup();
     const created = createConnection(context);
     expect(created.secret).toMatch(/^whsec_/u);
+    expect(created.connection).toMatchObject({ secretSource: 'generated' });
     expect(created.connection.webhookPath).toBe(`/integrations/webhooks/github/${created.connection.id}`);
     const listed = JSON.stringify(context.service.execute({ version: 1, principal: context.owner, operation: 'connections_list', input: {} }));
     expect(listed).not.toContain(created.secret);
