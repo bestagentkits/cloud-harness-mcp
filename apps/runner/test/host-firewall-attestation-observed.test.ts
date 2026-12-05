@@ -73,3 +73,13 @@ describe('HostFirewallAttestor observed flag', () => {
     expect(result.observed).not.toBe(false);
   });
 });
+
+describe('HostFirewallAttestor thrown checks', () => {
+  it('keeps an exception from checking a network that was read an observed failure', async () => {
+    // A malformed IPAM block makes the network check throw on data Docker did return.
+    docker.inspectNetwork.mockResolvedValue({ ...network, IPAM: { Config: 'not-a-list' } });
+    const result = await new HostFirewallAttestor().verify();
+    expect(result.ok).toBe(false);
+    expect(result.observed).not.toBe(false);
+  });
+});

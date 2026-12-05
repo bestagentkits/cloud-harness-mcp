@@ -1166,7 +1166,7 @@ export class WorkspaceService {
       if (hostConfig?.NetworkMode !== expectedNetwork) {
         await removeContainer(record.containerName).catch(() => undefined);
         if (record.networkProfile === 'dependency-access') {
-          const readiness = await this.networkProfileManager.checkAttestation().catch(() => ({ ok: false, reason: 'attestation probe failed' }));
+          const readiness = await this.confirmedFirewallAttestation(Date.now());
           if (!readiness.ok) {
             this.store.update(record.id, { containerName: null, status: 'NETWORK_QUARANTINED', error: `dependency-access network unavailable: ${readiness.reason}` });
             return;
@@ -1176,7 +1176,7 @@ export class WorkspaceService {
         return;
       }
       if (record.networkProfile === 'dependency-access') {
-        const readiness = await this.networkProfileManager.checkAttestation().catch(() => ({ ok: false, reason: 'attestation probe failed' }));
+        const readiness = await this.confirmedFirewallAttestation(Date.now());
         if (!readiness.ok) {
           await removeContainer(record.containerName).catch(() => undefined);
           this.store.update(record.id, { containerName: null, status: 'NETWORK_QUARANTINED', error: `dependency-access network unavailable: ${readiness.reason}` });
@@ -7308,13 +7308,13 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
   }
 
   /**
-   * The reaper's firewall verdict. An observed violation is returned at once, so real drift is fenced on
+   * The firewall verdict the reaper and startup reconciliation quarantine on. An observed violation is returned at once, so real drift is fenced on
    * the first probe. A result that could not observe the host (probe timeout, Docker unavailable) is
    * re-attested once, immediately and through the same serialized attestation queue, and only a second
    * failure fences; its reason then names both attempts. One transient Docker failure therefore never
    * quarantines healthy workspaces, while a persistent one still fails closed within one extra probe.
    */
-  private async confirmedReaperAttestation(now: number): Promise<{ ok: boolean; reason?: string }> {
+  private async confirmedFirewallAttestation(now: number): Promise<{ ok: boolean; reason?: string }> {
     const attest = async (): Promise<FirewallAttestationResult> =>
       await this.networkProfileManager.checkAttestation().catch((err: unknown) => ({
         ok: false,
@@ -7339,7 +7339,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     await this.sweepDocker(now);
     const hasDependencyWorkspaces = this.store.active().some((r) => r.status === 'ACTIVE' && r.networkProfile === 'dependency-access');
     if (hasDependencyWorkspaces) {
-      const attestation = await this.confirmedReaperAttestation(now);
+      const attestation = await this.confirmedFirewallAttestation(now);
       if (!attestation.ok) {
         for (const record of this.store.active()) {
           if (record.status === 'ACTIVE' && record.networkProfile === 'dependency-access') {

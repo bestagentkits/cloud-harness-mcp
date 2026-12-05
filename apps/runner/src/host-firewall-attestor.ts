@@ -344,17 +344,24 @@ export class HostFirewallAttestor {
   }
 
   private async probeFirewall(): Promise<{ ok: true; rules: string } | { ok: false; reason: string; observed: false }> {
-    const result = await runDocker([
-      'run', '--rm', '--pull', 'never', '--network', 'host',
-      '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
-      '--security-opt', 'no-new-privileges',
-      '--user', '0:0',
-      this.networkGuardImage
-    ], { timeoutMs: 15_000 });
+    let result: Awaited<ReturnType<typeof runDocker>>;
+    try {
+      result = await runDocker([
+        'run', '--rm', '--pull', 'never', '--network', 'host',
+        '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
+        '--security-opt', 'no-new-privileges',
+        '--user', '0:0',
+        this.networkGuardImage
+      ], { timeoutMs: 15_000 });
+    } catch (err) {
+      // A Docker timeout or spawn failure: the ruleset was never read.
+      return { ok: false, reason: `host firewall probe failed: ${err instanceof Error ? err.message : String(err)}`, observed: false };
+    }
     if (result.exitCode !== 0) {
       return { ok: false, reason: `host firewall probe failed (exit code ${result.exitCode}): ${result.stderr || result.stdout}`, observed: false };
     }
-    // A probe that exits 0 with no output read nothing: the ruleset was not seen, not seen empty.
+    // Empty output on exit 0 is ambiguous: a probe that printed nothing, or a ruleset that really was
+    // flushed. It is treated as unobserved, so the reaper confirms it once and still fences if it repeats.
     if (result.stdout.trim() === '') return { ok: false, reason: 'host firewall probe returned no output', observed: false };
     return { ok: true, rules: result.stdout };
   }
@@ -373,15 +380,21 @@ export class HostFirewallAttestor {
       lines.push(`-D ${chain} ${rule}`, `-I ${chain} 1 ${rule}`);
     }
     lines.push('COMMIT', '');
-    const result = await runDocker([
-      'run', '--rm', '-i', '--pull', 'never', '--network', 'host',
-      '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
-      '--security-opt', 'no-new-privileges',
-      '--user', '0:0',
-      '--entrypoint', '/sbin/iptables-restore',
-      this.networkGuardImage,
-      '-w', '10', '--noflush'
-    ], { stdin: lines.join('\n'), timeoutMs: 15_000 });
+    let result: Awaited<ReturnType<typeof runDocker>>;
+    try {
+      result = await runDocker([
+        'run', '--rm', '-i', '--pull', 'never', '--network', 'host',
+        '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
+        '--security-opt', 'no-new-privileges',
+        '--user', '0:0',
+        '--entrypoint', '/sbin/iptables-restore',
+        this.networkGuardImage,
+        '-w', '10', '--noflush'
+      ], { stdin: lines.join('\n'), timeoutMs: 15_000 });
+    } catch (err) {
+      // The drift was already observed; only the repair could not run, so this stays an observed failure.
+      return { ok: false, reason: `host firewall ordering repair failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
     if (result.exitCode !== 0) {
       return { ok: false, reason: `host firewall ordering repair failed (exit code ${result.exitCode}): ${result.stderr || result.stdout}` };
     }
@@ -414,14 +427,21 @@ export class HostFirewallAttestor {
       const reparsed = this.parseFirewallRules(reprobe.rules);
       return reparsed.ok ? { ok: true, repaired: repairs } : { ok: false, reason: `${reparsed.reason} (after ordering repair)` };
     } catch (err) {
-      // A Docker timeout or spawn failure: the ruleset was never read.
-      return { ok: false, reason: `host firewall attestation error: ${err instanceof Error ? err.message : String(err)}`, observed: false };
+      // Docker failures are caught where Docker is called; anything thrown here came from checking data
+      // that was read, so it counts as observed and fails closed.
+      return { ok: false, reason: `host firewall attestation error: ${err instanceof Error ? err.message : String(err)}` };
     }
   }
 
   public async verify(): Promise<FirewallAttestationResult> {
     try {
-      const netInspect = await inspectNetwork(this.networkName);
+      let netInspect: Record<string, unknown> | undefined;
+      try {
+        netInspect = await inspectNetwork(this.networkName);
+      } catch (err) {
+        // Docker could not answer; an absent network returns undefined instead and stays observed.
+        return { ok: false, reason: `dependency network inspect failed: ${err instanceof Error ? err.message : String(err)}`, observed: false };
+      }
       const netResult = this.verifyDockerNetwork(netInspect);
       if (!netResult.ok) {
         return { ok: false, ...(netResult.reason ? { reason: netResult.reason } : {}) };
@@ -438,8 +458,8 @@ export class HostFirewallAttestor {
       }
       return { ok: true };
     } catch (err) {
-      // inspectNetwork throws when Docker could not answer; an absent network returns undefined instead.
-      return { ok: false, reason: `firewall attestation error: ${err instanceof Error ? err.message : String(err)}`, observed: false };
+      // Docker failures are caught where Docker is called, so this is a check of data that was read.
+      return { ok: false, reason: `firewall attestation error: ${err instanceof Error ? err.message : String(err)}` };
     }
   }
 }

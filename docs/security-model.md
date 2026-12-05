@@ -825,8 +825,9 @@ each attestation. On any other observed drift it
 fences the workspace to
 `NETWORK_QUARANTINED`, stops the executor, and retains its data for recovery
 after policy reconciliation. An attestation that could not observe the host at
-all (the probe container timed out or exited non-zero, or Docker could not
-inspect the network) is not drift: the reaper re-attests once, immediately and
+all (the probe container timed out, exited non-zero or printed nothing, or
+Docker could not inspect the network) is not drift: the reaper and startup
+reconciliation re-attest once, immediately and
 through the same serialized attestation queue, and fences only if that second
 attempt also fails, recording both reasons. A violation the probe did observe is
 fenced on the first attestation, so the confirmation never delays quarantine of
