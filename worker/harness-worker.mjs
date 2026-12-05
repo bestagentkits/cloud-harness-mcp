@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
-import { chmod, cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmod, copyFile, cp, link, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -54,6 +54,19 @@ async function safePath(input, allowMissing = false) {
   }
   return candidate;
 }
+const LINK_UNSUPPORTED = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'];
+
+// Creates target as a second name for source, failing with EEXIST when target exists.
+// link() does not follow a symlink source, so a symlink is placed as itself.
+async function placeEntryExclusively(source, target) {
+  try { await link(source, target); }
+  catch (err) {
+    if (!LINK_UNSUPPORTED.includes(err?.code)) throw err;
+    if ((await lstat(source)).isSymbolicLink()) await symlink(await readlink(source), target);
+    else await copyFile(source, target, fsConstants.COPYFILE_EXCL);
+  }
+}
+
 async function safeBatchFilePath(input, allowMissingParent = false) {
   const normalized = input.replaceAll('\\', '/');
   if (normalized.startsWith('/') || normalized.split('/').includes('..') || /^[A-Za-z]:/.test(normalized) || normalized.includes('\0')) throw new Error('path escapes workspace');
@@ -1234,7 +1247,22 @@ const handlers = {
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
     }
-    await rename(source, destination);
+    if (input.overwrite || (await lstat(source)).isDirectory()) {
+      // rename() refuses a non-empty directory or a file in the way of a directory.
+      await rename(source, destination);
+    } else {
+      // rename() would replace a file created after the check above; place exclusively instead.
+      try { await placeEntryExclusively(source, destination); }
+      catch (error) {
+        if (error?.code === 'EEXIST') return fail('CONFLICT', 'destination already exists');
+        throw error;
+      }
+      try { await rm(source, { force: false }); }
+      catch (error) {
+        await rm(destination, { force: true });
+        throw error;
+      }
+    }
     return ok('Path moved', { source: input.source, destination: input.destination });
   },
   async files_mkdir(input) {

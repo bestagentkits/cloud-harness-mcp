@@ -1,0 +1,158 @@
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type * as FsPromises from 'node:fs/promises';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// A concurrent writer is simulated by creating the destination right after the worker's
+// existence check finds it missing, which is before the move places the source.
+const race = vi.hoisted(() => ({
+  destination: undefined as string | undefined,
+  content: '',
+  linkError: undefined as string | undefined,
+  rmError: undefined as { path: string; code: string } | undefined
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof FsPromises>();
+  return {
+    ...actual,
+    lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      try {
+        return await actual.lstat(...args);
+      } catch (error) {
+        if (race.destination && String(args[0]) === race.destination) {
+          await actual.writeFile(race.destination, race.content);
+          race.destination = undefined;
+        }
+        throw error;
+      }
+    },
+    link: async (...args: Parameters<typeof actual.link>) => {
+      if (race.linkError) throw Object.assign(new Error(`${race.linkError}: link refused`), { code: race.linkError });
+      return actual.link(...args);
+    },
+    rm: async (...args: Parameters<typeof actual.rm>) => {
+      if (race.rmError && String(args[0]) === race.rmError.path) {
+        throw Object.assign(new Error(`${race.rmError.code}: remove refused`), { code: race.rmError.code });
+      }
+      return actual.rm(...args);
+    }
+  };
+});
+
+const { executeWorkerRequest } = await import('../../../worker/harness-worker.mjs');
+
+const temporaryDirectories: string[] = [];
+
+afterEach(() => {
+  delete process.env.CH_WORKSPACE_ROOT;
+  race.destination = undefined;
+  race.linkError = undefined;
+  race.rmError = undefined;
+  for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+function workspace() {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'cloud-harness-files-move-')));
+  temporaryDirectories.push(directory);
+  process.env.CH_WORKSPACE_ROOT = directory;
+  return directory;
+}
+
+function move(source: string, destination: string, overwrite = false) {
+  return executeWorkerRequest('files_move', { source, destination, overwrite });
+}
+
+describe('files_move placement', () => {
+  it('moves a file to a new path', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual(['b.txt']);
+    expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('refuses an existing destination without overwrite and leaves both files unchanged', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    writeFileSync(join(directory, 'b.txt'), 'operator edit');
+    expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: false, error: { code: 'CONFLICT', message: 'destination already exists' } });
+    expect(readFileSync(join(directory, 'a.txt'), 'utf8')).toBe('source bytes');
+    expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('operator edit');
+  });
+
+  it('never replaces a file created after the existence check when overwrite is off', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    race.destination = join(directory, 'b.txt');
+    race.content = 'written by a running agent';
+    expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: false, error: { code: 'CONFLICT', message: 'destination already exists' } });
+    expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('written by a running agent');
+    expect(readFileSync(join(directory, 'a.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('moves a symlink as itself, including a dangling one', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'target.txt'), 'target');
+    symlinkSync('target.txt', join(directory, 'live'));
+    symlinkSync('missing.txt', join(directory, 'dangling'));
+    expect(await move('live', 'live-moved')).toMatchObject({ ok: true });
+    expect(await move('dangling', 'dangling-moved')).toMatchObject({ ok: true });
+    expect(lstatSync(join(directory, 'live-moved')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(directory, 'live-moved'))).toBe('target.txt');
+    expect(readlinkSync(join(directory, 'dangling-moved'))).toBe('missing.txt');
+    expect(readdirSync(directory).sort()).toEqual(['dangling-moved', 'live-moved', 'target.txt']);
+  });
+
+  it('falls back to an exclusive copy where hard links are unsupported', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    symlinkSync('a.txt', join(directory, 'link'));
+    race.linkError = 'EPERM';
+    expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: true });
+    expect(await move('link', 'link-moved')).toMatchObject({ ok: true });
+    expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('source bytes');
+    expect(readlinkSync(join(directory, 'link-moved'))).toBe('a.txt');
+    expect(readdirSync(directory).sort()).toEqual(['b.txt', 'link-moved']);
+  });
+
+  it('keeps the fallback exclusive against a file created after the check', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    race.linkError = 'ENOTSUP';
+    race.destination = join(directory, 'b.txt');
+    race.content = 'written by a running agent';
+    expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+    expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('written by a running agent');
+    expect(readFileSync(join(directory, 'a.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('removes the new name and keeps the source when the source cannot be removed', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    race.rmError = { path: join(directory, 'a.txt'), code: 'EBUSY' };
+    expect(await move('a.txt', 'b.txt')).toMatchObject({ ok: false });
+    expect(readdirSync(directory)).toEqual(['a.txt']);
+  });
+
+  it('replaces an existing file with overwrite', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'a.txt'), 'source bytes');
+    writeFileSync(join(directory, 'b.txt'), 'old');
+    expect(await move('a.txt', 'b.txt', true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual(['b.txt']);
+    expect(readFileSync(join(directory, 'b.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('moves a directory and refuses to replace one', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'src'));
+    writeFileSync(join(directory, 'src', 'file.txt'), 'inside');
+    mkdirSync(join(directory, 'taken'));
+    expect(await move('src', 'dst')).toMatchObject({ ok: true });
+    expect(readFileSync(join(directory, 'dst', 'file.txt'), 'utf8')).toBe('inside');
+    expect(await move('dst', 'taken', true)).toMatchObject({ ok: false, error: { code: 'CONFLICT', message: 'overwrite does not replace directories' } });
+    expect(readdirSync(directory).sort()).toEqual(['dst', 'taken']);
+  });
+});
