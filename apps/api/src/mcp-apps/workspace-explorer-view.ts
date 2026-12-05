@@ -199,42 +199,72 @@ export function sortEntries(entries: unknown): ExplorerEntry[] {
 /**
  * Reads one path of a `git status --short` line starting at `start`. Git C-quotes a path that holds
  * a quote, backslash, control character, or (with the default `core.quotePath`) a non-ASCII byte:
- * the quotes are removed, escapes decoded, and octal byte escapes decoded as UTF-8.
+ * the quotes are removed, escapes decoded, and octal byte escapes decoded as UTF-8. Bytes that are
+ * not valid UTF-8 become U+FFFD, one per byte, like a non-fatal TextDecoder, and `valid` turns
+ * false: such a path cannot be named back to a tool, so the view does not offer to open it.
  */
-export function readGitPath(line: string, start: number): { path: string; end: number } {
-  if (line[start] !== '"') return { path: line.slice(start), end: line.length };
+export function readGitPath(line: string, start: number): { path: string; end: number; valid: boolean } {
+  if (line[start] !== '"') return { path: line.slice(start), end: line.length, valid: true };
   const simple: Record<string, string> = { a: '\u0007', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\' };
-  let encoded = '';
+  let path = '';
+  let valid = true;
+  let bytes: number[] = [];
+  const flush = () => {
+    let at = 0;
+    while (at < bytes.length) {
+      const lead = bytes[at] ?? 0xff;
+      const size = lead < 0x80 ? 1 : lead >= 0xc2 && lead <= 0xdf ? 2 : lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+      let decoded = '';
+      if (size > 0 && at + size <= bytes.length) {
+        try {
+          decoded = decodeURIComponent(bytes.slice(at, at + size).map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join(''));
+        } catch {
+          decoded = '';
+        }
+      }
+      if (decoded) {
+        path += decoded;
+        at += size;
+      } else {
+        path += '�';
+        valid = false;
+        at += 1;
+      }
+    }
+    bytes = [];
+  };
   let index = start + 1;
   while (index < line.length && line[index] !== '"') {
     // Whole code points, so a raw non-ASCII path (core.quotePath off) never splits a surrogate pair.
     const char = String.fromCodePoint(line.codePointAt(index) ?? 0);
     if (char === '\\' && index + 1 < line.length) {
-      const next = line[index + 1] ?? '';
       const octal = /^[0-7]{3}$/.test(line.slice(index + 1, index + 4)) ? line.slice(index + 1, index + 4) : '';
       if (octal) {
-        encoded += `%${parseInt(octal, 8).toString(16).padStart(2, '0')}`;
+        bytes.push(Math.min(0xff, parseInt(octal, 8)));
         index += 4;
         continue;
       }
-      encoded += encodeURIComponent(simple[next] ?? next);
+      flush();
+      const next = line[index + 1] ?? '';
+      path += simple[next] ?? next;
       index += 2;
       continue;
     }
-    // A lone surrogate cannot be encoded; it becomes the replacement character.
-    encoded += char.length === 1 && /[\uD800-\uDFFF]/.test(char) ? '%EF%BF%BD' : encodeURIComponent(char);
+    flush();
+    if (char.length === 1 && /[\uD800-\uDFFF]/.test(char)) {
+      path += '�';
+      valid = false;
+    } else {
+      path += char;
+    }
     index += char.length;
   }
-  let path: string;
-  try {
-    path = decodeURIComponent(encoded);
-  } catch {
-    path = line.slice(start + 1, index);
-  }
-  return { path, end: Math.min(line.length, index + 1) };
+  flush();
+  return { path, end: Math.min(line.length, index + 1), valid };
 }
 
-export type GitStatusEntry = { code: string; path: string; untracked: boolean };
+/** `openable` is false when the path could not be decoded exactly, so no tool can be pointed at it. */
+export type GitStatusEntry = { code: string; path: string; untracked: boolean; openable: boolean };
 
 /** Parses `git status --short --branch` output into a branch line and bounded change entries. */
 export function parseGitStatus(output: unknown, maxEntries: number): { branch: string; entries: GitStatusEntry[]; omitted: number } {
@@ -256,16 +286,16 @@ export function parseGitStatus(output: unknown, maxEntries: number): { branch: s
     const code = line.slice(0, 2);
     // A rename or copy reads `old -> new`; the diff is requested for the new path.
     const renamed = /[RC]/.test(code);
-    let path: string;
+    let read: { path: string; valid: boolean };
     if (line[3] === '"') {
       const first = readGitPath(line, 3);
-      path = renamed && line.slice(first.end, first.end + 4) === ' -> ' ? readGitPath(line, first.end + 4).path : first.path;
+      read = renamed && line.slice(first.end, first.end + 4) === ' -> ' ? readGitPath(line, first.end + 4) : first;
     } else {
       const rest = line.slice(3);
       const arrow = renamed ? rest.indexOf(' -> ') : -1;
-      path = arrow >= 0 ? readGitPath(rest, arrow + 4).path : rest;
+      read = arrow >= 0 ? readGitPath(rest, arrow + 4) : { path: rest, valid: true };
     }
-    if (path) entries.push({ code, path, untracked: code === '??' });
+    if (read.path) entries.push({ code, path: read.path, untracked: code === '??', openable: read.valid });
   }
   return { branch, entries, omitted };
 }
@@ -459,7 +489,7 @@ export function renderHeader(state: ExplorerState, actions: ExplorerActions): Vi
       ws.status ? h('span', { class: `badge ${statusTone(ws.status)}` }, [ws.status]) : null,
       ws.ref ? h('span', null, [`ref ${ws.ref}`]) : null,
       ws.expiresAt ? h('span', null, [`lease until ${ws.expiresAt}`]) : null,
-      settled ? renderButton(refresh.loading ? 'Refreshing…' : 'Refresh status', actions.refreshStatus, 'workspace:refresh') : null
+      settled ? renderButton(refresh.loading ? 'Refreshing…' : 'Refresh status', actions.refreshStatus, 'workspace:refresh', refresh.loading ? { disabled: '' } : undefined) : null
     ]) : null,
     ws.repositoryUrl ? h('p', { class: 'meta' }, [ws.repositoryUrl]) : null,
     ...ws.warnings.map((warning) => h('p', { class: 'warning', role: 'note' }, [warning])),
@@ -552,7 +582,11 @@ export function renderGit(state: ExplorerState, config: ViewConfig, actions: Exp
     state.repositoryId && state.repositories.length > 1 ? h('p', { class: 'meta' }, [h('strong', null, ['Repository ']), repositoryLabel(state)]) : null,
     status.branch ? h('p', { class: 'meta' }, [h('strong', null, ['Branch ']), status.branch]) : null,
     git.loaded && status.entries.length === 0 && !git.error ? h('p', { class: 'muted' }, ['Working tree clean.']) : null,
-    status.entries.length > 0 ? h('ul', { class: 'changes', 'aria-label': 'Changed paths' }, status.entries.map((entry) => h('li', null, entry.untracked ? [
+    status.entries.length > 0 ? h('ul', { class: 'changes', 'aria-label': 'Changed paths' }, status.entries.map((entry) => h('li', null, !entry.openable ? [
+      h('code', { class: 'status-code' }, [entry.code]),
+      h('span', { class: 'muted' }, [entry.path]),
+      h('small', { class: 'tone-bad' }, ['name is not valid UTF-8; ask the agent'])
+    ] : entry.untracked ? [
       h('span', { class: 'badge tone-muted' }, ['untracked']),
       // Git has no diff for an untracked path, so it opens in the file preview instead.
       renderButton(entry.path, () => actions.previewChange(entry.path), `change:${entry.path}`, { class: 'entry', 'aria-label': `Preview untracked ${entry.path}` })
@@ -625,7 +659,7 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
   const allowed = new Set(config.allowedTools);
   const state = initialExplorerState(config.views[0] ?? 'files');
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: number }>();
-  const generation = { files: 0, preview: 0, git: 0, tasks: 0, task: 0 };
+  const generation = { files: 0, preview: 0, git: 0, tasks: 0, task: 0, status: 0 };
   // Reads that act on one checkout in a multi-repository workspace (ADR 0009); tasks are workspace-wide.
   const repositoryTools = new Set(['files_list', 'files_read', 'git_status', 'git_diff']);
   let nextId = 1;
@@ -688,6 +722,29 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
     generation.git += 1;
     generation.tasks += 1;
     generation.task += 1;
+    generation.status += 1;
+  };
+
+  /** The listed repository a selector (id or alias) names, as its stable id; an unlisted selector stays as given. */
+  const canonicalRepository = (selector: string): string => {
+    const match = state.repositories.find((repository) => repository.id === selector || repository.alias === selector);
+    return match ? match.id : selector;
+  };
+
+  /** Drops everything the Files and Git tabs hold for the previous repository, including reads still in flight. */
+  const resetRepositoryViews = () => {
+    generation.files += 1;
+    generation.preview += 1;
+    generation.git += 1;
+    const fresh = initialExplorerState(state.view);
+    state.files = fresh.files;
+    state.preview = null;
+    state.git = { ...fresh.git, staged: state.git.staged };
+  };
+
+  const primaryRepository = (): string => {
+    if (state.repositories.length < 2) return '';
+    return (state.repositories.find((repository) => repository.primary) ?? state.repositories[0])?.id ?? '';
   };
 
   /** Returns true when the failure ended the whole session (expired or revoked), which the view then shows. */
@@ -869,12 +926,12 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
   };
 
   const refreshStatus = async () => {
-    if (!state.workspaceId) return;
-    const workspaceId = state.workspaceId;
+    if (!state.workspaceId || state.statusRefresh.loading) return;
+    const token = ++generation.status;
     state.statusRefresh = { loading: true, error: null };
     render();
     const result = await callTool('workspace_status', {});
-    if (state.workspaceId !== workspaceId) return;
+    if (token !== generation.status) return;
     if (!result.ok) {
       state.statusRefresh = { loading: false, error: null };
       if (classifyFailure(result.error.code) === 'missing') {
@@ -892,12 +949,15 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
     state.statusRefresh = { loading: false, error: null };
     state.phase = workspacePhase(record.status);
     state.failure = null;
-    if (state.phase === 'ready' && !state.repositoryId && state.repositories.length > 1) {
-      state.repositoryId = (state.repositories.find((repository) => repository.primary) ?? state.repositories[0])?.id ?? '';
-    }
+    // A selected repository that is no longer listed (removed meanwhile) falls back to the primary one.
+    const selected = canonicalRepository(state.repositoryId);
+    const next = state.repositories.some((repository) => repository.id === selected) ? selected : primaryRepository();
+    const moved = next !== state.repositoryId;
+    if (moved) resetRepositoryViews();
+    state.repositoryId = next;
     render();
     // A workspace that became active again (for example after workspace_recover) reloads its open tab.
-    if (!wasReady) loadView(state.view);
+    if (!wasReady || moved) loadView(state.view);
   };
 
   const actions: ExplorerActions = {
@@ -910,21 +970,16 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
     },
     selectRepository: (id) => {
       if (id === state.repositoryId || !state.repositories.some((repository) => repository.id === id)) return;
-      generation.files += 1;
-      generation.preview += 1;
-      generation.git += 1;
-      const fresh = initialExplorerState(state.view);
+      resetRepositoryViews();
       state.repositoryId = id;
-      state.files = fresh.files;
-      state.preview = null;
-      state.git = { ...fresh.git, staged: state.git.staged };
       render();
       loadView(state.view);
     },
     refreshStatus: () => void refreshStatus(),
     previewChange: (path) => {
       state.view = 'files';
-      // An untracked directory is listed with a trailing slash; it opens as a directory.
+      // The worker lists untracked files individually (--untracked-files=all), so a trailing slash only
+      // appears for an embedded untracked repository (`?? sub/`); it opens as a directory.
       if (path.endsWith('/')) {
         void loadEntries(path.replace(/\/+$/, '') || '.', false);
         return;
@@ -978,19 +1033,23 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
     const view = typeof data.view === 'string' && config.views.includes(data.view) ? data.view : state.view;
     const selector = typeof data.repositoryId === 'string' && /^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$/.test(data.repositoryId) ? data.repositoryId : '';
     const sameWorkspace = state.workspaceId === data.workspaceId;
-    if (state.workspaceId && (!sameWorkspace || (selector && selector !== state.repositoryId))) {
-      // Another workspace (or repository): nothing loaded for the previous one may be shown or land later.
+    if (state.workspaceId && !sameWorkspace) {
+      // Another workspace: nothing loaded for the previous one may be shown or land later.
       bumpGenerations();
       Object.assign(state, initialExplorerState(view));
     }
+    const previous = state.repositoryId;
     state.workspaceId = data.workspaceId;
     applyWorkspaceRecord(workspace);
     state.view = view;
-    // The primary repository is the default; a requested repository is kept even when it is not listed,
-    // so the runner's own refusal is what the Files and Git panels show.
-    const primary = state.repositories.find((repository) => repository.primary) ?? state.repositories[0];
-    const kept = sameWorkspace && state.repositories.some((repository) => repository.id === state.repositoryId) ? state.repositoryId : '';
-    state.repositoryId = selector || kept || (state.repositories.length > 1 && primary ? primary.id : '');
+    // Selectors are compared as stable ids, so an alias and its id name the same checkout. A requested
+    // repository wins, then the current listed selection, then the primary one. A requested repository
+    // that is not listed is kept as given, so the runner's own refusal is what the Files and Git panels show.
+    const current = canonicalRepository(previous);
+    const kept = sameWorkspace && state.repositories.some((repository) => repository.id === current) ? current : '';
+    const next = (selector ? canonicalRepository(selector) : '') || kept || primaryRepository();
+    if (sameWorkspace && next !== previous) resetRepositoryViews();
+    state.repositoryId = next;
     state.phase = workspacePhase(workspace.status);
     state.failure = null;
     render();

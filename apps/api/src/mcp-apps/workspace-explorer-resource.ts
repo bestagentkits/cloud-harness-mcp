@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { ReadResourceResult, Resource } from '@modelcontextprotocol/server';
 import {
   MCP_APP_MIME_TYPE,
@@ -16,7 +15,9 @@ export const MCP_APPS_PROTOCOL_VERSION = '2026-01-26';
 /**
  * The view loads nothing from the network: every asset is inline and every read goes through the
  * host bridge. Empty allowlists keep the host's restrictive default CSP (no `connect-src`, no
- * remote scripts, styles, images, or frames).
+ * remote scripts, styles, images, or frames). This host-enforced policy is the view's CSP boundary.
+ * The document deliberately sets no CSP of its own: hosts inject their own bridge scripts into the
+ * view document, which a hash-pinned `script-src` would block.
  */
 const RESOURCE_UI_META = {
   ui: {
@@ -93,18 +94,10 @@ export function workspaceExplorerConfig(): ViewConfig {
 export function workspaceExplorerScript(config: ViewConfig = workspaceExplorerConfig()): string {
   const functions = VIEW_FUNCTIONS.map((fn) => fn.toString()).join('\n');
   const script = `"use strict";\n${functions}\nstartWorkspaceExplorer(window, ${scriptJson(config)});\n`;
-  // The script is inlined into a <script> element, where any `</` could end it early.
-  if (script.includes('</')) throw new Error('Workspace explorer script contains an element terminator');
+  // The script is inlined into a <script> element, where any `</` could end it early and `<!--` would
+  // switch the HTML parser into its escaped-script state.
+  if (script.includes('</') || script.includes('<!--')) throw new Error('Workspace explorer script contains an element terminator or comment opener');
   return script;
-}
-
-/**
- * The document's own Content Security Policy, a second layer under the host's: only the bundled
- * script (pinned by its hash) runs, inline styles apply, and nothing is fetched, framed, or posted.
- */
-export function workspaceExplorerCsp(script: string): string {
-  const hash = createHash('sha256').update(script, 'utf8').digest('base64');
-  return `default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'`;
 }
 
 let cachedHtml: string | undefined;
@@ -118,7 +111,6 @@ export function workspaceExplorerHtml(): string {
     '<html lang="en">',
     '<head>',
     '<meta charset="utf-8">',
-    `<meta http-equiv="Content-Security-Policy" content="${workspaceExplorerCsp(script)}">`,
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     '<title>Cloud Harness workspace explorer</title>',
     `<style>${STYLES}</style>`,

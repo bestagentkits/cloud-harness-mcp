@@ -1048,7 +1048,12 @@ Decisions that are easy to misread:
   `resources/read` without reaching the runner. It is one self-contained HTML
   document bundled with the server: inline script and styles, no remote asset,
   and empty `_meta.ui.csp` allowlists, so the host's restrictive default
-  applies and the view has no network access of its own. A breaking change
+  applies and the view has no network access of its own. That host-enforced
+  policy is the view's CSP boundary: the document declares no Content Security
+  Policy of its own, because hosts inject their own bridge scripts into it and
+  a hash-pinned `script-src` would block them. A build-time check refuses a
+  bundled script containing `</` or `<!--`, so nothing can break out of the
+  inline script element. A breaking change
   publishes a new versioned URI rather than changing this one. On the remote
   endpoints the Skills extension owns the resource methods, so the view is
   listed and read ahead of skill URIs there; `resources/list` therefore lists
@@ -1087,12 +1092,11 @@ Decisions that are easy to misread:
 - **Untrusted content.** File contents, names, diffs, task output, and server
   messages are rendered only as text nodes from a fixed element and attribute
   allowlist; the view never assigns markup, evaluates code, or follows links
-  from content. It accepts bridge messages only from its host window. The
-  document also carries its own Content Security Policy under the host's:
-  `default-src 'none'`, the inline script pinned by its SHA-256 hash, inline
-  styles only, and no connect, image, base URI, or form target. Git status
-  paths that Git C-quotes are decoded before display; an untracked path opens
-  in the file preview, since Git has no diff for it.
+  from content. It accepts bridge messages only from its host window. Git
+  status paths that Git C-quotes are decoded before display; a path whose bytes
+  are not valid UTF-8 is shown with replacement characters and cannot be
+  opened, and an untracked path opens in the file preview, since Git has no
+  diff for it.
 - **States.** Connecting, waiting for the tool result, no MCP Apps host,
   expired lease, closed, unavailable, not found, and access denied are explicit
   views. A read that reports `EXPIRED` or a denial mid-session switches the

@@ -44,7 +44,9 @@ an optional `workspaceId`, an optional `repositoryId`, and a starting tab
 
 In a workspace that holds several repositories, the explorer shows a
 **Repository** selector above the tabs. The Files and Git tabs read the
-selected repository's checkout; the Tasks tab covers the whole workspace. It
+selected repository's checkout, so files beside the checkouts (outside
+`repos/<alias>/`) are not browsable from the explorer; ask the assistant to
+list them with `files_list`. The Tasks tab covers the whole workspace. It
 starts on the primary repository, or on the one the assistant named with
 `repositoryId` (its `repo_` id or alias). If that repository is not part of the
 workspace, the Files and Git tabs show the server's refusal and the selector

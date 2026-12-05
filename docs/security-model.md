@@ -1318,10 +1318,12 @@ view the host renders in its own sandboxed frame. It adds no authority:
   out of its reach. This list constrains the shipped view, not the host, which
   can already call any tool the session may call.
 - **Hostile content.** Repository files, diffs, task output, and messages are
-  rendered as text only, from a fixed element and attribute allowlist. The
-  document's own Content Security Policy (`default-src 'none'`, the inline
-  script pinned by hash, no connect, image, base URI, or form target) is a
-  second layer under the host's sandbox.
+  rendered as text only, from a fixed element and attribute allowlist.
+- **CSP.** The host-enforced policy from `_meta.ui.csp` (every allowlist empty)
+  is the view's only Content Security Policy. The document sets none of its
+  own, because hosts inject bridge scripts into it that a hash-pinned
+  `script-src` would block; a build-time check keeps `</` and `<!--` out of the
+  inline script so content cannot end the script element.
 
 ### Privileged execution and operator approval grants
 

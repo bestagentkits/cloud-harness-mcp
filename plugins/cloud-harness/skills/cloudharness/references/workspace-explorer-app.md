@@ -51,7 +51,10 @@ Show the inline workspace explorer for one workspace.
 - On a workspace-bound endpoint the binding scopes only the Skills extension;
   the view's reads, like yours, are not confined to it.
 - It holds no credentials, loads nothing from the network, and shows
-  repository content as plain text only.
+  repository content as plain text only. Its CSP is the host-enforced
+  `_meta.ui.csp` (empty allowlists); the document sets none of its own.
+- Files beside the checkouts of a multi-repository workspace are not browsable
+  in the view; list them yourself with `files_list` and no `repositoryId`.
 - Reads are paged and bounded; beyond a bound it tells the user to ask for the
   rest, which you then page with the matching tool.
 - An expired lease, a closed workspace, a missing workspace, and denied access

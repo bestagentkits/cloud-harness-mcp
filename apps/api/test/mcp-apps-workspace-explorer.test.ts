@@ -10,11 +10,10 @@ import {
   type RunnerPrincipalSelector,
   type RunnerResponse
 } from '@cloud-harness/contracts';
-import { createHash } from 'node:crypto';
 import { bindWorkspace, createCloudHarnessServer, createCloudHarnessServerFactory, createWorkspaceBoundServerFactory } from '../src/mcp-server.js';
 import type { OperationBackend } from '../src/operation-backend.js';
 import type { RunnerClient } from '../src/runner-client.js';
-import { workspaceExplorerConfig, workspaceExplorerCsp, workspaceExplorerHtml, workspaceExplorerScript } from '../src/mcp-apps/workspace-explorer-resource.js';
+import { workspaceExplorerConfig, workspaceExplorerHtml, workspaceExplorerScript } from '../src/mcp-apps/workspace-explorer-resource.js';
 import {
   boundedText,
   diffLines,
@@ -145,17 +144,15 @@ describe('workspace explorer MCP App resource', () => {
     expect(content.text).not.toMatch(/https?:\/\/|<link\b|<img\b|<iframe\b|<script\s+src|@import|url\(/i);
   });
 
-  it('pins the inline script with a hash-based Content Security Policy of its own', () => {
+  it('inlines the script verbatim and leaves the CSP to the host', () => {
     const html = workspaceExplorerHtml();
     const script = workspaceExplorerScript();
-    const hash = createHash('sha256').update(script, 'utf8').digest('base64');
-    const csp = `default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'`;
-    expect(workspaceExplorerCsp(script)).toBe(csp);
-    expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="${csp}">`);
-    // The policy comes before the script it governs, and the hashed text is exactly the inlined script.
-    expect(html.indexOf('Content-Security-Policy')).toBeLessThan(html.indexOf('<script>'));
     expect(html).toContain(`<script>${script}</script>`);
-    expect(html).not.toMatch(/'unsafe-eval'|script-src[^;]*'unsafe-inline'/);
+    expect(html.match(/<script>/g)).toHaveLength(1);
+    expect(script).not.toContain('<!--');
+    // Hosts inject their own bridge scripts into the document, so it declares no CSP of its own; the
+    // host-enforced `_meta.ui.csp` with empty allowlists is the boundary.
+    expect(html).not.toMatch(/http-equiv|Content-Security-Policy/i);
   });
 
   it('builds the view without markup sinks, dynamic code, or credentials', () => {
@@ -320,7 +317,7 @@ describe('workspace explorer view helpers', () => {
     expect(doc.created).not.toContain('img');
     const lines = root.all().filter((node) => node.attributes.get('class')?.startsWith('line '));
     expect(lines.map((node) => node.attributes.get('class'))).toEqual(['line meta', 'line hunk', 'line del', 'line add']);
-    expect(parseGitStatus('## main\nR  old.txt -> new.txt\n', 10).entries).toEqual([{ code: 'R ', path: 'new.txt', untracked: false }]);
+    expect(parseGitStatus('## main\nR  old.txt -> new.txt\n', 10).entries).toEqual([{ code: 'R ', path: 'new.txt', untracked: false, openable: true }]);
     expect(diffLines('a\nb\nc\n', 2)).toEqual({ lines: [{ kind: 'ctx', text: 'a' }, { kind: 'ctx', text: 'b' }], omitted: 1 });
   });
 
@@ -338,18 +335,34 @@ describe('workspace explorer view helpers', () => {
     expect(parseGitStatus(status, 10)).toEqual({
       branch: 'main',
       entries: [
-        { code: ' M', path: 'caf\u00e9 menu.txt', untracked: false },
-        { code: '??', path: 'tab\there', untracked: true },
-        { code: '??', path: 'new-dir/', untracked: true },
-        { code: 'R ', path: 'new\\name', untracked: false },
-        { code: 'R ', path: 'plain new', untracked: false },
-        { code: ' M', path: '\u00e9t\u00e9.txt', untracked: false },
+        { code: ' M', path: 'caf\u00e9 menu.txt', untracked: false, openable: true },
+        { code: '??', path: 'tab\there', untracked: true, openable: true },
+        { code: '??', path: 'new-dir/', untracked: true, openable: true },
+        { code: 'R ', path: 'new\\name', untracked: false, openable: true },
+        { code: 'R ', path: 'plain new', untracked: false, openable: true },
+        { code: ' M', path: '\u00e9t\u00e9.txt', untracked: false, openable: true },
         // Only a rename or copy has an arrow; any other path keeps its literal text.
-        { code: ' M', path: 'dash -> literal.txt', untracked: false }
+        { code: ' M', path: 'dash -> literal.txt', untracked: false, openable: true }
       ],
       omitted: 0
     });
     expect(parseGitStatus('## main\n M a\n M b\n M c\n', 2)).toMatchObject({ entries: [{ path: 'a' }, { path: 'b' }], omitted: 1 });
+  });
+
+  it('decodes invalid UTF-8 bytes as replacement characters and does not offer to open that path', () => {
+    const status = '## main\n?? "bad\\377x"\n M "cut\\303"\n';
+    expect(parseGitStatus(status, 10).entries).toEqual([
+      { code: '??', path: 'bad\uFFFDx', untracked: true, openable: false },
+      { code: ' M', path: 'cut\uFFFD', untracked: false, openable: false }
+    ]);
+    const state = initialExplorerState('git');
+    state.phase = 'ready';
+    state.git = { ...state.git, loaded: true, status };
+    const doc = new FakeDocument();
+    const root = mountViewNode(doc, renderGit(state, workspaceExplorerConfig(), noopActions)) as FakeNode;
+    expect(root.text).toContain('bad\uFFFDx');
+    expect(root.text).toContain('name is not valid UTF-8');
+    expect(root.all().some((node) => node.attributes.get('data-focus-key')?.startsWith('change:'))).toBe(false);
   });
 
   it('offers a preview for untracked paths and names an empty path-filtered diff', () => {
@@ -603,6 +616,89 @@ describe('bundled workspace explorer view with repositories, refresh, and re-ren
     expect(pre()?.scrollTop).toBe(120);
     expect(sizes()).toHaveLength(2);
     expect(sizes().at(-1)?.params).toEqual({ height: 240 });
+  });
+
+  it('keeps the selection when a later result names no repository, and reloads only when the repository changes', async () => {
+    const view = await ready({ workspaceId: WORKSPACE, view: 'files', repositoryId: 'web', workspace: { status: 'ACTIVE', primaryRepositoryId: REPO_API, repositories } });
+    expect(callArgs(view)[0]).toEqual({ name: 'files_list', arguments: { workspaceId: WORKSPACE, repositoryId: REPO_WEB, path: '.', limit: 200 } });
+    answer(view, view.requests('tools/call')[0], { ok: true, data: { entries: [{ name: 'web-only.txt', type: 'file' }] } });
+    await view.settle();
+    expect(byFocusKey(view, `repository:${REPO_WEB}`)?.attributes.get('aria-pressed')).toBe('true');
+
+    // Same workspace, no selector: the listing still belongs to web, so nothing is relabelled or reloaded.
+    view.deliver(showResult({ workspaceId: WORKSPACE, view: 'files', workspace: { status: 'ACTIVE', primaryRepositoryId: REPO_API, repositories } }));
+    await view.settle();
+    expect(view.requests('tools/call')).toHaveLength(1);
+    expect(byFocusKey(view, `repository:${REPO_WEB}`)?.attributes.get('aria-pressed')).toBe('true');
+    expect(view.doc.app.text).toContain('web: /');
+    expect(view.doc.app.text).toContain('web-only.txt');
+
+    // The same repository by id is no change; another one resets the tab and reloads it.
+    view.deliver(showResult({ workspaceId: WORKSPACE, view: 'files', repositoryId: REPO_WEB, workspace: { status: 'ACTIVE', primaryRepositoryId: REPO_API, repositories } }));
+    await view.settle();
+    expect(view.requests('tools/call')).toHaveLength(1);
+    view.deliver(showResult({ workspaceId: WORKSPACE, view: 'files', repositoryId: 'api', workspace: { status: 'ACTIVE', primaryRepositoryId: REPO_API, repositories } }));
+    await view.settle();
+    expect(view.doc.app.text).not.toContain('web-only.txt');
+    expect(callArgs(view)[1]).toEqual({ name: 'files_list', arguments: { workspaceId: WORKSPACE, repositoryId: REPO_API, path: '.', limit: 200 } });
+    expect(byFocusKey(view, `repository:${REPO_API}`)?.attributes.get('aria-pressed')).toBe('true');
+  });
+
+  it('falls back to the primary repository when a refresh no longer lists the selected one, and ignores clicks while refreshing', async () => {
+    const view = await ready({ workspaceId: WORKSPACE, view: 'git', repositoryId: 'web', workspace: { status: 'ACTIVE', primaryRepositoryId: REPO_API, repositories } });
+    for (const call of view.requests('tools/call')) answer(view, call, { ok: true, data: { output: '## dev\n' } });
+    await view.settle();
+    byFocusKey(view, 'workspace:refresh')?.click();
+    await view.settle();
+    expect(byFocusKey(view, 'workspace:refresh')?.attributes.has('disabled')).toBe(true);
+    byFocusKey(view, 'workspace:refresh')?.click();
+    await view.settle();
+    const refreshes = view.requests('tools/call').filter((message) => (message.params as { name: string }).name === 'workspace_status');
+    expect(refreshes).toHaveLength(1);
+    const before = view.requests('tools/call').length;
+    answer(view, refreshes[0], { ok: true, data: { workspaceId: WORKSPACE, status: 'ACTIVE', primaryRepositoryId: REPO_API, repositories: [repositories[0], { ...repositories[0], repositoryId: `repo_${'E'.repeat(24)}`, alias: 'docs', primary: false }] } });
+    await view.settle();
+    expect(byFocusKey(view, 'workspace:refresh')?.attributes.has('disabled')).toBe(false);
+    expect(byFocusKey(view, `repository:${REPO_WEB}`)).toBeUndefined();
+    expect(byFocusKey(view, `repository:${REPO_API}`)?.attributes.get('aria-pressed')).toBe('true');
+    expect(callArgs(view).slice(before)).toEqual([
+      { name: 'git_status', arguments: { workspaceId: WORKSPACE, repositoryId: REPO_API } },
+      { name: 'git_diff', arguments: { workspaceId: WORKSPACE, repositoryId: REPO_API, staged: false, limit: 65_536 } }
+    ]);
+  });
+
+  it('shows refresh failures as not found, access denied, or a header error', async () => {
+    for (const [code, expected, global] of [
+      ['NOT_FOUND', 'Workspace not found', true],
+      ['FORBIDDEN', 'Access denied', true],
+      ['UNAVAILABLE', 'UNAVAILABLE: runner busy', false]
+    ] as const) {
+      const view = await ready({ workspaceId: WORKSPACE, view: 'tasks', workspace: { status: 'ACTIVE' } });
+      byFocusKey(view, 'workspace:refresh')?.click();
+      await view.settle();
+      const refresh = view.requests('tools/call').find((message) => (message.params as { name: string }).name === 'workspace_status');
+      answer(view, refresh, { ok: false, error: { code, message: 'runner busy', retryable: false } });
+      await view.settle();
+      expect(view.doc.app.text, code).toContain(expected);
+      // A panel-level failure keeps the explorer usable; a global one replaces the tabs with its notice.
+      expect(view.doc.app.all().some((node) => node.attributes.get('role') === 'tablist'), code).toBe(!global);
+    }
+  });
+
+  it('opens an untracked change from the Git tab in the file preview', async () => {
+    const view = await ready({ workspaceId: WORKSPACE, view: 'git', workspace: { status: 'ACTIVE' } });
+    for (const call of view.requests('tools/call')) answer(view, call, { ok: true, data: { output: (call.params as { name: string }).name === 'git_status' ? '## main\n?? notes.md\n' : '' } });
+    await view.settle();
+    byFocusKey(view, 'change:notes.md')?.click();
+    await view.settle();
+    expect(callArgs(view).slice(2)).toEqual([
+      { name: 'files_list', arguments: { workspaceId: WORKSPACE, path: '.', limit: 200 } },
+      { name: 'files_read', arguments: { workspaceId: WORKSPACE, path: 'notes.md', limit: 65_536 } }
+    ]);
+    answer(view, view.requests('tools/call')[3], { ok: true, data: { content: 'draft notes', totalBytes: 11 }, truncated: false });
+    await view.settle();
+    expect(byFocusKey(view, 'tab:files')?.attributes.get('aria-selected')).toBe('true');
+    expect(view.doc.app.text).toContain('draft notes');
   });
 
   it('refreshes the header and repository list through workspace_status', async () => {
