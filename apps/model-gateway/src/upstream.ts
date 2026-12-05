@@ -328,17 +328,24 @@ export async function startUpstreamRequest(options: {
 
 const RETRY_AFTER_STATUSES = new Set([429, 503]);
 const RETRY_AFTER_SECONDS = /^\d{1,9}$/u;
-const RETRY_AFTER_DATE = /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/u;
+const RETRY_AFTER_DATE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/u;
 
 /**
  * The provider's Retry-After on a rate-limit or unavailable refusal, when it is a plain
- * delay in seconds or an IMF-fixdate (RFC 9110). Anything else is dropped, so no other
- * upstream text reaches the agent through a header.
+ * delay in seconds or an IMF-fixdate (RFC 9110) naming a real instant. A delay is sent
+ * without leading zeros; a date is sent only when it is already in canonical form, which
+ * refuses impossible dates (31 Feb, 24:00, a leap second, a wrong weekday) that a lenient
+ * parser would shift. Anything else is dropped, so no other upstream text reaches the
+ * agent through a header. The delay is not shortened: a client that retries before the
+ * provider's window ends is refused again and spends lease budget on it.
  */
 export function forwardableRetryAfter(status: number, value: string | string[] | undefined): string | undefined {
   if (!RETRY_AFTER_STATUSES.has(status) || typeof value !== 'string') return undefined;
   const trimmed = value.trim();
-  if (RETRY_AFTER_SECONDS.test(trimmed)) return trimmed;
-  if (RETRY_AFTER_DATE.test(trimmed) && !Number.isNaN(Date.parse(trimmed))) return trimmed;
+  if (RETRY_AFTER_SECONDS.test(trimmed)) return String(Number(trimmed));
+  if (RETRY_AFTER_DATE.test(trimmed)) {
+    const instant = Date.parse(trimmed);
+    if (!Number.isNaN(instant) && new Date(instant).toUTCString() === trimmed) return trimmed;
+  }
   return undefined;
 }

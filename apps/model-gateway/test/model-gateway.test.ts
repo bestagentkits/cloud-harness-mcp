@@ -1034,4 +1034,17 @@ describe('forwardableRetryAfter', () => {
     expect(forwardableRetryAfter(429, '-1')).toBeUndefined();
     expect(forwardableRetryAfter(429, 'Wed, 99 Foo 2026 07:28:00 GMT')).toBeUndefined();
   });
+
+  it('normalises a delay and refuses dates a lenient parser would shift', () => {
+    expect(forwardableRetryAfter(429, '0007')).toBe('7');
+    for (const shifted of [
+      'Wed, 31 Feb 2026 07:28:00 GMT',
+      'Wed, 21 Oct 2026 24:00:00 GMT',
+      'Wed, 21 Oct 2026 23:59:60 GMT',
+      'Wed, 21 Oct 0000 07:28:00 GMT',
+      'Thu, 21 Oct 2026 07:28:00 GMT',
+      'Xyz, 21 Oct 2026 07:28:00 GMT',
+      'Wed, 21 oct 2026 07:28:00 GMT'
+    ]) expect(forwardableRetryAfter(503, shifted)).toBeUndefined();
+  });
 });
