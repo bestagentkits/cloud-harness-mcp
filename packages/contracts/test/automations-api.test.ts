@@ -141,6 +141,32 @@ describe('automation connection contracts', () => {
     expect(parse({ clearOutbound: false }).success).toBe(false);
     expect(parse({ baseUrl: 'https://acme.atlassian.net' }).success).toBe(false);
   });
+
+  it('takes a provider-issued signing secret only on Linear connections, within bounds', () => {
+    const supplied = 'lin_wh_fixture_signing_secret_not_real';
+    const create = (input: Record<string, unknown>) => AutomationConnectionCreateInputSchema.safeParse({ name: 'acme', ...input });
+    expect(create({ provider: 'linear', signingSecret: supplied }).success).toBe(true);
+    expect(create({ provider: 'linear', apiKey: 'lin_api_value', signingSecret: supplied }).success).toBe(true);
+    expect(create({ provider: 'github', signingSecret: supplied }).success).toBe(false);
+    expect(create({ provider: 'custom', signingSecret: supplied }).success).toBe(false);
+    expect(create({ provider: 'jira', baseUrl: 'https://acme.atlassian.net', signingSecret: supplied }).success).toBe(false);
+    for (const value of ['too-short-value', 'x'.repeat(257), 'lin_wh_fixture with_space', 'lin_wh_fixture\nnewline_value', 'lin_wh_fixture_ünicode_value']) {
+      expect(create({ provider: 'linear', signingSecret: value }).success, JSON.stringify(value.length)).toBe(false);
+    }
+    expect(create({ provider: 'linear', signingSecret: 'x'.repeat(16) }).success).toBe(true);
+    expect(create({ provider: 'linear', signingSecret: 'x'.repeat(256) }).success).toBe(true);
+
+    const rotate = (input: Record<string, unknown>) => AutomationsRunnerRequestSchema.safeParse({
+      version: 1, principal: { kind: 'owner', ownerId: 'owner' }, operation: 'connection_rotate_secret', input: { ...GENERATION, ...input }
+    });
+    expect(rotate({}).success).toBe(true);
+    expect(rotate({ signingSecret: supplied }).success).toBe(true);
+    expect(rotate({ signingSecret: 'too-short-value' }).success).toBe(false);
+    // The value is write-only: no refusal message carries it.
+    const refused = create({ provider: 'linear', signingSecret: `${supplied} ` });
+    expect(JSON.stringify(refused.error?.issues)).not.toContain(supplied);
+    expect(AutomationConnectionUpdateInputSchema.safeParse({ ...GENERATION, signingSecret: supplied }).success).toBe(false);
+  });
 });
 
 describe('automation webhook ingest contract', () => {

@@ -1,9 +1,9 @@
-import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { classifyGitHubFailure } from '../apps/runner/src/github-error-classifier.js';
+import { runFixture } from './fixture-process.js';
 
 const helper = resolve(import.meta.dirname, '../worker/gh-helper.sh');
 const directories: string[] = [];
@@ -26,7 +26,7 @@ function run(args: string[]) {
   directories.push(directory);
   writeFileSync(join(directory, 'gh'), STUB);
   chmodSync(join(directory, 'gh'), 0o755);
-  return spawnSync('bash', [helper, 'issue_publish', ...args], {
+  return runFixture('bash', [helper, 'issue_publish', ...args], {
     input: 'dummy_token\n',
     encoding: 'utf8',
     env: { PATH: `${directory}:${process.env.PATH ?? ''}`, GH_REPO: 'acme/widgets', HOME: directory, STUB_REFUSAL: REFUSAL }

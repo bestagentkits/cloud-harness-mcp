@@ -109,7 +109,7 @@ describe('automation schema', () => {
     expect(database.prepare('SELECT * FROM automation_connections WHERE id = ? AND provider = ?').get('ahc_old', 'github')).toEqual({
       id: 'ahc_old', owner_id: 'owner', provider: 'github', name: 'Main', enabled: 1, generation: 3, secret_generation: 2,
       secret_json: '{"sealed":true}', secret_rotated_at: 10, last_delivery_at: 20, created_at: 1, updated_at: 30,
-      outbound_json: null, config_json: null
+      outbound_json: null, config_json: null, secret_supplied_generation: null
     });
     expect(columns(database, 'automation_deliveries')).toEqual(expect.arrayContaining(['provider', 'event_json']));
     expect(columns(database, 'automation_workflows')).toEqual(expect.arrayContaining(['provider', 'resource_ref', 'publish_ref_json']));
@@ -152,6 +152,18 @@ describe('automation schema', () => {
     insertConnection(database, 'ahc_jira', 'jira');
     expect(database.prepare("SELECT outbound_json, config_json FROM automation_connections WHERE id = 'ahc_custom'").get())
       .toEqual({ outbound_json: '{"sealed":1}', config_json: '{"baseUrl":"x"}' });
+  });
+
+  it('adds the supplied-secret column to a table that already admits every provider, keeping rows as generated', () => {
+    const database = open();
+    database.exec(FIRST_RELEASE_DDL.replace("CHECK(provider IN ('github'))", "CHECK(provider IN ('github', 'linear', 'jira', 'custom'))"));
+    insertConnection(database, 'ahc_linear', 'linear');
+
+    initializeAutomationSchema(database);
+    initializeAutomationSchema(database);
+
+    expect(database.prepare("SELECT secret_supplied_generation FROM automation_connections WHERE id = 'ahc_linear'").get())
+      .toEqual({ secret_supplied_generation: null });
   });
 
   it('leaves the original table intact when the widening copy fails', () => {

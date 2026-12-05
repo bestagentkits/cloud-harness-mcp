@@ -130,6 +130,19 @@ workspace, because the docs site's VitePress dependencies would otherwise pull a
 second React and break hooks in the dashboard. `npm run docs:build` still runs
 in CI and tolerates the resulting peer warning.
 
+### Portable shell fixtures
+
+The shell-script suites (`test/deploy-release-runtime.test.ts`,
+`test/upgrade-nginx-routes.test.ts`, `test/gh-helper-*.test.ts`,
+`test/git-transfer-helper-lease.test.ts`, `test/setup-dependency-firewall.test.ts`
+and `test/release-channel-notes.test.ts`) also run on macOS. Stubs that stand in
+for host tools (`systemctl`, `sleep`, `docker`) must not depend on GNU-only
+flags such as `sed -i`, which BSD `sed` reads differently. Run each fixture
+script through `runFixture` in
+[`test/fixture-process.ts`](../test/fixture-process.ts): it kills a script that
+is still running after 30 s and fails the test with
+`fixture script did not exit within 30 s`, instead of letting the suite hang.
+
 ### Windows hosts
 
 The runner ships only as a Linux container, and local stdio mode is POSIX-only
