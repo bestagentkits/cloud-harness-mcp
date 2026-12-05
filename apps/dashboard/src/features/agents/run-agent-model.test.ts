@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ModelProfile } from '@/features/models/models-types';
-import { buildSpawnBody, costCeiling, defaultCaps, presetOperations, profileState, type RunAgentDraft, workspaceEligibility } from './run-agent-model';
+import { buildSpawnBody, defaultCaps, listPriceCostMicros, presetOperations, profileState, type RunAgentDraft, workspaceEligibility } from './run-agent-model';
 
 const revisionId = `rev_${'a'.repeat(32)}`;
 function profile(overrides: Partial<ModelProfile> = {}): ModelProfile {
@@ -67,39 +67,43 @@ describe('run agent rules', () => {
     expect(buildSpawnBody(draft(), undefined, 'k').errors).toMatchObject({ profileId: 'Choose an active model profile.' });
   });
 
-  it('reports the lower of the cost cap and the token caps at the highest price, never free for an unknown cache price', () => {
-    // No cache prices: a cache write may cost twice the input price, so input is bounded at $2 per million.
-    expect(costCeiling({ maxInputTokens: 50_000, maxOutputTokens: 10_000, maxCostMicros: 2_500_000 }, profile())).toEqual({ ceilingMicros: 140_000, tokenEstimateMicros: 140_000 });
-    expect(costCeiling({ maxInputTokens: 1_000_000, maxOutputTokens: 1_000_000, maxCostMicros: 2_500_000 }, profile())).toEqual({ ceilingMicros: 2_500_000, tokenEstimateMicros: 6_000_000 });
+  it('prices the token caps at the highest list price, never free for an unknown cache price', () => {
+    // No cache prices: a cache write may cost twice the input price, so input is priced at $2 per million.
+    expect(listPriceCostMicros({ maxInputTokens: 50_000, maxOutputTokens: 10_000 }, profile())).toBe(140_000);
     const unpriced = profile({ activeRevision: { ...profile().activeRevision!, pricing: { inputMicrosPerMillionTokens: null, outputMicrosPerMillionTokens: null } } });
-    expect(costCeiling({ maxInputTokens: 1, maxOutputTokens: 1, maxCostMicros: 2_500_000 }, unpriced)).toEqual({ ceilingMicros: 2_500_000, tokenEstimateMicros: undefined });
+    expect(listPriceCostMicros({ maxInputTokens: 1, maxOutputTokens: 1 }, unpriced)).toBeUndefined();
   });
 
-  const priced = (pricing: NonNullable<ModelProfile['activeRevision']>['pricing']) => profile({ activeRevision: { ...profile().activeRevision!, pricing } });
-  const caps = { maxInputTokens: 100_000, maxOutputTokens: 10_000, maxCostMicros: 50_000_000 };
+  const priced = (pricing: NonNullable<ModelProfile['activeRevision']>['pricing'], maxInputTokens = 100_000) =>
+    profile({ activeRevision: { ...profile().activeRevision!, pricing, limits: { ...profile().activeRevision!.limits, maxInputTokens } } });
+  const caps = { maxInputTokens: 100_000, maxOutputTokens: 10_000 };
+  const tiered = {
+    inputMicrosPerMillionTokens: 1_250_000, outputMicrosPerMillionTokens: 10_000_000, cacheReadMicrosPerMillionTokens: 125_000, cacheWriteMicrosPerMillionTokens: 1_250_000,
+    tiers: [{ minPromptTokens: 200_000, inputMicrosPerMillionTokens: 2_500_000, outputMicrosPerMillionTokens: 15_000_000, cacheReadMicrosPerMillionTokens: 250_000, cacheWriteMicrosPerMillionTokens: 2_500_000 }]
+  };
 
   it('prices input at a stated cache-write price above the input price', () => {
-    const result = costCeiling(caps, priced({ inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000, cacheReadMicrosPerMillionTokens: 300_000, cacheWriteMicrosPerMillionTokens: 3_750_000 }));
     // 100,000 tokens at $3.75 plus 10,000 at $15.
-    expect(result).toEqual({ ceilingMicros: 525_000, tokenEstimateMicros: 525_000 });
+    expect(listPriceCostMicros(caps, priced({ inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000, cacheReadMicrosPerMillionTokens: 300_000, cacheWriteMicrosPerMillionTokens: 3_750_000 }))).toBe(525_000);
   });
 
-  it('prices every token at the highest prompt-size tier', () => {
-    const result = costCeiling(caps, priced({
-      inputMicrosPerMillionTokens: 1_250_000, outputMicrosPerMillionTokens: 10_000_000, cacheReadMicrosPerMillionTokens: 125_000, cacheWriteMicrosPerMillionTokens: 1_250_000,
-      tiers: [{ minPromptTokens: 200_000, inputMicrosPerMillionTokens: 2_500_000, outputMicrosPerMillionTokens: 15_000_000, cacheReadMicrosPerMillionTokens: 250_000, cacheWriteMicrosPerMillionTokens: 2_500_000 }]
-    }));
-    // 100,000 tokens at the tier's $2.50 plus 10,000 at its $15.
-    expect(result).toEqual({ ceilingMicros: 400_000, tokenEstimateMicros: 400_000 });
+  it('prices every token at the highest prompt-size tier a request can reach', () => {
+    // The profile admits a 400,000-token prompt, so the 200,000 tier applies: 100,000 tokens at $2.50 plus 10,000 at $15.
+    expect(listPriceCostMicros(caps, priced(tiered, 400_000))).toBe(400_000);
+    // The run's own input cap reaching the tier is enough too.
+    expect(listPriceCostMicros({ maxInputTokens: 250_000, maxOutputTokens: 10_000 }, priced(tiered))).toBe(775_000);
   });
 
-  it('falls back to the cost cap when a tier has no list price, and never exceeds the cap', () => {
+  it('skips a tier above both the run input cap and the profile per-request input limit', () => {
+    // No prompt can reach 200,000 tokens: base prices, 100,000 tokens at $1.25 plus 10,000 at $10.
+    expect(listPriceCostMicros(caps, priced(tiered))).toBe(225_000);
+  });
+
+  it('has no figure when a reachable tier has no list price', () => {
     const missingTier = priced({
       inputMicrosPerMillionTokens: 1_000_000, outputMicrosPerMillionTokens: 4_000_000,
       tiers: [{ minPromptTokens: 200_000, inputMicrosPerMillionTokens: null, outputMicrosPerMillionTokens: 8_000_000 }]
-    });
-    expect(costCeiling(caps, missingTier)).toEqual({ ceilingMicros: 50_000_000, tokenEstimateMicros: undefined });
-    const expensive = priced({ inputMicrosPerMillionTokens: 900_000_000, outputMicrosPerMillionTokens: 900_000_000 });
-    expect(costCeiling({ ...caps, maxCostMicros: 1_000_000 }, expensive).ceilingMicros).toBe(1_000_000);
+    }, 400_000);
+    expect(listPriceCostMicros(caps, missingTier)).toBeUndefined();
   });
 });

@@ -190,20 +190,21 @@ function highestLevelPrices(level: PriceLevel): { input: number; output: number 
 }
 
 /**
- * An upper bound on the model cost of the caps: every input token at the highest input-side price
- * and every output token at the highest output price, across the base prices and every prompt-size
- * tier. When a list price is missing there is no estimate and the ceiling is the cost cap. The
- * gateway stops the run at `maxCostMicros` whatever the tokens would cost, so the ceiling is never
- * above that cap.
+ * What the caps can cost at this revision's list prices: every input token at the highest
+ * input-side price and every output token at the highest output price, across the base prices and
+ * every prompt-size tier a request of this run can reach. A tier whose threshold is above both the
+ * run's input cap and the profile's per-request input limit never applies, so it is skipped. When a
+ * list price is missing there is no figure (undefined). This is not a bound on what the gateway
+ * charges: it charges a provider-reported cost when that is higher and rounds each request up. The
+ * hard ceiling is `maxCostMicros`, where the gateway stops the run.
  */
-export function costCeiling(body: Pick<RunAgentBody, 'maxInputTokens' | 'maxOutputTokens' | 'maxCostMicros'>, profile: ModelProfile): { ceilingMicros: number; tokenEstimateMicros: number | undefined } {
+export function listPriceCostMicros(body: Pick<RunAgentBody, 'maxInputTokens' | 'maxOutputTokens'>, profile: ModelProfile): number | undefined {
   const pricing = profile.activeRevision?.pricing;
-  const levels = pricing ? [pricing, ...(pricing.tiers ?? [])].map(highestLevelPrices) : [undefined];
-  let tokenEstimateMicros: number | undefined;
-  if (levels.every((level) => level !== undefined)) {
-    const input = Math.max(...levels.map((level) => level.input));
-    const output = Math.max(...levels.map((level) => level.output));
-    tokenEstimateMicros = Math.ceil((body.maxInputTokens * input + body.maxOutputTokens * output) / 1_000_000);
-  }
-  return { ceilingMicros: tokenEstimateMicros === undefined ? body.maxCostMicros : Math.min(body.maxCostMicros, tokenEstimateMicros), tokenEstimateMicros };
+  const reachable = Math.max(body.maxInputTokens, profile.activeRevision?.limits.maxInputTokens ?? Infinity);
+  const tiers = (pricing?.tiers ?? []).filter((tier) => tier.minPromptTokens <= reachable);
+  const levels = pricing ? [pricing, ...tiers].map(highestLevelPrices) : [undefined];
+  if (!levels.every((level) => level !== undefined)) return undefined;
+  const input = Math.max(...levels.map((level) => level.input));
+  const output = Math.max(...levels.map((level) => level.output));
+  return Math.ceil((body.maxInputTokens * input + body.maxOutputTokens * output) / 1_000_000);
 }

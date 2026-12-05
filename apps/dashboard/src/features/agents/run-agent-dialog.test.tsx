@@ -113,9 +113,10 @@ describe('Run Pi agent dialog', () => {
     const granted = within(preview).getByRole('list', { name: 'Granted operations' });
     expect(within(granted).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['List files', 'Read files', 'Search file contents']);
     expect(within(preview).getByText(/Coding · gpt-5 · responses/)).toBeInTheDocument();
-    // 100,000 input tokens at up to $2 (an unknown cache write costs at most twice the $1 input price)
-    // and 20,000 output tokens at $4 cost less than the $5.00 cap.
-    expect(within(preview).getByText(/At most \$0\.28/)).toBeInTheDocument();
+    // The cap is the hard ceiling; 100,000 input tokens at up to $2 (an unknown cache write costs at
+    // most twice the $1 input price) and 20,000 output tokens at $4 cost at most $0.28 at list prices.
+    expect(within(preview).getByText(/The run is stopped at the \$5\.00 cost cap\./)).toBeInTheDocument();
+    expect(within(preview).getByText(/token caps cost at most \$0\.28/)).toBeInTheDocument();
     expect(preview).toHaveFocus();
     expect(spawnCalls()).toEqual([]);
 
@@ -204,7 +205,9 @@ describe('Run Pi agent dialog', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));
     fireEvent.click(await within(dialog).findByRole('button', { name: 'Spawn agent' }));
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('The profiles are reloaded');
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('check the Agents list first');
     expect(within(dialog).queryByRole('region', { name: 'Spawn preview' })).toBeNull();
+    await waitFor(() => expect(within(dialog).getByLabelText('Model profile')).toHaveFocus());
     await waitFor(() => expect(profileReads()).toBe(2));
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));

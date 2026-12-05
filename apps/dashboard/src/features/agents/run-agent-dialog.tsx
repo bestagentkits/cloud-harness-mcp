@@ -18,7 +18,7 @@ import { formatCostMicros, formatNumber } from '@/lib/format';
 import { useIdempotencyKey } from '@/lib/idempotency';
 import { pageReadQuery } from '@/lib/page-read';
 import {
-  buildSpawnBody, costCeiling, defaultCaps, type DraftErrors, isWriteOperation, OPERATION_LABELS, type PermissionPreset,
+  buildSpawnBody, defaultCaps, type DraftErrors, isWriteOperation, listPriceCostMicros, OPERATION_LABELS, type PermissionPreset,
   PRESET_LABELS, presetOperations, profileState, type RunAgentBody, type RunAgentDraft, SPAWNABLE_OPERATIONS, type SpawnableOperation,
   workspaceEligibility
 } from './run-agent-model';
@@ -27,7 +27,7 @@ type SpawnResult = { data?: { agentId?: string; status?: string; replayed?: bool
 
 const EMPTY_DRAFT: RunAgentDraft = { workspaceId: '', profileId: '', prompt: '', operations: [], ttlMinutes: '15', maxInputTokens: '', maxOutputTokens: '', maxCostUsd: '' };
 
-const STALE_PROFILE_TEXT = 'The profile changed, was disabled, or is not yours since you chose it. The profiles are reloaded: review the profile and try again.';
+const STALE_PROFILE_TEXT = 'The profile changed, was disabled, or is not yours since you chose it. The profiles are reloaded: review the profile and try again. If an earlier attempt timed out, check the Agents list first: it may have started.';
 
 /** The runner refuses a profile id or revision id that no longer names an ACTIVE profile of the caller. */
 function isStaleProfileRefusal(error: unknown): boolean {
@@ -69,6 +69,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
   const [workspaceTouched, setWorkspaceTouched] = useState(false);
   const [staleProfile, setStaleProfile] = useState(false);
   const previewRef = useRef<HTMLElement>(null);
+  const profileSelectRef = useRef<HTMLSelectElement>(null);
   const queryClient = useQueryClient();
 
   // From a workspace's own tab the dialog reads that workspace directly; otherwise it lists them.
@@ -113,6 +114,10 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
   useEffect(() => {
     if (preview) previewRef.current?.focus();
   }, [preview]);
+  // After a stale-profile refusal the form returns with the reason; focus goes to the profile to review.
+  useEffect(() => {
+    if (staleProfile && !preview) profileSelectRef.current?.focus();
+  }, [staleProfile, preview]);
 
   function update(next: Partial<RunAgentDraft>) {
     setDraft((current) => ({ ...current, ...next }));
@@ -183,7 +188,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
   const operationsErrorId = `${formId}-operations-error`;
   const gateway = gatewayRead.data;
   const dirty = draft.prompt.length > 0;
-  const cost = preview && profile ? costCeiling(preview, profile) : undefined;
+  const listCost = preview && profile ? listPriceCostMicros(preview, profile) : undefined;
 
   return (
     <ManagedDialog open={open} onOpenChange={onOpenChange} guard={{ dirty: dirty && !spawn.isPending, locked: spawn.isPending }} contentProps={{ className: 'sm:max-w-2xl' }}>
@@ -195,7 +200,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
         </DialogDescription>
       </DialogHeader>
 
-      {preview && profile && selectedWorkspace && cost ? (
+      {preview && profile && selectedWorkspace ? (
         <section ref={previewRef} tabIndex={-1} aria-label="Spawn preview" className="grid gap-3 text-sm outline-none">
           <dl className="grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-[auto_1fr]">
             <dt className="text-muted-foreground">Workspace</dt>
@@ -208,11 +213,12 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
             <dd>{formatNumber(preview.maxInputTokens)} input · {formatNumber(preview.maxOutputTokens)} output</dd>
             <dt className="text-muted-foreground">Cost ceiling</dt>
             <dd>
-              At most {formatCostMicros(cost.ceilingMicros)}
+              The run is stopped at the {formatCostMicros(preview.maxCostMicros)} cost cap.
               <span className="text-muted-foreground">
-                {cost.tokenEstimateMicros === undefined
-                  ? ' (the cost cap; this revision has no list price, so cost is not estimated)'
-                  : ` (lower of the ${formatCostMicros(preview.maxCostMicros)} cap and ${formatCostMicros(cost.tokenEstimateMicros)} for the token caps at this revision's highest list prices). Usage is reported as an estimate.`}
+                {listCost === undefined
+                  ? ' This revision has no list price, so the token caps are not priced.'
+                  : ` At this revision's list prices the token caps cost at most ${formatCostMicros(listCost)}.`}
+                {' The gateway charges a provider-reported cost instead when it is higher, so usage is an estimate.'}
               </span>
             </dd>
           </dl>
@@ -260,7 +266,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
                 ? <>No active profile. Create or activate one on <Link to="/models" className="underline">Models &amp; Budgets</Link>.</>
                 : state?.warning ?? 'Only ACTIVE profiles can run an agent. The run is pinned to the profile\'s current revision.'}
             >
-              <NativeSelect value={draft.profileId} onChange={(event) => chooseProfile(event.target.value)} disabled={profilesRead.isPending}>
+              <NativeSelect ref={profileSelectRef} value={draft.profileId} onChange={(event) => chooseProfile(event.target.value)} disabled={profilesRead.isPending}>
                 <option value="">{profilesRead.isPending ? 'Loading profiles…' : 'Choose a profile'}</option>
                 {visibleProfiles.map((candidate) => {
                   const candidateState = profileState(candidate);

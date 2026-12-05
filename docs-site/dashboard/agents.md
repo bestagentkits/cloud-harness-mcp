@@ -43,16 +43,19 @@ The dialog asks for:
 - **Caps.** Time limit, cost cap, and input and output tokens. They start at the
   `agent_spawn` defaults, lowered to the profile's limits, and cannot exceed them.
 
-**Review** shows the workspace, the model and revision, every granted operation, and the
-cost ceiling: the lower of the cost cap and the token caps at the revision's highest
-list prices (every input token at the highest of the input, cache-read and cache-write
-prices across all prompt-size tiers, an unknown cache price counted the way the runner
-counts it). If the revision has no list price, the ceiling is the cost cap. Usage is an
-estimate from the profile's prices, not provider billing. **Spawn agent** then starts
-the run and opens its page. A refused spawn shows the runner's reason in the dialog (for
-example a workspace with network access, or caps above a spend policy); if the profile
-changed since you chose it, the dialog reloads the profiles and returns to the form so
-you can review the current revision.
+**Review** shows the workspace, the model and revision, every granted operation, and
+the cost. The cost cap is the hard ceiling: the gateway stops the run when it is spent.
+The preview also prices the token caps at the revision's list prices: every input token
+at the highest of the input, cache-read and cache-write prices across the prompt-size
+tiers a request of this run can reach, with an unknown cache price never below what the
+runner charges. That figure is "at most" only at list prices; if the revision has no
+list price, it is not shown. Usage is an estimate from the profile's prices, not
+provider billing, and the gateway charges a provider-reported cost instead when it is
+higher. **Spawn agent** then starts the run and opens its page. A refused spawn shows
+the runner's reason in the dialog (for example a workspace with network access, or caps
+above a spend policy). If the profile changed since you chose it, the dialog reloads the
+profiles and returns to the form so you can review the current revision; if an earlier
+attempt timed out, check the Agents list first, because that attempt may have started.
 
 Retrying from the open dialog reuses the request's idempotency key, so a lost answer
 never starts a second agent. Closing the dialog drops the key: after a lost answer, check
