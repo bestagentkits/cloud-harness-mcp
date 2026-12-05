@@ -1,3 +1,10 @@
+# [2.7.0-beta.14](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.13...v2.7.0-beta.14) (2026-12-05)
+
+
+### Bug Fixes
+
+* **worker:** never replace a file created during an artifact restore without overwrite ([#761](https://github.com/bestagentkits/cloud-harness-mcp/issues/761)) ([4a939cd](https://github.com/bestagentkits/cloud-harness-mcp/commit/4a939cd16c8993a3f1faca8689d561cff298f860)), closes [#760](https://github.com/bestagentkits/cloud-harness-mcp/issues/760)
+
 # [2.7.0-beta.13](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.12...v2.7.0-beta.13) (2026-12-05)
 
 
