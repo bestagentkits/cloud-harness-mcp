@@ -1,3 +1,18 @@
+# [2.7.0-beta.12](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.11...v2.7.0-beta.12) (2026-12-05)
+
+
+### Bug Fixes
+
+* **dashboard:** show no hook activation badge when the runner does not report it ([#575](https://github.com/bestagentkits/cloud-harness-mcp/issues/575)) ([#755](https://github.com/bestagentkits/cloud-harness-mcp/issues/755)) ([886894d](https://github.com/bestagentkits/cloud-harness-mcp/commit/886894d60e37a16bfbe0051e62a32d19b9373c6e))
+* **runner:** confirm an unobserved firewall attestation before the reaper quarantines ([#741](https://github.com/bestagentkits/cloud-harness-mcp/issues/741)) ([#753](https://github.com/bestagentkits/cloud-harness-mcp/issues/753)) ([7f41423](https://github.com/bestagentkits/cloud-harness-mcp/commit/7f41423ce77563ff811dddbc4a9fa4b91e34d0b4))
+* **worker:** end a files_read page on a UTF-8 character boundary ([#737](https://github.com/bestagentkits/cloud-harness-mcp/issues/737)) ([#752](https://github.com/bestagentkits/cloud-harness-mcp/issues/752)) ([4d89826](https://github.com/bestagentkits/cloud-harness-mcp/commit/4d8982629579645e71dfb3708051e041fffb6be2))
+* **worker:** refuse a files_read offset past the end of the file ([#756](https://github.com/bestagentkits/cloud-harness-mcp/issues/756)) ([a9dad11](https://github.com/bestagentkits/cloud-harness-mcp/commit/a9dad11315af0a125a02b7a118aa791cac7a3836)), closes [#737](https://github.com/bestagentkits/cloud-harness-mcp/issues/737) [#754](https://github.com/bestagentkits/cloud-harness-mcp/issues/754)
+
+
+### Features
+
+* **github:** list every repository a principal can open ([#675](https://github.com/bestagentkits/cloud-harness-mcp/issues/675)) ([7a6a1cb](https://github.com/bestagentkits/cloud-harness-mcp/commit/7a6a1cba4bc948d25b718053345cbb14ddad9ed9))
+
 # [2.7.0-beta.11](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.10...v2.7.0-beta.11) (2026-12-04)
 
 
