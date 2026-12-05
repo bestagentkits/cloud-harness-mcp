@@ -146,6 +146,7 @@ regression unless it appears below as unexplained.
 | `apps/runner/test/tree-digest.test.ts`: nested tree and multi-MiB file | Symlinks and POSIX mode bits |
 | `apps/runner/test/worker-close-check.test.ts`: newline worktree path | Windows file names cannot contain a newline |
 | `apps/runner/test/skill-extension-service.test.ts`: file name that is not UTF-8 | NTFS stores file names as UTF-16, so such a name cannot be created |
+| `apps/runner/test/docker-inspect-network.test.ts` (whole file) | The fake `docker` on `PATH` is a POSIX shell script |
 | `apps/api/test/local/multi-local-workspace-backend.test.ts`: two `pwd` tests | The local backend runs commands through `cmd.exe` |
 | `test/integration/mcp-local-multi-workspace.test.ts` (whole file) | The server refuses local mode on win32 unless `HARNESS_ALLOW_WIN32_STDIO=1` |
 | `test/integration/dynamic-model-profiles.test.ts`: four TLS tests | They need `openssl` on PATH or pre-generated fixtures |

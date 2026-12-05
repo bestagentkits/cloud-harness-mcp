@@ -114,6 +114,7 @@ import { ToolkitService } from './toolkit-service.js';
 import { assertKitLockSatisfied, planKitLockToolkits } from './kit-lock-planner.js';
 import { assertSkillSetGenerations, resolveWorkspaceSkills, SkillSetGenerationError, type SkillCandidate } from './skill-resolver.js';
 import { NetworkProfileManager } from './network-profile-manager.js';
+import type { FirewallAttestationResult } from './host-firewall-attestor.js';
 import { SecretSnapshotRedactor } from './output-redactor.js';
 import type { EncryptedSecret } from './secret-keyring.js';
 import { opaqueId } from './metadata-records.js';
@@ -7306,12 +7307,39 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     if (idle && swept && this.idleDockerSweepsOwed > 0) this.idleDockerSweepsOwed -= 1;
   }
 
+  /**
+   * The reaper's firewall verdict. An observed violation is returned at once, so real drift is fenced on
+   * the first probe. A result that could not observe the host (probe timeout, Docker unavailable) is
+   * re-attested once, immediately and through the same serialized attestation queue, and only a second
+   * failure fences; its reason then names both attempts. One transient Docker failure therefore never
+   * quarantines healthy workspaces, while a persistent one still fails closed within one extra probe.
+   */
+  private async confirmedReaperAttestation(now: number): Promise<{ ok: boolean; reason?: string }> {
+    const attest = async (): Promise<FirewallAttestationResult> =>
+      await this.networkProfileManager.checkAttestation().catch((err: unknown) => ({
+        ok: false,
+        reason: `attestation probe failed: ${err instanceof Error ? err.message : String(err)}`,
+        observed: false
+      }));
+    const first = await attest();
+    if (first.ok || first.observed !== false) return first;
+    process.stderr.write(`${JSON.stringify({
+      level: 'warn',
+      time: now,
+      msg: 'host firewall attestation could not observe the host; re-attesting before any quarantine',
+      reason: first.reason
+    })}\n`);
+    const second = await attest();
+    if (second.ok) return second;
+    return { ok: false, reason: `${second.reason ?? 'verification failed'} (confirmation attestation; first attempt: ${first.reason ?? 'verification failed'})` };
+  }
+
   private async reapExpired(): Promise<void> {
     const now = Date.now();
     await this.sweepDocker(now);
     const hasDependencyWorkspaces = this.store.active().some((r) => r.status === 'ACTIVE' && r.networkProfile === 'dependency-access');
     if (hasDependencyWorkspaces) {
-      const attestation = await this.networkProfileManager.checkAttestation().catch(() => ({ ok: false, reason: 'attestation probe failed' }));
+      const attestation = await this.confirmedReaperAttestation(now);
       if (!attestation.ok) {
         for (const record of this.store.active()) {
           if (record.status === 'ACTIVE' && record.networkProfile === 'dependency-access') {
