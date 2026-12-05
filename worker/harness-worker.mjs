@@ -1021,6 +1021,13 @@ const handlers = {
       }
     }
 
+    // An offset at the end reads an empty final page; one past it names no byte of this file, so it is
+    // refused rather than reported as a negative length.
+    if (!Number.isSafeInteger(offset) || offset < 0) return fail('INVALID_INPUT', 'invalid offset');
+    if (offset > totalBytes) {
+      return fail('INVALID_INPUT', `offset ${offset} is beyond the end of the file (${totalBytes} bytes)`);
+    }
+
     // readAll is a 1 MiB page that honours offset and cursor like any other, so a truncated readAll
     // continues from its cursor instead of returning the first page again.
     const limit = input.readAll ? 1_048_576 : (input.limit ?? 65_536);
