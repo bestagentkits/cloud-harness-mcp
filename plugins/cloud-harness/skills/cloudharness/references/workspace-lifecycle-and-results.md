@@ -1,37 +1,21 @@
 # Workspace lifecycle, results, and recovery
 
-Every operation outside workspace listing/opening requires the exact opaque
-`workspaceId` returned by Cloud Harness. A workspace is owner-bound, and a
-principal may hold several concurrent counted workspaces up to the instance's
-configured `MAX_ACTIVE_WORKSPACES_PER_OWNER` limit; each is removed by close or TTL
-expiry. Pass `workspaceId` on every operation whenever more than one workspace is
-counted: an implicit target is refused with `CONFLICT` when it would be ambiguous.
+Workspace IDs are opaque and owner-bound. A principal may hold concurrent workspaces up to the configured `MAX_ACTIVE_WORKSPACES_PER_OWNER` limit; close or TTL expiry removes them. Pass `workspaceId` on each operation when more than one workspace is counted, otherwise ambiguous implicit targeting returns `CONFLICT`.
 
 ## Local workspaces
 
-A local server executes on the host as the user who started it; path
-confinement is not a sandbox. Single-folder (`--workspace`) servers expose one
-pre-opened workspace. Multi-folder (`--workspace-config`) servers pre-open every
-operator-registered folder; no tool can add one.
+A local server runs as its host user; path confinement is not a sandbox. Single-folder (`--workspace`) and multi-folder (`--workspace-config`) servers pre-open operator-registered folders; no tool adds one.
 
 - `workspace_open` returns `INVALID_INPUT`. Use `workspace_list`; each entry adds
   `name`, `root`, and `rootAvailable`.
-- IDs (`ws_local_...`) stay the same across restarts and change only if the
-  operator renames or moves a folder. A stale ID returns `NOT_FOUND`: re-list.
-- With more than one folder, omitting `workspaceId` returns `CONFLICT`. Over
-  stdio, `workspace_set_active` sets a default; the local HTTP endpoint rejects
-  it, so pass `workspaceId` on every call there.
-- Retryable `UNAVAILABLE` (and `rootAvailable: false`) means the folder vanished
-  or was replaced, for example a dropped mount. That workspace still answers
-  `workspace_status` and `workspace_close`; retry other tools after the operator
-  restores it.
-- `workspace_close` stops that folder's processes and never deletes files;
-  `workspace_recover` reopens it with the same ID.
+- IDs (`ws_local_...`) survive restarts unless a folder is renamed/moved; re-list on `NOT_FOUND`.
+- With multiple folders, omitting `workspaceId` returns `CONFLICT`. Stdio supports `workspace_set_active`; local HTTP does not, so pass the ID every time.
+- Retryable `UNAVAILABLE` and `rootAvailable: false` mean a folder vanished or was replaced (e.g. a dropped mount). Status and close still work; retry other tools after restoration.
+- `workspace_close` stops processes, never deletes local files; `workspace_recover` reopens the same ID.
 
 ## Result envelope
 
-MCP tool results provide formatted human-readable output and continuation markers
-in standard text content, while `structuredContent` carries the machine envelope:
+Standard MCP text content contains human-readable output and continuation markers; `structuredContent` carries the machine envelope:
 
 | Field | Meaning |
 | --- | --- |
@@ -44,13 +28,9 @@ in standard text content, while `structuredContent` carries the machine envelope
 | `truncated` | Output was cut at a configured or operation bound |
 | `cursor` | Continuation handle only for the operation that returned it |
 
-`message` and error messages are at most 2,000 characters. A cursor is at most
-256 characters. Not every truncated operation supports continuation; if no
-cursor is returned, narrow the request rather than inventing one.
+Messages are at most 2,000 characters and cursors 256. If a truncated result has no cursor, narrow the request.
 
-On failure `error` may also carry actionable detail fields: `resumeAction`
-(the safe next step, e.g. `reconcile_push`), and the compare-and-set operands
-`currentHeadOid`/`expectedHeadOid` and `currentRemoteOid`/`expectedRemoteOid`.
+Errors may include `resumeAction` (e.g. `reconcile_push`) and compare-and-set operands `currentHeadOid`/`expectedHeadOid` or `currentRemoteOid`/`expectedRemoteOid`.
 
 ## Error codes
 
@@ -103,6 +83,8 @@ after a failed default-profile open needs its own key.
 Clone an approved repository and start its bounded executor.
 
 - Required: `repositoryUrl` (credential-free HTTPS URL), `idempotencyKey`.
+  To open several repositories in one workspace, pass `repositories` instead;
+  see [multi-repository workspaces](multi-repository-workspaces.md).
 - Optional: `ref` (1–255 characters, cannot start with `-`), `fetchDepth`
   (0–100000; 0 clones full history), `shallowSince` (ISO date/datetime) —
   mutually exclusive, and omitting both keeps the default single-commit
@@ -114,8 +96,8 @@ Clone an approved repository and start its bounded executor.
   TCP 80/443 through an attested host firewall). Pass
   `networkProfile: "network-none"` only when the owner asks for isolation; it
   blocks all executor egress. The legacy `networkMode` field is rejected.
-- Returns workspace metadata including opaque `workspaceId`, status, network
-  profile, timestamps, and expiry. A fresh open usually also returns a
+- Optional `ttlSeconds` (60–86,400) and `idleTtlSeconds` (60–43,200) are clamped to `workspace_capabilities` `workspaceLifetime.maxWorkspaceLifetimeSeconds` and the granted lifetime; omit them for the defaults. Check `lifetime.capped` (`requestedSeconds`/`grantedSeconds`) before work that must end by `hardExpiresAt`.
+- Returns workspace metadata including opaque `workspaceId`, status, network profile, timestamps, expiry, and the `lifetime` block. A fresh open usually also returns a
   content-free `repositoryContext` summary (digest, discovered guidance paths,
   client targets, sizes, truncation, warnings). It is best-effort: its absence
   is not an error and does not mean the repository has no guidance.
@@ -125,10 +107,13 @@ Clone an approved repository and start its bounded executor.
   licence token, and report `verification: 'registry-signed'` with a
   `warnings` entry when a pre-release channel was mounted.
   `skillSets` projects library skills: [Skill sets](skill-sets.md).
+- `kitLocks` (at most two, needs `ENABLE_KIT_LOCK_INSTALL`) pins the kits of an
+  `agentkit.skill-lock/v1` lock as `kit-lock-<kitId>`: unusable locks return
+  `INVALID_INPUT`, missing locked skills `NOT_FOUND`; personal locks are refused.
 - Side effects: clone, state record, workspace directory, executor creation;
   may contact the approved repository host through the trusted clone broker.
 - Recovery: after a lost response, retry with the same key. A different key is
-  a new open request and may hit the one-active-workspace limit.
+  a new open request and may hit the active-workspace limit.
 
 <!-- cloudharness-example:workspace_open
 {"repositoryUrl":"https://github.com/example/project.git","ref":"main","idempotencyKey":"open-project-20260817"}
@@ -161,7 +146,7 @@ Inspect workspace and bound repository authorization capabilities without modify
 When `repositoryAccessReason` is present, the GitHub App installation cannot read the repository (for example it lacks the Contents permission), so `read` and `push` are false; an owner must approve the App's Contents permission.
 
 - Optional: `workspaceId`.
-- Returns high-level capabilities (`repository`, `workspace`), fine-grained permissions (`contents`, `issues`, `pullRequests`), and direct operation authorizations (`gitPush`, `issueCreate`, `pullRequestCreate`, `pullRequestDiff`, `commitList`, `compare`, `fileRead`, `releaseList`, `tagList`, etc.). `workspace.defaultNetworkProfile` reports the effective profile applied when `workspace_open` omits `networkProfile`, and the `repository` issue/pull-request flags reflect the permissions the verified installation actually grants. `githubActions.readOnly` lists actions served by the read-only-annotated `github_read`, which clients may group or pre-allow; `githubActions.gated` lists actions that stay on the destructive-annotated `github_action`.
+- Returns high-level capabilities (`repository`, `workspace`), fine-grained permissions (`contents`, `issues`, `pullRequests`), and direct operation authorizations (`gitPush`, `issueCreate`, `pullRequestCreate`, `pullRequestDiff`, `commitList`, `compare`, `fileRead`, `releaseList`, `tagList`, etc.). `workspace.defaultNetworkProfile` reports the effective profile applied when `workspace_open` omits `networkProfile`, and the `repository` issue/pull-request flags reflect the permissions the verified installation actually grants. `githubActions.readOnly` lists actions served by the read-only-annotated `github_read`, which clients may group or pre-allow; `githubActions.gated` lists actions that stay on the destructive-annotated `github_action`. `workspaceLifetime` (`defaultLifetimeSeconds`, `maxWorkspaceLifetimeSeconds`, `minLifetimeSeconds`, `defaultIdleTtlSeconds`) reports what the next `workspace_open` can be granted; it is also returned without a `workspaceId` when no workspace is active.
 - Read-only and safe to repeat.
 
 <!-- cloudharness-example:workspace_capabilities
@@ -205,7 +190,7 @@ Explicitly renew the active workspace idle lease or reactivate a recoverable exp
 Recover an active or recoverable expired workspace to active state, or inspect, patch, or export unpushed work.
 
 - Optional: `workspaceId`, `mode` (`resume` (default), `status`, `patch`, or `export`), `targetBranch`.
-- Returns restored active workspace, recovery status, unpushed patch, or branch recovery details.
+- Returns restored active workspace, recovery status, unpushed patch, or branch recovery details. Side effects: `status` and `patch` only read. `export` publishes: it commits every uncommitted change and pushes `HEAD` to `targetBranch` (default: the current branch). Use `patch` when nothing may be committed or pushed.
 
 <!-- cloudharness-example:workspace_recover
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","mode":"resume"}
@@ -244,6 +229,19 @@ Set the preferred active workspace for subsequent calls that omit `workspaceId`.
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa"}
 -->
 
+<!-- cloudharness-tool:workspace_repos_list -->
+### `workspace_repos_list`
+
+List the workspace's checkouts: `repositoryId`, `alias`, `repositoryUrl`, `ref`,
+`access`, `primary`, and `path` (`repos/<alias>`, or `.` for a single-repository
+workspace). Optional: `workspaceId`. Read-only; call it before passing `repositoryId`.
+
+<!-- cloudharness-tool:workspace_repo_status -->
+### `workspace_repo_status`
+
+Per checkout: `branch` (tracking line), `hasUncommitted`, and short `status`, or
+`error` when it cannot be read. Optional: `workspaceId`, `repositoryId`. Read-only.
+
 <!-- cloudharness-tool:secrets_list -->
 ### `secrets_list`
 
@@ -267,7 +265,7 @@ List available global and environment secret names and descriptions without reve
 Read the runner verdict on one coding agent (spawned from [execution and tasks](execution-and-tasks.md)).
 
 - Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`. `NOT_SUPPORTED` unless the owner enabled `AGENT_AUTONOMY_ENABLED`; then use `agent_status`.
-- `ready: false` while running (`nextAction: "WAIT"`). A success is `UNVERIFIED`, never `VERIFIED`: check the Definition of Done yourself. `UNKNOWN_EFFECTS` means a mutation's outcome is unknown: inspect the workspace before any retry. `PARTIAL` changed the workspace; `FAILED` did not (reads never count, see `evidence.reads`). A compacted agent has `outcome: null`: its evidence is gone. Follow `nextAction` (`RAISE_BUDGET`, `CONTINUE` with `continueFrom`, `INSPECT_LOGS`, `RECONCILE_EFFECTS`, `NONE`).
+- `ready: false` while running (`nextAction: "WAIT"`). A success is `UNVERIFIED`, never `VERIFIED`: check the Definition of Done yourself. `UNKNOWN_EFFECTS` means a mutation's outcome is unknown: inspect the workspace before any retry. `PARTIAL` changed the workspace; `FAILED` did not (reads never count, see `evidence.reads`). A compacted agent has `outcome: null`, `lineageSpend: null`, and `terminalReasonCode: null`: its evidence is gone. When `AGENT_MISSIONS_ENABLED` is on, `latestCheckpoint` summarizes the latest verified dirty-work checkpoint. Branch on `terminalReasonCode` and `lineageSpend`, and follow `nextAction` (`RAISE_BUDGET`, `CONTINUE` with `continueFrom`, `INSPECT_LOGS`, `RECONCILE_EFFECTS`, `NONE`).
 
 <!-- cloudharness-example:agent_result
 {"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}

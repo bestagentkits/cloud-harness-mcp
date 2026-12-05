@@ -25,7 +25,7 @@ export function ApprovalsBadge({ pageId, collapsed }: { pageId: PageId | undefin
         data-testid="approvals-badge"
         className={cn(
           'ml-auto rounded-full px-1.5 text-[0.6875rem] leading-5 font-medium tabular-nums animate-in fade-in-0 motion-reduce:animate-none',
-          partial ? 'border border-warning/50 text-warning' : 'bg-primary text-primary-foreground',
+          partial ? 'border border-warning text-foreground' : 'bg-primary text-primary-foreground',
           collapsed && 'sr-only'
         )}
       >

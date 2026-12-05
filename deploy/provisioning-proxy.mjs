@@ -1,5 +1,7 @@
 import { connect, isIP } from 'node:net';
 import http from 'node:http';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { lookup } from 'node:dns/promises';
 
 const listenHost = process.env.PROVISIONING_PROXY_HOST ?? '0.0.0.0';
@@ -195,10 +197,24 @@ server.on('connect', async (req, clientSocket, head) => {
   }
 });
 
-server.listen(listenPort, listenHost, () => {
-  process.stdout.write(`provisioning proxy listening on ${listenHost}:${listenPort}\n`);
-});
+// Only the launched process listens. This module also exports the host-validation helpers the unit
+// suite imports, and importing it must not bind a host port or install signal handlers: two test
+// workers importing it at once would otherwise fail the run with EADDRINUSE.
+const isEntryPoint = (() => {
+  try {
+    return process.argv[1] !== undefined
+      && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
 
-const shutdown = () => server.close(() => process.exit(0));
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+if (isEntryPoint) {
+  server.listen(listenPort, listenHost, () => {
+    process.stdout.write(`provisioning proxy listening on ${listenHost}:${listenPort}\n`);
+  });
+
+  const shutdown = () => server.close(() => process.exit(0));
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

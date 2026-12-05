@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { AgentIdSchema, IdempotencyKeySchema, WorkspaceIdSchema, WorkspaceNetworkExposureSchema } from './identifiers.js';
-import { ToolResultSchema } from './mcp-results.js';
+import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
+import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
 export const RunnerOperationSchema = z.enum([
   'workspace_open', 'workspace_list', 'workspace_status', 'workspace_capabilities', 'workspace_close',
   'workspace_lease_renew', 'workspace_recover', 'workspace_context', 'workspace_set_active',
-  'workspace_finalize',
+  'workspace_finalize', 'workspace_repos_finalize', 'workspace_repos_list', 'workspace_repo_status', 'workspace_repo_add', 'workspace_repo_remove',
   'files_list', 'files_read', 'files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move', 'files_mkdir', 'grep_search',
   'symbols_search', 'symbols_references',
   'exec_run', 'bash', 'shell_open', 'shell_io', 'shell_close',
@@ -24,10 +25,11 @@ export const RunnerOperationSchema = z.enum([
   'github_action', 'github_read', 'github_repository_create',
   'secrets_list',
   'packages_plan', 'packages_apply', 'packages_list', 'packages_status', 'packages_rollback', 'packages_remove',
-  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list',
+  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list',
   'model_provider_list', 'model_catalog_search', 'model_connection_verify',
   'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
-  'model_spend_summary'
+  'model_spend_summary',
+  'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
 
 export const ExternalPrincipalSchema = z.object({
@@ -67,6 +69,48 @@ export type ExternalPrincipal = z.infer<typeof ExternalPrincipalSchema>;
 export type RunnerPrincipalSelector = z.infer<typeof RunnerPrincipalSelectorSchema>;
 export type RunnerRequest = z.infer<typeof RunnerRequestSchema>;
 export type RunnerResponse = z.infer<typeof RunnerResponseSchema>;
+
+/** Durable state of one finalize or pull-request step of `workspace_repos_finalize`. */
+export const ReposFinalizeStepStatusSchema = z.enum(['PENDING', 'SUCCEEDED', 'FAILED', 'SKIPPED']);
+const ReposFinalizeStepErrorSchema = z.object({ code: ErrorCodeSchema, message: z.string().max(2_000), retryable: z.boolean() }).strict();
+/**
+ * The `data` of a `workspace_repos_finalize` result. The flow is never atomic: `status` is `succeeded` only
+ * when every requested step succeeded, `failed` when no repository was finalized, and `partial` otherwise,
+ * and earlier pushes stay in place when a later step fails.
+ */
+export const ReposFinalizeDataSchema = z.object({
+  workspaceId: z.string(),
+  status: z.enum(['succeeded', 'partial', 'failed']),
+  atomic: z.literal(false),
+  replayed: z.boolean(),
+  continueOnFailure: z.boolean(),
+  repositories: z.array(z.object({
+    repositoryId: z.string(),
+    alias: z.string(),
+    status: ReposFinalizeStepStatusSchema,
+    finalize: z.object({
+      status: ReposFinalizeStepStatusSchema,
+      commitSha: z.string().optional(),
+      branch: z.string().optional(),
+      pushed: z.boolean().optional(),
+      alreadyFinalized: z.boolean().optional(),
+      reason: z.string().max(2_000).optional(),
+      error: ReposFinalizeStepErrorSchema.optional()
+    }).strict(),
+    pullRequest: z.object({
+      status: ReposFinalizeStepStatusSchema,
+      number: z.number().int().positive().optional(),
+      url: z.string().optional(),
+      base: z.string(),
+      head: z.string().optional(),
+      reconciled: z.boolean().optional(),
+      reason: z.string().max(2_000).optional(),
+      error: ReposFinalizeStepErrorSchema.optional()
+    }).strict().optional()
+  }).strict())
+}).strict();
+export type ReposFinalizeStepStatus = z.infer<typeof ReposFinalizeStepStatusSchema>;
+export type ReposFinalizeData = z.infer<typeof ReposFinalizeDataSchema>;
 
 export const RepositoryCapabilitiesSchema = z.object({
   read: z.boolean(),
@@ -138,10 +182,26 @@ export const RepositoryOperationsSchema = z.object({
   deploymentsRun: z.boolean()
 }).passthrough();
 
+/**
+ * The lifetime a workspace_open request can receive on this instance. `maxWorkspaceLifetimeSeconds` is
+ * the ceiling a requested `ttlSeconds` is clamped to; it is never below the default lifetime.
+ */
+export const WorkspaceLifetimeCapabilitySchema = z.object({
+  defaultLifetimeSeconds: z.number().int(),
+  maxWorkspaceLifetimeSeconds: z.number().int(),
+  minLifetimeSeconds: z.number().int(),
+  defaultIdleTtlSeconds: z.number().int()
+}).strict();
+export type WorkspaceLifetimeCapability = z.infer<typeof WorkspaceLifetimeCapabilitySchema>;
+
 export const WorkspaceCapabilityResultSchema = z.object({
   workspaceId: z.string(),
   repository: z.string().nullable(),
   repositoryUrl: z.string(),
+  repositoryId: z.string().optional().describe('The repository of a multi-repository workspace these capabilities describe'),
+  repositoryAlias: z.string().optional(),
+  repositoryAccess: z.enum(['read-write', 'read-only']).optional()
+    .describe('read-only clamps every brokered write capability of this repository to false'),
   capabilities: z.object({
     repository: RepositoryCapabilitiesSchema,
     workspace: WorkspaceCapabilitiesSchema
@@ -156,7 +216,9 @@ export const WorkspaceCapabilityResultSchema = z.object({
     gated: z.array(z.string())
   }).strict().optional().describe('Which GitHub actions are read-only (served by the read-only-annotated github_read, which clients may group or pre-allow) and which stay gated on github_action'),
   githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema.optional()
-    .describe('Principal-level availability of github_repository_create; independent of the workspace repository')
+    .describe('Principal-level availability of github_repository_create; independent of the workspace repository'),
+  workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional()
+    .describe('Lifetime limits for the next workspace_open on this instance')
 }).passthrough();
 
 /**
@@ -166,7 +228,8 @@ export const WorkspaceCapabilityResultSchema = z.object({
 export const PrincipalCapabilityResultSchema = z.object({
   workspaceId: z.null(),
   repository: z.null(),
-  githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema
+  githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema,
+  workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional()
 }).strict();
 
 export type RepositoryCapabilities = z.infer<typeof RepositoryCapabilitiesSchema>;
@@ -298,7 +361,10 @@ export const AgentProxyOperationSchema = z.enum([
   'files_mkdir',
   'grep_search',
   'symbols_search',
-  'symbols_references'
+  'symbols_references',
+  'exec_run',
+  'git_status',
+  'git_diff'
 ]);
 
 /**
@@ -315,11 +381,15 @@ export const AGENT_PROXY_REPLAY_CLASS = {
   grep_search: 'read-safe',
   symbols_search: 'read-safe',
   symbols_references: 'read-safe',
+  git_status: 'read-safe',
+  git_diff: 'read-safe',
   files_write: 'conditional-write',
   files_apply_patch: 'conditional-write',
   files_mkdir: 'conditional-write',
   files_delete: 'destructive',
-  files_move: 'destructive'
+  files_move: 'destructive',
+  // A command's effect cannot be observed afterwards, so a lost outcome always stays unknown.
+  exec_run: 'destructive'
 } as const satisfies Record<z.infer<typeof AgentProxyOperationSchema>, AgentProxyReplayClass>;
 
 /**
@@ -366,7 +436,60 @@ export const AgentUsageSchema = z.object({
   wallTimeMs: z.number().int().nonnegative()
 }).strict();
 
+/**
+ * What ended an agent, classified from its persisted terminal reason. A client branches on this
+ * instead of parsing the reason text. `UNCLASSIFIED` is honest: a reason the runner did not write
+ * itself and that names no structured refusal code cannot be classified at read time.
+ */
+export const AgentTerminalReasonCodeSchema = z.enum([
+  'TTL_EXPIRED',
+  'OUTPUT_BYTES_EXHAUSTED',
+  'USAGE_RECORDS_EXHAUSTED',
+  'SESSION_SIZE_EXCEEDED',
+  'GATEWAY_BUDGET_REFUSED',
+  'RUNTIME_EXITED',
+  'RUNNER_STOPPING',
+  'RUNNER_RESTART',
+  'UNCLASSIFIED'
+]);
+
 const instant = z.iso.datetime({ offset: true });
+
+/**
+ * The gateway lease accounting the runner enforces for one agent, as the spend ledger holds it.
+ * `usage` reports what the provider billed; this reports the reservation the runner admitted and
+ * what the gateway's frozen settlement charged, which is the bound a refusal actually compares
+ * against. The token dimensions are null until the settlement records them.
+ */
+export const AgentLeaseAccountingSchema = z.object({
+  state: z.enum(['reserved', 'issuing', 'settled', 'unreconciled', 'released']),
+  reservedMicros: z.number().int().nonnegative(),
+  chargedMicros: z.number().int().nonnegative().nullable(),
+  tokens: z.object({
+    prompt: z.number().int().nonnegative().nullable(),
+    cacheRead: z.number().int().nonnegative().nullable(),
+    cacheWrite: z.number().int().nonnegative().nullable(),
+    output: z.number().int().nonnegative().nullable(),
+    reasoning: z.number().int().nonnegative().nullable()
+  }).strict(),
+  settledAt: instant.nullable()
+}).strict();
+
+/**
+ * Cumulative estimated spend across an agent lineage (the root agent, its continuations, and its
+ * delegated children) from the durable spend ledger. Null when the ledger holds no row for the
+ * agent's lease or after compaction. `limitMicros` and `remainingMicros` are null unless the
+ * operator configured `AGENT_MAX_COST_MICROS_PER_LINEAGE`.
+ */
+export const AgentLineageSpendSchema = z.object({
+  lineageRootId: AgentIdSchema,
+  settledMicros: z.number().int().nonnegative(),
+  reservedMicros: z.number().int().nonnegative(),
+  unreconciledMicros: z.number().int().nonnegative(),
+  committedMicros: z.number().int().nonnegative(),
+  limitMicros: z.number().int().nonnegative().nullable(),
+  remainingMicros: z.number().int().nonnegative().nullable()
+}).strict();
 
 /**
  * A persisted Pi session. `continuable` means a new agent may continue the conversation through
@@ -412,7 +535,12 @@ export const AgentLiveStatusDataSchema = z.object({
   expiresAt: instant,
   budget: AgentBudgetSchema,
   usage: AgentUsageSchema,
+  // Null when the ledger holds no row for this agent's lease, which a compacted agent's tombstone
+  // never does.
+  lease: AgentLeaseAccountingSchema.nullable(),
+  lineageSpend: AgentLineageSpendSchema.nullable(),
   terminalReason: z.string().max(2_000).nullable(),
+  terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
   // Present only for agents spawned with session persistence on.
   session: AgentSessionStatusSchema.optional(),
@@ -513,6 +641,7 @@ export const AgentResultDataSchema = z.object({
   outcome: AgentOutcomeSchema.nullable(),
   nextAction: AgentNextActionSchema,
   terminalReason: z.string().max(2_000).nullable(),
+  terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
   startedAt: instant.nullable(),
   terminalAt: instant.nullable(),
@@ -520,11 +649,15 @@ export const AgentResultDataSchema = z.object({
   // Null once the agent is compacted: its usage and effect evidence are gone.
   budget: AgentBudgetSchema.nullable(),
   usage: AgentUsageSchema.nullable(),
+  lease: AgentLeaseAccountingSchema.nullable(),
+  lineageSpend: AgentLineageSpendSchema.nullable(),
   evidence: z.object({ effects: AgentEffectCountsSchema, reads: z.number().int().nonnegative() }).strict().nullable(),
   session: AgentSessionStatusSchema.optional(),
   run: AgentRunStatusSchema.optional(),
   continuedFrom: AgentIdSchema.nullable().optional(),
   runtime: AgentRuntimeKindSchema.optional(),
+  // Present only when AGENT_MISSIONS_ENABLED is on; null when no active checkpoint exists or after compaction.
+  latestCheckpoint: AgentCheckpointSummarySchema.nullable().optional(),
   compacted: z.literal(true).optional()
 }).strict();
 
@@ -534,6 +667,9 @@ export type AgentMessageMode = z.infer<typeof AgentMessageModeSchema>;
 export type AgentMessageDeliveryState = z.infer<typeof AgentMessageDeliveryStateSchema>;
 export type AgentBudget = z.infer<typeof AgentBudgetSchema>;
 export type AgentUsage = z.infer<typeof AgentUsageSchema>;
+export type AgentLeaseAccounting = z.infer<typeof AgentLeaseAccountingSchema>;
+export type AgentLineageSpend = z.infer<typeof AgentLineageSpendSchema>;
+export type AgentTerminalReasonCode = z.infer<typeof AgentTerminalReasonCodeSchema>;
 export type AgentStatusData = z.infer<typeof AgentStatusDataSchema>;
 export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
 export type AgentSpawnData = z.infer<typeof AgentSpawnDataSchema>;

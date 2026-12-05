@@ -153,6 +153,8 @@ const errorOf = async (promise: Promise<unknown>) => {
   throw new Error('expected the call to fail');
 };
 
+// Workspace and repository tiers verify each opened descriptor through /proc/self/fd, which only
+// the runner's Linux host provides, so a Windows host cannot serve them.
 describe.skipIf(!servesWorkspaceTiers)('skills extension workspace binding', () => {
   it('never shows workspace or repository skills to an unbound request', async () => {
     const { openWorkspace, write, list, get, read } = setup();

@@ -5,11 +5,8 @@ description: "Operate Cloud Harness MCP safely and effectively: open isolated re
 
 # Cloud Harness MCP
 
-Use Cloud Harness as a private, single-owner remote coding harness. It clones an
-approved repository into a TTL-limited executor and exposes bounded MCP tools.
-This skill guides effective and safe tool use; it does not grant credentials,
-host access, Docker authority, deployment authority, or permission to weaken
-network isolation.
+Cloud Harness clones an approved repository into a TTL-limited executor.
+This skill grants no credentials, host access, Docker or deployment authority, or permission to weaken isolation.
 
 ## Read the relevant reference
 
@@ -18,15 +15,18 @@ network isolation.
 | Install the skill, connect a client, use the MCP gateway surface, or understand trust boundaries | [Installation and security](references/installation-and-security.md) |
 | Choose a tool and locate its detailed contract | [Tool reference index](references/tool-reference.md) |
 | Open, recover, inspect, or close a workspace; interpret results/errors | [Workspace lifecycle and results](references/workspace-lifecycle-and-results.md) |
-| List, read, write, patch, move, delete, grep, or search symbols | [Files and search](references/files-and-search.md) |
+| Work across several repositories in one workspace, choose `repositoryId`, or handle a `read-only` repository | [Multi-repository workspaces](references/multi-repository-workspaces.md) |
+| Read, edit, or search files and symbols, including partial reads and binary previews | [Files and search](references/files-and-search.md) |
 | Run a command, interactive shell, coding session, or dependency task | [Execution and tasks](references/execution-and-tasks.md) |
 | Install, update, roll back, or uninstall a durable CLI tool for every workspace | [Managed packages](references/managed-packages.md) |
 | Inspect or change Git state, transfer origin refs, or use worktrees | [Git and worktrees](references/git-and-worktrees.md) |
 | Run an automated merge train: branch locks, commit statuses, check runs, review state, workflow dispatch and re-runs | [GitHub merge train](references/github-merge-train.md) |
+| Review or draft webhook automation rules (GitHub, Linear, Jira, custom), disable a rule, or read and cancel automation runs | [Webhook automations](references/webhook-automations.md) |
 | Create a new organization repository and bootstrap it (only when the user explicitly asks) | [GitHub repository bootstrap](references/github-repository-bootstrap.md) |
 | Read/run repository skills, hooks, knowledge (memories & journals), or deployments | [Repository automation](references/repository-automation.md) |
 | Snapshot, list, read, restore, or delete retained artifacts | [Retained artifacts](references/artifacts.md) |
 | Choose a subagent model, check a connection, save an agent model profile, or read estimated model spend | [Models and spend](references/models-and-spend.md) |
+| Explain where a finished coding-agent run spent time, tokens, and cost; compare profiles; export a run trace | [Agent traces](references/agent-traces.md) |
 
 Read a reference before using an unfamiliar, destructive, networked, or
 recovery-sensitive operation. The references are bundled with this skill and do
@@ -73,10 +73,22 @@ Details: [Repository automation](references/repository-automation.md#skills).
 ## MCP Events
 
 The remote HTTP endpoint also advertises MCP Events (`events/list`,
-`events/subscribe`, `events/unsubscribe`, webhook delivery only) for four
+`events/subscribe`, `events/unsubscribe`, webhook delivery only) for
 terminal-state notifications: `cloudharness.task.completed`,
-`cloudharness.task.failed`, `cloudharness.agent.settled`, and
-`cloudharness.agent.failed`. These are client-side protocol subscriptions, not
+`cloudharness.task.failed`, `cloudharness.agent.settled`,
+`cloudharness.agent.failed`, and, for owner-configured webhook automations,
+`cloudharness.automation.completed` and `cloudharness.automation.failed`
+(filter by `ruleId` or `workflowId`; read the result with `automation_run_get`,
+see [Webhook automations](references/webhook-automations.md); a coding run whose
+policy holds a step for the owner waits in `WAITING_FOR_HUMAN` until the owner
+approves or denies it on the Dashboard, and no tool approves on the owner's
+behalf), plus
+`cloudharness.notification.created` when the operator enabled the notification
+inbox (filter by `kind`; the payload is a notification id, kind, subject id,
+short title, and Dashboard link; a finished automation adds optional `links` to
+its source issue, agent trace, and the pull request a coding run opened; no MCP
+tool reads the inbox). These are
+client-side protocol subscriptions, not
 tools: only the host client subscribes, with its own HTTPS callback and secret,
 so never try to create one through a tool call or a workspace command. An event
 carries ids, status, codes, and timestamps only, so after one arrives call
@@ -122,7 +134,11 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    `toolkits: [{ kind: 'agentkit', kitId: 'engineer', channel: 'stable' }]`; they
    require operator-pinned registry key material and a stored licence token, are
    always `owner`-scoped, and fail closed with an actionable error when either is
-   missing. Never pass a credential in a tool argument.
+   missing. Never pass a credential in a tool argument. To reproduce a machine's
+   installed kit skills, pass its `agentkit.skill-lock/v1` document in
+   `kitLocks` instead of hand-written `agentkit` selections; the instance must
+   enable it, and a lock with non-kit entries is refused rather than installed
+   in part.
 2. **Open and set active context.** Call `workspace_open` with a fresh
    idempotency key. Preserve the returned opaque `workspaceId` exactly. A
    principal may hold several concurrent workspaces, bounded by the instance's
@@ -133,6 +149,14 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    records. Anything else returns `CONFLICT` naming the candidates.
    `workspace_open` never moves that preference, so repin deliberately when you
    switch repositories.
+   When one change spans repositories, open them together with `repositories`
+   instead of `repositoryUrl`; each checkout lives at `repos/<alias>/`, Git and
+   GitHub tools then need `repositoryId`, and `read-only` access blocks only
+   brokered writes, not file edits. Add or remove a checkout later with
+   `workspace_repo_add`/`workspace_repo_remove`, search every checkout
+   with `scope: "all"`, and publish across checkouts in order with
+   `workspace_repos_finalize` (not atomic: check its `status`). Details:
+   [Multi-repository workspaces](references/multi-repository-workspaces.md).
    On a local server (its instructions say "local stdio workspace" or "local
    multi-workspace server"), workspaces are already open and `workspace_open`
    is refused: call `workspace_list`, choose by `name`/`root`, and pass that
@@ -185,7 +209,11 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    - Use interactive `shell_*` or `sessions_*` only when terminal state is required.
    - For `privileged: true` commands in Cloudflare Access mode, expect
      `PRIVILEGE_APPROVAL_REQUIRED` and wait for the operator to approve the
-     grant in the dashboard, then pass `approvalGrantToken`.
+     grant in the dashboard, then pass `approvalGrantToken`. `skills_run` is
+     gated the same way, and its grant binds the whole request (`name`,
+     `script`, `expectedContentSha256`, `source`, `timeoutMs`, `args`): resend
+     it unchanged with `approvalGrantToken`. A changed retry is `FORBIDDEN` and
+     leaves the grant unused, so do not ask for a new approval.
    - Injected secrets are available to container processes automatically; never
      attempt to print, echo, or exfiltrate secret values.
 7. **Git workflow and finalization.**
@@ -230,6 +258,7 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
 | Durable repository note | `memories_*` | never store credentials or personal data |
 | Retain build output / snapshot | `artifacts_snapshot` | unmetered workspace disk retention |
 | Model for a subagent | `model_profile_list`, then `model_profile_validate` before a save | `model_profile_create` (owner activates it) |
+| Webhook automation rules and runs | `automation_rules_list`, `automation_runs_list`, `automation_run_get` | `automation_rule_create` (owner enables it), `automation_rule_disable`, `automation_run_cancel` |
 
 ## Mandatory safety rules
 

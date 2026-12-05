@@ -71,6 +71,9 @@ export const ProviderCredentialMetadataSchema = z.object({
   provider: ModelProviderKindSchema,
   authMode: ProviderAuthModeSchema,
   activeVersion: z.number().int().positive(),
+  // The fence rotate and delete check. Clients must send the generation they last read, so a
+  // projection that omitted it made every fence compare against a guessed 1.
+  generation: z.number().int().positive(),
   status: ProviderCredentialStatusSchema,
   syncStatus: ProviderCredentialSyncStatusSchema,
   createdAt: z.number().int(),
@@ -123,7 +126,7 @@ export const AgentModelProfileInputSchema = z.object({
   customUpstreamUrl: z.string().url().max(1024).optional(),
   pricing: AgentModelPricingSchema,
   limits: AgentModelLimitsSchema,
-  maxProxyOperations: z.array(AgentProxyOperationSchema).min(1).max(10),
+  maxProxyOperations: z.array(AgentProxyOperationSchema).min(1).max(AgentProxyOperationSchema.options.length),
   // A draft connection check of this exact route; the runner attaches its stored
   // result to the new revision on a full match and otherwise ignores it.
   verificationRef: ModelVerificationRefSchema.optional(),
@@ -139,7 +142,7 @@ export const AgentModelProfileUpdateInputSchema = z.object({
   customUpstreamUrl: z.string().url().max(1024).optional(),
   pricing: AgentModelPricingSchema.optional(),
   limits: AgentModelLimitsSchema.optional(),
-  maxProxyOperations: z.array(AgentProxyOperationSchema).min(1).max(10).optional(),
+  maxProxyOperations: z.array(AgentProxyOperationSchema).min(1).max(AgentProxyOperationSchema.options.length).optional(),
   expectedGeneration: z.number().int().positive(),
   verificationRef: ModelVerificationRefSchema.optional(),
   catalogPriceRef: ModelCatalogPriceRefSchema.optional()

@@ -13,9 +13,8 @@ const unwrap = <T>(body: unknown) => (body as { data: T }).data;
 const enc = encodeURIComponent;
 
 /**
- * The credential fence. The runner's list and rotate responses omit `generation` today, so
- * this falls back to 1 exactly as the classic Dashboard does; after a rotation the runner
- * refuses rotate and delete with 409 until the contract carries the field.
+ * The credential fence. The runner's list and rotate responses carry `generation` since #493; the
+ * fallback keeps a Dashboard pointed at an older runner working.
  */
 export const credentialGeneration = (credential: ProviderCredential) => credential.generation ?? 1;
 

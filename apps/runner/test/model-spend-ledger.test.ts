@@ -324,4 +324,154 @@ describe('ModelSpendLedger', () => {
     }
     expect(() => ledger.setPolicy('principal-a', { period: 'day', limitMicros: 1 }, NOW)).toThrow(expect.objectContaining({ code: 'LIMIT_EXCEEDED' }));
   });
+
+  it('adds lineage_root_id additively to a pre-migration table and still counts pre-migration root rows', () => {
+    const database = new DatabaseSync(':memory:');
+    databases.push(database);
+    // Simulate a pre-migration table created before lineage_root_id existed.
+    database.exec(`
+      CREATE TABLE model_spend_ledger (
+        lease_id TEXT PRIMARY KEY,
+        principal_id TEXT NOT NULL,
+        profile_key TEXT NOT NULL,
+        revision_id TEXT,
+        agent_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        day_key TEXT NOT NULL,
+        month_key TEXT NOT NULL,
+        reserved_micros INTEGER NOT NULL CHECK(reserved_micros >= 0),
+        state TEXT NOT NULL CHECK(state IN ('reserved', 'issuing', 'settled', 'unreconciled', 'released')),
+        charged_micros INTEGER CHECK(charged_micros IS NULL OR charged_micros >= 0),
+        prompt_tokens INTEGER,
+        cache_read_tokens INTEGER,
+        cache_write_tokens INTEGER,
+        output_tokens INTEGER,
+        reasoning_tokens INTEGER,
+        gateway_boot_id TEXT,
+        created_at INTEGER NOT NULL,
+        settled_at INTEGER
+      );
+    `);
+    const rootId = `agent_${'a'.repeat(24)}`;
+    database.prepare(`INSERT INTO model_spend_ledger
+      (lease_id, principal_id, profile_key, revision_id, agent_id, workspace_id, day_key, month_key,
+       reserved_micros, state, charged_micros, gateway_boot_id, created_at, settled_at)
+      VALUES ('lease_legacy', 'principal-a', 'static:default', NULL, ?, 'ws_1', '2026-10-17', '2026-10',
+              500, 'settled', 250, 'boot-1', ?, ?)`).run(rootId, NOW, NOW);
+
+    const ledger = new ModelSpendLedger(database, { log: vi.fn() });
+    expect(ledger.find('lease_legacy')).toMatchObject({ agentId: rootId, lineageRootId: null, chargedMicros: 250 });
+    expect(ledger.lineageTotals('principal-a', rootId)).toEqual({
+      settledMicros: 250, reservedMicros: 0, unreconciledMicros: 0, committedMicros: 250
+    });
+
+    // A continuation admitted after migration adds on top of the pre-migration root row.
+    const successor = admission({ agentId: `agent_${'b'.repeat(24)}`, lineageRootId: rootId, reservedMicros: 300 });
+    ledger.admit(successor);
+    expect(ledger.find(successor.leaseId)?.lineageRootId).toBe(rootId);
+    expect(ledger.lineageTotals('principal-a', rootId)).toEqual({
+      settledMicros: 250, reservedMicros: 300, unreconciledMicros: 0, committedMicros: 550
+    });
+  });
+
+  it('tracks cumulative lineage totals across settled, reserved, unreconciled and released rows per principal', () => {
+    const { ledger } = ledgerFixture();
+    const rootId = `agent_${'c'.repeat(24)}`;
+    const root = admission({ agentId: rootId, lineageRootId: rootId, reservedMicros: 400 });
+    const child = admission({ agentId: `agent_${'d'.repeat(24)}`, lineageRootId: rootId, reservedMicros: 300 });
+    const continuation = admission({ agentId: `agent_${'e'.repeat(24)}`, lineageRootId: rootId, reservedMicros: 250 });
+    const cancelledBeforeIssue = admission({ agentId: `agent_${'f'.repeat(24)}`, lineageRootId: rootId, reservedMicros: 900 });
+    const otherPrincipal = admission({ principalId: 'principal-b', agentId: rootId, lineageRootId: rootId, reservedMicros: 5_000 });
+    const otherLineage = admission({ agentId: `agent_${'g'.repeat(24)}`, reservedMicros: 7_000 });
+
+    ledger.admit(root);
+    ledger.admit(child);
+    ledger.admit(continuation);
+    ledger.admit(cancelledBeforeIssue);
+    ledger.admit(otherPrincipal);
+    ledger.admit(otherLineage);
+
+    ledger.markIssuing(root.leaseId);
+    ledger.settle(root.leaseId, { revoked: true, gatewayBootId: 'boot-1', settlement: settlement(root.leaseId, { costMicros: 120 }) }, NOW);
+    ledger.markIssuing(child.leaseId);
+    ledger.settle(child.leaseId, undefined, NOW); // unreconciled at 300
+    ledger.settle(cancelledBeforeIssue.leaseId, { revoked: false, gatewayBootId: 'boot-1' }, NOW); // released at 0
+
+    expect(ledger.lineageTotals('principal-a', rootId)).toEqual({
+      settledMicros: 120,
+      reservedMicros: 250,
+      unreconciledMicros: 300,
+      committedMicros: 670
+    });
+    expect(ledger.lineageTotals('principal-b', rootId).committedMicros).toBe(5_000);
+  });
+
+  it('enforces lineageLimitMicros atomically at admission and frees headroom on settlement', () => {
+    const { ledger } = ledgerFixture();
+    const rootId = `agent_${'h'.repeat(24)}`;
+    const first = admission({ agentId: rootId, lineageRootId: rootId, reservedMicros: 600, lineageLimitMicros: 1_000 });
+    ledger.admit(first);
+
+    const refused = admission({ agentId: `agent_${'i'.repeat(24)}`, lineageRootId: rootId, reservedMicros: 401, lineageLimitMicros: 1_000 });
+    expect(() => ledger.admit(refused)).toThrow(expect.objectContaining({
+      code: 'LIMIT_EXCEEDED',
+      status: 429,
+      retryable: false,
+      message: expect.stringMatching(new RegExp(`agent lineage spend ceiling would be exceeded; estimated committed 600 of 1000 micros for lineage ${rootId}, so at most 400 micros of headroom remain`))
+    }));
+    expect(ledger.find(refused.leaseId)).toBeUndefined();
+
+    // Settling the first run at actual cost 150 frees 450 micros of headroom (850 left).
+    ledger.markIssuing(first.leaseId);
+    ledger.settle(first.leaseId, { revoked: true, gatewayBootId: 'boot-1', settlement: settlement(first.leaseId, { costMicros: 150 }) }, NOW);
+    const second = admission({ agentId: `agent_${'j'.repeat(24)}`, lineageRootId: rootId, reservedMicros: 850, lineageLimitMicros: 1_000 });
+    expect(() => ledger.admit(second)).not.toThrow();
+    expect(ledger.lineageTotals('principal-a', rootId)).toEqual({
+      settledMicros: 150, reservedMicros: 850, unreconciledMicros: 0, committedMicros: 1_000
+    });
+
+    // Reject invalid negative ceiling.
+    expect(() => ledger.admit(admission({ lineageLimitMicros: -1 }))).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }));
+  });
+
+  it('clamps headroom at zero after an overrun settlement and refuses even zero-cost spawns', () => {
+    const { ledger } = ledgerFixture();
+    const rootId = `agent_${'k'.repeat(24)}`;
+    const first = admission({ agentId: rootId, lineageRootId: rootId, reservedMicros: 500, lineageLimitMicros: 600 });
+    ledger.admit(first);
+    ledger.markIssuing(first.leaseId);
+    // Gateway settlement reports an overrun above both the run reservation and the lineage ceiling.
+    ledger.settle(first.leaseId, {
+      revoked: true,
+      gatewayBootId: 'boot-1',
+      settlement: settlement(first.leaseId, { costMicros: 750, overrunCostMicros: 250 })
+    }, NOW);
+    expect(ledger.lineageTotals('principal-a', rootId)).toEqual({
+      settledMicros: 750, reservedMicros: 0, unreconciledMicros: 0, committedMicros: 750
+    });
+    expect(() => ledger.admit(admission({ agentId: `agent_${'l'.repeat(24)}`, lineageRootId: rootId, reservedMicros: 0, lineageLimitMicros: 600 })))
+      .toThrow(expect.objectContaining({
+        code: 'LIMIT_EXCEEDED',
+        status: 429,
+        retryable: false,
+        message: expect.stringContaining('so at most 0 micros of headroom remain')
+      }));
+  });
+
+  it('uses exact index seeks for both lineageTotals branches without scanning principal history', () => {
+    const { database } = ledgerFixture();
+    const rootId = `agent_${'m'.repeat(24)}`;
+    const plan = database.prepare(`EXPLAIN QUERY PLAN
+      SELECT COALESCE(SUM(settled), 0) FROM (
+        SELECT CASE WHEN state='settled' THEN charged_micros ELSE 0 END AS settled
+        FROM model_spend_ledger WHERE principal_id=? AND lineage_root_id=?
+        UNION ALL
+        SELECT CASE WHEN state='settled' THEN charged_micros ELSE 0 END AS settled
+        FROM model_spend_ledger WHERE principal_id=? AND lineage_root_id IS NULL AND agent_id=?
+      )`).all('principal-a', rootId, 'principal-a', rootId) as Array<{ detail: string }>;
+    const details = plan.map((row) => row.detail).join('\n');
+    expect(details).toContain('USING INDEX model_spend_ledger_lineage');
+    expect(details).toContain('USING INDEX model_spend_ledger_legacy_agent');
+    expect(details).not.toContain('SCAN model_spend_ledger');
+  });
 });

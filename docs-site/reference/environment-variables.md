@@ -31,7 +31,47 @@ Copy `.env.example` to `.env` and replace all `change-me` placeholder secrets be
 | `API_KEY_GATEWAY_ACCESS_AUDIENCE` | `—` | Optional | Optional configuration. |
 | `API_KEY_GATEWAY_SERVICE_SUBJECT` | `cf-service:base64url-cloudflare-service-token-client-id` | Optional | Optional configuration. |
 | `API_KEY_GATEWAY_PUBLIC_URL` | `https://api.harness.zuey.me/mcp` | Optional | Optional configuration. |
-| `ACCESS_LEGACY_OWNER_ID` | `owner` | Optional | Worker-only secrets CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are configured with Wrangler, never here. Exact one-time legacy owner binding for the first Access rollout: |
+| `AGENTKIT_AUTH_ENABLED` | `false` | Optional | Worker-only secrets CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are configured with Wrangler, never here. Optional agentkit.best sign-in lane, in either AUTH_MODE. The resource host must be in API_PUBLIC_HOSTS and must not sit behind the Cloudflare Access application. Subjects are agentkit.best account IDs. |
+| `AGENTKIT_AUTH_RESOURCE` | `https://harness.agentkit.best/mcp` | Optional | Optional configuration. |
+| `AGENTKIT_AUTH_SUBJECTS` | `—` | Optional | Optional configuration. |
+| `AUTOMATIONS_ENABLED` | `false` | Optional | Optional webhook-triggered automations. Set the same value for the API (public ingress at /integrations/webhooks/{provider}/{connectionId}) and the runner (workflow admission). |
+| `AUTOMATIONS_MAX_CONCURRENT_WORKFLOWS` | `2` | Optional | Instance-wide ceiling on automation workflows holding a workspace at once (runner). |
+| `AGENT_POLICIES_ENABLED` | `false` | Optional | Optional owner-authored agent execution policies (runner): Dashboard Settings > Agent policies, project policies and the gate simulation. Off by default; the Dashboard shows a notice while off. |
+| `AGENT_CODING_ENABLED` | `false` | Optional | Optional policy-brokered coding automations (runner): a rule with a coding action may edit, test, commit, push an agent/ branch and open a pull request. Needs AGENT_POLICIES_ENABLED and AUTOMATIONS_ENABLED. Off by default; setting it back to false stops running coding workflows. |
+| `AGENT_CODING_PACKAGE_INSTALL_ENABLED` | `false` | Optional | Lockfile-only, scripts-off package installs for coding runs. Off by default; policy still decides. |
+| `AGENT_APPROVALS_ENABLED` | `false` | Optional | Owner approval of held coding steps (runner): a step the policy requires approval for waits as WAITING_FOR_HUMAN for one Dashboard decision. Off by default: such a step fails as ACTION_DENIED:APPROVALS_DISABLED, and turning it off fails runs that are still waiting. |
+| `AGENT_APPROVAL_TTL_MINUTES` | `60` | Optional | Longest wait for a decision, in minutes (1-10080); the policy's approval TTL and the workspace lease can shorten it. |
+| `AGENT_TRACES_ENABLED` | `false` | Optional | Optional durable agent run traces (runner). Off by default. Traces store timings, tokens, cost, outcomes and digests, never prompts, model output or raw tool arguments. |
+| `AGENT_TRACE_RETENTION_DAYS` | `14` | Optional | Days a finished trace is kept, counted from its latest span, before the retention purge removes it (1-90). A trace whose automation workflow is still waiting for an approval is kept, and stays readable, until the workflow ends. |
+| `AGENT_TRACE_MAX_SPANS` | `2000` | Optional | Spans kept per trace; further spans are dropped behind one truncation marker (16-10000). |
+| `AGENT_TRACE_MAX_PER_PRINCIPAL` | `5000` | Optional | Traces kept per principal; the oldest finished traces are removed first, never one whose automation workflow has not ended (10-100000). |
+| `AGENT_TRACE_PREVIEW_BYTES` | `0` | Optional | Bytes of redacted tool-input preview stored per tool span; 0 stores digests only (0-512). |
+| `AGENT_GLOBAL_ACTIVE` | `16` | Optional | Subagent runtime limits (runner). Compose already sets AGENT_IMAGE, AGENT_GATEWAY_URL and AGENT_PROFILES_FILE; elsewhere, setting any AGENT_* limit below also requires those, or the runner refuses to start. Active agents at once across the instance (1-1000); workspace &lt;= principal &lt;= global. |
+| `AGENT_PRINCIPAL_ACTIVE` | `8` | Optional | Active agents at once per principal (1-1000). |
+| `AGENT_WORKSPACE_ACTIVE` | `4` | Optional | Active agents at once per workspace (1-100). |
+| `AGENT_PARENT_ACTIVE` | `2` | Optional | Active child agents at once under one parent agent (1-100); cannot exceed AGENT_WORKSPACE_ACTIVE. |
+| `AGENT_WORKSPACE_LIFETIME_RECORDS` | `1000` | Optional | Spawn and message records one workspace may create over its life (1-100000); further ones get 429. |
+| `AGENT_MIN_TTL_SECONDS` | `30` | Optional | Shortest TTL an agent_spawn request may ask for, in seconds (1-3600); cannot exceed the longest. |
+| `AGENT_MAX_TTL_SECONDS` | `3600` | Optional | Longest TTL an agent_spawn request may ask for, in seconds (1-86400). |
+| `AGENT_MAX_PROMPT_BYTES` | `131072` | Optional | Largest agent_spawn prompt, in bytes (1-131072). |
+| `AGENT_MAX_MESSAGE_BYTES` | `65536` | Optional | Largest agent_message body, in bytes (1-65536). |
+| `AGENT_MAX_OUTPUT_BYTES` | `262144` | Optional | Largest output budget one agent may request, in bytes (1-10485760). |
+| `AGENT_MAX_LOG_BYTES` | `4194304` | Optional | Log bytes kept per agent; older log bytes are dropped first (1-67108864). |
+| `AGENT_MAX_LOG_EVENTS` | `10000` | Optional | Log events kept per agent (1-100000). |
+| `AGENT_MAX_LOG_EVENT_BYTES` | `16384` | Optional | Largest single log event, in bytes (1-65536). |
+| `AGENT_GLOBAL_RETAINED_ROWS` | `100000` | Optional | Retained agent rows across the instance (1-10000000). Agent records plus compacted tombstones past a cap refuse new spawns with 429; log events past a cap trim the oldest log of the agent being written. Row caps must satisfy workspace &lt;= principal &lt;= global. |
+| `AGENT_PRINCIPAL_RETAINED_ROWS` | `50000` | Optional | Retained agent rows per principal (1-1000000). |
+| `AGENT_WORKSPACE_RETAINED_ROWS` | `10000` | Optional | Retained agent rows per workspace (1-100000). |
+| `AGENT_GLOBAL_RETAINED_BYTES` | `1073741824` | Optional | Retained agent log bytes across the instance (1-17179869184); a full scope trims the oldest log of the agent being written. Byte caps must satisfy workspace &lt;= principal &lt;= global. |
+| `AGENT_PRINCIPAL_RETAINED_BYTES` | `536870912` | Optional | Retained agent log bytes per principal (1-8589934592). |
+| `AGENT_WORKSPACE_RETAINED_BYTES` | `134217728` | Optional | Retained agent log bytes per workspace (1-1073741824). |
+| `AGENT_CANCELLATION_GRACE_MS` | `10000` | Optional | Grace between TERM and KILL when an agent container is stopped, in milliseconds (1-120000). |
+| `AGENT_CLEANUP_RETRY_LIMIT` | `20` | Optional | Attempts with exponential backoff at a failed agent container cleanup (1-1000). After that, cleanup keeps retrying every AGENT_CLEANUP_RETRY_MAX_DELAY_MS. |
+| `AGENT_CLEANUP_RETRY_MAX_DELAY_MS` | `3600000` | Optional | Longest backoff between agent cleanup retries, in milliseconds (1-86400000). |
+| `AGENT_RETENTION_SECONDS` | `604800` | Optional | Seconds a closed workspace keeps full agent records after its last agent ended; then they are compacted to tombstones (1-31536000, default 7 days). Cannot exceed AGENT_LOOKUP_HORIZON_SECONDS. Applied on every maintenance pass, so a shorter value also compacts older closed workspaces. |
+| `AGENT_LOOKUP_HORIZON_SECONDS` | `2592000` | Optional | Seconds after an agent ended that its compacted tombstone still answers agent_status; then it is purged (1-31536000, default 30 days). The expiry is fixed when a tombstone is written, so changing this affects only workspaces compacted afterwards. |
+| `NOTIFICATIONS_ENABLED` | `false` | Optional | Optional notification inbox (runner): Dashboard Inbox, per-channel preferences and the cloudharness.notification.created MCP event. Off by default. Notifications carry ids, short titles and links only: Dashboard pages, plus a finished run's GitHub, Linear or Jira source page and the pull request a coding run opened (never a custom webhook's URL). |
+| `ACCESS_LEGACY_OWNER_ID` | `owner` | Optional | Exact one-time legacy owner binding for the first Access rollout: |
 | `ACCESS_LEGACY_ISSUER` | `https://your-team.cloudflareaccess.com` | Optional | Optional configuration. |
 | `ACCESS_LEGACY_SUBJECT` | `—` | Optional | Optional configuration. |
 | `ACCESS_PRINCIPAL_RELINKS` | `[]` | Optional | Optional audited subject-rotation mappings, supplied as strict JSON: |
@@ -75,6 +115,7 @@ Copy `.env.example` to `.env` and replace all `change-me` placeholder secrets be
 | `AGENTKIT_REGISTRY_CREDENTIAL_SECRET` | `AGENTKIT_REGISTRY_TOKEN` | Optional | The secret name that holds this principal's AgentKit licence token. The token must start with ak_dev_ or ak_cli_ and MUST be created with purpose=provisioning, never runtime: runtime secrets are injected into executor environments. It is resolved from the dashboard secret store; without it the agentkit toolkit kind fails closed. |
 | `AGENTKIT_REGISTRY_KEY_ID` | `agentkit-registry-2026` | Optional | Ed25519 registry signing key id. Required before the agentkit toolkit kind is available. |
 | `AGENTKIT_REGISTRY_PUBLIC_KEY` | `<PEM or base64 SPKI DER>` | Optional | Ed25519 registry signing public key (PEM or base64 SPKI DER). Required before the agentkit toolkit kind is available; an unverified manifest is refused. |
+| `ENABLE_KIT_LOCK_INSTALL` | `false` | Optional | Let workspace_open install kit skills from an AgentKit skill lock (kitLocks). Uses the agentkit registry settings above; off by default. |
 | `EXECUTOR_IMAGE` | `cloud-harness-executor:local` | **Required** | Required configuration. |
 | `NETWORK_GUARD_IMAGE` | `cloud-harness-network-guard:local` | **Required** | Required configuration. |
 | `ALLOWED_GIT_HOSTS` | `github.com` | **Required** | Required configuration. |
@@ -84,9 +125,11 @@ Copy `.env.example` to `.env` and replace all `change-me` placeholder secrets be
 | `DEPENDENCY_BRIDGE_INTERFACE` | `chm-egress0` | Optional | Optional configuration. |
 | `DEPENDENCY_NETWORK_NAME` | `cloud-harness-dependency-access` | Optional | Optional configuration. |
 | `WORKSPACE_WALL_TTL_SECONDS` | `900` | **Required** | Workspace lifetime defaults. Dashboard Settings > Workspace limits & lifecycle can override these (and MAX_ACTIVE_WORKSPACES_PER_OWNER) for newly opened workspaces without a redeploy. |
+| `WORKSPACE_MAX_WALL_TTL_SECONDS` | `—` | Optional | Ceiling for a workspace_open ttlSeconds request (60..86400, not below the wall TTL). Empty means the wall TTL above, so callers cannot request a longer lifetime; set it (for example 3600) to let long routines ask for one. |
 | `WORKSPACE_IDLE_TTL_SECONDS` | `300` | **Required** | Idle timeout: a workspace without tool activity for this long expires (30..43200, always capped by the wall TTL). |
 | `WORKSPACE_RECOVERABLE_GRACE_SECONDS` | `3600` | Optional | How long an expired workspace stays recoverable before auto-close (0..86400, default 3600). 0 closes clean expired workspaces on the next reaper pass; work that is not pushed is always retained. |
 | `MAX_ACTIVE_WORKSPACES_PER_OWNER` | `3` | **Required** | Concurrent active workspaces allowed per principal. Defaults to 3 when unset; set 1 to restore single-workspace behaviour. Each counted workspace can use up to 1 GiB of container memory, one CPU, and 256 pids, so size host memory for this limit times the expected simultaneous builds. |
+| `MAX_WORKSPACE_REPOSITORIES` | `5` | Optional | Repositories one multi-repository workspace may hold (1..20, default 5). They share one executor and the workspace disk ceiling; a larger workspace_open repositories set is refused with LIMIT_EXCEEDED. |
 | `DOCKER_ON_DEMAND` | `false` | Optional | Remote Docker host (runner): stop listing containers on the reaper once no workspace or toolbox call is live. |
 | `AGENT_GATEWAY_CONTAINER` | `—` | Optional | Model gateway container name to exec into directly when Compose project labels are unavailable. |
 | `TERMINAL_MAX_PER_WORKSPACE` | `4` | Optional | Dashboard Terminal (runner): live PTYs one workspace may hold; another open is refused with 429. |
@@ -103,7 +146,7 @@ Copy `.env.example` to `.env` and replace all `change-me` placeholder secrets be
 | `PACKAGES_MAX_OWNER_BYTES` | `4294967296` | Optional | Total retained release bytes per owner (64 MiB to 64 GiB). |
 | `PACKAGES_MAX_BINDINGS` | `32` | Optional | Package bindings (one package in one scope) per owner. |
 | `PACKAGES_BUILD_TIMEOUT_MS` | `600000` | Optional | Wall-clock limit for one plan or apply builder container. |
-| `DECISION_PLANE_PURPOSES` | `—` | Optional | Decision Plane (runner): advisory semantic decisions, sent only when the owner has a TypeSafe integration key. Comma-separated subset of mcp-routing,failure-classification; empty keeps it off. |
+| `DECISION_PLANE_PURPOSES` | `—` | Optional | Decision Plane (runner): advisory semantic decisions, sent only when the owner has a TypeSafe integration key. Comma-separated subset of mcp-routing,failure-classification,execution-risk; empty keeps it off. |
 | `TYPESAFE_EGRESS` | `on` | Optional | Instance-wide TypeSafe egress switch (runner): off stops skill suggestions and the Decision Plane even when an owner has stored a key. Per owner, deleting the key does the same. |
 | `AGENT_SESSION_PERSISTENCE_ENABLED` | `false` | Optional | Managed agent session persistence (runner): agents spawned while it is on record their Pi session in the runner state store, and agent_spawn.continueFrom continues an ended agent's session in a new agent on the same model profile. Off, spawns behave as before and continueFrom is refused with NOT_SUPPORTED. |
 | `AGENT_MAX_SESSION_MESSAGES` | `2000` | Optional | Most messages one persisted session may hold; past it the run continues but is no longer continuable. |
@@ -113,8 +156,11 @@ Copy `.env.example` to `.env` and replace all `change-me` placeholder secrets be
 | `AGENT_PRINCIPAL_SESSION_BYTES` | `536870912` | Optional | Most bytes all stored sessions of one owner may hold together. |
 | `AGENT_GLOBAL_SESSION_BYTES` | `1073741824` | Optional | Most bytes all stored sessions of the instance may hold together (workspace &lt;= principal &lt;= global). |
 | `AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE` | `33554432` | Optional | Most stored tool-result bytes (receipts) one agent lineage may keep for replay (32 MiB); past it only hashes are kept. |
+| `AGENT_MAX_COST_MICROS_PER_LINEAGE` | `—` | Optional | Optional cumulative estimated cost ceiling (micros) across one agent lineage (root, continuations, and delegated children). Unset preserves per-run and spend-policy behavior with no additional lineage cap. |
 | `AGENT_DURABLE_RUNTIME_ENABLED` | `false` | Optional | Opt-in durable agent engine (runner): agent_spawn.runtime "pi-durable" runs the agent on the pi-durable engine, whose session store lives in the runner state directory, so a continuation resumes unfinished work. Needs an agent image built with the INCLUDE_DURABLE_RUNTIME=true build argument; see docs/operations.md. Read at runner start; changing it needs a runner restart, which stops running agents like any restart. Off, durable spawns and continuations are refused with NOT_SUPPORTED and nothing resumes on its own. |
 | `AGENT_AUTONOMY_ENABLED` | `false` | Optional | Owner switch for the autonomous-agent surface (runner), off by default. On, agent_result reports the runner's verdict on an agent: outcome, effect-ledger evidence, usage and the next action. Off, it is refused with NOT_SUPPORTED. Read at runner start; changing it needs a runner restart. |
+| `AGENT_EVENTS_V2` | `false` | Optional | Owner switch for the canonical typed agent event stream (runner), off by default. On, agent_events projects typed, cursor-addressed AgentEvent records over agent_log_watermarks. Off, it is refused with NOT_SUPPORTED while preserving agent_logs and existing MCP Event webhooks. Read at runner start; changing it needs a restart. |
+| `AGENT_MISSIONS_ENABLED` | `false` | Optional | Owner switch for Track A durable agent checkpoints and Phase 4 mission features (runner), off by default. On, checkpoints seal redacted dirty-work manifests in ArtifactStore (retention reuses AGENT_SESSION_RETENTION_MS) and agent_result includes latestCheckpoint. Off, checkpoint sealing/restore is refused with NOT_SUPPORTED. |
 | `AGENT_DURABLE_MAX_LINEAGE_BYTES` | `268435456` | Optional | Most bytes one durable lineage's session database may hold (256 MiB); past it, or past an AGENT_*_SESSION_BYTES budget, the run ends LIMIT_EXCEEDED; a store still past the cap when the run ends also leaves the agent not continuable. |
 | `GITHUB_APP_ID` | `—` | Optional | Optional GitHub App repository access; required fields depend on AUTH_MODE: |
 | `GITHUB_APP_INSTALLATION_ID` | `—` | Optional | Required in owner-bearer mode; omit in Access mode, where each principal binds an installation: |

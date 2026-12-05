@@ -240,6 +240,28 @@ The secret-free route and proxy contract are owned by
 and
 [`apps/api-key-gateway/src/gateway.ts`](../apps/api-key-gateway/src/gateway.ts).
 
+### agentkit.best sign-in
+
+`AGENTKIT_AUTH_ENABLED=true` adds agentkit.best as an extra sign-in lane in
+either `AUTH_MODE`; the existing lane keeps working unchanged. It needs:
+
+- `AGENTKIT_AUTH_RESOURCE`, the resource registered on agentkit.best
+  (`https://harness.agentkit.best/mcp` for the first-party instance). Its host
+  must be in `API_PUBLIC_HOSTS`, must differ from the API-key gateway host, and
+  must not be covered by the Cloudflare Access application. The API serves
+  only the agentkit.best lane on that host.
+- `AGENTKIT_AUTH_SUBJECTS`, a comma-separated list of the agentkit.best account
+  IDs (`sub`) this instance accepts. agentkit.best lets any account sign in, so
+  a valid token for an unlisted subject gets `403`.
+- `AGENTKIT_AUTH_ISSUER` defaults to `https://agentkit.best`; change it only for
+  a staging authorization server.
+
+Route the hostname to the ingress like the main hostname (the tunnel ingress is
+path-agnostic). Validation rules are owned by
+[`packages/contracts/src/config.ts`](../packages/contracts/src/config.ts); the
+design and trust model are in
+[ADR 0008](adr/0008-agentkit-best-identity-kits-and-vault.md).
+
 ### Managed OAuth session settings
 
 The optional `CLOUDFLARE_ACCESS_*` API integration lets Dashboard Settings read
@@ -337,9 +359,18 @@ the persisted default and its reset semantics by
 [`apps/api/src/dashboard-router.ts`](../apps/api/src/dashboard-router.ts).
 Runner-owned remote Git helpers do not depend on the executor network profile.
 
-`WORKSPACE_WALL_TTL_SECONDS`, `WORKSPACE_IDLE_TTL_SECONDS`,
-`WORKSPACE_RECOVERABLE_GRACE_SECONDS`, and `REAPER_INTERVAL_SECONDS` define
-lifecycle timing. The grace is how long an expired workspace stays
+`WORKSPACE_WALL_TTL_SECONDS`, `WORKSPACE_MAX_WALL_TTL_SECONDS`,
+`WORKSPACE_IDLE_TTL_SECONDS`, `WORKSPACE_RECOVERABLE_GRACE_SECONDS`, and
+`REAPER_INTERVAL_SECONDS` define lifecycle timing. The wall TTL is the default
+lifetime a workspace receives when `workspace_open` requests none;
+`WORKSPACE_MAX_WALL_TTL_SECONDS` is the ceiling a requested `ttlSeconds` is
+clamped to. It is unset by default, which makes the ceiling equal the default
+lifetime, and the runner refuses to start when it is below the wall TTL (see
+[the MCP API](mcp-api.md) for the request and result fields). The effective
+ceiling is never below the effective default lifetime: when a Dashboard wall
+override is above the environment ceiling, the override wins and every
+lifecycle save is refused until the ceiling or the default lifetime is
+corrected in the panel. The grace is how long an expired workspace stays
 `EXPIRED_RECOVERABLE` before the reaper may close it; `0` closes clean expired
 workspaces on the next reaper pass, and auto-close never discards unsaved work
 (see [operations](operations.md#expired-workspaces-and-auto-close)).
@@ -348,8 +379,8 @@ workspace admission against a host reserve.
 
 **Dashboard lifecycle overrides.** Dashboard → Settings → **Workspace limits &
 lifecycle** stores durable, instance-wide overrides for
-`MAX_ACTIVE_WORKSPACES_PER_OWNER`, the idle TTL, the wall TTL, and the
-recoverable grace, so these can change without a redeploy. Each value resolves
+`MAX_ACTIVE_WORKSPACES_PER_OWNER`, the idle TTL, the wall TTL (default
+lifetime), the maximum requestable lifetime, and the recoverable grace, so these can change without a redeploy. Each value resolves
 as Dashboard override, then the runner environment variable, then the built-in
 default, and the panel shows which source applies. Resetting a field returns it
 to the runner value. Override ranges are narrower than some environment ranges
@@ -399,6 +430,15 @@ operations, and by the runner reaper. It is not a filesystem quota and cannot
 stop a fast-running process between checks. Operate with disk monitoring and a
 host reserve; use quota-backed dedicated storage before treating this as an
 untrusted service.
+
+`MAX_WORKSPACE_REPOSITORIES` bounds how many repositories one
+[multi-repository workspace](mcp-api.md#multi-repository-workspaces) may hold.
+It may only lower the schema ceiling, and a larger `repositories` set is
+refused with `LIMIT_EXCEEDED` before anything is admitted or cloned. The
+checkouts share one executor and the single `MAX_WORKSPACE_BYTES` ceiling, so
+raise it only with disk headroom. The default and bounds are owned by
+[`packages/contracts/src/config.ts`](../packages/contracts/src/config.ts).
+There is no Dashboard override.
 
 `JOBS_ROOT` contains ephemeral workspace directories. `STATE_DB` points to
 SQLite control metadata. `ARTIFACT_ROOT` contains retained, bounded dashboard
@@ -512,6 +552,14 @@ registry directly (like its GitHub API calls); helper containers used for
 inspection and extraction run with `--network none`. Only the small signed
 manifest is fetched through the network on a cache hit — the package itself is
 served from the toolkit CAS identified by its artifact digest.
+
+`ENABLE_KIT_LOCK_INSTALL` (default `false`) lets `workspace_open` accept
+`kitLocks` and expand an `agentkit.skill-lock/v1` lock into pinned `agentkit`
+selections. It adds no credential or registry path of its own: the kits still
+need the settings above. The mapping rules are owned by
+[`apps/runner/src/kit-lock-planner.ts`](../apps/runner/src/kit-lock-planner.ts),
+and the design is recorded in
+[ADR 0008](adr/0008-agentkit-best-identity-kits-and-vault.md).
 
 ## Dashboard secrets
 
@@ -754,18 +802,164 @@ An example file is in the
 
 | Variable | Default | Decision |
 |---|---|---|
-| `DECISION_PLANE_PURPOSES` | empty (off) | Runner flag. A comma-separated subset of `mcp-routing` and `failure-classification`. A listed purpose is evaluated only for owners who stored a TypeSafe integration key. Any other value fails startup. |
+| `DECISION_PLANE_PURPOSES` | empty (off) | Runner flag. A comma-separated subset of `mcp-routing`, `failure-classification` and `execution-risk`. A listed purpose is evaluated only for owners who stored a TypeSafe integration key. Any other value fails startup. |
 | `TYPESAFE_EGRESS` | `on` | Runner flag. `off` stops every TypeSafe call, both skill suggestions and the Decision Plane, even for owners with a stored key. `typesafe_status` then reports `enabled: false`. |
 
 `mcp-routing` reranks MCP gateway `search` results. `failure-classification`
 adds an advisory `data.diagnosis` to GitHub actions that end in the generic
 `GITHUB_ACTION_FAILED`. Both fall back to the deterministic result on any error.
+`execution-risk` lets the agent policy gate ask Jev about an action whose effect
+is `advisor_or_approval`. It also needs the owner to enable the advisor in the
+global agent policy (see [Agent execution policies](security-model.md#agent-execution-policies));
+its threshold, confidence floor and fallback live in that policy, not here. Any
+failure falls back to approval, or to deny when the policy says so. The coding
+broker (`AGENT_CODING_ENABLED`) consults the advisor when a coding run executes
+an `advisor_or_approval` action that passed every deterministic check, so with
+all three opt-ins each such action sends TypeSafe one redacted, runner-computed
+summary. Its fields are listed under
+[what leaves the runner](security-model.md#decision-plane) and built by
+[`apps/runner/src/decision-plane/execution-risk-advisor.ts`](../apps/runner/src/decision-plane/execution-risk-advisor.ts);
+paths, arguments, branch and repository names, and agent or issue text are not
+sent, and the command digest is an unsalted truncated SHA-256, so a guessed
+low-entropy command can be confirmed against it.
+Before rolling back to a release that predates `execution-risk`, remove it from
+`DECISION_PLANE_PURPOSES`: older runners reject the value and fail startup.
 The purpose list is owned by
 [`packages/contracts/src/decision-plane.ts`](../packages/contracts/src/decision-plane.ts),
 the call bounds by
 [`apps/runner/src/decision-plane/decision-plane.ts`](../apps/runner/src/decision-plane/decision-plane.ts),
 and the rationale by [ADR 0004](adr/0004-decision-plane.md). Live counters are
 at `GET /api/v1/decision-plane/status`.
+
+## Agent runtime limits and retention
+
+Subagents (`agent_spawn` and the other `agent_*` tools) are configured on the
+runner. Compose sets `AGENT_IMAGE`, `AGENT_GATEWAY_URL` and `AGENT_PROFILES_FILE`
+for it, with the profile file mounted from `AGENT_PROFILES_HOST_FILE`. Outside
+Compose, setting any variable in this section turns the agent configuration on,
+so the image, the gateway URL and exactly one of `AGENT_PROFILES_JSON` or
+`AGENT_PROFILES_FILE` must be set too, or the runner refuses to start.
+
+| Variable | Default | Decision |
+|---|---|---|
+| `AGENT_GLOBAL_ACTIVE`, `AGENT_PRINCIPAL_ACTIVE`, `AGENT_WORKSPACE_ACTIVE`, `AGENT_PARENT_ACTIVE` | see schema | Active agents at once per scope. Must satisfy parent ≤ workspace ≤ principal ≤ global. |
+| `AGENT_WORKSPACE_LIFETIME_RECORDS` | see schema | Spawn and message records one workspace may create over its life. Idempotency records are never evicted to admit new work, so a full workspace refuses further spawns and messages with `LIMIT_EXCEEDED`. |
+| `AGENT_MIN_TTL_SECONDS`, `AGENT_MAX_TTL_SECONDS` | see schema | Range of TTLs a spawn may request; the minimum cannot exceed the maximum. |
+| `AGENT_MAX_PROMPT_BYTES`, `AGENT_MAX_MESSAGE_BYTES`, `AGENT_MAX_OUTPUT_BYTES` | see schema | Largest prompt, message body and per-agent output budget a request may carry. |
+| `AGENT_MAX_LOG_BYTES`, `AGENT_MAX_LOG_EVENTS`, `AGENT_MAX_LOG_EVENT_BYTES` | see schema | Log kept per agent; the oldest events are dropped first, and an `agent_logs` cursor older than the retained base reports `truncated`. |
+| `AGENT_GLOBAL_RETAINED_ROWS`, `AGENT_PRINCIPAL_RETAINED_ROWS`, `AGENT_WORKSPACE_RETAINED_ROWS` | see schema | Rows kept per scope. Agent records plus compacted tombstones count toward spawn admission, and log events toward the log cap. Must satisfy workspace ≤ principal ≤ global. |
+| `AGENT_GLOBAL_RETAINED_BYTES`, `AGENT_PRINCIPAL_RETAINED_BYTES`, `AGENT_WORKSPACE_RETAINED_BYTES` | see schema | Log bytes kept per scope; a full scope trims the oldest log of the agent being written. Must satisfy workspace ≤ principal ≤ global. |
+| `AGENT_CANCELLATION_GRACE_MS` | see schema | Grace between TERM and KILL when an agent container is stopped. |
+| `AGENT_CLEANUP_RETRY_LIMIT`, `AGENT_CLEANUP_RETRY_MAX_DELAY_MS` | see schema | Attempts with exponential backoff, and the longest backoff, for a failed agent container cleanup. After the limit, cleanup keeps retrying every `AGENT_CLEANUP_RETRY_MAX_DELAY_MS`. An agent stays `CANCELLING` until its cleanup succeeds. |
+| `AGENT_RETENTION_SECONDS` | 7 days | How long a closed workspace keeps full agent records (logs, messages, usage) after its last agent ended. Then the runner compacts them to tombstones. Cannot exceed `AGENT_LOOKUP_HORIZON_SECONDS`. |
+| `AGENT_LOOKUP_HORIZON_SECONDS` | 30 days | How long after an agent ended its tombstone still answers `agent_status` with `compacted: true`. Then the tombstone is purged. The expiry is stored when the tombstone is written, so a new value applies only to workspaces compacted afterwards. |
+
+Code defaults and ranges are owned by `RunnerAgentLimitsSchema` in
+[`packages/contracts/src/config.ts`](../packages/contracts/src/config.ts); admission,
+compaction and purge are owned by
+[`apps/runner/src/agent-state-repository.ts`](../apps/runner/src/agent-state-repository.ts).
+The runner compacts and purges at startup and on every reaper pass. Compaction
+needs a closed workspace with no nonterminal agent, so open workspaces and agents
+still `CANCELLING` are never compacted; the purge needs only a closed workspace.
+Compaction and the tombstone purge are the only paths that delete agent rows. A
+rollback or schema downgrade that needs agent state gone has to wait for these
+horizons. A shorter `AGENT_RETENTION_SECONDS` and a runner restart compact older
+closed workspaces sooner, because retention is evaluated on each pass, but
+tombstones already written keep the expiry they were written with.
+
+## Agent traces
+
+| Variable | Default | Decision |
+|---|---|---|
+| `AGENT_TRACES_ENABLED` | off | Runner only. Records one durable trace per coding-agent run and enables the four `agent_trace*` tools and the Dashboard Traces page. Off, the tools answer `FEATURE_DISABLED` and the page stays hidden. |
+| `AGENT_TRACE_RETENTION_DAYS` | see schema | How long a finished trace is kept, counted from its latest span, before the hourly purge removes it. A trace whose automation workflow has not ended, for example one waiting for an approval, is kept and stays readable regardless. |
+| `AGENT_TRACE_MAX_SPANS` | see schema | Spans kept per trace; later spans are dropped behind one truncation marker. |
+| `AGENT_TRACE_MAX_PER_PRINCIPAL` | see schema | Traces kept per principal; the oldest finished traces are evicted first, never one whose automation workflow has not ended. |
+| `AGENT_TRACE_PREVIEW_BYTES` | `0` | Bytes of redacted tool-input preview per tool span. `0` stores digests only; raise it only when a bounded, redacted preview is worth the extra stored data. |
+
+Code defaults and ranges are owned by
+[`packages/contracts/src/config.ts`](../packages/contracts/src/config.ts). Traces
+live in the runner's state database; turning the flag off stops recording and
+reading, while the hourly purge keeps removing traces past retention, so the
+retention period holds with the flag off.
+What a trace may contain is described in
+[security model](security-model.md#agent-traces).
+
+## Notifications
+
+| Variable | Default | Decision |
+|---|---|---|
+| `NOTIFICATIONS_ENABLED` | off | Runner only. Writes a notification to the owner's inbox on terminal automation runs and top-level agents and, with `AGENT_APPROVALS_ENABLED`, when a coding run starts waiting for an approval (`workflow.waiting_for_human`) and when that approval is decided or expires (`approval.decided`). Delivers it to the channels the owner's preferences allow (the `cloudharness.notification.created` MCP event and the GitHub comment mirror), and shows the Dashboard Inbox. Off, nothing is written or sent, the inbox list and preference routes answer `FEATURE_DISABLED`, and the Inbox entry stays hidden. |
+
+Notifications live in the runner's state database. Turning the flag off is the
+rollback: emission and delivery stop at once, while the retention purge keeps
+removing old notifications. Retention, the per-principal cap, and the retry
+schedule are owned by
+[`apps/runner/src/notifications/`](../apps/runner/src/notifications/); the
+behaviour is described in [MCP API](mcp-api.md#notification-inbox).
+
+## Webhook automations
+
+| Variable | Default | Decision |
+|---|---|---|
+| `AUTOMATIONS_ENABLED` | off | Read by both services. On the API it mounts the public webhook route for every provider and lets the `automation_*` MCP tools reach the runner (they stay listed and answer `UNAVAILABLE` while it is off); on the runner it admits deliveries, workflows, and Dashboard and MCP management. Set the same value for both. The shared environment file does this; a mismatch leaves the route answering `503` (API on, runner off) or absent (API off). |
+| `AUTOMATIONS_MAX_CONCURRENT_WORKFLOWS` | see schema | Runner only. Instance-wide ceiling on automation workflows holding a workspace at once, above each rule's own `maxConcurrent`. Workflows over the ceiling wait queued and expire if they cannot start in time. |
+
+The feature also needs the runner secret keyring, because connection secrets
+and Linear or Jira outbound credentials are sealed with it. The GitHub App slug, when configured, is how the runner
+recognizes and ignores the harness's own comments. Code defaults and ranges are
+owned by
+[`packages/contracts/src/config.ts`](../packages/contracts/src/config.ts);
+per-rule limits, budgets, and retention by
+[`packages/contracts/src/automations-api.ts`](../packages/contracts/src/automations-api.ts).
+The public route needs the managed nginx location and, in Access mode, an
+Access bypass for that path only; see
+[deployment](deployment.md#webhook-automations-rollout).
+
+## Agent policies
+
+| Variable | Default | Decision |
+|---|---|---|
+| `AGENT_POLICIES_ENABLED` | off | Runner only. Turns on the owner's execution policies for coding agents: the Dashboard editor, simulation, history and rollback, and the policy store. While off, the runner answers `FEATURE_DISABLED` and the Dashboard shows how to enable it. |
+
+The policy document shape, its bounds and the read-only default that applies
+until the owner saves a global policy are owned by
+[`packages/contracts/src/agent-policy-api.ts`](../packages/contracts/src/agent-policy-api.ts).
+Precedence is owned by
+[`apps/runner/src/agent-governance/gate-evaluator.ts`](../apps/runner/src/agent-governance/gate-evaluator.ts),
+and the rationale by [ADR 0006](adr/0006-policy-governed-coding-agents.md).
+Policies are stored per owner in the runner state database, so they survive
+restarts and are covered by its backups. The coding broker below enforces
+them on every action a coding workflow takes.
+
+## Coding automations
+
+| Variable | Default | Decision |
+|---|---|---|
+| `AGENT_CODING_ENABLED` | off | Runner only. Lets an automation rule with a `coding` action edit, test, commit, push an `agent/` branch and open a pull request, each action decided by the execution policy. Needs `AGENT_POLICIES_ENABLED` and `AUTOMATIONS_ENABLED`; the runner refuses to start otherwise. It is also the kill switch: setting it back to off fails running coding workflows with `CODING_DISABLED` at their next step, before anything else is published. |
+| `AGENT_CODING_PACKAGE_INSTALL_ENABLED` | off | Runner only. Lets a coding workflow install the checkout's npm lockfile once, before the agent starts, in a one-shot `dependency-access` container with lifecycle scripts off. Needs `AGENT_CODING_ENABLED`. Each locked package is still a `package_install` action the policy must allow; with the flag off, a lockfile is ignored and the agent works without installed dependencies. |
+| `AGENT_APPROVALS_ENABLED` | off | Runner only. Lets a runner step of a coding workflow (verify, path checks, commit, push, opening the pull request) that the execution policy holds for approval pause the run as `WAITING_FOR_HUMAN` until the owner approves or denies it once on the Dashboard Approvals page. Off: such a step fails as `ACTION_DENIED:APPROVALS_DISABLED`, and the sweeper fails runs still waiting with `APPROVALS_DISABLED`. Agent tool calls are never paused; one that needs approval is refused as before. It has no effect while `AGENT_CODING_ENABLED` is off. |
+| `AGENT_APPROVAL_TTL_MINUTES` | 60 | Runner only, 1 to 10080. The longest a run waits for a decision. The policy's `approval.ttlSeconds` and the workspace lease (renewed for the wait) can only shorten it; an undecided approval then expires and the run fails with `APPROVAL_EXPIRED`. |
+
+Rule fields (`coding.projectId`, `verifyCommand`, `baseBranch`) and receipt
+shapes are owned by
+[`packages/contracts/src/coding-actions.ts`](../packages/contracts/src/coding-actions.ts);
+the pipeline by
+[`apps/runner/src/automation-coding.ts`](../apps/runner/src/automation-coding.ts);
+and the rationale by [ADR 0006](adr/0006-policy-governed-coding-agents.md).
+Approvals are owned by
+[`packages/contracts/src/agent-approvals-api.ts`](../packages/contracts/src/agent-approvals-api.ts)
+and [`apps/runner/src/agent-governance/approval-service.ts`](../apps/runner/src/agent-governance/approval-service.ts).
+
+Rollback: set `AGENT_CODING_ENABLED=false` and restart the runner. Running
+coding workflows fail with `CODING_DISABLED` and their workspaces close;
+branches and pull requests already published stay on GitHub for the owner to
+review or delete. Receipts in `coding_actions` stay readable on the run page
+and are purged with their workflow. No table is dropped, so turning the flag on
+again needs no migration. To stop only the pauses, set
+`AGENT_APPROVALS_ENABLED=false`: waiting runs fail with `APPROVALS_DISABLED` on
+the next sweep, their approvals expire, and later held steps fail instead of
+waiting. Approval records stay readable until their workflow is purged.
 
 ## Managed agents
 
@@ -786,8 +980,11 @@ Session persistence is an opt-in:
 | `AGENT_GLOBAL_SESSION_BYTES` | `1073741824` (1 GiB) | The same budget across the instance. The three must satisfy workspace ≤ principal ≤ global, and `AGENT_MAX_SESSION_BYTES` may not exceed the workspace budget. |
 | `AGENT_DURABLE_RUNTIME_ENABLED` | `false` | Runner flag for the opt-in durable engine. On, `agent_spawn.runtime: "pi-durable"` runs an agent on pi-durable, whose session store the runner keeps per lineage under `agent-sessions/` beside the state database, and a continuation resumes the lineage's unfinished work. Off, durable spawns and durable continuations are refused with `NOT_SUPPORTED`, and nothing resumes on its own. The runner reads it only at start, so changing it needs a runner restart, which stops running agents like any restart. The runner loads the engine only while it is on. It needs an agent image built with the durable engine; see [operations](operations.md#durable-agent-engine). |
 | `AGENT_AUTONOMY_ENABLED` | `false` | Runner owner switch for the autonomous-agent surface of [ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md). On, `agent_result` reports the runner's verdict on an agent. Off, it is refused with `NOT_SUPPORTED`, and nothing else changes. The runner reads it only at start, so changing it needs a runner restart. |
+| `AGENT_EVENTS_V2` | `false` | Runner owner switch for the canonical typed agent event stream (`agent_events`, Issue #416). On, `agent_events` projects typed, principal-scoped `AgentEvent` records over the existing `agent_log_watermarks` byte-offset cursor without forking `AgentTraceStore`. Off, `agent_events` is refused with `NOT_SUPPORTED` while `agent_logs` and existing MCP Events webhook names remain unchanged. Read at runner start. |
+| `AGENT_MISSIONS_ENABLED` | `false` | Runner owner switch for Track A durable agent checkpoints and Phase 4 mission continuity (Issue #682, [ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md)). On, `AgentCheckpointStore` seals redacted, SHA-256 content-addressed dirty-work manifests in `ArtifactStore` bound to #416's `AgentExecutionIdentity` and `agent_result` projects `latestCheckpoint`. Retention reuses `AGENT_SESSION_RETENTION_MS` (clamped to `ArtifactStore`'s maximum retention; no separate retention key). Off, sealing/restore returns `NOT_SUPPORTED` and `agent_result` omits `latestCheckpoint`. Read at runner start. |
 | `AGENT_DURABLE_MAX_LINEAGE_BYTES` | `268435456` (256 MiB) | The most bytes one durable lineage's session database may hold on disk, write-ahead log included; bounded between 1 MiB and 4 GiB. A commit that leaves it over the cap ends the run as `LIMIT_EXCEEDED` and the runner refuses further commits to it. When the run ends, the runner measures the closed database (its write-ahead log checkpointed) against the cap configured then; still over it, the agent is not continuable. The database also counts toward the `AGENT_*_SESSION_BYTES` budgets, so with the defaults the 64 MiB workspace budget, shared with the workspace's other stored sessions, binds before this cap. |
 | `AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE` | `33554432` (32 MiB) | The most tool-result bytes (receipts) one agent lineage keeps for replay. Only an agent spawned with session persistence or on the durable engine stores result text at all; past the cap, and for every other agent, the effect ledger keeps the payload and result hashes only, and a repeated call behaves as if its receipt had expired. |
+| `AGENT_MAX_COST_MICROS_PER_LINEAGE` | unset (none) | Optional cumulative estimated spend ceiling (micros) across an agent lineage — the root agent, its `continueFrom` continuations, and its delegated `parentAgentId` children. Enforced atomically inside spawn admission via `ModelSpendLedger.admit()`; continuations and children never reset cumulative spend. Unset leaves per-run `maxCostMicros` and principal/profile spend policies unchanged. |
 
 The [security model](security-model.md#persisted-agent-sessions) describes
 what the session store holds and who can read it. The

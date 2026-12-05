@@ -5,6 +5,7 @@ import { workspaceHasAction, networkLabel, workspaceStatusLabel } from '@/featur
 import { bffPath, bffQuery } from '@/lib/bff-query';
 import { rec } from '@/lib/format';
 import type { CockpitTabProps } from '../cockpit-tab-registry';
+import { RepositoryExplorer } from '../repository-explorer';
 import { workspaceAttention } from '../workspace-lease';
 
 type WorkspaceContext = {
@@ -16,7 +17,8 @@ type WorkspaceContext = {
 /**
  * What the Dashboard can read about the workspace today. Repository context is an executor
  * operation, so it is read only when the runner offers `workspace_context` (a closed or failed
- * workspace would answer a predictable 409); a failed read degrades to "Not reported".
+ * workspace would answer a predictable 409); a failed read degrades to "Not reported". A
+ * multi-repository workspace adds the repository explorer.
  */
 export default function SummaryTab({ workspaceId, workspace }: CockpitTabProps) {
   const contextAvailable = workspaceHasAction(workspace, 'workspace_context');
@@ -53,6 +55,7 @@ export default function SummaryTab({ workspaceId, workspace }: CockpitTabProps) 
           ]} />
         </div>
       </Section>
+      <RepositoryExplorer workspaceId={workspaceId} live={workspace.status === 'ACTIVE'} />
     </div>
   );
 }

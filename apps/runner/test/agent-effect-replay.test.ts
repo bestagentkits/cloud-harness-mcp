@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { AgentProxyOperationSchema, RunnerAgentsConfigSchema, type RunnerResponse } from '@cloud-harness/contracts';
+import { AgentProxyOperationSchema, BROKERED_ONLY_PROXY_OPERATIONS, RunnerAgentsConfigSchema, type RunnerResponse } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { effectPayloadHash, effectRequestId } from '../src/agent-effect-reconciler.js';
 import { AgentManager, type AgentToolExecutor } from '../src/agent-manager.js';
@@ -14,7 +14,8 @@ import { AgentStateRepository } from '../src/agent-state-repository.js';
 import { ModelSpendLedger } from '../src/model-spend-ledger.js';
 import { StateStore, type WorkspaceRecord } from '../src/state-store.js';
 
-const ALL_OPERATIONS = AgentProxyOperationSchema.options;
+// Every operation an ordinary agent may be granted; the brokered-only ones need a coding workflow.
+const ALL_OPERATIONS = AgentProxyOperationSchema.options.filter((operation) => !(BROKERED_ONLY_PROXY_OPERATIONS as readonly string[]).includes(operation));
 const config = RunnerAgentsConfigSchema.parse({
   image: 'cloud-harness-agent:test',
   gatewayUrl: 'http://model-gateway:3210',

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER, DEFAULT_RECOVERABLE_GRACE_SECONDS, RunnerPrincipalSelectorSchema, type ExecutorNetworkProfile } from '@cloud-harness/contracts';
+import { DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER, DEFAULT_RECOVERABLE_GRACE_SECONDS, RunnerPrincipalSelectorSchema, type ExecutorNetworkProfile, type ReposFinalizeStepStatus } from '@cloud-harness/contracts';
 import { emitTaskTerminalEvent, isTerminalTaskStatus, withEventSavepoint } from './event-outbox.js';
 import type { EncryptedSecret } from './secret-keyring.js';
 import {
@@ -25,6 +25,8 @@ import {
 } from './principal-store.js';
 
 import { KnowledgeStore } from './knowledge-store.js';
+import { initializeAgentTraceSchema } from './agent-trace-schema.js';
+import { initializeNotificationSchema } from './notifications/notification-schema.js';
 export { KnowledgeStore } from './knowledge-store.js';
 export type {
   CreateKnowledgeItemParams,
@@ -80,6 +82,8 @@ export type MemoryRecord = {
 export type HookActivationRecord = {
   principalId: string;
   workspaceId: string;
+  /** Set for an activation bound to one repository of a multi-repository workspace. */
+  repositoryId?: string;
   event: string;
   manifestSha256: string;
   createdAt: number;
@@ -176,6 +180,78 @@ export type WorkspaceRecord = {
   expiredAt?: number | null;
   /** When the reaper may next try to auto-close the recoverable record; cleared with `expiredAt`. */
   recoverableUntil?: number | null;
+  /**
+   * Set only on an in-memory view scoped to one checkout of a multi-repository workspace,
+   * whose `repositoryUrl` and `repositoryRef` then name that checkout. Never persisted.
+   */
+  repositoryScope?: WorkspaceRepositoryScope;
+};
+
+export type WorkspaceRepositoryAccess = 'read-write' | 'read-only';
+
+/** One checkout of a multi-repository workspace, as recorded when the workspace was admitted. */
+export type WorkspaceRepositoryRecord = {
+  id: string;
+  workspaceId: string;
+  alias: string;
+  repositoryUrl: string;
+  repositoryRef: string | null;
+  access: WorkspaceRepositoryAccess;
+  position: number;
+  primary: boolean;
+};
+
+/** A repository add or remove recorded under the caller's idempotency key. */
+export type RepositoryChangeRecord = { ownerId: string; key: string; operation: string; fingerprint: string; resultJson: string };
+export type RepositoryChangeReplay = { operation: string; fingerprint: string; resultJson: string };
+
+/**
+ * One durable step of a coordinated `workspace_repos_finalize` run: the plan fingerprint it was recorded
+ * under and the finalize and pull-request outcomes. `prStatus` is null when the step requests no pull request.
+ */
+export type ReposFinalizeStepRecord = {
+  position: number;
+  fingerprint: string;
+  repositoryId: string;
+  alias: string;
+  finalizeStatus: ReposFinalizeStepStatus;
+  finalizeResultJson: string | null;
+  finalizeAttempts: number;
+  prStatus: ReposFinalizeStepStatus | null;
+  prResultJson: string | null;
+  prAttempts: number;
+};
+export type ReposFinalizeStepUpdate = {
+  finalizeStatus?: ReposFinalizeStepStatus;
+  finalizeResultJson?: string | null;
+  finalizeAttempted?: boolean;
+  prStatus?: ReposFinalizeStepStatus;
+  prResultJson?: string | null;
+  prAttempted?: boolean;
+};
+
+/** The workspace generation or status changed before a repository change could commit. */
+export class RepositoryRegistryFenceError extends Error {
+  constructor() {
+    super('workspace lifecycle changed during the repository change');
+    this.name = 'RepositoryRegistryFenceError';
+  }
+}
+
+/** The committed registry no longer admits the change (a concurrent add or remove, or a bound). */
+export class RepositoryRegistryConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RepositoryRegistryConflictError';
+  }
+}
+
+/** The checkout a scoped record view resolves to: `subpath` is relative to the workspace tree root. */
+export type WorkspaceRepositoryScope = {
+  id: string;
+  alias: string;
+  access: WorkspaceRepositoryAccess;
+  subpath: string;
 };
 
 /** Changes a fenced lifecycle write may apply to one workspace row. */
@@ -186,6 +262,7 @@ export type WorkspaceLifecycleOverrides = {
   maxActiveWorkspacesPerOwner: number | null;
   idleTtlSeconds: number | null;
   wallTtlSeconds: number | null;
+  maxWallTtlSeconds: number | null;
   recoverableGraceSeconds: number | null;
   revision: number;
   updatedAt: number | null;
@@ -370,6 +447,18 @@ export type SkillSourceKind = 'built-in' | 'owner' | 'workspace' | 'repository' 
 export type SkillProvider = 'skills-sh' | 'skillx' | 'git' | 'custom';
 export type SkillRevisionOrigin = 'import' | 'refresh' | 'edit' | 'restore' | 'fork';
 export type SkillImportJobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+const SKILL_IMPORT_ACTIVE_STATES: readonly SkillImportJobState[] = ['queued', 'running'];
+
+/**
+ * A job only ever moves queued -> running -> terminal, so its generation is the step it has reached
+ * rather than a stored counter: every transition a cancel must be fenced against bumps it, and a
+ * progress update inside `running` (which a cancel does not need to see) leaves it alone.
+ */
+export function skillImportJobGeneration(state: SkillImportJobState): number {
+  const index = SKILL_IMPORT_ACTIVE_STATES.indexOf(state);
+  return index === -1 ? SKILL_IMPORT_ACTIVE_STATES.length + 1 : index + 1;
+}
 export type SkillImportSourceKind = 'skills-sh' | 'skillx' | 'git';
 export type SkillTier = 'built-in' | 'owner' | 'workspace' | 'repository';
 
@@ -532,6 +621,22 @@ export class StateStore {
       CREATE TABLE IF NOT EXISTS comment_idempotency (owner_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, fingerprint TEXT, result_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(owner_id, idempotency_key));
       CREATE TABLE IF NOT EXISTS finalize_idempotency (owner_id TEXT NOT NULL, workspace_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, result_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(owner_id, workspace_id, idempotency_key));
       CREATE TABLE IF NOT EXISTS batch_write_idempotency (owner_id TEXT NOT NULL, workspace_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, result_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(owner_id, workspace_id, idempotency_key));
+      CREATE TABLE IF NOT EXISTS workspace_repositories (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        alias TEXT NOT NULL,
+        repository_url TEXT NOT NULL,
+        repository_ref TEXT,
+        access TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        is_primary INTEGER NOT NULL,
+        UNIQUE(workspace_id, alias)
+      );
+      -- Lifecycle hook activations of a multi-repository workspace are bound to one repository, so a
+      -- commit in one checkout never runs hooks activated for another, even with an identical manifest.
+      -- Rows go with their workspace's memories reap and with the repository's removal.
+      CREATE TABLE IF NOT EXISTS repository_hook_activations (principal_id TEXT NOT NULL, workspace_id TEXT NOT NULL, repository_id TEXT NOT NULL, event TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(principal_id, workspace_id, repository_id, event));
+      CREATE TABLE IF NOT EXISTS workspace_repository_changes (owner_id TEXT NOT NULL, workspace_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL, result_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(owner_id, workspace_id, idempotency_key));
       CREATE TABLE IF NOT EXISTS github_repository_create_idempotency (owner_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('PENDING','SUCCEEDED')), result_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(owner_id, idempotency_key));
     `);
     const commentCols = (this.database.prepare('PRAGMA table_info(comment_idempotency)').all() as { name: string }[]).map((c) => c.name);
@@ -546,9 +651,35 @@ export class StateStore {
     this.database.exec('DROP INDEX IF EXISTS one_active_workspace_per_owner;');
     // Added after the principal migration, which rebuilds the workspaces table from a fixed column list.
     this.migrateWorkspaceLifecycleColumns();
+    // Additive. Created after the principal migration so the workspaces(owner_id, id) key it cascades from exists.
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_repos_finalize_steps (
+        owner_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        repository_id TEXT NOT NULL,
+        alias TEXT NOT NULL,
+        finalize_status TEXT NOT NULL CHECK(finalize_status IN ('PENDING','SUCCEEDED','FAILED','SKIPPED')),
+        finalize_result_json TEXT,
+        finalize_attempts INTEGER NOT NULL DEFAULT 0,
+        pr_status TEXT CHECK(pr_status IS NULL OR pr_status IN ('PENDING','SUCCEEDED','FAILED','SKIPPED')),
+        pr_result_json TEXT,
+        pr_attempts INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(owner_id, workspace_id, idempotency_key, position),
+        FOREIGN KEY(owner_id, workspace_id) REFERENCES workspaces(owner_id, id) ON DELETE CASCADE
+      );
+    `);
       this.database.prepare('INSERT OR IGNORE INTO runtime_meta(key, value) VALUES (?, ?)')
         .run('runner_instance_id', randomBytes(18).toString('hex'));
       this.knowledge = new KnowledgeStore(this.database);
+      // Inert unless agent traces are enabled; created unconditionally so enabling them needs no migration.
+      initializeAgentTraceSchema(this.database);
+      // Inert unless notifications are enabled; created unconditionally so enabling them needs no migration.
+      initializeNotificationSchema(this.database);
     } catch (err) {
       try { this.database.close(); } catch { /* ignore */ }
       throw err;
@@ -601,18 +732,181 @@ export class StateStore {
    * it, so no pre-check can be trusted on its own, and a concurrent limit change
    * cannot be admitted against a stale value.
    */
-  admit(record: WorkspaceRecord, configuredLimit: number): void {
+  admit(record: WorkspaceRecord, configuredLimit: number, repositories: readonly WorkspaceRepositoryRecord[] = []): void {
     this.database.exec('BEGIN IMMEDIATE;');
     try {
       const activeLimit = this.effectiveActiveWorkspaceLimit(configuredLimit);
       const active = this.countOwnerCountedWorkspaces(record.ownerId);
       if (active >= activeLimit) throw new ActiveWorkspaceLimitReachedError(active, activeLimit);
       this.create(record);
+      const insertRepository = this.database.prepare(`INSERT INTO workspace_repositories
+        (id, workspace_id, alias, repository_url, repository_ref, access, position, is_primary) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const repository of repositories) {
+        if (repository.workspaceId !== record.id) throw new Error('workspace repository belongs to another workspace');
+        insertRepository.run(repository.id, record.id, repository.alias, repository.repositoryUrl, repository.repositoryRef, repository.access, repository.position, repository.primary ? 1 : 0);
+      }
       this.database.exec('COMMIT;');
     } catch (error) {
       try { this.database.exec('ROLLBACK;'); } catch { /* ignore rollback error */ }
       throw error;
     }
+  }
+
+  /** The repository registry of a multi-repository workspace in open order; empty for a single-repository workspace. */
+  workspaceRepositories(workspaceId: string): WorkspaceRepositoryRecord[] {
+    const rows = this.database.prepare('SELECT * FROM workspace_repositories WHERE workspace_id = ? ORDER BY position ASC').all(workspaceId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      workspaceId: String(row.workspace_id),
+      alias: String(row.alias),
+      repositoryUrl: String(row.repository_url),
+      repositoryRef: row.repository_ref === null ? null : String(row.repository_ref),
+      access: row.access === 'read-only' ? 'read-only' : 'read-write',
+      position: Number(row.position),
+      primary: Number(row.is_primary) === 1
+    }));
+  }
+
+  /** The recorded result of one repository add or remove, keyed like every other workspace write. */
+  repositoryChangeReplay(ownerId: string, workspaceId: string, key: string): RepositoryChangeReplay | undefined {
+    const row = this.database.prepare('SELECT operation, fingerprint, result_json FROM workspace_repository_changes WHERE owner_id = ? AND workspace_id = ? AND idempotency_key = ?')
+      .get(ownerId, workspaceId, key) as { operation: string; fingerprint: string; result_json: string } | undefined;
+    return row ? { operation: row.operation, fingerprint: row.fingerprint, resultJson: row.result_json } : undefined;
+  }
+
+  /** The recorded steps of one coordinated finalize run in execution order; empty when the key is new. */
+  reposFinalizeSteps(ownerId: string, workspaceId: string, key: string): ReposFinalizeStepRecord[] {
+    const rows = this.database.prepare(`SELECT * FROM workspace_repos_finalize_steps
+      WHERE owner_id = ? AND workspace_id = ? AND idempotency_key = ? ORDER BY position ASC`).all(ownerId, workspaceId, key) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      position: Number(row.position),
+      fingerprint: String(row.fingerprint),
+      repositoryId: String(row.repository_id),
+      alias: String(row.alias),
+      finalizeStatus: String(row.finalize_status) as ReposFinalizeStepStatus,
+      finalizeResultJson: row.finalize_result_json === null ? null : String(row.finalize_result_json),
+      finalizeAttempts: Number(row.finalize_attempts),
+      prStatus: row.pr_status === null ? null : String(row.pr_status) as ReposFinalizeStepStatus,
+      prResultJson: row.pr_result_json === null ? null : String(row.pr_result_json),
+      prAttempts: Number(row.pr_attempts)
+    }));
+  }
+
+  /**
+   * Records the steps of a new coordinated finalize run, all PENDING, in one transaction. When another call
+   * recorded the key first, its steps are returned unchanged so the caller compares fingerprints instead.
+   */
+  createReposFinalizePlan(
+    ownerId: string,
+    workspaceId: string,
+    key: string,
+    fingerprint: string,
+    steps: readonly { repositoryId: string; alias: string; pullRequest: boolean }[]
+  ): ReposFinalizeStepRecord[] {
+    this.database.exec('BEGIN IMMEDIATE;');
+    try {
+      const existing = this.reposFinalizeSteps(ownerId, workspaceId, key);
+      if (existing.length === 0) {
+        const now = Date.now();
+        const insert = this.database.prepare(`INSERT INTO workspace_repos_finalize_steps
+          (owner_id, workspace_id, idempotency_key, position, fingerprint, repository_id, alias, finalize_status, pr_status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`);
+        steps.forEach((step, position) => {
+          insert.run(ownerId, workspaceId, key, position, fingerprint, step.repositoryId, step.alias, step.pullRequest ? 'PENDING' : null, now, now);
+        });
+      }
+      this.database.exec('COMMIT;');
+    } catch (error) {
+      try { this.database.exec('ROLLBACK;'); } catch { /* ignore rollback error */ }
+      throw error;
+    }
+    return this.reposFinalizeSteps(ownerId, workspaceId, key);
+  }
+
+  /** Updates one recorded step; an `...Attempted` flag counts an attempt before its outcome is known. */
+  updateReposFinalizeStep(ownerId: string, workspaceId: string, key: string, position: number, update: ReposFinalizeStepUpdate): void {
+    const assignments: string[] = ['updated_at = ?'];
+    const values: (string | number | null)[] = [Date.now()];
+    if (update.finalizeStatus !== undefined) { assignments.push('finalize_status = ?'); values.push(update.finalizeStatus); }
+    if (update.finalizeResultJson !== undefined) { assignments.push('finalize_result_json = ?'); values.push(update.finalizeResultJson); }
+    if (update.finalizeAttempted) assignments.push('finalize_attempts = finalize_attempts + 1');
+    if (update.prStatus !== undefined) { assignments.push('pr_status = ?'); values.push(update.prStatus); }
+    if (update.prResultJson !== undefined) { assignments.push('pr_result_json = ?'); values.push(update.prResultJson); }
+    if (update.prAttempted) assignments.push('pr_attempts = pr_attempts + 1');
+    this.database.prepare(`UPDATE workspace_repos_finalize_steps SET ${assignments.join(', ')}
+      WHERE owner_id = ? AND workspace_id = ? AND idempotency_key = ? AND position = ?`).run(...values, ownerId, workspaceId, key, position);
+  }
+
+  /** Replaces a recorded result, as when the checkout of a removed repository could not be deleted. */
+  updateRepositoryChangeResult(ownerId: string, workspaceId: string, key: string, resultJson: string): void {
+    this.database.prepare('UPDATE workspace_repository_changes SET result_json = ? WHERE owner_id = ? AND workspace_id = ? AND idempotency_key = ?')
+      .run(resultJson, ownerId, workspaceId, key);
+  }
+
+  /**
+   * Registers one more checkout of a multi-repository workspace and records the caller's replay in the
+   * same transaction. It is fenced on the workspace generation and active status, and rechecks the alias,
+   * URL, and size bounds against the committed registry, so a lost fence or a concurrent change leaves no
+   * row and no replay behind.
+   */
+  addWorkspaceRepository(
+    entry: WorkspaceRepositoryRecord,
+    fence: { generation: number; limit: number; urlKey: (url: string) => string },
+    replay: RepositoryChangeRecord
+  ): void {
+    this.inRepositoryChangeTransaction(entry.workspaceId, fence.generation, (current) => {
+      if (current.length === 0) throw new RepositoryRegistryConflictError('workspace has no repository registry');
+      if (current.length >= fence.limit) throw new RepositoryRegistryConflictError(`a workspace holds at most ${fence.limit} repositories on this instance`);
+      if (current.some((row) => row.alias === entry.alias)) throw new RepositoryRegistryConflictError(`duplicate repository alias: ${entry.alias}`);
+      if (current.some((row) => fence.urlKey(row.repositoryUrl) === fence.urlKey(entry.repositoryUrl))) throw new RepositoryRegistryConflictError('duplicate repository URL');
+      const position = Math.max(...current.map((row) => row.position)) + 1;
+      this.database.prepare(`INSERT INTO workspace_repositories
+        (id, workspace_id, alias, repository_url, repository_ref, access, position, is_primary) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`)
+        .run(entry.id, entry.workspaceId, entry.alias, entry.repositoryUrl, entry.repositoryRef, entry.access, position);
+      this.insertRepositoryChange(entry.workspaceId, replay);
+    });
+  }
+
+  /**
+   * Deletes one checkout's registry row, fenced like `addWorkspaceRepository`. Removing the primary
+   * promotes the next repository in open order, and the workspace row's repository URL and ref follow it,
+   * because workspace-level status and capabilities describe the primary checkout.
+   */
+  removeWorkspaceRepository(workspaceId: string, repositoryId: string, generation: number, replay: RepositoryChangeRecord): void {
+    this.inRepositoryChangeTransaction(workspaceId, generation, (current) => {
+      const target = current.find((row) => row.id === repositoryId);
+      if (!target) throw new RepositoryRegistryConflictError('repository is no longer registered');
+      const remaining = current.filter((row) => row.id !== repositoryId);
+      if (remaining.length === 0) throw new RepositoryRegistryConflictError('the last repository of a workspace cannot be removed');
+      this.database.prepare('DELETE FROM workspace_repositories WHERE workspace_id = ? AND id = ?').run(workspaceId, repositoryId);
+      this.database.prepare('DELETE FROM repository_hook_activations WHERE workspace_id = ? AND repository_id = ?').run(workspaceId, repositoryId);
+      if (target.primary) {
+        const next = remaining[0]!;
+        this.database.prepare('UPDATE workspace_repositories SET is_primary = 1 WHERE workspace_id = ? AND id = ?').run(workspaceId, next.id);
+        this.database.prepare('UPDATE workspaces SET repository_url = ?, repository_ref = ? WHERE id = ? AND generation = ?')
+          .run(next.repositoryUrl, next.repositoryRef, workspaceId, generation);
+      }
+      this.insertRepositoryChange(workspaceId, replay);
+    });
+  }
+
+  private inRepositoryChangeTransaction(workspaceId: string, generation: number, change: (current: WorkspaceRepositoryRecord[]) => void): void {
+    this.database.exec('BEGIN IMMEDIATE;');
+    try {
+      const fenced = this.database.prepare("SELECT 1 FROM workspaces WHERE id = ? AND generation = ? AND status = 'ACTIVE'").get(workspaceId, generation);
+      if (!fenced) throw new RepositoryRegistryFenceError();
+      change(this.workspaceRepositories(workspaceId));
+      this.database.exec('COMMIT;');
+    } catch (error) {
+      try { this.database.exec('ROLLBACK;'); } catch { /* ignore rollback error */ }
+      throw error;
+    }
+  }
+
+  private insertRepositoryChange(workspaceId: string, replay: RepositoryChangeRecord): void {
+    this.database.prepare(`INSERT INTO workspace_repository_changes
+      (owner_id, workspace_id, idempotency_key, operation, fingerprint, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(replay.ownerId, workspaceId, replay.key, replay.operation, replay.fingerprint, replay.resultJson, Date.now());
   }
 
   /**
@@ -1032,6 +1326,7 @@ export class StateStore {
       ['max_active_workspaces_per_owner', 'INTEGER CHECK(max_active_workspaces_per_owner BETWEEN 1 AND 64)'],
       ['workspace_idle_ttl_seconds', 'INTEGER CHECK(workspace_idle_ttl_seconds BETWEEN 60 AND 43200)'],
       ['workspace_wall_ttl_seconds', 'INTEGER CHECK(workspace_wall_ttl_seconds BETWEEN 60 AND 86400)'],
+      ['workspace_max_wall_ttl_seconds', 'INTEGER CHECK(workspace_max_wall_ttl_seconds BETWEEN 60 AND 86400)'],
       ['recoverable_grace_seconds', 'INTEGER CHECK(recoverable_grace_seconds BETWEEN 0 AND 86400)'],
       ['lifecycle_revision', 'INTEGER NOT NULL DEFAULT 0'],
       ['lifecycle_updated_at', 'INTEGER']
@@ -1043,14 +1338,15 @@ export class StateStore {
   /** The Dashboard overrides of the workspace lifecycle policy, or all-null at revision 0 when none were saved. */
   getWorkspaceLifecycleOverrides(): WorkspaceLifecycleOverrides {
     const row = this.database.prepare(`SELECT max_active_workspaces_per_owner, workspace_idle_ttl_seconds, workspace_wall_ttl_seconds,
-      recoverable_grace_seconds, lifecycle_revision, lifecycle_updated_at FROM instance_settings WHERE id = 1`).get() as {
+      workspace_max_wall_ttl_seconds, recoverable_grace_seconds, lifecycle_revision, lifecycle_updated_at FROM instance_settings WHERE id = 1`).get() as {
       max_active_workspaces_per_owner: number | null; workspace_idle_ttl_seconds: number | null; workspace_wall_ttl_seconds: number | null;
-      recoverable_grace_seconds: number | null; lifecycle_revision: number; lifecycle_updated_at: number | null;
+      workspace_max_wall_ttl_seconds: number | null; recoverable_grace_seconds: number | null; lifecycle_revision: number; lifecycle_updated_at: number | null;
     } | undefined;
     return {
       maxActiveWorkspacesPerOwner: row?.max_active_workspaces_per_owner ?? null,
       idleTtlSeconds: row?.workspace_idle_ttl_seconds ?? null,
       wallTtlSeconds: row?.workspace_wall_ttl_seconds ?? null,
+      maxWallTtlSeconds: row?.workspace_max_wall_ttl_seconds ?? null,
       recoverableGraceSeconds: row?.recoverable_grace_seconds ?? null,
       revision: row?.lifecycle_revision ?? 0,
       updatedAt: row?.lifecycle_updated_at ?? null
@@ -1064,7 +1360,7 @@ export class StateStore {
    */
   updateWorkspaceLifecycleOverrides(
     expectedRevision: number,
-    changes: Partial<Pick<WorkspaceLifecycleOverrides, 'maxActiveWorkspacesPerOwner' | 'idleTtlSeconds' | 'wallTtlSeconds' | 'recoverableGraceSeconds'>>,
+    changes: Partial<Pick<WorkspaceLifecycleOverrides, 'maxActiveWorkspacesPerOwner' | 'idleTtlSeconds' | 'wallTtlSeconds' | 'maxWallTtlSeconds' | 'recoverableGraceSeconds'>>,
     updatedAt: number,
     validate: (next: WorkspaceLifecycleOverrides) => void
   ): { previous: WorkspaceLifecycleOverrides; next: WorkspaceLifecycleOverrides } {
@@ -1076,16 +1372,17 @@ export class StateStore {
       const next: WorkspaceLifecycleOverrides = { ...previous, ...defined, revision: previous.revision + 1, updatedAt };
       validate(next);
       this.database.prepare(`INSERT INTO instance_settings(id, updated_at, max_active_workspaces_per_owner, workspace_idle_ttl_seconds,
-          workspace_wall_ttl_seconds, recoverable_grace_seconds, lifecycle_revision, lifecycle_updated_at)
-        VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+          workspace_wall_ttl_seconds, workspace_max_wall_ttl_seconds, recoverable_grace_seconds, lifecycle_revision, lifecycle_updated_at)
+        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at,
           max_active_workspaces_per_owner = excluded.max_active_workspaces_per_owner,
           workspace_idle_ttl_seconds = excluded.workspace_idle_ttl_seconds,
           workspace_wall_ttl_seconds = excluded.workspace_wall_ttl_seconds,
+          workspace_max_wall_ttl_seconds = excluded.workspace_max_wall_ttl_seconds,
           recoverable_grace_seconds = excluded.recoverable_grace_seconds,
           lifecycle_revision = excluded.lifecycle_revision,
           lifecycle_updated_at = excluded.lifecycle_updated_at`)
-        .run(updatedAt, next.maxActiveWorkspacesPerOwner, next.idleTtlSeconds, next.wallTtlSeconds, next.recoverableGraceSeconds, next.revision, updatedAt);
+        .run(updatedAt, next.maxActiveWorkspacesPerOwner, next.idleTtlSeconds, next.wallTtlSeconds, next.maxWallTtlSeconds, next.recoverableGraceSeconds, next.revision, updatedAt);
       this.database.exec('COMMIT;');
       return { previous, next };
     } catch (error) {
@@ -2443,12 +2740,19 @@ export class StateStore {
       .run(principalId, workspaceId);
     this.database.prepare('DELETE FROM hook_activations WHERE principal_id = ? AND workspace_id = ?')
       .run(principalId, workspaceId);
+    this.database.prepare('DELETE FROM repository_hook_activations WHERE principal_id = ? AND workspace_id = ?')
+      .run(principalId, workspaceId);
     return Number(res.changes);
   }
 
+  /**
+   * Activations without `repositoryId` belong to a single-repository workspace (or to its tree root);
+   * with one, they are bound to that repository of a multi-repository workspace.
+   */
   activateHook(params: {
     principalId: string;
     workspaceId: string;
+    repositoryId?: string;
     event: string;
     manifestSha256: string;
     retentionSeconds?: number;
@@ -2457,17 +2761,28 @@ export class StateStore {
     const ttl = params.retentionSeconds ? params.retentionSeconds * 1000 : (30 * 86_400_000);
     const expiresAt = now + ttl;
 
-    this.database.prepare(`
-      INSERT INTO hook_activations (principal_id, workspace_id, event, manifest_sha256, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(principal_id, workspace_id, event) DO UPDATE SET
-        manifest_sha256 = excluded.manifest_sha256,
-        expires_at = excluded.expires_at
-    `).run(params.principalId, params.workspaceId, params.event, params.manifestSha256, now, expiresAt);
+    if (params.repositoryId) {
+      this.database.prepare(`
+        INSERT INTO repository_hook_activations (principal_id, workspace_id, repository_id, event, manifest_sha256, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(principal_id, workspace_id, repository_id, event) DO UPDATE SET
+          manifest_sha256 = excluded.manifest_sha256,
+          expires_at = excluded.expires_at
+      `).run(params.principalId, params.workspaceId, params.repositoryId, params.event, params.manifestSha256, now, expiresAt);
+    } else {
+      this.database.prepare(`
+        INSERT INTO hook_activations (principal_id, workspace_id, event, manifest_sha256, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(principal_id, workspace_id, event) DO UPDATE SET
+          manifest_sha256 = excluded.manifest_sha256,
+          expires_at = excluded.expires_at
+      `).run(params.principalId, params.workspaceId, params.event, params.manifestSha256, now, expiresAt);
+    }
 
     return {
       principalId: params.principalId,
       workspaceId: params.workspaceId,
+      ...(params.repositoryId ? { repositoryId: params.repositoryId } : {}),
       event: params.event,
       manifestSha256: params.manifestSha256,
       createdAt: now,
@@ -2475,23 +2790,57 @@ export class StateStore {
     };
   }
 
+  /**
+   * With `repositoryId`, removes only that repository's activations. Without it, removes every
+   * activation of the workspace, including those bound to a repository.
+   */
   deactivateHook(params: {
     principalId: string;
     workspaceId: string;
+    repositoryId?: string;
     event?: string;
   }): boolean {
-    if (params.event) {
-      const res = this.database.prepare('DELETE FROM hook_activations WHERE principal_id = ? AND workspace_id = ? AND event = ?')
-        .run(params.principalId, params.workspaceId, params.event);
+    if (params.repositoryId) {
+      const res = params.event
+        ? this.database.prepare('DELETE FROM repository_hook_activations WHERE principal_id = ? AND workspace_id = ? AND repository_id = ? AND event = ?')
+          .run(params.principalId, params.workspaceId, params.repositoryId, params.event)
+        : this.database.prepare('DELETE FROM repository_hook_activations WHERE principal_id = ? AND workspace_id = ? AND repository_id = ?')
+          .run(params.principalId, params.workspaceId, params.repositoryId);
       return Number(res.changes) > 0;
     }
-    const res = this.database.prepare('DELETE FROM hook_activations WHERE principal_id = ? AND workspace_id = ?')
-      .run(params.principalId, params.workspaceId);
-    return Number(res.changes) > 0;
+    let changes = 0;
+    if (params.event) {
+      changes += Number(this.database.prepare('DELETE FROM hook_activations WHERE principal_id = ? AND workspace_id = ? AND event = ?')
+        .run(params.principalId, params.workspaceId, params.event).changes);
+      changes += Number(this.database.prepare('DELETE FROM repository_hook_activations WHERE principal_id = ? AND workspace_id = ? AND event = ?')
+        .run(params.principalId, params.workspaceId, params.event).changes);
+      return changes > 0;
+    }
+    changes += Number(this.database.prepare('DELETE FROM hook_activations WHERE principal_id = ? AND workspace_id = ?')
+      .run(params.principalId, params.workspaceId).changes);
+    changes += Number(this.database.prepare('DELETE FROM repository_hook_activations WHERE principal_id = ? AND workspace_id = ?')
+      .run(params.principalId, params.workspaceId).changes);
+    return changes > 0;
   }
 
-  getActiveHookActivations(principalId: string, workspaceId: string): HookActivationRecord[] {
+  /** The unexpired activations of a workspace, or of one of its repositories when `repositoryId` is given. */
+  getActiveHookActivations(principalId: string, workspaceId: string, repositoryId?: string): HookActivationRecord[] {
     const now = Date.now();
+    if (repositoryId) {
+      const rows = this.database.prepare(`
+        SELECT * FROM repository_hook_activations
+        WHERE principal_id = ? AND workspace_id = ? AND repository_id = ? AND expires_at > ?
+      `).all(principalId, workspaceId, repositoryId, now) as any[];
+      return rows.map(r => ({
+        principalId: r.principal_id,
+        workspaceId: r.workspace_id,
+        repositoryId: r.repository_id,
+        event: r.event,
+        manifestSha256: r.manifest_sha256,
+        createdAt: r.created_at,
+        expiresAt: r.expires_at
+      }));
+    }
     const rows = this.database.prepare(`
       SELECT * FROM hook_activations
       WHERE principal_id = ? AND workspace_id = ? AND expires_at > ?
@@ -3045,37 +3394,58 @@ export class StateStore {
     return id;
   }
 
+  /**
+   * Moves a job forward. A worker passes `whileActive` so a write that lost the race with a cancel is
+   * dropped and reported as `false`, instead of tripping the terminal-once trigger on a row it no longer owns.
+   */
   advanceSkillImportJob(input: {
     ownerId: string; id: string; state: SkillImportJobState;
     progressJson?: string; resultJson?: string | null; errorCode?: string | null; skillRevisionId?: string | null;
-  }): void {
+    whileActive?: boolean;
+  }): boolean {
     const now = Date.now();
-    this.database.prepare(`UPDATE skill_import_jobs SET
+    const result = this.database.prepare(`UPDATE skill_import_jobs SET
         state = ?,
         progress_json = COALESCE(?, progress_json),
         result_json = COALESCE(?, result_json),
         error_code = COALESCE(?, error_code),
         skill_revision_id = COALESCE(?, skill_revision_id),
         updated_at = ?
-      WHERE owner_id = ? AND id = ?`)
+      WHERE owner_id = ? AND id = ?${input.whileActive ? " AND state IN ('queued', 'running')" : ''}`)
       .run(input.state, input.progressJson ?? null, input.resultJson ?? null, input.errorCode ?? null,
         input.skillRevisionId ?? null, now, input.ownerId, input.id);
+    return Number(result.changes) > 0;
+  }
+
+  /**
+   * Cancels a job only while it is still at the generation the caller read, in one statement, so a cancel
+   * that raced the worker's own transition cannot land on a state the operator never saw.
+   */
+  cancelSkillImportJob(ownerId: string, id: string, expectedGeneration: number): boolean {
+    const state = SKILL_IMPORT_ACTIVE_STATES[expectedGeneration - 1];
+    if (!state) return false;
+    const result = this.database.prepare(`UPDATE skill_import_jobs SET state = 'cancelled', updated_at = ?
+      WHERE owner_id = ? AND id = ? AND state = ?`)
+      .run(Date.now(), ownerId, id, state);
+    return Number(result.changes) > 0;
   }
 
   getSkillImportJob(ownerId: string, id: string): {
-    id: string; sourceKind: SkillImportSourceKind; sourceRef: string; state: SkillImportJobState;
+    id: string; sourceKind: SkillImportSourceKind; sourceRef: string; state: SkillImportJobState; generation: number;
     progressJson: string; resultJson: string | null; errorCode: string | null;
-    skillRevisionId: string | null; updatedAt: number;
+    skillRevisionId: string | null; createdAt: number; updatedAt: number;
   } | undefined {
     const row = this.database.prepare(`SELECT id, source_kind, source_ref, state, progress_json, result_json,
-      error_code, skill_revision_id, updated_at FROM skill_import_jobs WHERE owner_id = ? AND id = ?`)
+      error_code, skill_revision_id, created_at, updated_at FROM skill_import_jobs WHERE owner_id = ? AND id = ?`)
       .get(ownerId, id) as Record<string, unknown> | undefined;
     if (!row) return undefined;
+    const state = row.state as SkillImportJobState;
     return {
       id: String(row.id), sourceKind: row.source_kind as SkillImportSourceKind, sourceRef: String(row.source_ref),
-      state: row.state as SkillImportJobState, progressJson: String(row.progress_json),
+      state, generation: skillImportJobGeneration(state), progressJson: String(row.progress_json),
       resultJson: (row.result_json as string | null) ?? null, errorCode: (row.error_code as string | null) ?? null,
-      skillRevisionId: (row.skill_revision_id as string | null) ?? null, updatedAt: Number(row.updated_at)
+      skillRevisionId: (row.skill_revision_id as string | null) ?? null,
+      createdAt: Number(row.created_at), updatedAt: Number(row.updated_at)
     };
   }
 

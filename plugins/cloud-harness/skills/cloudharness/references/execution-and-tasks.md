@@ -3,6 +3,7 @@
 All execution tools can run repository-controlled code with the workspace
 user's permissions. Review the command, working directory, and network mode
 before calling them. Prefer one bounded command over persistent process state.
+With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.md)), `cwd` is relative to that checkout.
 
 ## One bounded command
 
@@ -199,7 +200,6 @@ Wait for an operation to reach a terminal state with a server timeout.
 {"operationId":"op_aaaaaaaaaaaaaaaaaaaa","timeoutMs":30000}
 -->
 
-
 ## Subagents (Pi coding-agent)
 
 <!-- cloudharness-tool:agent_spawn -->
@@ -239,7 +239,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 <!-- cloudharness-tool:agent_status -->
 ### `agent_status`
 
-Read the execution state, budgets, and terminal summary of one coding agent.
+Read the execution state, budgets, lease and cumulative `lineageSpend` accounting, and terminal summary (including structured `terminalReasonCode`) of one coding agent.
 
 - Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`.
 <!-- cloudharness-example:agent_status
@@ -282,7 +282,7 @@ Cancel an in-flight coding agent and cascade cancellation to all its child agent
 <!-- cloudharness-tool:agent_list -->
 ### `agent_list`
 
-List coding agents in a workspace with bounded pagination.
+List coding agents in a workspace with bounded pagination (each entry uses the live `agent_status` projection including `lineageSpend` and `terminalReasonCode`).
 
 - Optional: `workspaceId`, `parentAgentId`, `status`, `cursor`, `limit`.
 

@@ -29,6 +29,12 @@ const PROFILE = { ...PROFILE_BODY, data: { ...PROFILE_BODY.data, sessionExpiresA
 
 const workspace = `/workspaces/${WORKSPACE_ID}`;
 
+// The sidebar shows the server version the API writes into the shell. Release commits skip
+// CI, so a live version would move every baseline on each bump without a run noticing; serve
+// the real shell with a fixed one instead.
+const VISUAL_VERSION = '0.0.0-visual';
+const VERSION_META = /(<meta name="ch-server-version" content=")[^"]*(")/;
+
 const READS: Record<string, ReadHandler> = {
   '/overview': answer(200, overviewProjection),
   '/metrics': answer(200, metricsProjection),
@@ -49,6 +55,7 @@ const READS: Record<string, ReadHandler> = {
   '/activity': answer(200, ACTIVITY),
   '/privilege-grants': answer(200, GRANTS),
   '/package-plans': answer(200, PLANS),
+  '/agent-approvals': answer(200, { data: { enabled: true, approvals: [] } }),
   '/audit': answer(200, AUDIT_PAGE_1),
   '/projects': answer(200, projectsList),
   '/knowledge': answer(200, knowledgeList),
@@ -94,6 +101,15 @@ for (const { name, path } of PAGES) {
         await page.setViewportSize({ width, height: 900 });
         await stubReads(page, READS);
         await page.route(`**${API}/profile`, (route) => (route.request().method() === 'GET' ? answer(200, PROFILE)(route) : route.fallback()));
+        await page.route('**/dashboard**', async (route) => {
+          if (route.request().resourceType() !== 'document') return route.fallback();
+          const response = await route.fetch();
+          const shell = await response.text();
+          expect(shell).toMatch(VERSION_META);
+          // The body length changes with the version, so let Playwright set Content-Length.
+          const headers = Object.fromEntries(Object.entries(response.headers()).filter(([name]) => name !== 'content-length'));
+          await route.fulfill({ response, headers, body: shell.replace(VERSION_META, `$1${VISUAL_VERSION}$2`) });
+        });
         await page.goto(path);
         await expect(page.getByTestId('page-frame')).toBeVisible();
         await page.waitForLoadState('networkidle');

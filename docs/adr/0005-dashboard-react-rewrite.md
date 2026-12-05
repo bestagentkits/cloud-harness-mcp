@@ -159,6 +159,51 @@ exactly these changes, each tested:
   database, runner or MCP change and loses no user data. The legacy bundle is
   removed only after a stable cutover and a verified rollback window.
 
+### React-first freeze (2026-11-30)
+
+The owner decided on 2026-11-30
+([#551](https://github.com/bestagentkits/cloud-harness-mcp/issues/551)) that
+React is the single maintained Dashboard. Classic stays only as the rollback
+fallback above until
+[#576](https://github.com/bestagentkits/cloud-harness-mcp/issues/576) retires
+it; it is not a second product.
+
+- New pages, actions and flows are built in React only. A Classic change is
+  limited to a critical security or data-integrity regression while the
+  rollback window lasts.
+- A backend change with an operator-facing effect ships its React UI, tests and
+  docs in the same PR, or a tracked deferral issue with the reason, recorded in
+  the [parity matrix](../dashboard-parity-matrix.md). MCP-only operations,
+  unsupported operations and anything that would reveal a secret get no UI just
+  for parity.
+- Drift is checked in CI, not by review alone:
+  `apps/dashboard/src/app/classic-parity.test.ts` requires every Classic shell
+  path, legacy redirect target and server-produced Dashboard link in its curated
+  `SERVER_DEEP_LINKS` list to open a
+  React page, or to be listed with an open port issue that matrix section 12.5
+  tracks. `apps/api/test/dashboard-pages.test.ts` requires a matrix row for
+  every Classic page and Classic file. The tests check routes, not behaviour:
+  action-level parity is recorded in the matrix and proved by each port's own
+  tests. A new server link is caught only once it is added to
+  `SERVER_DEEP_LINKS`, and the ban on new Classic actions is enforced by code
+  review, not CI.
+
+Release gates for making React the default (all required, in this order):
+
+1. Every #551 parity leaf is done, or has an owner-approved drop or deferral
+   in the matrix; no Classic-only entry remains in `classic-parity.test.ts`.
+2. The BFF, session, Access, CSP and write-security contract suites and the
+   Dashboard Playwright suites (axe, desktop and mobile, light and dark) pass
+   unchanged; no coverage is removed to get there.
+3. The default switch is its own PR, separate from removing Classic. It keeps
+   `CLOUD_HARNESS_DASHBOARD_UI=legacy` and `?ui=legacy` working as the
+   rollback.
+4. An owner-approved staging canary and a rollback rehearsal pass before any
+   production promotion. Nothing in an implementation issue deploys to
+   production; promotion to `main` follows `docs/development.md`.
+5. Classic, its switch and its fake-DOM suites are removed only in a later PR
+   after a stable observation window, with replacement coverage in place.
+
 ### Browser storage and preferences
 
 The old rule "no browser storage" is superseded **only** for these uses:

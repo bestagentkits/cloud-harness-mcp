@@ -1,8 +1,9 @@
 import { expect, type Page, type Request, test } from '@playwright/test';
 import { answer, expectNoSeriousA11yViolations, expectPage, stubReads, watchConsole } from './support';
+import { stubBff, watchForLeaks } from './write-support';
 import { lifecycle, OAUTH_REVISION, OAUTH_SEVEN_DAYS, oauthBody, settingsBody, TYPESAFE_CREDENTIALS, TYPESAFE_STATUS } from './fixtures/settings';
 
-// Settings: network profile, workspace lifecycle, MCP OAuth sessions and the TypeSafe read side.
+// Settings: network profile, workspace lifecycle, MCP OAuth sessions and the TypeSafe key.
 
 const READS = {
   '/settings': answer(200, settingsBody()),
@@ -50,9 +51,11 @@ test('renders every section from one read each, with no primary action and no ma
   await expect(page.getByLabel('Idle timeout (minutes)')).toHaveValue('5');
   await expect(main(page)).toContainText('30 days — provider maximum');
   await expect(main(page)).toContainText('TYPESAFE_EGRESS=off');
-  await expect(main(page).getByRole('link', { name: /classic Dashboard/ })).toHaveAttribute('href', '/dashboard/settings?ui=legacy');
+  // The TypeSafe key is managed here; nothing hands off to the classic page.
+  await expect(main(page).getByRole('link', { name: /classic Dashboard/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Replace key' })).toBeVisible();
   // The credential id and generation never reach the page.
-  await expect(main(page)).not.toContainText('icred_');
+  await expect(main(page)).not.toContainText('icr_');
   await expect(page.getByTestId('primary-action')).toHaveCount(0);
   // The only styled nodes belong to Radix Checkbox, which sets them at runtime through the
   // CSSOM (CSP-safe): its indicator (`pointer-events: none`) and the hidden native input it
@@ -107,6 +110,7 @@ test('lifecycle: inline validation, changed fields only, grace 0 acknowledgement
     const update = (body as { workspaceLifecycle: Record<string, number | null> }).workspaceLifecycle;
     const next = lifecycle({ revision: 8 });
     if (typeof update.idleTtlSeconds === 'number') next.settings.idleTtlSeconds = { ...next.settings.idleTtlSeconds, value: update.idleTtlSeconds, source: 'setting' };
+    if (typeof update.maxWallTtlSeconds === 'number') next.settings.maxWallTtlSeconds = { ...next.settings.maxWallTtlSeconds, value: update.maxWallTtlSeconds, source: 'setting' };
     return { status: 200, body: settingsBody({ workspaceLifecycle: next }) };
   });
 
@@ -120,8 +124,18 @@ test('lifecycle: inline validation, changed fields only, grace 0 acknowledgement
   await idle.fill('10');
   await expect(idle).not.toHaveAttribute('aria-invalid');
   await page.getByTestId('save-lifecycle').click();
-  await expect(page.getByTestId('lifecycle-status')).toHaveText('Workspace lifecycle settings saved. Effective: up to 3 active per principal, idle 10 min, lifetime 15 min, grace 60 min.');
+  await expect(page.getByTestId('lifecycle-status')).toHaveText('Workspace lifecycle settings saved. Effective: up to 3 active per principal, idle 10 min, default lifetime 15 min, requestable up to 15 min, grace 60 min.');
   await expect(idle).toHaveValue('10');
+
+  const ceiling = page.getByLabel('Maximum requestable lifetime (minutes)');
+  await ceiling.fill('10');
+  await expect(main(page).getByText('The maximum requestable lifetime (10 min) cannot be below the default lifetime (15 min).')).toBeVisible();
+  await expect(ceiling).toHaveAttribute('aria-invalid', 'true');
+  await ceiling.fill('240');
+  await expect(ceiling).not.toHaveAttribute('aria-invalid');
+  await page.getByTestId('save-lifecycle').click();
+  await expect(page.getByTestId('lifecycle-status')).toContainText('Workspace lifecycle settings saved.');
+  await expect(page.getByLabel('Default workspace lifetime (minutes)')).toBeVisible();
 
   const grace = page.getByLabel('Recoverable grace before auto-close (minutes)');
   await grace.fill('0');
@@ -139,8 +153,9 @@ test('lifecycle: inline validation, changed fields only, grace 0 acknowledgement
 
   expect(writes.map((write) => write.body)).toEqual([
     { workspaceLifecycle: { expectedRevision: 7, idleTtlSeconds: 600 } },
+    { workspaceLifecycle: { expectedRevision: 8, maxWallTtlSeconds: 14_400 } },
     { workspaceLifecycle: { expectedRevision: 8, recoverableGraceSeconds: 0, acknowledgeImmediateClose: true } },
-    { workspaceLifecycle: { expectedRevision: 8, maxActiveWorkspacesPerOwner: null, idleTtlSeconds: null, wallTtlSeconds: null, recoverableGraceSeconds: null } }
+    { workspaceLifecycle: { expectedRevision: 8, maxActiveWorkspacesPerOwner: null, idleTtlSeconds: null, wallTtlSeconds: null, maxWallTtlSeconds: null, recoverableGraceSeconds: null } }
   ]);
   expect(writes.every((write) => write.csrf)).toBe(true);
   expect(problems).toEqual([]);
@@ -292,6 +307,81 @@ test('OAuth: a read-only provider shows facts and the reason without a form', as
   await expect(page.getByTestId('save-oauth')).toHaveCount(0);
   await page.getByRole('button', { name: 'Reload from provider' }).click();
   await expect(page.getByTestId('oauth-status')).toHaveText('Reloaded from the provider.');
+});
+
+test('TypeSafe: save, rotate with the loaded generation, a 409 reload, and remove after confirmation, never storing the key', async ({ page }) => {
+  // The 409 is refused by design, which the browser reports as a failed resource load.
+  const problems = watchConsole(page, { allow: [/status of 409/] });
+  // Obviously fake placeholders, never real credentials.
+  const firstKey = `ts_fake_first_${'A'.repeat(20)}`;
+  const nextKey = `ts_fake_next_${'B'.repeat(20)}`;
+  const id = 'icr_0123456789abcdefghij';
+  const stored = (generation: number) => answer(200, { data: { credentials: [{ ...TYPESAFE_CREDENTIALS.data.credentials[0], activeVersion: generation, generation }] }, truncated: false });
+  const none = answer(200, { data: { credentials: [] }, truncated: false });
+  const leaks = watchForLeaks(page);
+  const writes = await stubBff(page, {
+    reads: { ...READS, '/integration-credentials': [none, stored(1), stored(4), stored(5), none] },
+    writes: {
+      'POST /integration-credentials': answer(200, { data: TYPESAFE_CREDENTIALS.data.credentials[0] }),
+      [`PUT /integration-credentials/${id}/rotate`]: [
+        answer(409, { error: 'conflict', message: 'Integration credential changed after it was read.' }),
+        answer(200, { data: TYPESAFE_CREDENTIALS.data.credentials[0] })
+      ],
+      [`DELETE /integration-credentials/${id}`]: answer(200, { data: { deleted: true } })
+    }
+  });
+  await page.goto('/dashboard/settings');
+  await expectPage(page, 'settings');
+  const status = page.getByTestId('typesafe-status');
+
+  // First save: a create fenced on generation 0; the field is empty as soon as it is sent.
+  const field = page.getByLabel('API key (write-only, never shown again)');
+  await expect(field).toHaveAttribute('type', 'password');
+  await page.getByRole('button', { name: 'Save key' }).click();
+  await expect(status).toHaveText('Enter the TypeSafe API key to save.');
+  await field.fill(firstKey);
+  await field.press('Enter');
+  await expect(status).toHaveText('TypeSafe key saved.');
+  await expect(field).toHaveValue('');
+
+  // Rotation names the loaded generation; a 409 reloads the panel and asks for the key again.
+  const replacement = page.getByLabel('Replacement API key (write-only, never shown again)');
+  await replacement.fill(nextKey);
+  await page.getByRole('button', { name: 'Replace key' }).click();
+  await expect(status).toHaveText('The TypeSafe key changed after you opened Settings. The panel now shows the current state; enter the key again.');
+  await expect(replacement).toHaveValue('');
+  await expect(main(page).getByText('4', { exact: true })).toBeVisible();
+  await replacement.fill(nextKey);
+  await page.getByRole('button', { name: 'Replace key' }).click();
+  await expect(status).toHaveText('TypeSafe key replaced.');
+
+  // Removal asks first, then names the generation it saw.
+  await expect(main(page).getByText('5', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Remove key' }).click();
+  const dialog = page.getByRole('alertdialog', { name: 'Remove TypeSafe key?' });
+  await dialog.getByRole('button', { name: 'Remove key' }).click();
+  await expect(status).toHaveText('TypeSafe key removed.');
+  await expect(page.getByRole('button', { name: 'Save key' })).toBeVisible();
+
+  expect(writes.map(({ method, path, body }) => ({ method, path, body }))).toEqual([
+    { method: 'POST', path: '/integration-credentials', body: { integration: 'typesafe', label: 'TypeSafe', value: firstKey, expectedGeneration: 0 } },
+    { method: 'PUT', path: `/integration-credentials/${id}/rotate`, body: { value: nextKey, expectedGeneration: 1 } },
+    { method: 'PUT', path: `/integration-credentials/${id}/rotate`, body: { value: nextKey, expectedGeneration: 4 } },
+    { method: 'DELETE', path: `/integration-credentials/${id}`, body: { expectedGeneration: 5 } }
+  ]);
+  expect(writes.every((write) => Boolean(write.csrf))).toBe(true);
+  await leaks.assertClean(firstKey);
+  await leaks.assertClean(nextKey);
+  expect(problems).toEqual([]);
+});
+
+test('TypeSafe: unavailable key storage withholds the key form', async ({ page }) => {
+  const problems = watchConsole(page, { allow: [/Failed to load resource/] });
+  await openSettings(page, { '/integration-credentials': answer(503, { error: 'keyring_unavailable', message: 'Key storage is not configured.' }) });
+  await expect(main(page)).toContainText('TypeSafe key storage is unavailable');
+  await expect(page.getByTestId('save-typesafe-key')).toHaveCount(0);
+  await expect(main(page)).toContainText('typesafe-small');
+  expect(problems).toEqual([]);
 });
 
 test('loading shows a skeleton, and an unavailable runner fails only its own sections', async ({ page }) => {

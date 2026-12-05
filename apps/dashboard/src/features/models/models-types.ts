@@ -15,7 +15,7 @@ export type ProviderCredential = {
   authMode: string;
   status: string;
   activeVersion: number;
-  /** Absent from the runner's list and rotate responses today; the fence falls back to 1 as legacy does. */
+  /** The fence rotate and delete check. A runner older than #493 omits it, so the reader falls back to 1. */
   generation?: number;
   lastVerification?: { outcome: VerificationOutcome; checkedAt: number } | null;
 };

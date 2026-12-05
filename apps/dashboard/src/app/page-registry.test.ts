@@ -13,14 +13,21 @@ type LegacyPage = { id: string; label: string; group: string; title: string; nav
 // until cutover; a variable specifier keeps TypeScript from resolving the browser module.
 const legacyUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '../../../api/dashboard/dashboard-pages.js')).href;
 const legacy = await import(/* @vite-ignore */ legacyUrl) as { DASHBOARD_PAGES: LegacyPage[] };
+const CLASSIC_ONLY_PAGES = new Set(['inbox', 'traces', 'automations']);
 
 describe('page registry', () => {
   it('lists every page id exactly once', () => {
     expect(DASHBOARD_PAGES.map((page) => page.id)).toEqual([...PAGE_IDS]);
   });
 
-  it('matches the classic registry except for the Classic-only terminal sidebar entry', () => {
+  it('matches the classic Dashboard registry for every shared page, except the Classic-only entries', () => {
+    const ported = new Set<string>(PAGE_IDS);
+    // Pages that exist only in the classic Dashboard so far. Each is listed in the parity
+    // matrix (section 12.5) and must leave this list in the change that ports it.
+    expect(legacy.DASHBOARD_PAGES.map((old) => old.id).filter((id) => !ported.has(id)))
+      .toEqual([...CLASSIC_ONLY_PAGES]);
     for (const old of legacy.DASHBOARD_PAGES) {
+      if (CLASSIC_ONLY_PAGES.has(old.id)) continue;
       const page = pageById(old.id as never);
       expect(page, old.id).toBeDefined();
       if (old.id === 'terminals') expect(old.nav).toBe(true);

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { DASHBOARD_COMPAT_REDIRECTS, DASHBOARD_SHELL_PATHS } from '../src/dashboard-assets.js';
 import {
@@ -56,8 +56,11 @@ describe('dashboard page registry', () => {
     expect(groups.map((group) => group.label)).toEqual(['Home', 'Operate', 'Configure', 'Data', 'Admin']);
     expect(groups.flatMap((group) => group.pages.map((page) => page.id))).toEqual([
       'overview',
+      'inbox',
       'workspaces',
       'agents',
+      'traces',
+      'automations',
       'activity',
       'approvals',
       'packages',
@@ -92,6 +95,9 @@ describe('dashboard page registry', () => {
     expect(pageForPath('/dashboard/mcp-servers')?.id).toBe('mcp-servers');
     // A drill-down route for one MCP server keeps the MCP Servers entry current.
     expect(pageForPath('/dashboard/mcp-servers/mcps_abcdefghijklmnopqrstuvwx')?.id).toBe('mcp-servers');
+    // Automation sections and a run detail keep the Automations entry current.
+    expect(pageForPath('/dashboard/automations/rules')?.id).toBe('automations');
+    expect(pageForPath(`/dashboard/automations/runs/wfl_${'a'.repeat(32)}`)?.id).toBe('automations');
     expect(pageForPath('/dashboard/not-a-page')).toBeUndefined();
   });
 
@@ -151,5 +157,28 @@ describe('dashboard page registry', () => {
     expect(script).toContain('PAGE_LOADERS[page.id]');
     expect(script).not.toContain("location.pathname === '/dashboard/models'");
     expect(script).not.toContain("location.pathname === '/dashboard/settings'");
+  });
+});
+
+describe('dashboard parity matrix', () => {
+  // The React cutover deletes the legacy shell, so a legacy page without a parity row would be
+  // dropped silently. Section 2 of the matrix keys each row by the registry page id.
+  it('has a section 2 row for every legacy page', () => {
+    const matrix = readFileSync(new URL('../../../docs/dashboard-parity-matrix.md', import.meta.url), 'utf8');
+    const section = matrix.slice(matrix.indexOf('## 2. Routes and pages'), matrix.indexOf('### 2.1'));
+    const keys = new Set([...section.matchAll(/^\| `\/dashboard(?:[^|\\]|\\.)*\| ([a-z-]+) \//gmu)].map((match) => match[1]));
+    expect(keys.size).toBeGreaterThan(0);
+    for (const page of DASHBOARD_PAGES) expect(keys, page.id).toContain(page.id);
+  });
+
+  // The classic shell is frozen (ADR 0005): a new classic module is a new surface React
+  // would have to port, so it cannot appear without an owner row in the matrix conventions.
+  it('names every classic shell file in the conventions owner table', () => {
+    const matrix = readFileSync(new URL('../../../docs/dashboard-parity-matrix.md', import.meta.url), 'utf8');
+    const conventions = matrix.slice(matrix.indexOf('## Conventions'), matrix.indexOf('## 1. Non-negotiable invariants'));
+    const owned = new Set([...conventions.matchAll(/`apps\/api\/dashboard\/([^`]+)`/gu)].map((match) => match[1]));
+    const files = readdirSync(new URL('../dashboard/', import.meta.url));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) expect(owned, file).toContain(file);
   });
 });

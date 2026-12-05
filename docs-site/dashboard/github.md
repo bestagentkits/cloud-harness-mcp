@@ -86,6 +86,7 @@ Before creating the App in GitHub, choose the minimum required permission level:
 | **Read a pull request's patches (`github_read` `pr_diff`) or a file at a revision (`file_read`)** | `pr_diff`: **Pull requests: Read-only** + **Contents: Read-only**; `file_read`: **Contents: Read-only** |
 | **Read or post commit statuses (`commit_status_get`, `commit_status_create`)** | **Commit statuses: Read-only** or **Read and write** + **Contents: Read-only** |
 | **List check runs for a commit (`check_runs_list`)** | **Checks: Read-only** + **Contents: Read-only** |
+| **Create or update check runs (`check_run_create`, `check_run_update`), including the check run a pull request [automation](/dashboard/automations) reports** | **Checks: Read and write** + **Contents: Read-only** |
 | **Read workflow runs, dispatch workflows, re-run failed jobs** | **Actions: Read-only** or **Read and write** + **Contents: Read-only** |
 | **Use a branch as a merge-train lock (`git_push` leases)** | **Contents: Read and write** |
 | **Create organization repositories (`github_repository_create`)** | **Administration: Read and write** (organization installation only) |
@@ -125,7 +126,7 @@ issue and pull-request permissions cannot mint an action-scoped token.
      `/dashboard/github` still works; that path redirects here and keeps the setup callback
      parameters.
 4. **Webhook:**
-   - Uncheck **Active** under the Webhook section (Cloud Harness does not require webhooks).
+   - Uncheck **Active** under the Webhook section (Cloud Harness does not require webhooks). [Automations](/dashboard/automations) use a separate repository or organisation webhook pointed at their connection, not the App's webhook.
 5. **Repository permissions:**
    - Set **Contents** to **Read and write** (or Read-only).
    - (Optional) Set **Workflows** to **Read and write** if your agents need to edit GitHub Actions.

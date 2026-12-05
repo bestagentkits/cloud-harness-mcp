@@ -22,7 +22,12 @@ const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; 
   { area: 'open workspace', method: 'POST', path: '/workspaces', body: { repositoryUrl: 'https://github.com/acme/rocket', idempotencyKey: 'k'.repeat(16) } },
   { area: 'artifacts create', method: 'POST', path: '/artifacts', body: { workspaceId: WORKSPACE_ID, path: 'a', logicalName: 'a', expectedGeneration: 0 } },
   { area: 'artifacts delete', method: 'DELETE', path: '/artifacts/art_1', body: { expectedGeneration: 1 } },
-  { area: 'packages', method: 'POST', path: '/packages/rollback', body: { bindingId: 'pkb_1', releaseId: 'pkr_1', expectedGeneration: 1 } }
+  { area: 'packages', method: 'POST', path: '/packages/rollback', body: { bindingId: 'pkb_1', releaseId: 'pkr_1', expectedGeneration: 1 } },
+  { area: 'agent policy save', method: 'PUT', path: '/agent-policies/global', body: { document: { version: 1 }, expectedVersion: 0, confirmWeakening: false } },
+  { area: 'agent policy check', method: 'POST', path: '/agent-policies/global/validate', body: { document: { version: 1 }, intent: 'save' } },
+  { area: 'agent policy remove', method: 'DELETE', path: `/agent-policies/projects/prj_${'a'.repeat(24)}`, body: { expectedVersion: 1, confirmWeakening: false } },
+  { area: 'agent policy rollback', method: 'POST', path: '/agent-policies/revisions/apr_11111111111111111111111111111111/rollback', body: { expectedVersion: 1, confirmWeakening: false } },
+  { area: 'agent policy simulate', method: 'POST', path: '/agent-policies/simulate', body: { action: { version: 1, actionClass: 'read', repository: 'acme/rocket' } } }
 ];
 
 /** Reads answer empty so the page renders; writes and the session go to the real BFF. */

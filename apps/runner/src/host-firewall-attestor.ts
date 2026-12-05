@@ -68,6 +68,10 @@ export class HostFirewallAttestor {
     return { ok: true };
   }
 
+  private missingJumpReason(chain: 'INPUT' | 'DOCKER-USER'): string {
+    return `managed ${chain} jump for '${this.bridgeInterface}' is missing; the host firewall is not provisioned (run deploy/scripts/setup-dependency-firewall.sh)`;
+  }
+
   public parseFirewallRules(iptablesText: string): { ok: boolean; reason?: string } {
     if (!iptablesText || iptablesText.trim().length === 0) {
       return { ok: false, reason: 'empty firewall configuration' };
@@ -90,10 +94,13 @@ export class HostFirewallAttestor {
     // 2. Check INPUT jump
     const inputRules = filterLines.filter((l) => l.startsWith('-A INPUT'));
     if (inputRules.length === 0) {
-      return { ok: false, reason: `missing INPUT jump rule for interface '${this.bridgeInterface}'` };
+      return { ok: false, reason: this.missingJumpReason('INPUT') };
     }
     const firstInput = inputRules[0]!.replace(/\s+/g, ' ').trim();
     const inputPrefix = `-A INPUT -i ${this.bridgeInterface} -j `;
+    if (!hasRuleWithPrefix(inputRules, inputPrefix)) {
+      return { ok: false, reason: this.missingJumpReason('INPUT') };
+    }
     if (!firstInput.startsWith(inputPrefix)) {
       return { ok: false, reason: `managed INPUT jump for '${this.bridgeInterface}' must be the first INPUT rule, found '${firstInput}'` };
     }
@@ -126,10 +133,13 @@ export class HostFirewallAttestor {
     // 3. Check DOCKER-USER jump
     const dockerUserRules = filterLines.filter((l) => l.startsWith('-A DOCKER-USER'));
     if (dockerUserRules.length === 0) {
-      return { ok: false, reason: `missing DOCKER-USER jump rule for interface '${this.bridgeInterface}'` };
+      return { ok: false, reason: this.missingJumpReason('DOCKER-USER') };
     }
     const firstEgress = dockerUserRules[0]!.replace(/\s+/g, ' ').trim();
     const egressPrefix = `-A DOCKER-USER -i ${this.bridgeInterface} -j `;
+    if (!hasRuleWithPrefix(dockerUserRules, egressPrefix)) {
+      return { ok: false, reason: this.missingJumpReason('DOCKER-USER') };
+    }
     if (!firstEgress.startsWith(egressPrefix)) {
       return { ok: false, reason: `managed DOCKER-USER jump for '${this.bridgeInterface}' must be the first DOCKER-USER rule, found '${firstEgress}'` };
     }
@@ -426,4 +436,8 @@ function filterSection(lines: string[]): string[] | undefined {
   if (start === -1) return undefined;
   const end = lines.indexOf('COMMIT', start);
   return lines.slice(start + 1, end === -1 ? undefined : end);
+}
+
+function hasRuleWithPrefix(rules: string[], prefix: string): boolean {
+  return rules.some((rule) => rule.replace(/\s+/g, ' ').trim().startsWith(prefix));
 }

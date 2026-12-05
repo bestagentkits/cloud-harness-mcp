@@ -4,7 +4,8 @@ import { AgentProxyOperationSchema } from './runner-api.js';
 import { BUILDABLE_PACKAGE_ECOSYSTEMS, BuildablePackageEcosystemSchema } from './package-schemas.js';
 import { SecretNameSchema } from './secret-policy.js';
 import { ImplementedDecisionPurposeSchema } from './decision-plane.js';
-import { DEFAULT_RECOVERABLE_GRACE_SECONDS } from './workspace-lifecycle.js';
+import { DEFAULT_RECOVERABLE_GRACE_SECONDS, WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
+import { MODEL_SPEND_LIMIT_MAX_MICROS } from './model-spend-schemas.js';
 const token = z.string().min(32).max(512).refine((value) => !value.startsWith('change-me'), 'placeholder secret is forbidden');
 
 const httpsUrl = z.url().refine((value) => {
@@ -93,6 +94,18 @@ const deweeGatewayUrl = z.url().refine((value) => {
 const positiveBoundedInteger = (maximum: number, defaultValue: number) =>
   z.coerce.number().int().min(1).max(maximum).default(defaultValue);
 
+/**
+ * Durable agent traces. `previewBytes` bounds an optional redacted preview of tool input; the
+ * default 0 stores digests only.
+ */
+export const AgentTracesConfigSchema = z.object({
+  enabled,
+  retentionDays: positiveBoundedInteger(90, 14),
+  maxSpansPerTrace: z.coerce.number().int().min(16).max(10_000).default(2_000),
+  maxTracesPerPrincipal: z.coerce.number().int().min(10).max(100_000).default(5_000),
+  previewBytes: z.coerce.number().int().min(0).max(512).default(0)
+}).strict().prefault({});
+export type AgentTracesConfig = z.infer<typeof AgentTracesConfigSchema>;
 /** Upper bounds of a persisted agent session; the agent runtime's `start` schema accepts no more. */
 export const MAX_AGENT_SESSION_MESSAGES = 10_000;
 export const MAX_AGENT_SESSION_BYTES = 7_864_320;
@@ -172,7 +185,14 @@ export const RunnerAgentLimitsSchema = z.object({
   // database above it ends the run as LIMIT_EXCEEDED, and the lineage accepts no further commit.
   maxDurableLineageBytes: z.coerce.number().int().min(1_048_576).max(4_294_967_296).default(268_435_456),
   // Stored tool-result bytes (receipts) one agent lineage may hold; past it only hashes are kept.
-  maxReceiptBytesPerLineage: positiveBoundedInteger(1_073_741_824, 33_554_432)
+  maxReceiptBytesPerLineage: positiveBoundedInteger(1_073_741_824, 33_554_432),
+  // Optional cumulative estimated cost ceiling across one agent lineage (root, continuations, and
+  // delegated children). Unset preserves existing per-run and spend-policy behavior. Reject blank
+  // strings rather than letting z.coerce.number() turn them into 0.
+  maxCostMicrosPerLineage: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? Number.NaN : value),
+    z.coerce.number().int().min(0).max(MODEL_SPEND_LIMIT_MAX_MICROS).optional()
+  )
 }).strict().superRefine((limits, context) => {
   if (limits.minTtlSeconds > limits.maxTtlSeconds) {
     context.addIssue({ code: 'custom', path: ['minTtlSeconds'], message: 'minimum agent TTL cannot exceed maximum agent TTL' });
@@ -211,6 +231,10 @@ export const DEFAULT_RUNNER_AGENT_LIMITS = RunnerAgentLimitsSchema.parse({});
  * single-workspace behaviour.
  */
 export const DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER = 3;
+/** Repositories a multi-repository workspace holds unless the operator sets MAX_WORKSPACE_REPOSITORIES. */
+export const DEFAULT_MAX_WORKSPACE_REPOSITORIES = 5;
+/** The schema bound on one workspace_open repository set; the operator setting may only lower it. */
+export const MAX_WORKSPACE_REPOSITORIES_LIMIT = 20;
 
 export const RunnerAgentsConfigSchema = z.object({
   image: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$/),
@@ -232,6 +256,12 @@ export const RunnerAgentsConfigSchema = z.object({
   // Owner switch for the autonomous-agent surface, off by default. It gates `agent_result` now
   // and later autonomy features; off refuses them with NOT_SUPPORTED and changes nothing else.
   autonomyEnabled: enabled,
+  // Owner switch for the canonical typed agent event stream (`agent_events`), off by default.
+  // Off refuses `agent_events` with NOT_SUPPORTED while preserving existing `agent_logs` and webhooks.
+  eventsV2Enabled: enabled,
+  // Owner switch for Track A durable agent checkpoints and later Phase 4 mission features (#682),
+  // off by default. Off omits checkpoint projections and refuses checkpoint sealing/restore.
+  missionsEnabled: enabled,
   limits: RunnerAgentLimitsSchema.default(DEFAULT_RUNNER_AGENT_LIMITS)
 }).strict();
 
@@ -253,9 +283,22 @@ export const ApiConfigSchema = z.object({
   /** Defaults to `cloudharness:operator` after validation; setting it outside oidc mode is refused. */
   oidcRequiredScope: scopeToken.optional(),
   apiKeyAuthEnabled: enabled,
+  /** Mounts the public webhook ingress for automations. Off by default; the runner flag must match. */
+  automationsEnabled: enabled,
   apiKeyGatewayAccessAudience: z.string().min(1).max(512).optional(),
   apiKeyGatewayServiceSubject: z.string().regex(/^cf-service:[A-Za-z0-9_-]+$/).max(512).optional(),
   apiKeyGatewayPublicUrl: httpsUrl.optional(),
+  /**
+   * agentkit.best sign-in: `/mcp` requests whose Host is the resource's host are verified as
+   * agentkit.best access tokens instead of the instance's own lane. Only listed subjects pass.
+   */
+  agentkitAuthEnabled: enabled,
+  agentkitAuthIssuer: httpsUrl.default('https://agentkit.best'),
+  agentkitAuthResource: httpsUrl.refine((value) => {
+    const url = new URL(value);
+    return url.pathname === '/mcp' && !url.port && !url.search && !url.hash && !url.username && !url.password;
+  }, 'agentkit.best resource must be an https origin followed by /mcp').optional(),
+  agentkitAuthSubjects: z.array(z.string().min(1).max(512)).max(32).default([]),
   runnerUrl: z.url(),
   runnerToken: token,
   publicHosts: z.array(z.string().min(1)).min(1),
@@ -297,6 +340,24 @@ export const ApiConfigSchema = z.object({
   const deweeValues = [config.deweeGatewayUrl, config.deweeGatewayToken, config.deweeWebchatSecret];
   if (deweeValues.some((value) => value !== undefined) && deweeValues.some((value) => value === undefined)) {
     context.addIssue({ code: 'custom', path: ['deweeGatewayUrl'], message: 'Dewee gateway URL, gateway token and webchat secret must all be set or all be unset' });
+  }
+  if (config.agentkitAuthEnabled) {
+    if (!config.agentkitAuthResource) {
+      context.addIssue({ code: 'custom', path: ['agentkitAuthResource'], message: 'agentkit.best resource is required when agentkit.best sign-in is enabled' });
+    } else {
+      const resourceHost = new URL(config.agentkitAuthResource).hostname.toLowerCase();
+      if (!config.publicHosts.some((host) => host.toLowerCase() === resourceHost)) {
+        context.addIssue({ code: 'custom', path: ['agentkitAuthResource'], message: 'agentkit.best resource host must be listed in the public hosts' });
+      }
+      if (config.apiKeyGatewayPublicUrl && new URL(config.apiKeyGatewayPublicUrl).hostname.toLowerCase() === resourceHost) {
+        context.addIssue({ code: 'custom', path: ['agentkitAuthResource'], message: 'agentkit.best resource host must differ from the API key gateway host' });
+      }
+    }
+    if (config.agentkitAuthSubjects.length === 0) {
+      context.addIssue({ code: 'custom', path: ['agentkitAuthSubjects'], message: 'at least one agentkit.best subject is required when agentkit.best sign-in is enabled' });
+    }
+  } else if (config.agentkitAuthResource !== undefined || config.agentkitAuthSubjects.length > 0) {
+    context.addIssue({ code: 'custom', path: ['agentkitAuthEnabled'], message: 'agentkit.best settings require agentkit.best sign-in to be enabled' });
   }
   const mode = config.authMode ?? 'owner-bearer';
   const accessValues = [config.accessIssuer, config.accessAudience, config.accessJwksUrl];
@@ -394,8 +455,12 @@ export const RunnerConfigSchema = z.object({
   dependencyBridgeSubnet: z.string().default('172.30.240.0/24'),
   dependencyBridgeInterface: z.string().default('chm-egress0'),
   dependencyNetworkName: z.string().default('cloud-harness-dependency-access'),
-  wallTtlSeconds: z.coerce.number().int().min(60).max(86_400).default(900),
-  idleTtlSeconds: z.coerce.number().int().min(30).max(43_200).default(300),
+  wallTtlSeconds: z.coerce.number().int().min(WORKSPACE_LIFECYCLE_BOUNDS.wallTtlSeconds.min).max(WORKSPACE_LIFECYCLE_BOUNDS.wallTtlSeconds.max).default(900),
+  // The ceiling a workspace_open ttlSeconds request is clamped to. Unset means the default lifetime above,
+  // so callers cannot request more than the instance already grants.
+  maxWallTtlSeconds: z.coerce.number().int().min(WORKSPACE_LIFECYCLE_BOUNDS.maxWallTtlSeconds.min).max(WORKSPACE_LIFECYCLE_BOUNDS.maxWallTtlSeconds.max).optional(),
+  // The environment keeps its older 30s idle floor, below the Settings floor, so existing deployments still validate.
+  idleTtlSeconds: z.coerce.number().int().min(30).max(WORKSPACE_LIFECYCLE_BOUNDS.idleTtlSeconds.max).default(300),
   maxOutputBytes: z.coerce.number().int().min(1_024).max(10_485_760).default(262_144),
   // Dashboard Terminal PTYs live in runner memory: these bound how many a workspace holds, how much raw
   // output each retains for reconnecting readers, and how long one may sit idle or live at all.
@@ -410,7 +475,7 @@ export const RunnerConfigSchema = z.object({
   typesafeEgress: z.enum(['on', 'off']).default('on'),
   // Decision Plane purposes the operator opted into. Empty (the default) keeps every path on its
   // deterministic behaviour; an enabled purpose still needs the owner's TypeSafe credential.
-  decisionPlanePurposes: z.array(ImplementedDecisionPurposeSchema).max(2)
+  decisionPlanePurposes: z.array(ImplementedDecisionPurposeSchema).max(3)
     .refine((values) => new Set(values).size === values.length, 'decision plane purposes must be unique')
     .default([]),
   // Concurrent toolbox containers per runner. Each one holds the executor memory, CPU, and pid bounds, so
@@ -435,12 +500,14 @@ export const RunnerConfigSchema = z.object({
   packagesBuildTimeoutMs: z.coerce.number().int().min(60_000).max(1_800_000).default(600_000),
   minFreeBytes: z.coerce.number().int().min(104_857_600).default(2_147_483_648),
   maxWorkspaceBytes: z.coerce.number().int().min(104_857_600).default(2_147_483_648),
-  maxActiveWorkspacesPerOwner: z.coerce.number().int().min(1).max(64).default(DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER),
+  // Repositories one multi-repository workspace may hold; they share the workspace's disk ceiling.
+  maxWorkspaceRepositories: z.coerce.number().int().min(1).max(MAX_WORKSPACE_REPOSITORIES_LIMIT).default(DEFAULT_MAX_WORKSPACE_REPOSITORIES),
+  maxActiveWorkspacesPerOwner: z.coerce.number().int().min(WORKSPACE_LIFECYCLE_BOUNDS.maxActiveWorkspacesPerOwner.min).max(WORKSPACE_LIFECYCLE_BOUNDS.maxActiveWorkspacesPerOwner.max).default(DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER),
   // An expired workspace stays recoverable this long before the reaper may close it; a Dashboard override
   // replaces it for workspaces opened afterwards. 0 closes clean expired workspaces on the next pass.
-  recoverableGraceSeconds: z.coerce.number().int().min(0).max(86_400).default(DEFAULT_RECOVERABLE_GRACE_SECONDS),
+  recoverableGraceSeconds: z.coerce.number().int().min(WORKSPACE_LIFECYCLE_BOUNDS.recoverableGraceSeconds.min).max(WORKSPACE_LIFECYCLE_BOUNDS.recoverableGraceSeconds.max).default(DEFAULT_RECOVERABLE_GRACE_SECONDS),
   // Which lifecycle values the runner environment set explicitly, so Settings can tell them from defaults.
-  lifecycleEnvironmentKeys: z.array(z.enum(['maxActiveWorkspacesPerOwner', 'idleTtlSeconds', 'wallTtlSeconds', 'recoverableGraceSeconds'])).max(4).default([]),
+  lifecycleEnvironmentKeys: z.array(z.enum(['maxActiveWorkspacesPerOwner', 'idleTtlSeconds', 'wallTtlSeconds', 'maxWallTtlSeconds', 'recoverableGraceSeconds'])).max(5).default([]),
   reaperIntervalSeconds: z.coerce.number().int().min(10).max(3_600).default(30),
   artifactRoot: z.string().min(1).default('/var/lib/cloud-harness/artifacts'),
   maxArtifactBytes: z.coerce.number().int().min(1_024).max(268_435_456).default(16_777_216),
@@ -466,6 +533,9 @@ export const RunnerConfigSchema = z.object({
   agentkitRegistryCredentialSecret: SecretNameSchema.default('AGENTKIT_REGISTRY_TOKEN'),
   agentkitRegistryKeyId: z.string().min(1).max(120).optional(),
   agentkitRegistryPublicKey: z.string().min(1).max(8_192).optional(),
+  // Lets `workspace_open` expand `kitLocks` into pinned `agentkit` toolkit selections. Off until an
+  // operator opts in, so a lockfile never widens what an instance installs by default.
+  enableKitLockInstall: enabled.default(false),
   provisioningNetwork: z.string().min(1).default('cloud-harness-mcp_provisioning'),
   secretKeyring: SecretKeyringConfigSchema.optional(),
   legacyPrincipalMapping: z.object({
@@ -523,9 +593,40 @@ export const RunnerConfigSchema = z.object({
     /** The provider's longest grant, in seconds. Defaults to the documented Cloudflare maximum. */
     maxGrantSeconds: z.coerce.number().int().min(3_600).max(315_360_000).optional()
   }).strict().optional(),
-  agents: RunnerAgentsConfigSchema.optional()
+  agents: RunnerAgentsConfigSchema.optional(),
+  /** Admits webhook-triggered automation workflows. Off by default. */
+  automationsEnabled: enabled,
+  /** Instance-wide ceiling on automation workflows holding a workspace at once. */
+  automationsMaxConcurrentWorkflows: positiveBoundedInteger(16, 2),
+  /** Enables the owner-authored agent execution policies and the gate simulation. Off by default. */
+  agentPoliciesEnabled: enabled,
+  /** Durable agent run traces recorded by the runner. Off by default; the schema is created either way. */
+  agentTraces: AgentTracesConfigSchema,
+  /**
+   * Lets an owner-authored automation rule opt into brokered coding (edit, test, commit, push, pull
+   * request). Off by default; turning it off is also the kill switch for running coding workflows.
+   */
+  agentCodingEnabled: enabled,
+  /** Admits the lockfile-only package install executor for coding runs. Off by default; policy still decides. */
+  agentCodingPackageInstallEnabled: enabled,
+  /**
+   * Lets a coding workflow wait for an owner decision when a runner step needs approval. Off by default:
+   * such a step then fails as APPROVALS_DISABLED, and workflows already waiting are failed by the sweeper.
+   * It has no effect while AGENT_CODING_ENABLED is off, so the coding kill switch never needs it changed.
+   */
+  agentApprovalsEnabled: enabled,
+  /** Longest time a coding workflow waits for a decision; the policy's approval TTL and the workspace lease can only shorten it. */
+  agentApprovalTtlMinutes: positiveBoundedInteger(10_080, 60),
+  /** Records the notification inbox and dispatches its channels. Off by default; the schema is created either way. */
+  notificationsEnabled: enabled
 }).superRefine((config, context) => {
   const mode = config.authMode ?? 'owner-bearer';
+  if (config.agentCodingEnabled && !(config.agentPoliciesEnabled && config.automationsEnabled)) {
+    context.addIssue({ code: 'custom', path: ['agentCodingEnabled'], message: 'AGENT_CODING_ENABLED requires AGENT_POLICIES_ENABLED and AUTOMATIONS_ENABLED' });
+  }
+  if (config.agentCodingPackageInstallEnabled && !config.agentCodingEnabled) {
+    context.addIssue({ code: 'custom', path: ['agentCodingPackageInstallEnabled'], message: 'AGENT_CODING_PACKAGE_INSTALL_ENABLED requires AGENT_CODING_ENABLED' });
+  }
   if (config.packagesMaxReleaseBytes > config.packagesMaxOwnerBytes) {
     context.addIssue({ code: 'custom', path: ['packagesMaxReleaseBytes'], message: 'PACKAGES_MAX_RELEASE_BYTES must not exceed PACKAGES_MAX_OWNER_BYTES' });
   }
@@ -557,6 +658,9 @@ export const RunnerConfigSchema = z.object({
   }
   if (config.maxArtifactBytes > config.maxPrincipalArtifactBytes) {
     context.addIssue({ code: 'custom', path: ['maxArtifactBytes'], message: 'per-artifact quota cannot exceed principal quota' });
+  }
+  if (config.maxWallTtlSeconds !== undefined && config.maxWallTtlSeconds < config.wallTtlSeconds) {
+    context.addIssue({ code: 'custom', path: ['maxWallTtlSeconds'], message: 'WORKSPACE_MAX_WALL_TTL_SECONDS cannot be below WORKSPACE_WALL_TTL_SECONDS' });
   }
 });
 

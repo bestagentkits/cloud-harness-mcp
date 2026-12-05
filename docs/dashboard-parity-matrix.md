@@ -13,7 +13,9 @@ Dashboard 2.0 (`apps/dashboard/`, React, decided in
 it closes and keeps every security row intact.
 
 Source: a static code-read audit (no browser run) of `main` at `e8bd0aa6` on
-2026-10-20. UI-caller columns were derived by grepping every `api(` call and
+2026-10-20, refreshed against `main` and `dev` at `2c95d530` (v2.6.0) on
+2026-11-30 for [#702](https://github.com/bestagentkits/cloud-harness-mcp/issues/702)
+([section 13](#13-react-first-refresh-2026-11-30)). UI-caller columns were derived by grepping every `api(` call and
 every helper exported by `apps/api/dashboard/dashboard-api.js` across
 `apps/api/dashboard/dashboard*.js`. Values that change often (limits, CSP
 text, timings, versions, test counts) are not copied here; the pointer names
@@ -32,10 +34,18 @@ Owner files:
 | `dashboard-api.js` | `apps/api/dashboard/dashboard-api.js` (fetch wrapper and helpers) |
 | `dashboard-terminal.js` | `apps/api/dashboard/dashboard-terminal.js` (terminal client and pane) |
 | `index.html` | `apps/api/dashboard/index.html` (shell and static dialogs) |
+| `dashboard-inbox.js` | `apps/api/dashboard/dashboard-inbox.js` (inbox and notification preferences) |
+| `dashboard-traces.js` | `apps/api/dashboard/dashboard-traces.js` (trace list, detail and agent panel) |
+| `dashboard-policies.js` | `apps/api/dashboard/dashboard-policies.js` (agent policy editor) |
+| `dashboard-action-approvals.js` | `apps/api/dashboard/dashboard-action-approvals.js` (policy-held agent action decisions on Approvals, #700) |
+| `dashboard.css` | `apps/api/dashboard/dashboard.css` (Classic styles; no behaviour) |
 | router | `apps/api/src/dashboard-router.ts` |
 | control router | `apps/api/src/dashboard-control-router.ts` |
 | gateway router | `apps/api/src/dashboard-gateway-router.ts` |
 | terminal router | `apps/api/src/dashboard-terminal-router.ts` |
+| inbox router | `apps/api/src/dashboard-inbox-router.ts` |
+| policies router | `apps/api/src/dashboard-policies-router.ts` |
+| traces router | `apps/api/src/dashboard-traces-router.ts` |
 | assets | `apps/api/src/dashboard-assets.ts` |
 | security | `apps/api/src/dashboard-security.ts` |
 | session | `apps/api/src/dashboard-session.ts` |
@@ -45,6 +55,8 @@ Phases: P1 scaffold, build and canary; P2 router shell and shared primitives;
 P3 core pages; P4 sensitive and complex flows; P5 CX/AX and Dewee; P6
 cutover and legacy removal (see the
 [child issue drafts](../plans/261020-1224-dashboard-2-react-dewee/child-issues/)).
+P4c ports the legacy pages that were built on `dev` after this audit and
+joined the React line when #573 merged `dev` and `main` for #541 (see [section 12.5](#125-p4c-dev-only-legacy-pages)).
 
 Test classes: **(a)** BFF or security contract, keep unchanged; **(b)**
 frontend behaviour through a fake DOM, port to Playwright; **(c)**
@@ -82,12 +94,15 @@ are never answered by the fallback.
 
 | Legacy route | Page key / loader | Feature | Phase | Deep-link params (keep as search params) | BFF reads (legacy loader) | Security note | Tests to port |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `/dashboard` | overview / `loadOverview` | `overview` | P3 | none | `/profile`, `/server`, `/overview`, `/metrics?window=24h`, `/reliability`; approvals badge reads `/privilege-grants` and `/package-plans` | Fan-out route (F5) | `dashboard-overview` (a), `dashboard-analytics` (b), `dashboard-agent-series` (b) |
+| `/dashboard` | overview / `loadOverview` | `overview` | P3 | none | `/profile`, `/server`, `/overview`, `/metrics?window=24h`, `/reliability`; approvals badge reads `/privilege-grants`, `/package-plans` and `/agent-approvals` | Fan-out route (F5) | `dashboard-overview` (a), `dashboard-analytics` (b), `dashboard-agent-series` (b) |
 | `/dashboard/workspaces` | workspaces / `loadIndex` | `workspaces` | P3 | `q`, `status`, `expiring` | `/workspaces` | Fix R1: the filter must stay on this route | `dashboard-ui-behavior` (b) |
-| `/dashboard/workspaces/:ws_id[/tab]` | cockpit / `loadWorkspace` | `workspace-cockpit` | P3 (summary, agents, runtime, automation, deploy, artifacts, activity), P4 (terminal, files, git) | `path`, `file` (files), `staged` (git) | `/workspaces/:id`, `/context`, `/agents`, `/runtime`, `/tasks/graph`, `/skills`, `/hooks`, `/deployments`, `/artifacts`, `/activity`, `/files`, `/files/content`, `/git/status`, `/git/diff`, `/git/log`, `/worktrees`, `/terminals` (all under `/workspaces/:id`) | Tabs and id pattern: `pathMatch` regexes in `performLoad` | `dashboard-cockpit` (a/b), `dashboard-runtime` (b), `dashboard-automation` (b), `dashboard-git` (a+b) |
-| `/dashboard/agents[/:agent_id]` | agents / `loadAgents` | `agents` | P3 | `status`, `workspaceId`, `profileId`, `parentAgentId`, `attention` | `/agents`, `/agents/:id`, `/agents/:id/logs` | Fan-out without `workspaceId` (F5) | `dashboard-agents` (b) |
-| `/dashboard/activity` | activity / `loadActivity` | `activity` | P3 | `filter` | `/activity`; approvals badge reads `/privilege-grants` and `/package-plans` | Fan-out | `dashboard-activity` (b) |
-| `/dashboard/approvals` | approvals / `loadApprovals` | `approvals` | P3 (read), P4 (approve/reject) | none | `/privilege-grants`, `/package-plans` | Badge refreshes only on page loads (R13); React uses query invalidation | `dashboard-activity` (b), `dashboard-privilege-grants` (a) |
+| `/dashboard/workspaces/:ws_id[/tab]` | cockpit / `loadWorkspace` | `workspace-cockpit` | P3 (summary, agents, runtime, automation, deploy, artifacts, activity), P4 (terminal, files, git), P4c (repository scope #559, skill grant #565) | `path`, `file` (files), `staged` (git), `repository` (files, git, terminal) | `/workspaces/:id`, `/context`, `/agents`, `/runtime`, `/tasks/graph`, `/skills`, `/hooks`, `/deployments`, `/artifacts`, `/activity`, `/files`, `/files/content`, `/git/status`, `/git/diff`, `/git/log`, `/worktrees`, `/terminals`, `/repositories` (all under `/workspaces/:id`) | Tabs and id pattern: `pathMatch` regexes in `performLoad`; multi-repository reads and writes carry `repositoryId` (`withRepository`, `inRepository` in `dashboard.js`) | `dashboard-cockpit` (a/b), `dashboard-runtime` (b), `dashboard-automation` (b), `dashboard-git` (a+b), `dashboard-multi-repository` (a+b), `dashboard-skill-run-approval` (b) |
+| `/dashboard/agents[/:agent_id]` | agents / `loadAgents` | `agents` | P3 | `status`, `workspaceId`, `profileId`, `parentAgentId`, `attention` | `/agents`, `/agents/:id`, `/agents/:id/logs`; the detail's Traces panel (P4c, #555) reads `/traces?agentId=` | Fan-out without `workspaceId` (F5) | `dashboard-agents` (b) |
+| `/dashboard/inbox` | inbox / `loadInbox` | `inbox` | P4c (#554) | `unread=1` | `/inbox?limit=…`, `/notification-preferences`; the shell reads `/inbox/status` once per document for the nav entry and unread badge | Nav entry hidden until notifications are available; a notification link is followed only when it is a relative `/dashboard` path (`safeNotificationLink`) | `dashboard-inbox-ui` (b), `dashboard-inbox-router` (a) |
+| `/dashboard/traces[/:trc_id]` | traces / `loadTraces`, `loadTraceDetail` | `traces` | P4c (#555) | `state`, `profileId`, `agentId`, `workspaceId`, `window` | `/traces`, `/traces/:id`, `/traces/:id/spans`; the shell reads `/traces/status` once per document for the nav entry; export is a native download of `/traces/:id/export?format=` | Nav entry hidden until traces are enabled; unobserved figures read "unknown", never 0; waterfall uses SVG geometry, no inline style | `dashboard-traces-ui` (b), `dashboard-traces-router` (a), `agent-traces-http` (a, integration) |
+| `/dashboard/automations[/rules\|/connections\|/deliveries\|/runs/:wfl_id]` | automations / `loadAutomations` | `automations` | P4c (#556) | `ruleId`, `state` (runs), `connectionId` (deliveries) | `/automations/workflows`, `/automations/workflows/:id` (`actionsCursor`), `/automations/rules`, `/automations/connections`, `/automations/deliveries` | Connection signing secret is a one-time reveal (section 8); the runner's notification links point at `/dashboard/automations/runs/:id`; a disabled or unavailable runner renders a blocked state | `dashboard-automations-ui` (b), `dashboard-automations-router` (a), `dashboard-automation-bff` (a), `automations-webhook-http` (a, integration) |
+| `/dashboard/activity` | activity / `loadActivity` | `activity` | P3 | `filter` | `/activity`; approvals badge reads `/privilege-grants`, `/package-plans` and `/agent-approvals` | Fan-out | `dashboard-activity` (b) |
+| `/dashboard/approvals` | approvals / `loadApprovals` | `approvals` | P3 (read), P4 (approve/reject), P4c (agent actions, #700) | none | `/privilege-grants`, `/package-plans`, `/agent-approvals` | Badge refreshes only on page loads (R13); React uses query invalidation. Agent actions come first; the run link is the document path `/dashboard/automations/runs/:wfl_id` the runner's notifications use | `dashboard-activity` (b), `dashboard-privilege-grants` (a), `dashboard-action-approvals-ui` (b), `dashboard-action-approvals-router` (a); React `approvals-model.test.ts`, `e2e/agent-approvals.spec.ts` |
 | `/dashboard/packages` | packages / `loadPackages` | `packages` | P4 | none | `/packages` | Approve sends the `planDigest` shown | `dashboard-packages` (a) |
 | `/dashboard/terminals` | terminals / `loadTerminals` | `terminals` | P4 | none | `/terminals`, `/workspaces` | Not in nav (`navParent: workspaces`) | `dashboard-terminal` (b), `dashboard-terminal-router` (a) |
 | `/dashboard/audit` | audit / `loadAudit` | `audit` | P3 | `cursor` | `/audit?limit=…` | Not in nav (folded into Activity) | `dashboard-audit-gaps` (a) |
@@ -100,9 +115,21 @@ are never answered by the fallback.
 | `/dashboard/knowledge[/:kn_id]` | knowledge / `loadKnowledge` | `knowledge` | P3 | `kind`, `scope`, `projectId`, `q`, `cursor` | `/knowledge`, `/knowledge/:id`, `/knowledge-graph`, `POST /knowledge/search`; create dialog reads `/projects` | Markdown escaped; no `style=`, no `<style>` | `knowledge-dashboard-ui` (c), `knowledge-api` (a) |
 | `/dashboard/artifacts` | artifacts / `loadArtifacts` | `artifacts` | P4 | `cursor` | `/artifacts?limit=…`; download is a native link to `/artifacts/:id/download` | Download stays under `/dashboard/api/v1/artifacts/` | `dashboard-ui-contract` (c) |
 | `/dashboard/api-keys` | api-keys / `loadApiKeys` | `api-keys` | P4 | none | `/api-keys` | One-time reveal (D3) | `dashboard-ui-behavior` (b) |
+| `/dashboard/settings/agent-policies`, `/dashboard/projects/:prj_id/agent-policies` | agent-policies / `loadAgentPolicies` | `agent-policies` | P4c (#558), done | none | `/agent-policies` (global only), `/agent-policies/{global,projects/:id}`, `…/history` (`beforeVersion`), `/agent-policies/revisions/:id`, `/agent-policies/diff`, `/projects` (names); the global route also reads `/typesafe/status` | Not in nav: React page ids `agent-policies` (`navParent: settings`) and `project-agent-policies` (`navParent: projects`); every preview is the runner's answer; saves, removals and rollbacks send `expectedVersion` and confirm a weakening change with its `weakeningDigest` | `dashboard-policies-ui` (b), `dashboard-policies-router` (a), `features/agent-policies/policy-model.test.ts`, `e2e/agent-policies.spec.ts`, `e2e/complex-write-security.spec.ts` |
 | `/dashboard/settings` | settings / `loadSettings` | `settings` | P3 (lifecycle, network, OAuth session), P4 (TypeSafe credential) | none | `/settings`, `/settings/oauth` (`fetchOAuthSettings`), `/typesafe/status` and `/integration-credentials` (`fetchTypesafeSettings`) | `settings_*` responses pass through unmapped (F7); TypeSafe key write-only | `dashboard-lifecycle-settings` (b), `dashboard-oauth-settings` (b), `dashboard-typesafe` (a+b), `dashboard-router` (a) |
 | `/dashboard/changelog` | changelog / `loadChangelog` | `changelog` | P3 | none | `/changelog`; the sidebar version foot links here | Release notes arrive as structured segments; only `https://github.com/` links render, never raw Markdown or HTML | `dashboard-changelog` (a+b), `features/changelog/changelog-model.test.ts` |
 | `/dashboard/profile` | profile / `loadProfile` | `profile` | P3 | none | `/profile` | Display name via server cookie | `dashboard-ui-behavior` (b) |
+
+The P4c rows exist only in the legacy shell. In React mode `/inbox`,
+`/traces` and `/automations` are not in `DASHBOARD_REACT_ROUTES`
+(`apps/api/src/dashboard-react-assets.ts`), so the server answers with the
+not-found shell and status 404. The agent-policies paths match the `/settings`
+and `/projects` prefixes and render the React agent policies pages (#558).
+The client-side not-found page's "Open classic Dashboard" link (`classic-dashboard-link.tsx`)
+keeps the path and query and adds `?ui=legacy`. Until each row is done they are
+reachable only through the legacy shell
+(`CLOUD_HARNESS_DASHBOARD_UI=legacy` or `?ui=legacy`), and the legacy shell
+cannot be removed ([#576](https://github.com/bestagentkits/cloud-harness-mcp/issues/576)).
 
 The command palette (`PALETTE_SOURCE_REQUESTS` in `dashboard.js`) also reads
 `/workspaces`, `/projects`, `/secrets`, `/api-keys`, `/provider-credentials`,
@@ -240,8 +267,8 @@ calls the route (collected in [4.13](#413-routes-without-a-legacy-ui-caller)).
 | GET | `/workspaces/:id/sessions/:sid/io` | router | cursor | — | runtime tab | `workspace-runtime` | P4 |
 | POST | `/workspaces/:id/sessions/:sid/close` | router | — | runtime tab, confirm | `workspace-runtime` | P4 |
 | GET | `/workspaces/:id/skills`, `/hooks`, `/deployments` | router | — | automation and deploy tabs | `workspace-automation` | P3 |
-| POST | `/workspaces/:id/skills/:name/run` | router | **sha** plus privilege grant | yes | automation tab | `workspace-automation` | P4 |
-| POST | `/workspaces/:id/hooks/run` | router | **sha** | yes | automation tab | `workspace-automation` | P4 |
+| POST | `/workspaces/:id/skills/:name/run` | router | **sha** plus privilege grant; `repositoryId` from the listing in a multi-repository workspace | yes | automation tab | `workspace-automation` | P4 |
+| POST | `/workspaces/:id/hooks/run` | router | **sha**; `repositoryId` from the listing in a multi-repository workspace | yes | automation tab | `workspace-automation` | P4 |
 | POST | `/workspaces/:id/hooks/{activate,deactivate}` | router | `manifestSha256` | yes | **none** | `workspace-automation` | P4 (decide) |
 | POST | `/workspaces/:id/deployments/run` | router | bounded `timeoutMs` | yes | deploy tab, confirm | `workspace-deploy` | P4 |
 | GET | `/workspaces/:id/artifacts`, `/activity` | router | — | cockpit tabs | `workspace-cockpit` | P3 |
@@ -334,7 +361,7 @@ descriptions with empty values and revokes its object URL immediately.
 | POST | `/toolkits/preview` | router | — | — | **none** | `workspaces` | P4 (decide) |
 | POST | `/skill-imports` | control router | **gen0** | — | import form | `skills` | P3 |
 | GET | `/skill-imports/:jobId` | control router | — | — | import poller (T1) | `skills` | P3 |
-| POST | `/skill-imports/:jobId/cancel` | control router | **gen** (legacy hard-codes 1: R9) | yes | import form | `skills` | P3 |
+| POST | `/skill-imports/:jobId/cancel` | control router | **gen** (R9: legacy hard-coded 1 until the `dev` merge) | yes | import form | `skills` | P3 |
 | POST | `/skill-archives` | control router, `requireArchiveMediaType` in security | **gen0** fixed on the server; zip size limit in the control router | — | upload dialog | `skills` | P3 |
 
 ### 4.8 Artifacts and knowledge
@@ -451,6 +478,41 @@ P4 decisions (#484):
 | `DELETE /github/installations/:installationId` | drop | Duplicate of `POST /github/disconnect`, which the page uses |
 | `GET /event-subscriptions`, `POST /event-subscriptions/:id/revoke` | defer (#494) | Needs a design for MCP Events on the API access page |
 
+### 4.14 Inbox, traces, automations, agent policies, repositories (P4c)
+
+These routes were added on `dev` after the audit. Each one passes the
+principal's runner call through its own operation schema; none returns a
+secret except the automation connection create and rotate responses. Fence
+legend as in section 4. In the Override column, **reject** means a conflicting body id returns `400 path_id_mismatch`. PR #573 applies this check to automation routes (#571) and agent policy routes (#547).
+
+| Method | Path | Owner | Fence / idem | Override | UI caller | Feature | Phase | Note |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| GET | `/inbox/status`, `/inbox` | inbox router | — | — | shell nav badge, inbox page | `inbox` | P4c (#554) | |
+| POST | `/inbox/read` | inbox router | schema parse | — | inbox page | `inbox` | P4c (#554) | |
+| GET / PUT | `/notification-preferences` | inbox router | schema parse | — | inbox page | `inbox` | P4c (#554) | The inbox channel cannot be turned off |
+| GET | `/traces/status` | traces router | — | — | shell nav entry | `traces` | P4c (#555) | A disabled feature answers `enabled: false`, not an error |
+| GET | `/traces`, `/traces/:traceId/spans` | traces router | strict query | — | traces page, agent detail panel | `traces` | P4c (#555) | Unknown query parameters are refused |
+| GET | `/traces/:traceId` | traces router | trace id schema | — | traces page, agent detail panel | `traces` | P4c (#555) | Reads only the path id; the query is ignored |
+| GET | `/traces/:traceId/export` | traces router | strict query | — | native download link | `traces` | P4c (#555) | Sent as an attachment with its own media type, never inline |
+| GET / POST | `/automations/connections` | control router | schema parse | — | automations page | `automations` | P4c (#556) | POST returns the signing secret once (section 8) |
+| PATCH / DELETE | `/automations/connections/:id` | control router | **gen**; DELETE confirm | **reject** | automations page | `automations` | P4c (#556) | |
+| POST | `/automations/connections/:id/rotate-secret` | control router | **gen**; confirm | **reject** | automations page | `automations` | P4c (#556) | Returns the new signing secret once |
+| GET / POST | `/automations/rules` | control router | schema parse | — | automations page | `automations` | P4c (#556) | |
+| PATCH / DELETE | `/automations/rules/:id` | control router | **gen**; DELETE confirm | **reject** | automations page | `automations` | P4c (#556) | |
+| POST | `/automations/rules/:id/preview` | control router | schema parse | **reject** | rule preview dialog | `automations` | P4c (#556) | Dry run, no side effect |
+| GET | `/automations/workflows`, `/automations/workflows/:id`, `/automations/deliveries` | control router | schema parse | — | automations page | `automations` | P4c (#556) | |
+| POST | `/automations/workflows/:id/cancel` | control router | confirm | **reject** | run detail | `automations` | P4c (#556) | |
+| GET | `/agent-approvals`, `/agent-approvals/:approvalId` | action approvals router | strict query (`state`, `limit`) | — | approvals page, approvals badge, Activity summary | `approvals` | P4c (#700) | `enabled: false` is the off state, not an error; a failed read is shown as unavailable, never as empty |
+| POST | `/agent-approvals/:approvalId/decision` | action approvals router | **digest** (`expectedDigest` equal to the shown descriptor digest), confirm | — | approvals page | `approvals` | P4c (#700) | Body is exactly `{ decision, expectedDigest }`; 409 stale or already decided and 410 expired refresh the list |
+| GET | `/agent-policies`, `/agent-policies/{global,projects/:projectId}`, `…/history`, `/agent-policies/revisions/:revisionId`, `/agent-policies/diff` | policies router | — | — | agent policies page | `agent-policies` | P4c (#558) | |
+| PUT | `/agent-policies/global`, `/agent-policies/projects/:projectId` | policies router | `expectedVersion`; weakening confirm with `weakeningDigest` | **reject** | agent policies page | `agent-policies` | P4c (#558) | |
+| DELETE | `/agent-policies/projects/:projectId` | policies router | `expectedVersion` > 0; `weakeningDigest`; confirm | **reject** | agent policies page | `agent-policies` | P4c (#558) | The global policy has no DELETE route |
+| POST | `…/validate`, `/agent-policies/simulate` | policies router | schema parse | **reject** (validate) | agent policies page | `agent-policies` | P4c (#558) | The runner's answer only; nothing is decided in the browser |
+| POST | `/agent-policies/revisions/:revisionId/rollback` | policies router | `expectedVersion`; `weakeningDigest`; confirm | **reject** | agent policies page | `agent-policies` | P4c (#558) | |
+| GET | `/workspaces/:id/repositories` | router | `status` is `true` or `false` | — | cockpit summary, repository selector | `workspace-cockpit` | P4c (#559) | A failed status read degrades to the registry |
+| any | `repositoryId` on `/workspaces/:id/files*`, `/git/*`, `/worktrees*`, `POST /terminals` | router, terminal router | `RepositorySelectorSchema`; terminal refuses an unknown repository | — | cockpit Files, Git, Terminal | `workspace-cockpit` | P4c (#559) | Query on reads, body on writes |
+| POST | `/workspaces/:id/skills/:name/run` with `approvalGrantToken`, then `/privilege-grants/:id/{approve,reject}` | router, control router | grant bound to the run | — | cockpit Automation | `workspace-cockpit` | P4c (#565) | Legacy completes the skill privilege grant (#511); the React Automation tab does not yet |
+
 ## 5. Keyboard shortcuts
 
 | Keys | Scope | Action | Legacy owner | Phase |
@@ -485,6 +547,8 @@ named owners. In React each poller has exactly one owner (a query
 | T8–T10 | combobox search, knowledge preview, skills search | debounces | — | keep the values from the owners | P3/P4 |
 | T11–T13 | toast removal, update cue, copy chip revert | one-shot timeouts | — | keep (Motion only for dialogs and toasts) | P2 |
 | T15 | `refreshApprovalsBadge` | no timer; only on Overview, Activity and Approvals loads | stale badge (R13) | invalidate after approve/reject and on window focus | P3 |
+| T16 | `createTracesView` (trace list and detail; the agent panel reads once and does not poll) | the shell's one polling controller, only while a shown trace is `RUNNING`; a failed read stops it | — | query `refetchInterval` while running, stop on a terminal state and unmount | P4c |
+| T17 | `inboxStatus` / `updateInboxBadge` | no timer; read once per document and updated by the inbox page | — | one query shared by the nav badge and the page, invalidated after mark-read | P4c |
 
 Navigation read baseline. `apps/dashboard/e2e/navigation-budget.spec.ts` tours
 Overview → Workspaces → Agents → Agent detail (Follow on) → Activity → Skills
@@ -536,7 +600,8 @@ Owner: `createTerminalSession` and `mountTerminalPane` in
 | CSRF token | module variable in `dashboard-api.js` | dropped on 401 | memory only |
 | GitHub setup `state`, OAuth `authorizationUrl` | JSON response, then navigation | not stored | not stored; native navigation |
 | `?oauth=`, `?state=&installation_id=`, `?code=&state=`, `?error=` | URL | `replaceState` after handling | remove the search params after handling |
-| Clipboard | API key copy, knowledge draft copy, file conflict copy, `data-copy` chips | — | keep, with a screen-reader announcement |
+| Automation connection signing secret | create and rotate responses, read-only field (`bindAutomationSecretReveal`) | cleared on dismiss | component state only, same clear paths as the API key (D3) (P4c, #556) |
+| Clipboard | API key copy, knowledge draft copy, file conflict copy, `data-copy` chips, automation secret and webhook URL | — | keep, with a screen-reader announcement |
 
 `localStorage` (allowed by the ADR) holds only non-secret preferences. Wizard
 restore state lives in `sessionStorage` under the `ch-dashboard-restore:`
@@ -589,6 +654,7 @@ CSP or XSS guard (`not.toContain('<script>')`, `not.toMatch(/\sstyle=/)`,
 | `apps/api/test/dashboard-app-mount.test.ts` (asset URL substrings) | HTML contains versioned asset URLs | asset URLs are versioned | HTTP test: take asset URLs from the shell (manifest mode too), GET returns 200 with `private, immutable` | P1 |
 | `dashboard-app-mount.test.ts` (`app.ts` source match) | source text of middleware order | API budget is reserved for `/dashboard/api/v1` | HTTP test: exhaust the budget on `/dashboard/api/v1` → 429 while pre-auth paths are unaffected | P1 |
 | `apps/api/test/knowledge-dashboard-ui.test.ts` (markdown strings) | exact tag strings | markdown renders safely | keep one escaping assertion and the no-style check as a security test; replace string equality with DOM parsing and text/role checks | P3 |
+| `apps/api/test/dashboard-input-patterns.test.ts` | every legacy `pattern` attribute compiles under the `v` flag | a field never silently loses its validation | render each React form that sets `pattern` and assert the browser enforces it (`validity.patternMismatch`) | P4 |
 | `apps/api/test/mcp-servers-dashboard-ui.test.ts` (card markup) | `<code class="mono">`, `data-copy` URL | gateway card and copy chip | copy button writes the endpoint; text visible; keep `expectCspSafe` | P4 |
 
 `dashboard-app-mount` as a whole stays: its HTTP and version cases are class
@@ -617,6 +683,12 @@ tests; nothing is removed without a replacement.
 | `dashboard-typesafe` | P4 | Its (a) part stays |
 | `dashboard-git` | P4 | Git parsers (a) stay |
 | `dashboard-cockpit` | P3 | |
+| `dashboard-inbox-ui` | P4c | Link and label helpers can stay unit tests |
+| `dashboard-traces-ui` | P4c | Query and formatting helpers can stay unit tests |
+| `dashboard-automations-ui` | P4c | Rule input parsing can stay a unit test |
+| `dashboard-policies-ui` | P4c | Form-to-document mapping can stay a unit test |
+| `dashboard-multi-repository` | P4c | Its BFF part stays (a); the browser behaviour is covered by `e2e/workspace-multi-repository.spec.ts` |
+| `dashboard-skill-run-approval` | P4c | |
 
 Fake-DOM harnesses: `apps/api/test/dashboard-test-dom.ts` (used by several
 legacy suites) and `apps/api/test/dashboard-tree-dom.ts` (imported by
@@ -630,6 +702,9 @@ are removed with the legacy suites in P6, not earlier.
 `dashboard-privilege-grants`, `dashboard-response-totality`,
 `dashboard-github-error-message`, `dashboard-audit-gaps`,
 `dashboard-skills-mapper`, `dashboard-overview` (projection part),
+`dashboard-inbox-router`, `dashboard-traces-router`,
+`dashboard-automations-router`, `dashboard-automation-bff`,
+`dashboard-policies-router`,
 `access-auth`, `mcp-oauth`, `knowledge-api`, `runner-client-internal` (all in
 `apps/api/test/`), `apps/api-key-gateway/test/gateway.test.ts`,
 `test/upgrade-nginx-routes.test.ts`, the dashboard integration suites in
@@ -644,20 +719,21 @@ there.
 ## 10. Known legacy defects
 
 Found by reading code, not confirmed in a browser. React must not copy them.
-A defect that should be fixed on the legacy shell before cutover gets its own
-issue instead of widening an epic PR.
+The legacy shell is frozen (ADR 0005, React-first freeze): only a critical
+security or data-integrity defect is fixed there, in its own issue; every other
+defect is fixed by the React port.
 
-| ID | Severity | Defect | Owner | React handling | Separate legacy issue? |
+| ID | Severity | Defect | Owner | React handling | Classic fix allowed? |
 | --- | --- | --- | --- | --- | --- |
 | R4 | high | Launch-workspace dialog: it opens and previews skill sets, but submit and cancel have no handler; the form has no `method`/`action`, so a submit may become a GET with the fields in the query string | `index.html` `open-workspace-form`, launch wiring in `dashboard.js` | implement on `POST /workspaces` (idem) | fixed in the legacy shell (#638): submit and cancel are wired |
-| R1 | medium-high | Workspace filter navigates to `/dashboard?q=` (Overview) and ignores `q`/`status`; `#clear-filters` does the same | `#workspace-filter` submit, `loadIndex` | filters are search params of `/dashboard/workspaces` | yes |
-| R5 | medium | Idempotency key regenerated per submit (agent message, session) | agent message and open-session handlers | key per intent, kept across retries | optional |
-| R7 | medium | Skill import poller not stopped on navigation; unhandled rejections | `createImportPollingController` | query-owned poller | optional |
-| R8 | medium | Orphan PTY on dispose during open | `createTerminalSession.open` | close immediately when disposed | optional |
+| R1 | medium-high | Workspace filter navigates to `/dashboard?q=` (Overview) and ignores `q`/`status`; `#clear-filters` does the same | `#workspace-filter` submit, `loadIndex` | filters are search params of `/dashboard/workspaces` | no (frozen; React fixes it) |
+| R5 | medium | Idempotency key regenerated per submit (agent message, session) | agent message and open-session handlers | key per intent, kept across retries | no (frozen; React fixes it) |
+| R7 | medium | Skill import poller not stopped on navigation; unhandled rejections | `createImportPollingController` | query-owned poller | no (frozen; React fixes it) |
+| R8 | medium | Orphan PTY on dispose during open | `createTerminalSession.open` | close immediately when disposed | no (frozen; React fixes it) |
 | R2 | low-medium | Refresh tears down the terminal view | `#refresh`, `load` | app-level terminal | no |
-| R9 | low-medium | Import cancel sends a hard-coded `expectedGeneration` | import cancel handler | read the generation from the job | optional |
+| R9 | low-medium | Import cancel sends a hard-coded `expectedGeneration` | import cancel handler | read the generation from the job | no (frozen; React fixes it) |
 | R10 | low-medium | No dirty-form guard; "Load current server version" discards the knowledge draft in one click | knowledge editor and conflict dialog | block navigation on dirty forms (not for secret forms: they keep no drafts) | no |
-| R6 | low | MCP dialog keeps typed values after close; header value not masked | `openMcpDialog` | reset on close; masked input | optional |
+| R6 | low | MCP dialog keeps typed values after close; header value not masked | `openMcpDialog` | reset on close; masked input | no (frozen; React fixes it) |
 | R11 | low | Stacked `once` listeners on the file-conflict dialog | `openFileConflict` | Radix Dialog | no |
 | R12 | low | Git checkout/merge/rebase and the `start` action have no confirm | advanced git action handler | add a confirm | no |
 | R13 | low | Stale approvals badge | `refreshApprovalsBadge` | query invalidation | no |
@@ -717,7 +793,8 @@ Touch points:
 | P3 | P3 rows in sections 2, 3, 4, 6, 9; section 4.13 decisions for P3 routes | owner |
 | P4 | P4 rows in sections 2, 3, 4, 6, 7, 8, 9; section 4.13 decisions for P4 routes | owner plus security review |
 | P5 | Dewee (see ADR 0005); F1 fixed before or within P5 | owner plus security review |
-| P6 | delete the legacy shell, the fake-DOM harnesses, replaced (b)/(c) suites and this matrix | owner |
+| P4c | P4c rows in sections 2, 4.14, 6, 8 and 9 (#551) | owner plus security review |
+| P6 | delete the legacy shell, the fake-DOM harnesses, replaced (b)/(c) suites and this matrix ([#576](https://github.com/bestagentkits/cloud-harness-mcp/issues/576)); needs P4c done | owner |
 
 ### 12.1 P3 status
 
@@ -740,9 +817,9 @@ an endpoint twice on load or polls at rest, and
 | Audit | done | `cursor` paging as a search param. |
 | Projects, environments | done | Every write sends its generation; a 409 shows "This changed elsewhere" and refetches. Environment secrets stay a link to `/secrets` (P4a), so the detail drops the legacy per-environment secret reads. |
 | Knowledge | done | R10 fixed, D8 conflict review re-hosted with base, server and draft panes. Non-secret drafts survive a reload in `sessionStorage` (ADR 0005). Workspace-scope create gains the `workspaceId` field the runner requires. |
-| Skills | done | R7, R15 and R16 fixed. R9 is unchanged: the BFF import-job projection carries no `generation`, so cancel still sends 1 (the page reads a generation if the projection ever adds one); tracked in #497. Tabs and filters are search params. Adding a revision now sends the skill's real generation instead of 0. Bulk Enable added (same endpoint, reversible). The registry's primary action is "Upload skill"; "New skill" is a section button. |
+| Skills | done | R7, R15 and R16 fixed. R9 is fixed by the `dev` merge (#573): the BFF import-job projection now carries `generation`, and `cancelGeneration` sends it (#497). Tabs and filters are search params. Adding a revision now sends the skill's real generation instead of 0. Bulk Enable added (same endpoint, reversible). The registry's primary action is "Upload skill"; "New skill" is a section button. |
 | Profile | done | Shares the shell's profile read; no extra request. |
-| Settings | done | Lifecycle, network profile, readiness check and OAuth sessions are live. TypeSafe shows status only; the key write stays on the classic page (P4). |
+| Settings | done | Lifecycle, network profile, readiness check and OAuth sessions are live. TypeSafe key save, rotate and remove run in React since [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) (section 12.5). |
 
 Section 4.13 decisions for P3 routes:
 
@@ -791,7 +868,7 @@ registry placeholders and the classic hand-off dialog for these tabs are gone.
 | Terminal | cockpit Terminal tab, route `/dashboard/terminals`, sections 4.12 and 7 | done (P4b, #484) | `features/terminal/` (lazy xterm chunk); `e2e/terminal.spec.ts`, `terminal-protocol.test.ts`. The PTY session survives route changes inside the shell |
 | Files | cockpit route `?path=`, `?file=`; D2; section 4.2 file rows | done (P4b, #484) | `features/workspace-cockpit/tabs/files-tab.tsx`, `files-model.ts`; `e2e/workspace-tabs.spec.ts` (deep link, `expectedSha256` fence, 409 keeps the edit, delete confirm). R11 fixed: one conflict dialog owned by React state |
 | Git | cockpit route `?staged=`; section 4.2 git and worktree rows | done (P4b, #484) | `tabs/git-tab.tsx`, `git-model.ts`; checkout, merge, rebase and worktree remove confirm; fetch, pull and branch do not |
-| Automation | section 4.2 skills and hooks rows | done (P4b, #484) | `tabs/automation-tab.tsx`, `automation-model.ts`. Skill run sends `{script, expectedContentSha256}`; hook run sends `{name, event, expectedManifestSha256}` (or the hook's `expectedSha256`), which `hooks_run` requires; legacy sent only `{event}`, which the schema refuses. The Dashboard cannot complete the skill privilege grant yet (#511) |
+| Automation | section 4.2 skills and hooks rows | done (P4b, #484) | `tabs/automation-tab.tsx`, `automation-model.ts`. Skill run sends `{script, expectedContentSha256}`; hook run sends `{name, event, expectedManifestSha256}` (or the hook's `expectedSha256`), which `hooks_run` requires; legacy once sent only `{event}`, which the schema refuses. The legacy cockpit now approves and runs a skill script through its privilege grant (#511) and runs one named hook against the manifest digest; the React tab cannot complete the skill privilege grant yet ([#551](https://github.com/bestagentkits/cloud-harness-mcp/issues/551)) |
 | Deploy | section 4.2 deployments rows; deploy wizard | done (P4b, #484) | `tabs/deploy-tab.tsx`: choose a target, review, confirm. The target and step survive a reload (`ch-dashboard-restore:deploy:<id>`); run output is component state only |
 | Workspace artifacts | cockpit Artifacts tab | done (P4b, #484) | `tabs/artifacts-tab.tsx`, read-only with native download links under `/dashboard/api/v1/artifacts/` |
 | Task graph | `GET /workspaces/:id/tasks/graph` | done (P4b, #484) | `task-graph.tsx`, lazy above the Runtime task list; one read, no poller, re-read by Refresh |
@@ -828,3 +905,83 @@ embeds the Dewee assistant on the P5a BFF.
 
 No page context exposes runner `mcpt_` ids, so the BFF's public-id list is
 unchanged.
+
+### 12.5 P4c: dev-only legacy pages
+
+`dev` built these surfaces in the legacy shell while `main` built the React
+app. They were not in this matrix until #573 merged the two lines for #541
+(#548). Umbrella issue: [#551](https://github.com/bestagentkits/cloud-harness-mcp/issues/551).
+No row is dropped: each one has a port issue. P6 (#486) shipped the React
+shell before these rows existed, so removing the legacy shell
+([#576](https://github.com/bestagentkits/cloud-harness-mcp/issues/576)) waits
+for all of them.
+
+| Area | Rows | Status | Port issue |
+| --- | --- | --- | --- |
+| Inbox and notification preferences | route `/dashboard/inbox`, section 4.14 inbox rows, T17 | open | [#554](https://github.com/bestagentkits/cloud-harness-mcp/issues/554) |
+| Traces | route `/dashboard/traces[/:trc_id]`, the agent detail Traces panel, section 4.14 trace rows, T16 | open | [#555](https://github.com/bestagentkits/cloud-harness-mcp/issues/555) |
+| Automations | route `/dashboard/automations[/…]`, section 4.14 automation rows, section 8 signing secret row | open | [#556](https://github.com/bestagentkits/cloud-harness-mcp/issues/556) |
+| Agent policies | routes `/dashboard/settings/agent-policies`, `/dashboard/projects/:prj_id/agent-policies`, section 4.14 policy rows | done: `apps/dashboard/src/features/agent-policies/`; `e2e/agent-policies.spec.ts` (`expectedVersion` on save, remove and rollback; 409 keeps the draft; `weakeningDigest` confirmation and the 428 re-prompt; validate and simulate before save; history paging and diff; axe), `e2e/complex-write-security.spec.ts` (CSRF and Origin) | [#558](https://github.com/bestagentkits/cloud-harness-mcp/issues/558) |
+| Repository scope | cockpit `?repository=` on Files, Git and Terminal, the Summary repository explorer, finalize `repositoryId`, section 4.14 repository rows; `repository-scope.test.ts`, `e2e/workspace-multi-repository.spec.ts` | done | [#559](https://github.com/bestagentkits/cloud-harness-mcp/issues/559) |
+| Skill run privilege grant | cockpit Automation, section 4.14 skill run row | open | [#565](https://github.com/bestagentkits/cloud-harness-mcp/issues/565) |
+| Files editor partial read | cockpit Files: `files_read` returns a 64 KiB window but hashes the whole file, so the editor stays read-only unless `eof` (#525); `files-tab.test.tsx` | done | [#550](https://github.com/bestagentkits/cloud-harness-mcp/issues/550) |
+| Cockpit and Models fixes made on `dev` | Done: Models wizard retained operations, skill `contentSha256`, failed skill run result (#515), manual run of an inactive hook (`automation-tab.test.tsx`, `models-wizard-state.test.ts`). Finalize `repositoryId` landed with the repository scope (#559). Open: the hook badge that reads "Active" when the runner omits `active` | partial | [#575](https://github.com/bestagentkits/cloud-harness-mcp/issues/575) |
+| Policy-held agent action approvals | Approvals "Agent actions": decide with `expectedDigest`, gate and advisor reasons, diff, held verify command shown token by token, approvals badge count (`dashboard-action-approvals.js`). React: the Agent actions section of `features/approvals/approvals-page.tsx`, the badge and Activity summary via `lib/approvals-summary.ts`, section 4.14 agent approval rows; `approvals-model.test.ts`, `e2e/agent-approvals.spec.ts` | done | [#700](https://github.com/bestagentkits/cloud-harness-mcp/issues/700) |
+| Persistent terminal dock and hub | Workspace terminal dock on every page with its header toggle and the Ctrl+Shift+backtick shortcut (#426); React has the Terminals page and cockpit tab only | open | [#701](https://github.com/bestagentkits/cloud-harness-mcp/issues/701) |
+| TypeSafe key writes | Settings save, rotate (`expectedGeneration`) and remove of the TypeSafe integration credential, ported to React with the same bodies, generation fences, 409 reload and confirm-before-remove (`typesafe-section.tsx`) | done | [#703](https://github.com/bestagentkits/cloud-harness-mcp/issues/703) |
+
+`apps/api/test/dashboard-pages.test.ts` fails when a legacy page id has no
+row in section 2 or a Classic file has no row in the conventions table, so a
+new legacy page or module cannot skip this matrix again.
+`apps/dashboard/src/app/classic-parity.test.ts` lists each Classic-only path
+with the issue in this table that ports it; it fails when a Classic path,
+legacy redirect target or server-produced Dashboard link has no React route
+and no open row here, or when a row is marked `done` while its path is still
+Classic-only.
+
+## 13. React-first refresh (2026-11-30)
+
+The owner made React the only maintained Dashboard on 2026-11-30 (ADR 0005,
+[React-first freeze](adr/0005-dashboard-react-rewrite.md#react-first-freeze-2026-11-30)).
+This refresh re-read every Classic commit since `e8bd0aa6` (52 non-merge
+commits under `apps/api/dashboard/`), the Classic API helpers and UI callers,
+the React routes and features, and every server-produced Dashboard link. It is
+a code-read: a row marked implemented is backed by the named tests, not by a
+browser run. The working notes are in
+[the audit report](../plans/reports/261130-1136-parity-audit-classic-vs-react.md).
+
+Ported since the last audit and confirmed with tests:
+
+| Feature | React owner | Evidence |
+| --- | --- | --- |
+| Gemini OAuth client (#672) | `features/settings/gemini-client-section.tsx` | `gemini-client-model.test.ts`, `e2e/settings.spec.ts` (one-time reveal, never stored) |
+| MCP client redirect URIs (#667) | `features/settings/oauth-redirect-section.tsx` | `oauth-redirect-model.test.ts`, `e2e/settings.spec.ts` |
+| Sidebar version and changelog (#662) | `components/layouts/sidebar-version.tsx`, `routes/changelog.tsx` | `sidebar-version.test.ts`, `changelog-model.test.ts` (no Playwright spec) |
+| GitHub user authorization (#658, #642) and setup callback without `state` (#640) | `features/github/github-page.tsx`, `github-callback-search.ts` | `github-model.test.ts`, `e2e/states.spec.ts` |
+| Lifecycle settings with the requestable lifetime ceiling (#633) | `features/settings/lifecycle-model.ts` | `lifecycle-model.test.ts`, `e2e/settings.spec.ts` |
+| Open workspace and skill library fixes (#638, #639, #660) | `features/workspaces/open-workspace-model.ts`, `features/skills/` | `e2e/complex-pages.spec.ts` (key per intent, set generation), `e2e/skills.spec.ts` |
+| Files partial window (#550) and binary read (#579) | `features/workspace-cockpit/files-model.ts`, `tabs/files-tab.tsx` | `files-tab.test.tsx`; browser cases tracked in [#706](https://github.com/bestagentkits/cloud-harness-mcp/issues/706). Classic guards the same in `dashboard-render.js` (`dashboard-multi-repository.test.ts`) |
+| Repository-targeted skill and hook runs, run result, retained model operations (#575 items) | `tabs/automation-tab.tsx`, `automation-model.ts`, `models-wizard-state.ts` | `automation-tab.test.tsx`, `cockpit-models.test.ts`, `models-wizard-state.test.ts` |
+
+Open Classic-only work is the section 12.5 table. Findings outside Classic
+parity:
+
+| Finding | Decision | Owner |
+| --- | --- | --- |
+| Neither shell lets the open-workspace wizard request a lifetime (`workspace_open` accepts one up to the ceiling) | add to React only; not a cutover blocker | [#704](https://github.com/bestagentkits/cloud-harness-mcp/issues/704) |
+| React profile id `pattern` has an unescaped `-`, ignored under the `v` flag (the JavaScript check still refuses bad ids) | fix | [#705](https://github.com/bestagentkits/cloud-harness-mcp/issues/705) |
+| No Playwright case for partial or binary file reads | add | [#706](https://github.com/bestagentkits/cloud-harness-mcp/issues/706) |
+| Agent runtime settings (#681), event subscriptions and decision-plane status (#494), artifact restore (#512), agent spawn (#393) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
+
+Server-produced Dashboard links (`SERVER_DEEP_LINKS` in
+`classic-parity.test.ts`): runner notifications link to agents, approvals,
+automation runs and traces; Overview attention items link to workspaces,
+agents and approvals; the MCP OAuth callback redirects to MCP Servers; the
+GitHub App and user authorization callbacks return to `/integrations/github`.
+React serves all of them except automation runs (#556) and traces (#555),
+which 404 in React mode until those ports land. `/approvals` includes held
+agent actions since #700.
+
+Release gates for the default switch and Classic removal are in ADR 0005
+("React-first freeze"); [#576](https://github.com/bestagentkits/cloud-harness-mcp/issues/576)
+owns both steps.

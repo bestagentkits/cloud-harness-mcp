@@ -33,7 +33,9 @@ import { Route as McpServersIndexRouteImport } from './routes/mcp-servers.index'
 import { Route as McpServersServerIdRouteImport } from './routes/mcp-servers.$serverId'
 import { Route as ProjectsIndexRouteImport } from './routes/projects.index'
 import { Route as ProjectsProjectIdRouteImport } from './routes/projects.$projectId'
+import { Route as SettingsAgentPoliciesRouteImport } from './routes/settings_.agent-policies'
 import { Route as WorkspacesIndexRouteImport } from './routes/workspaces.index'
+import { Route as ProjectsProjectIdAgentPoliciesRouteImport } from './routes/projects.$projectId_.agent-policies'
 import { Route as WorkspacesWorkspaceIdIndexRouteImport } from './routes/workspaces.$workspaceId.index'
 import { Route as WorkspacesWorkspaceIdTabRouteImport } from './routes/workspaces.$workspaceId.$tab'
 
@@ -157,11 +159,22 @@ const ProjectsProjectIdRoute = ProjectsProjectIdRouteImport.update({
   path: '/projects/$projectId',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SettingsAgentPoliciesRoute = SettingsAgentPoliciesRouteImport.update({
+  id: '/settings_/agent-policies',
+  path: '/settings/agent-policies',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const WorkspacesIndexRoute = WorkspacesIndexRouteImport.update({
   id: '/workspaces/',
   path: '/workspaces/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ProjectsProjectIdAgentPoliciesRoute =
+  ProjectsProjectIdAgentPoliciesRouteImport.update({
+    id: '/projects/$projectId_/agent-policies',
+    path: '/projects/$projectId/agent-policies',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const WorkspacesWorkspaceIdIndexRoute =
   WorkspacesWorkspaceIdIndexRouteImport.update({
     id: '/workspaces/$workspaceId/',
@@ -195,12 +208,14 @@ export interface FileRoutesByFullPath {
   '/knowledge/$knowledgeId': typeof KnowledgeKnowledgeIdRoute
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
+  '/settings/agent-policies': typeof SettingsAgentPoliciesRoute
   '/agents/': typeof AgentsIndexRoute
   '/integrations/': typeof IntegrationsIndexRoute
   '/knowledge/': typeof KnowledgeIndexRoute
   '/mcp-servers/': typeof McpServersIndexRoute
   '/projects/': typeof ProjectsIndexRoute
   '/workspaces/': typeof WorkspacesIndexRoute
+  '/projects/$projectId/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
   '/workspaces/$workspaceId/': typeof WorkspacesWorkspaceIdIndexRoute
 }
@@ -224,12 +239,14 @@ export interface FileRoutesByTo {
   '/knowledge/$knowledgeId': typeof KnowledgeKnowledgeIdRoute
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
+  '/settings/agent-policies': typeof SettingsAgentPoliciesRoute
   '/agents': typeof AgentsIndexRoute
   '/integrations': typeof IntegrationsIndexRoute
   '/knowledge': typeof KnowledgeIndexRoute
   '/mcp-servers': typeof McpServersIndexRoute
   '/projects': typeof ProjectsIndexRoute
   '/workspaces': typeof WorkspacesIndexRoute
+  '/projects/$projectId/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
   '/workspaces/$workspaceId': typeof WorkspacesWorkspaceIdIndexRoute
 }
@@ -254,12 +271,14 @@ export interface FileRoutesById {
   '/knowledge/$knowledgeId': typeof KnowledgeKnowledgeIdRoute
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
+  '/settings_/agent-policies': typeof SettingsAgentPoliciesRoute
   '/agents/': typeof AgentsIndexRoute
   '/integrations/': typeof IntegrationsIndexRoute
   '/knowledge/': typeof KnowledgeIndexRoute
   '/mcp-servers/': typeof McpServersIndexRoute
   '/projects/': typeof ProjectsIndexRoute
   '/workspaces/': typeof WorkspacesIndexRoute
+  '/projects/$projectId_/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
   '/workspaces/$workspaceId/': typeof WorkspacesWorkspaceIdIndexRoute
 }
@@ -285,12 +304,14 @@ export interface FileRouteTypes {
     | '/knowledge/$knowledgeId'
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
+    | '/settings/agent-policies'
     | '/agents/'
     | '/integrations/'
     | '/knowledge/'
     | '/mcp-servers/'
     | '/projects/'
     | '/workspaces/'
+    | '/projects/$projectId/agent-policies'
     | '/workspaces/$workspaceId/$tab'
     | '/workspaces/$workspaceId/'
   fileRoutesByTo: FileRoutesByTo
@@ -314,12 +335,14 @@ export interface FileRouteTypes {
     | '/knowledge/$knowledgeId'
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
+    | '/settings/agent-policies'
     | '/agents'
     | '/integrations'
     | '/knowledge'
     | '/mcp-servers'
     | '/projects'
     | '/workspaces'
+    | '/projects/$projectId/agent-policies'
     | '/workspaces/$workspaceId/$tab'
     | '/workspaces/$workspaceId'
   id:
@@ -343,12 +366,14 @@ export interface FileRouteTypes {
     | '/knowledge/$knowledgeId'
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
+    | '/settings_/agent-policies'
     | '/agents/'
     | '/integrations/'
     | '/knowledge/'
     | '/mcp-servers/'
     | '/projects/'
     | '/workspaces/'
+    | '/projects/$projectId_/agent-policies'
     | '/workspaces/$workspaceId/$tab'
     | '/workspaces/$workspaceId/'
   fileRoutesById: FileRoutesById
@@ -373,12 +398,14 @@ export interface RootRouteChildren {
   KnowledgeKnowledgeIdRoute: typeof KnowledgeKnowledgeIdRoute
   McpServersServerIdRoute: typeof McpServersServerIdRoute
   ProjectsProjectIdRoute: typeof ProjectsProjectIdRoute
+  SettingsAgentPoliciesRoute: typeof SettingsAgentPoliciesRoute
   AgentsIndexRoute: typeof AgentsIndexRoute
   IntegrationsIndexRoute: typeof IntegrationsIndexRoute
   KnowledgeIndexRoute: typeof KnowledgeIndexRoute
   McpServersIndexRoute: typeof McpServersIndexRoute
   ProjectsIndexRoute: typeof ProjectsIndexRoute
   WorkspacesIndexRoute: typeof WorkspacesIndexRoute
+  ProjectsProjectIdAgentPoliciesRoute: typeof ProjectsProjectIdAgentPoliciesRoute
   WorkspacesWorkspaceIdTabRoute: typeof WorkspacesWorkspaceIdTabRoute
   WorkspacesWorkspaceIdIndexRoute: typeof WorkspacesWorkspaceIdIndexRoute
 }
@@ -553,11 +580,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProjectsProjectIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/settings_/agent-policies': {
+      id: '/settings_/agent-policies'
+      path: '/settings/agent-policies'
+      fullPath: '/settings/agent-policies'
+      preLoaderRoute: typeof SettingsAgentPoliciesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/workspaces/': {
       id: '/workspaces/'
       path: '/workspaces'
       fullPath: '/workspaces/'
       preLoaderRoute: typeof WorkspacesIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/projects/$projectId_/agent-policies': {
+      id: '/projects/$projectId_/agent-policies'
+      path: '/projects/$projectId/agent-policies'
+      fullPath: '/projects/$projectId/agent-policies'
+      preLoaderRoute: typeof ProjectsProjectIdAgentPoliciesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/workspaces/$workspaceId/': {
@@ -597,12 +638,14 @@ const rootRouteChildren: RootRouteChildren = {
   KnowledgeKnowledgeIdRoute: KnowledgeKnowledgeIdRoute,
   McpServersServerIdRoute: McpServersServerIdRoute,
   ProjectsProjectIdRoute: ProjectsProjectIdRoute,
+  SettingsAgentPoliciesRoute: SettingsAgentPoliciesRoute,
   AgentsIndexRoute: AgentsIndexRoute,
   IntegrationsIndexRoute: IntegrationsIndexRoute,
   KnowledgeIndexRoute: KnowledgeIndexRoute,
   McpServersIndexRoute: McpServersIndexRoute,
   ProjectsIndexRoute: ProjectsIndexRoute,
   WorkspacesIndexRoute: WorkspacesIndexRoute,
+  ProjectsProjectIdAgentPoliciesRoute: ProjectsProjectIdAgentPoliciesRoute,
   WorkspacesWorkspaceIdTabRoute: WorkspacesWorkspaceIdTabRoute,
   WorkspacesWorkspaceIdIndexRoute: WorkspacesWorkspaceIdIndexRoute,
 }

@@ -57,7 +57,8 @@ All on `github_read` (annotated read-only):
   `limit` (default 100). Returns the combined `state` and each context's
   latest status.
 - `check_runs_list`: required `sha`; optional `checkName`, `limit` (default
-  100). Returns the latest check runs with `status` and `conclusion`.
+  100). Returns the latest check runs with `status`, `conclusion`, and the
+  `externalId` set at creation.
 - `workflow_runs_list`: optional `workflow` (numeric ID or file name such as
   `ci.yml`), `headSha`, `branch`, `event`, `status`, `limit` (default 20,
   max 100).
@@ -70,12 +71,24 @@ All on `github_read` (annotated read-only):
 
 ## Writes
 
-On `github_action`; each accepts an `idempotencyKey` that replays the cached
-result for 24 hours and rejects a changed payload with `CONFLICT`.
+On `github_action`; each except `check_run_update` accepts an `idempotencyKey`
+that replays the cached result for 24 hours and rejects a changed payload with
+`CONFLICT`.
 
 - `commit_status_create`: required `sha` (full lowercase commit ID), `state`
   (`error` | `failure` | `pending` | `success`), `context` (max 255); optional
   `description` (max 140), `targetUrl` (https). Needs Commit statuses write.
+- `check_run_create`: required `sha` (full lowercase commit ID), `name` (max
+  255, single line); optional `status` (`queued` | `in_progress` default |
+  `completed`), `conclusion` (`success` | `failure` | `neutral` | `cancelled`
+  | `skipped` | `timed_out`; only with `status: completed`, which requires
+  one), `externalId`, and `title` with `summary` (set together; summary at
+  most 65,535 UTF-8 bytes). Returns the check run `id`; keep it. Needs Checks
+  write; without it the call fails `GITHUB_PERMISSION_MISSING` or `FORBIDDEN`.
+- `check_run_update`: required `checkRunId` and at least one of `status`,
+  `conclusion`, or `title` with `summary`, under the same rules. Not
+  idempotency-keyed: re-read with `check_runs_list` before retrying an unknown
+  outcome. Needs Checks write.
 - `workflow_dispatch`: required `workflow` (numeric ID or file name), `ref`
   (branch or tag, not a SHA); optional `inputs` (string map, max 25 entries,
   65,535 bytes serialized). The
@@ -89,6 +102,10 @@ result for 24 hours and rejects a changed payload with `CONFLICT`.
 
 <!-- cloudharness-example:github_action
 {"workspaceId":"ws_abcdefghijklmnopqrstuvwxyz012345","action":"commit_status_create","sha":"0123456789abcdef0123456789abcdef01234567","state":"pending","context":"merge-train","description":"Queued at position 2","idempotencyKey":"train-7-status-pending"}
+-->
+
+<!-- cloudharness-example:github_action
+{"workspaceId":"ws_abcdefghijklmnopqrstuvwxyz012345","action":"check_run_create","sha":"0123456789abcdef0123456789abcdef01234567","name":"merge-train","status":"in_progress","title":"Queued","summary":"Position 2 in the merge train.","idempotencyKey":"train-7-check-start"}
 -->
 
 ## Train loop
@@ -109,8 +126,12 @@ result for 24 hours and rejects a changed payload with `CONFLICT`.
 ## Long routines
 
 `workspace_lease_renew` extends only the idle lease and never passes the
-wall-clock deadline that `WORKSPACE_WALL_TTL_SECONDS` sets (shipped default 15
-minutes); a capped renewal returns `leaseCapped: true`. A train that keeps one
-workspace for about an hour needs that value at 3600 or more; otherwise open a fresh workspace for each phase and keep state
-in GitHub (the lock branch, statuses, comments). A `fetchDepth: 1` checkout is
+wall-clock deadline (`hardExpiresAt`) fixed at open; a capped renewal returns
+`leaseCapped: true`. A train that keeps one workspace for about an hour opens
+it with `ttlSeconds: 3600`. Check `workspace_capabilities`
+`workspaceLifetime.maxWorkspaceLifetimeSeconds` first, and read `lifetime.capped`
+in the open result: a capped grant means the instance ceiling is lower, so do
+not take the lock for work the deadline cannot fit. Otherwise open a fresh
+workspace for each phase and keep state in GitHub (the lock branch, statuses,
+comments). A `fetchDepth: 1` checkout is
 enough, because brokered GitHub calls do not read local history.
