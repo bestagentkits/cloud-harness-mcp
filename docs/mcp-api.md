@@ -1015,6 +1015,71 @@ Executable owners:
 and
 [`test/integration/skills-extension-http.test.ts`](../test/integration/skills-extension-http.test.ts).
 
+## MCP Apps: workspace explorer
+
+The remote Streamable HTTP endpoints (`/mcp` and `/mcp/workspaces/<workspaceId>`)
+serve one [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) view
+(`io.modelcontextprotocol/ui`): a read-only inline explorer for one workspace's
+files, Git changes, and managed tasks. Hosts that render MCP Apps (ChatGPT and
+Claude, among others) show it inline; every other client gets the same
+workspace summary as text and `structuredContent`. Local stdio mode and
+`/mcp-gateway` serve neither the view nor its tool, and the gateway's five
+meta-tools never proxy or render a downstream app.
+
+Decisions that are easy to misread:
+
+- **One render tool.** `workspace_show_ui` (read-only, idempotent, closed
+  world) is the only tool whose `_meta.ui.resourceUri` names the view. It takes
+  an optional `workspaceId` (default: the active workspace) and an initial
+  `view` (`files`, `git`, or `tasks`), and answers through the ordinary
+  `workspace_status` operation, so a missing, foreign, closed, or expired
+  workspace is refused exactly as `workspace_status` refuses it. Its result is
+  the authorized `workspaceId`, the view, and a fixed subset of the workspace
+  record (status, ref, credential-free repository URL, network profile, lease
+  times and warnings). The workspace tools in `TOOL_SPECS` and their schemas are
+  unchanged; the render tool is listed separately (`APP_TOOL_SPECS`) and pinned
+  in the catalogue fixture.
+- **Resource.** `ui://cloud-harness/workspace-explorer-v1.html`, MIME type
+  `text/html;profile=mcp-app`, listed by `resources/list` and returned by
+  `resources/read` without reaching the runner. It is one self-contained HTML
+  document bundled with the server: inline script and styles, no remote asset,
+  and empty `_meta.ui.csp` allowlists, so the host's restrictive default
+  applies and the view has no network access of its own. A breaking change
+  publishes a new versioned URI rather than changing this one. On the remote
+  endpoints the Skills extension owns the resource methods, so the view is
+  listed and read ahead of skill URIs there; `resources/list` therefore lists
+  this view and no skills.
+- **Reads go through existing tools.** The view holds no token, credential, or
+  signed URL. It asks the host to call `workspace_status`, `files_list`,
+  `files_read`, `git_status`, `git_diff`, `tasks_list`, `tasks_status`, and
+  `tasks_graph` (`WORKSPACE_EXPLORER_ALLOWED_TOOLS`) over the MCP Apps
+  `postMessage` bridge, and nothing else: no execution, write, delete, Git
+  transfer, lifecycle, or gateway call. Each call is an ordinary `tools/call`
+  that the server authorizes against the session principal and, on a
+  workspace-bound endpoint, its binding, so a selection in the view is a hint,
+  never a grant. The allowlist is a property of the shipped view; the server's
+  per-call authorization stays the boundary.
+- **Bounds.** The view requests paged reads and keeps a bounded amount in
+  memory (`WORKSPACE_EXPLORER_LIMITS`): directory pages of 200 entries up to
+  2,000, file and diff pages of 64 KiB up to 256 KiB of file preview and 512 KiB
+  of diff text, at most 4,000 rendered diff lines, and 256 KiB of task output.
+  A binary file's preview is withheld. Beyond a bound it says so and points to
+  the tool that pages further.
+- **Untrusted content.** File contents, names, diffs, task output, and server
+  messages are rendered only as text nodes from a fixed element and attribute
+  allowlist; the view never assigns markup, evaluates code, or follows links
+  from content. It accepts bridge messages only from its host window.
+- **States.** Connecting, waiting for the tool result, no MCP Apps host,
+  expired lease, closed, unavailable, not found, and access denied are explicit
+  views. A read that reports `EXPIRED` or a denial mid-session switches the
+  whole view to that state; other read errors stay in their panel.
+
+Executable owners:
+[`packages/contracts/src/mcp-apps.ts`](../packages/contracts/src/mcp-apps.ts),
+[`apps/api/src/mcp-apps/`](../apps/api/src/mcp-apps/),
+and
+[`apps/api/test/mcp-apps-workspace-explorer.test.ts`](../apps/api/test/mcp-apps-workspace-explorer.test.ts).
+
 ## MCP Events (webhook delivery)
 
 The remote Streamable HTTP API (`/mcp`, `/mcp/workspaces/<workspaceId>`, and

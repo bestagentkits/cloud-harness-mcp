@@ -1,5 +1,6 @@
 import { McpServer, type AuthInfo, type CallToolResult, type McpRequestContext } from '@modelcontextprotocol/server';
 import {
+  APP_TOOL_SPECS,
   AUTOMATION_TOOL_SPECS,
   ApiKeyIdSchema,
   TOOL_SPECS,
@@ -20,6 +21,8 @@ import { registerSkillsExtension, supportsSkillsExtension } from './skills-exten
 import { registerEventsExtension, type EventsBackend } from './events/events-extension.js';
 import type { WebhookSender } from './events/webhook-sender.js';
 import { callAutomationTool, type AutomationsBackend } from './automations/automation-tools.js';
+import { callAppTool, registerAppResources } from './mcp-apps/app-tools.js';
+import { appResources } from './mcp-apps/workspace-explorer-resource.js';
 
 /** MCP Events wiring; absent (no `events` capability) unless the API runs its delivery egress. */
 export type EventsOptions = { sender: WebhookSender };
@@ -75,6 +78,7 @@ export class RunnerOperationBackend implements OperationBackend {
 
   readonly events?: EventsBackend;
   readonly automations?: AutomationsBackend;
+  readonly apps = true;
 
   async call(operation: RunnerOperation, input: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
     if (!this.principal) return unauthenticated();
@@ -133,7 +137,13 @@ export function createCloudHarnessServer(
       registerSpecTool(server, spec, async (input, signal) => await callAutomationTool(automations, spec, input, signal));
     }
   }
-  if (supportsSkillsExtension(backend)) registerSkillsExtension(server, backend);
+  if (backend.apps) {
+    for (const spec of APP_TOOL_SPECS) {
+      registerSpecTool(server, spec, async (input, signal) => await callAppTool(backend, spec, input, signal), { ui: { resourceUri: spec.resourceUri } });
+    }
+  }
+  if (supportsSkillsExtension(backend)) registerSkillsExtension(server, backend, backend.apps ? appResources : undefined);
+  else if (backend.apps) registerAppResources(server);
   if (backend.events) registerEventsExtension(server, backend.events);
   return server;
 }
@@ -141,7 +151,8 @@ export function createCloudHarnessServer(
 function registerSpecTool(
   server: McpServer,
   spec: Omit<ToolSpec, 'name'> & { name: string },
-  call: (input: Record<string, unknown>, signal: AbortSignal) => Promise<ToolResult>
+  call: (input: Record<string, unknown>, signal: AbortSignal) => Promise<ToolResult>,
+  meta?: Record<string, unknown>
 ): void {
   server.registerTool(
     spec.name,
@@ -155,7 +166,8 @@ function registerSpecTool(
         destructiveHint: spec.destructive,
         idempotentHint: spec.idempotent,
         openWorldHint: spec.openWorld
-      }
+      },
+      ...(meta ? { _meta: meta } : {})
     },
     async (input, context) => resultToMcp(await call(input as Record<string, unknown>, context.mcpReq.signal))
   );

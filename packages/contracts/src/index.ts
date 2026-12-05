@@ -29,6 +29,7 @@ export * from './package-schemas.js';
 export * from './events-api.js';
 export * from './automations-api.js';
 export * from './automation-tool-schemas.js';
+export * from './mcp-apps.js';
 export * from './workspace-lifecycle.js';
 export * from './agent-policy-api.js';
 export * from './agent-traces-api.js';

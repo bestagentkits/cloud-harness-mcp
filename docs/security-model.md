@@ -1288,6 +1288,27 @@ rejects a single skill over the served per-skill bounds with a per-item
 `LIMIT_EXCEEDED` result instead of publishing it partially. The executable
 owner is [`apps/runner/src/skill-archive.ts`](../apps/runner/src/skill-archive.ts).
 
+### MCP Apps views
+
+The [workspace explorer](mcp-api.md#mcp-apps-workspace-explorer) is an inline
+view the host renders in its own sandboxed frame. It adds no authority:
+
+- **No credentials in the view.** The server-bundled HTML carries no token,
+  key, signed URL, or session state, and declares no network allowances, so it
+  cannot reach the API or anything else directly.
+- **Existing authorization only.** Every read is an ordinary `tools/call`
+  relayed by the host and authorized like a direct model call: the principal
+  comes from the MCP session, the runner re-checks workspace ownership and
+  lifecycle, and the workspace-bound endpoint keeps its binding. The render tool
+  resolves its workspace through `workspace_status`, so a foreign workspace is
+  indistinguishable from a missing one.
+- **Read-only allowlist.** The view calls only inspection tools; execution,
+  writes, deletion, Git transfer, lifecycle changes, and gateway proxying are
+  out of its reach. This list constrains the shipped view, not the host, which
+  can already call any tool the session may call.
+- **Hostile content.** Repository files, diffs, task output, and messages are
+  rendered as text only, from a fixed element and attribute allowlist.
+
 ### Privileged execution and operator approval grants
 
 Standard executors strictly preserve `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, and user `10001:10001`. Sudo/root execution is treated as an explicit owner-approved threat model weakening (as unrestricted executor egress would be; no raw `bridge` profile is selectable).

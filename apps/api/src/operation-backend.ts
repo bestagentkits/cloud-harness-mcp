@@ -24,6 +24,11 @@ export interface OperationBackend {
   readonly events?: EventsBackend | undefined;
   /** Owner automation management for the backend's bound principal; backends without it list no automation tools. */
   readonly automations?: AutomationsBackend | undefined;
+  /**
+   * Serves the MCP Apps views and their render tools (`APP_TOOL_SPECS`). The remote endpoints do;
+   * backends without it (the local stdio backend) list neither.
+   */
+  readonly apps?: boolean | undefined;
   getInstructions?(): string;
   close?(): Promise<void>;
 }

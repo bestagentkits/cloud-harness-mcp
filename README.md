@@ -263,6 +263,11 @@ task or managed agent finishes, through MCP Events (`events/list`,
 `events/subscribe`, `events/unsubscribe`); see
 [MCP Events](docs/mcp-api.md#mcp-events-webhook-delivery).
 
+Hosts that render MCP Apps get `workspace_show_ui`, a read-only inline explorer
+for workspace files, Git diffs, and task states that reads only through the
+existing read tools; see
+[MCP Apps: workspace explorer](docs/mcp-api.md#mcp-apps-workspace-explorer).
+
 ### Retained artifacts
 
 `artifacts_snapshot`, `artifacts_list`, `artifacts_read`, `artifacts_restore`,
