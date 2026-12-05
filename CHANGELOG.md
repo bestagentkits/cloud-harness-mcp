@@ -1,3 +1,10 @@
+# [2.7.0-beta.13](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.12...v2.7.0-beta.13) (2026-12-05)
+
+
+### Features
+
+* **automations:** accept Linear's own webhook signing secret on Linear connections ([#758](https://github.com/bestagentkits/cloud-harness-mcp/issues/758)) ([1da261f](https://github.com/bestagentkits/cloud-harness-mcp/commit/1da261f16070a51096ac2ca8568a6fb0e2af4e18))
+
 # [2.7.0-beta.12](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.11...v2.7.0-beta.12) (2026-12-05)
 
 
