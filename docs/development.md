@@ -130,6 +130,19 @@ workspace, because the docs site's VitePress dependencies would otherwise pull a
 second React and break hooks in the dashboard. `npm run docs:build` still runs
 in CI and tolerates the resulting peer warning.
 
+### Portable shell fixtures
+
+The shell-script suites (`test/deploy-release-runtime.test.ts`,
+`test/upgrade-nginx-routes.test.ts`, `test/gh-helper-*.test.ts`,
+`test/git-transfer-helper-lease.test.ts`, `test/setup-dependency-firewall.test.ts`
+and `test/release-channel-notes.test.ts`) also run on macOS. Stubs that stand in
+for host tools (`systemctl`, `sleep`, `docker`) must not depend on GNU-only
+flags such as `sed -i`, which BSD `sed` reads differently. Run each fixture
+script through `runFixture` in
+[`test/fixture-process.ts`](../test/fixture-process.ts): it kills a script that
+is still running after 30 s and fails the test with
+`fixture script did not exit within 30 s`, instead of letting the suite hang.
+
 ### Windows hosts
 
 The runner ships only as a Linux container, and local stdio mode is POSIX-only
@@ -160,13 +173,6 @@ guards live in
 [`apps/runner/test/platform-support.ts`](../apps/runner/test/platform-support.ts).
 The nginx upgrade suite also refuses its test root when run as root, so in a
 root-only container run it as an unprivileged user.
-
-Fixture stubs that stand in for host tools (`systemctl`, `sleep`, `docker`)
-must not depend on GNU-only flags such as `sed -i`, which BSD userland on macOS
-reads differently. Run fixture scripts through
-[`test/fixture-process.ts`](../test/fixture-process.ts), which kills a script
-that runs past its deadline and fails the test with that message instead of
-letting the suite hang.
 
 `apps/runner/test/terminal-dispatch.test.ts` and `apps/runner/test/mcp-event-service.test.ts`
 also fail on Windows, but no POSIX dependency explains it yet. They are not

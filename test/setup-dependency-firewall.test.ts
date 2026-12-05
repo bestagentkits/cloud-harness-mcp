@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
+import { runFixture } from './fixture-process.js';
 
 // Runs deploy/scripts/setup-dependency-firewall.sh against fake `iptables`,
 // `iptables-restore`, `docker` and `sudo` binaries that keep the filter INPUT,
@@ -87,7 +88,7 @@ function makeHost(initial: { input?: string[]; dockerUser?: string[]; postroutin
   const chain = (name: string) =>
     readFileSync(join(state, name), 'utf8').split('\n').filter((line) => line.length > 0);
   const run = (env: Record<string, string> = {}) =>
-    spawnSync('bash', [setupScript], {
+    runFixture('bash', [setupScript], {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, FAKE_FIREWALL_STATE: state, ...env }
     });

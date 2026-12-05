@@ -125,9 +125,9 @@ function runLauncher(releaseSha: string, unitStates: string[], unitExit = 0) {
   [[ \${state:-inactive} == active ]]; exit
 fi
 echo "systemctl:$*" >> "$STUB_DIR/trace"`,
-    journalctl: 'echo "journalctl:$*" >> "$STUB_DIR/trace"; exec sleep 30',
+    journalctl: 'echo "journalctl:$*" >> "$STUB_DIR/trace"; exec sleep 300',
     'systemd-run': `echo "systemd-run:$*" >> "$STUB_DIR/trace"; exit ${unitExit}`,
-    sleep: '[[ $1 == 30 ]] && exec /bin/sleep 30; exit 0'
+    sleep: '[[ $1 == 300 ]] && exec /bin/sleep 300; exit 0'
   };
   for (const [name, body] of Object.entries(stubs)) {
     const path = join(directory, name);
