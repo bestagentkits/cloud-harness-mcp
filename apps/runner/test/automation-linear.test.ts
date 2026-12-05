@@ -500,8 +500,10 @@ describe('Linear provider through the service', () => {
   it('verifies against a signing secret Linear issued, stores it sealed and never returns it', () => {
     const context = setup(graphqlDouble(okResponses).fetch);
     const response = context.run('connection_create', { provider: 'linear', name: 'acme', apiKey: API_KEY, signingSecret: LINEAR_ISSUED_SECRET });
-    const created = context.data<{ connection: { id: string; generation: number } }>(response);
+    const created = context.data<{ connection: { id: string; generation: number; secretSource?: string } }>(response);
     expect(created).not.toHaveProperty('secret');
+    expect(created.connection.secretSource).toBe('supplied');
+    expect(context.data<{ connections: { secretSource?: string }[] }>(context.run('connections_list', {})).connections.map((entry) => entry.secretSource)).toEqual(['supplied']);
     expect(JSON.stringify(response)).not.toContain(LINEAR_ISSUED_SECRET);
     expect(JSON.stringify(context.run('connections_list', {}))).not.toContain(LINEAR_ISSUED_SECRET);
     const stored = context.store.database.prepare('SELECT secret_json FROM automation_connections').get() as { secret_json: string };
@@ -518,19 +520,36 @@ describe('Linear provider through the service', () => {
   it('rotates to a supplied secret without echoing it, and back to a generated one', () => {
     const context = setup(graphqlDouble(okResponses).fetch);
     const { connection, secret: generated } = connect(context);
+    expect(connection).toMatchObject({ secretSource: 'generated' });
     const rotation = context.run('connection_rotate_secret', { id: connection.id, expectedGeneration: 1, signingSecret: LINEAR_ISSUED_SECRET });
-    const rotated = context.data<{ connection: { generation: number } }>(rotation);
+    const rotated = context.data<{ connection: { generation: number; secretSource?: string } }>(rotation);
     expect(rotated).not.toHaveProperty('secret');
+    expect(rotated.connection.secretSource).toBe('supplied');
     expect(JSON.stringify(rotation)).not.toContain(LINEAR_ISSUED_SECRET);
     expect(JSON.stringify(context.audits)).not.toContain(LINEAR_ISSUED_SECRET);
     expect(context.audits.at(-1)).toMatchObject({ action: 'automation.connection.secret_rotated', details: { secretGeneration: 2, secretSupplied: true } });
     expect(deliver(context, connection.id, generated, issuePayload(), 'old')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
     expect(deliver(context, connection.id, LINEAR_ISSUED_SECRET, issuePayload(), 'supplied')).toEqual({ ok: true, data: { outcome: 'accepted' } });
 
-    const regenerated = context.data<{ secret: string }>(context.run('connection_rotate_secret', { id: connection.id, expectedGeneration: rotated.connection.generation }));
+    const regenerated = context.data<{ secret: string; connection: { secretSource?: string } }>(context.run('connection_rotate_secret', { id: connection.id, expectedGeneration: rotated.connection.generation }));
     expect(regenerated.secret).toMatch(/^whsec_/u);
+    expect(regenerated.connection.secretSource).toBe('generated');
+    expect(context.data<{ connections: { secretSource?: string }[] }>(context.run('connections_list', {})).connections.map((entry) => entry.secretSource)).toEqual(['generated']);
     expect(deliver(context, connection.id, LINEAR_ISSUED_SECRET, issuePayload(), 'stale')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
     expect(deliver(context, connection.id, regenerated.secret, issuePayload({ timestamp: NOW - 1_000 }), 'fresh')).toEqual({ ok: true, data: { outcome: 'accepted' } });
+  });
+
+  it('refuses a supplied signing secret on a stale generation and keeps the stored secret', () => {
+    const context = setup(graphqlDouble(okResponses).fetch);
+    const { connection, secret: generated } = connect(context);
+    context.data(context.run('connection_update', { id: connection.id, expectedGeneration: 1, name: 'renamed' }));
+    const refused = context.run('connection_rotate_secret', { id: connection.id, expectedGeneration: 1, signingSecret: LINEAR_ISSUED_SECRET });
+    expect(refused).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+    expect(JSON.stringify(refused)).not.toContain(LINEAR_ISSUED_SECRET);
+    expect(context.data<{ connections: { generation: number; secretSource?: string }[] }>(context.run('connections_list', {})).connections)
+      .toMatchObject([{ generation: 2, secretSource: 'generated' }]);
+    expect(deliver(context, connection.id, LINEAR_ISSUED_SECRET, issuePayload(), 'supplied')).toMatchObject({ ok: false, error: { code: 'UNAUTHORIZED' } });
+    expect(deliver(context, connection.id, generated, issuePayload(), 'kept')).toEqual({ ok: true, data: { outcome: 'accepted' } });
   });
 
   it('refuses a supplied signing secret on a connection of another provider without echoing it', () => {

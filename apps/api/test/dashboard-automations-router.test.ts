@@ -221,7 +221,7 @@ describe('dashboard automations BFF', () => {
   it('passes a provider-issued signing secret through on create and rotate and never echoes it', async () => {
     const headers = await mutationHeaders();
     const supplied = 'lin_wh_fixture_signing_secret_not_real';
-    const linear = { ...connection, provider: 'linear', webhookPath: `/integrations/webhooks/linear/${connectionId}` };
+    const linear = { ...connection, provider: 'linear', webhookPath: `/integrations/webhooks/linear/${connectionId}`, secretSource: 'supplied' };
     nextReply = (request) => ({ ok: true, data: { connection: request.operation === 'connection_create' ? linear : { ...linear, generation: 2 } } });
     const created = await send('/api/v1/automations/connections', { method: 'POST', headers, body: JSON.stringify({ provider: 'linear', name: 'Linear', signingSecret: supplied }) });
     expect(created.status).toBe(200);

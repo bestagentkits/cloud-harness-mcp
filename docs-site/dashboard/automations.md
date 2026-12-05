@@ -70,16 +70,22 @@ webhook**, paste the payload URL and secret, set the content type to
 first `ping` should appear on **Deliveries** as ignored.
 
 **Linear.** A webhook created on Linear's settings page signs with a secret Linear
-issues and never changes. A Linear connection can store that secret instead of the
-generated one: the connection create and rotate calls take it as a write-only
-`signingSecret` (16 to 256 printable ASCII characters, no spaces). It is sealed like the
-generated secret, never shown again, and the call returns no secret, because Linear
-already shows it to you. The generated secret stops working once Linear's is stored,
-and rotating without a value goes back to a new generated secret. The Dashboard's
-connection form does not offer this field yet; it arrives with the Dashboard 2.0
-Automations page.
+generates; the page has no field to set your own. A Linear connection can store that
+secret instead of the generated one, as a write-only `signingSecret` (16 to 256
+printable ASCII characters, no spaces) on the Dashboard API routes
+`POST /dashboard/api/v1/automations/connections` (create, with `"provider": "linear"`)
+and `POST /dashboard/api/v1/automations/connections/<connection id>/rotate-secret`
+(with `expectedGeneration`). Both need a signed-in Dashboard session and its CSRF
+header, like every Dashboard change. The value is sealed like the generated secret and
+never shown again, and the call returns no secret, because Linear already shows it to
+you. The connection then reports `secretSource: "supplied"`; the generated secret stops
+working, and rotating without a value goes back to a new generated secret
+(`secretSource: "generated"`).
 
-Until then, create the webhook through
+The Dashboard's connection form does not offer this field yet; it arrives with the
+Dashboard 2.0 Automations page
+([#556](https://github.com/bestagentkits/cloud-harness-mcp/issues/556)). Until then, the
+practical path without the Dashboard API is to create the webhook through
 [Linear's GraphQL API](https://linear.app/developers/webhooks), which accepts
 the connection's secret. Only a workspace
 admin (or an OAuth app with the `admin` scope) can create webhooks. With an admin's
@@ -95,7 +101,10 @@ curl https://api.linear.app/graphql \
 
 Use `"teamId": "<team id>"` instead of `allPublicTeams` to watch one team. Keep the
 returned webhook id: after **Rotate secret**, set the new secret with
-`webhookUpdate(id: "<webhook id>", input: { secret: "<new secret>" })`.
+`webhookUpdate(id: "<webhook id>", input: { secret: "<new secret>" })`. The same call
+works for a webhook created on Linear's settings page. If you would rather keep a
+secret Linear generates, call `webhookRotateSecret(id: "<webhook id>")` and store the
+returned secret on the connection as `signingSecret` through the rotate route.
 
 **Jira.** As a Jira administrator, open **Settings → System → WebHooks** and choose
 **Create a WebHook**. Paste the payload URL, paste the secret into the **Secret** field

@@ -21,7 +21,8 @@ const connectionsTable = (name: string): string => `
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       outbound_json TEXT,
-      config_json TEXT
+      config_json TEXT,
+      secret_supplied_generation INTEGER
     )`;
 
 /** Columns added after a table first shipped; all nullable, so older code that names its columns still writes rows. */
@@ -30,7 +31,10 @@ const ADDED_COLUMNS: readonly [table: string, column: string][] = [
   ['automation_deliveries', 'event_json TEXT'],
   ['automation_workflows', 'provider TEXT'],
   ['automation_workflows', 'resource_ref TEXT'],
-  ['automation_workflows', 'publish_ref_json TEXT']
+  ['automation_workflows', 'publish_ref_json TEXT'],
+  // The secret generation that holds an owner-supplied signing secret; NULL or any other value
+  // means generated. Tying it to the generation keeps it right after a rotation by older code.
+  ['automation_connections', 'secret_supplied_generation INTEGER']
 ];
 
 const tableColumns = (database: DatabaseSync, table: string): string[] =>

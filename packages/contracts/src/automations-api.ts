@@ -302,7 +302,7 @@ export const AutomationSampleEventSchema = z.union([AutomationGitHubSampleEventS
 const outboundCredential = z.string().min(8).max(1_024).regex(/^[\x21-\x7E]+$/u, 'credential must be printable ASCII without spaces');
 /**
  * A webhook signing secret the provider issued instead of the generated one: Linear signs a webhook
- * created on its settings page with a secret it chooses and never changes. Stored sealed, never returned.
+ * created on its settings page with a secret it generates; the page cannot set one. Stored sealed, never returned.
  */
 const suppliedSigningSecret = z.string().min(16).max(256)
   .regex(/^[\x21-\x7E]+$/u, 'signingSecret must be printable ASCII without spaces');
@@ -472,6 +472,11 @@ export const AutomationConnectionSummarySchema = z.object({
   lastDeliveryAt: instant.nullable(),
   /** Whether an outbound credential is stored. The credential itself is never returned. */
   outboundConfigured: z.boolean().optional(),
+  /**
+   * Where the current signing secret came from: `generated` by the harness (shown once), or
+   * `supplied` by the owner from the provider (a Linear-issued secret). Never the secret itself.
+   */
+  secretSource: z.enum(['generated', 'supplied']).optional(),
   /** Non-secret provider settings, such as a Jira site's origin. */
   config: z.object({ baseUrl: z.string().optional() }).strict().optional(),
   createdAt: instant,

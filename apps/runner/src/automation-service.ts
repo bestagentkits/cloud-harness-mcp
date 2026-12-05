@@ -160,6 +160,8 @@ type ConnectionRow = {
   id: string; owner_id: string; provider: AutomationProvider; name: string; enabled: number; generation: number;
   secret_generation: number; secret_json: string; secret_rotated_at: number; last_delivery_at: number | null;
   created_at: number; updated_at: number; outbound_json: string | null; config_json: string | null;
+  /** Absent before the column is added on an older database; read as generated. */
+  secret_supplied_generation?: number | null;
 };
 
 type RuleRow = {
@@ -751,8 +753,10 @@ export class AutomationService {
       const sealed = this.seal(keyring, SECRET_CONTEXT, ownerId, id, 1, secret);
       const outbound = settings.outbound ? JSON.stringify(this.seal(keyring, OUTBOUND_CONTEXT, ownerId, id, 1, JSON.stringify(settings.outbound))) : null;
       this.database.prepare(`INSERT INTO automation_connections (id, owner_id, provider, name, enabled, generation, secret_generation,
-        secret_json, secret_rotated_at, created_at, updated_at, outbound_json, config_json) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?, ?, ?)`)
-        .run(id, ownerId, input.provider, input.name, JSON.stringify(sealed), now, now, now, outbound, settings.config ? JSON.stringify(settings.config) : null);
+        secret_json, secret_rotated_at, created_at, updated_at, outbound_json, config_json, secret_supplied_generation)
+        VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, ownerId, input.provider, input.name, JSON.stringify(sealed), now, now, now, outbound, settings.config ? JSON.stringify(settings.config) : null,
+          supplied === undefined ? null : 1);
       this.audit(this.database, ownerId, 'automation.connection.created', 'automation_connection', id, 1,
         { provider: input.provider, outboundConfigured: outbound !== null, secretSupplied: supplied !== undefined });
       return signingSecretResult(this.connectionSummary(this.ownedConnection(ownerId, id)), secret, supplied);
@@ -809,8 +813,9 @@ export class AutomationService {
       const secretGeneration = row.secret_generation + 1;
       const secret = supplied ?? generatedSigningSecret();
       this.database.prepare(`UPDATE automation_connections SET secret_generation = ?, secret_json = ?, secret_rotated_at = ?,
-        generation = ?, updated_at = ? WHERE id = ?`)
-        .run(secretGeneration, JSON.stringify(this.seal(keyring, SECRET_CONTEXT, ownerId, id, secretGeneration, secret)), now, generation, now, id);
+        generation = ?, updated_at = ?, secret_supplied_generation = ? WHERE id = ?`)
+        .run(secretGeneration, JSON.stringify(this.seal(keyring, SECRET_CONTEXT, ownerId, id, secretGeneration, secret)), now, generation, now,
+          supplied === undefined ? null : secretGeneration, id);
       this.audit(this.database, ownerId, 'automation.connection.secret_rotated', 'automation_connection', id, generation,
         { secretGeneration, secretSupplied: supplied !== undefined });
       return signingSecretResult(this.connectionSummary(this.ownedConnection(ownerId, id)), secret, supplied);
@@ -864,6 +869,7 @@ export class AutomationService {
       secretRotatedAt: iso(row.secret_rotated_at),
       lastDeliveryAt: row.last_delivery_at === null ? null : iso(row.last_delivery_at),
       outboundConfigured: row.outbound_json !== null,
+      secretSource: row.secret_supplied_generation === row.secret_generation ? 'supplied' : 'generated',
       ...(config.baseUrl === undefined ? {} : { config: { baseUrl: config.baseUrl } }),
       createdAt: iso(row.created_at),
       updatedAt: iso(row.updated_at)
