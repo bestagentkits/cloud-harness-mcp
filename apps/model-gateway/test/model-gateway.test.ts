@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { forwardableRetryAfter } from '../src/upstream.js';
 import { assertProductionHostname, isUnsafeAddress, loadGatewayConfig, readExactSecret } from '../src/config.js';
 import { createLeaseGrant, LeaseRegistry } from '../src/lease-registry.js';
 import { createGatewayRuntime, type GatewayRuntime } from '../src/gateway.js';
@@ -631,6 +632,27 @@ describe('model gateway security boundary', () => {
   });
 
   itWithTls.each([
+    ['a rate-limit delay in seconds', 429, '7', '7'],
+    ['an unavailable refusal with an HTTP date', 503, 'Wed, 21 Oct 2026 07:28:00 GMT', 'Wed, 21 Oct 2026 07:28:00 GMT'],
+    ['a delay on a status that does not take one', 500, '7', null],
+    ['a value that is neither seconds nor a date', 429, '7; injected=1', null]
+  ] as const)('forwards a provider Retry-After only for %s', async (_label, status, sent, expected) => {
+    const provider = await fakeProvider((_request, response) => {
+      response.writeHead(status, { 'content-type': 'application/json', 'retry-after': sent, 'x-provider-secret-header': 'kept upstream' });
+      response.end('{"error":{"message":"slow down"}}');
+    });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[]}'
+    });
+    expect(response.status).toBe(status);
+    expect(response.headers.get('retry-after')).toBe(expected);
+    expect(response.headers.get('x-provider-secret-header')).toBeNull();
+    expect(await response.text()).toBe('{"error":{"message":"slow down"}}');
+  });
+
+  itWithTls.each([
     ['a terminated usage line', 'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5000}}\n\ndata: [DONE]\n\n', true],
     ['a final unterminated usage line', 'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5000}}', true],
     ['a body that ends in the same write as the usage line', 'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5000}}\n\ndata: [DONE]\n\n', false]
@@ -998,5 +1020,18 @@ describe('model gateway usage accounting', () => {
       expect(payload.error.message).toContain(field);
     }
     expect(providerRequests).toBe(0);
+  });
+});
+
+describe('forwardableRetryAfter', () => {
+  it('keeps bounded seconds and IMF-fixdates on 429 and 503 only', () => {
+    expect(forwardableRetryAfter(429, ' 120 ')).toBe('120');
+    expect(forwardableRetryAfter(503, 'Wed, 21 Oct 2026 07:28:00 GMT')).toBe('Wed, 21 Oct 2026 07:28:00 GMT');
+    expect(forwardableRetryAfter(200, '5')).toBeUndefined();
+    expect(forwardableRetryAfter(429, undefined)).toBeUndefined();
+    expect(forwardableRetryAfter(429, ['5', '6'])).toBeUndefined();
+    expect(forwardableRetryAfter(429, '1234567890')).toBeUndefined();
+    expect(forwardableRetryAfter(429, '-1')).toBeUndefined();
+    expect(forwardableRetryAfter(429, 'Wed, 99 Foo 2026 07:28:00 GMT')).toBeUndefined();
   });
 });
