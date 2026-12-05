@@ -1,3 +1,17 @@
+# [2.7.0-beta.15](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.14...v2.7.0-beta.15) (2026-12-05)
+
+
+### Bug Fixes
+
+* **model-gateway:** forward a provider Retry-After on 429 and 503 refusals ([#770](https://github.com/bestagentkits/cloud-harness-mcp/issues/770)) ([06929b8](https://github.com/bestagentkits/cloud-harness-mcp/commit/06929b80a29e8ec80d1bf6905c50c24e3fa5db8b)), closes [#767](https://github.com/bestagentkits/cloud-harness-mcp/issues/767)
+* **worker:** place files_move exclusively when overwrite is off ([#763](https://github.com/bestagentkits/cloud-harness-mcp/issues/763)) ([d4f946e](https://github.com/bestagentkits/cloud-harness-mcp/commit/d4f946ecb9c1679bea67250cf60b586fc50c3627)), closes [#762](https://github.com/bestagentkits/cloud-harness-mcp/issues/762)
+
+
+### Features
+
+* **dashboard:** restore a retained artifact into a workspace from the Artifacts page ([#759](https://github.com/bestagentkits/cloud-harness-mcp/issues/759)) ([e9bda7c](https://github.com/bestagentkits/cloud-harness-mcp/commit/e9bda7cf42df34befdb7deb9ed79529a06ce5b5b))
+* **mcp-apps:** add read-only inline workspace explorer ([#764](https://github.com/bestagentkits/cloud-harness-mcp/issues/764)) ([7d71d04](https://github.com/bestagentkits/cloud-harness-mcp/commit/7d71d0489bf41a49a1723171ed5c419c4f73853d)), closes [#765](https://github.com/bestagentkits/cloud-harness-mcp/issues/765)
+
 # [2.7.0-beta.14](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.13...v2.7.0-beta.14) (2026-12-05)
 
 
