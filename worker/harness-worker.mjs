@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
-import { chmod, cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmod, copyFile, cp, link, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -54,6 +54,20 @@ async function safePath(input, allowMissing = false) {
   }
   return candidate;
 }
+/**
+ * Places a fully written temporary file at target only if target does not exist yet.
+ * Prefers a hard link; a file system without hard links falls back to an exclusive copy.
+ * Both fail with EEXIST when something already sits at target.
+ */
+async function createExclusively(temporary, target) {
+  try {
+    await link(temporary, target);
+  } catch (err) {
+    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(err?.code)) throw err;
+    await copyFile(temporary, target, fsConstants.COPYFILE_EXCL);
+  }
+}
+
 async function safeBatchFilePath(input, allowMissingParent = false) {
   const normalized = input.replaceAll('\\', '/');
   if (normalized.startsWith('/') || normalized.split('/').includes('..') || /^[A-Za-z]:/.test(normalized) || normalized.includes('\0')) throw new Error('path escapes workspace');
@@ -1083,8 +1097,23 @@ const handlers = {
     const targetDir = dirname(target);
     await mkdir(targetDir, { recursive: true });
     const temporary = join(targetDir, `.cloud-harness-${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
-    await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });
-    await rename(temporary, target);
+    try {
+      await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });
+      if (input.overwrite) {
+        await rename(temporary, target);
+      } else {
+        // link() refuses an existing destination atomically, so a file created after the
+        // existence check above is never replaced when the caller did not ask to overwrite.
+        try {
+          await createExclusively(temporary, target);
+        } catch (err) {
+          if (err?.code === 'EEXIST') return fail('CONFLICT', 'destination file already exists');
+          throw err;
+        }
+      }
+    } finally {
+      await rm(temporary, { force: true });
+    }
     return ok('Artifact restored to workspace', { path: input.path, sizeBytes: content.length, sha256: contentSha });
   },
   async files_write_batch(input) {
