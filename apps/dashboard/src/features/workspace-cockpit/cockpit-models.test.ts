@@ -89,6 +89,12 @@ describe('automation model', () => {
     expect(hooksOf({ hooks: [{ path: 'h.sh', event: 'manual', active: false }], manifestSha256: SHA })).toEqual({ hooks: [{ name: 'h.sh', events: ['manual'], active: false }], manifestSha256: SHA });
   });
 
+  it('leaves a hook activation state unset when the runner does not report it', () => {
+    // An older runner omits `active`; reading that as active would show a false "Active" badge.
+    expect(hooksOf({ hooks: [{ name: 'old', events: ['manual'] }, { name: 'on', events: ['manual'], active: true }] }).hooks)
+      .toEqual([{ name: 'old', events: ['manual'] }, { name: 'on', events: ['manual'], active: true }]);
+  });
+
   it('groups hooks by stage in run order', () => {
     const groups = groupHooksByLifecycle([{ name: 'h', events: ['pre_commit', 'manual'], active: true }]);
     expect(groups.map((group) => group.id)).toEqual(['on_workspace_open', 'post_checkout', 'pre_commit', 'post_commit', 'manual']);
