@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { apiClient, ConflictError } from '@/lib/api-client';
+import { ApiError, apiClient, ConflictError } from '@/lib/api-client';
 import { RunAgentDialog } from './run-agent-dialog';
 
 // The router `Link` needs a router; a plain anchor with the resolved path is enough here.
@@ -33,15 +33,25 @@ const PROFILES = [
   { id: 'paused', displayName: 'Paused', status: 'DISABLED', generation: 1, activeRevisionId: null, activeRevision: null }
 ];
 
-function renderDialog({ workspaces = WORKSPACES, spawn = async () => ({ data: { agentId, status: 'SPAWNING', replayed: false } }), workspaceId }: {
-  workspaces?: unknown[];
+function renderDialog({ workspaces = WORKSPACES, spawn = async () => ({ data: { agentId, status: 'SPAWNING', replayed: false } }), workspaceId, profiles = () => PROFILES, gatewayFails = false }: {
+  workspaces?: { workspaceId: string }[];
   spawn?: (path: string, options: { body: Record<string, unknown> }) => Promise<unknown>;
   workspaceId?: string;
+  profiles?: () => unknown[];
+  gatewayFails?: boolean;
 } = {}) {
-  vi.spyOn(apiClient, 'get').mockImplementation(async () => ({ data: { workspaces } }) as never);
+  const get = vi.spyOn(apiClient, 'get').mockImplementation((async (path: string) => {
+    if (path === '/workspaces') return { data: { workspaces } };
+    const detail = workspaces.find((workspace) => path === `/workspaces/${workspace.workspaceId}`);
+    if (detail) return { data: { ...detail, generation: 1 } };
+    throw new ApiError(404, 'workspace not found', 'not_found');
+  }) as never);
   const request = vi.spyOn(apiClient, 'request').mockImplementation((async (path: string, options?: { method?: string; body: Record<string, unknown> }) => {
-    if (path === '/agent-model-profiles') return { data: { profiles: PROFILES } };
-    if (path === '/agent-model-config-status') return { data: { status: { gatewaySynced: true } } };
+    if (path === '/agent-model-profiles') return { data: { profiles: profiles() } };
+    if (path === '/agent-model-config-status') {
+      if (gatewayFails) throw new ApiError(503, 'unavailable', 'unavailable');
+      return { data: { status: { gatewaySynced: true } } };
+    }
     return await spawn(path, options as { body: Record<string, unknown> });
   }) as never);
   const onSpawned = vi.fn();
@@ -49,7 +59,8 @@ function renderDialog({ workspaces = WORKSPACES, spawn = async () => ({ data: { 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   render(<QueryClientProvider client={client}><RunAgentDialog open onOpenChange={onOpenChange} onSpawned={onSpawned} workspaceId={workspaceId} /></QueryClientProvider>);
   const spawnCalls = () => request.mock.calls.filter(([path]) => String(path).endsWith('/agents'));
-  return { onSpawned, onOpenChange, spawnCalls };
+  const profileReads = () => request.mock.calls.filter(([path]) => path === '/agent-model-profiles').length;
+  return { onSpawned, onOpenChange, spawnCalls, profileReads, get };
 }
 
 async function fillForm() {
@@ -84,7 +95,7 @@ describe('Run Pi agent dialog', () => {
   });
 
   it('guides to a No network workspace when none can run an agent, without offering to change one', async () => {
-    renderDialog({ workspaces: [WORKSPACES[1]] });
+    renderDialog({ workspaces: [WORKSPACES[1]!] });
     const dialog = await screen.findByRole('dialog');
     expect(await within(dialog).findByText(/No workspace can run an agent/)).toBeInTheDocument();
     expect(within(dialog).getByRole('link', { name: 'open one from Workspaces' })).toHaveAttribute('href', '/dashboard/workspaces');
@@ -102,8 +113,10 @@ describe('Run Pi agent dialog', () => {
     const granted = within(preview).getByRole('list', { name: 'Granted operations' });
     expect(within(granted).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['List files', 'Read files', 'Search file contents']);
     expect(within(preview).getByText(/Coding · gpt-5 · responses/)).toBeInTheDocument();
-    // 100,000 input and 20,000 output tokens at list price cost less than the $5.00 cap.
-    expect(within(preview).getByText(/At most \$0\.18/)).toBeInTheDocument();
+    // 100,000 input tokens at up to $2 (an unknown cache write costs at most twice the $1 input price)
+    // and 20,000 output tokens at $4 cost less than the $5.00 cap.
+    expect(within(preview).getByText(/At most \$0\.28/)).toBeInTheDocument();
+    expect(preview).toHaveFocus();
     expect(spawnCalls()).toEqual([]);
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Spawn agent' }));
@@ -164,10 +177,75 @@ describe('Run Pi agent dialog', () => {
     expect(keys[0]).toBe(keys[1]);
   });
 
-  it('scopes the run to the workspace it was launched from', async () => {
-    renderDialog({ workspaceId: isolated });
+  it('scopes the run to the workspace it was launched from, reading only that workspace', async () => {
+    const { get } = renderDialog({ workspaceId: isolated });
     const workspace = within(await screen.findByRole('dialog')).getByLabelText('Workspace');
     await waitFor(() => expect(workspace).toHaveValue(isolated));
     expect(within(workspace).queryByRole('option', { name: /acme\/networked/ })).toBeNull();
+    expect(get.mock.calls.map(([path]) => path)).toEqual([`/workspaces/${isolated}`]);
+  });
+
+  it('reloads the profiles and returns to the form when the chosen revision is no longer active', async () => {
+    const nextRevision = `rev_${'s'.repeat(32)}`;
+    let edited = false;
+    const { spawnCalls, profileReads } = renderDialog({
+      profiles: () => (edited
+        ? [{ ...PROFILES[0], activeRevisionId: nextRevision, lastVerification: { revisionId: nextRevision, outcome: 'verified', checkedAt: 2 } }, PROFILES[1]]
+        : PROFILES),
+      spawn: async (_path, options) => {
+        if (options.body.profileId === revisionId) {
+          edited = true;
+          throw new ApiError(404, 'unknown agent model profile', 'not_found');
+        }
+        return { data: { agentId, status: 'SPAWNING', replayed: false } };
+      }
+    });
+    const dialog = await fillForm();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Spawn agent' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('The profiles are reloaded');
+    expect(within(dialog).queryByRole('region', { name: 'Spawn preview' })).toBeNull();
+    await waitFor(() => expect(profileReads()).toBe(2));
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));
+    const preview = await within(dialog).findByRole('region', { name: 'Spawn preview' });
+    expect(within(preview).getByText(new RegExp(`revision ${nextRevision}`))).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Spawn agent' }));
+    await waitFor(() => expect(spawnCalls()).toHaveLength(2));
+    const bodies = spawnCalls().map(([, options]) => (options as { body: { profileId: string; idempotencyKey: string } }).body);
+    expect(bodies[1]!.profileId).toBe(nextRevision);
+    expect(bodies[1]!.idempotencyKey).not.toBe(bodies[0]!.idempotencyKey);
+  });
+
+  it('keeps the selected profile listed when the filter would hide it', async () => {
+    renderDialog();
+    const dialog = await fillForm();
+    fireEvent.change(within(dialog).getByLabelText(/Find a profile/), { target: { value: 'paused' } });
+    const profile = within(dialog).getByLabelText('Model profile');
+    expect(within(profile).getByRole('option', { name: /Coding/ })).toBeInTheDocument();
+    expect(profile).toHaveValue('coding');
+  });
+
+  it('leaves the workspace empty once the operator clears the preselected one', async () => {
+    renderDialog();
+    const workspace = within(await screen.findByRole('dialog')).getByLabelText('Workspace');
+    await waitFor(() => expect(workspace).toHaveValue(isolated));
+    fireEvent.change(workspace, { target: { value: '' } });
+    expect(workspace).toHaveValue('');
+  });
+
+  it('says the gateway status is unknown when it cannot be read', async () => {
+    renderDialog({ gatewayFails: true });
+    expect(await within(await screen.findByRole('dialog')).findByText(/Gateway status unknown/)).toBeInTheDocument();
+  });
+
+  it('ties the operations error to its group', async () => {
+    renderDialog();
+    const dialog = await fillForm();
+    fireEvent.change(within(dialog).getByLabelText('Permission preset'), { target: { value: 'custom' } });
+    for (const name of ['List files', 'Read files', 'Search file contents']) fireEvent.click(within(dialog).getByRole('checkbox', { name }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));
+    const group = within(dialog).getByRole('group', { name: 'What the agent may do' });
+    await waitFor(() => expect(group).toHaveAccessibleDescription('Grant at least one operation.'));
   });
 });

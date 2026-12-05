@@ -1,6 +1,6 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Field } from '@/components/ui/field';
@@ -13,7 +13,7 @@ import type { ModelProfile } from '@/features/models/models-types';
 import { repositoryName, type Workspace } from '@/features/workspaces/workspace-model';
 import { ApiError, apiClient, ConflictError } from '@/lib/api-client';
 import { bffPath } from '@/lib/bff-query';
-import { mutationErrorText, useBffMutation } from '@/lib/bff-mutation';
+import { bffPrefix, mutationErrorText, useBffMutation } from '@/lib/bff-mutation';
 import { formatCostMicros, formatNumber } from '@/lib/format';
 import { useIdempotencyKey } from '@/lib/idempotency';
 import { pageReadQuery } from '@/lib/page-read';
@@ -27,11 +27,16 @@ type SpawnResult = { data?: { agentId?: string; status?: string; replayed?: bool
 
 const EMPTY_DRAFT: RunAgentDraft = { workspaceId: '', profileId: '', prompt: '', operations: [], ttlMinutes: '15', maxInputTokens: '', maxOutputTokens: '', maxCostUsd: '' };
 
+const STALE_PROFILE_TEXT = 'The profile changed, was disabled, or is not yours since you chose it. The profiles are reloaded: review the profile and try again.';
+
+/** The runner refuses a profile id or revision id that no longer names an ACTIVE profile of the caller. */
+function isStaleProfileRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.message === 'unknown agent model profile';
+}
+
 /** Operator-facing text for a refused spawn. The runner's admission refusals name their remedy. */
 function spawnErrorText(error: unknown): string {
-  if (error instanceof ApiError && error.message === 'unknown agent model profile') {
-    return 'The profile changed, was disabled, or is not yours since you chose it. Review the profile and try again.';
-  }
+  if (isStaleProfileRefusal(error)) return STALE_PROFILE_TEXT;
   // A 409 here is an admission rule (network posture, idempotency, closed workspace), not an edit race.
   if (error instanceof ConflictError) return error.message;
   return mutationErrorText(error);
@@ -40,9 +45,11 @@ function spawnErrorText(error: unknown): string {
 /**
  * "Run Pi agent": one bounded Pi run through `agent_spawn`, with a preview of exactly what it may
  * do and spend before anything starts. The draft lives in component state only (never browser
- * storage); the idempotency key is kept across retries of the same request, so a lost answer can
- * never start a second agent, and renewed when the request changes or after the server accepted it.
- * The host mounts it only while open, so every opening starts from an empty draft.
+ * storage). While the dialog stays open, retrying the same request reuses its idempotency key, so a
+ * lost answer cannot start a second agent; the key is renewed when the request changes or after the
+ * server accepted it. Closing the dialog drops the key with the draft (the host mounts it only while
+ * open, so every opening starts empty), so after a lost answer check the Agents list before starting
+ * again. A request pinned to a profile revision that has since changed is refused, not replayed.
  */
 export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspaceId, onSpawned }: {
   open: boolean;
@@ -59,21 +66,33 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
   const [preview, setPreview] = useState<RunAgentBody | null>(null);
   const idempotency = useIdempotencyKey();
   const keyedFor = useRef<string | null>(null);
+  const [workspaceTouched, setWorkspaceTouched] = useState(false);
+  const [staleProfile, setStaleProfile] = useState(false);
+  const previewRef = useRef<HTMLElement>(null);
+  const queryClient = useQueryClient();
 
-  const workspacesRead = useQuery({ ...pageReadQuery('workspaces', {}), enabled: open });
+  // From a workspace's own tab the dialog reads that workspace directly; otherwise it lists them.
+  const workspacesRead = useQuery({ ...pageReadQuery('workspaces', {}), enabled: open && !fixedWorkspaceId });
+  const workspaceRead = useQuery({ ...pageReadQuery('workspace', { workspaceId: fixedWorkspaceId ?? '' }), enabled: open && Boolean(fixedWorkspaceId) });
+  const workspaceSource = fixedWorkspaceId ? workspaceRead : workspacesRead;
   const profilesRead = useQuery({ queryKey: ['bff', '/agent-model-profiles', {}], queryFn: () => modelsApi.profiles(), enabled: open });
   const gatewayRead = useQuery({ queryKey: ['bff', '/agent-model-config-status', {}], queryFn: () => modelsApi.status(), enabled: open, retry: false });
 
   const workspaces = useMemo(() => {
+    if (fixedWorkspaceId) {
+      const detail = (workspaceRead.data as { data?: Workspace } | undefined)?.data;
+      return detail ? [{ ...detail, workspaceId: fixedWorkspaceId }] : [];
+    }
     const listed = ((workspacesRead.data as { data?: { workspaces?: Workspace[] } } | undefined)?.data?.workspaces ?? []);
-    return fixedWorkspaceId ? listed.filter((workspace) => workspace.workspaceId === fixedWorkspaceId) : listed.filter((workspace) => workspace.status === 'ACTIVE');
-  }, [workspacesRead.data, fixedWorkspaceId]);
+    return listed.filter((workspace) => workspace.status === 'ACTIVE');
+  }, [workspacesRead.data, workspaceRead.data, fixedWorkspaceId]);
   const profiles = useMemo(() => profilesRead.data ?? [], [profilesRead.data]);
   const profile: ModelProfile | undefined = profiles.find((candidate) => candidate.id === draft.profileId && profileState(candidate).selectable);
   const ceiling = profile?.activeRevision?.maxProxyOperations ?? [];
   const eligibleWorkspaces = workspaces.filter((workspace) => workspaceEligibility(workspace).eligible);
-  // With exactly one eligible workspace (always the case from a workspace's own tab) it is preselected.
-  const chosenWorkspaceId = draft.workspaceId || (eligibleWorkspaces.length === 1 ? eligibleWorkspaces[0]!.workspaceId : '');
+  // With exactly one eligible workspace (always the case from a workspace's own tab) it is preselected
+  // until the operator picks one; clearing the choice then leaves it empty.
+  const chosenWorkspaceId = workspaceTouched ? draft.workspaceId : draft.workspaceId || (eligibleWorkspaces.length === 1 ? eligibleWorkspaces[0]!.workspaceId : '');
   const selectedWorkspace = workspaces.find((workspace) => workspace.workspaceId === chosenWorkspaceId);
 
   const spawn = useBffMutation({
@@ -90,9 +109,19 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
     }
   });
 
+  // Switching to the preview moves focus to it, so a screen reader announces what will run.
+  useEffect(() => {
+    if (preview) previewRef.current?.focus();
+  }, [preview]);
+
   function update(next: Partial<RunAgentDraft>) {
     setDraft((current) => ({ ...current, ...next }));
     setPreview(null);
+  }
+
+  function chooseWorkspace(workspaceId: string) {
+    setWorkspaceTouched(true);
+    update({ workspaceId });
   }
 
   function chooseProfile(profileId: string) {
@@ -121,6 +150,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
     const nextErrors: DraftErrors = { ...(built.errors ?? {}) };
     if (eligibility && !eligibility.eligible) nextErrors.workspaceId = 'This workspace has network access. Agents run only in a workspace opened with No network.';
     setErrors(nextErrors);
+    setStaleProfile(false);
     if (built.body && Object.keys(nextErrors).length === 0) {
       const intent = JSON.stringify([chosenWorkspaceId, built.body]);
       if (keyedFor.current !== null && keyedFor.current !== intent) idempotency.renew();
@@ -133,14 +163,24 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
     if (!preview) return;
     try {
       await spawn.mutateAsync({ workspaceId: chosenWorkspaceId, body: preview });
-    } catch {
-      // Shown in the dialog; the same idempotency key is reused if the operator retries.
+    } catch (error) {
+      // Shown in the dialog; the same idempotency key is reused if the operator retries. A stale
+      // profile cannot succeed on retry: reload the profiles and return to the form, so the next
+      // review pins the profile's current revision (and so renews the key).
+      if (isStaleProfileRefusal(error)) {
+        setStaleProfile(true);
+        setPreview(null);
+        spawn.reset();
+        void queryClient.invalidateQueries({ queryKey: bffPrefix('/agent-model-profiles') });
+      }
     }
   }
 
   const presetDropped = preset !== 'custom' && profile ? presetOperations(preset, ceiling).dropped : [];
   const state = profile ? profileState(profile) : undefined;
-  const visibleProfiles = profiles.filter((candidate) => `${candidate.displayName} ${candidate.id} ${candidate.activeRevision?.model ?? ''}`.toLowerCase().includes(profileQuery.trim().toLowerCase()));
+  // The selected profile stays listed whatever the filter, so the select never shows a value it has no option for.
+  const visibleProfiles = profiles.filter((candidate) => candidate.id === draft.profileId || `${candidate.displayName} ${candidate.id} ${candidate.activeRevision?.model ?? ''}`.toLowerCase().includes(profileQuery.trim().toLowerCase()));
+  const operationsErrorId = `${formId}-operations-error`;
   const gateway = gatewayRead.data;
   const dirty = draft.prompt.length > 0;
   const cost = preview && profile ? costCeiling(preview, profile) : undefined;
@@ -156,7 +196,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
       </DialogHeader>
 
       {preview && profile && selectedWorkspace && cost ? (
-        <section aria-label="Spawn preview" className="grid gap-3 text-sm">
+        <section ref={previewRef} tabIndex={-1} aria-label="Spawn preview" className="grid gap-3 text-sm outline-none">
           <dl className="grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-[auto_1fr]">
             <dt className="text-muted-foreground">Workspace</dt>
             <dd>{repositoryName(selectedWorkspace.repositoryUrl)} <span className="text-muted-foreground">({selectedWorkspace.workspaceId}, No network)</span></dd>
@@ -172,7 +212,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
               <span className="text-muted-foreground">
                 {cost.tokenEstimateMicros === undefined
                   ? ' (the cost cap; this revision has no list price, so cost is not estimated)'
-                  : ` (lower of the ${formatCostMicros(preview.maxCostMicros)} cap and ${formatCostMicros(cost.tokenEstimateMicros)} for the token caps at list price). Usage is reported as an estimate.`}
+                  : ` (lower of the ${formatCostMicros(preview.maxCostMicros)} cap and ${formatCostMicros(cost.tokenEstimateMicros)} for the token caps at this revision's highest list prices). Usage is reported as an estimate.`}
               </span>
             </dd>
           </dl>
@@ -192,12 +232,12 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
           <Field
             label="Workspace"
             error={errors.workspaceId}
-            description={eligibleWorkspaces.length === 0 && workspacesRead.isSuccess
+            description={eligibleWorkspaces.length === 0 && workspaceSource.isSuccess
               ? <>No workspace can run an agent. Agents run only in an active workspace opened with network <strong>No network</strong>; <Link to="/workspaces" className="underline">open one from Workspaces</Link>.</>
               : 'Agents run only in an active workspace opened with network No network.'}
           >
-            <NativeSelect value={chosenWorkspaceId} onChange={(event) => update({ workspaceId: event.target.value })} disabled={workspacesRead.isPending}>
-              <option value="">{workspacesRead.isPending ? 'Loading workspaces…' : 'Choose a workspace'}</option>
+            <NativeSelect value={chosenWorkspaceId} onChange={(event) => chooseWorkspace(event.target.value)} disabled={workspaceSource.isPending}>
+              <option value="">{workspaceSource.isPending ? 'Loading workspaces…' : 'Choose a workspace'}</option>
               {workspaces.map((workspace) => {
                 const eligibility = workspaceEligibility(workspace);
                 return (
@@ -235,6 +275,10 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
             {gateway && !gateway.gatewaySynced ? (
               <p role="status" className="text-xs text-warning">The model gateway is not in sync with your profiles. A spawn reconciles it first and fails if the gateway is unreachable.</p>
             ) : null}
+            {gatewayRead.isError ? (
+              <p role="status" className="text-xs text-muted-foreground">Gateway status unknown. A spawn reconciles the gateway first and fails if it is unreachable.</p>
+            ) : null}
+            {staleProfile ? <p role="alert" className="text-xs text-destructive">{STALE_PROFILE_TEXT}</p> : null}
             {profilesRead.isError ? <p role="alert" className="text-xs text-destructive">Profiles could not be loaded.</p> : null}
           </div>
 
@@ -242,7 +286,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
             <Textarea rows={5} value={draft.prompt} onChange={(event) => update({ prompt: event.target.value })} />
           </Field>
 
-          <fieldset className="grid gap-2">
+          <fieldset className="grid gap-2" aria-describedby={errors.operations ? operationsErrorId : undefined}>
             <legend className="text-sm font-medium">What the agent may do</legend>
             <NativeSelect aria-label="Permission preset" value={preset} onChange={(event) => choosePreset(event.target.value as PermissionPreset)}>
               {(Object.keys(PRESET_LABELS) as PermissionPreset[]).map((value) => <option key={value} value={value}>{PRESET_LABELS[value]}</option>)}
@@ -271,7 +315,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
                 {presetDropped.length > 0 ? ` Not allowed by this profile, so left out: ${presetDropped.map((operation) => OPERATION_LABELS[operation]).join(', ')}.` : ''}
               </p>
             )}
-            {errors.operations ? <p role="alert" className="text-xs text-destructive">{errors.operations}</p> : null}
+            {errors.operations ? <p id={operationsErrorId} role="alert" className="text-xs text-destructive">{errors.operations}</p> : null}
           </fieldset>
 
           <fieldset className="grid grid-cols-1 gap-3 sm:grid-cols-2">

@@ -44,12 +44,20 @@ The dialog asks for:
   `agent_spawn` defaults, lowered to the profile's limits, and cannot exceed them.
 
 **Review** shows the workspace, the model and revision, every granted operation, and the
-cost ceiling: the lower of the cost cap and the token caps at the revision's list price.
-Usage is an estimate from the profile's prices, not provider billing. **Spawn agent**
-then starts the run and opens its page. A refused spawn shows the runner's reason in the
-dialog (for example a workspace with network access, or caps above a spend policy).
-Retrying the same request reuses its idempotency key, so a lost answer never starts a
-second agent.
+cost ceiling: the lower of the cost cap and the token caps at the revision's highest
+list prices (every input token at the highest of the input, cache-read and cache-write
+prices across all prompt-size tiers, an unknown cache price counted the way the runner
+counts it). If the revision has no list price, the ceiling is the cost cap. Usage is an
+estimate from the profile's prices, not provider billing. **Spawn agent** then starts
+the run and opens its page. A refused spawn shows the runner's reason in the dialog (for
+example a workspace with network access, or caps above a spend policy); if the profile
+changed since you chose it, the dialog reloads the profiles and returns to the form so
+you can review the current revision.
+
+Retrying from the open dialog reuses the request's idempotency key, so a lost answer
+never starts a second agent. Closing the dialog drops the key: after a lost answer, check
+the Agents list before starting again. A retry after the profile's revision changed is
+refused rather than replayed.
 
 ## The list and the hierarchy
 

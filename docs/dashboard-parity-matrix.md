@@ -285,7 +285,7 @@ claim "nothing here" as an absolute.
 | GET | `/agents/:agentId`, `/agents/:agentId/logs` | router | cursor | — | agent detail | `agents` | P3 |
 | POST | `/agents/:agentId/messages` | router | **idem** (R5), bounded message | yes | agent detail | `agents` | P3 |
 | POST | `/agents/:agentId/cancel` | router | bounded reason, confirm | yes | agent detail | `agents` | P3 |
-| POST | `/workspaces/:workspaceId/agents` | router | **idem** (R5), strict `agent_spawn` body with explicit `proxyOperations`, preview before spawn | **reject** | Run Pi agent dialog (agents page primary action, cockpit agents tab) | `agents` | P4c (#393) |
+| POST | `/workspaces/:workspaceId/agents` | router | **idem** (R5), strict `agent_spawn` body with explicit `proxyOperations`, preview before spawn | yes | Run Pi agent dialog (agents page primary action, cockpit agents tab) | `agents` | P4c (#393) |
 
 Idempotency (R5): React creates the key **once per intent** (when the form
 opens or on first input), keeps it across retries after a network failure,
