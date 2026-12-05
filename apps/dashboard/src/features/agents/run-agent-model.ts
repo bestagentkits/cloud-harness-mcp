@@ -3,7 +3,7 @@
  * ask for; the runner re-checks every rule (network posture, ACTIVE profile, operations and budget
  * within the profile ceiling and the execution policy) and its refusal is the one that counts.
  */
-import type { ModelProfile } from '@/features/models/models-types';
+import type { ModelProfile, PriceLevel } from '@/features/models/models-types';
 import type { Workspace } from '@/features/workspaces/workspace-model';
 import { formatCostMicros, formatNumber } from '@/lib/format';
 import { utf8Bytes } from './agent-model';
@@ -173,16 +173,37 @@ export function buildSpawnBody(draft: RunAgentDraft, profile: ModelProfile | und
 }
 
 /**
- * The worst-case model cost of the caps at the revision's list prices, when they are known. The
- * gateway stops the run at `maxCostMicros` whatever the tokens would cost, so the ceiling is the
- * lower of the two.
+ * The highest price per million tokens any input or output token of this level can be billed at,
+ * or undefined when the level has no list price. Input tokens may be billed as uncached input, a
+ * cached read or a cache write, so input takes the highest of the three. An unknown cache price is
+ * resolved the way the runner does, never as free: a cached read at the input price, a cache write
+ * at twice the input price (the runner charges that for providers that bill cache writes, otherwise
+ * the input price, so twice the input price bounds both).
+ */
+function highestLevelPrices(level: PriceLevel): { input: number; output: number } | undefined {
+  const input = level.inputMicrosPerMillionTokens;
+  const output = level.outputMicrosPerMillionTokens;
+  if (typeof input !== 'number' || typeof output !== 'number') return undefined;
+  const cacheRead = typeof level.cacheReadMicrosPerMillionTokens === 'number' ? level.cacheReadMicrosPerMillionTokens : input;
+  const cacheWrite = typeof level.cacheWriteMicrosPerMillionTokens === 'number' ? level.cacheWriteMicrosPerMillionTokens : input * 2;
+  return { input: Math.max(input, cacheRead, cacheWrite), output };
+}
+
+/**
+ * An upper bound on the model cost of the caps: every input token at the highest input-side price
+ * and every output token at the highest output price, across the base prices and every prompt-size
+ * tier. When a list price is missing there is no estimate and the ceiling is the cost cap. The
+ * gateway stops the run at `maxCostMicros` whatever the tokens would cost, so the ceiling is never
+ * above that cap.
  */
 export function costCeiling(body: Pick<RunAgentBody, 'maxInputTokens' | 'maxOutputTokens' | 'maxCostMicros'>, profile: ModelProfile): { ceilingMicros: number; tokenEstimateMicros: number | undefined } {
   const pricing = profile.activeRevision?.pricing;
-  const input = pricing?.inputMicrosPerMillionTokens;
-  const output = pricing?.outputMicrosPerMillionTokens;
-  const tokenEstimateMicros = typeof input === 'number' && typeof output === 'number'
-    ? Math.ceil((body.maxInputTokens * input + body.maxOutputTokens * output) / 1_000_000)
-    : undefined;
+  const levels = pricing ? [pricing, ...(pricing.tiers ?? [])].map(highestLevelPrices) : [undefined];
+  let tokenEstimateMicros: number | undefined;
+  if (levels.every((level) => level !== undefined)) {
+    const input = Math.max(...levels.map((level) => level.input));
+    const output = Math.max(...levels.map((level) => level.output));
+    tokenEstimateMicros = Math.ceil((body.maxInputTokens * input + body.maxOutputTokens * output) / 1_000_000);
+  }
   return { ceilingMicros: tokenEstimateMicros === undefined ? body.maxCostMicros : Math.min(body.maxCostMicros, tokenEstimateMicros), tokenEstimateMicros };
 }
