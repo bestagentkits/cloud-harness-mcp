@@ -104,6 +104,16 @@ async function placeEntryExclusively(source, target) {
   }
 }
 
+// True when two paths that differ only by letter case name the same directory entry: the
+// same inode, and either a directory (which has no hard links) or a file with a single name.
+// Two hard links whose names differ only by case stay separate entries.
+async function isSameEntryByCase(source, destination, destinationMetadata) {
+  if (source.toLowerCase() !== destination.toLowerCase()) return false;
+  const sourceMetadata = await lstat(source);
+  if (sourceMetadata.dev !== destinationMetadata.dev || sourceMetadata.ino !== destinationMetadata.ino) return false;
+  return sourceMetadata.isDirectory() || sourceMetadata.nlink === 1;
+}
+
 const MOVE_REFUSED = ['EEXIST', 'ENOTEMPTY', 'ENOTDIR', 'EISDIR'];
 
 // Undoes a placement whose source could not be removed, but only while the destination
@@ -1306,6 +1316,13 @@ const handlers = {
     if (source === destination) return ok('Path already at destination', { source: input.source, destination: input.destination });
     try {
       const destinationMetadata = await lstat(destination);
+      // On a case-insensitive file system a case-only rename (Foo -> foo) finds the source
+      // itself at the destination; removing it as an existing destination would delete the
+      // only copy. Paths that differ only by case and name one entry are renamed in place.
+      if (await isSameEntryByCase(source, destination, destinationMetadata)) {
+        await rename(source, destination);
+        return ok('Path moved', { source: input.source, destination: input.destination });
+      }
       if (!input.overwrite) return fail('CONFLICT', 'destination already exists');
       if (destinationMetadata.isDirectory()) return fail('CONFLICT', 'overwrite does not replace directories');
       await rm(destination, { force: false });
