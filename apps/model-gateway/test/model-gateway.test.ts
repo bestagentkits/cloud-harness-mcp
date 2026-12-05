@@ -734,8 +734,7 @@ describe('model gateway security boundary', () => {
     [401, 'invalid_api_key'],
     [429, 'rate_limit_exceeded'],
     [500, 'server_error']
-  ])('passes a provider %i refusal to the agent unchanged and keeps the lease usable for a retry', async (status, code) => {
-    const credential = (await readFile(credentialFile, 'utf8')).trim();
+  ])('passes a provider %i refusal to the agent unchanged, charges its reservation and keeps the lease usable for a retry', async (status, code) => {
     let providerRequests = 0;
     const provider = await fakeProvider((request, response) => {
       providerRequests += 1;
@@ -750,25 +749,72 @@ describe('model gateway security boundary', () => {
         response.end('{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}');
       });
     });
-    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const running = await gateway(profile(provider.upstream), undefined, logger);
+    const recording = recordingHooks();
+    const running = await gateway(pricedProfile(provider.upstream), recording.hooks);
     const grant = activate(running.runtime, issue());
     const refused = await fetch(`${running.baseUrl}/v1/chat/completions`, {
       method: 'POST', headers: headers(grant), body: '{"messages":[],"max_tokens":10}'
     });
     expect(refused.status).toBe(status);
-    const body = await refused.text();
-    expect(JSON.parse(body)).toEqual({ error: { code, message: `provider refused: ${code}` } });
-    expect(body).not.toContain(credential);
-    expect(JSON.stringify([...refused.headers.entries()])).not.toContain(credential);
-    // The agent retries on the same lease, which a provider refusal neither spends nor revokes.
+    expect(await refused.json()).toEqual({ error: { code, message: `provider refused: ${code}` } });
+    // A refusal reports no usage, and the provider may still have billed it, so the lease is
+    // charged the whole reservation rather than nothing.
+    await vi.waitFor(() => expect(recording.reconciled).toHaveLength(1));
+    const reservation = recording.reserved[0]!;
+    expect(recording.reconciled[0]).toMatchObject({
+      inputTokens: reservation.inputTokens, outputTokens: reservation.outputTokens, costMicros: reservation.costMicros
+    });
+    expect(reservation.costMicros).toBeGreaterThan(0);
+    // The refusal does not revoke the lease: the agent retries on it.
     const retried = await fetch(`${running.baseUrl}/v1/chat/completions`, {
       method: 'POST', headers: headers(grant), body: '{"messages":[],"max_tokens":10}'
     });
     expect(retried.status).toBe(200);
     await retried.text();
     expect(providerRequests).toBe(2);
-    expect(JSON.stringify([logger.info.mock.calls, logger.warn.mock.calls, logger.error.mock.calls])).not.toContain(credential);
+  });
+
+  itWithTls('never lets a provider refusal that echoes the provider key reach the agent or the logs', async () => {
+    const providerKey = (await readFile(credentialFile, 'utf8')).trim();
+    let providerRequests = 0;
+    let receivedAuthorization: string | undefined;
+    const provider = await fakeProvider((request, response) => {
+      providerRequests += 1;
+      receivedAuthorization = request.headers.authorization;
+      request.resume();
+      request.on('end', () => {
+        if (providerRequests === 1) {
+          response.writeHead(401, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 'invalid_api_key', message: `Incorrect API key provided: ${request.headers.authorization}` } }));
+          return;
+        }
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end('{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}');
+      });
+    });
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const running = await gateway(profile(provider.upstream), undefined, logger);
+    const grant = activate(running.runtime, issue());
+    const outcome = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[],"max_tokens":10}'
+    }).then(
+      async (response) => ({ status: response.status, headers: [...response.headers.entries()], body: await response.text().catch(() => '') }),
+      (error: unknown) => ({ failed: error instanceof Error ? `${error.message}: ${String(error.cause)}` : String(error) })
+    );
+    // The provider really did receive and echo the key, so the checks below can fail.
+    expect(receivedAuthorization).toBe(`Bearer ${providerKey}`);
+    // The gateway holds back the bytes that could start the key and closes the connection once
+    // the key appears: the agent gets no part of the refusal.
+    expect(outcome).toEqual({ failed: expect.stringContaining('fetch failed') });
+    expect(JSON.stringify(outcome)).not.toContain(providerKey);
+    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalled());
+    expect(JSON.stringify([logger.info.mock.calls, logger.warn.mock.calls, logger.error.mock.calls])).not.toContain(providerKey);
+    const retried = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[],"max_tokens":10}'
+    });
+    expect(retried.status).toBe(200);
+    await retried.text();
+    expect(providerRequests).toBe(2);
   });
 });
 

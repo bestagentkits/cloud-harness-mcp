@@ -124,6 +124,16 @@ describe('dashboard agent spawn route', () => {
     expect(calls).toEqual([]);
   });
 
+  it('refuses a foreign or missing Origin with a valid session and CSRF header before the runner sees it', async () => {
+    const foreign = await spawn(validBody, { origin: 'https://evil.example' });
+    expect(foreign.status).toBe(403);
+    const { origin: _origin, ...withoutOrigin } = await mutationHeaders();
+    void _origin;
+    const missing = await send(path, { method: 'POST', headers: withoutOrigin, body: JSON.stringify(validBody) });
+    expect(missing.status).toBe(403);
+    expect(calls).toEqual([]);
+  });
+
   it('refuses another principal riding the owner session, and a request with no principal', async () => {
     const intruding = await spawn(validBody, { 'x-test-principal': 'intruder' });
     expect(intruding.status).toBe(401);
