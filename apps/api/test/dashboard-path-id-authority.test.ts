@@ -63,6 +63,7 @@ const ROUTES: Array<[string, string, string, string]> = [
   ['POST', `/workspaces/${ws}/sessions`, 'workspaceId', otherWs],
   ['POST', `/agents/${agent}/messages`, 'agentId', id('agent', 'b')],
   ['POST', `/agents/${agent}/cancel`, 'agentId', id('agent', 'b')],
+  ['POST', `/workspaces/${ws}/agents`, 'workspaceId', otherWs],
   ['POST', `/environments/${env}/secrets`, 'environmentId', id('env', 'b')],
   ['POST', `/environments/${env}/secrets/bulk`, 'environmentId', id('env', 'b')],
   ['PUT', `/environments/${env}/secrets/API_TOKEN`, 'environmentId', id('env', 'b')],

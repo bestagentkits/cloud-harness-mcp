@@ -729,6 +729,47 @@ describe('model gateway security boundary', () => {
     });
     expect(replay.status).toBe(401);
   });
+
+  itWithTls.each([
+    [401, 'invalid_api_key'],
+    [429, 'rate_limit_exceeded'],
+    [500, 'server_error']
+  ])('passes a provider %i refusal to the agent unchanged and keeps the lease usable for a retry', async (status, code) => {
+    const credential = (await readFile(credentialFile, 'utf8')).trim();
+    let providerRequests = 0;
+    const provider = await fakeProvider((request, response) => {
+      providerRequests += 1;
+      request.resume();
+      request.on('end', () => {
+        if (providerRequests === 1) {
+          response.writeHead(status, { 'content-type': 'application/json', 'retry-after': '1' });
+          response.end(JSON.stringify({ error: { code, message: `provider refused: ${code}` } }));
+          return;
+        }
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end('{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}');
+      });
+    });
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const running = await gateway(profile(provider.upstream), undefined, logger);
+    const grant = activate(running.runtime, issue());
+    const refused = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[],"max_tokens":10}'
+    });
+    expect(refused.status).toBe(status);
+    const body = await refused.text();
+    expect(JSON.parse(body)).toEqual({ error: { code, message: `provider refused: ${code}` } });
+    expect(body).not.toContain(credential);
+    expect(JSON.stringify([...refused.headers.entries()])).not.toContain(credential);
+    // The agent retries on the same lease, which a provider refusal neither spends nor revokes.
+    const retried = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[],"max_tokens":10}'
+    });
+    expect(retried.status).toBe(200);
+    await retried.text();
+    expect(providerRequests).toBe(2);
+    expect(JSON.stringify([logger.info.mock.calls, logger.warn.mock.calls, logger.error.mock.calls])).not.toContain(credential);
+  });
 });
 
 describe('model gateway usage accounting', () => {

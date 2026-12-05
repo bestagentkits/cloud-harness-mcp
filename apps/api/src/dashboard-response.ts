@@ -266,6 +266,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'agent_list',
   'agent_status',
   'agent_logs',
+  'agent_spawn',
   'agent_message',
   'agent_cancel',
   'tasks_status',
@@ -568,6 +569,7 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
       truncated: data.truncated === true, hasMore: data.hasMore === true, events: agentLogEvents(data.events)
     };
   }
+  if (operation === 'agent_spawn') return pick(data, ['agentId', 'status', 'generation', 'replayed']);
   if (operation === 'agent_message' || operation === 'agent_cancel') {
     return pick(data, ['agentId', 'status', 'state', 'replayed', 'affectedAgentIds']);
   }
@@ -824,6 +826,10 @@ const descriptiveOperations = new Set<string>([
   'model_credential_create', 'model_profile_create', 'model_profile_update', 'model_profile_validate',
   // The runner composes credential-free check refusals (unknown or disabled credential, rate limit).
   'model_connection_verify',
+  // Spawn refusals are runner-composed admission rules (network-enabled workspace, unknown or disabled
+  // profile, operations or budget above the profile, idempotency conflict) with no prompt or credential.
+  // UNAVAILABLE and INTERNAL_ERROR keep static wording below: gateway reconciliation text may carry detail.
+  'agent_spawn',
   // Spend policy refusals say whether the profile or the policy is missing, or that the policy changed
   // or was replaced; they carry no credential.
   'model_spend_policy_set', 'model_spend_policy_delete',
@@ -847,6 +853,10 @@ const packagesDisabled = 'Managed packages are off. Operators enable them with P
 
 /** Gateway operations need gateway wording; the shared table is workspace-oriented. */
 const operationMessages: Partial<Record<DashboardResponseOperation, Record<string, string>>> = {
+  agent_spawn: {
+    UNAVAILABLE: 'The agent runtime or model gateway is temporarily unavailable. Retry with the same request.',
+    INTERNAL_ERROR: 'The agent could not be started.'
+  },
   // GitHub operations talk to GitHub, not to a workspace, so the shared workspace wording
   // ("The workspace service is temporarily unavailable.") misleads the operator. Keep static
   // wording here instead of passing runner text through: the runner's own message can embed

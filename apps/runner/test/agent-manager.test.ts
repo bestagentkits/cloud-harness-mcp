@@ -251,6 +251,40 @@ describe('AgentManager', () => {
     await manager.stop();
   });
 
+  it('refuses a follow-up message once the agent has ended, so a bounded run is never revived by messaging it', async () => {
+    const { manager, record, repository, launcher } = setup();
+    const spawned = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = (spawned.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('RUNNING'));
+    launcher.outputs[0]!.write(`${JSON.stringify({
+      type: 'terminal', state: 'SUCCEEDED', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2, cost: 0 }
+    })}\n`);
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('SUCCEEDED'));
+    await expect(manager.dispatch(record.ownerId, record, 'agent_message', {
+      workspaceId: record.id, agentId, idempotencyKey: 'after-exit', mode: 'followUp', message: 'one more thing'
+    })).rejects.toMatchObject({ code: 'CONFLICT', message: 'agent message admission is closed' });
+    expect(launcher.launches).toHaveLength(1);
+    await manager.stop();
+  });
+
+  it('lets the reaper end an agent past its TTL as TIMED_OUT, revoking its lease and removing its container', async () => {
+    let now = Date.now();
+    const { manager, record, repository, gateway, launcher } = setup('network-none', agentsConfig, () => now);
+    await manager.start();
+    const spawned = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = (spawned.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('RUNNING'));
+    const running = repository.findAgent(record.ownerId, record.id, agentId)!;
+    // The launch's own deadline timer runs on the real clock; only the reaper sees the moved clock.
+    now += 31_000;
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)).toMatchObject({
+      status: 'TIMED_OUT', terminalReason: 'agent TTL expired'
+    }), { timeout: 5_000 });
+    expect(gateway.revoked).toContain(running.gatewayLeaseId);
+    expect(launcher.cleanups.map((cleanup) => cleanup.containerName)).toEqual([running.containerName]);
+    await manager.stop();
+  });
+
   it('rejects network-enabled workspaces before launcher or gateway effects', async () => {
     const { manager, record, launcher, gateway } = setup('dependency-access');
     await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record))).rejects.toMatchObject({ code: 'CONFLICT' });
@@ -1297,6 +1331,91 @@ describe('agent repository guidance bootstrap', () => {
       // OpenAI bills no cache-write premium, so the unknown write costs the input price. A lookup
       // that missed the credential would resolve as custom and report twice that.
       expect(await startRecordCost(launcher)).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 });
+      await manager.stop();
+    });
+  });
+
+  describe('saved profile resolution', () => {
+    function savedProfileSetup() {
+      const directory = mkdtempSync(join(tmpdir(), 'agent-manager-profiles-'));
+      directories.push(directory);
+      const store = new StateStore(join(directory, 'state.db'));
+      openStores.push(store);
+      const ownerId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+      const record = workspace('network-none', ownerId);
+      store.create(record);
+      const modelProfiles = createCachedProfile(store, ownerId);
+      const launcher = new FakeLauncher();
+      const gateway = new FakeGateway();
+      const manager = new AgentManager(agentsConfig, store, {
+        repository: new AgentStateRepository(store.database, agentsConfig.limits),
+        launcher,
+        gateway,
+        toolExecutor: vi.fn(async () => ({ ok: true as const, message: 'read', data: {}, truncated: false })),
+        modelProfiles
+      });
+      openManagers.push(manager);
+      return { store, ownerId, record, modelProfiles, launcher, gateway, manager };
+    }
+
+    async function startRecord(launcher: FakeLauncher): Promise<{ gateway: { profile: string }; model: { id: string; api: string; reasoning: boolean } }> {
+      await vi.waitFor(() => expect(launcher.inputs).toHaveLength(1));
+      let line: string | undefined;
+      await vi.waitFor(() => {
+        const buffered = launcher.inputs[0]!.read() as Buffer | null;
+        line = buffered?.toString('utf8').split('\n').find((candidate) => candidate.includes('"type":"start"'));
+        expect(line).toBeDefined();
+      });
+      return JSON.parse(line!) as { gateway: { profile: string }; model: { id: string; api: string; reasoning: boolean } };
+    }
+
+    it('pins the active revision and hands Pi the responses API mode of that revision', async () => {
+      const { ownerId, record, modelProfiles, launcher, gateway, manager } = savedProfileSetup();
+      const updated = modelProfiles.updateProfile(ownerId, 'cached', { apiMode: 'responses', model: 'openai/gpt-5-mini', expectedGeneration: 1 });
+      const revisionId = updated.activeRevisionId!;
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
+      const start = await startRecord(launcher);
+      expect(start.gateway.profile).toBe(revisionId);
+      expect(start.model).toMatchObject({ id: 'openai/gpt-5-mini', api: 'openai-responses', reasoning: false });
+      await vi.waitFor(() => expect(gateway.issued).toHaveLength(1));
+      expect(gateway.issued[0]!.profileId).toBe(revisionId);
+      await manager.stop();
+    });
+
+    it('hands Pi the chat-completions API mode of a chat-completions revision', async () => {
+      const { record, launcher, manager } = savedProfileSetup();
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
+      expect((await startRecord(launcher)).model.api).toBe('openai-completions');
+      await manager.stop();
+    });
+
+    it('refuses a superseded revision, a disabled profile and another owner\'s profile before any lease or launch', async () => {
+      const { store, ownerId, record, modelProfiles, launcher, gateway, manager } = savedProfileSetup();
+      const superseded = modelProfiles.listProfiles(ownerId)[0]!.activeRevisionId!;
+      const updated = modelProfiles.updateProfile(ownerId, 'cached', { model: 'openai/gpt-5-mini', expectedGeneration: 1 });
+      expect(updated.activeRevisionId).not.toBe(superseded);
+      await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: superseded, idempotencyKey: 'old-revision' })))
+        .rejects.toMatchObject({ code: 'INVALID_INPUT', message: 'unknown agent model profile' });
+
+      const otherOwner = store.resolvePrincipal({ kind: 'owner', ownerId: 'other-owner' });
+      const foreignCredential = modelProfiles.createCredential(otherOwner, { label: 'Other', provider: 'openai', apiKey: 'sk-other-owner-test' });
+      const foreign = modelProfiles.createProfile(otherOwner, {
+        profileId: ModelProfileIdSchema.parse('foreign'), displayName: 'Foreign', credentialId: foreignCredential.id, model: 'openai/gpt-5',
+        apiMode: 'chat-completions', pricing: { inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 1 },
+        limits: { maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 }, maxProxyOperations: ['files_read']
+      });
+      expect(foreign.status).toBe('ACTIVE');
+      for (const profileId of ['foreign', foreign.activeRevisionId!]) {
+        await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId, idempotencyKey: `foreign-${profileId.length}` })))
+          .rejects.toMatchObject({ code: 'INVALID_INPUT', message: 'unknown agent model profile' });
+      }
+
+      modelProfiles.disableProfile(ownerId, 'cached', updated.generation);
+      await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached', idempotencyKey: 'disabled' })))
+        .rejects.toMatchObject({ code: 'INVALID_INPUT', message: 'unknown agent model profile' });
+
+      expect(gateway.issued).toEqual([]);
+      expect(launcher.launches).toEqual([]);
       await manager.stop();
     });
   });
