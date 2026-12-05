@@ -882,6 +882,14 @@
       "openWorld": true
     },
     {
+      "name": "github_repositories_list",
+      "title": "List GitHub repositories you can open",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
       "name": "secrets_list",
       "title": "List available secrets",
       "readOnly": true,

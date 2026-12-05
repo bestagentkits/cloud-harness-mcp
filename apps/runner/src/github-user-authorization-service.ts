@@ -5,7 +5,7 @@ import {
   type GitHubUserAuthorizationView
 } from '@cloud-harness/contracts';
 import { githubUserAuthorizationRequired } from './github-user-lane.js';
-import { GitHubUserTokenRejectedError, type GitHubUserAuthorizer, type GitHubUserTokenExchange } from './github-user-authorizer.js';
+import { GitHubUserTokenRejectedError, type GitHubUserAuthorizer, type GitHubUserRepositoryListing, type GitHubUserTokenExchange } from './github-user-authorizer.js';
 import type {
   GitHubUserAuthorizationLoaded, GitHubUserAuthorizationRecord, GitHubUserAuthorizationStore, GitHubUserTokenPair
 } from './github-user-authorization-store.js';
@@ -16,6 +16,12 @@ const REFRESH_WINDOW_MS = 5 * 60_000;
 const OWNERS_CACHE_TTL_MS = 5 * 60_000;
 /** Re-reads allowed while a concurrent Disconnect, reconnect, or refresh keeps replacing the row. */
 const MAX_READS = 3;
+/**
+ * A renewal is one token-endpoint request (the authorizer's 10-second timeout) and, when a reconnect or Disconnect
+ * wins the race, the revocation of the pair it just received (5 seconds). A caller with an end-to-end deadline
+ * starts one only with this much time left, so neither the rotation nor its cleanup runs past it.
+ */
+const RENEWAL_BUDGET_MS = 15_000;
 
 /** The access token of one stored generation, which is what a later rejection is attributed to. */
 export type GitHubUserAccessToken = { token: string; generation: number; login: string };
@@ -61,6 +67,10 @@ function authorizationChanged(): HarnessError {
 
 function unreadable(): HarnessError {
   return new HarnessError('UNAVAILABLE', 'The stored GitHub user authorization could not be read. Check the secret keyring.', 503, false);
+}
+
+function renewalNeeded(): HarnessError {
+  return new HarnessError('UNAVAILABLE', 'The GitHub user token needs renewal, which only a refresh of the listing performs.', 503, true);
 }
 
 /**
@@ -213,9 +223,10 @@ export class GitHubUserAuthorizationService {
    * A usable access token for a `connected` authorization, renewed first when less than five minutes
    * of its life remain. Throws `GITHUB_USER_AUTHORIZATION_REQUIRED` for a revoked one, including one
    * revoked here because its refresh token expired or GitHub refused it, and a retryable
-   * `UNAVAILABLE` when GitHub cannot be reached.
+   * `UNAVAILABLE` when GitHub cannot be reached. With a `deadline`, every renewal it would start, a repeated
+   * one included, is refused with a retryable `TIMEOUT` when it could not finish in time.
    */
-  async accessToken(principalId: string): Promise<GitHubUserAccessToken> {
+  async accessToken(principalId: string, options: { deadline?: number } = {}): Promise<GitHubUserAccessToken> {
     for (let attempt = 0; attempt < MAX_READS; attempt += 1) {
       const current = this.read(principalId);
       if (!current || current.record.status === 'disconnected') throw authorizationChanged();
@@ -229,6 +240,7 @@ export class GitHubUserAuthorizationService {
       if (record.accessExpiresAt !== null && record.accessExpiresAt - this.now() > this.refreshWindowMs) {
         return { token: tokens.accessToken, generation: record.generation, login: record.login };
       }
+      this.assertRenewalFits(options.deadline);
       const outcome = await this.refresh(principalId, record.generation);
       if (outcome.kind === 'refreshed') return outcome.credential;
       if (outcome.kind === 'revoked') throw githubUserAuthorizationRequired(outcome.reasonCode);
@@ -243,15 +255,68 @@ export class GitHubUserAuthorizationService {
    * refreshes once, and only GitHub refusing that refresh revokes. The caller retries once with the
    * token returned here and treats a second refusal as final.
    */
-  async recoverRejected(principalId: string, rejectedGeneration: number): Promise<GitHubUserAccessToken> {
+  async recoverRejected(principalId: string, rejectedGeneration: number, options: { deadline?: number } = {}): Promise<GitHubUserAccessToken> {
     const current = this.read(principalId);
     if (!current || current.record.status === 'disconnected') throw authorizationChanged();
     if (current.record.status === 'revoked') throw githubUserAuthorizationRequired(current.record.reasonCode);
-    if (current.record.generation !== rejectedGeneration) return await this.accessToken(principalId);
+    if (current.record.generation !== rejectedGeneration) return await this.accessToken(principalId, options);
+    this.assertRenewalFits(options.deadline);
     const outcome = await this.refresh(principalId, rejectedGeneration);
     if (outcome.kind === 'refreshed') return outcome.credential;
     if (outcome.kind === 'revoked') throw githubUserAuthorizationRequired(outcome.reasonCode);
-    return await this.accessToken(principalId);
+    return await this.accessToken(principalId, options);
+  }
+
+  /**
+   * What the principal's connected GitHub user reaches through this App, read with its own token. A 401 is
+   * answered as `recoverRejected` documents, once; a second refusal reads as the authorization changing.
+   * The answer is returned only while the authorization is still the connected generation that read it, so
+   * a Disconnect or a reconnect as another account during the read never yields the former account's
+   * repositories. The token is used here and never returned.
+   *
+   * With `renew: false` nothing about the authorization is written: a token close to expiry, an expired
+   * refresh token, or a 401 is reported as a retryable renewal-needed failure instead of being renewed or
+   * revoked, so a plain read (the dashboard's GET) never changes stored credential state.
+   */
+  async accessibleRepositories(principalId: string, options: { renew?: boolean; deadline?: number } = {}): Promise<GitHubUserRepositoryListing & { login: string; generation: number }> {
+    const renewal = options.deadline === undefined ? {} : { deadline: options.deadline };
+    let credential = options.renew === false ? this.usableTokenWithoutRenewal(principalId) : await this.accessToken(principalId, renewal);
+    for (let attempt = 0; ; attempt += 1) {
+      let listing: GitHubUserRepositoryListing;
+      try {
+        listing = await this.authorizer.userRepositoryListing(credential.token, credential.login, options.deadline === undefined ? {} : { deadline: options.deadline });
+      } catch (error) {
+        if (!(error instanceof GitHubUserTokenRejectedError)) throw error;
+        if (options.renew === false) throw renewalNeeded();
+        if (attempt > 0) throw authorizationChanged();
+        credential = await this.recoverRejected(principalId, credential.generation, renewal);
+        continue;
+      }
+      const stored = this.store.get(principalId);
+      if (stored?.status !== 'connected' || stored.generation !== credential.generation) throw authorizationChanged();
+      return { ...listing, login: credential.login, generation: credential.generation };
+    }
+  }
+
+  /** The stored access token while it is usable as it is; anything that would need a write is renewal-needed. */
+  private usableTokenWithoutRenewal(principalId: string): GitHubUserAccessToken {
+    const current = this.read(principalId);
+    if (!current || current.record.status === 'disconnected') throw authorizationChanged();
+    const { record, tokens } = current;
+    if (record.status === 'revoked' || !tokens) throw githubUserAuthorizationRequired(record.reasonCode);
+    const now = this.now();
+    if ((record.refreshExpiresAt !== null && record.refreshExpiresAt <= now) ||
+      record.accessExpiresAt === null || record.accessExpiresAt - now <= this.refreshWindowMs) {
+      throw renewalNeeded();
+    }
+    return { token: tokens.accessToken, generation: record.generation, login: record.login };
+  }
+
+  /** Refuses, before any request, a renewal that could not finish before the caller's deadline. */
+  private assertRenewalFits(deadline: number | undefined): void {
+    if (deadline !== undefined && deadline - this.now() < RENEWAL_BUDGET_MS) {
+      throw new HarnessError('TIMEOUT', 'Too little time was left to renew the GitHub user token; run the listing again.', 504, true);
+    }
   }
 
   private completionState(principalId: string): { issued: number; voidedThrough: number } {
