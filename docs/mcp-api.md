@@ -387,6 +387,12 @@ Agent calls do not refresh the parent workspace idle TTL.
   requested proxy-tool subset before launch. Its result is an acknowledgement
   with an opaque ID, generation, status, and replay flag—not prompt
   completion.
+  `profileId` names an ACTIVE model profile of the caller by its profile id,
+  which runs the profile's current revision, or by that revision's id
+  (`activeRevisionId` in `model_profile_list`), which pins the run to that
+  revision: once the profile is edited or disabled, a spawn naming a
+  superseded revision is refused with `INVALID_INPUT` (`unknown agent model
+  profile`) instead of running a different revision.
   The proxy-tool enum also lists `exec_run`, `git_status` and `git_diff`, and
   a profile's `maxProxyOperations` may hold up to 13 entries, so an owner can
   build a profile for coding automations. Those three are granted only to an

@@ -1360,10 +1360,13 @@ describe('agent repository guidance bootstrap', () => {
 
     async function startRecord(launcher: FakeLauncher): Promise<{ gateway: { profile: string }; model: { id: string; api: string; reasoning: boolean } }> {
       await vi.waitFor(() => expect(launcher.inputs).toHaveLength(1));
+      // Collect every chunk written to Pi's stdin, so a start record split across chunks or
+      // written after an earlier one is still found.
+      const chunks: Buffer[] = [];
+      launcher.inputs[0]!.on('data', (chunk: Buffer) => { chunks.push(chunk); });
       let line: string | undefined;
       await vi.waitFor(() => {
-        const buffered = launcher.inputs[0]!.read() as Buffer | null;
-        line = buffered?.toString('utf8').split('\n').find((candidate) => candidate.includes('"type":"start"'));
+        line = Buffer.concat(chunks).toString('utf8').split('\n').find((candidate) => candidate.includes('"type":"start"'));
         expect(line).toBeDefined();
       });
       return JSON.parse(line!) as { gateway: { profile: string }; model: { id: string; api: string; reasoning: boolean } };
@@ -1377,6 +1380,19 @@ describe('agent repository guidance bootstrap', () => {
       const start = await startRecord(launcher);
       expect(start.gateway.profile).toBe(revisionId);
       expect(start.model).toMatchObject({ id: 'openai/gpt-5-mini', api: 'openai-responses', reasoning: false });
+      await vi.waitFor(() => expect(gateway.issued).toHaveLength(1));
+      expect(gateway.issued[0]!.profileId).toBe(revisionId);
+      await manager.stop();
+    });
+
+    it('accepts the active revision id as the profile id and pins that revision', async () => {
+      const { ownerId, record, modelProfiles, launcher, gateway, manager } = savedProfileSetup();
+      const updated = modelProfiles.updateProfile(ownerId, 'cached', { model: 'openai/gpt-5-mini', expectedGeneration: 1 });
+      const revisionId = updated.activeRevisionId!;
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: revisionId }));
+      const start = await startRecord(launcher);
+      expect(start.gateway.profile).toBe(revisionId);
+      expect(start.model.id).toBe('openai/gpt-5-mini');
       await vi.waitFor(() => expect(gateway.issued).toHaveLength(1));
       expect(gateway.issued[0]!.profileId).toBe(revisionId);
       await manager.stop();
