@@ -27,6 +27,7 @@ export type ViewElement = {
   addEventListener(type: string, listener: (event: ViewEvent) => void): void;
   replaceChildren(...nodes: unknown[]): void;
   focus?(): void;
+  scrollTop?: number;
 };
 export type ViewDocument = {
   createElement(tag: string): ViewElement;
@@ -52,6 +53,8 @@ export type ViewConfig = {
   limits: {
     listPageSize: number;
     maxListEntries: number;
+    maxStatusEntries: number;
+    maxRepositories: number;
     previewPageBytes: number;
     maxPreviewChars: number;
     diffPageBytes: number;
@@ -89,9 +92,10 @@ export function isSafeTag(tag: string): boolean {
 /**
  * Builds DOM elements from a view node. Text children become text nodes; unknown tags fall back to
  * `span`; unsafe attributes and events are dropped. Elements carrying `data-focus-key` are recorded
- * so a re-render can restore keyboard focus without building a selector from untrusted text.
+ * so a re-render can restore keyboard focus without building a selector from untrusted text, and
+ * elements carrying `data-scroll-key` so it can restore their scroll offset.
  */
-export function mountViewNode(doc: ViewDocument, node: ViewNode | string, focusable?: Map<string, ViewElement>): unknown {
+export function mountViewNode(doc: ViewDocument, node: ViewNode | string, focusable?: Map<string, ViewElement>, scrollable?: Map<string, ViewElement>): unknown {
   if (typeof node === 'string') return doc.createTextNode(node);
   const element = doc.createElement(isSafeTag(node.tag) ? node.tag : 'span');
   for (const name of Object.keys(node.attrs)) {
@@ -104,7 +108,9 @@ export function mountViewNode(doc: ViewDocument, node: ViewNode | string, focusa
   }
   const focusKey = node.attrs['data-focus-key'];
   if (focusable && typeof focusKey === 'string') focusable.set(focusKey, element);
-  for (const child of node.children) element.appendChild(mountViewNode(doc, child, focusable));
+  const scrollKey = node.attrs['data-scroll-key'];
+  if (scrollable && typeof scrollKey === 'string') scrollable.set(scrollKey, element);
+  for (const child of node.children) element.appendChild(mountViewNode(doc, child, focusable, scrollable));
   return element;
 }
 
@@ -190,11 +196,51 @@ export function sortEntries(entries: unknown): ExplorerEntry[] {
   return valid.sort((left, right) => (left.type === 'directory' ? 0 : 1) - (right.type === 'directory' ? 0 : 1) || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 }
 
+/**
+ * Reads one path of a `git status --short` line starting at `start`. Git C-quotes a path that holds
+ * a quote, backslash, control character, or (with the default `core.quotePath`) a non-ASCII byte:
+ * the quotes are removed, escapes decoded, and octal byte escapes decoded as UTF-8.
+ */
+export function readGitPath(line: string, start: number): { path: string; end: number } {
+  if (line[start] !== '"') return { path: line.slice(start), end: line.length };
+  const simple: Record<string, string> = { a: '\u0007', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r', '"': '"', '\\': '\\' };
+  let encoded = '';
+  let index = start + 1;
+  while (index < line.length && line[index] !== '"') {
+    // Whole code points, so a raw non-ASCII path (core.quotePath off) never splits a surrogate pair.
+    const char = String.fromCodePoint(line.codePointAt(index) ?? 0);
+    if (char === '\\' && index + 1 < line.length) {
+      const next = line[index + 1] ?? '';
+      const octal = /^[0-7]{3}$/.test(line.slice(index + 1, index + 4)) ? line.slice(index + 1, index + 4) : '';
+      if (octal) {
+        encoded += `%${parseInt(octal, 8).toString(16).padStart(2, '0')}`;
+        index += 4;
+        continue;
+      }
+      encoded += encodeURIComponent(simple[next] ?? next);
+      index += 2;
+      continue;
+    }
+    // A lone surrogate cannot be encoded; it becomes the replacement character.
+    encoded += char.length === 1 && /[\uD800-\uDFFF]/.test(char) ? '%EF%BF%BD' : encodeURIComponent(char);
+    index += char.length;
+  }
+  let path: string;
+  try {
+    path = decodeURIComponent(encoded);
+  } catch {
+    path = line.slice(start + 1, index);
+  }
+  return { path, end: Math.min(line.length, index + 1) };
+}
+
+export type GitStatusEntry = { code: string; path: string; untracked: boolean };
+
 /** Parses `git status --short --branch` output into a branch line and bounded change entries. */
-export function parseGitStatus(output: unknown, maxEntries: number): { branch: string; entries: Array<{ code: string; path: string }>; omitted: number } {
+export function parseGitStatus(output: unknown, maxEntries: number): { branch: string; entries: GitStatusEntry[]; omitted: number } {
   const lines = typeof output === 'string' ? output.split('\n') : [];
   let branch = '';
-  const entries: Array<{ code: string; path: string }> = [];
+  const entries: GitStatusEntry[] = [];
   let omitted = 0;
   for (const line of lines) {
     if (!line) continue;
@@ -207,10 +253,19 @@ export function parseGitStatus(output: unknown, maxEntries: number): { branch: s
       omitted += 1;
       continue;
     }
-    // A rename reads `old -> new`; the diff is requested for the new path.
-    const path = line.slice(3);
-    const arrow = path.indexOf(' -> ');
-    entries.push({ code: line.slice(0, 2), path: arrow >= 0 ? path.slice(arrow + 4) : path });
+    const code = line.slice(0, 2);
+    // A rename or copy reads `old -> new`; the diff is requested for the new path.
+    const renamed = /[RC]/.test(code);
+    let path: string;
+    if (line[3] === '"') {
+      const first = readGitPath(line, 3);
+      path = renamed && line.slice(first.end, first.end + 4) === ' -> ' ? readGitPath(line, first.end + 4).path : first.path;
+    } else {
+      const rest = line.slice(3);
+      const arrow = renamed ? rest.indexOf(' -> ') : -1;
+      path = arrow >= 0 ? readGitPath(rest, arrow + 4).path : rest;
+    }
+    if (path) entries.push({ code, path, untracked: code === '??' });
   }
   return { branch, entries, omitted };
 }
@@ -262,6 +317,29 @@ export function readTasks(value: unknown, maxChars: number): ExplorerTask[] {
   return tasks;
 }
 
+export type ExplorerRepository = { id: string; alias: string; primary: boolean; access: string; ref: string };
+
+/** Valid repository entries of a multi-repository workspace, as workspace_status lists them. */
+export function readRepositories(value: unknown, maxEntries: number): ExplorerRepository[] {
+  if (!Array.isArray(value)) return [];
+  const repositories: ExplorerRepository[] = [];
+  for (const item of value) {
+    if (repositories.length >= maxEntries) break;
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Rec;
+    if (typeof entry.repositoryId !== 'string' || !/^repo_[A-Za-z0-9_-]{20,80}$/.test(entry.repositoryId)) continue;
+    if (typeof entry.alias !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(entry.alias)) continue;
+    repositories.push({
+      id: entry.repositoryId,
+      alias: entry.alias,
+      primary: entry.primary === true,
+      access: boundedText(entry.access, 32),
+      ref: boundedText(entry.ref, 256)
+    });
+  }
+  return repositories;
+}
+
 export function statusTone(status: string): string {
   switch (status) {
     case 'completed':
@@ -282,6 +360,11 @@ export type ExplorerState = {
   view: string;
   workspaceId: string;
   workspace: { status: string; ref: string; repositoryUrl: string; expiresAt: string; warnings: string[] };
+  /** Repositories of a multi-repository workspace; empty for a single-repository one. */
+  repositories: ExplorerRepository[];
+  /** Repository selector the Files and Git reads pass as `repositoryId`; empty means none. */
+  repositoryId: string;
+  statusRefresh: { loading: boolean; error: ViewFailure | null };
   files: { path: string; entries: ExplorerEntry[]; cursor: string | undefined; loading: boolean; error: ViewFailure | null; loaded: boolean };
   preview: { path: string; text: string; totalBytes: number; binary: boolean; cursor: string | undefined; capped: boolean; loading: boolean; error: ViewFailure | null } | null;
   git: { staged: boolean; path: string; status: string; diff: string; diffBytes: number; cursor: string | undefined; capped: boolean; loading: boolean; error: ViewFailure | null; loaded: boolean };
@@ -296,6 +379,9 @@ export function initialExplorerState(view: string): ExplorerState {
     view,
     workspaceId: '',
     workspace: { status: '', ref: '', repositoryUrl: '', expiresAt: '', warnings: [] },
+    repositories: [],
+    repositoryId: '',
+    statusRefresh: { loading: false, error: null },
     files: { path: '.', entries: [], cursor: undefined, loading: false, error: null, loaded: false },
     preview: null,
     git: { staged: false, path: '', status: '', diff: '', diffBytes: 0, cursor: undefined, capped: false, loading: false, error: null, loaded: false },
@@ -305,7 +391,10 @@ export function initialExplorerState(view: string): ExplorerState {
 }
 
 export type ExplorerActions = {
-  selectView(view: string): void;
+  selectView(view: string, focusTab?: boolean): void;
+  selectRepository(id: string): void;
+  refreshStatus(): void;
+  previewChange(path: string): void;
   openDirectory(path: string): void;
   openFile(path: string): void;
   moreEntries(): void;
@@ -348,39 +437,68 @@ export function renderPhaseNotice(state: ExplorerState): ViewNode | null {
   }
 }
 
-export function renderHeader(state: ExplorerState): ViewNode {
+export function renderRepositories(state: ExplorerState, actions: ExplorerActions): ViewNode | null {
+  if (state.repositories.length < 2) return null;
+  return h('div', { class: 'toolbar', role: 'group', 'aria-label': 'Repository for Files and Git' }, [
+    h('span', { class: 'muted' }, ['Repository']),
+    ...state.repositories.map((repository) => renderButton(repository.primary ? `${repository.alias} (primary)` : repository.alias, () => actions.selectRepository(repository.id), `repository:${repository.id}`, {
+      'aria-pressed': String(state.repositoryId === repository.id || state.repositoryId === repository.alias),
+      title: [repository.ref ? `ref ${repository.ref}` : '', repository.access].filter((part) => part).join(', ')
+    }))
+  ]);
+}
+
+export function renderHeader(state: ExplorerState, actions: ExplorerActions): ViewNode {
   const ws = state.workspace;
+  const refresh = state.statusRefresh;
+  const settled = state.phase !== 'connecting' && state.phase !== 'waiting' && state.phase !== 'no-host';
   return h('header', { class: 'header' }, [
     h('h1', null, ['Workspace explorer']),
     state.workspaceId ? h('p', { class: 'meta' }, [
       h('code', null, [state.workspaceId]),
       ws.status ? h('span', { class: `badge ${statusTone(ws.status)}` }, [ws.status]) : null,
       ws.ref ? h('span', null, [`ref ${ws.ref}`]) : null,
-      ws.expiresAt ? h('span', null, [`lease until ${ws.expiresAt}`]) : null
+      ws.expiresAt ? h('span', null, [`lease until ${ws.expiresAt}`]) : null,
+      settled ? renderButton(refresh.loading ? 'Refreshing…' : 'Refresh status', actions.refreshStatus, 'workspace:refresh') : null
     ]) : null,
     ws.repositoryUrl ? h('p', { class: 'meta' }, [ws.repositoryUrl]) : null,
-    ...ws.warnings.map((warning) => h('p', { class: 'warning', role: 'note' }, [warning]))
+    ...ws.warnings.map((warning) => h('p', { class: 'warning', role: 'note' }, [warning])),
+    renderPanelError(refresh.error),
+    state.phase === 'ready' ? renderRepositories(state, actions) : null
   ]);
 }
 
 export function renderTabs(state: ExplorerState, views: readonly string[], actions: ExplorerActions): ViewNode {
   const labels: Record<string, string> = { files: 'Files', git: 'Git', tasks: 'Tasks' };
   const move = (event: ViewEvent, index: number) => {
-    const offset = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
-    if (!offset) return;
+    let target: number;
+    switch (event.key) {
+      case 'ArrowRight': target = (index + 1) % views.length; break;
+      case 'ArrowLeft': target = (index - 1 + views.length) % views.length; break;
+      case 'Home': target = 0; break;
+      case 'End': target = views.length - 1; break;
+      default: return;
+    }
     event.preventDefault?.();
-    const next = views[(index + offset + views.length) % views.length];
-    if (next) actions.selectView(next);
+    const next = views[target];
+    if (next) actions.selectView(next, true);
   };
   return h('nav', { role: 'tablist', 'aria-label': 'Workspace views' }, views.map((view, index) => h('button', {
     type: 'button',
     role: 'tab',
     id: `tab-${view}`,
     'aria-selected': String(state.view === view),
-    'aria-controls': `panel-${view}`,
+    // Only the selected tab's panel is rendered, so only that tab names the panel it controls.
+    ...(state.view === view ? { 'aria-controls': `panel-${view}` } : {}),
     tabindex: state.view === view ? '0' : '-1',
     'data-focus-key': `tab:${view}`
   }, [labels[view] ?? view], { click: () => actions.selectView(view), keydown: (event) => move(event, index) })));
+}
+
+/** The selected repository's alias, or the selector itself when no listed repository matches it. */
+export function repositoryLabel(state: ExplorerState): string {
+  const match = state.repositories.find((repository) => repository.id === state.repositoryId || repository.alias === state.repositoryId);
+  return match ? match.alias : state.repositoryId;
 }
 
 export function renderFiles(state: ExplorerState, config: ViewConfig, actions: ExplorerActions): ViewNode {
@@ -388,7 +506,7 @@ export function renderFiles(state: ExplorerState, config: ViewConfig, actions: E
   const preview = state.preview;
   return h('section', { class: 'panel', role: 'tabpanel', id: 'panel-files', 'aria-labelledby': 'tab-files' }, [
     h('div', { class: 'toolbar' }, [
-      h('strong', null, [files.path === '.' ? '/' : `/${files.path}`]),
+      h('strong', null, [`${state.repositoryId && state.repositories.length > 1 ? `${repositoryLabel(state)}: ` : ''}${files.path === '.' ? '/' : `/${files.path}`}`]),
       files.path !== '.' ? renderButton('Up', () => actions.openDirectory(parentPath(files.path)), 'files:up') : null,
       renderButton('Refresh', () => actions.openDirectory(files.path), 'files:refresh')
     ]),
@@ -410,7 +528,7 @@ export function renderFiles(state: ExplorerState, config: ViewConfig, actions: E
       renderPanelError(preview.error),
       preview.loading && !preview.text ? h('p', { class: 'muted', role: 'status' }, ['Loading…']) : null,
       preview.binary ? h('p', { class: 'muted' }, [`Binary file (${preview.totalBytes} bytes): preview withheld.`]) : null,
-      !preview.binary && preview.text ? h('pre', { class: 'code', tabindex: '0', 'aria-label': `Contents of ${preview.path}` }, [preview.text]) : null,
+      !preview.binary && preview.text ? h('pre', { class: 'code', tabindex: '0', 'aria-label': `Contents of ${preview.path}`, 'data-scroll-key': `preview:${preview.path}` }, [preview.text]) : null,
       !preview.binary && !preview.loading && !preview.error && !preview.text ? h('p', { class: 'muted' }, ['Empty file.']) : null,
       !preview.binary ? h('p', { class: 'muted' }, [`${preview.text.length} characters shown of ${preview.totalBytes} bytes.`]) : null,
       preview.cursor && !preview.capped && !preview.binary ? renderButton(preview.loading ? 'Loading…' : 'Load more', actions.morePreview, 'preview:more') : null,
@@ -421,7 +539,7 @@ export function renderFiles(state: ExplorerState, config: ViewConfig, actions: E
 
 export function renderGit(state: ExplorerState, config: ViewConfig, actions: ExplorerActions): ViewNode {
   const git = state.git;
-  const status = parseGitStatus(git.status, config.limits.maxListEntries);
+  const status = parseGitStatus(git.status, config.limits.maxStatusEntries);
   const diff = diffLines(git.diff, config.limits.maxDiffLines);
   return h('section', { class: 'panel', role: 'tabpanel', id: 'panel-git', 'aria-labelledby': 'tab-git' }, [
     h('div', { class: 'toolbar' }, [
@@ -431,16 +549,23 @@ export function renderGit(state: ExplorerState, config: ViewConfig, actions: Exp
     ]),
     renderPanelError(git.error),
     git.loading && !git.loaded ? h('p', { class: 'muted', role: 'status' }, ['Loading…']) : null,
+    state.repositoryId && state.repositories.length > 1 ? h('p', { class: 'meta' }, [h('strong', null, ['Repository ']), repositoryLabel(state)]) : null,
     status.branch ? h('p', { class: 'meta' }, [h('strong', null, ['Branch ']), status.branch]) : null,
     git.loaded && status.entries.length === 0 && !git.error ? h('p', { class: 'muted' }, ['Working tree clean.']) : null,
-    status.entries.length > 0 ? h('ul', { class: 'changes', 'aria-label': 'Changed paths' }, status.entries.map((entry) => h('li', null, [
+    status.entries.length > 0 ? h('ul', { class: 'changes', 'aria-label': 'Changed paths' }, status.entries.map((entry) => h('li', null, entry.untracked ? [
+      h('span', { class: 'badge tone-muted' }, ['untracked']),
+      // Git has no diff for an untracked path, so it opens in the file preview instead.
+      renderButton(entry.path, () => actions.previewChange(entry.path), `change:${entry.path}`, { class: 'entry', 'aria-label': `Preview untracked ${entry.path}` })
+    ] : [
       h('code', { class: 'status-code' }, [entry.code]),
       renderButton(entry.path, () => actions.diffPath(entry.path), `change:${entry.path}`, { class: 'entry', 'aria-label': `Show diff for ${entry.path}` })
     ]))) : null,
     status.omitted > 0 ? h('p', { class: 'muted' }, [`${status.omitted} more changed paths not shown.`]) : null,
     h('h2', null, [git.path ? `Diff of ${git.path}` : git.staged ? 'Staged diff' : 'Unstaged diff']),
-    git.loaded && !git.diff && !git.error ? h('p', { class: 'muted' }, [git.staged ? 'No staged changes.' : 'No unstaged changes.']) : null,
-    diff.lines.length > 0 ? h('pre', { class: 'code diff', tabindex: '0', 'aria-label': 'Diff' }, diff.lines.map((line) => h('span', { class: `line ${line.kind}` }, [line.text, '\n']))) : null,
+    git.loaded && !git.diff && !git.error ? h('p', { class: 'muted' }, [
+      git.path ? `No changes for this path in the selected index (${git.staged ? 'staged' : 'unstaged'}).` : git.staged ? 'No staged changes.' : 'No unstaged changes.'
+    ]) : null,
+    diff.lines.length > 0 ? h('pre', { class: 'code diff', tabindex: '0', 'aria-label': 'Diff', 'data-scroll-key': `diff:${state.repositoryId}:${git.staged}:${git.path}` }, diff.lines.map((line) => h('span', { class: `line ${line.kind}` }, [line.text, '\n']))) : null,
     diff.omitted > 0 ? h('p', { class: 'muted' }, [`${diff.omitted} more diff lines not rendered.`]) : null,
     git.diff ? h('p', { class: 'muted' }, [`${git.diffBytes} bytes of diff loaded.`]) : null,
     git.cursor && !git.capped ? renderButton(git.loading ? 'Loading…' : 'Load more diff', actions.moreDiff, 'git:more') : null,
@@ -477,7 +602,7 @@ export function renderTasks(state: ExplorerState, actions: ExplorerActions): Vie
       task.status ? h('span', { class: `badge ${statusTone(task.status)}` }, [task.status]) : null,
       renderPanelError(task.error),
       task.loading && !task.output ? h('p', { class: 'muted', role: 'status' }, ['Loading…']) : null,
-      task.output ? h('pre', { class: 'code', tabindex: '0', 'aria-label': 'Task output' }, [task.output]) : null,
+      task.output ? h('pre', { class: 'code', tabindex: '0', 'aria-label': 'Task output', 'data-scroll-key': `task:${task.id}` }, [task.output]) : null,
       !task.loading && !task.error && !task.output ? h('p', { class: 'muted' }, ['No output yet.']) : null,
       !task.capped ? renderButton(task.truncated ? 'Load more output' : 'Fetch new output', actions.moreTaskOutput, 'task:more') : null,
       task.capped ? h('p', { class: 'muted' }, ['Output limit reached. Ask the agent to page tasks_status.']) : null
@@ -488,7 +613,7 @@ export function renderTasks(state: ExplorerState, actions: ExplorerActions): Vie
 export function renderExplorer(state: ExplorerState, config: ViewConfig, actions: ExplorerActions): ViewNode {
   const notice = renderPhaseNotice(state);
   const panel = state.view === 'git' ? renderGit(state, config, actions) : state.view === 'tasks' ? renderTasks(state, actions) : renderFiles(state, config, actions);
-  return h('main', { class: 'explorer' }, [renderHeader(state), notice ?? renderTabs(state, config.views, actions), notice ? null : panel]);
+  return h('main', { class: 'explorer' }, [renderHeader(state, actions), notice ?? renderTabs(state, config.views, actions), notice ? null : panel]);
 }
 
 /** Starts the view: the host bridge, the state machine, and rendering. */
@@ -501,8 +626,13 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
   const state = initialExplorerState(config.views[0] ?? 'files');
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: number }>();
   const generation = { files: 0, preview: 0, git: 0, tasks: 0, task: 0 };
+  // Reads that act on one checkout in a multi-repository workspace (ADR 0009); tasks are workspace-wide.
+  const repositoryTools = new Set(['files_list', 'files_read', 'git_status', 'git_diff']);
   let nextId = 1;
   let initialized = false;
+  let lastHeight = -1;
+  let focusOverride: string | null = null;
+  let scrollable = new Map<string, ViewElement>();
 
   const post = (message: unknown) => win.parent.postMessage(message, '*');
   const notify = (method: string, params?: unknown) => post(params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params });
@@ -518,7 +648,8 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
 
   const callTool = async (name: string, args: Record<string, unknown>): Promise<ViewToolResult> => {
     if (!allowed.has(name)) return { ok: false, error: { code: 'FORBIDDEN', message: 'This view does not call that tool.' } };
-    const scoped = state.workspaceId ? { ...args, workspaceId: state.workspaceId } : args;
+    const scoped: Record<string, unknown> = state.workspaceId ? { ...args, workspaceId: state.workspaceId } : { ...args };
+    if (state.repositoryId && repositoryTools.has(name)) scoped.repositoryId = state.repositoryId;
     try {
       return normalizeToolResult(await request('tools/call', { name, arguments: scoped }), limits.maxMessageChars);
     } catch (error) {
@@ -526,13 +657,37 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
     }
   };
 
+  /**
+   * Rebuilds the view, then restores keyboard focus and the scroll offset of each scroll container
+   * that is still shown. The host is told the size only when the document height actually changed.
+   */
   const render = () => {
     const active = doc.activeElement;
-    const focusKey = active && typeof active.getAttribute === 'function' ? active.getAttribute('data-focus-key') : null;
+    const focusKey = focusOverride ?? (active && typeof active.getAttribute === 'function' ? active.getAttribute('data-focus-key') : null);
+    focusOverride = null;
+    const offsets = new Map<string, number>();
+    for (const [key, element] of scrollable) if (typeof element.scrollTop === 'number' && element.scrollTop > 0) offsets.set(key, element.scrollTop);
     const focusable = new Map<string, ViewElement>();
-    root.replaceChildren(mountViewNode(doc, renderExplorer(state, config, actions), focusable));
+    scrollable = new Map<string, ViewElement>();
+    root.replaceChildren(mountViewNode(doc, renderExplorer(state, config, actions), focusable, scrollable));
+    for (const [key, offset] of offsets) {
+      const element = scrollable.get(key);
+      if (element) element.scrollTop = offset;
+    }
     if (focusKey) focusable.get(focusKey)?.focus?.();
-    if (initialized) notify('ui/notifications/size-changed', { height: doc.documentElement.scrollHeight ?? 0 });
+    if (!initialized) return;
+    const height = doc.documentElement.scrollHeight ?? 0;
+    if (height === lastHeight) return;
+    lastHeight = height;
+    notify('ui/notifications/size-changed', { height });
+  };
+
+  const bumpGenerations = () => {
+    generation.files += 1;
+    generation.preview += 1;
+    generation.git += 1;
+    generation.tasks += 1;
+    generation.task += 1;
   };
 
   /** Returns true when the failure ended the whole session (expired or revoked), which the view then shows. */
@@ -701,12 +856,81 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
     if (view === 'tasks' && !state.tasks.loaded && !state.tasks.loading) void loadTasks(false);
   };
 
+  /** Header fields and the repository list from a workspace record (render result or workspace_status). */
+  const applyWorkspaceRecord = (workspace: Rec) => {
+    state.workspace = {
+      status: boundedText(workspace.status, 32),
+      ref: boundedText(workspace.ref, 256),
+      repositoryUrl: boundedText(workspace.repositoryUrl, 512),
+      expiresAt: boundedText(workspace.expiresAt, 64),
+      warnings: Array.isArray(workspace.leaseWarnings) ? (workspace.leaseWarnings as unknown[]).slice(0, 5).map((warning) => boundedText(warning, limits.maxMessageChars)) : []
+    };
+    state.repositories = readRepositories(workspace.repositories, limits.maxRepositories);
+  };
+
+  const refreshStatus = async () => {
+    if (!state.workspaceId) return;
+    const workspaceId = state.workspaceId;
+    state.statusRefresh = { loading: true, error: null };
+    render();
+    const result = await callTool('workspace_status', {});
+    if (state.workspaceId !== workspaceId) return;
+    if (!result.ok) {
+      state.statusRefresh = { loading: false, error: null };
+      if (classifyFailure(result.error.code) === 'missing') {
+        state.phase = 'missing';
+        state.failure = result.error;
+      } else if (!failedGlobally(result.error)) {
+        state.statusRefresh = { loading: false, error: result.error };
+      }
+      render();
+      return;
+    }
+    const record = (result.data && typeof result.data === 'object' ? result.data : {}) as Rec;
+    const wasReady = state.phase === 'ready';
+    applyWorkspaceRecord(record);
+    state.statusRefresh = { loading: false, error: null };
+    state.phase = workspacePhase(record.status);
+    state.failure = null;
+    if (state.phase === 'ready' && !state.repositoryId && state.repositories.length > 1) {
+      state.repositoryId = (state.repositories.find((repository) => repository.primary) ?? state.repositories[0])?.id ?? '';
+    }
+    render();
+    // A workspace that became active again (for example after workspace_recover) reloads its open tab.
+    if (!wasReady) loadView(state.view);
+  };
+
   const actions: ExplorerActions = {
-    selectView: (view) => {
+    selectView: (view, focusTab) => {
       if (!config.views.includes(view)) return;
       state.view = view;
+      if (focusTab) focusOverride = `tab:${view}`;
       render();
       loadView(view);
+    },
+    selectRepository: (id) => {
+      if (id === state.repositoryId || !state.repositories.some((repository) => repository.id === id)) return;
+      generation.files += 1;
+      generation.preview += 1;
+      generation.git += 1;
+      const fresh = initialExplorerState(state.view);
+      state.repositoryId = id;
+      state.files = fresh.files;
+      state.preview = null;
+      state.git = { ...fresh.git, staged: state.git.staged };
+      render();
+      loadView(state.view);
+    },
+    refreshStatus: () => void refreshStatus(),
+    previewChange: (path) => {
+      state.view = 'files';
+      // An untracked directory is listed with a trailing slash; it opens as a directory.
+      if (path.endsWith('/')) {
+        void loadEntries(path.replace(/\/+$/, '') || '.', false);
+        return;
+      }
+      if (!state.files.loaded && !state.files.loading) void loadEntries(parentPath(path), false);
+      void loadPreview(path, false);
     },
     openDirectory: (path) => void loadEntries(path, false),
     openFile: (path) => void loadPreview(path, false),
@@ -751,15 +975,22 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
       render();
       return;
     }
+    const view = typeof data.view === 'string' && config.views.includes(data.view) ? data.view : state.view;
+    const selector = typeof data.repositoryId === 'string' && /^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$/.test(data.repositoryId) ? data.repositoryId : '';
+    const sameWorkspace = state.workspaceId === data.workspaceId;
+    if (state.workspaceId && (!sameWorkspace || (selector && selector !== state.repositoryId))) {
+      // Another workspace (or repository): nothing loaded for the previous one may be shown or land later.
+      bumpGenerations();
+      Object.assign(state, initialExplorerState(view));
+    }
     state.workspaceId = data.workspaceId;
-    state.workspace = {
-      status: boundedText(workspace.status, 32),
-      ref: boundedText(workspace.ref, 256),
-      repositoryUrl: boundedText(workspace.repositoryUrl, 512),
-      expiresAt: boundedText(workspace.expiresAt, 64),
-      warnings: Array.isArray(workspace.leaseWarnings) ? (workspace.leaseWarnings as unknown[]).slice(0, 5).map((warning) => boundedText(warning, limits.maxMessageChars)) : []
-    };
-    if (typeof data.view === 'string' && config.views.includes(data.view)) state.view = data.view;
+    applyWorkspaceRecord(workspace);
+    state.view = view;
+    // The primary repository is the default; a requested repository is kept even when it is not listed,
+    // so the runner's own refusal is what the Files and Git panels show.
+    const primary = state.repositories.find((repository) => repository.primary) ?? state.repositories[0];
+    const kept = sameWorkspace && state.repositories.some((repository) => repository.id === state.repositoryId) ? state.repositoryId : '';
+    state.repositoryId = selector || kept || (state.repositories.length > 1 && primary ? primary.id : '');
     state.phase = workspacePhase(workspace.status);
     state.failure = null;
     render();
@@ -825,7 +1056,8 @@ export function startWorkspaceExplorer(win: ViewWindow, config: ViewConfig): voi
 /** Serialized into the bundle in this order; each may call only the others. */
 export const VIEW_FUNCTIONS: ReadonlyArray<(...args: never[]) => unknown> = [
   h, isSafeAttribute, isSafeTag, mountViewNode, boundedText, normalizeToolResult, classifyFailure, workspacePhase,
-  joinPath, parentPath, sortEntries, parseGitStatus, classifyDiffLine, diffLines, appendBounded, readTasks, statusTone,
-  initialExplorerState, renderNotice, renderPanelError, renderButton, renderPhaseNotice, renderHeader, renderTabs,
-  renderFiles, renderGit, renderTasks, renderExplorer, startWorkspaceExplorer
+  joinPath, parentPath, sortEntries, readGitPath, parseGitStatus, classifyDiffLine, diffLines, appendBounded, readTasks,
+  readRepositories, statusTone, initialExplorerState, renderNotice, renderPanelError, renderButton, renderPhaseNotice,
+  renderRepositories, renderHeader, renderTabs, repositoryLabel, renderFiles, renderGit, renderTasks, renderExplorer,
+  startWorkspaceExplorer
 ];

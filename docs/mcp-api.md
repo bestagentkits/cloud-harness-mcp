@@ -1030,13 +1030,17 @@ Decisions that are easy to misread:
 
 - **One render tool.** `workspace_show_ui` (read-only, idempotent, closed
   world) is the only tool whose `_meta.ui.resourceUri` names the view. It takes
-  an optional `workspaceId` (default: the active workspace) and an initial
-  `view` (`files`, `git`, or `tasks`), and answers through the ordinary
+  an optional `workspaceId`, an optional `repositoryId`, and an initial `view`
+  (`files`, `git`, or `tasks`), and answers through the ordinary
   `workspace_status` operation, so a missing, foreign, closed, or expired
-  workspace is refused exactly as `workspace_status` refuses it. Its result is
-  the authorized `workspaceId`, the view, and a fixed subset of the workspace
-  record (status, ref, credential-free repository URL, network profile, lease
-  times and warnings). The workspace tools in `TOOL_SPECS` and their schemas are
+  workspace is refused exactly as `workspace_status` refuses it. Without a
+  `workspaceId` it shows the endpoint's bound workspace on
+  `/mcp/workspaces/<workspaceId>` and the active workspace on `/mcp`. Its
+  result is the authorized `workspaceId`, the view, the requested
+  `repositoryId` if any, and a fixed subset of the workspace record (status,
+  ref, credential-free repository URL, network profile, lease times and
+  warnings, and for a multi-repository workspace `primaryRepositoryId` and each
+  repository's id, alias, ref, access, primary flag, and path). The workspace tools in `TOOL_SPECS` and their schemas are
   unchanged; the render tool is listed separately (`APP_TOOL_SPECS`) and pinned
   in the catalogue fixture.
 - **Resource.** `ui://cloud-harness/workspace-explorer-v1.html`, MIME type
@@ -1055,20 +1059,40 @@ Decisions that are easy to misread:
   `tasks_graph` (`WORKSPACE_EXPLORER_ALLOWED_TOOLS`) over the MCP Apps
   `postMessage` bridge, and nothing else: no execution, write, delete, Git
   transfer, lifecycle, or gateway call. Each call is an ordinary `tools/call`
-  that the server authorizes against the session principal and, on a
-  workspace-bound endpoint, its binding, so a selection in the view is a hint,
-  never a grant. The allowlist is a property of the shipped view; the server's
-  per-call authorization stays the boundary.
+  that names the rendered workspace explicitly and that the server authorizes
+  against the session principal, exactly like a model's call, so a selection in
+  the view is a hint, never a grant. The endpoint binding of
+  `/mcp/workspaces/<workspaceId>` scopes only the Skills extension; it does not
+  restrict these calls, which can reach any workspace the principal owns, as
+  the model's own calls can. The allowlist is a property of the shipped view;
+  the server's per-call authorization stays the boundary. `workspace_status`
+  backs the view's **Refresh status** action, which rereads the header, the
+  lease state, and the repository list.
+- **Multi-repository workspaces.** The view lists the workspace's repositories
+  and reads one at a time: `files_list`, `files_read`, `git_status`, and
+  `git_diff` carry the selected `repositoryId` (the requested one, otherwise
+  the primary repository), so the Files tab browses that checkout and the Git
+  tab shows its status and diff, as [multi-repository
+  workspaces](#multi-repository-workspaces) require. Task reads are
+  workspace-wide and carry none. The render tool checks only the selector's
+  shape; the runner validates it on every read, so an unknown repository shows
+  the runner's `INVALID_INPUT` refusal in the panel. A single-repository
+  workspace sends no selector unless one was requested.
 - **Bounds.** The view requests paged reads and keeps a bounded amount in
   memory (`WORKSPACE_EXPLORER_LIMITS`): directory pages of 200 entries up to
-  2,000, file and diff pages of 64 KiB up to 256 KiB of file preview and 512 KiB
+  2,000, at most 2,000 listed changed paths, file and diff pages of 64 KiB up to 256 KiB of file preview and 512 KiB
   of diff text, at most 4,000 rendered diff lines, and 256 KiB of task output.
   A binary file's preview is withheld. Beyond a bound it says so and points to
   the tool that pages further.
 - **Untrusted content.** File contents, names, diffs, task output, and server
   messages are rendered only as text nodes from a fixed element and attribute
   allowlist; the view never assigns markup, evaluates code, or follows links
-  from content. It accepts bridge messages only from its host window.
+  from content. It accepts bridge messages only from its host window. The
+  document also carries its own Content Security Policy under the host's:
+  `default-src 'none'`, the inline script pinned by its SHA-256 hash, inline
+  styles only, and no connect, image, base URI, or form target. Git status
+  paths that Git C-quotes are decoded before display; an untracked path opens
+  in the file preview, since Git has no diff for it.
 - **States.** Connecting, waiting for the tool result, no MCP Apps host,
   expired lease, closed, unavailable, not found, and access denied are explicit
   views. A read that reports `EXPIRED` or a denial mid-session switches the

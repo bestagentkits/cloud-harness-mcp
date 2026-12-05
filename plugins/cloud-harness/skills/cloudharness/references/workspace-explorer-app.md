@@ -10,12 +10,17 @@ do not serve it.
 
 Show the inline workspace explorer for one workspace.
 
-- Optional: `workspaceId` (defaults to the active workspace) and `view`
+- Optional: `workspaceId` (defaults to the endpoint's bound workspace on
+  `/mcp/workspaces/<workspaceId>`, otherwise the active workspace),
+  `repositoryId` (a `repo_` id or alias; the repository the Files and Git tabs
+  open on in a multi-repository workspace, default the primary one), and `view`
   (`files`, `git`, or `tasks`; default `files`).
 - Resolves and authorizes the workspace through `workspace_status`, so a
   missing, foreign, closed, or expired workspace is refused the same way.
-- Returns `data.workspaceId`, `data.view`, and `data.workspace` (status, ref,
-  repository URL, network profile, lease times and warnings). Hosts with MCP
+- Returns `data.workspaceId`, `data.view`, the requested `data.repositoryId`,
+  and `data.workspace` (status, ref, repository URL, network profile, lease
+  times and warnings, and for a multi-repository workspace
+  `primaryRepositoryId` and `repositories`). Hosts with MCP
   Apps render `ui://cloud-harness/workspace-explorer-v1.html` from it; other
   clients just get the summary.
 - Read-only, idempotent, and safe to repeat. It never runs a command or changes
@@ -38,6 +43,13 @@ Show the inline workspace explorer for one workspace.
   `git_diff`, `tasks_list`, `tasks_status`, and `tasks_graph`, through the
   host. Each call is authorized like yours; selections in the view are not
   permission grants.
+- In a multi-repository workspace it reads one repository at a time:
+  `files_list`, `files_read`, `git_status`, and `git_diff` carry the selected
+  `repositoryId`, and the user can switch repositories in the view. The runner
+  validates the selector, so an unknown one shows its `INVALID_INPUT` refusal;
+  pass a listed alias or id instead.
+- On a workspace-bound endpoint the binding scopes only the Skills extension;
+  the view's reads, like yours, are not confined to it.
 - It holds no credentials, loads nothing from the network, and shows
   repository content as plain text only.
 - Reads are paged and bounded; beyond a bound it tells the user to ask for the

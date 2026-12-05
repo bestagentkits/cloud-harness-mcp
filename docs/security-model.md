@@ -1306,16 +1306,22 @@ view the host renders in its own sandboxed frame. It adds no authority:
   cannot reach the API or anything else directly.
 - **Existing authorization only.** Every read is an ordinary `tools/call`
   relayed by the host and authorized like a direct model call: the principal
-  comes from the MCP session, the runner re-checks workspace ownership and
-  lifecycle, and the workspace-bound endpoint keeps its binding. The render tool
-  resolves its workspace through `workspace_status`, so a foreign workspace is
+  comes from the MCP session and the runner re-checks workspace ownership,
+  lifecycle, and any `repositoryId`. The workspace-bound endpoint's binding
+  scopes only the Skills extension: it is the render tool's default workspace,
+  but it does not confine the view's reads, which reach any workspace the
+  principal owns, exactly as the model's own calls do. The render tool resolves
+  its workspace through `workspace_status`, so a foreign workspace is
   indistinguishable from a missing one.
 - **Read-only allowlist.** The view calls only inspection tools; execution,
   writes, deletion, Git transfer, lifecycle changes, and gateway proxying are
   out of its reach. This list constrains the shipped view, not the host, which
   can already call any tool the session may call.
 - **Hostile content.** Repository files, diffs, task output, and messages are
-  rendered as text only, from a fixed element and attribute allowlist.
+  rendered as text only, from a fixed element and attribute allowlist. The
+  document's own Content Security Policy (`default-src 'none'`, the inline
+  script pinned by hash, no connect, image, base URI, or form target) is a
+  second layer under the host's sandbox.
 
 ### Privileged execution and operator approval grants
 

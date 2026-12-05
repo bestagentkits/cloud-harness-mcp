@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ReadResourceResult, Resource } from '@modelcontextprotocol/server';
 import {
   MCP_APP_MIME_TYPE,
@@ -97,22 +98,34 @@ export function workspaceExplorerScript(config: ViewConfig = workspaceExplorerCo
   return script;
 }
 
+/**
+ * The document's own Content Security Policy, a second layer under the host's: only the bundled
+ * script (pinned by its hash) runs, inline styles apply, and nothing is fetched, framed, or posted.
+ */
+export function workspaceExplorerCsp(script: string): string {
+  const hash = createHash('sha256').update(script, 'utf8').digest('base64');
+  return `default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'`;
+}
+
 let cachedHtml: string | undefined;
 
 /** The self-contained HTML document the host renders; built once per process. */
 export function workspaceExplorerHtml(): string {
-  cachedHtml ??= [
+  if (cachedHtml) return cachedHtml;
+  const script = workspaceExplorerScript();
+  cachedHtml = [
     '<!doctype html>',
     '<html lang="en">',
     '<head>',
     '<meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="${workspaceExplorerCsp(script)}">`,
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     '<title>Cloud Harness workspace explorer</title>',
     `<style>${STYLES}</style>`,
     '</head>',
     '<body>',
     '<div id="app"></div>',
-    `<script>${workspaceExplorerScript()}</script>`,
+    `<script>${script}</script>`,
     '</body>',
     '</html>',
     ''

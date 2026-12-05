@@ -1733,13 +1733,14 @@ Render the read-only inline workspace explorer in hosts that support MCP Apps; o
 
 **Show workspace explorer**
 
-Open a read-only inline explorer for one workspace: file tree with bounded previews, Git status and paged diffs, and managed task states with their dependency graph. Hosts that support MCP Apps render it inline; the view reads only through files_list, files_read, git_status, git_diff, tasks_list, tasks_status, tasks_graph, and workspace_status, each authorized like a direct call. Other clients get the workspace summary as text and structured content. It never runs commands or changes the workspace.
+Open a read-only inline explorer for one workspace: file tree with bounded previews, Git status and paged diffs, and managed task states with their dependency graph. Hosts that support MCP Apps render it inline; the view reads only through files_list, files_read, git_status, git_diff, tasks_list, tasks_status, tasks_graph, and workspace_status, each authorized like a direct call. In a multi-repository workspace the Files and Git tabs read one repository at a time (repositoryId, default the primary one) and the view offers the others. Other clients get the workspace summary as text and structured content. It never runs commands or changes the workspace.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
 | Parameter | Type | Required | Constraints & Notes |
 |---|---|---|---|
-| `workspaceId` | `string` | No | Workspace to show; defaults to the active workspace. (pattern: `^ws_[A-Za-z0-9_-]{20,80}$`) |
+| `workspaceId` | `string` | No | Workspace to show; defaults to the endpoint's bound workspace on a workspace-bound endpoint, otherwise the active workspace. (pattern: `^ws_[A-Za-z0-9_-]{20,80}$`) |
+| `repositoryId` | `string` | No | Repository the Files and Git tabs open on in a multi-repository workspace, by repo_ id or alias; defaults to the primary repository. The runner validates it on each read. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
 | `view` | `"files"` \| `"git"` \| `"tasks"` | No | Initial tab: files, git, or tasks. (default: `"files"`) |
 
 ## Additional Tools

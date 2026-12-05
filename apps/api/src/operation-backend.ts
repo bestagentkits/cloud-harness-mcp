@@ -1,4 +1,4 @@
-import type { RunnerOperation, RunnerResponse } from '@cloud-harness/contracts';
+import type { RunnerOperation, RunnerResponse, WorkspaceId } from '@cloud-harness/contracts';
 import type { EventsBackend } from './events/events-extension.js';
 import type { AutomationsBackend } from './automations/automation-tools.js';
 
@@ -29,6 +29,11 @@ export interface OperationBackend {
    * backends without it (the local stdio backend) list neither.
    */
   readonly apps?: boolean | undefined;
+  /**
+   * The workspace named by a workspace-bound endpoint's URL path. It binds the Skills extension and is
+   * the render tool's default workspace; it does not constrain other tool calls.
+   */
+  readonly boundWorkspaceId?: WorkspaceId | undefined;
   getInstructions?(): string;
   close?(): Promise<void>;
 }

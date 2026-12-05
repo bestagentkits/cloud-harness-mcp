@@ -44,11 +44,14 @@ describe('MCP Apps contract', () => {
     }
   });
 
-  it('accepts an optional workspace and a known view only', () => {
+  it('accepts an optional workspace, an optional repository selector, and a known view only', () => {
     expect(WorkspaceShowUiInputSchema.parse({})).toEqual({ view: 'files' });
     expect(WorkspaceShowUiInputSchema.parse({ workspaceId: `ws_${'a'.repeat(24)}`, view: 'git' })).toEqual({ workspaceId: `ws_${'a'.repeat(24)}`, view: 'git' });
     expect(WorkspaceShowUiInputSchema.safeParse({ view: 'terminal' }).success).toBe(false);
     expect(WorkspaceShowUiInputSchema.safeParse({ workspaceId: 'not-a-workspace' }).success).toBe(false);
     expect(WorkspaceShowUiInputSchema.safeParse({ command: 'id' }).success).toBe(false);
+    expect(WorkspaceShowUiInputSchema.parse({ repositoryId: 'web' })).toEqual({ repositoryId: 'web', view: 'files' });
+    expect(WorkspaceShowUiInputSchema.parse({ repositoryId: `repo_${'a'.repeat(24)}` }).repositoryId).toBe(`repo_${'a'.repeat(24)}`);
+    expect(WorkspaceShowUiInputSchema.safeParse({ repositoryId: 'Bad_Alias' }).success).toBe(false);
   });
 });

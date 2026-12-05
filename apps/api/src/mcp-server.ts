@@ -80,6 +80,10 @@ export class RunnerOperationBackend implements OperationBackend {
   readonly automations?: AutomationsBackend;
   readonly apps = true;
 
+  get boundWorkspaceId(): WorkspaceId | undefined {
+    return this.skillsWorkspaceId;
+  }
+
   async call(operation: RunnerOperation, input: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
     if (!this.principal) return unauthenticated();
     return await this.client.call(operation, input, this.principal, signal);

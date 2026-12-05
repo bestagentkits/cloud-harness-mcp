@@ -35,8 +35,20 @@ and its tool.
 Open a workspace as usual, then ask the assistant to show it, for example
 *"Show me the workspace explorer for my open workspace"* or *"Show the Git
 diff in the explorer"*. The assistant calls the `workspace_show_ui` tool with
-an optional `workspaceId` (default: your active workspace) and starting tab
-(`files`, `git`, or `tasks`); the host then renders the explorer.
+an optional `workspaceId`, an optional `repositoryId`, and a starting tab
+(`files`, `git`, or `tasks`); the host then renders the explorer. Without a
+`workspaceId` it shows the endpoint's workspace on
+`/mcp/workspaces/<workspaceId>` and your active workspace on `/mcp`.
+
+## Multi-repository workspaces
+
+In a workspace that holds several repositories, the explorer shows a
+**Repository** selector above the tabs. The Files and Git tabs read the
+selected repository's checkout; the Tasks tab covers the whole workspace. It
+starts on the primary repository, or on the one the assistant named with
+`repositoryId` (its `repo_` id or alias). If that repository is not part of the
+workspace, the Files and Git tabs show the server's refusal and the selector
+lets you pick a listed one. Single-repository workspaces have no selector.
 
 In ChatGPT, use a connector in Developer mode or a published workspace
 connector, as described in [ChatGPT](/ai-tools/chatgpt). In Claude, use a
@@ -60,7 +72,14 @@ tools: `workspace_status`, `files_list`, `files_read`, `git_status`,
 
 Reads are paged and bounded. When a directory, file, diff, or task output is
 larger than the explorer keeps, it says so; ask the assistant to page further
-with the matching tool. Binary files are not previewed.
+with the matching tool. Binary files are not previewed. In the Git tab an
+untracked file is marked **untracked** and opens in the file preview, because
+Git has no diff for it. **Refresh status** in the header rereads the
+workspace's lease state and repositories.
+
+On the workspace-bound endpoint the binding only selects the default workspace
+and the skills it serves; the explorer's reads, like the assistant's, can reach
+any workspace you own.
 
 File contents, diffs, and task output come from the repository and are shown as
 plain text only, never as markup or links.
@@ -77,7 +96,7 @@ plain text only, never as markup or links.
 
 The explorer follows your system's light or dark theme, or the host's theme
 when the host provides one, and every control is reachable by keyboard (arrow
-keys move between tabs).
+keys, Home, and End move between tabs).
 
 See the [MCP API reference](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/mcp-api.md#mcp-apps-workspace-explorer)
 for the protocol details and the [Tools Reference](/reference/tools) for the
