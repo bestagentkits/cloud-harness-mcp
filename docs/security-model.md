@@ -645,6 +645,19 @@ runner publishes":
   configs, `node_modules`), so an agent that can edit them changes what an
   approved recipe runs; pair recipes with a policy path scope that keeps
   agents out of those files.
+- **A project offers a recipe only while the owner approves it.** Project
+  defaults may list task recipes for preset agents, each pinned to the digest
+  of the owner's approval; the Dashboard save, the spawn admission and every
+  run re-check that pin, so a revoked or re-approved recipe fails closed at
+  admission (`RECIPE_APPROVAL_REQUIRED`) and needs approval at run time. A
+  caller may name only a recipe the project lists for the workspace
+  repository; a run admitted with project recipes runs no other recipe
+  without asking. Project recipes only restrict the owner's approvals and
+  never grant one; a repository the project lists none for keeps the
+  approvals alone. Pins are principal-scoped, so another principal's approval
+  never counts and another principal's project is `NOT_FOUND`. The list
+  lives in the project defaults document, written only through the BFF
+  session with its CSRF header, and its digests are never returned over MCP.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs
   the rule's verify command (argv only, no shell), and only if it passes does

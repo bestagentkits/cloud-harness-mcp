@@ -4,6 +4,7 @@ import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
 import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
+import { MAX_PROJECT_RECIPES, TaskRecipeNameSchema, TaskRecipeRepositorySchema } from './task-recipes.js';
 import { AgentMissionSummarySchema, AgentSupervisionSchema, AgentVerificationSchema, AgentWorktreeSchema } from './agent-missions-api.js';
 
 /**
@@ -139,7 +140,9 @@ export const ProjectCapabilitySummarySchema = z.object({
   repositoryCount: z.number().int().nonnegative(),
   environmentPinned: z.boolean(),
   preset: CapabilityPresetSchema.nullable(),
-  profileId: z.string().nullable()
+  profileId: z.string().nullable(),
+  /** The approved task recipes the project offers its preset agents, by repository and name. */
+  recipes: z.array(z.object({ repository: TaskRecipeRepositorySchema, name: TaskRecipeNameSchema }).strict()).max(MAX_PROJECT_RECIPES).optional()
 }).strict();
 export type ProjectCapabilitySummary = z.infer<typeof ProjectCapabilitySummarySchema>;
 

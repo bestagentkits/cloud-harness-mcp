@@ -31,6 +31,17 @@ export type NewProjectKnowledgeSuggestion = {
   content: string;
 };
 
+/**
+ * The document as stored: an empty recipe list is left out, so a row saved by an owner who never
+ * listed a recipe still parses under a release without the field (rollback). Reads default it to [].
+ */
+function storedDocument(defaults: ProjectDefaults): Partial<ProjectDefaults> {
+  if (defaults.recipes.length > 0) return defaults;
+  const document: Partial<ProjectDefaults> = { ...defaults };
+  delete document.recipes;
+  return document;
+}
+
 const iso = (value: number): string => new Date(value).toISOString();
 
 const suggestionView = (row: SuggestionRow): ProjectKnowledgeSuggestion => ({
@@ -113,7 +124,7 @@ export class ProjectDefaultsStore {
 
   /** Writes defaults under compare-and-set; the caller owns validation, the transaction and the audit. */
   put(principalId: string, projectId: string, expectedGeneration: number, defaults: ProjectDefaults | null, environmentConfirmedAt: number | null, now: number): ProjectDefaultsRecord | undefined {
-    const document = defaults === null ? null : JSON.stringify(defaults);
+    const document = defaults === null ? null : JSON.stringify(storedDocument(defaults));
     if (expectedGeneration === 0) {
       const inserted = this.database.prepare(`INSERT INTO project_defaults
         (principal_id, project_id, generation, document_json, environment_confirmed_at, updated_at)

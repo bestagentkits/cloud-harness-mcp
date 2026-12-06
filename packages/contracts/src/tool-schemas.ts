@@ -1534,7 +1534,7 @@ const schemas = {
     ...workspace,
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     projectId: ProjectIdSchema.optional()
-      .describe('Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile and ship recipe apply when the call omits them; a call may only narrow them. Another principal\'s project returns NOT_FOUND.'),
+      .describe('Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile, ship recipe and task recipes apply when the call omits them; a call may only narrow the preset and task recipes. Another principal\'s project returns NOT_FOUND.'),
     prompt: boundedUtf8Text(131_072),
     idempotencyKey: IdempotencyKeySchema,
     // Omitted means the owner's default model profile; a continuation runs on its predecessor's profile.
@@ -1577,6 +1577,10 @@ const schemas = {
     isolation: AgentIsolationSchema.optional()
       .describe('worktree confines a mission child to its own linked worktree and branch, which agent_verify later merges in a fixed order; shared (the default) works in the parent checkout. A worktree child\'s own children share its worktree.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    recipes: z.array(TaskRecipeNameSchema).max(TaskRecipeNameSchema.options.length)
+      .refine((values) => new Set(values).size === values.length, 'recipes must be unique')
+      .optional()
+      .describe('Project launches only: restricts which owner-approved task recipes of the workspace repository this preset agent may run without asking, to a subset of the recipes the project lists (an empty list admits none). It never approves a recipe: each one still needs the owner approval at the digest the project pinned. Omitted keeps every recipe the project lists for that repository; a repository the project lists none for keeps the owner approvals alone. A recipe the project does not list is FORBIDDEN; one whose owner approval no longer pins the project digest refuses the spawn.'),
     remediate: CodingRemediateActionSchema.optional()
       .describe('Update the pull request an earlier ship run (runId) of this workspace opened, to address its failed checks or requested changes: once the agent finishes, the runner re-runs that run\'s verify command, commits on top of the branch head it recorded and moves the run\'s own agent/ branch from that commit with a compare-and-swap push, never a force push. The branch, commit, verify command and pull request come from the runner\'s record, not from this call. Needs preset ship-pr or full-autonomy and the update_branch class; excludes ship; attempts per pull request are bounded.')
   }).strict(),

@@ -11,6 +11,7 @@ import {
   CapabilityPresetSchema,
   HarnessError,
   presetWithin,
+  ProjectRecipeSchema,
   TaskRecipeRepositorySchema,
   type AgentActionDescriptor,
   type AgentActionDescriptorInput,
@@ -27,6 +28,7 @@ import {
   type CodingShipAction,
   type GateContext,
   type GateDecision,
+  type ProjectRecipe,
   type RunnerResponse,
   type TaskRecipeCandidate
 } from '@cloud-harness/contracts';
@@ -48,6 +50,8 @@ const EDIT_OPERATIONS = new Set<AgentProxyOperation>(['files_write', 'files_writ
 /** Brokered reads: decided as `read` and recorded, but they change nothing. */
 const BROKERED_READS = new Set<AgentProxyOperation>(['git_status', 'git_diff', 'git_log', 'github_read']);
 const BROKERED_ONLY = new Set<AgentProxyOperation>(BROKERED_ONLY_PROXY_OPERATIONS);
+/** The project recipes recorded on an interactive run's admission row. */
+const AdmittedRecipesSchema = ProjectRecipeSchema.pick({ name: true, manifestDigest: true }).array();
 const ACTIVE_STATES = new Set(['STARTING', 'RUNNING']);
 /** Agent statuses during which an interactive run still holds its slot while the agent is editing. */
 const LIVE_AGENT_STATUSES = "('SPAWNING', 'RUNNING', 'CANCELLING')";
@@ -82,6 +86,13 @@ export type CodingBinding = {
   pausedMs: number;
   pinned: { globalRevisionId: string | null; projectRevisionId: string | null } | null;
   usage: CodingUsage | null;
+  /**
+   * The project recipes an interactive run was admitted with, each pinned to the manifest digest the
+   * project listed. Absent when no project recipe applied: the owner's recipe approval alone decides.
+   * Present (possibly empty), only these recipes run without asking, and only while the owner's
+   * approval still pins the same digest.
+   */
+  recipes?: Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>> | undefined;
 };
 
 /** A coding binding that publishes: its verify command and base branch are known. */
@@ -133,6 +144,8 @@ export type InteractiveSpawnRequest = {
   preset: CapabilityPreset;
   /** The caller's explicit publish settings; the runner then verifies, commits, pushes and opens the pull request. */
   ship?: CodingShipAction | undefined;
+  /** The digest-pinned recipes a project launch admits, resolved by the runner from the Project defaults. */
+  recipes?: ProjectRecipe[] | undefined;
   /**
    * The ship run whose pull request this run updates. Everything else about the update (branch, commit
    * to move from, verify command, base branch, pull request) comes from the runner's lease of that run.
@@ -448,6 +461,7 @@ export class CodingActionBroker implements ActionBroker {
       });
       if (verify.decision === 'DENY') forbid('ACTION_DENIED', `the policy gate refused the verify command (${verify.reasonCode})`);
     }
+    const recipes = request.recipes === undefined ? undefined : this.admitProjectRecipes(request.ownerId, repository, request.recipes, forbid);
     const workflowId = `wfl_${createHash('sha256').update(`${request.ownerId}\0${request.agentId}\0${request.agentGeneration}`).digest('hex').slice(0, 32)}`;
     const pinned = { globalRevisionId: decision.policy.globalRevisionId, projectRevisionId: decision.policy.projectRevisionId };
     // A remediation run starts on the leased branch and pull request; its base is recorded (and checked
@@ -458,7 +472,7 @@ export class CodingActionBroker implements ActionBroker {
        branch, pr_number, pr_url, remediates_run_id, remediation_attempt)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 'AGENT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       workflowId, request.ownerId, request.workspaceId, request.workspaceGeneration, request.agentId, request.agentGeneration,
-      projectId, repository, preset, JSON.stringify({ name: 'interactive agent', match: { repository }, ...(ship ? { action: { coding: ship } } : {}) }),
+      projectId, repository, preset, JSON.stringify({ name: 'interactive agent', match: { repository }, ...(ship ? { action: { coding: ship } } : {}), ...(recipes ? { recipes } : {}) }),
       now, JSON.stringify(pinned), now, now, now,
       lease?.row.branch ?? null, lease?.row.pr_number ?? null, lease?.row.pr_url ?? null, lease?.row.root_run_id ?? null,
       lease ? lease.row.attempts + 1 : null
@@ -473,6 +487,27 @@ export class CodingActionBroker implements ActionBroker {
     const binding = this.binding(request.ownerId, workflowId);
     if (!binding) throw new Error('the admitted interactive run could not be read back');
     return binding;
+  }
+
+  /**
+   * Admits a project launch's recipes: each must name the workspace repository, and the owner's approval
+   * must still pin the digest the project lists. A revoked, re-approved or missing approval refuses the
+   * spawn naming the recipe, so a project never offers a recipe the owner no longer approves.
+   */
+  private admitProjectRecipes(
+    ownerId: string, repository: string, recipes: readonly ProjectRecipe[], forbid: (code: string, message: string) => never
+  ): Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>> {
+    const key = repository.toLowerCase();
+    return recipes.map((recipe) => {
+      if (recipe.repository !== key) forbid('RECIPE_NOT_OFFERED', `the ${recipe.name} recipe of ${recipe.repository} is not a recipe of this workspace repository`);
+      if (!this.recipes) forbid('RECIPE_APPROVAL_REQUIRED', 'project recipes are not available on this instance');
+      const pin = this.recipes!.pins.pin(ownerId, key, recipe.name);
+      if (!pin) forbid('RECIPE_APPROVAL_REQUIRED', `the project lists the ${recipe.name} recipe of ${key}, but the owner no longer approves it; approve it under Agent policies and save the project defaults again`);
+      if (pin!.manifestDigest !== recipe.manifestDigest) {
+        forbid('RECIPE_APPROVAL_REQUIRED', `the owner's approval of the ${recipe.name} recipe of ${key} pins another manifest than the project lists; save the project defaults again with the current approval`);
+      }
+      return { name: recipe.name, manifestDigest: recipe.manifestDigest };
+    });
   }
 
   /**
@@ -1048,11 +1083,18 @@ export class CodingActionBroker implements ActionBroker {
     };
   }
 
-  /** Read at every decision, so a revoked or re-approved recipe takes effect on the next action. */
+  /**
+   * Read at every decision, so a revoked or re-approved recipe takes effect on the next action. A run
+   * admitted with project recipes sees a pin only for a recipe it was admitted with, and only while the
+   * owner's approval pins the digest it was admitted under; any other recipe then needs approval.
+   */
   private recipePin(binding: CodingBinding, name: TaskRecipeCandidate['name']): GateContext['recipePin'] {
     const repository = TaskRecipeRepositorySchema.safeParse(binding.repository.toLowerCase());
     if (!this.recipes || !repository.success) return null;
-    return this.recipes.pins.pin(binding.principalId, repository.data, name);
+    const pin = this.recipes.pins.pin(binding.principalId, repository.data, name);
+    if (binding.recipes === undefined) return pin;
+    const admitted = binding.recipes.find((recipe) => recipe.name === name);
+    return admitted && pin && pin.manifestDigest === admitted.manifestDigest ? pin : null;
   }
 
   private trace(binding: CodingBinding, record: CodingActionRecord, requestId: string | undefined, startedAt: number, endedAt: number): void {
@@ -1102,9 +1144,12 @@ export class CodingActionBroker implements ActionBroker {
   private interactiveBindingOf(row: InteractiveRow): CodingBinding | undefined {
     const preset = CapabilityPresetSchema.safeParse(row.preset);
     if (!preset.success) return undefined;
-    const snapshot = JSON.parse(row.rule_snapshot_json) as { action?: { coding?: unknown } };
+    const snapshot = JSON.parse(row.rule_snapshot_json) as { action?: { coding?: unknown }; recipes?: unknown };
     const coding = snapshot.action?.coding === undefined ? null : CodingShipActionSchema.safeParse(snapshot.action.coding);
     if (coding !== null && !coding.success) return undefined;
+    // A recipe list this release cannot read binds nothing, so the run is refused rather than unrestricted.
+    const recipes = snapshot.recipes === undefined ? undefined : AdmittedRecipesSchema.safeParse(snapshot.recipes);
+    if (recipes !== undefined && !recipes.success) return undefined;
     const parsed = JSON.parse(row.policy_revision_json) as { globalRevisionId?: string | null; projectRevisionId?: string | null };
     let usage: CodingUsage | null = null;
     if (row.usage_json) {
@@ -1118,7 +1163,8 @@ export class CodingActionBroker implements ActionBroker {
       coding: coding === null ? null : coding.data, preset: preset.data, state: row.state,
       workspaceId: row.workspace_id, workspaceGeneration: row.workspace_generation, agentId: row.agent_id, agentGeneration: row.agent_generation,
       startedAt: row.coding_started_at, pausedMs: row.paused_ms, usage,
-      pinned: { globalRevisionId: parsed.globalRevisionId ?? null, projectRevisionId: parsed.projectRevisionId ?? null }
+      pinned: { globalRevisionId: parsed.globalRevisionId ?? null, projectRevisionId: parsed.projectRevisionId ?? null },
+      ...(recipes === undefined ? {} : { recipes: recipes.data })
     };
   }
 }
