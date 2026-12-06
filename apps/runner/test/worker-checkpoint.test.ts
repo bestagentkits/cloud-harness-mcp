@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -109,6 +109,70 @@ describe.skipIf(isWindows)('workspace checkpoint', () => {
     expect(data.patchBytes).toBeLessThanOrEqual(4_096);
     expect(data.skippedCount).toBe(3);
   });
+
+  it('skips cloud, cluster and registry credential stores by name or location', async () => {
+    const root = checkout();
+    for (const path of ['kubeconfig', '.kube/config', 'infra/prod.tfstate', 'infra/prod.tfstate.backup', '.terraformrc', '.docker/config.json', 'keys/service-account-prod.json']) {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), `token: ${SECRET}\n`);
+    }
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'config.json'), '{"debug":true}\n');
+    const data = await checkpoint();
+    expect(data.patch).not.toContain(SECRET);
+    expect(data.patch).toContain('+++ b/src/config.json');
+    expect(data.skipped).toEqual(expect.arrayContaining([
+      'kubeconfig', '.kube/config', 'infra/prod.tfstate', 'infra/prod.tfstate.backup', '.terraformrc', '.docker/config.json', 'keys/service-account-prod.json'
+    ].map((path) => ({ path, reason: 'credential-like' }))));
+  });
+
+  it('runs no repository filter driver while it diffs the work tree', async () => {
+    const root = checkout();
+    writeFileSync(join(root, '.gitattributes'), '*.txt filter=probe\n');
+    writeFileSync(join(root, 'notes.txt'), 'one\n');
+    git(root, 'add', '.');
+    git(root, 'commit', '--quiet', '-m', 'filtered');
+    const marker = join(root, '..', `filter-ran-${process.pid}-${Date.now()}`);
+    temporaryDirectories.push(marker);
+    for (const field of ['clean', 'process', 'smudge']) git(root, 'config', `filter.probe.${field}`, `sh -c 'touch ${marker}; cat'`);
+    git(root, 'config', 'filter.probe.required', 'true');
+    writeFileSync(join(root, '.git', 'info', 'attributes'), '*.md filter=probe\n');
+    writeFileSync(join(root, 'notes.txt'), 'two\n');
+    writeFileSync(join(root, 'README.md'), '# changed\n');
+    const data = await checkpoint();
+    expect(existsSync(marker)).toBe(false);
+    expect(data.patch).toContain('+two');
+    expect(data.patch).toContain('+# changed');
+  });
+
+  it('skips a text file that is not UTF-8, whose patch would not apply after the JSON response', async () => {
+    const root = checkout();
+    writeFileSync(join(root, 'latin1.txt'), Buffer.from('caf\xe9 cr\xe8me\n', 'latin1'));
+    writeFileSync(join(root, 'utf8.txt'), 'café crème\n');
+    const data = await checkpoint();
+    expect(data.skipped).toEqual([{ path: 'latin1.txt', reason: 'binary' }]);
+    expect(data.patch).toContain('+café crème');
+  });
+
+  it('counts the budget as the patch adds to the JSON response, escapes included', async () => {
+    const root = checkout();
+    // Control characters take six bytes each once escaped: the raw diff fits the budget, the JSON does not.
+    writeFileSync(join(root, 'control.txt'), '\u0001\u0002\u0003\n'.repeat(500));
+    writeFileSync(join(root, 'plain.txt'), 'plain\n');
+    const data = await checkpoint({ maxTotalBytes: 4_096 });
+    expect(data.skipped).toEqual([{ path: 'control.txt', reason: 'total-limit' }]);
+    expect(data.files).toBe(1);
+    expect(Buffer.byteLength(JSON.stringify(data.patch))).toBeLessThanOrEqual(4_096);
+  });
+
+  it('returns what it captured within its time budget and skips the rest as time-limit', async () => {
+    const root = checkout();
+    for (let index = 0; index < 600; index += 1) writeFileSync(join(root, `file-${String(index).padStart(3, '0')}.txt`), `${index}\n`);
+    const data = await checkpoint({ timeBudgetMs: 1_000 });
+    const timedOut = data.skipped.filter((entry) => entry.reason === 'time-limit');
+    expect(timedOut.length).toBeGreaterThan(0);
+    expect(data.files + data.skippedCount).toBe(600);
+  }, 30_000);
 
   it('works before the first commit', async () => {
     checkout(false);

@@ -113,7 +113,8 @@ Session B (Workspace B)
 
 Near `hardExpiresAt` the harness saves uncommitted work (tracked changes and
 untracked, non-ignored files; never `.git/`, env or credential-like files) as a
-`checkpoint-<workspaceId>-pre-expiry-*.patch` artifact. After expiry, find it
+`checkpoint-<workspaceId>[-<alias>]-pre-expiry-*.patch` artifact (`expiry` when
+notice was short, `drain` on a graceful runner stop). After expiry, find it
 with `artifacts_list`, restore it into a new workspace with
 `artifacts_restore`, and `git apply` it. Push before the deadline anyway: the
 checkpoint skips binary and large files and lists them in its header.

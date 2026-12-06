@@ -14,9 +14,20 @@ export const CHECKPOINT_MAX_PATCH_BYTES = 4_194_304;
 export const CHECKPOINT_MAX_FILE_BYTES = 262_144;
 /** Room kept for the header, which lists at most 200 skipped files with bounded names. */
 export const CHECKPOINT_HEADER_RESERVE_BYTES = 131_072;
+/**
+ * Room kept in the worker response beside the patch: the envelope and the skipped-file listing, which the
+ * worker bounds to 64 KiB of JSON.
+ */
+export const CHECKPOINT_RESPONSE_RESERVE_BYTES = 131_072;
+/** Time the worker spends diffing files; the files it does not reach are skipped as `time-limit`. */
+export const CHECKPOINT_TIME_BUDGET_MS = 45_000;
+/** The share of the shutdown grace a graceful drain spends on checkpoints, so it never delays the stop. */
+export const DRAIN_CHECKPOINT_BUDGET_MS = 5_000;
+/** Drain checkpoints that run at once, so a drain does not start a capture in every executor together. */
+export const DRAIN_CHECKPOINT_CONCURRENCY = 2;
 const MAX_LISTED_PATH_CHARS = 300;
 
-export type CheckpointTrigger = 'pre-expiry' | 'expiry';
+export type CheckpointTrigger = 'pre-expiry' | 'expiry' | 'drain';
 
 export const WorkerCheckpointSchema = z.object({
   patch: z.string(),
@@ -35,9 +46,17 @@ export function emergencyCheckpointDue(hardExpiresAt: number, now: number, reape
   return hardExpiresAt > now && hardExpiresAt - now <= EMERGENCY_CHECKPOINT_LEAD_MS + Math.max(0, reaperIntervalMs);
 }
 
-/** The patch budget that keeps the whole artifact within the per-artifact quota. */
-export function checkpointPatchBudget(maxArtifactBytes: number): number {
-  return Math.max(4_096, Math.min(CHECKPOINT_MAX_PATCH_BYTES, maxArtifactBytes - CHECKPOINT_HEADER_RESERVE_BYTES));
+/**
+ * The patch budget, in JSON bytes, that keeps the whole artifact within the per-artifact quota and the
+ * worker response within the output cap the runner reads it under. A response past that cap is cut and
+ * cannot be parsed, which would lose the whole checkpoint, so the worker skips files beyond it instead.
+ */
+export function checkpointPatchBudget(maxArtifactBytes: number, responseMaxBytes: number): number {
+  return Math.max(4_096, Math.min(
+    CHECKPOINT_MAX_PATCH_BYTES,
+    maxArtifactBytes - CHECKPOINT_HEADER_RESERVE_BYTES,
+    responseMaxBytes - CHECKPOINT_RESPONSE_RESERVE_BYTES
+  ));
 }
 
 const safeNamePart = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 40);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CHECKPOINT_MAX_PATCH_BYTES, EMERGENCY_CHECKPOINT_LEAD_MS, checkpointArtifact, checkpointPatchBudget, emergencyCheckpointDue
+  CHECKPOINT_MAX_PATCH_BYTES, CHECKPOINT_RESPONSE_RESERVE_BYTES, EMERGENCY_CHECKPOINT_LEAD_MS, checkpointArtifact, checkpointPatchBudget,
+  emergencyCheckpointDue
 } from '../src/workspace-checkpoint.js';
 
 describe('emergency checkpoint timing', () => {
@@ -22,8 +23,15 @@ describe('checkpoint artifact', () => {
   const base = { workspaceId: 'ws_aaaaaaaaaaaaaaaaaaaaaaaa', trigger: 'pre-expiry' as const, capturedAt: Date.UTC(2026, 11, 6, 5, 9, 11), hardExpiresAt: Date.UTC(2026, 11, 6, 5, 10, 11) };
 
   it('keeps the patch within the artifact quota and the fixed ceiling', () => {
-    expect(checkpointPatchBudget(268_435_456)).toBe(CHECKPOINT_MAX_PATCH_BYTES);
-    expect(checkpointPatchBudget(1_048_576)).toBeLessThan(1_048_576);
+    expect(checkpointPatchBudget(268_435_456, 67_108_864)).toBe(CHECKPOINT_MAX_PATCH_BYTES);
+    expect(checkpointPatchBudget(1_048_576, 67_108_864)).toBeLessThan(1_048_576);
+  });
+
+  it('keeps the worker response within the output cap it is read under', () => {
+    // The default cap: max(MAX_OUTPUT_BYTES, 256 KiB) * 6 + 8 KiB.
+    const cap = 262_144 * 6 + 8_192;
+    expect(checkpointPatchBudget(16_777_216, cap)).toBe(cap - CHECKPOINT_RESPONSE_RESERVE_BYTES);
+    expect(checkpointPatchBudget(16_777_216, cap)).toBeLessThan(CHECKPOINT_MAX_PATCH_BYTES);
   });
 
   it('names the artifact within the store pattern and records every skipped file', () => {

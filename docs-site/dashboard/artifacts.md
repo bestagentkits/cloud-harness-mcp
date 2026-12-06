@@ -18,13 +18,18 @@ Operators can browse, download and restore retained artifacts directly from the 
 ## Emergency checkpoints
 
 About a minute before a workspace reaches its wall TTL, the harness saves its uncommitted
-work as an artifact named `checkpoint-<workspace>-pre-expiry-<time>.patch` (with `expiry`
-instead when the deadline arrived with less notice, for example after a runner restart). It
-holds the tracked changes and the untracked files Git does not ignore, as a patch you can
-restore into a workspace and apply with `git apply`. Nothing under `.git/` and no
-environment variable is included; credential-like files (such as `.env` or `*.pem`),
-binary files and large files are left out and listed in the patch header. A workspace with
-no changes gets no checkpoint.
+work as an artifact named `checkpoint-<workspace>-pre-expiry-<time>.patch`, with the
+repository alias after the workspace ID in a multi-repository workspace
+(`checkpoint-<workspace>-<alias>-pre-expiry-<time>.patch`, one per checkout). The name says
+`expiry` instead when the deadline arrived with less notice, for example after a runner
+restart, and `drain` for the best-effort capture a graceful runner stop takes of workspaces
+that are still running (the workspace stays open). It holds the tracked changes and the
+untracked files Git does not ignore, as a patch you can restore into a workspace and apply
+with `git apply`. Nothing under `.git/` and no environment variable is included, and no
+repository filter, hook or diff driver runs while it is built. Credential-like files (such
+as `.env`, `*.pem`, kubeconfig or `*.tfstate`), binary and non-UTF-8 files, large files and
+files past the size or time budget are left out and listed in the patch header. A
+workspace with no changes gets no checkpoint.
 
 ## The Artifacts page
 

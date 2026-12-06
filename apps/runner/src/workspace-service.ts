@@ -88,7 +88,8 @@ import {
 import type { GitHubBindingService } from './github-binding-service.js';
 import { ArtifactStoreError, type ArtifactMetadata, type ArtifactStore } from './artifact-store.js';
 import {
-  CHECKPOINT_MAX_FILE_BYTES, WorkerCheckpointSchema, checkpointArtifact, checkpointPatchBudget, emergencyCheckpointDue, type CheckpointTrigger
+  CHECKPOINT_MAX_FILE_BYTES, CHECKPOINT_TIME_BUDGET_MS, DRAIN_CHECKPOINT_BUDGET_MS, DRAIN_CHECKPOINT_CONCURRENCY, WorkerCheckpointSchema,
+  checkpointArtifact, checkpointPatchBudget, emergencyCheckpointDue, type CheckpointTrigger
 } from './workspace-checkpoint.js';
 import { CONTENTS_PERMISSION_MISSING_REASON, type GitHubInstallationRecord, type GitHubInstallationStore } from './github-installation-store.js';
 import type { MetadataStore } from './metadata-store.js';
@@ -1280,7 +1281,8 @@ export class WorkspaceService {
     this.beginShutdown();
     clearInterval(this.reaper);
     await this.settleCheckpoints();
-    await this.agentManager?.stop();
+    // The drain checkpoints run beside the agent stop and are bounded on their own, so they add no wait.
+    await Promise.all([this.drainCheckpoints(), this.agentManager?.stop()]);
     await this.packageService?.shutdown();
   }
   /**
@@ -2711,8 +2713,8 @@ export class WorkspaceService {
    * Starts the workspace's emergency checkpoint unless it already has one. It runs beside the reaper, so
    * a slow capture never delays enforcing another workspace's wall TTL. A pre-expiry capture that fails
    * (the executor may be removed under it at the deadline) frees the slot, so the expiry trigger retries
-   * it from the retained checkout. Only the hard wall TTL triggers it: an idle expiry and an explicit
-   * close keep or discard the checkout as before.
+   * it from the retained checkout. The hard wall TTL triggers it here, and a graceful drain takes its own
+   * bounded pass (`drainCheckpoints`); an idle expiry and an explicit close keep or discard the checkout as before.
    */
   private startCheckpoint(record: WorkspaceRecord, trigger: CheckpointTrigger): void {
     if (!this.artifacts || this.checkpointed.has(record.id)) return;
@@ -2730,6 +2732,42 @@ export class WorkspaceService {
     this.checkpointTasks.add(task);
   }
 
+  /**
+   * A bounded, best-effort checkpoint of every workspace with a running executor when the runner drains
+   * for a graceful stop. The workspace and its checkout outlive the stop, so this only adds a restore point
+   * for uncommitted work (a clean checkout stores nothing). It takes the same safe path and audit events as
+   * the wall-TTL checkpoint with trigger `drain`, runs at most `DRAIN_CHECKPOINT_CONCURRENCY` captures at
+   * once, aborts what is still running after `DRAIN_CHECKPOINT_BUDGET_MS`, and never waits past that, so
+   * the stop stays within the container's shutdown grace.
+   */
+  private async drainCheckpoints(): Promise<void> {
+    if (!this.artifacts) return;
+    const queue = this.store.active().filter((record) => record.status === 'ACTIVE' && record.containerName && !this.checkpointed.has(record.id));
+    if (queue.length === 0) return;
+    const controller = new AbortController();
+    const deadline = Date.now() + DRAIN_CHECKPOINT_BUDGET_MS;
+    const abort = setTimeout(() => controller.abort(), DRAIN_CHECKPOINT_BUDGET_MS);
+    const capture = async () => {
+      for (let next = queue.shift(); next && !controller.signal.aborted; next = queue.shift()) {
+        this.checkpointed.add(next.id);
+        await this.emergencyCheckpoint(next, 'drain', { signal: controller.signal, timeBudgetMs: deadline - Date.now() - 1_000 }).catch(() => false);
+      }
+    };
+    let release: () => void = () => undefined;
+    const ceiling = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, DRAIN_CHECKPOINT_BUDGET_MS + 500);
+      release = () => { clearTimeout(timer); resolve(); };
+    });
+    const captures = Promise.allSettled(Array.from({ length: Math.min(DRAIN_CHECKPOINT_CONCURRENCY, queue.length) }, capture));
+    try {
+      // An aborted Docker call may be slow to return; the stop does not wait for it.
+      await Promise.race([captures, ceiling]);
+    } finally {
+      clearTimeout(abort);
+      release();
+    }
+  }
+
   /** Waits for running checkpoints; shutdown and tests use it so no capture helper outlives its caller. */
   private async settleCheckpoints(): Promise<void> {
     while (this.checkpointTasks.size > 0) await Promise.allSettled([...this.checkpointTasks]);
@@ -2742,18 +2780,24 @@ export class WorkspaceService {
    * the environment is never read, and the patch passes the workspace secret redactor before it is
    * stored. Returns whether every checkout was captured (an empty change set counts as captured).
    */
-  private async emergencyCheckpoint(record: WorkspaceRecord, trigger: CheckpointTrigger): Promise<boolean> {
+  private async emergencyCheckpoint(
+    record: WorkspaceRecord,
+    trigger: CheckpointTrigger,
+    options: { signal?: AbortSignal; timeBudgetMs?: number } = {}
+  ): Promise<boolean> {
     const artifacts = this.requireArtifacts();
     const repositories = this.store.workspaceRepositories(record.id);
     const views = repositories.length === 0 ? [record] : repositories.map((entry) => scopedRecordView(record, entry));
     let complete = true;
     for (const view of views) {
       try {
+        if (options.signal?.aborted) throw new Error('the drain checkpoint budget ran out');
         const response = await this.runRecoveryWorker(view, 'workspace_recover', {
           mode: 'checkpoint',
           maxFileBytes: CHECKPOINT_MAX_FILE_BYTES,
-          maxTotalBytes: checkpointPatchBudget(this.config.maxArtifactBytes)
-        });
+          maxTotalBytes: checkpointPatchBudget(this.config.maxArtifactBytes, this.workerResponseMaxBytes()),
+          timeBudgetMs: Math.max(1_000, Math.min(CHECKPOINT_TIME_BUDGET_MS, options.timeBudgetMs ?? CHECKPOINT_TIME_BUDGET_MS))
+        }, options.signal);
         if (!response.ok) throw new Error(response.error?.message ?? response.message);
         const redactor = this.getRedactor(record.id);
         const parsed = WorkerCheckpointSchema.parse(response.data);
@@ -2977,6 +3021,11 @@ export class WorkspaceService {
     return { snapshot, reused: false };
   }
 
+  /** The stdout cap a worker call is read under; a response past it is cut and fails to parse. */
+  private workerResponseMaxBytes(): number {
+    return Math.min(67_108_864, Math.max(this.config.maxOutputBytes, 262_144) * 6 + 8_192);
+  }
+
   private async runWorker(
     record: WorkspaceRecord,
     /**
@@ -2999,7 +3048,7 @@ export class WorkspaceService {
       : (operation === 'hooks_run' ? COMMAND_MAX_TIMEOUT_MS : 60_000) + 5_000;
     const operationId = (typeof input.operationId === 'string' && input.operationId) || opaqueId('op');
     const pidFile = `/tmp/cloud-harness-operations/${operationId}.pid`;
-    const jsonMaxBytes = Math.min(67_108_864, Math.max(this.config.maxOutputBytes, 262_144) * 6 + 8_192);
+    const jsonMaxBytes = this.workerResponseMaxBytes();
     this.operations.registerGenericOperation({
       id: operationId,
       workspaceId: record.id,
@@ -3075,7 +3124,7 @@ export class WorkspaceService {
     }
     const helperName = `chm-rec-${record.id.slice(3, 15)}-${randomBytes(4).toString('hex')}`;
     const mode = writable ? 'rw' : 'ro';
-    const jsonMaxBytes = Math.min(67_108_864, Math.max(this.config.maxOutputBytes, 262_144) * 6 + 8_192);
+    const jsonMaxBytes = this.workerResponseMaxBytes();
     try {
       const result = await runDocker([
         'run', '-i', '--rm', '--name', helperName,
@@ -7562,6 +7611,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
     }
     this.heartbeatLiveWork(this.store.active());
+    // A workspace that is gone (closed or removed) never needs its checkpoint slot again.
+    for (const id of this.checkpointed) {
+      const status = this.store.byId(id)?.status;
+      if (status !== 'ACTIVE' && status !== 'EXPIRED_RECOVERABLE' && status !== 'REAPING') this.checkpointed.delete(id);
+    }
     for (const record of this.store.active()) {
       if (record.status === 'ACTIVE' && emergencyCheckpointDue(record.hardExpiresAt, now, this.config.reaperIntervalSeconds * 1_000)) {
         this.startCheckpoint(record, 'pre-expiry');

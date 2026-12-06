@@ -158,7 +158,7 @@ regression unless it appears below as unexplained.
 | `apps/runner/test/package-builder.test.ts`: release tree verification and the three apply builds that verify a release | Symlinks, POSIX mode and execute bits, setuid and sticky bits, and FIFOs |
 | `apps/runner/test/tree-digest.test.ts`: nested tree and multi-MiB file | Symlinks and POSIX mode bits |
 | `apps/runner/test/worker-close-check.test.ts`: newline worktree path | Windows file names cannot contain a newline |
-| `apps/runner/test/worker-checkpoint.test.ts`, `apps/runner/test/workspace-emergency-checkpoint.test.ts` (whole files) | Symlink fixtures, `/dev/null` as the empty tree source, and POSIX checkout paths in the helper volume |
+| `apps/runner/test/worker-checkpoint.test.ts`, `apps/runner/test/workspace-emergency-checkpoint.test.ts`, `apps/runner/test/workspace-checkpoint-output-cap.test.ts` (whole files) | Symlink fixtures, `/dev/null` as the empty tree source, POSIX checkout paths in the helper volume, and a fake `docker` program started through its shebang |
 | `apps/runner/test/skill-extension-service.test.ts`: file name that is not UTF-8 | NTFS stores file names as UTF-16, so such a name cannot be created |
 | `apps/runner/test/files-move-worker.test.ts`: placeholder filled before the directory rename, and "keeps the file mode in the copy fallback" | The race guard for a directory move without overwrite (rename onto an exclusive placeholder directory) is POSIX-only; on win32 the worker renames straight onto the free name. The mode test checks POSIX mode bits |
 | `apps/runner/test/files-move-worker.test.ts`: FIFO copy refusal | `mkfifo` and FIFOs are POSIX-only |

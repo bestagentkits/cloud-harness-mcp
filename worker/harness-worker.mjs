@@ -249,7 +249,7 @@ async function command(program, args, { cwd = getWorkspaceRoot(), env = process.
     }, timeoutMs);
     child.on('close', (exitCode, signal) => {
       clearTimeout(timer);
-      resolvePromise({ output: output.toString('utf8'), exitCode: exitCode ?? 1, signal, truncated });
+      resolvePromise({ output: output.toString('utf8'), bytes: output, exitCode: exitCode ?? 1, signal, truncated });
     });
     child.on('error', (error) => {
       clearTimeout(timer);
@@ -268,31 +268,68 @@ async function git(args, options = {}) {
  * The emergency checkpoint keeps only changed, non-ignored files that are neither Git metadata nor
  * named like a credential store. The names below are skipped and listed, never read into the patch.
  */
-const CHECKPOINT_CREDENTIAL_NAME = /^(?:\.env(?:\..*)?|\.envrc|\.netrc|_netrc|\.git-credentials|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.pgpass|\.htpasswd|\.dockercfg|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|asc|gpg))$/i;
+const CHECKPOINT_CREDENTIAL_NAME = /^(?:\.env(?:\..*)?|\.envrc|\.netrc|_netrc|\.git-credentials|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.pgpass|\.htpasswd|\.dockercfg|\.terraformrc|terraform\.rc|kubeconfig(?:\..*)?|.*\.kubeconfig|.*\.tfstate(?:\.backup)?|service-account.*\.json|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|asc|gpg))$/i;
+/** Credential stores known by their directory as well as their name, such as `~/.docker/config.json`. */
+const CHECKPOINT_CREDENTIAL_PATH = /(?:^|\/)(?:\.docker\/config\.json|\.kube\/config)$/i;
 const CHECKPOINT_MAX_FILES = 1_000;
 const CHECKPOINT_MAX_SKIPPED_LISTED = 200;
+/** JSON bytes the listed skipped files may take; the rest are counted but not named. */
+const CHECKPOINT_MAX_SKIPPED_LISTING_BYTES = 65_536;
+const CHECKPOINT_MAX_LISTED_PATH_CHARS = 300;
 
 function checkpointSkipReason(path) {
   const segments = path.split('/');
   if (segments.some((segment) => segment === '.git')) return 'git-metadata';
-  if (CHECKPOINT_CREDENTIAL_NAME.test(segments.at(-1) ?? '')) return 'credential-like';
+  if (CHECKPOINT_CREDENTIAL_NAME.test(segments.at(-1) ?? '') || CHECKPOINT_CREDENTIAL_PATH.test(path)) return 'credential-like';
   return undefined;
 }
 
 const boundedInteger = (value, fallback, min, max) => (Number.isSafeInteger(value) ? Math.min(max, Math.max(min, value)) : fallback);
+/** The size a string adds to the JSON response, escapes included, which is what the runner's output cap counts. */
+const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value));
+
+/**
+ * Configuration that keeps every repository-controlled program out of the checkpoint's Git calls. Hooks,
+ * fsmonitor, external diff and text conversion are off per call; here every configured filter driver gets
+ * empty clean, smudge and process commands and is no longer required, attributes come from the empty tree
+ * and no attributes file, so no clean filter runs when the work tree is diffed. It is passed through the
+ * environment, which takes a key and value apart and so carries any driver name unchanged.
+ */
+async function checkpointGitEnvironment(emptyTree) {
+  const listed = await git(['config', '--null', '--name-only', '--get-regexp', '^filter\\.']);
+  const drivers = new Set();
+  for (const key of listed.exitCode === 0 ? listed.output.split('\0') : []) {
+    const last = key.lastIndexOf('.');
+    if (key.startsWith('filter.') && last > 'filter.'.length) drivers.add(key.slice('filter.'.length, last));
+  }
+  const entries = [['core.attributesFile', '/dev/null']];
+  for (const driver of drivers) {
+    for (const field of ['clean', 'smudge', 'process']) entries.push([`filter.${driver}.${field}`, '']);
+    entries.push([`filter.${driver}.required`, 'false']);
+  }
+  const env = { ...gitEnvironment, GIT_ATTR_SOURCE: emptyTree, GIT_CONFIG_COUNT: String(entries.length) };
+  delete env.GIT_CONFIG_PARAMETERS;
+  entries.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  return env;
+}
 
 /**
  * A unified diff of the tracked changes and the untracked files Git does not ignore, against HEAD (or
  * the empty tree before the first commit), built on a throwaway index so the checkout and its index are
- * never changed. External diff drivers and text conversion are off, so no repository-controlled program
- * runs. Binary files, files over `maxFileBytes`, Git metadata, credential-shaped names and anything past
- * the file or total byte budget are left out and returned in `skipped`.
+ * never changed. No repository-controlled program runs: hooks, fsmonitor, external diff drivers, text
+ * conversion and filter drivers are all off. Binary and non-UTF-8 files, files over `maxFileBytes`, Git
+ * metadata, credential-shaped names and anything past the file count, the JSON byte budget
+ * (`maxTotalBytes`, counted as the patch adds to the response, escapes included) or the time budget are
+ * left out and returned in `skipped`.
  */
 async function workspaceCheckpoint(input) {
   const maxFileBytes = boundedInteger(input.maxFileBytes, 262_144, 1_024, 1_048_576);
   const maxTotalBytes = boundedInteger(input.maxTotalBytes, 4_194_304, 4_096, 16_777_216);
+  const deadline = Date.now() + boundedInteger(input.timeBudgetMs, 45_000, 1_000, 300_000);
   const tempIndex = resolve(tmpdir(), `cloud-harness-checkpoint-index-${process.pid}-${randomBytes(6).toString('hex')}`);
-  const env = { ...gitEnvironment, GIT_INDEX_FILE: tempIndex, GIT_LITERAL_PATHSPECS: '1' };
   const root = getWorkspaceRoot();
   try {
     const inside = await git(['rev-parse', '--is-inside-work-tree']);
@@ -300,10 +337,11 @@ async function workspaceCheckpoint(input) {
     try {
       await writeFile(tempIndex, await readFile(resolve(root, '.git/index')));
     } catch { /* no index yet: the throwaway index starts empty */ }
+    const emptyTree = (await git(['hash-object', '-t', 'tree', '/dev/null'])).output.trim();
+    if (!/^[0-9a-f]{40,64}$/.test(emptyTree)) return fail('INTERNAL_ERROR', 'checkpoint could not name the empty tree');
     const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
-    const base = head.exitCode === 0
-      ? 'HEAD'
-      : (await git(['hash-object', '-t', 'tree', '/dev/null'])).output.trim();
+    const base = head.exitCode === 0 ? 'HEAD' : emptyTree;
+    const env = { ...(await checkpointGitEnvironment(emptyTree)), GIT_INDEX_FILE: tempIndex, GIT_LITERAL_PATHSPECS: '1' };
     const added = await command('git', gitArgs(['add', '--intent-to-add', '--all']), { env, maxBytes: 65_536 });
     if (added.exitCode !== 0) return fail('INTERNAL_ERROR', 'checkpoint could not list untracked files');
     const listing = await command('git', gitArgs(['diff', base, '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv']), { env, maxBytes: 4_194_304, includeStderr: false });
@@ -313,33 +351,49 @@ async function workspaceCheckpoint(input) {
     let unlisted = 0;
     if (listing.truncated) { entries.pop(); unlisted = 1; }
     const skipped = [];
+    let skippedListingBytes = 0;
+    const skip = (path, reason) => {
+      const shown = path.length > CHECKPOINT_MAX_LISTED_PATH_CHARS ? `${path.slice(0, CHECKPOINT_MAX_LISTED_PATH_CHARS)}…` : path;
+      const entry = { path: shown, reason };
+      const bytes = jsonBytes(entry) + 1;
+      if (skipped.length >= CHECKPOINT_MAX_SKIPPED_LISTED || skippedListingBytes + bytes > CHECKPOINT_MAX_SKIPPED_LISTING_BYTES) { unlisted += 1; return; }
+      skipped.push(entry);
+      skippedListingBytes += bytes;
+    };
     const parts = [];
     let totalBytes = 0;
+    let responseBytes = 0;
     let fileCount = 0;
     for (const entry of entries) {
       const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(entry);
       if (!match) continue;
       const path = match[3];
-      if (fileCount >= CHECKPOINT_MAX_FILES) { skipped.push({ path, reason: 'file-limit' }); continue; }
+      if (fileCount >= CHECKPOINT_MAX_FILES) { skip(path, 'file-limit'); continue; }
+      if (Date.now() >= deadline) { skip(path, 'time-limit'); continue; }
       const denied = checkpointSkipReason(path);
-      if (denied) { skipped.push({ path, reason: denied }); continue; }
-      if (match[1] === '-' || match[2] === '-') { skipped.push({ path, reason: 'binary' }); continue; }
+      if (denied) { skip(path, denied); continue; }
+      if (match[1] === '-' || match[2] === '-') { skip(path, 'binary'); continue; }
       const info = await lstat(resolve(root, path)).catch(() => undefined);
-      if (info?.isFile() && info.size > maxFileBytes) { skipped.push({ path, reason: 'oversized' }); continue; }
-      const diff = await command('git', gitArgs(['diff', base, '--no-ext-diff', '--no-textconv', '--no-renames', '--', path]), { env, maxBytes: maxFileBytes * 2 + 4_096, includeStderr: false });
-      if (diff.truncated) { skipped.push({ path, reason: 'oversized' }); continue; }
-      if (diff.exitCode !== 0) { skipped.push({ path, reason: 'unreadable' }); continue; }
-      const bytes = Buffer.byteLength(diff.output);
-      if (totalBytes + bytes > maxTotalBytes) { skipped.push({ path, reason: 'total-limit' }); continue; }
+      if (info?.isFile() && info.size > maxFileBytes) { skip(path, 'oversized'); continue; }
+      const diff = await command('git', gitArgs(['diff', base, '--no-ext-diff', '--no-textconv', '--no-renames', '--', path]), {
+        env, maxBytes: maxFileBytes * 2 + 4_096, includeStderr: false, timeoutMs: Math.max(1_000, deadline - Date.now())
+      });
+      if (diff.truncated) { skip(path, 'oversized'); continue; }
+      if (diff.exitCode !== 0) { skip(path, diff.signal ? 'time-limit' : 'unreadable'); continue; }
+      // A patch that is not valid UTF-8 would not survive the JSON response intact, so it cannot be applied.
+      try { strictUtf8.decode(diff.bytes); } catch { skip(path, 'binary'); continue; }
+      const escaped = jsonBytes(diff.output) - 2;
+      if (responseBytes + escaped > maxTotalBytes) { skip(path, 'total-limit'); continue; }
       parts.push(diff.output);
-      totalBytes += bytes;
+      totalBytes += diff.bytes.length;
+      responseBytes += escaped;
       fileCount += 1;
     }
     return ok('Workspace checkpoint', {
       patch: parts.join(''),
       files: fileCount,
       patchBytes: totalBytes,
-      skipped: skipped.slice(0, CHECKPOINT_MAX_SKIPPED_LISTED),
+      skipped,
       skippedCount: skipped.length + unlisted
     });
   } finally {

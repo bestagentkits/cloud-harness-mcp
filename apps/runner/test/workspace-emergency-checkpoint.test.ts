@@ -10,27 +10,47 @@ import { isWindows } from './platform-support.js';
 /** Docker is mocked, but a capture helper runs the real worker against the helper's mounted checkout. */
 const docker = vi.hoisted(() => ({
   helperRuns: [] as string[][],
+  executorRuns: [] as string[][],
+  /** The checkout each fake executor container runs its worker in. */
+  executorRoots: new Map<string, string>(),
   failNextCapture: false,
-  runDocker: vi.fn(async (args: string[], options?: { stdin?: string }) => {
+  workerTurn: Promise.resolve() as Promise<void>,
+  /** Executor captures that hang until their call is aborted, like a capture on a very slow disk. */
+  hangExecutorCaptures: false,
+  runDocker: vi.fn(async (args: string[], options?: { stdin?: string; signal?: AbortSignal }) => {
     if (args.includes('/usr/bin/du')) return { stdout: '0\t/workspace\n', stderr: '', exitCode: 0, truncated: false };
-    if (args[0] === 'run' && args.includes('/opt/harness/worker-runner.sh')) {
-      docker.helperRuns.push(args);
+    const executor = args[0] === 'exec' && args.includes('/opt/harness/worker-runner.sh');
+    if (executor || (args[0] === 'run' && args.includes('/opt/harness/worker-runner.sh'))) {
+      (executor ? docker.executorRuns : docker.helperRuns).push(args);
+      if (executor && docker.hangExecutorCaptures) {
+        return await new Promise<never>((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error('docker exec aborted')), { once: true });
+        });
+      }
       if (docker.failNextCapture) {
         docker.failNextCapture = false;
         return { stdout: '', stderr: 'executor went away', exitCode: 1, truncated: false };
       }
-      const volume = args[args.indexOf('--volume') + 1]!;
+      const volume = args[args.indexOf('--volume') + 1] ?? '';
+      const root = executor
+        ? [...docker.executorRoots].find(([name]) => args.includes(name))?.[1]
+        : volume.slice(0, volume.indexOf(':/workspace'));
+      if (!root) return { stdout: '', stderr: 'no such container', exitCode: 1, truncated: false };
       const request = JSON.parse(options?.stdin ?? '{}') as { operation: string; input: Record<string, unknown> };
-      const previous = process.env.CH_WORKSPACE_ROOT;
-      process.env.CH_WORKSPACE_ROOT = volume.slice(0, volume.indexOf(':/workspace'));
-      try {
-        const { executeWorkerRequest } = await import('../../../worker/harness-worker.mjs');
-        const result = await executeWorkerRequest(request.operation, request.input);
-        return { stdout: JSON.stringify(result), stderr: '', exitCode: 0, truncated: false };
-      } finally {
-        if (previous === undefined) delete process.env.CH_WORKSPACE_ROOT;
-        else process.env.CH_WORKSPACE_ROOT = previous;
-      }
+      // The worker reads its checkout from the process environment, so concurrent fake containers take turns.
+      const run = docker.workerTurn.then(async () => {
+        const previous = process.env.CH_WORKSPACE_ROOT;
+        process.env.CH_WORKSPACE_ROOT = root;
+        try {
+          const { executeWorkerRequest } = await import('../../../worker/harness-worker.mjs');
+          return await executeWorkerRequest(request.operation, request.input);
+        } finally {
+          if (previous === undefined) delete process.env.CH_WORKSPACE_ROOT;
+          else process.env.CH_WORKSPACE_ROOT = previous;
+        }
+      });
+      docker.workerTurn = run.then(() => undefined, () => undefined);
+      return { stdout: JSON.stringify(await run), stderr: '', exitCode: 0, truncated: false };
     }
     return { stdout: '', stderr: '', exitCode: 0, truncated: false };
   }),
@@ -50,13 +70,17 @@ import { MetadataStore } from '../src/metadata-store.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore, type WorkspaceRecord } from '../src/state-store.js';
 import { WorkspaceService } from '../src/workspace-service.js';
+import { DRAIN_CHECKPOINT_BUDGET_MS } from '../src/workspace-checkpoint.js';
 
 const temporaryDirectories: string[] = [];
 const closers: Array<() => void> = [];
 
 afterEach(() => {
   docker.helperRuns = [];
+  docker.executorRuns = [];
+  docker.executorRoots.clear();
   docker.failNextCapture = false;
+  docker.hangExecutorCaptures = false;
   vi.clearAllMocks();
   for (const close of closers.splice(0)) {
     try { close(); } catch { /* already closed */ }
@@ -107,7 +131,7 @@ function fixture() {
 type Fixture = ReturnType<typeof fixture>;
 
 /** An ACTIVE workspace whose checkout has a change, an untracked file, a credential file and a token in its Git config. */
-function seedWorkspace({ store, ownerId, jobsRoot }: Fixture, suffix: string, hardIn: number, changed = true): WorkspaceRecord {
+function seedWorkspace({ store, ownerId, jobsRoot }: Fixture, suffix: string, hardIn: number, changed = true, containerName: string | null = null): WorkspaceRecord {
   const id = `ws_${suffix.repeat(24).slice(0, 24)}`;
   const repo = join(jobsRoot, id, 'repo');
   mkdirSync(repo, { recursive: true });
@@ -127,11 +151,12 @@ function seedWorkspace({ store, ownerId, jobsRoot }: Fixture, suffix: string, ha
   const record: WorkspaceRecord = {
     id, ownerId, idempotencyKey: `seed-${id}`,
     repositoryUrl: 'https://github.com/example/repo.git', repositoryRef: 'main',
-    containerName: null, workspacePath: join(jobsRoot, id), status: 'ACTIVE', networkProfile: 'network-none',
+    containerName, workspacePath: join(jobsRoot, id), status: 'ACTIVE', networkProfile: 'network-none',
     createdAt: now - 600_000, lastActivityAt: now, expiresAt: Math.min(now + hardIn, now + 300_000), hardExpiresAt: now + hardIn,
     gitAuthorName: null, gitAuthorEmail: null, generation: 1, error: null, idleTtlSeconds: 300
   };
   store.create(record);
+  if (containerName) docker.executorRoots.set(containerName, repo);
   return record;
 }
 
@@ -218,5 +243,49 @@ describe.skipIf(isWindows)('emergency workspace checkpoint', () => {
     expect(failed).toMatchObject({ subjectId: record.id, details: { trigger: 'pre-expiry' } });
     await reap(context.service);
     expect(checkpoints(context, record.id)).toHaveLength(1);
+  });
+  it('takes a bounded drain checkpoint of uncommitted work in running executors on a graceful stop', async () => {
+    const context = fixture();
+    const busy = seedWorkspace(context, 'g', 3_600_000, true, 'chm-exec-busy');
+    const clean = seedWorkspace(context, 'h', 3_600_000, false, 'chm-exec-clean');
+    const stopped = seedWorkspace(context, 'i', 3_600_000, true, null);
+    await context.service.stop();
+    const [artifact, ...rest] = checkpoints(context, busy.id);
+    expect(rest).toEqual([]);
+    expect(artifact!.logicalName).toMatch(/^checkpoint-ws_g+-drain-\d{8}T\d{6}Z\.patch$/);
+    expect(artifact!.text).toContain('+++ b/plan.md');
+    expect(artifact!.text).toContain('# trigger: drain');
+    expect(artifact!.text).not.toContain(SECRET);
+    // A clean checkout stores nothing, and a workspace without a running executor is not started for it.
+    expect(checkpoints(context, clean.id)).toEqual([]);
+    expect(checkpoints(context, stopped.id)).toEqual([]);
+    expect(docker.helperRuns).toEqual([]);
+    expect(docker.executorRuns).toHaveLength(2);
+    const created = context.metadata.listAudit(context.ownerId).filter((entry) => entry.action === 'workspace.checkpoint_created');
+    expect(created).toEqual([expect.objectContaining({ subjectId: busy.id, details: expect.objectContaining({ trigger: 'drain' }) })]);
+    expect(context.store.byId(busy.id)!.status).toBe('ACTIVE');
+  });
+
+  it('never holds the stop past the drain budget, and audits the captures it cut short', async () => {
+    const context = fixture();
+    const slow = seedWorkspace(context, 'j', 3_600_000, true, 'chm-exec-slow');
+    docker.hangExecutorCaptures = true;
+    const started = Date.now();
+    await context.service.stop();
+    expect(Date.now() - started).toBeLessThan(DRAIN_CHECKPOINT_BUDGET_MS + 2_000);
+    expect(checkpoints(context, slow.id)).toEqual([]);
+    const failed = context.metadata.listAudit(context.ownerId).find((entry) => entry.action === 'workspace.checkpoint_failed');
+    expect(failed).toMatchObject({ subjectId: slow.id, details: { trigger: 'drain' } });
+  }, 20_000);
+
+  it('frees the checkpoint slot of a workspace that is gone', async () => {
+    const context = fixture();
+    const record = seedWorkspace(context, 'k', 90_000);
+    await reap(context.service);
+    const slots = (context.service as unknown as { checkpointed: Set<string> }).checkpointed;
+    expect(slots.has(record.id)).toBe(true);
+    context.store.update(record.id, { status: 'CLOSED' });
+    await reap(context.service);
+    expect(slots.has(record.id)).toBe(false);
   });
 });
