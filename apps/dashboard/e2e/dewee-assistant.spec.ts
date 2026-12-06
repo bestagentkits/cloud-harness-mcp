@@ -206,6 +206,26 @@ test('the docked pane keeps the chat beside the page, confirms through the card 
   expect(problems).toEqual([]);
 });
 
+for (const colorScheme of ['light', 'dark'] as const) {
+  test(`the docked pane's empty chat, widget included, is axe clean (${colorScheme})`, async ({ page }) => {
+    const problems = watchConsole(page);
+    await stubBff(page, { reads: { '/projects': answer(200, projects) } });
+    await page.emulateMedia({ colorScheme });
+    await page.addInitScript(() => localStorage.setItem('ch-dashboard-preferences', JSON.stringify({ assistantLayout: 'docked' })));
+    await page.goto('/dashboard/');
+    await expectPage(page, 'overview');
+    await page.getByTestId('assistant-trigger').click();
+    const widget = page.getByRole('complementary', { name: 'Assistant' }).locator('dewee-chat');
+    await expect(widget).toHaveAttribute('data-theme', colorScheme);
+    // The widget's empty state (greeting and muted intro) is what the scan must reach.
+    await expect(widget.locator('.welcome p')).toBeVisible();
+    // The scan helper only sees document-level animations; let the widget's own fade-in settle.
+    await widget.evaluate((element) => Promise.all((element.shadowRoot?.getAnimations() ?? []).map((animation) => animation.finished)));
+    await expectNoSeriousA11yViolations(page);
+    expect(problems).toEqual([]);
+  });
+}
+
 test('the command palette offers pages, recent workspaces and actions from the keyboard alone', async ({ page }) => {
   const problems = watchConsole(page);
   await stubBff(page, { reads: { '/projects': answer(200, projects) } });
