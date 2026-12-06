@@ -209,6 +209,26 @@ test('the docked pane keeps the chat beside the page, confirms through the card 
   expect(problems).toEqual([]);
 });
 
+for (const colorScheme of ['light', 'dark'] as const) {
+  test(`the docked pane's empty chat, widget included, is axe clean (${colorScheme})`, async ({ page }) => {
+    const problems = watchConsole(page);
+    await stubBff(page, { reads: { '/projects': answer(200, projects) } });
+    await page.emulateMedia({ colorScheme });
+    await page.addInitScript(() => localStorage.setItem('ch-dashboard-preferences', JSON.stringify({ assistantLayout: 'docked' })));
+    await page.goto('/dashboard/');
+    await expectPage(page, 'overview');
+    await page.getByTestId('assistant-trigger').click();
+    const widget = page.getByRole('complementary', { name: 'Assistant' }).locator('dewee-chat');
+    await expect(widget).toHaveAttribute('data-theme', colorScheme);
+    // The widget's empty state (greeting and muted intro) is what the scan must reach.
+    await expect(widget.locator('.welcome p')).toBeVisible();
+    // The scan helper only sees document-level animations; let the widget's own fade-in settle.
+    await widget.evaluate((element) => Promise.all((element.shadowRoot?.getAnimations() ?? []).map((animation) => animation.finished)));
+    await expectNoSeriousA11yViolations(page);
+    expect(problems).toEqual([]);
+  });
+}
+
 const APPROVAL_ID = `apv_${'c'.repeat(32)}`;
 const APPROVAL_DIGEST = 'e'.repeat(64);
 const pendingApproval = {
@@ -242,9 +262,9 @@ test('the docked pane shows pending approvals as cards the owner decides through
   const activationCard = cards.locator('[data-kind="activation"]');
   await expect(activationCard.getByRole('button')).toHaveCount(0);
   await expect(activationCard.getByRole('link', { name: 'Open settings' })).toHaveAttribute('href', '/dashboard/models');
-  // The cards are checked with the page around them; the third-party widget's own empty-state text
-  // is excluded here because its contrast is the widget's, not the cards'.
-  const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).exclude('dewee-chat').analyze();
+  // The cards are checked with the page around them, widget included, once its own fade-in settled.
+  await pane.locator('dewee-chat').evaluate((element) => Promise.all((element.shadowRoot?.getAnimations() ?? []).map((animation) => animation.finished)));
+  const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
   expect(axe.violations.filter((violation) => violation.impact === 'serious' || violation.impact === 'critical').map((violation) => violation.id)).toEqual([]);
 
   await agentCard.getByRole('button', { name: 'Approve: Run the verify command' }).click();

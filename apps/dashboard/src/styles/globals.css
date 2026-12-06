@@ -114,6 +114,13 @@
 dewee-chat::part(launcher) {
   display: none;
 }
+/*
+ * The widget's muted text (empty-state intro, subtitle, notices, footer) follows the Dashboard's
+ * muted-foreground token, which meets WCAG AA in light, dark and high contrast; the widget's
+ * own light-theme grey falls below 4.5:1 on its tinted surfaces. A declaration here outranks
+ * the widget's `:host` rules, so the token tracks the resolved theme without a widget option.
+ */
 dewee-chat {
   --dw-z: 45;
+  --dw-muted: var(--muted-foreground);
 }
