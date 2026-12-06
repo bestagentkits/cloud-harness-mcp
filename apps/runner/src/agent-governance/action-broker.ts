@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  AGENT_POLICY_LIMITS,
   AgentActionDescriptorSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   CODING_PROXY_OPERATIONS,
@@ -25,9 +24,7 @@ import { CodingActionStore, type CodingActionRecord } from './action-store.js';
 import type { AgentPolicyService } from './policy-service.js';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type ActionBroker } from './ports.js';
 import { PACKAGE_MANIFESTS } from './sensitive-paths.js';
-
-/** Token shape the policy command scope uses; anything else is shell syntax the gate cannot analyze. */
-const PLAIN_COMMAND = /^[A-Za-z0-9._:@/=+-]+(?: [A-Za-z0-9._:@/=+-]+)*$/u;
+import { brokeredExecInput, plainArgv, planBrokeredExec } from './brokered-exec.js';
 
 const EDIT_OPERATIONS = new Set<AgentProxyOperation>(['files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'files_delete']);
 const BROKERED_ONLY = new Set<AgentProxyOperation>(BROKERED_ONLY_PROXY_OPERATIONS);
@@ -134,13 +131,7 @@ function refusal(code: string, message: string, data?: Record<string, unknown>):
   };
 }
 
-/** Splits a plain command into argv; null when it contains anything but plain tokens. */
-export function plainArgv(command: string): string[] | null {
-  const trimmed = command.trim();
-  if (!PLAIN_COMMAND.test(trimmed)) return null;
-  const argv = trimmed.split(' ');
-  return argv.length <= AGENT_POLICY_LIMITS.maxCommandTokens && argv.every((token) => token.length <= 512) ? argv : null;
-}
+export { plainArgv };
 
 /** An edit that touches a dependency manifest or lockfile is a package install. */
 export function editActionClass(paths: readonly string[]): 'edit' | 'package_install' {
@@ -407,18 +398,18 @@ export class CodingActionBroker implements ActionBroker {
     let step: CodingActionStep;
     if (request.operation === 'exec_run') {
       step = 'exec_run';
-      const command = typeof toolInput.command === 'string' ? toolInput.command : '';
-      const argv = plainArgv(command);
-      const cwd = typeof toolInput.cwd === 'string' ? toolInput.cwd : '.';
-      descriptor = { version: 1, actionClass: 'test', repository: binding.repository, ...(cwd !== '.' ? { paths: [cwd] } : {}), ...(argv ? { command: argv } : {}) };
-      if (!argv) {
-        const record = this.refuse({ ...base, step, descriptor: { version: 1, actionClass: 'test', repository: binding.repository } }, 'COMMAND_UNSUPPORTED');
-        return refusal('COMMAND_UNSUPPORTED', 'commands must be plain space-separated tokens without shell syntax', { actionId: record.actionId });
+      const plan = planBrokeredExec(binding.repository, toolInput);
+      if (!plan.ok) {
+        if (plan.code === 'INVALID_INPUT') {
+          return { ok: false, message: 'invalid tool input', error: { code: 'INVALID_INPUT', message: plan.message, retryable: false }, truncated: false };
+        }
+        const record = this.refuse({ ...base, step, descriptor: plan.descriptor }, plan.code);
+        return refusal(plan.code, plan.message, { actionId: record.actionId });
       }
-      // The broker owns these fields: an agent command never runs privileged, detached or with a grant.
-      const { approvalGrantToken: _grant, ...rest } = toolInput;
-      void _grant;
-      toolInput = { ...rest, privileged: false, async: false };
+      descriptor = plan.descriptor;
+      const parsed = AgentActionDescriptorSchema.safeParse(descriptor);
+      // The executor receives the argv the gate analyzes, never the agent's original array.
+      toolInput = brokeredExecInput(toolInput, plan.form, plan.cwd, parsed.success ? parsed.data.command ?? [] : []);
     } else if (request.operation === 'git_status' || request.operation === 'git_diff') {
       step = request.operation;
       descriptor = { version: 1, actionClass: 'read', repository: binding.repository };

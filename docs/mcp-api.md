@@ -1534,7 +1534,13 @@ idempotency rules above.
   request with `approvalGrantToken`; a changed retry is `FORBIDDEN` and leaves the grant
   unused.
 - `exec_run` accepts raw Bash and is intentionally remote code execution
-  inside the executor. It is request-owned and bounded by timeout/output
+  inside the executor. It takes exactly one of `command`, a shell string run
+  by `bash -lc`, or `argv`, a program and its arguments run as one process
+  with no shell: each element is one literal argument, so spaces, quotes and
+  shell syntax inside it are never parsed. The program resolves against the
+  executor's login-shell `PATH`. `argv[0]` may not be a `NAME=value`
+  assignment, `argv` cannot be `privileged`, and its bounds are the policy
+  descriptor's command bounds (`EXEC_ARGV_LIMITS`). It is request-owned and bounded by timeout/output
   settings. Standard execution runs as user `10001:10001` with `--read-only` rootfs
   and dropped capabilities. When `privileged: true` is requested in `cloudflare-access` mode,
   it requires a valid `approvalGrantToken`. An unapproved request returns `PRIVILEGE_APPROVAL_REQUIRED`

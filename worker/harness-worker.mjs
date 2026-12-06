@@ -259,6 +259,13 @@ async function command(program, args, { cwd = getWorkspaceRoot(), env = process.
   });
 }
 
+/** The harness wrapper directory the executor's login shell puts first on PATH. */
+const HARNESS_BIN = '/opt/harness/bin';
+function argvEnvironment() {
+  const path = process.env.PATH ?? '';
+  return { ...process.env, PATH: path.split(':').includes(HARNESS_BIN) ? path : `${HARNESS_BIN}:${path}` };
+}
+
 const gitArgs = (args) => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', ...args];
 async function git(args, options = {}) {
   return await command('git', gitArgs(args), { ...options, env: { ...gitEnvironment, ...options.env } });
@@ -1551,7 +1558,12 @@ const handlers = {
   },
   async exec_run(input) {
     const cwd = await safePath(input.cwd ?? '.');
-    const result = await command('/bin/bash', ['-lc', input.command], { cwd, timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes });
+    // A structured argv runs as exactly one process with exactly these arguments: no shell parses it,
+    // so it is the argv the runner's policy gate analyzed. The program resolves against the same PATH
+    // the login shell builds (/etc/profile.d/harness.sh puts the harness wrappers, such as npx, first).
+    const result = Array.isArray(input.argv)
+      ? await command(input.argv[0], input.argv.slice(1), { cwd, env: argvEnvironment(), timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes })
+      : await command('/bin/bash', ['-lc', input.command], { cwd, timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes });
     return ok(`Command exited with ${result.exitCode}`, result, { truncated: result.truncated });
   },
   async git_status() {

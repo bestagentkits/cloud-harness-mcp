@@ -352,7 +352,11 @@ needs [Agent Policies](/dashboard/agent-policies) and automations to be on.
    commands, and see the Git status and diff. Each write or command is checked against
    the policy before it happens. A refused call never reaches the workspace, and the
    agent sees why. Editing a lockfile or `package.json` counts as installing a
-   package, not as an edit.
+   package, not as an edit. The agent runs a command either as plain words or as a
+   list of arguments that runs with no shell. The policy's command list is matched
+   word by word, so an argument containing a space or a quote never counts as
+   several words, and Cloud Harness runs exactly the list it checked. Shell syntax
+   such as pipes, `&&` or `sh -c` is refused.
 3. When the agent ends, Cloud Harness runs your verify command. If it fails, nothing
    is committed, the run fails with `CODING_VERIFY_FAILED`, and the diff is kept as a
    workspace artifact.

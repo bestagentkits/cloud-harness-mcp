@@ -17,7 +17,7 @@ This skill grants no credentials, host access, Docker or deployment authority, o
 | Open, recover, inspect, or close a workspace; interpret results/errors | [Workspace lifecycle and results](references/workspace-lifecycle-and-results.md) |
 | Work across several repositories in one workspace, choose `repositoryId`, or handle a `read-only` repository | [Multi-repository workspaces](references/multi-repository-workspaces.md) |
 | Read, edit, or search files and symbols, including partial reads and binary previews | [Files and search](references/files-and-search.md) |
-| Run a command, interactive shell, coding session, or dependency task | [Execution and tasks](references/execution-and-tasks.md) |
+| Run a command, interactive shell, coding session, or dependency task; spawn or steer a subagent | [Execution and tasks](references/execution-and-tasks.md), [Subagents](references/subagents.md) |
 | Install, update, roll back, or uninstall a durable CLI tool for every workspace | [Managed packages](references/managed-packages.md) |
 | Inspect or change Git state, transfer origin refs, or use worktrees | [Git and worktrees](references/git-and-worktrees.md) |
 | Run an automated merge train: branch locks, commit statuses, check runs, review state, workflow dispatch and re-runs | [GitHub merge train](references/github-merge-train.md) |

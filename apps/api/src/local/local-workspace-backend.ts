@@ -621,7 +621,7 @@ export class LocalWorkspaceBackend implements OperationBackend {
       try {
         const result = await this.operationManager.execRun(
           this.workspaceId,
-          String(input.command || ''),
+          Array.isArray(input.argv) ? input.argv.map(String) : String(input.command || ''),
           typeof input.cwd === 'string' ? input.cwd : undefined,
           typeof input.timeoutMs === 'number' ? input.timeoutMs : 60_000,
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576,

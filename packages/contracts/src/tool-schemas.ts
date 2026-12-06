@@ -888,6 +888,33 @@ export const COMMAND_MAX_TIMEOUT_MS = 300_000;
 /** A NUL byte cannot cross a process argv, so a command containing one is invalid input rather than a spawn failure. */
 const shellCommand = z.string().min(1).max(32_768).refine((value) => !value.includes('\0'), 'command must not contain NUL bytes');
 
+/**
+ * Bounds for a structured `exec_run` argv. They match the policy descriptor's command limits, so an argv
+ * the tool accepts is always one the policy gate can analyze token by token.
+ */
+export const EXEC_ARGV_LIMITS = Object.freeze({ maxTokens: 64, maxTokenLength: 512 });
+const ARGV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
+const argvToken = z.string().min(1).max(EXEC_ARGV_LIMITS.maxTokenLength)
+  .refine((value) => !value.includes('\0'), 'argv elements must not contain NUL bytes');
+/**
+ * An argv runs as one process with exactly these elements and no shell, so spaces, quotes and shell
+ * metacharacters inside an element are literal bytes of that one argument.
+ */
+export const ExecArgvSchema = z.array(argvToken).min(1).max(EXEC_ARGV_LIMITS.maxTokens)
+  .refine((argv) => !ARGV_ASSIGNMENT.test(argv[0] ?? ''), 'argv[0] must be a program, not a NAME=value assignment; pass environment variables in env');
+
+type ExecCommandShape = { command?: string | undefined; argv?: string[] | undefined; privileged?: boolean | undefined };
+function refineExecCommand(input: ExecCommandShape, context: z.RefinementCtx): void {
+  const hasCommand = input.command !== undefined;
+  const hasArgv = input.argv !== undefined;
+  if (hasCommand === hasArgv) {
+    context.addIssue({ code: 'custom', path: hasArgv ? ['argv'] : ['command'], message: 'provide exactly one of command or argv' });
+  }
+  if (hasArgv && input.privileged === true) {
+    context.addIssue({ code: 'custom', path: ['privileged'], message: 'privileged commands take a shell command, not argv' });
+  }
+}
+
 /** Two repositories entries naming the same remote, modulo case, a trailing slash, or `.git`, are one repository. */
 export function normalizedRepositoryUrlKey(value: string): string {
   try {
@@ -1126,14 +1153,15 @@ const schemas = {
   exec_run: z.object({
     ...workspace,
     ...repository,
-    command: shellCommand,
+    command: shellCommand.optional().describe('Shell command run by bash -lc. Provide exactly one of command or argv.'),
+    argv: ExecArgvSchema.optional().describe('Program and arguments run directly with no shell; each element is one literal argument. Provide exactly one of command or argv.'),
     cwd: relativePath.default('.'),
     timeoutMs: z.number().int().min(100).max(COMMAND_MAX_TIMEOUT_MS).default(60_000),
     maxOutputBytes: z.number().int().min(1_024).max(1_048_576).default(262_144),
     privileged: z.boolean().default(false),
     approvalGrantToken: z.string().min(1).max(128).optional(),
     async: z.boolean().default(false)
-  }),
+  }).superRefine(refineExecCommand),
   // `bash` deliberately has no `privileged` or `approvalGrantToken`: a strict object refuses them, so
   // privileged commands can only take the `exec_run` approval path.
   bash: z.object({
@@ -1601,7 +1629,7 @@ const descriptions: Record<RunnerOperation, string> = {
   grep_search: 'Search workspace text with a bounded regular expression and optional path and glob filter. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
   symbols_search: 'Find bounded indexed symbol definitions by case-insensitive substring. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
   symbols_references: 'Find bounded lexical whole-word occurrences of a symbol in workspace text. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
-  exec_run: 'Run one bounded shell command in the workspace and return captured output.',
+  exec_run: 'Run one bounded command in the workspace and return captured output. Pass command for a bash -lc shell string, or argv for a program and literal arguments run with no shell.',
   packages_plan: 'Resolve one managed toolbox package change into an immutable plan without installing anything and without running package code (uv accepts wheels only; npm lifecycle scripts stay off unless allowed). ecosystem "npm" or "uv" (uv tools get their own managed Python); "apt" is not supported and returns NOT_SUPPORTED because system packages need a reviewed executor image variant. scope "owner" (default) makes the tool available to all your new workspaces and the bash toolbox target; scope "workspace" needs workspaceId and overrides the owner binding there. "instance" scope does not exist. If resolution is still running after about 20 seconds, the result is { resolutionId, state: "RESOLVING" } instead: poll packages_status with that resolutionId (and waitMs) until it is READY with the plan or FAILED. The plan lists the exact version, source, integrity, dependency count, size, binaries, conflicts, affected workspaces, and planDigest. approval "required" means an operator approves the plan in the Dashboard first; "unavailable" means this instance cannot approve plans. Use for durable CLI tools; use npm install or uv in a workspace for project dependencies. Off unless the operator sets PACKAGES_ENABLED=true.',
   packages_apply: 'Build an approved plan (planId with the exact planDigest from packages_plan) into an immutable release in an isolated builder, verify its file tree, and launch-check every binary without network. Returns an applyId immediately; poll packages_status with applyId. Replaying the same plan returns the same apply. A release is installed only when the apply reaches SUCCEEDED. Existing workspaces keep their mounted releases until they are recreated; new workspaces and the bash toolbox target use the new release.',
   packages_list: 'List managed package bindings (what each scope uses now) and verified releases, with versions, digests, sizes, binaries, and whether a release was built for an older executor image (stale). Set includeHistory to see earlier releases you can roll back to.',

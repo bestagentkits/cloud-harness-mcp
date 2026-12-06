@@ -35,7 +35,7 @@ See [execution and tasks](execution-and-tasks.md).
 `operation_cancel` `operation_wait`
 
 Coding agents: `agent_spawn` `agent_status` `agent_logs` `agent_message`
-`agent_cancel` `agent_list` (see [workspace lifecycle](workspace-lifecycle-and-results.md) for `agent_result`).
+`agent_cancel` `agent_list` (see [subagents](subagents.md); [workspace lifecycle](workspace-lifecycle-and-results.md) for `agent_result`).
 
 ## Agent traces and events
 

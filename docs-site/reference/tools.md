@@ -433,7 +433,7 @@ Tools for running isolated non-root commands, operations, and persistent interac
 
 **Run command**
 
-Run one bounded shell command in the workspace and return captured output.
+Run one bounded command in the workspace and return captured output. Pass command for a bash -lc shell string, or argv for a program and literal arguments run with no shell.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · <span class="badge-openworld">openWorld</span>
 
@@ -441,7 +441,8 @@ Run one bounded shell command in the workspace and return captured output.
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
 | `repositoryId` | `string` | No | Repository of a multi-repository workspace, by repo_ id or alias. Required for Git, worktree, finalize, recovery export, GitHub, skill-run, and hook run/activate tools when the workspace holds more than one repository; read-only discovery without it uses the primary repository. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
-| `command` | `string` | **Yes** | length: 1–32768 |
+| `command` | `string` | No | Shell command run by bash -lc. Provide exactly one of command or argv. (length: 1–32768) |
+| `argv` | string[] | No | Program and arguments run directly with no shell; each element is one literal argument. Provide exactly one of command or argv. |
 | `cwd` | `string` | No | length: 1–1024, default: `"."` |
 | `timeoutMs` | `integer` | No | range: 100–300000, default: `60000` |
 | `maxOutputBytes` | `integer` | No | range: 1024–1048576, default: `262144` |

@@ -188,9 +188,10 @@ export class LocalOperationManager {
     });
   }
 
+  /** `command` is a shell string, or an argv array that runs as one process with no shell. */
   async execRun(
     workspaceId: string,
-    command: string,
+    command: string | readonly string[],
     cwdInput?: string,
     timeoutMs = 60_000,
     maxBytes = 1_048_576,
@@ -204,7 +205,8 @@ export class LocalOperationManager {
     };
 
     return await new Promise((resolvePromise) => {
-      const child = spawn(shell.bin, shell.args(command), {
+      const [program, args] = typeof command === 'string' ? [shell.bin, shell.args(command)] : [command[0] ?? '', command.slice(1)];
+      const child = spawn(program, args, {
         cwd,
         env,
         detached: process.platform !== 'win32',

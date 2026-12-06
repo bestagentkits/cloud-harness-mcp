@@ -352,6 +352,47 @@ describe('CodingActionBroker.executeAgentTool', () => {
     expect(context.broker.actions.receipts(OWNER, WORKFLOW).receipts[0]).toMatchObject({ step: 'exec_run', command: ['node', 'test/run.mjs'], outcome: { exitCode: 0 } });
   });
 
+  it('runs a structured argv exactly as analyzed, matching command rules token by token', async () => {
+    const policy: GlobalExecutionPolicy = { ...CODING_GLOBAL_POLICY, scope: { ...CODING_GLOBAL_POLICY.scope, commands: [VERIFY_COMMAND, 'npx vitest run'] } };
+    const context = await setup({ policy });
+    const inner = vi.fn<(request: AgentToolRequest) => Promise<typeof okResponse>>(async () => okResponse);
+    const argv = ['npx', 'vitest', 'run', '-t', 'handles "quoted" names; and spaces'];
+    const allowed = await context.broker.executeAgentTool(toolRequest('exec_run', { argv, privileged: true, async: true, approvalGrantToken: 'grant', extra: 'smuggled' }), inner);
+    expect(allowed.ok).toBe(true);
+    // The executor gets the analyzed argv and nothing the broker did not rebuild.
+    expect(inner.mock.calls[0]?.[0].toolInput).toEqual({ workspaceId: WORKSPACE, cwd: '.', argv, privileged: false, async: false });
+    expect(context.broker.actions.receipts(OWNER, WORKFLOW).receipts[0]).toMatchObject({ step: 'exec_run', command: argv, state: 'APPLIED' });
+  });
+
+  it('never lets one argv element containing a space or quote forge several policy tokens', async () => {
+    const policy: GlobalExecutionPolicy = { ...CODING_GLOBAL_POLICY, scope: { ...CODING_GLOBAL_POLICY.scope, commands: ['npx vitest run'] } };
+    const context = await setup({ policy });
+    const inner = vi.fn(async () => okResponse);
+    const joined = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['npx', 'vitest run'] }, 'req-a'), inner);
+    expect(joined).toMatchObject({ ok: false, data: { decision: 'DENY', reasonCode: 'COMMAND_NOT_ALLOWED' } });
+    const quoted = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['npx', 'vitest', '"run"'] }, 'req-b'), inner);
+    expect(quoted).toMatchObject({ ok: false, data: { decision: 'DENY', reasonCode: 'COMMAND_NOT_ALLOWED' } });
+    const whole = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['npx vitest run'] }, 'req-c'), inner);
+    expect(whole.ok).toBe(false);
+    expect(inner).not.toHaveBeenCalled();
+  });
+
+  it('keeps shell strings unanalyzable and refuses malformed argv before any dispatch', async () => {
+    const context = await setup();
+    const inner = vi.fn(async () => okResponse);
+    const shell = await context.broker.executeAgentTool(toolRequest('exec_run', { command: 'sh -c "node test/run.mjs"' }, 'req-a'), inner);
+    expect(shell.message).toMatch(/^COMMAND_UNSUPPORTED/u);
+    const both = await context.broker.executeAgentTool(toolRequest('exec_run', { command: VERIFY_COMMAND, argv: ['node', 'test/run.mjs'] }, 'req-b'), inner);
+    expect(both).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    const assignment = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['LD_PRELOAD=/tmp/x.so', 'node', 'test/run.mjs'] }, 'req-c'), inner);
+    expect(assignment).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    const nul = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'a\u0000b'] }, 'req-d'), inner);
+    expect(nul).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    const tooMany = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: Array.from({ length: 65 }, () => 'x') }, 'req-e'), inner);
+    expect(tooMany).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    expect(inner).not.toHaveBeenCalled();
+  });
+
   it('refuses a workspace with several repositories', async () => {
     const context = await setup({ repositories: 2 });
     const inner = vi.fn(async () => okResponse);

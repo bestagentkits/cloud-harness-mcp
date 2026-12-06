@@ -19,4 +19,12 @@ describe('agent proxy operation parity', () => {
       expect((definition.parameters as { additionalProperties?: boolean }).additionalProperties).toBe(false);
     }
   });
+
+  it('offers exec_run a structured argv bounded like the policy descriptor command', () => {
+    const broker = new ProxyToolBroker(() => undefined, createRedactor([]), 1_048_576);
+    const [execRun] = broker.createDefinitions(['exec_run']);
+    const parameters = execRun?.parameters as { properties: Record<string, { minItems?: number; maxItems?: number }>; required?: string[] };
+    expect(parameters.properties.argv).toMatchObject({ minItems: 1, maxItems: 64 });
+    expect(parameters.required ?? []).not.toContain('command');
+  });
 });

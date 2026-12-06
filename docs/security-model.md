@@ -567,7 +567,13 @@ runner publishes":
   budget and the kill switch. Only `ALLOW` runs. For an agent tool call,
   `REQUIRE_APPROVAL` fails closed with `ACTION_REQUIRES_APPROVAL`; only the
   runner's own steps can wait for an owner approval (below). A refused call
-  never reaches the workspace. Editing a lockfile or package
+  never reaches the workspace. An agent command is a structured `argv` or a
+  shell string of plain tokens. The policy command scope matches an `argv`
+  element by element, so one element holding a space or quote never forges
+  several tokens, and the executor receives the analyzed array itself and
+  runs it with no shell ([`brokered-exec.ts`](../apps/runner/src/agent-governance/brokered-exec.ts)).
+  Any other shell string is refused as `COMMAND_UNSUPPORTED`; the broker never
+  wraps a command in `sh -c`. Editing a lockfile or package
   manifest is a `package_install` action, not an `edit`.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs

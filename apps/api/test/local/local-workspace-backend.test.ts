@@ -179,6 +179,15 @@ describe('LocalWorkspaceBackend', () => {
     expect(execData.output).toContain('hello');
   });
 
+  it.skipIf(process.platform === 'win32')('runs an exec_run argv as one process with literal arguments', async () => {
+    const res = await backend.call('exec_run', {
+      workspaceId: backend.workspaceId,
+      argv: ['printf', '[%s]', 'a b', '$(id)']
+    });
+    expect(res.ok).toBe(true);
+    expect(ExecRunDataSchema.parse(res.data).output).toBe('[a b][$(id)]');
+  });
+
   it('runs bash with the workspace target through exec_run and refuses the toolbox target', async () => {
     const res = await backend.call('bash', {
       workspaceId: backend.workspaceId,

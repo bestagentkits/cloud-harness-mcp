@@ -4245,7 +4245,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
 
   /** `resultTarget` labels the stored async result for the `bash` workspace target, as its sync result is. */
   private async handleExecRun(record: WorkspaceRecord, validated: Record<string, unknown>, signal?: AbortSignal, resultTarget?: 'workspace'): Promise<RunnerResponse> {
-    const command = validated.command as string;
+    // A structured argv (validated.argv) carries no shell command; only the shell form may be privileged.
+    const command = typeof validated.command === 'string' ? validated.command : undefined;
     const cwd = ((validated.cwd as string) || '.').replaceAll('\\', '/').replace(/^\/+/, '').replace(/\/+$/, '') || '.';
     const timeoutMs = (validated.timeoutMs as number) || 60_000;
     const maxOutputBytes = (validated.maxOutputBytes as number) || this.config.maxOutputBytes;
@@ -4255,6 +4256,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     const grantCwd = record.repositoryScope ? (cwd === '.' ? record.repositoryScope.subpath : `${record.repositoryScope.subpath}/${cwd}`) : cwd;
 
     if (privileged) {
+      if (command === undefined) throw new HarnessError('INVALID_INPUT', 'privileged commands take a shell command, not argv', 400, false);
       if (!hasOperatorDashboard(this.config.authMode)) {
         throw new HarnessError('FORBIDDEN', `Privileged execution requires Cloudflare Access operator dashboard approval and is disabled in ${this.config.authMode ?? 'owner-bearer'} mode`, 403, false);
       }
