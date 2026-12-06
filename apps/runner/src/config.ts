@@ -306,6 +306,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     agentCodingEnabled: flag('AGENT_CODING_ENABLED'),
     agentCodingPackageInstallEnabled: process.env.AGENT_CODING_PACKAGE_INSTALL_ENABLED,
     agentApprovalsEnabled: flag('AGENT_APPROVALS_ENABLED'),
+    agentApprovalDeferEnabled: flag('AGENT_APPROVAL_DEFER_ENABLED'),
     agentApprovalTtlMinutes: process.env.AGENT_APPROVAL_TTL_MINUTES,
     agentRemediationEnabled: flag('AGENT_REMEDIATION_ENABLED'),
     agentRemediationMaxAttempts: process.env.AGENT_REMEDIATION_MAX_ATTEMPTS,

@@ -58,6 +58,39 @@ again for the new call. Operators can turn the waiting off with
 `AGENT_APPROVAL_PARK_ENABLED=false`; the agent then retries the call itself after you
 decided.
 
+### A review bundle of held edits
+
+A file edit the policy holds for approval does not stop the agent. The edit is staged on the
+runner, outside the workspace, and the agent carries on with the rest of its task without
+seeing it on disk. When the agent finishes successfully, one **Review bundle** request
+appears here, for example *Review bundle: 3 deferred edits (+42 -7)*. **Details** lists
+every staged path, whether it is a new or a modified file, and its added and removed
+lines. File contents and diffs are never shown here, so you decide on the paths and the size
+of each change. If you need to read a change before it lands, deny the bundle and have the
+agent make the change where you can review it, for example in a pull request.
+
+Agents started with `ship` or `remediate` do not get a review bundle: they publish right
+after the agent finishes, so their held edits ask and wait one at a time as described above.
+
+- **Approve** applies exactly the staged bytes, once. Before writing, the runner checks
+  that nothing staged changed since you saw it, that the policy still allows each edit
+  under your approval, and that every file is still as the agent found it. If anything
+  moved, nothing is written and the run fails with `APPROVAL_STALE`. If approvals are
+  turned off before the edits are written, the run fails with `APPROVALS_DISABLED`.
+- If the runner cannot ask you for the bundle, the run fails with `BUNDLE_REQUEST_FAILED`
+  and nothing is written. If it cannot write the approved edits, the run fails with
+  `BUNDLE_APPLY_FAILED`. `EFFECT_UNKNOWN` means the last write attempt may or may not
+  have landed: check the listed paths in the workspace before asking again.
+- **Deny** discards the staged edits and the run fails with `APPROVAL_DENIED`. Letting it
+  expire does the same with `APPROVAL_EXPIRED`.
+- A bundle never offers **Approve & remember**. Only you decide it, here: no MCP tool or
+  agent can approve it.
+
+Edits the policy denies outright (for example CI workflow files or secret files under a
+capability preset), commands, and Git operations are never staged. Operators can turn
+bundles off with `AGENT_APPROVAL_DEFER_ENABLED=false`; held edits then ask one at a time
+as described above.
+
 ### Approve & remember
 
 Some agent actions also offer **Approve & remember**: approve this request once and write

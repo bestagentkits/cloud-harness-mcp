@@ -55,6 +55,14 @@ Read the execution state, budgets, lease and cumulative `lineageSpend` accountin
   the named continuation carries the work on. A deny, expiry, or changed call
   ends it `FAILED` with `APPROVAL_DENIED`, `APPROVAL_EXPIRED`, or
   `APPROVAL_STALE`. Wait with `operation_wait({agentId})`, not by polling.
+- A held file edit is not parked: the agent's call returns `ACTION_DEFERRED`
+  (staged for a review bundle, not written) and it keeps working. An agent
+  spawned with `ship` or `remediate` is the exception: its held edits park
+  like any other call. Once it
+  succeeds, its staged edits wait in one **Review bundle** on the Dashboard
+  Approvals page, announced by `cloudharness.approval.requested`. Tell the
+  person to review it there; nothing on disk changes until they approve, and
+  no tool can approve it. Do not re-issue a deferred edit.
 <!-- cloudharness-example:agent_status
 {"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}
 -->

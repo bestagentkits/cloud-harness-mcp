@@ -144,7 +144,22 @@ export const ApprovalAgentActionDetailSchema = z.object({
   /** The effect payload hash of the exact tool input; the decision digest binds it. */
   payloadHash: sha256.nullable(),
   /** Counts of a held edit; null when the call is not an edit. */
-  diff: z.object({ files: boundedCount.nullable(), additions: boundedCount.nullable(), deletions: boundedCount.nullable() }).strict().nullable()
+  diff: z.object({ files: boundedCount.nullable(), additions: boundedCount.nullable(), deletions: boundedCount.nullable() }).strict().nullable(),
+  /**
+   * Set only for a review bundle: the edits a preset agent staged outside the checkout during its run, one
+   * entry per path, with line counts against the file as it was when first staged. The decision digest
+   * binds every entry's path, base and content hash; nothing here carries content.
+   */
+  bundle: z.object({
+    entryCount: boundedCount,
+    entries: z.array(z.object({
+      path: z.string().max(APPROVAL_DETAIL_LIMITS.maxPathChars),
+      /** True when the path did not exist when it was first staged. */
+      created: z.boolean(),
+      additions: boundedCount.nullable(),
+      deletions: boundedCount.nullable()
+    }).strict()).max(APPROVAL_DETAIL_LIMITS.maxPaths)
+  }).strict().optional()
 }).strict();
 
 export const ApprovalDecisionSchema = z.enum(['approve', 'deny']);

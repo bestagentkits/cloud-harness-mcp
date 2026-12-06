@@ -119,6 +119,29 @@ describe('approval inbox', () => {
     expect(screen.getByRole('button', { name: 'Hide details: Run tests' })).toHaveAttribute('aria-expanded', 'true');
   });
 
+  it('lists a review bundle\'s staged edits with their line counts and never offers Approve & Remember for it', async () => {
+    const bundleItem = { ...agentItem, title: 'Review bundle: 2 deferred edits (+5 -1)', rememberable: false };
+    const { user } = setup([bundleItem]);
+    const detail = {
+      kind: 'agent_action', actionClass: 'edit', repository: 'acme/widgets', branch: null, command: [], commandTokenCount: 0,
+      paths: ['src/a.ts', 'src/new.ts'], pathCount: 2, payloadHash: DIGEST, diff: { files: 2, additions: 5, deletions: 1 },
+      bundle: { entryCount: 3, entries: [
+        { path: 'src/a.ts', created: false, additions: 3, deletions: 1 },
+        { path: 'src/new.ts', created: true, additions: 2, deletions: 0 }
+      ] }
+    };
+    const list = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, options: unknown) => (path === `/approvals/${ID}` ? Promise.resolve({ data: { item: bundleItem, detail } }) : list(path, options)));
+    expect(screen.queryByRole('button', { name: /Approve and remember/u })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: `Show details: ${bundleItem.title}` }));
+    const shown = await screen.findByTestId('approval-detail');
+    const entries = within(shown).getByTestId('approval-detail-bundle');
+    expect(within(entries).getAllByRole('listitem').map((entry) => entry.textContent)).toEqual(['src/a.tsmodified +3 −1', 'src/new.tsnew file +2 −0']);
+    expect(shown).toHaveTextContent('Staged edits (3), outside the checkout until approved');
+    expect(shown).toHaveTextContent('and 1 more');
+    expect(within(shown).queryByTestId('approval-detail-paths')).not.toBeInTheDocument();
+  });
+
   it('says the detail is unavailable when the read carries none', async () => {
     const { user } = setup();
     const list = api.get.getMockImplementation()!;
