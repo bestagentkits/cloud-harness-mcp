@@ -11,7 +11,7 @@ import {
   type RunnerPrincipalSelector
 } from '@cloud-harness/contracts';
 import type { AgentApprovalTraceSink, TraceApprovalEvent } from '../agent-trace-recorder.js';
-import { withEventSavepoint } from '../event-outbox.js';
+import { emitApprovalEvent, withEventSavepoint, type ApprovalEventItem } from '../event-outbox.js';
 import { automationNotificationLink, emitApprovalDecidedNotification, emitWaitingForHumanNotification } from '../notifications/notification-emitter.js';
 import type { CodingActionRecord } from './action-store.js';
 import { AgentApprovalStore, approvalSummary, type AgentApprovalRecord } from './approval-store.js';
@@ -214,6 +214,7 @@ export class AgentApprovalService {
           principalId, approvalId: record.approvalId, decision: approved ? 'approved' : 'denied', workflowId: workflowId,
           title: `${approved ? 'Approved' : 'Denied'}: ${this.stepLabel(record)}`, link: automationNotificationLink(workflowId)
         }, now);
+        emitApprovalEvent(this.database, principalId, approvalEventItem(record, approved ? 'APPROVED' : 'DENIED'), now, now);
         this.audit(this.database, principalId, approved ? 'agent.approval.approved' : 'agent.approval.denied', 'agent_approval', record.approvalId,
           record.generation, { workflowId: workflowId, step: record.step, descriptorDigest: record.descriptorDigest });
         return approved ? 'RUNNING' : 'FAILED';
@@ -249,6 +250,7 @@ export class AgentApprovalService {
           principalId: input.principalId, workflowId: input.workflowId, approvalId: approval.approvalId,
           title: `Approval needed to ${this.stepLabel(approval)} in ${input.repository}`
         }, now);
+        emitApprovalEvent(this.database, input.principalId, approvalEventItem(approval, 'PENDING'), now, now);
         this.audit(this.database, input.principalId, 'agent.approval.requested', 'agent_approval', approval.approvalId, input.generation, {
           workflowId: input.workflowId, step: approval.step, reasonCode: input.decision.reasonCode, descriptorDigest: approval.descriptorDigest,
           expiresAt: new Date(approval.expiresAt).toISOString()
@@ -383,6 +385,7 @@ export class AgentApprovalService {
           if (!failed) throw new TransitionLost();
         }
         if (!expired && !failed) return;
+        if (expired) emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, 'EXPIRED'), now, now);
         if (failed) {
           emitApprovalDecidedNotification(this.database, {
             principalId: record.principalId, approvalId: record.approvalId, decision: 'expired', workflowId: workflowId,
@@ -419,6 +422,15 @@ export class AgentApprovalService {
     });
     if (!placed) this.log({ event: 'agent_approval_span_skipped', approvalId: record.approvalId, phase });
   }
+}
+
+/** An agent action approval as an approval event item: ids and state only, never the descriptor or diff. */
+export function approvalEventItem(record: AgentApprovalRecord, state: ApprovalEventItem['state']): ApprovalEventItem {
+  return {
+    approvalId: record.approvalId, kind: 'agent_action',
+    subject: record.workflowId !== null ? { type: 'workflow', id: record.workflowId } : { type: 'agent', id: record.agentId ?? record.agentRootId ?? 'unknown' },
+    workspaceId: record.workspaceId, dashboardUrl: '/dashboard/approvals', state
+  };
 }
 
 /** The idempotency key of a step resumed by an approval. */

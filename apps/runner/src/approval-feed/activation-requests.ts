@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { emitApprovalEvent, type ApprovalEventItem } from '../event-outbox.js';
 
 /**
  * Records that an MCP client asked the owner to enable something it was only allowed to save DISABLED: a
@@ -48,6 +49,17 @@ export function initializeActivationRequestSchema(database: DatabaseSync): void 
   initialized.add(database);
 }
 
+export const ACTIVATION_DASHBOARD_PATHS = {
+  model_profile: '/dashboard/models', automation_rule: '/dashboard/automations', task_recipe: '/dashboard/approvals'
+} as const;
+
+function activationEventItem(record: ActivationRequestRecord): ApprovalEventItem {
+  return {
+    approvalId: record.requestId, kind: 'activation', subject: { type: record.subjectType, id: record.subjectId }, workspaceId: null,
+    dashboardUrl: ACTIVATION_DASHBOARD_PATHS[record.subjectType], state: record.resolvedAt === null ? 'PENDING' : 'RESOLVED'
+  };
+}
+
 const recordOf = (row: ActivationRow): ActivationRequestRecord => ({
   requestId: row.request_id, principalId: row.principal_id, subjectType: row.subject_type, subjectId: row.subject_id,
   subjectName: row.subject_name, createdAt: row.created_at, resolvedAt: row.resolved_at
@@ -69,7 +81,9 @@ export function recordActivationRequest(
   const requestId = `oar_${randomBytes(16).toString('hex')}`;
   database.prepare(`INSERT INTO owner_activation_requests (request_id, principal_id, subject_type, subject_id, subject_name, requested_via, created_at)
     VALUES (?, ?, ?, ?, ?, 'mcp', ?)`).run(requestId, input.principalId, input.subjectType, input.subjectId, input.subjectName.slice(0, 120), now);
-  return recordOf(database.prepare('SELECT * FROM owner_activation_requests WHERE request_id = ?').get(requestId) as ActivationRow);
+  const created = recordOf(database.prepare('SELECT * FROM owner_activation_requests WHERE request_id = ?').get(requestId) as ActivationRow);
+  emitApprovalEvent(database, created.principalId, activationEventItem(created), now, now);
+  return created;
 }
 
 /** Closes the open requests of a subject the owner enabled or deleted; returns the requests it closed. */
@@ -85,7 +99,10 @@ export function resolveActivationRequests(
   for (const row of open) {
     const changed = database.prepare('UPDATE owner_activation_requests SET resolved_at = ? WHERE request_id = ? AND resolved_at IS NULL')
       .run(now, row.request_id);
-    if (Number(changed.changes) === 1) closed.push({ ...recordOf(row), resolvedAt: now });
+    if (Number(changed.changes) !== 1) continue;
+    const resolved = { ...recordOf(row), resolvedAt: now };
+    emitApprovalEvent(database, resolved.principalId, activationEventItem(resolved), now, now);
+    closed.push(resolved);
   }
   return closed;
 }
@@ -134,8 +151,9 @@ export class ActivationRequestStore {
 
   /** Lazily closes a request whose subject was enabled or deleted outside an instrumented path. */
   resolve(requestId: string, now: number): boolean {
-    return Number(this.database.prepare('UPDATE owner_activation_requests SET resolved_at = ? WHERE request_id = ? AND resolved_at IS NULL')
-      .run(now, requestId).changes) === 1;
+    const record = this.get(requestId);
+    if (!record || record.resolvedAt !== null) return false;
+    return resolveActivationRequests(this.database, record, now).some((closed) => closed.requestId === requestId);
   }
 
   /** Drops resolved requests older than the retention period. */

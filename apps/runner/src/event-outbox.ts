@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { McpEventName } from '@cloud-harness/contracts';
+import type { ApprovalDashboardPath, ApprovalItemState, ApprovalKind, ApprovalSubjectType, McpEventName } from '@cloud-harness/contracts';
 import { emitAgentTerminalNotification, emitAutomationTerminalNotification } from './notifications/notification-emitter.js';
 
 /**
@@ -178,5 +178,46 @@ export function emitAutomationTerminalEvent(database: DatabaseSync, workflowId: 
   if (row.state !== 'FAILED' && row.state !== 'CANCELLED' && row.state !== 'EXPIRED') return;
   recordEvent(database, row.owner_id, `automation:${row.id}:terminal`, 'cloudharness.automation.failed', occurredAt, {
     ...base, status: row.state, errorCode: boundedCode(row.error_code), terminalAt: iso(occurredAt)
+  }, now);
+}
+
+/** What an approval event says about one item of the approval feed: ids, kind, state and its Dashboard page. */
+export type ApprovalEventItem = {
+  approvalId: string;
+  kind: ApprovalKind;
+  subject: { type: ApprovalSubjectType; id: string };
+  workspaceId: string | null;
+  dashboardUrl: ApprovalDashboardPath;
+  state: ApprovalItemState;
+};
+
+const outboxReady = new WeakSet<DatabaseSync>();
+
+/** Whether this database carries the MCP Events tables; a store opened without them has nothing to fan out to. */
+function hasEventTables(database: DatabaseSync): boolean {
+  if (outboxReady.has(database)) return true;
+  const present = database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_subscriptions'").get() !== undefined;
+  if (present) outboxReady.add(database);
+  return present;
+}
+
+/**
+ * Emits `cloudharness.approval.requested` (state PENDING) or `cloudharness.approval.decided` for an item of
+ * the approval feed. Run it inside the source's own transition, so the event commits with it. The payload is
+ * the redacted item subset: no title, summary, digest, command, diff or token. `occurrence` separates
+ * repeated requests of one stable id (a connection that breaks again); each transition maps to one event.
+ */
+export function emitApprovalEvent(database: DatabaseSync, ownerId: string, item: ApprovalEventItem, occurredAt: number, now: number, occurrence?: string): void {
+  if (!hasEventTables(database)) return;
+  const requested = item.state === 'PENDING';
+  const sourceKey = `approval:${item.approvalId}:${requested ? 'requested' : 'decided'}${occurrence === undefined ? '' : `:${occurrence}`}`;
+  recordEvent(database, ownerId, sourceKey, requested ? 'cloudharness.approval.requested' : 'cloudharness.approval.decided', occurredAt, {
+    approvalId: item.approvalId,
+    kind: item.kind,
+    subject: { type: item.subject.type, id: item.subject.id },
+    workspaceId: item.workspaceId,
+    dashboardUrl: item.dashboardUrl,
+    state: item.state,
+    occurredAt: iso(occurredAt)
   }, now);
 }

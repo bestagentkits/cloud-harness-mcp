@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER, DEFAULT_RECOVERABLE_GRACE_SECONDS, RunnerPrincipalSelectorSchema, type ExecutorNetworkProfile, type ReposFinalizeStepStatus } from '@cloud-harness/contracts';
-import { emitTaskTerminalEvent, isTerminalTaskStatus, withEventSavepoint } from './event-outbox.js';
+import { emitApprovalEvent, emitTaskTerminalEvent, isTerminalTaskStatus, withEventSavepoint, type ApprovalEventItem } from './event-outbox.js';
 import type { EncryptedSecret } from './secret-keyring.js';
 import {
   ActiveWorkspaceLimitReachedError,
@@ -355,6 +355,15 @@ type PrivilegeGrantRow = {
   expires_at: number;
   consumed_at: number | null;
 };
+
+/** A privilege grant as an approval event item: ids and state only, never the command. */
+function privilegeEventItem(grant: PrivilegeGrantRecord): ApprovalEventItem {
+  const states = { PENDING: 'PENDING', APPROVED: 'APPROVED', REJECTED: 'DENIED', CONSUMED: 'CONSUMED', EXPIRED: 'EXPIRED' } as const;
+  return {
+    approvalId: grant.id, kind: 'privilege_grant', subject: { type: 'workspace', id: grant.workspaceId }, workspaceId: grant.workspaceId,
+    dashboardUrl: '/dashboard/approvals', state: states[grant.status]
+  };
+}
 
 const fromPrivilegeGrantRow = (row: PrivilegeGrantRow): PrivilegeGrantRecord => ({
   id: row.id,
@@ -1643,10 +1652,13 @@ export class StateStore {
       expiresAt,
       consumedAt: null
     };
-    this.database.prepare(`INSERT INTO privilege_grants
-      (id, owner_id, workspace_id, command, cwd, command_sha256, status, created_at, expires_at, consumed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(record.id, record.ownerId, record.workspaceId, record.command, record.cwd, record.commandSha256, record.status, record.createdAt, record.expiresAt, record.consumedAt);
+    withEventSavepoint(this.database, () => {
+      this.database.prepare(`INSERT INTO privilege_grants
+        (id, owner_id, workspace_id, command, cwd, command_sha256, status, created_at, expires_at, consumed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(record.id, record.ownerId, record.workspaceId, record.command, record.cwd, record.commandSha256, record.status, record.createdAt, record.expiresAt, record.consumedAt);
+      emitApprovalEvent(this.database, record.ownerId, privilegeEventItem(record), now, now);
+    });
     return record;
   }
 
@@ -1703,6 +1715,7 @@ export class StateStore {
         "UPDATE privilege_grants SET status = 'APPROVED' WHERE id = ? AND owner_id = ?"
       ).run(grantId, ownerId);
       const grant = { ...fromPrivilegeGrantRow(row), status: 'APPROVED' as const };
+      emitApprovalEvent(this.database, ownerId, privilegeEventItem(grant), now, now);
       if (onApproved) {
         onApproved(this.database, grant);
       }
@@ -1730,6 +1743,8 @@ export class StateStore {
         "UPDATE privilege_grants SET status = 'REJECTED' WHERE id = ? AND owner_id = ?"
       ).run(grantId, ownerId);
       const grant = { ...fromPrivilegeGrantRow(row), status: 'REJECTED' as const };
+      const decidedAt = Date.now();
+      emitApprovalEvent(this.database, ownerId, privilegeEventItem(grant), decidedAt, decidedAt);
       if (onRejected) {
         onRejected(this.database, grant);
       }

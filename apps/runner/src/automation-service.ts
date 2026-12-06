@@ -53,7 +53,7 @@ import { isGitHubBot } from './automation-github.js';
 import { AUTOMATION_PROVIDER_ADAPTERS, type AutomationProviderRegistry } from './automation-providers.js';
 import { initializeAutomationSchema } from './automation-schema.js';
 import { emitAutomationTerminalEvent, withEventSavepoint } from './event-outbox.js';
-import { recordActivationRequest } from './approval-feed/activation-requests.js';
+import { recordActivationRequest, resolveActivationRequests } from './approval-feed/activation-requests.js';
 import type { EncryptedSecret, SecretKeyring } from './secret-keyring.js';
 import type { CodingActionBroker } from './agent-governance/action-broker.js';
 import { CodingActionCursorError, CodingActionStore } from './agent-governance/action-store.js';
@@ -950,6 +950,7 @@ export class AutomationService {
         keys.scope, keys.trigger, this.now(), row.id
       );
       this.audit(this.database, ownerId, 'automation.rule.updated', 'automation_rule', row.id, generation, { enabled, publishComment: action.publishComment });
+      if (enabled) resolveActivationRequests(this.database, { principalId: ownerId, subjectType: 'automation_rule', subjectId: row.id }, this.now());
       return { rule: this.ruleSummary(this.ownedRule(ownerId, row.id)) };
     });
   }
@@ -960,6 +961,7 @@ export class AutomationService {
       if (row.generation !== expectedGeneration) throw new AutomationsError('CONFLICT', 'rule changed; reload and retry');
       this.database.prepare('DELETE FROM automation_rules WHERE id = ?').run(id);
       this.audit(this.database, ownerId, 'automation.rule.deleted', 'automation_rule', id, row.generation, {});
+      resolveActivationRequests(this.database, { principalId: ownerId, subjectType: 'automation_rule', subjectId: id }, this.now());
       return { deleted: true };
     });
   }

@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   APPROVAL_LIMITS,
@@ -13,11 +12,13 @@ import type { AgentApprovalRecord } from '../agent-governance/approval-store.js'
 import type { PackagePlanRecord } from '../package-store.js';
 import type { PrivilegeGrantRecord, PrivilegeGrantStatus } from '../state-store.js';
 import {
+  ACTIVATION_DASHBOARD_PATHS,
   ActivationRequestStore,
   type ActivationRequestRecord,
   type ActivationSubjectState,
   type ActivationSubjectType
 } from './activation-requests.js';
+import { reauthorizationItemId } from './reauthorization.js';
 
 /**
  * The adapters of the approval feed, one per source. Each one reads only the given principal's rows and
@@ -244,9 +245,6 @@ export function agentActionSource(port: AgentActionPort): FeedSource {
 
 export type ActivationSubjectPort = (principalId: string, type: ActivationSubjectType, id: string) => ActivationSubjectState;
 
-const ACTIVATION_PATHS = {
-  model_profile: '/dashboard/models', automation_rule: '/dashboard/automations', task_recipe: '/dashboard/approvals'
-} as const;
 const ACTIVATION_LABELS = { model_profile: 'model profile', automation_rule: 'automation rule', task_recipe: 'task recipe' } as const;
 
 export function activationSource(database: DatabaseSync, subjectState: ActivationSubjectPort): FeedSource {
@@ -263,7 +261,7 @@ export function activationSource(database: DatabaseSync, subjectState: Activatio
       title: `Enable ${label} ${record.subjectName}`,
       summary: `An MCP client saved the ${label} "${record.subjectName}" disabled. Review and enable it on its settings page; it stays inactive until you do.`,
       subject: { type: record.subjectType, id: record.subjectId }, workspaceId: null,
-      decidable: false, digest: null, dashboardUrl: ACTIVATION_PATHS[record.subjectType],
+      decidable: false, digest: null, dashboardUrl: ACTIVATION_DASHBOARD_PATHS[record.subjectType],
       createdAt: iso(record.createdAt), expiresAt: null, decidedAt: resolvedAt === null ? null : iso(resolvedAt), rememberable: false, risk: null
     });
   };
@@ -283,11 +281,6 @@ export function activationSource(database: DatabaseSync, subjectState: Activatio
 type OAuthRow = { server_id: string; state: 'reauthorization_required' | 'error'; updated_at: number };
 type GitHubRow = { status: 'revoked'; updated_at: number };
 
-/** A stable item id for one broken connection of one principal; derived, so it needs no table. */
-export function reauthorizationItemId(principalId: string, connection: string): string {
-  return `rea_${createHash('sha256').update(`${principalId}\u0000${connection}`).digest('hex').slice(0, 32)}`;
-}
-
 function tableExists(database: DatabaseSync, name: string): boolean {
   return database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
 }
@@ -305,7 +298,7 @@ export function reauthorizationSource(database: DatabaseSync): FeedSource {
         WHERE principal_id = ? AND state IN ('reauthorization_required', 'error') ORDER BY updated_at DESC LIMIT ?`).all(principalId, LIST_BOUND) as OAuthRow[];
       for (const row of rows) {
         result.push(item({
-          approvalId: reauthorizationItemId(principalId, `mcp:${row.server_id}`), kind: 'reauthorization', state: 'PENDING',
+          approvalId: reauthorizationItemId(principalId, { type: 'mcp', serverId: row.server_id }), kind: 'reauthorization', state: 'PENDING',
           title: `Reconnect MCP server ${row.server_id}`,
           summary: row.state === 'error'
             ? 'The MCP server authorization failed. Reconnect it on the MCP servers page.'
@@ -320,7 +313,7 @@ export function reauthorizationSource(database: DatabaseSync): FeedSource {
         .get(principalId) as GitHubRow | undefined;
       if (row) {
         result.push(item({
-          approvalId: reauthorizationItemId(principalId, 'github_user'), kind: 'reauthorization', state: 'PENDING',
+          approvalId: reauthorizationItemId(principalId, { type: 'github_user' }), kind: 'reauthorization', state: 'PENDING',
           title: 'Reconnect your GitHub account',
           summary: 'GitHub refused to renew your user authorization. Reconnect it on the GitHub integration page.',
           subject: { type: 'github_user', id: 'github' }, workspaceId: null, decidable: false, digest: null,

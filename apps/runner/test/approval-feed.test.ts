@@ -22,11 +22,11 @@ import {
   agentActionSource,
   packagePlanSource,
   privilegeGrantSource,
-  reauthorizationItemId,
   reauthorizationSource,
   riskOf,
   type PackagePlanPort
 } from '../src/approval-feed/feed-sources.js';
+import { reauthorizationItemId } from '../src/approval-feed/reauthorization.js';
 import type { PackagePlanRecord } from '../src/package-store.js';
 import { StateStore } from '../src/state-store.js';
 import { initializeNotificationSchema } from '../src/notifications/notification-schema.js';
@@ -192,7 +192,7 @@ describe('approval feed', () => {
     const theirs = context.list({}, stranger).items;
     expect(theirs.map((item) => item.approvalId).sort()).toEqual([context.strangerGrant.id, `pkp_${'b'.repeat(24)}`].sort());
     for (const id of [context.grant.id, context.agentApproval.approvalId, context.activation.requestId, `pkp_${'a'.repeat(24)}`,
-      reauthorizationItemId(OWNER, 'github_user')]) {
+      reauthorizationItemId(OWNER, { type: 'github_user' })]) {
       expect(context.run({ operation: 'approval_feed_get', input: { approvalId: id } }, stranger)).toMatchObject({ ok: false, error: { code: 'APPROVAL_NOT_FOUND' } });
     }
     expect(context.run({ operation: 'approval_feed_decide', input: { approvalId: context.grant.id, decision: 'approve', digest: context.grant.commandSha256 } }, stranger))
@@ -252,7 +252,7 @@ describe('approval feed', () => {
 
   it('refuses to decide link-only items and refuses remember without a rule source', () => {
     const context = setup();
-    for (const approvalId of [context.activation.requestId, reauthorizationItemId(OWNER, 'mcp:linear')]) {
+    for (const approvalId of [context.activation.requestId, reauthorizationItemId(OWNER, { type: 'mcp', serverId: 'linear' })]) {
       expect(context.run({ operation: 'approval_feed_decide', input: { approvalId, decision: 'approve', digest: 'a'.repeat(64) } }))
         .toMatchObject({ ok: false, error: { code: 'APPROVAL_NOT_DECIDABLE' } });
     }

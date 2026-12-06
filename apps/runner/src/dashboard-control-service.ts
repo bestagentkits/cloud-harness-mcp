@@ -105,7 +105,7 @@ import {
   PACKAGE_HISTORY_DEPTH, PackageStore, packageApplyView, packagePlanSummary,
   type PackageApplyRecord, type PackagePlanRecord, type PackageReleaseRecord
 } from './package-store.js';
-import { recordActivationRequest } from './approval-feed/activation-requests.js';
+import { recordActivationRequest, resolveActivationRequests } from './approval-feed/activation-requests.js';
 
 export class DashboardControlService {
   private connectionVerifier?: ModelConnectionVerifier;
@@ -1726,7 +1726,13 @@ export class DashboardControlService {
     action: 'created' | 'updated' | 'activated' | 'disabled' | 'deleted',
     actor: ModelChangeActor
   ): ProfileChangeRecorder {
-    return (database, profile) => this.auditProfile(database, principalId, action, profile, actor);
+    return (database, profile) => {
+      this.auditProfile(database, principalId, action, profile, actor);
+      // Enabling or deleting a profile answers an MCP client's request to enable it, in the same transaction.
+      if (action === 'activated' || action === 'deleted') {
+        resolveActivationRequests(database, { principalId, subjectType: 'model_profile', subjectId: profile.id }, Date.now());
+      }
+    };
   }
 
   private auditProfile(
