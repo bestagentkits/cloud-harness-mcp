@@ -60,8 +60,12 @@ const dataFor: Record<string, unknown> = {
   policy_revision_get: { revision },
   policy_diff: { changes: [{ path: 'allowedActionClasses', before: '["read"]', after: '["read","edit"]' }] },
   policy_rollback: { head: revision, weakenings: [] },
-  policy_simulate: { decision, effective }
+  policy_simulate: { decision, effective },
+  recipe_list: { recipes: [], truncated: false },
+  recipe_approve: { recipe: { repository: 'acme/widgets', name: 'test', state: 'approved', detected: null, approved: null } },
+  recipe_revoke: { recipe: { repository: 'acme/widgets', name: 'test', state: 'suggested', detected: null, approved: null } }
 };
+const recipeDigest = 'c'.repeat(64);
 
 type Reply = { status: number; headers: Record<string, string | string[] | undefined>; json: any };
 let server: Server;
@@ -248,6 +252,39 @@ describe('dashboard agent policy BFF', () => {
     expect(JSON.stringify(internal.json)).not.toContain('/var/lib');
     nextReply = () => ({ ok: true, data: { unexpected: true } });
     expect((await send('/api/v1/agent-policies')).status).toBe(503);
+  });
+
+  it('lists recipes and forwards approve and revoke behind CSRF with exactly the reviewed argv and digest', async () => {
+    expect((await send('/api/v1/agent-policies/recipes')).status).toBe(200);
+    expect(requests.at(-1)).toEqual({ version: 1, principal, operation: 'recipe_list', input: {} });
+    expect((await send('/api/v1/agent-policies/recipes?repository=acme/widgets')).status).toBe(200);
+    expect(requests.at(-1)).toEqual({ version: 1, principal, operation: 'recipe_list', input: { repository: 'acme/widgets' } });
+    const headers = await mutationHeaders();
+    const approve = { repository: 'acme/widgets', name: 'test', argv: ['npm', 'run', 'test'], manifestDigest: recipeDigest };
+    const approved = await send('/api/v1/agent-policies/recipes/approve', { method: 'POST', headers, body: JSON.stringify(approve) });
+    expect(approved.status).toBe(200);
+    expect(approved.json.data).toEqual(dataFor.recipe_approve);
+    expect(requests.at(-1)).toEqual({ version: 1, principal, operation: 'recipe_approve', input: approve });
+    const revoked = await send('/api/v1/agent-policies/recipes/revoke', { method: 'POST', headers, body: JSON.stringify({ repository: 'acme/widgets', name: 'test' }) });
+    expect(revoked.status).toBe(200);
+    expect(requests.at(-1)).toEqual({ version: 1, principal, operation: 'recipe_revoke', input: { repository: 'acme/widgets', name: 'test' } });
+  });
+
+  it('refuses a recipe approval without CSRF, for a shell argv, or naming another principal', async () => {
+    const headers = await mutationHeaders();
+    const approve = { repository: 'acme/widgets', name: 'test', argv: ['npm', 'run', 'test'], manifestDigest: recipeDigest };
+    expect((await send('/api/v1/agent-policies/recipes/approve', { method: 'POST', headers: { ...headers, 'x-csrf-token': 'wrong' }, body: JSON.stringify(approve) })).status).toBe(403);
+    for (const body of [
+      { ...approve, argv: ['sh', '-c', 'npm test'] },
+      { ...approve, argv: ['npm', 'run', 'deploy'] },
+      { ...approve, name: 'lint' as const },
+      { ...approve, manifestDigest: 'not-a-digest' },
+      { ...approve, repository: 'Acme/Widgets' },
+      { ...approve, principal: { kind: 'owner', ownerId: 'intruder' } }
+    ]) {
+      expect((await send('/api/v1/agent-policies/recipes/approve', { method: 'POST', headers, body: JSON.stringify(body) })).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(requests).toHaveLength(0);
   });
 
   it('answers 503 when the runner client has no agent policy channel', async () => {

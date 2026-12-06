@@ -73,7 +73,19 @@ export const PROXY_PARAMETERS: Record<ProxyOperation, TSchema> = {
   }, { additionalProperties: false }),
   // The runner brokers these: every command is gated by policy before it reaches the executor.
   exec_run: Type.Object({
-    command: Type.String({ minLength: 1, maxLength: 4_096, description: 'Space-separated build or test command' }),
+    command: Type.Optional(Type.String({ minLength: 1, maxLength: 4_096, description: 'Space-separated build or test command of plain tokens. Provide exactly one of command, argv or recipe.' })),
+    argv: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 512 }), {
+      minItems: 1, maxItems: 64,
+      description: 'Program and arguments run with no shell; each element is one literal argument, so use it for arguments with spaces or quotes. Provide exactly one of command, argv or recipe.'
+    })),
+    recipe: Type.Optional(Type.String({
+      enum: ['test', 'lint', 'typecheck', 'build'],
+      description: 'Run the project recipe of this name (npm run <name> or make <name>, detected from the repository root). It runs without approval only when the owner approved it for the current manifest. Provide exactly one of command, argv or recipe; omit cwd.'
+    })),
+    env: Type.Optional(Type.Record(Type.String({ pattern: '^[A-Z][A-Z0-9_]{0,63}$' }), Type.String({ maxLength: 1_024 }), {
+      maxProperties: 16,
+      description: 'Environment variables for the command, from NODE_ENV, CI, FORCE_COLOR, GOFLAGS, PYTEST_ADDOPTS and VITEST_* only; policy may narrow this list.'
+    })),
     cwd: Type.Optional(PATH),
     timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 300_000 })),
     maxOutputBytes: Type.Optional(Type.Integer({ minimum: 1_024, maximum: 1_048_576 }))

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  AGENT_POLICY_LIMITS,
   AgentActionDescriptorSchema,
   AgentGovernedRunSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
@@ -11,6 +10,7 @@ import {
   CapabilityPresetSchema,
   HarnessError,
   presetWithin,
+  TaskRecipeRepositorySchema,
   type AgentActionDescriptor,
   type AgentActionDescriptorInput,
   type AgentGovernedRun,
@@ -25,7 +25,8 @@ import {
   type CodingShipAction,
   type GateContext,
   type GateDecision,
-  type RunnerResponse
+  type RunnerResponse,
+  type TaskRecipeCandidate
 } from '@cloud-harness/contracts';
 import type { AgentActionTraceSink } from '../agent-trace-recorder.js';
 import { traceInputDigest } from '../agent-trace-recorder.js';
@@ -33,9 +34,8 @@ import { CodingActionStore, type CodingActionRecord } from './action-store.js';
 import type { AgentPolicyService } from './policy-service.js';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type ActionBroker } from './ports.js';
 import { PACKAGE_MANIFESTS } from './sensitive-paths.js';
-
-/** Token shape the policy command scope uses; anything else is shell syntax the gate cannot analyze. */
-const PLAIN_COMMAND = /^[A-Za-z0-9._:@/=+-]+(?: [A-Za-z0-9._:@/=+-]+)*$/u;
+import { brokeredExecInput, plainArgv, planBrokeredExec, recipeExecInput } from './brokered-exec.js';
+import type { TaskRecipeStore } from './task-recipes.js';
 
 const EDIT_OPERATIONS = new Set<AgentProxyOperation>(['files_write', 'files_write_batch', 'files_apply_patch', 'files_move', 'files_mkdir', 'files_delete']);
 /** Brokered reads: decided as `read` and recorded, but they change nothing. */
@@ -138,10 +138,21 @@ export type CodingActionBrokerOptions = {
    */
   policies: Pick<AgentPolicyService, 'decide' | 'evaluate'>;
   workspaces: CodingWorkspaceFacts;
+  /**
+   * Project recipes: the owner's approval pins, and detection over the workspace checkout. Without
+   * them an agent's `recipe` input is refused as unsupported.
+   */
+  recipes?: CodingRecipes | undefined;
   /** Preset admission for interactive spawns; without it every spawn that names a preset is refused. */
   presets?: CodingPresetPolicies | undefined;
   traces?: AgentActionTraceSink | undefined;
   now?: () => number;
+};
+
+export type CodingRecipes = {
+  pins: Pick<TaskRecipeStore, 'pin'>;
+  /** Detects the recipe candidates of the workspace's checkout now, from its manifests. */
+  detect(ownerId: string, workspaceId: string, signal?: AbortSignal): Promise<TaskRecipeCandidate[]>;
 };
 
 export type AgentToolRequest = {
@@ -196,13 +207,7 @@ function refusal(code: string, message: string, data?: Record<string, unknown>):
   };
 }
 
-/** Splits a plain command into argv; null when it contains anything but plain tokens. */
-export function plainArgv(command: string): string[] | null {
-  const trimmed = command.trim();
-  if (!PLAIN_COMMAND.test(trimmed)) return null;
-  const argv = trimmed.split(' ');
-  return argv.length <= AGENT_POLICY_LIMITS.maxCommandTokens && argv.every((token) => token.length <= 512) ? argv : null;
-}
+export { plainArgv };
 
 /**
  * The GitHub `owner/name` of a credential-free `https://github.com/owner/name(.git)` clone URL; null for
@@ -253,6 +258,7 @@ export class CodingActionBroker implements ActionBroker {
   readonly workspaces: CodingWorkspaceFacts;
   private readonly presets: CodingPresetPolicies | undefined;
   private readonly traces: AgentActionTraceSink | undefined;
+  private readonly recipes: CodingRecipes | undefined;
   private readonly now: () => number;
 
   constructor(options: CodingActionBrokerOptions) {
@@ -262,6 +268,7 @@ export class CodingActionBroker implements ActionBroker {
     this.workspaces = options.workspaces;
     this.presets = options.presets;
     this.traces = options.traces;
+    this.recipes = options.recipes;
     this.now = options.now ?? Date.now;
     this.actions = new CodingActionStore(options.database, this.now);
   }
@@ -620,20 +627,33 @@ export class CodingActionBroker implements ActionBroker {
     let toolInput = request.toolInput;
     let descriptor: AgentActionDescriptorInput;
     let step: CodingActionStep;
+    let recipe: { name: TaskRecipeCandidate['name']; manifestDigest: string } | undefined;
+    if (request.operation === 'exec_run' && toolInput.recipe !== undefined) {
+      // A recipe runs the argv detection builds from the checkout's manifests now, never one the agent sends.
+      const resolved = await this.resolveRecipe(request, toolInput);
+      if (!resolved.ok) {
+        return { ok: false, message: 'invalid tool input', error: { code: 'INVALID_INPUT', message: resolved.message, retryable: false }, truncated: false };
+      }
+      toolInput = resolved.toolInput;
+      recipe = { name: resolved.candidate.name, manifestDigest: resolved.candidate.manifestDigest };
+    }
     if (request.operation === 'exec_run') {
       step = 'exec_run';
-      const command = typeof toolInput.command === 'string' ? toolInput.command : '';
-      const argv = plainArgv(command);
-      const cwd = typeof toolInput.cwd === 'string' ? toolInput.cwd : '.';
-      descriptor = { version: 1, actionClass: 'test', repository: binding.repository, ...(cwd !== '.' ? { paths: [cwd] } : {}), ...(argv ? { command: argv } : {}) };
-      if (!argv) {
-        const record = this.refuse({ ...base, step, descriptor: { version: 1, actionClass: 'test', repository: binding.repository } }, 'COMMAND_UNSUPPORTED');
-        return refusal('COMMAND_UNSUPPORTED', 'commands must be plain space-separated tokens without shell syntax', { actionId: record.actionId });
+      const plan = planBrokeredExec(binding.repository, toolInput);
+      if (!plan.ok) {
+        if (plan.code === 'INVALID_INPUT') {
+          return { ok: false, message: 'invalid tool input', error: { code: 'INVALID_INPUT', message: plan.message, retryable: false }, truncated: false };
+        }
+        const record = this.refuse({ ...base, step, descriptor: plan.descriptor }, plan.code);
+        return refusal(plan.code, plan.message, { actionId: record.actionId });
       }
-      // The broker owns these fields: an agent command never runs privileged, detached or with a grant.
-      const { approvalGrantToken: _grant, ...rest } = toolInput;
-      void _grant;
-      toolInput = { ...rest, privileged: false, async: false };
+      descriptor = recipe ? { ...plan.descriptor, recipe } : plan.descriptor;
+      const parsed = AgentActionDescriptorSchema.safeParse(descriptor);
+      // The executor receives the argv the gate analyzes, never the agent's original array, and the
+      // broker owns the rest: an agent command never runs privileged, detached or with a grant.
+      toolInput = brokeredExecInput(toolInput, plan.form, plan.cwd, parsed.success ? parsed.data.command ?? [] : [], {
+        keys: parsed.success ? parsed.data.envKeys ?? [] : [], values: plan.env
+      });
     } else if (BROKERED_READS.has(request.operation)) {
       step = request.operation as CodingActionStep;
       descriptor = { version: 1, actionClass: 'read', repository: binding.repository };
@@ -688,11 +708,35 @@ export class CodingActionBroker implements ActionBroker {
   }
 
   private decide(binding: CodingBinding, descriptor: AgentActionDescriptor, usage: CodingUsage | null, signal: AbortSignal | undefined): Promise<GateDecision> {
-    return this.executionDecision(binding.principalId, binding.projectId, descriptor, this.context(binding, usage), signal);
+    return this.executionDecision(binding.principalId, binding.projectId, descriptor, this.context(binding, usage, descriptor), signal);
   }
 
-  /** Runtime facts the gate re-checks: usage, pinned revisions, workspace generation and revocation. */
-  private context(binding: CodingBinding, usage: CodingUsage | null): GateContext {
+  /**
+   * Turns an agent's `recipe` input into the argv input the rest of exec_run brokering analyzes. The
+   * recipe runs at the checkout root with the detected argv; `command`, `argv` and `cwd` are refused
+   * with it so nothing the agent sends changes what runs.
+   */
+  private async resolveRecipe(request: AgentToolRequest, toolInput: Record<string, unknown>): Promise<
+    { ok: true; toolInput: Record<string, unknown>; candidate: TaskRecipeCandidate } | { ok: false; message: string }
+  > {
+    if (!this.recipes) return { ok: false, message: 'project recipes are not available on this instance' };
+    const plan = recipeExecInput(toolInput);
+    if (!plan.ok) return plan;
+    let candidates: TaskRecipeCandidate[];
+    try {
+      candidates = await this.recipes.detect(request.ownerId, request.workspaceId, request.signal);
+    } catch (error) {
+      // Uncommitted manifest changes are the agent's to resolve, so that refusal says which files.
+      const conflict = error instanceof HarnessError && error.code === 'CONFLICT' ? error.message : undefined;
+      return { ok: false, message: conflict ?? 'the repository manifests could not be read' };
+    }
+    const candidate = candidates.find((entry) => entry.name === plan.name);
+    if (!candidate) return { ok: false, message: `the repository does not define a ${plan.name} recipe` };
+    return { ok: true, toolInput: { ...plan.toolInput, argv: [...candidate.argv] }, candidate };
+  }
+
+  /** Runtime facts the gate re-checks: usage, pinned revisions, workspace generation, revocation and a recipe's approval pin. */
+  private context(binding: CodingBinding, usage: CodingUsage | null, descriptor?: AgentActionDescriptor): GateContext {
     // Only runs admitted before this one count, so the run admitted first keeps its slot at every action.
     const automations = this.database.prepare(`SELECT COUNT(*) AS count FROM automation_workflows WHERE owner_id = ? AND id != ?
       AND project_id IS NOT NULL AND state IN ('STARTING', 'RUNNING', 'WAITING_FOR_HUMAN')
@@ -712,8 +756,16 @@ export class CodingActionBroker implements ActionBroker {
         ? { workspaceGeneration: { pinned: binding.workspaceGeneration, current } }
         : {}),
       revoked,
+      ...(descriptor?.recipe ? { recipePin: this.recipePin(binding, descriptor.recipe.name) } : {}),
       ...(binding.preset ? { preset: binding.preset } : {})
     };
+  }
+
+  /** Read at every decision, so a revoked or re-approved recipe takes effect on the next action. */
+  private recipePin(binding: CodingBinding, name: TaskRecipeCandidate['name']): GateContext['recipePin'] {
+    const repository = TaskRecipeRepositorySchema.safeParse(binding.repository.toLowerCase());
+    if (!this.recipes || !repository.success) return null;
+    return this.recipes.pins.pin(binding.principalId, repository.data, name);
   }
 
   private trace(binding: CodingBinding, record: CodingActionRecord, requestId: string | undefined, startedAt: number, endedAt: number): void {

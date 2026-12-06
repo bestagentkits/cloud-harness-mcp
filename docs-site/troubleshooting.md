@@ -588,3 +588,19 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 1. Raising the agent's budget does not help. Wait for the provider's limit to reset, or pick another model profile.
 2. Continue the work with `continueFrom` when `agent_status` reports `session.continuable: true`, or spawn a new agent.
 3. If it happens on every run, check the provider account's rate limits and status page with the operator.
+
+### 48. An agent ends `FAILED` with `dependency bootstrap failed: ...`
+**Cause:** On a `dependency-access` workspace the runner installs the checkout's npm lockfile before the agent starts, then runs the agent's tools in a network-disabled sandbox. One of those steps failed, so the agent did not start and no model lease or agent container was created. The reason names the step:
+- `DEPENDENCY_EGRESS_UNAVAILABLE`: the host firewall attestation failed, so nothing was installed.
+- `package-lock.json was refused: ...`: the lockfile has an entry that is not a registry tarball with a sha512 integrity (for example a Git, file or link dependency), is a symlink, or is too large.
+- `npm ci exited with N: ...`: the install itself failed; the reason ends with the redacted tail of its output.
+- `npm-shrinkwrap.json is not supported by the dependency bootstrap`: npm would prefer the shrinkwrap over the admitted lockfile, so the install refuses it. Remove the shrinkwrap, or spawn with `dependencyBootstrap: "none"`.
+- `needs package-lock.json at the checkout root` or `needs a workspace with a single checkout`: `dependencyBootstrap: "lockfile"` was requested where it cannot run.
+- `the agent tool sandbox ...`: the sandbox could not be created, or Docker did not report it as network-disabled.
+
+**Fix:**
+1. For an egress failure, confirm the firewall from the Settings page (see [Settings](/dashboard/settings)).
+2. For a refused lockfile, fix the dependency, or spawn with `dependencyBootstrap: "none"` and a new idempotency key to start the agent without installing.
+3. For an install or sandbox failure, check `workspace_status`, then retry `agent_spawn` with a new idempotency key.
+
+The bootstrap never falls back to running agent tools with network access. Agent commands on a `dependency-access` workspace see no runtime secret, including `GH_TOKEN`, so use the brokered Git tools to publish.

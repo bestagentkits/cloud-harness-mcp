@@ -17,7 +17,7 @@ import type { NotificationService } from './notifications/notification-service.j
 import { registerNotificationRoutes } from './notifications/notification-router.js';
 import { registerAgentApprovalRoutes } from './agent-governance/approval-router.js';
 
-const logger = pino({ level: process.env.LOG_LEVEL ?? 'info', redact: ['req.headers.authorization', 'authorization', '*.token', '*.content', '*.command'] });
+const logger = pino({ level: process.env.LOG_LEVEL ?? 'info', redact: ['req.headers.authorization', 'authorization', '*.token', '*.content', '*.command', '*.argv', '*.env'] });
 
 /** Holds the base64 form of an 8 MiB skills archive plus the operation envelope around it. */
 const DASHBOARD_OPERATION_BODY_LIMIT = '12mb';

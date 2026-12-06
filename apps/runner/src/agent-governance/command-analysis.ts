@@ -132,6 +132,20 @@ function scriptPlatformPrograms(source: string): string[] {
 // ---------------------------------------------------------------- command words
 
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/u;
+
+/**
+ * The names a plain command assigns before its program (`CI=1 npm test` sets `CI`). The broker adds them
+ * to the descriptor's `envKeys`, so a policy that narrows `envKeys` governs them like `env` entries.
+ */
+export function leadingAssignmentNames(argv: readonly string[]): string[] {
+  const names: string[] = [];
+  for (const token of argv) {
+    const assignment = ASSIGNMENT.exec(token);
+    if (!assignment) break;
+    names.push(assignment[1] as string);
+  }
+  return names;
+}
 const SAFE_VARIABLES = new Set(['CI', 'NODE_ENV', 'FORCE_COLOR', 'NO_COLOR', 'TZ', 'LANG', 'LC_ALL', 'DEBUG']);
 /** npm settings that only change output or prompts; any other one can name a program, script or config. */
 const NPM_SAFE_SETTINGS = new Set(['loglevel', 'color', 'progress', 'fund', 'audit', 'update_notifier', 'yes']);

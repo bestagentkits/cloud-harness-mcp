@@ -259,6 +259,25 @@ async function command(program, args, { cwd = getWorkspaceRoot(), env = process.
   });
 }
 
+/** The harness wrapper directory the executor's login shell puts first on PATH. */
+const HARNESS_BIN = '/opt/harness/bin';
+function argvEnvironment() {
+  const path = process.env.PATH ?? '';
+  return { ...process.env, PATH: path.split(':').includes(HARNESS_BIN) ? path : `${HARNESS_BIN}:${path}` };
+}
+
+/** Caller env entries: string values under upper-case identifiers only, as a last line of defence. */
+function execEnvironment(env) {
+  if (env === undefined || env === null) return {};
+  if (typeof env !== 'object' || Array.isArray(env)) throw new Error('env must be an object');
+  const result = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (!/^[A-Z][A-Z0-9_]{0,63}$/u.test(key) || typeof value !== 'string' || value.includes('\0')) throw new Error('env entries must be upper-case keys with string values');
+    result[key] = value;
+  }
+  return result;
+}
+
 const gitArgs = (args) => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', ...args];
 async function git(args, options = {}) {
   return await command('git', gitArgs(args), { ...options, env: { ...gitEnvironment, ...options.env } });
@@ -1551,7 +1570,15 @@ const handlers = {
   },
   async exec_run(input) {
     const cwd = await safePath(input.cwd ?? '.');
-    const result = await command('/bin/bash', ['-lc', input.command], { cwd, timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes });
+    // A structured argv runs as exactly one process with exactly these arguments: no shell parses it,
+    // so it is the argv the runner's policy gate analyzed. The program resolves against the same PATH
+    // the login shell builds (/etc/profile.d/harness.sh puts the harness wrappers, such as npx, first).
+    // `env` was validated by the runner against the platform allowlist; it is layered over the
+    // executor environment and never logged.
+    const extra = execEnvironment(input.env);
+    const result = Array.isArray(input.argv)
+      ? await command(input.argv[0], input.argv.slice(1), { cwd, env: { ...argvEnvironment(), ...extra }, timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes })
+      : await command('/bin/bash', ['-lc', input.command], { cwd, env: { ...process.env, ...extra }, timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes });
     return ok(`Command exited with ${result.exitCode}`, result, { truncated: result.truncated });
   },
   async git_status() {
