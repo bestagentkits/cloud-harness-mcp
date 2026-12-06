@@ -29,7 +29,9 @@ import { PACKAGE_MANIFESTS } from './sensitive-paths.js';
 /** Token shape the policy command scope uses; anything else is shell syntax the gate cannot analyze. */
 const PLAIN_COMMAND = /^[A-Za-z0-9._:@/=+-]+(?: [A-Za-z0-9._:@/=+-]+)*$/u;
 
-const EDIT_OPERATIONS = new Set<AgentProxyOperation>(['files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'files_delete']);
+const EDIT_OPERATIONS = new Set<AgentProxyOperation>(['files_write', 'files_write_batch', 'files_apply_patch', 'files_move', 'files_mkdir', 'files_delete']);
+/** Brokered reads: decided as `read` and recorded, but they change nothing. */
+const BROKERED_READS = new Set<AgentProxyOperation>(['git_status', 'git_diff', 'git_log', 'github_read']);
 const BROKERED_ONLY = new Set<AgentProxyOperation>(BROKERED_ONLY_PROXY_OPERATIONS);
 const ACTIVE_STATES = new Set(['STARTING', 'RUNNING']);
 
@@ -148,6 +150,10 @@ export function editActionClass(paths: readonly string[]): 'edit' | 'package_ins
 }
 
 function pathsOf(operation: AgentProxyOperation, input: Record<string, unknown>): string[] {
+  if (operation === 'files_write_batch') {
+    const files = Array.isArray(input.files) ? input.files as unknown[] : [];
+    return files.map((file) => (file as { path?: unknown } | null)?.path).filter((value): value is string => typeof value === 'string');
+  }
   if (operation === 'files_move') return [input.source, input.destination].filter((value): value is string => typeof value === 'string');
   return typeof input.path === 'string' ? [input.path] : [];
 }
@@ -419,8 +425,8 @@ export class CodingActionBroker implements ActionBroker {
       const { approvalGrantToken: _grant, ...rest } = toolInput;
       void _grant;
       toolInput = { ...rest, privileged: false, async: false };
-    } else if (request.operation === 'git_status' || request.operation === 'git_diff') {
-      step = request.operation;
+    } else if (BROKERED_READS.has(request.operation)) {
+      step = request.operation as CodingActionStep;
       descriptor = { version: 1, actionClass: 'read', repository: binding.repository };
     } else {
       step = request.operation as CodingActionStep;

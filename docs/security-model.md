@@ -559,8 +559,10 @@ runner publishes":
   branch are ignored.
 - **Every action goes through one gate.** The coding broker
   ([`apps/runner/src/agent-governance/action-broker.ts`](../apps/runner/src/agent-governance/action-broker.ts))
-  sits between the agent's tool calls and the workspace. Edits, `exec_run`,
-  `git_status` and `git_diff` are described as an action and decided by the
+  sits between the agent's tool calls and the workspace. Edits (including
+  `files_write_batch`, decided over every path it writes), `exec_run`, and the
+  brokered reads `git_status`, `git_diff`, `git_log` and `github_read` are
+  described as an action and decided by the
   same evaluator the Dashboard simulation uses. The revisions the run started
   under are pinned, so a policy edit or rollback stops it, and each call
   re-checks revocation (workflow state and workspace generation), the run's
@@ -568,7 +570,9 @@ runner publishes":
   `REQUIRE_APPROVAL` fails closed with `ACTION_REQUIRES_APPROVAL`; only the
   runner's own steps can wait for an owner approval (below). A refused call
   never reaches the workspace. Editing a lockfile or package
-  manifest is a `package_install` action, not an `edit`.
+  manifest is a `package_install` action, not an `edit`. `github_read` runs in
+  the runner with a read-scoped GitHub App credential and serves only the
+  read-only actions; the agent's executor never receives the credential.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs
   the rule's verify command (argv only, no shell), and only if it passes does

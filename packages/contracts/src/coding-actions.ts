@@ -27,15 +27,21 @@ export const CODING_LIMITS = {
 
 /**
  * Tools a coding agent is granted. Deleting files stays off, as in the dashboard code-editing preset;
- * `exec_run`, `git_status` and `git_diff` exist only behind the coding broker.
+ * the brokered-only operations exist only behind the coding broker.
  */
 export const CODING_PROXY_OPERATIONS = [
   'files_list', 'files_read', 'files_write', 'files_apply_patch', 'files_move', 'files_mkdir',
-  'grep_search', 'symbols_search', 'symbols_references', 'exec_run', 'git_status', 'git_diff'
+  'grep_search', 'symbols_search', 'symbols_references', 'exec_run', 'git_status', 'git_diff',
+  'files_write_batch', 'git_log', 'github_read'
 ] as const satisfies readonly AgentProxyOperation[];
 
-/** Proxy operations only a coding broker may execute. Without a coding binding the runner refuses them. */
-export const BROKERED_ONLY_PROXY_OPERATIONS = ['exec_run', 'git_status', 'git_diff'] as const satisfies readonly AgentProxyOperation[];
+/**
+ * Proxy operations only a coding broker may execute: each one is decided by the policy gate and leaves a
+ * receipt. Without a coding binding the runner refuses them.
+ */
+export const BROKERED_ONLY_PROXY_OPERATIONS = [
+  'exec_run', 'git_status', 'git_diff', 'files_write_batch', 'git_log', 'github_read'
+] as const satisfies readonly AgentProxyOperation[];
 
 export const CodingActionIdSchema = z.string().regex(/^act_[a-f0-9]{32}$/u);
 /** An owner approval of one runner step of a coding workflow. */
@@ -53,7 +59,8 @@ export const CodingActionOriginSchema = z.enum(['agent', 'runner']);
 
 export const CodingActionStepSchema = z.enum([
   'files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'exec_run', 'git_status', 'git_diff',
-  'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr'
+  'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr',
+  'files_write_batch', 'git_log', 'github_read'
 ]);
 
 /** Phases of the runner-owned part of a coding workflow, after the agent has finished editing. */

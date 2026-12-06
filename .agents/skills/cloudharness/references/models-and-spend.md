@@ -139,7 +139,8 @@ owner. No MCP tool sets or clears the default.
   tool returns images yet, so `imageInput` has no effect today; once one does,
   it applies only when the catalog reports vision for the model.
 - `maxProxyOperations` is the ceiling an agent on this profile may request.
-  Include `exec_run`, `git_status` or `git_diff` only for a profile the owner
+  Include the brokered `exec_run`, `git_status`, `git_diff`,
+  `files_write_batch`, `git_log` or `github_read` only for a profile the owner
   uses in a coding automation: an `agent_spawn` that requests them is refused
   with `FORBIDDEN` (403, not retryable), so run commands yourself instead.
 - The result is `{profile, replayed, activation: "dashboard_required"}` and the

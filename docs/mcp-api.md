@@ -434,10 +434,11 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   requested proxy-tool subset before launch. Its result is an acknowledgement
   with an opaque ID, generation, status, and replay flag—not prompt
   completion.
-  The proxy-tool enum also lists `exec_run`, `git_status` and `git_diff`, and
-  a profile's `maxProxyOperations` may hold up to 13 entries, so an owner can
-  build a profile for coding automations. Those three are granted only to an
-  agent a coding automation starts, where the coding broker decides each call
+  The proxy-tool enum also lists the brokered operations `exec_run`,
+  `git_status`, `git_diff`, `files_write_batch`, `git_log` and `github_read`,
+  and a profile's `maxProxyOperations` may hold every entry of the enum, so an
+  owner can build a profile for coding automations. The brokered operations
+  are granted only to an agent a coding automation starts, where the coding broker decides each call
   ([security model](security-model.md#coding-automations)); an MCP client that
   requests them is refused with `FORBIDDEN` (403, not retryable) before any
   agent exists.

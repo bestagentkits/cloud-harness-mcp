@@ -394,7 +394,7 @@ short-lived container with install scripts off. Only lockfiles that pin every pa
 to a registry tarball with a sha512 integrity are accepted.
 
 The rule's model profile must allow the coding tools, including the policy-gated
-`exec_run`, `git_status`, and `git_diff`; see
+`exec_run`, `git_status`, `git_diff`, `files_write_batch`, `git_log`, and `github_read`; see
 [Models](/dashboard/models) for how to add them.
 
 ## Not yet supported

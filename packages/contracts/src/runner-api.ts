@@ -372,7 +372,10 @@ export const AgentProxyOperationSchema = z.enum([
   'symbols_references',
   'exec_run',
   'git_status',
-  'git_diff'
+  'git_diff',
+  'files_write_batch',
+  'git_log',
+  'github_read'
 ]);
 
 /**
@@ -391,13 +394,17 @@ export const AGENT_PROXY_REPLAY_CLASS = {
   symbols_references: 'read-safe',
   git_status: 'read-safe',
   git_diff: 'read-safe',
+  git_log: 'read-safe',
+  github_read: 'read-safe',
   files_write: 'conditional-write',
   files_apply_patch: 'conditional-write',
   files_mkdir: 'conditional-write',
   files_delete: 'destructive',
   files_move: 'destructive',
   // A command's effect cannot be observed afterwards, so a lost outcome always stays unknown.
-  exec_run: 'destructive'
+  exec_run: 'destructive',
+  // Several files land together; a lost outcome is not reconciled file by file, so it stays unknown.
+  files_write_batch: 'destructive'
 } as const satisfies Record<z.infer<typeof AgentProxyOperationSchema>, AgentProxyReplayClass>;
 
 /**

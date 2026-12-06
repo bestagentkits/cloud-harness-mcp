@@ -7768,15 +7768,26 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
       validated.maxOutputBytes = Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes);
     }
+    if (operation === 'files_write_batch') {
+      // An agent batch lands whole or not at all; the effect ledger, not a stored key, makes it idempotent.
+      validated.atomic = true;
+      delete validated.idempotencyKey;
+    }
+    if (operation === 'github_read' && requiredGitHubPermissions(validated.action as string)?.write !== false) {
+      throw new HarnessError('FORBIDDEN', 'agent GitHub access is read-only', 403, false);
+    }
     const before = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
     if (before.generation !== request.workspaceGeneration || before.networkProfile !== 'network-none') {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);
     }
     // An agent's repositoryId confines its call to that checkout, exactly as the direct tool does.
     const scoped = this.scopeRecordForOperation(before, operation, validated);
-    const result = prepareSearchInput(operation, validated)
-      ? await this.searchAllRepositories(scoped, operation as SearchOperation, validated, request.signal)
-      : await this.runWorker(scoped, operation, validated, request.signal);
+    // GitHub reads run in the runner with its own brokered credential; nothing reaches the executor.
+    const result = operation === 'github_read'
+      ? await this.execute({ kind: 'owner', ownerId: request.ownerId }, 'github_read', { ...validated, workspaceId: request.workspaceId }, request.signal)
+      : prepareSearchInput(operation, validated)
+        ? await this.searchAllRepositories(scoped, operation as SearchOperation, validated, request.signal)
+        : await this.runWorker(scoped, operation, validated, request.signal);
     const after = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
     if (after.generation !== request.workspaceGeneration || after.networkProfile !== 'network-none') {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);

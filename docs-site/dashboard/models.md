@@ -368,7 +368,8 @@ Before saving, the wizard shows the full permission change: operations added, re
 kept compared with the saved revision (or with nothing, for a new or duplicated profile).
 
 A profile used by [coding automations](/dashboard/automations#coding-runs) also needs the
-three policy-gated operations `exec_run`, `git_status`, and `git_diff`. The wizard does not
+policy-gated operations `exec_run`, `git_status`, `git_diff`, `files_write_batch`, `git_log`,
+and `github_read`. The wizard does not
 offer them; they are added with the `model_profile_create` or `model_profile_update` MCP
 tools. Editing such a profile in the wizard keeps them and lists them on the review step;
 a duplicate drops them. Only an agent a coding automation starts can use them, and the
