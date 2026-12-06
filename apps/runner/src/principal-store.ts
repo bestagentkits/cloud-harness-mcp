@@ -1354,10 +1354,13 @@ const KNOWLEDGE_ITEMS_V18_INDEXES_SQL = `
 /**
  * Schema v10 copied each legacy memory into knowledge_items under a derived `kn_` id, filed
  * repository memories under a synthetic project, and never redacted, updated or retired those
- * copies. The repair links each copy to its memory and retires the copy of a memory that is
- * deleted or expired. It moves nothing into the repository scope that agent admission reads: the
- * memory copy (run at runner start and from the Dashboard) rewrites each remaining copy from its
- * live memory through the secret redactor, which this schema step cannot reach.
+ * copies. The repair links each copy to its memory, retires the copy of a memory that is deleted
+ * or expired, and marks every remaining copy out of date (`updated_at = 0`, older than any memory
+ * write). It moves nothing into the repository scope that agent admission reads: the memory copy
+ * (run at runner start and from the Dashboard) counts each marked copy as pending and rewrites it
+ * from its live memory through the secret redactor, which this schema step cannot reach. Without
+ * the mark an owner or workspace copy would look current, since v10 kept the memory's scope and
+ * `updated_at`. A copy the owner deleted stays deleted and is not rewritten.
  */
 function repairImportedMemoryMirrors(database: DatabaseSync): void {
   const hasMemories = (database.prepare("SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='memories'").get() as { count: number }).count;
@@ -1373,13 +1376,18 @@ function repairImportedMemoryMirrors(database: DatabaseSync): void {
   `).all() as unknown as { memory_id: string; principal_id: string; memory_deleted_at: number | null; memory_expires_at: number; item_id: string; item_deleted_at: number | null }[];
   const link = database.prepare('UPDATE knowledge_items SET source_memory_id = ? WHERE id = ?');
   const retire = database.prepare('UPDATE knowledge_items SET deleted_at = ?, generation = generation + 1, updated_at = ? WHERE id = ?');
+  const markOutOfDate = database.prepare('UPDATE knowledge_items SET updated_at = 0 WHERE id = ?');
   const dropSearch = database.prepare('DELETE FROM knowledge_fts WHERE item_id = ?');
   const dropJobs = database.prepare('DELETE FROM knowledge_index_jobs WHERE principal_id = ? AND item_id = ?');
   const dropLinks = database.prepare('DELETE FROM knowledge_links WHERE principal_id = ? AND (source_id = ? OR target_id = ?)');
   for (const row of rows) {
     link.run(row.memory_id, row.item_id);
+    if (row.item_deleted_at !== null) continue;
     const memoryGone = row.memory_deleted_at !== null || row.memory_expires_at <= now;
-    if (!memoryGone || row.item_deleted_at !== null) continue;
+    if (!memoryGone) {
+      markOutOfDate.run(row.item_id);
+      continue;
+    }
     retire.run(now, now, row.item_id);
     dropSearch.run(row.item_id);
     dropJobs.run(row.principal_id, row.item_id);

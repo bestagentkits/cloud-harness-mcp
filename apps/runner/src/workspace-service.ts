@@ -1683,10 +1683,11 @@ export class WorkspaceService {
 
   /**
    * Removes secrets from memory text before it is copied into knowledge: every secret value of the
-   * owner's active environments, the GitHub fallback credential, the workspace's own snapshot for a
-   * workspace memory, and credential-shaped patterns. The owner redactor is cached and rebuilt only
-   * when an environment or secret reference changes (its id, version, generation or state) or the
-   * fallback credential changes, so a memories_* write does not decrypt every secret again.
+   * owner's active environments, every active global secret value, the GitHub fallback credential,
+   * the workspace's own snapshot for a workspace memory, and credential-shaped patterns. The owner
+   * redactor is cached and rebuilt only when an environment, environment secret or global secret
+   * reference changes (its id, version, generation or state) or the fallback credential changes, so
+   * a memories_* write does not decrypt every secret again.
    */
   private memoryCopyCleaner(ownerId: string): MemoryMirrorCleaner {
     const ownerRedactor = this.ownerMemoryRedactor(ownerId);
@@ -1703,12 +1704,14 @@ export class WorkspaceService {
     const environments = metadata
       ? metadata.listProjects(ownerId).flatMap((project) => metadata.listEnvironments(ownerId, project.id))
       : [];
+    const globals = metadata?.listGlobalSecrets(ownerId) ?? [];
     const fallbackToken = resolveGitHubFallbackToken({ config: this.config, principalId: ownerId, metadata });
     const fingerprint = createHash('sha256').update(JSON.stringify([
       environments.map((environment) => [
         environment.id, environment.generation,
         (metadata?.listSecretReferences(ownerId, environment.id) ?? []).map((secret) => [secret.id, secret.version, secret.generation, secret.state])
       ]),
+      globals.map((secret) => [secret.id, secret.version, secret.generation, secret.state]),
       fallbackToken ? createHash('sha256').update(fallbackToken).digest('hex') : null
     ])).digest('hex');
     const cached = this.ownerMemoryRedactorCache.get(ownerId);
@@ -1718,6 +1721,10 @@ export class WorkspaceService {
       for (const [name, value] of Object.entries(metadata?.environmentValues(ownerId, environment.id) ?? {})) {
         values[`${environment.id}:${name}`] = value;
       }
+    }
+    for (const secret of globals) {
+      const value = metadata?.globalSecretValue(ownerId, secret.name);
+      if (value) values[`global:${secret.name}`] = value;
     }
     if (fallbackToken) values['CLOUD_HARNESS_GITHUB_FALLBACK_TOKEN'] = fallbackToken;
     const redactor = new SecretSnapshotRedactor(values);

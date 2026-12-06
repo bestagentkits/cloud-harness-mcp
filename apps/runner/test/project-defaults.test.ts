@@ -332,6 +332,25 @@ describe('Project knowledge injection and suggestions', () => {
     expect(store.knowledge.pendingMemoryCopies(ownerId, Date.now())).toBe(0);
   });
 
+  it('removes global secret values from memory copies and rebuilds the cached redactor when a global rotates', async () => {
+    const { service, store, metadata, ownerId, workspaceId } = await boundWorkspace();
+    const first = 'globalvalue-alpha-7731';
+    const second = 'globalvalue-bravo-9902';
+    const created = metadata.createGlobalSecret(ownerId, 'SHARED_KEY', first)!;
+    const legacy = store.createMemory({ principalId: ownerId, scope: 'owner', name: 'shared', content: `use ${first} here` });
+    service.copyPendingMemoriesToKnowledge();
+    const copy = store.knowledge.readItem({ principalId: ownerId, id: `kn_${legacy.id.slice(4)}` })!;
+    expect(copy.content).not.toContain(first);
+    expect(copy.content).toContain('use ');
+
+    metadata.rotateGlobalSecret(ownerId, 'SHARED_KEY', second, created.generation);
+    const written = await service.execute(owner, 'memories_write', { workspaceId, scope: 'owner', name: 'rotated', content: `now ${second}` });
+    const memory = written.data as { id: string };
+    const rotated = store.knowledge.readItem({ principalId: ownerId, id: `kn_${memory.id.slice(4)}` })!;
+    expect(rotated.content).not.toContain(second);
+    expect(rotated.content).toContain('now ');
+  });
+
   it('keeps repository knowledge to the workspace\'s own checkouts and derives the repository key itself', async () => {
     const { service, store, ownerId, workspaceId } = await boundWorkspace();
     for (const alias of ['api', 'docs']) mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', alias), { recursive: true });

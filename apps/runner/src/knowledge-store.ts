@@ -172,6 +172,8 @@ export interface MemoryMirrorSource {
   tags: string[];
   expiresAt: number;
   provenance: Provenance;
+  /** The memory's last write, when known: a copy older than it is rewritten even if its text matches. */
+  updatedAt?: number;
 }
 
 /** Removes secrets from one text of a memory before it is copied; only the scope and workspace pick the redactor. */
@@ -693,7 +695,8 @@ export class KnowledgeStore {
       const same = existing.kind === 'memory' && existing.scope === memory.scope && existing.title === title
         && existing.content_sha256 === contentSha256 && existing.expires_at === memory.expiresAt
         && existing.repository_key === repositoryKey && existing.workspace_id === workspaceId
-        && existing.source_memory_id === memory.id && currentTags.join('\n') === tags.join('\n');
+        && existing.source_memory_id === memory.id && currentTags.join('\n') === tags.join('\n')
+        && (memory.updatedAt === undefined || existing.updated_at >= memory.updatedAt);
       if (same) return { outcome: 'unchanged', redacted };
     }
     const outcome = existing ? 'updated' as const : 'copied' as const;
@@ -829,12 +832,12 @@ export class KnowledgeStore {
     const limit = Math.min(Math.max(params.limit, 1), KNOWLEDGE_MEMORY_MIGRATION_LIMITS.maxBatch);
     const pendingBefore = this.pendingMemoryCopies(params.principalId, now);
     const rows = this.database.prepare(`
-      SELECT id, principal_id, scope, repository_key, workspace_id, name, content, expires_at, provenance_json FROM memories
+      SELECT id, principal_id, scope, repository_key, workspace_id, name, content, expires_at, updated_at, provenance_json FROM memories
       WHERE principal_id = ? AND deleted_at IS NULL AND expires_at > ? AND id > ?
       ORDER BY id LIMIT ?
     `).all(params.principalId, now, params.cursor ?? '', limit + 1) as unknown as Array<{
       id: string; principal_id: string; scope: MemoryMirrorSource['scope']; repository_key: string | null; workspace_id: string | null;
-      name: string; content: string; expires_at: number; provenance_json: string;
+      name: string; content: string; expires_at: number; updated_at: number; provenance_json: string;
     }>;
     const batch = rows.slice(0, limit);
     const result: KnowledgeMemoryMigrationResult = {
@@ -847,7 +850,7 @@ export class KnowledgeStore {
         const tags = (this.database.prepare('SELECT tag FROM memory_tags WHERE principal_id = ? AND memory_id = ?').all(params.principalId, row.id) as unknown as { tag: string }[]).map((tag) => tag.tag);
         const memory: MemoryMirrorSource = {
           id: row.id, principalId: row.principal_id, scope: row.scope, repositoryKey: row.repository_key, workspaceId: row.workspace_id,
-          name: row.name, content: row.content, tags, expiresAt: row.expires_at, provenance: JSON.parse(row.provenance_json) as Provenance
+          name: row.name, content: row.content, tags, expiresAt: row.expires_at, updatedAt: row.updated_at, provenance: JSON.parse(row.provenance_json) as Provenance
         };
         const outcome = this.mirrorMemoryInTransaction(memory, params.cleaner(memory), { dryRun: params.dryRun, revive: false, now });
         if (outcome.redacted && outcome.outcome !== 'unchanged' && outcome.outcome !== 'skipped') result.redacted += 1;

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -121,6 +122,47 @@ describe('state schema v18', () => {
       expect(moved).toEqual({ scope: 'repository', project_id: null, repository_key: repositoryKey, title: 'deploy', content: 'run deploy with [REDACTED]' });
       // Retired copies stay retired.
       expect(item(reopened.database, ids.deleted!)!.deleted_at).not.toBeNull();
+      expect(reopened.knowledge.pendingMemoryCopies(principalId, Date.now())).toBe(0);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('marks v10 owner and workspace-shaped copies out of date so the redacting copy rewrites them', () => {
+    const { store, path } = open();
+    const secret = 'synthetic-v10-secret-0123456789';
+    const ids: Record<string, string> = {};
+    let principalId = '';
+    try {
+      principalId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+      const leaked = store.createMemory({ principalId, scope: 'owner', name: 'deploy', content: `token ${secret}` });
+      const clean = store.createMemory({ principalId, scope: 'owner', name: 'style', content: 'short' });
+      downgradeStateSchemaToV17(store.database);
+      // Schema v10 copied each owner memory verbatim with the memory's scope and updated_at.
+      for (const [key, memory] of [['leaked', leaked], ['clean', clean]] as const) {
+        const row = store.database.prepare('SELECT name, content, expires_at, updated_at FROM memories WHERE id = ?').get(memory.id) as
+          { name: string; content: string; expires_at: number; updated_at: number };
+        ids[key] = `kn_${memory.id.slice(4)}`;
+        store.database.prepare(`
+          INSERT INTO knowledge_items (id, principal_id, kind, scope, project_id, workspace_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
+          VALUES (?, ?, 'memory', 'owner', NULL, NULL, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, NULL, '{}')
+        `).run(ids[key]!, principalId, row.name, row.content, createHash('sha256').update(row.content).digest('hex'), row.updated_at, row.updated_at, row.expires_at);
+      }
+    } finally {
+      store.close();
+    }
+    const reopened = new StateStore(path);
+    try {
+      expect(reopened.knowledge.pendingMemoryCopies(principalId, Date.now())).toBe(2);
+      const result = reopened.knowledge.migrateMemories({
+        principalId, dryRun: false, limit: 10, cleaner: () => (text) => text.split(secret).join('[REDACTED]')
+      });
+      expect(result).toMatchObject({ updated: 2, redacted: 1, conflicts: [] });
+      const content = (id: string) => (reopened.database.prepare('SELECT content FROM knowledge_items WHERE id = ?').get(id) as { content: string }).content;
+      expect(content(ids.leaked!)).toBe('token [REDACTED]');
+      expect(content(ids.clean!)).toBe('short');
+      expect(reopened.database.prepare("SELECT count(*) AS count FROM knowledge_fts WHERE content LIKE '%' || ? || '%'").get(secret)).toEqual({ count: 0 });
+      // A rewritten copy is current again, so the next start copies nothing.
       expect(reopened.knowledge.pendingMemoryCopies(principalId, Date.now())).toBe(0);
     } finally {
       reopened.close();
