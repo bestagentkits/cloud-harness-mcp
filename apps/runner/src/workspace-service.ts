@@ -146,7 +146,7 @@ import { AgentStateRepository } from './agent-state-repository.js';
 import { ModelSpendLedger } from './model-spend-ledger.js';
 import { AgentTraceStore, executeAgentTraceOperation } from './agent-trace-store.js';
 import { AgentTraceRecorder, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
-import type { CodingActionBroker } from './agent-governance/action-broker.js';
+import { githubRepositoryOf, type CodingActionBroker, type CodingWorkspaceFacts } from './agent-governance/action-broker.js';
 import { LockfileInstallExecutor, type InstallResult } from './agent-governance/install-executor.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
 import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
@@ -809,8 +809,12 @@ export class WorkspaceService {
       : undefined);
     this.agentManager = manager ?? (config.agents
       ? new AgentManager(config.agents, store, {
-          workflowFor: (ownerId, workspaceId) => this.codingBroker?.workflowFor(ownerId, workspaceId) ?? null,
+          workflowFor: (ownerId, workspaceId, agentId) => this.codingBroker?.workflowFor(ownerId, workspaceId, agentId) ?? null,
           permitsBrokeredOperations: (ownerId, workspaceId) => this.codingBroker?.permitsBrokeredSpawn(ownerId, workspaceId) === true,
+          admitPresetSpawn: (request) => {
+            if (!this.codingBroker) throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
+            this.codingBroker.admitInteractive(request);
+          },
           ...managerDependencies,
           repository: agentRepository,
           spendLedger: agentSpendLedger,
@@ -959,14 +963,30 @@ export class WorkspaceService {
     this.codingBroker = broker;
   }
 
-  /** Workspace facts the coding broker re-checks before each action: the live generation and the checkout count. */
-  codingWorkspaceFacts(): { generation(workspaceId: string): number | null; repositoryCount(workspaceId: string): number } {
+  /**
+   * Workspace facts the coding broker reads: the live generation and the checkout count before each
+   * action, and, when it admits a preset agent, the checkout's GitHub repository and the project of the
+   * workspace's environment. All of them come from the state and metadata stores, never from a caller.
+   */
+  codingWorkspaceFacts(): CodingWorkspaceFacts {
     return {
       generation: (workspaceId) => {
         const record = this.store.byId(workspaceId);
         return record && record.status === 'ACTIVE' ? record.generation : null;
       },
-      repositoryCount: (workspaceId) => Math.max(1, this.store.workspaceRepositories(workspaceId).length)
+      repositoryCount: (workspaceId) => Math.max(1, this.store.workspaceRepositories(workspaceId).length),
+      repository: (workspaceId) => {
+        const record = this.store.byId(workspaceId);
+        if (!record || record.status !== 'ACTIVE' || this.store.workspaceRepositories(workspaceId).length > 1) return null;
+        return githubRepositoryOf(record.repositoryUrl);
+      },
+      project: (ownerId, workspaceId) => {
+        const record = this.store.byId(workspaceId);
+        if (!record || record.ownerId !== ownerId) return { state: 'unknown' };
+        if (!record.environmentId) return { state: 'none' };
+        const projectId = this.metadata?.activeProjectOfEnvironment(ownerId, record.environmentId) ?? null;
+        return projectId === null ? { state: 'unknown' } : { state: 'active', projectId };
+      }
     };
   }
 

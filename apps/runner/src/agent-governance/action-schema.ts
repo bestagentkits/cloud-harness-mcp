@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 /**
- * Coding action receipts and the coding columns of automation workflows. Receipts carry no foreign
+ * Coding action receipts, interactive coding runs (an `agent_spawn` bound to a capability preset) and
+ * the coding columns of automation workflows. Receipts carry no foreign
  * key to workspaces, agents or workflows on purpose: they stay readable after the workspace closes and
  * after its agent rows are compacted. They are purged with their workflow's retention.
  */
@@ -62,6 +63,42 @@ export function initializeCodingActionSchema(database: DatabaseSync): void {
       UNIQUE(principal_id, workflow_id, idempotency_key)
     );
     CREATE INDEX IF NOT EXISTS coding_actions_workflow ON coding_actions(workflow_id, created_at, action_id);
+    CREATE TABLE IF NOT EXISTS interactive_coding_runs (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      workspace_generation INTEGER NOT NULL,
+      agent_id TEXT NOT NULL,
+      agent_generation INTEGER NOT NULL,
+      project_id TEXT,
+      repository TEXT NOT NULL,
+      preset TEXT NOT NULL,
+      rule_snapshot_json TEXT NOT NULL,
+      resource_number INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL CHECK(state IN ('RUNNING', 'WAITING_FOR_HUMAN', 'COMPLETED', 'FAILED', 'CANCELLED')),
+      coding_phase TEXT NOT NULL,
+      coding_started_at INTEGER NOT NULL,
+      policy_revision_json TEXT NOT NULL,
+      usage_json TEXT,
+      base_oid TEXT,
+      branch TEXT,
+      commit_sha TEXT,
+      pr_number INTEGER,
+      pr_url TEXT,
+      error_code TEXT,
+      step_failures INTEGER NOT NULL DEFAULT 0,
+      push_unverified_attempts INTEGER NOT NULL DEFAULT 0,
+      approval_id TEXT,
+      approval_generation INTEGER NOT NULL DEFAULT 0,
+      waiting_since INTEGER,
+      paused_ms INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(owner_id, agent_id, agent_generation)
+    );
+    CREATE INDEX IF NOT EXISTS interactive_coding_runs_workspace ON interactive_coding_runs(owner_id, workspace_id);
+    CREATE INDEX IF NOT EXISTS interactive_coding_runs_state ON interactive_coding_runs(state, next_attempt_at);
   `);
   const table = database.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'automation_workflows'").get();
   if (!table) return;

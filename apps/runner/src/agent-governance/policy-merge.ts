@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import {
   AGENT_ACTION_CLASSES,
+  CAPABILITY_PRESET_RANK,
+  presetWithin,
+  type CapabilityPreset,
   DEFAULT_POLICY_ADVISOR,
   POLICY_RULE_EFFECT_RANK,
   type AgentActionClass,
@@ -200,7 +203,32 @@ export function resolveEffectivePolicy(global: GlobalExecutionPolicy, project: P
     else approval.ttlSeconds = ttl;
   }
   const advisor = resolveAdvisor(global.advisor ?? DEFAULT_POLICY_ADVISOR, project?.advisor, ignored);
-  return { hardDeny, mandatoryApproval, allowedActionClasses, effects, scope, budget, approval, advisor, ignoredProjectFields: ignored };
+  const preset = resolvePreset(global.preset, project?.preset, ignored);
+  return { hardDeny, mandatoryApproval, allowedActionClasses, effects, scope, budget, approval, advisor, preset, ignoredProjectFields: ignored };
+}
+
+/**
+ * The bound preset. A project may bind one when the global policy binds none, or narrow the global
+ * one; a project preset above the global one is a widening and is ignored.
+ */
+function resolvePreset(global: CapabilityPreset | undefined, project: CapabilityPreset | undefined, ignored: string[]): CapabilityPreset | null {
+  if (project === undefined) return global ?? null;
+  if (global !== undefined && !presetWithin(project, global)) {
+    ignored.push(`preset: ${project} is wider than the global ${global}`);
+    return global;
+  }
+  return project;
+}
+
+/**
+ * Binding a preset where none was bound lets interactive agents spawn under it, raising one widens the
+ * gate's ceiling and removing one lifts the ceiling: each is a weakening. Lowering one only narrows.
+ */
+function presetWeakenings(before: CapabilityPreset | null, after: CapabilityPreset | null): string[] {
+  if (before === after) return [];
+  if (before === null) return [`preset: binds ${after}, which interactive agents may now spawn under`];
+  if (after === null) return [`preset: no longer bounds agents by ${before}`];
+  return CAPABILITY_PRESET_RANK[after] > CAPABILITY_PRESET_RANK[before] ? [`preset: ${before} becomes ${after}`] : [];
 }
 
 const FALLBACK_RANK = { require_approval: 0, deny: 1 } as const;
@@ -273,6 +301,7 @@ export function policyWeakenings(before: EffectivePolicy, after: EffectivePolicy
   }
   if (after.approval.ttlSeconds > before.approval.ttlSeconds) changes.push(`approval.ttlSeconds: ${before.approval.ttlSeconds} becomes ${after.approval.ttlSeconds}`);
   changes.push(...advisorWeakenings(before.advisor, after.advisor));
+  changes.push(...presetWeakenings(before.preset ?? null, after.preset ?? null));
   return changes;
 }
 

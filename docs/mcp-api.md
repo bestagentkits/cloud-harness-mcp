@@ -438,10 +438,24 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   `git_status`, `git_diff`, `files_write_batch`, `git_log` and `github_read`,
   and a profile's `maxProxyOperations` may hold every entry of the enum, so an
   owner can build a profile for coding automations. The brokered operations
-  are granted only to an agent a coding automation starts, where the coding broker decides each call
-  ([security model](security-model.md#coding-automations)); an MCP client that
-  requests them is refused with `FORBIDDEN` (403, not retryable) before any
-  agent exists.
+  are granted to an agent a coding automation starts and to an interactive
+  agent spawned with a capability `preset`; in both cases the coding broker decides each call
+  ([security model](security-model.md#capability-presets-and-interactive-agents)).
+  An MCP client that requests them without a `preset` is refused with
+  `FORBIDDEN` (403, not retryable) before any agent exists.
+- `agent_spawn.preset` (optional: `research`, `safe-coding`, `ship-pr` or
+  `full-autonomy`) binds the agent to the owner's pinned Global and Project
+  execution policy. It must be at or below the preset the owner bound to that
+  policy on the Dashboard; a wider preset, no bound preset, agent policies or
+  coding off (`AGENT_POLICIES_ENABLED`, `AGENT_CODING_ENABLED`), a workspace
+  that is not exactly one GitHub checkout, an inactive environment project, or
+  a gate refusal under the policy budget's concurrency limit is `FORBIDDEN`
+  before any agent exists. The project is the workspace environment's (the
+  global policy alone applies to a workspace without an environment); the
+  prompt, repository files and tool inputs never select a preset, project or
+  revision. Each brokered call then writes a coding action receipt and a trace
+  span, and a policy edit, a new workspace generation, the kill switch or an
+  exhausted budget stops the next one. Without `preset` the spawn is unchanged.
   When the owner has set an aggregate model spend policy (daily or monthly,
   for the principal or for one model profile) or configured
   `AGENT_MAX_COST_MICROS_PER_LINEAGE`, the spawn also reserves its

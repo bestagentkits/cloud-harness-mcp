@@ -170,6 +170,8 @@ const codingBroker = new CodingActionBroker({
   database: store.database,
   enabled: () => config.agentCodingEnabled,
   policies: agentPolicies,
+  // Interactive spawns that name a capability preset are admitted against the owner's bound preset.
+  presets: agentPolicies,
   workspaces: service.codingWorkspaceFacts(),
   traces: service.actionTraces
 });

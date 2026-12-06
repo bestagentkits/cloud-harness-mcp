@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { ZodError } from 'zod';
 import {
   AGENT_POLICY_LIMITS,
+  type CapabilityPreset,
   AgentActionDescriptorSchema,
   AgentPoliciesRunnerDataSchemas,
   AgentPoliciesRunnerRequestSchema,
@@ -115,6 +116,17 @@ export class AgentPolicyService {
 
   get isEnabled(): boolean {
     return this.enabled;
+  }
+
+  /**
+   * The capability preset the owner's live policy heads bind for this project (or the global policy
+   * alone when `projectId` is null): the widest preset an interactive spawn may ask for. Null when none
+   * is bound or the project is not known, so a spawn that asks for one is refused.
+   */
+  boundPreset(principalId: string, projectId: string | null): CapabilityPreset | null {
+    const snapshot = this.resolver.resolve(principalId, projectId);
+    if (snapshot.project?.state === 'unknown') return null;
+    return resolveEffectivePolicy(snapshot.global.document, snapshot.project?.document ?? null).preset ?? null;
   }
 
   /**

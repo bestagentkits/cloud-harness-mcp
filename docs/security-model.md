@@ -1878,6 +1878,37 @@ the owner has stored a TypeSafe integration key.
   metrics at `GET /api/v1/decision-plane/status` are in-memory, instance-wide
   aggregates, not per owner, and reset when the runner restarts.
 
+## Capability presets and interactive agents
+
+A capability preset (`research`, `safe-coding`, `ship-pr`, `full-autonomy`,
+ordered from narrowest to widest) is bound by the owner to the Global or a
+Project execution policy. It never grants anything by itself:
+
+- **Only the owner binds a preset, and binding one is a weakening.** It is a
+  field of the owner-authored policy document, saved through the usual
+  Dashboard routes. Binding a preset where none was, raising it or removing it
+  counts as a weakening that needs the owner's `weakeningDigest` confirmation
+  and creates a normal policy revision; lowering one does not. A project preset
+  may only narrow the global one; a wider one is refused at save and ignored in
+  evaluation.
+- **A caller may only narrow.** `agent_spawn.preset` must be at or below the
+  bound preset. The admission
+  ([`action-broker.ts`](../apps/runner/src/agent-governance/action-broker.ts),
+  `admitInteractive`) runs inside the spawn's reservation transaction and fails
+  closed: coding and policies on, one GitHub checkout, the workspace
+  environment's project active, a bound preset, and a gate `ALLOW` for reading
+  the repository under the budget's concurrency limit. The project comes from
+  the workspace environment in the metadata store and the repository from the
+  checkout URL; prompts, repository files, tool inputs and webhook payloads
+  cannot select the preset, project or revision.
+- **The same broker as coding automations.** An admitted agent is bound to its
+  pinned revisions and workspace generation in `interactive_coding_runs`. Its
+  edits, `exec_run`, Git reads and `github_read` go through the coding broker
+  exactly as a coding workflow's do (receipt, trace span, revocation, budget,
+  kill switch); `REQUIRE_APPROVAL` fails closed. Other agents of the same
+  workspace keep the behaviour they had without presets and cannot reach the
+  brokered tools. A spawn without a preset is unchanged.
+
 ## Agent execution policies
 
 Coding-agent execution policies are owner-authored
@@ -1886,8 +1917,10 @@ Coding-agent execution policies are owner-authored
 Dashboard simulation sit behind that flag. Enforcement is the coding broker
 (`AGENT_CODING_ENABLED`, see [Coding automations](#coding-automations)), which
 calls the same evaluator through the `GateEvaluator` port for every action of
-a coding run. Agents outside a coding run are not governed by a policy, so
-there a saved policy changes simulation results only.
+a coding run or of an interactive agent spawned with a capability preset
+([Capability presets](#capability-presets-and-interactive-agents)). Other
+agents are not governed by a policy, so there a saved policy changes
+simulation results only.
 
 - **One authority.** Only the owner writes policy, through owner-authenticated
   Dashboard routes with the usual Origin and CSRF checks. The principal comes

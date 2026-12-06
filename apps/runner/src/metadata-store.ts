@@ -159,6 +159,15 @@ export class MetadataStore {
     return (rows as Parameters<typeof secretView>[0][]).map(secretView);
   }
 
+  /** The active project an active environment belongs to; null when either is gone or archived. */
+  activeProjectOfEnvironment(principalId: string, environmentId: string): string | null {
+    const row = this.database.prepare(`SELECT env.project_id FROM environments env
+      JOIN projects ON projects.principal_id = env.principal_id AND projects.id = env.project_id
+      WHERE env.principal_id = ? AND env.id = ? AND env.state = 'ACTIVE' AND projects.state = 'ACTIVE'`)
+      .get(principalId, environmentId) as { project_id: string } | undefined;
+    return row?.project_id ?? null;
+  }
+
   validateArtifactProvenance(
     principalId: string,
     provenance: { projectId?: string; environmentId?: string }

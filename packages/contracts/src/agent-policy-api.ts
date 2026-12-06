@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CapabilityPresetSchema } from './capability-presets.js';
 import { RunnerPrincipalSelectorSchema } from './runner-api.js';
 
 /**
@@ -197,7 +198,12 @@ export const GlobalExecutionPolicySchema = z.object({
   budget: PolicyBudgetSchema,
   approval: PolicyApprovalSchema,
   /** The execution-risk advisor for `advisor_or_approval` classes. Absent means disabled. */
-  advisor: PolicyAdvisorSchema.optional()
+  advisor: PolicyAdvisorSchema.optional(),
+  /**
+   * The capability preset bound to this policy: a ceiling the gate applies on top of the rules, and the
+   * widest preset an interactive `agent_spawn` may ask for. Absent means no preset is bound.
+   */
+  preset: CapabilityPresetSchema.optional()
 }).strict()
   .refine((policy) => disjoint(policy.hardDeny, policy.allowedActionClasses), 'a class cannot be both hard-denied and allowed')
   .refine((policy) => disjoint(policy.hardDeny, policy.mandatoryApproval), 'a class cannot be both hard-denied and mandatory-approval');
@@ -222,7 +228,9 @@ export const ProjectExecutionPolicySchema = z.object({
    * May only make the advisor stricter: turn it off (discretionary actions then need approval), lower the
    * risk threshold, raise the minimum confidence, or make the fallback `deny`.
    */
-  advisor: PolicyAdvisorSchema.partial().strict().optional()
+  advisor: PolicyAdvisorSchema.partial().strict().optional(),
+  /** May only be at or below the global preset when the global policy binds one. */
+  preset: CapabilityPresetSchema.optional()
 }).strict();
 
 /**
@@ -284,7 +292,9 @@ export const GateContextSchema = z.object({
     projectRevisionId: AgentPolicyRevisionIdSchema.nullable()
   }).strict().optional(),
   workspaceGeneration: z.object({ pinned: z.number().int().positive(), current: z.number().int().positive() }).strict().optional(),
-  revoked: z.boolean().optional()
+  revoked: z.boolean().optional(),
+  /** The preset a run was admitted under, which the gate intersects with the policy's own preset. */
+  preset: CapabilityPresetSchema.optional()
 }).strict();
 
 export const GATE_REASON_CODES = [
@@ -372,6 +382,8 @@ export const EffectivePolicySchema = z.object({
   budget: PolicyBudgetSchema,
   approval: PolicyApprovalSchema,
   advisor: PolicyAdvisorSchema,
+  /** The bound capability preset: the project's when it is at or below the global one, else the global one. */
+  preset: CapabilityPresetSchema.nullable().default(null),
   /** Project fields that would widen the global policy; the evaluator ignores them. */
   ignoredProjectFields: z.array(z.string().max(300)).max(AGENT_POLICY_LIMITS.maxDetails * 4)
 }).strict();

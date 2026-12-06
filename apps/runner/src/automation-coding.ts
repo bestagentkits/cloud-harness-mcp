@@ -16,7 +16,7 @@ import {
   type BrokeredAdmission,
   type BrokeredStep,
   type CodingActionBroker,
-  type CodingBinding
+  type PublishableBinding
 } from './agent-governance/action-broker.js';
 import type { CodingActionRecord } from './agent-governance/action-store.js';
 import { resumeKey, type ApprovalRequest } from './agent-governance/approval-service.js';
@@ -420,7 +420,8 @@ export class CodingWorkflowEngine {
 
   /** Runs the current runner-owned phase once. */
   async advance(row: CodingWorkflowRow): Promise<void> {
-    const binding = this.broker.binding(row.owner_id, row.id);
+    const found = this.broker.binding(row.owner_id, row.id);
+    const binding: PublishableBinding | undefined = found && found.coding ? { ...found, coding: found.coding } : undefined;
     if (!binding) {
       this.host.fail(row.id, 'CODING_RULE_INVALID');
       return;
@@ -437,7 +438,7 @@ export class CodingWorkflowEngine {
 
   // ---------------------------------------------------------------- steps
 
-  private async verify(row: CodingWorkflowRow, binding: CodingBinding): Promise<void> {
+  private async verify(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
     const workspaceId = binding.workspaceId;
     const argv = plainArgv(binding.coding.verifyCommand);
     if (!workspaceId || !argv) {
@@ -475,7 +476,7 @@ export class CodingWorkflowEngine {
   }
 
   /** Nothing is committed when verification fails; the diff is kept as an artifact for the owner instead. */
-  private async verifyFailed(row: CodingWorkflowRow, binding: CodingBinding, workspaceId: string): Promise<void> {
+  private async verifyFailed(row: CodingWorkflowRow, binding: PublishableBinding, workspaceId: string): Promise<void> {
     const admission = await this.broker.begin({
       binding, origin: 'runner', step: 'diff_artifact', idempotencyKey: `automation:${row.id}:diff`,
       descriptor: { version: 1, actionClass: 'read', repository: binding.repository }, signal: gateSignal()
@@ -503,7 +504,7 @@ export class CodingWorkflowEngine {
     return snapshot.ok && typeof artifactId === 'string' ? { artifactId: artifactId.slice(0, 200) } : { errorCode: bounded(snapshot.error?.code ?? 'ARTIFACT_FAILED') };
   }
 
-  private async commit(row: CodingWorkflowRow, binding: CodingBinding): Promise<void> {
+  private async commit(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
     const workspaceId = binding.workspaceId;
     const base = row.base_oid;
     if (!workspaceId || !base) {
@@ -606,7 +607,7 @@ export class CodingWorkflowEngine {
     this.phase(row, 'PUSH', { commit_sha: own.sha });
   }
 
-  private async push(row: CodingWorkflowRow, binding: CodingBinding): Promise<void> {
+  private async push(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
     const workspaceId = binding.workspaceId;
     const branch = row.branch;
     const commitSha = row.commit_sha;
@@ -691,7 +692,7 @@ export class CodingWorkflowEngine {
     this.stepFailed(row, binding, record, pushed, startedAt);
   }
 
-  private async openPullRequest(row: CodingWorkflowRow, binding: CodingBinding): Promise<void> {
+  private async openPullRequest(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
     const workspaceId = binding.workspaceId;
     const branch = row.branch;
     if (!workspaceId || !branch) {
@@ -750,7 +751,7 @@ export class CodingWorkflowEngine {
    * right before it commits and on the commit it made (see `commitChangeApproved`). False when the step
    * must not run on this pass.
    */
-  private async approvedChangeHolds(row: CodingWorkflowRow, binding: CodingBinding): Promise<boolean> {
+  private async approvedChangeHolds(row: CodingWorkflowRow, binding: PublishableBinding): Promise<boolean> {
     const approvals = this.host.approvals;
     if (!approvals?.enabled()) return true;
     const approval = approvals.latestApproved(binding.principalId, binding.workflowId);
@@ -787,7 +788,7 @@ export class CodingWorkflowEngine {
    * approved refuses the step as APPROVAL_STALE. False when the step must not go on.
    */
   private async commitChangeApproved(
-    row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, workspaceId: string, base: string, commit: string | null, startedAt: number
+    row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, workspaceId: string, base: string, commit: string | null, startedAt: number
   ): Promise<boolean> {
     const approvals = this.host.approvals;
     if (!approvals?.enabled()) return true;
@@ -812,12 +813,12 @@ export class CodingWorkflowEngine {
   }
 
   /** The key a runner step runs under: its own, or the resume key of an owner approval of it. */
-  private runKey(binding: CodingBinding, key: string): string {
+  private runKey(binding: PublishableBinding, key: string): string {
     return this.host.approvals?.stepKey(binding.principalId, binding.workflowId, key) ?? key;
   }
 
   /** A runner step for the broker, under its run key and with the owner approvals that can lift a REQUIRE_APPROVAL. */
-  private runnerStep(binding: CodingBinding, step: CodingActionStep, key: string, descriptor: AgentActionDescriptorInput): BrokeredStep {
+  private runnerStep(binding: PublishableBinding, step: CodingActionStep, key: string, descriptor: AgentActionDescriptorInput): BrokeredStep {
     const approvals = this.host.approvals;
     return {
       binding, origin: 'runner', step, idempotencyKey: this.runKey(binding, key), descriptor, signal: gateSignal(),
@@ -829,7 +830,7 @@ export class CodingWorkflowEngine {
    * Records and decides a step; nothing is dispatched unless it is allowed. A step the gate holds for
    * approval pauses the workflow for the owner; any other refusal fails it.
    */
-  private async gate(row: CodingWorkflowRow, binding: CodingBinding, step: CodingActionStep, idempotencyKey: string, descriptor: AgentActionDescriptorInput): Promise<BrokeredAdmission | null> {
+  private async gate(row: CodingWorkflowRow, binding: PublishableBinding, step: CodingActionStep, idempotencyKey: string, descriptor: AgentActionDescriptorInput): Promise<BrokeredAdmission | null> {
     const admission = await this.broker.begin(this.runnerStep(binding, step, idempotencyKey, descriptor));
     if (admission.allowed) {
       this.host.approvals?.consume(binding.principalId, binding.workflowId, idempotencyKey);
@@ -845,7 +846,7 @@ export class CodingWorkflowEngine {
   }
 
   /** Gates changed paths as edits, in chunks of the gate's per-action limit; false when one is refused or held for approval. */
-  private async checkPaths(row: CodingWorkflowRow, binding: CodingBinding, keyPrefix: string, branch: string, paths: readonly string[]): Promise<boolean> {
+  private async checkPaths(row: CodingWorkflowRow, binding: PublishableBinding, keyPrefix: string, branch: string, paths: readonly string[]): Promise<boolean> {
     const checked = await this.gatePaths(binding, keyPrefix, branch, paths);
     if (checked === null) return true;
     if (typeof checked === 'string') this.host.fail(row.id, checked);
@@ -857,7 +858,7 @@ export class CodingWorkflowEngine {
    * Gates changed paths as edits, in chunks of the gate's per-action limit: null when every chunk is
    * allowed, the refusal code of the first refused chunk, or the admission of a chunk held for approval.
    */
-  private async gatePaths(binding: CodingBinding, keyPrefix: string, branch: string, paths: readonly string[]): Promise<string | BrokeredAdmission | null> {
+  private async gatePaths(binding: PublishableBinding, keyPrefix: string, branch: string, paths: readonly string[]): Promise<string | BrokeredAdmission | null> {
     const size = AGENT_POLICY_LIMITS.maxPathsPerAction;
     for (let index = 0; index * size < paths.length; index += 1) {
       const chunk = paths.slice(index * size, (index + 1) * size);
@@ -881,7 +882,7 @@ export class CodingWorkflowEngine {
    * workspace lease is renewed for the wait, and the workflow waits as WAITING_FOR_HUMAN with one pending
    * approval for exactly this step's input. Nothing of the step runs until the owner approves it.
    */
-  private async hold(row: CodingWorkflowRow, binding: CodingBinding, admission: BrokeredAdmission): Promise<void> {
+  private async hold(row: CodingWorkflowRow, binding: PublishableBinding, admission: BrokeredAdmission): Promise<void> {
     this.broker.traceRefusal(binding, admission.record);
     const approvals = this.host.approvals;
     const decision = admission.decision;
@@ -919,7 +920,7 @@ export class CodingWorkflowEngine {
    * snapshotted from is removed again before the workflow waits, so it can never be committed; when that
    * fails the workflow does not wait (null): it retries a transient failure and fails otherwise.
    */
-  private async approvalDiff(row: CodingWorkflowRow, binding: CodingBinding, workspaceId: string, generation: number, text: string, counts: ChangeStats): Promise<AgentApprovalDiff | null> {
+  private async approvalDiff(row: CodingWorkflowRow, binding: PublishableBinding, workspaceId: string, generation: number, text: string, counts: ChangeStats): Promise<AgentApprovalDiff | null> {
     const none: AgentApprovalDiff = { artifactId: null, files: null, additions: null, deletions: null };
     const stats = text.length > 0 ? counts : {};
     const admission = await this.broker.begin({
@@ -1071,7 +1072,7 @@ export class CodingWorkflowEngine {
    * The push verifier: the commit read from the staged transfer clone must be the recorded commit and
    * this workflow's own, and every path it changes against the base is gated again. Null allows the push.
    */
-  private async verifyPublished(row: CodingWorkflowRow, binding: CodingBinding, keyPrefix: string, branch: string, commitSha: string, commit: CodingGitCommit | null): Promise<string | null> {
+  private async verifyPublished(row: CodingWorkflowRow, binding: PublishableBinding, keyPrefix: string, branch: string, commitSha: string, commit: CodingGitCommit | null): Promise<string | null> {
     const base = row.base_oid;
     if (!commit || !base || commit.sha !== commitSha) return 'COMMIT_UNVERIFIED';
     const refusal = this.ownCommitRefusal(row, base, commit);
@@ -1084,13 +1085,13 @@ export class CodingWorkflowEngine {
   }
 
   /** A dispatched step the runner refused itself: recorded with the code, and the workflow fails with it. */
-  private refused(row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, code: string, startedAt: number): void {
+  private refused(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, code: string, startedAt: number): void {
     this.broker.settle(binding, record, 'REJECTED', { errorCode: bounded(code) }, startedAt);
     this.host.fail(row.id, bounded(code));
   }
 
   /** Records a refusal decided by the runner itself (not the gate) on the step's receipt and fails the workflow. */
-  private refuseStep(row: CodingWorkflowRow, binding: CodingBinding, step: CodingActionStep, idempotencyKey: string, descriptor: AgentActionDescriptorInput, code: string): void {
+  private refuseStep(row: CodingWorkflowRow, binding: PublishableBinding, step: CodingActionStep, idempotencyKey: string, descriptor: AgentActionDescriptorInput, code: string): void {
     const reason = (['HEAD_MOVED', 'PATHS_UNVERIFIABLE', 'COMMIT_UNVERIFIED'] as const).find((known) => known === code);
     if (reason) this.broker.refuse({ binding, origin: 'runner', step, idempotencyKey, descriptor }, reason satisfies CodingErrorCode);
     this.host.fail(row.id, bounded(code));
@@ -1104,18 +1105,18 @@ export class CodingWorkflowEngine {
     this.host.update(row.id, { next_attempt_at: this.host.now() + STEP_RETRY_MS });
   }
 
-  private stepFailed(row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, result: AutomationOperationResult, startedAt: number): void {
+  private stepFailed(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, result: AutomationOperationResult, startedAt: number): void {
     this.broker.settle(binding, record, 'REJECTED', { errorCode: bounded(result.error?.code ?? 'UNKNOWN') }, startedAt);
     this.host.fail(row.id, 'CODING_PUBLISH_FAILED');
   }
 
   /** The effect may or may not have happened and nothing can tell: stop and say so. */
-  private blocked(row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, startedAt: number): void {
+  private blocked(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, startedAt: number): void {
     this.broker.settle(binding, record, 'BLOCKED', { errorCode: 'EFFECT_UNKNOWN' }, startedAt);
     this.host.fail(row.id, 'EFFECT_UNKNOWN', { coding_phase: 'BLOCKED' });
   }
 
-  private prApplied(row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, pr: { number: number; url: string }, branch: string, startedAt: number): void {
+  private prApplied(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, pr: { number: number; url: string }, branch: string, startedAt: number): void {
     this.broker.settle(binding, record, 'APPLIED', { prNumber: pr.number, prUrl: pr.url.slice(0, 2_048), branch }, startedAt);
     this.done(row, pr.number, pr.url);
   }
