@@ -239,6 +239,30 @@ describe('review bundles: staging held edits', () => {
     expect(hasOpenBundle(context.database, OWNER, WORKSPACE)).toBe(true);
   });
 
+  it('keeps the agent\'s createOnly when staging: a file on disk is a conflict and nothing is staged', async () => {
+    const context = setup();
+    const refused = await context.call('files_write_batch', { files: [
+      { path: 'src/fresh.ts', content: 'fresh\n', createOnly: true },
+      { path: 'src/app.ts', content: 'replaced\n', createOnly: true }
+    ] });
+    expect(refused.error?.code).toBe('CONFLICT');
+    expect(refused.error?.message).toContain('src/app.ts already exists');
+    expect(context.bundles.hasEntries(context.binding.workflowId)).toBe(false);
+    expect(context.disk.writes).toEqual([]);
+  });
+
+  it('keeps the agent\'s createOnly when staging: a path the run already staged is a conflict', async () => {
+    const context = setup();
+    await context.call('files_write', { path: 'src/new.ts', content: 'first\n' });
+    const refused = await context.call('files_write_batch', { files: [{ path: 'src/new.ts', content: 'second\n', createOnly: true }] });
+    expect(refused.error?.code).toBe('CONFLICT');
+    expect(context.bundles.store.list(context.binding.workflowId).map((entry) => [entry.path, entry.content])).toEqual([['src/new.ts', 'first\n']]);
+    // An absent path that nothing staged is still created create-only at apply.
+    const accepted = await context.call('files_write_batch', { files: [{ path: 'src/other.ts', content: 'other\n', createOnly: true }] });
+    expect(accepted.message).toMatch(/^ACTION_DEFERRED:/u);
+    expect(context.bundles.store.list(context.binding.workflowId).map((entry) => entry.path)).toEqual(['src/new.ts', 'src/other.ts']);
+  });
+
   it('applies the tool fences to staged content: a stale expectedSha256 or an ambiguous patch is a conflict', async () => {
     const context = setup({ initial: { 'src/app.ts': 'x\nx\n' } });
     const conflict = await context.call('files_write', { path: 'src/app.ts', content: 'y', expectedSha256: 'f'.repeat(64) });

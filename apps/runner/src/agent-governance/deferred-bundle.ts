@@ -214,7 +214,8 @@ export type StageResult =
   /** The call cannot be staged (bounds, unreadable base, unsupported input); the ordinary refusal applies. */
   | { kind: 'unavailable' };
 
-type PlannedWrite = { path: string; content: string; expectedSha256: string | undefined } | { path: string; patch: { oldText: string; newText: string }; expectedSha256: string | undefined };
+type PlannedWrite = { path: string; content: string; expectedSha256: string | undefined; createOnly?: true }
+  | { path: string; patch: { oldText: string; newText: string }; expectedSha256: string | undefined };
 
 function plannedWrites(operation: AgentProxyOperation, input: Record<string, unknown>): PlannedWrite[] | null {
   const expected = (value: unknown) => (typeof value === 'string' ? value : undefined);
@@ -230,9 +231,9 @@ function plannedWrites(operation: AgentProxyOperation, input: Record<string, unk
     if (!Array.isArray(input.files) || input.files.length === 0) return null;
     const writes: PlannedWrite[] = [];
     for (const file of input.files as unknown[]) {
-      const entry = file as { path?: unknown; content?: unknown; expectedSha256?: unknown } | null;
+      const entry = file as { path?: unknown; content?: unknown; expectedSha256?: unknown; createOnly?: unknown } | null;
       if (typeof entry?.path !== 'string' || typeof entry.content !== 'string') return null;
-      writes.push({ path: entry.path, content: entry.content, expectedSha256: expected(entry.expectedSha256) });
+      writes.push({ path: entry.path, content: entry.content, expectedSha256: expected(entry.expectedSha256), ...(entry.createOnly === true ? { createOnly: true as const } : {}) });
     }
     return writes;
   }
@@ -259,7 +260,8 @@ export class DeferredBundleStore {
 
   /**
    * Stages one held edit call. Each path is applied on top of what the run already staged for it (or the
-   * file on disk), with the tool's own fences: `expectedSha256` must name that content, and a patch needs
+   * file on disk), with the tool's own fences: `expectedSha256` must name that content, a `createOnly`
+   * entry needs no content at all (neither a file on disk nor an earlier staged entry), and a patch needs
    * exactly one occurrence of its old text. The whole call stages or none of it does. The bounds are checked
    * before the checkout is read and again where the rows are written; each row is written only if the entry
    * it was computed from is still the staged one, so two concurrent calls on a path never lose an edit.
@@ -297,6 +299,9 @@ export class DeferredBundleStore {
       }
       if (write.expectedSha256 !== undefined && write.expectedSha256 !== current.sha256) {
         return { kind: 'conflict', message: current.sha256 === null ? 'target does not exist for expectedSha256' : 'file changed since it was read' };
+      }
+      if ('createOnly' in write && current.sha256 !== null) {
+        return { kind: 'conflict', message: `file ${path} already exists and createOnly refuses to replace it` };
       }
       let content: string;
       if ('content' in write) {
