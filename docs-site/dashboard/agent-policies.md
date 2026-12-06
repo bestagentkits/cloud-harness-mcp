@@ -217,3 +217,25 @@ lists them with their notes. **Compare with current** shows the differences, and
 **Roll back** creates a new revision with the older document. A rollback that
 weakens the effective policy asks for confirmation. **Remove project policy**
 returns the project to the global policy; its history stays.
+
+## Task recipes
+
+The global Agent policies page lists **Task recipes**: the `test`, `lint`,
+`typecheck` and `build` commands found in a repository's `package.json` scripts
+(run as `npm run <name>`) and `Makefile` (run as `make <name>`). A recipe appears
+after an agent or the `task_recipe` tool lists or runs it, and starts as
+**Suggested**: nothing runs without your approval.
+
+**Approve** shows the exact command, where it came from and the manifest digest.
+Review the repository's scripts first: an approved recipe lets agents and
+`task_recipe` run that command without asking, even though the policy's command
+list does not include it. Hard denies, the repository scope and mandatory
+approval still apply.
+
+The approval covers the whole `scripts` object and `.npmrc`, or the whole
+`Makefile`. When any of them changes, the recipe shows **Changed since
+approval** and needs approval again; **No longer defined** means the repository
+dropped it. **Revoke** removes an approval at once. A Makefile that includes
+another file, or sits next to a `GNUmakefile` or `makefile`, offers no recipe.
+Approving is possible only here, never through MCP. Approvals and revokes are
+recorded in the [audit log](/dashboard/audit).

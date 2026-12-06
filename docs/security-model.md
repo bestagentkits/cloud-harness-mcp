@@ -585,6 +585,30 @@ runner publishes":
   `PYTEST_ADDOPTS` can change what a test run executes, which adds nothing to
   the repository code the admitted test command already runs. Editing a lockfile or package
   manifest is a `package_install` action, not an `edit`.
+- **Project recipes run only what the owner reviewed.** `task_recipe` and an
+  agent's `exec_run` with `recipe` run one of four named recipes as a fixed
+  argv template (`npm run <name>` or `make <name>`,
+  [`task-recipes.ts`](../packages/contracts/src/task-recipes.ts)). Detection
+  ([`agent-governance/task-recipes.ts`](../apps/runner/src/agent-governance/task-recipes.ts))
+  reads `package.json`, `.npmrc` and `Makefile` from the checkout root without
+  following links and records each candidate only as a suggestion. The owner's
+  approval on the Dashboard pins the exact argv and a SHA-256 digest of
+  everything detection read that steers the command: the whole `scripts`
+  object (a script can call another, and npm runs `pre`/`post` scripts) with
+  `.npmrc` (`script-shell`, `node-options`), or the whole `Makefile`. A
+  Makefile that includes another file, or sits beside a `GNUmakefile` or
+  `makefile` that `make` would read first, offers no recipe, because the
+  digest would not cover what runs. Every run re-detects the digest and
+  compares it with the pin read at that moment, so any change to those files,
+  or a revoke, falls back to approval; the agent never supplies the argv,
+  `cwd` or digest. Approval is a compare-and-set against the latest detected
+  candidate, audited as `task_recipe.approved`/`task_recipe.revoked`, available
+  only through the BFF session with its CSRF header, and keyed by principal and
+  lower-case GitHub `owner/name`. At the gate the recipe step comes after
+  platform inspection, hard denies, the repository scope and mandatory
+  approval, so an approved recipe skips only the command list. Approving a
+  recipe trusts the repository's scripts as they stand: the recipe still runs
+  repository-controlled code in the same constrained executor as any command.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs
   the rule's verify command (argv only, no shell), and only if it passes does

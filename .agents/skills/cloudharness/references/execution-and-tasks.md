@@ -36,6 +36,27 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","argv":["npx","vitest","run","-t","handles spaces"],"env":{"CI":"1"},"timeoutMs":300000}
 -->
 
+<!-- cloudharness-tool:task_recipe -->
+### `task_recipe`
+
+- Lists or runs the repository's `test`, `lint`, `typecheck` and `build`
+  recipes, detected from `package.json` scripts (`npm run <name>`) and
+  `Makefile` targets (`make <name>`). Required: `workspaceId` and `action`
+  (`list`, or `run` with `name`); `repositoryId` in a multi-repository
+  workspace. GitHub repositories only.
+- A recipe runs at the checkout root only while the owner's approval on the
+  Dashboard (Agent policies, Task recipes) matches its argv and the digest of
+  the scripts, `.npmrc` or `Makefile`. Otherwise `run` returns
+  `OWNER_APPROVAL_REQUIRED` and runs nothing; a changed script needs a new
+  approval. This tool cannot approve. A Makefile with `include`, or a
+  `GNUmakefile`/`makefile` beside it, offers no recipe.
+- Coding agents pass `recipe` (instead of `command` or `argv`) to `exec_run`;
+  an approved recipe is allowed outside the policy's command list.
+
+<!-- cloudharness-example:task_recipe
+{"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","action":"run","name":"test","timeoutMs":300000}
+-->
+
 <!-- cloudharness-tool:bash -->
 ### `bash`
 

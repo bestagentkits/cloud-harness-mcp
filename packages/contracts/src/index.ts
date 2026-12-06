@@ -8,6 +8,7 @@ export * from './mcp-results.js';
 export * from './runner-api.js';
 export * from './github-repository-schemas.js';
 export * from './exec-env.js';
+export * from './task-recipes.js';
 export * from './tool-schemas.js';
 export * from './kit-lock.js';
 export * from './secret-policy.js';

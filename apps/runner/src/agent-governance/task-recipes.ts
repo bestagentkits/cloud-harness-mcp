@@ -1,0 +1,284 @@
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  TASK_RECIPE_LIMITS,
+  TASK_RECIPE_NAMES,
+  TaskRecipeCandidateSchema,
+  TaskRecipeRepositorySchema,
+  type TaskRecipeArgv,
+  type TaskRecipeCandidate,
+  type TaskRecipeName,
+  type TaskRecipeSource,
+  type TaskRecipeState,
+  type TaskRecipeView
+} from '@cloud-harness/contracts';
+import { withEventSavepoint } from '../event-outbox.js';
+import { canonicalJson, sha256 } from './policy-merge.js';
+
+/**
+ * The manifests a recipe depends on, read from the checkout root. `null` means the file is absent;
+ * `otherMakefile` is true when `GNUmakefile` or `makefile` exists, because `make` reads either of
+ * those before `Makefile` and the digest would then describe a file make does not run.
+ */
+export type TaskRecipeManifests = {
+  packageJson: string | null;
+  /** `.npmrc` changes how `npm run` starts scripts (`script-shell`, `node-options`), so it is pinned with them. */
+  npmrc: string | null;
+  makefile: string | null;
+  otherMakefile: boolean;
+};
+
+/** The repository-root files detection reads. */
+export const TASK_RECIPE_MANIFEST_FILES = Object.freeze({
+  packageJson: 'package.json',
+  npmrc: '.npmrc',
+  makefile: 'Makefile',
+  otherMakefiles: ['GNUmakefile', 'makefile'] as const
+});
+
+const RECIPE_NAMES = new Set<string>(TASK_RECIPE_NAMES);
+/** A rule line: targets at column 0, then `:` or `::` that does not start an assignment (`:=`, `::=`). */
+const MAKE_RULE = /^([^\s:#=][^:#=]*?)\s*::?(?![:=])/u;
+const MAKE_INCLUDE = /^\s*-?s?include\s/u;
+
+function packageScripts(packageJson: string): Record<string, string> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(packageJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const scripts = (parsed as { scripts?: unknown }).scripts;
+  if (!scripts || typeof scripts !== 'object' || Array.isArray(scripts)) return null;
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(scripts as Record<string, unknown>)) {
+    // A non-string script is malformed for npm too; refuse the whole object rather than pin part of it.
+    if (typeof value !== 'string') return null;
+    result[key] = value;
+  }
+  return result;
+}
+
+/** The recipe-named targets a Makefile defines, or none when it includes another file. */
+function makeTargets(makefile: string): Set<string> {
+  const targets = new Set<string>();
+  for (const line of makefile.split(/\r?\n/u)) {
+    // An included file can define or override any target, and its content is not part of the digest.
+    if (MAKE_INCLUDE.test(line)) return new Set();
+    if (line.startsWith('\t')) continue;
+    const match = MAKE_RULE.exec(line);
+    if (!match?.[1]) continue;
+    for (const target of match[1].trim().split(/\s+/u)) {
+      if (RECIPE_NAMES.has(target)) targets.add(target);
+    }
+  }
+  return targets;
+}
+
+/**
+ * Detects recipe candidates from the repository's manifests. Pure: no file system, no clock. A
+ * `package.json` script wins over a Makefile target of the same name. The digest covers everything the
+ * command can be steered by that detection reads: the whole `scripts` object and `.npmrc` (a script
+ * may call another one, and npm runs `pre`/`post` scripts), or the whole Makefile.
+ */
+export function detectTaskRecipes(manifests: TaskRecipeManifests): TaskRecipeCandidate[] {
+  const candidates = new Map<TaskRecipeName, TaskRecipeCandidate>();
+  const scripts = manifests.packageJson === null ? null : packageScripts(manifests.packageJson);
+  if (scripts) {
+    const manifestDigest = sha256(canonicalJson({ source: 'package.json', scripts, npmrc: manifests.npmrc }));
+    for (const name of TASK_RECIPE_NAMES) {
+      if (Object.hasOwn(scripts, name)) {
+        candidates.set(name, TaskRecipeCandidateSchema.parse({ name, argv: ['npm', 'run', name], source: 'package.json', manifestDigest }));
+      }
+    }
+  }
+  if (manifests.makefile !== null && !manifests.otherMakefile) {
+    const targets = makeTargets(manifests.makefile);
+    const manifestDigest = sha256(canonicalJson({ source: 'Makefile', makefile: manifests.makefile }));
+    for (const name of TASK_RECIPE_NAMES) {
+      if (targets.has(name) && !candidates.has(name)) {
+        candidates.set(name, TaskRecipeCandidateSchema.parse({ name, argv: ['make', name], source: 'Makefile', manifestDigest }));
+      }
+    }
+  }
+  return TASK_RECIPE_NAMES.flatMap((name) => candidates.get(name) ?? []);
+}
+
+/** The lower-case `owner/name` key of a GitHub HTTPS repository URL, or null for any other URL. */
+export function taskRecipeRepository(repositoryUrl: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(repositoryUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.username || url.password || url.search || url.hash) return null;
+  const match = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u.exec(url.pathname);
+  if (!match?.[1] || !match[2]) return null;
+  const parsed = TaskRecipeRepositorySchema.safeParse(`${match[1]}/${match[2]}`.toLowerCase());
+  return parsed.success ? parsed.data : null;
+}
+
+export class TaskRecipeError extends Error {
+  constructor(readonly code: 'CONFLICT' | 'NOT_FOUND', message: string) {
+    super(message);
+  }
+}
+
+type Pin = { argv: TaskRecipeArgv; source: TaskRecipeSource; manifestDigest: string };
+type RecipeRow = {
+  repository: string; name: TaskRecipeName; detected_json: string | null; detected_at: number | null;
+  approved_json: string | null; approved_at: number | null;
+};
+
+const iso = (epochMs: number) => new Date(epochMs).toISOString();
+const sameArgv = (left: readonly string[], right: readonly string[]) => left.length === right.length && left.every((token, index) => token === right[index]);
+
+function readPin(json: string | null): Pin | null {
+  if (json === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return null;
+  }
+  const parsed = TaskRecipeCandidateSchema.omit({ name: true }).safeParse(value);
+  // A row this release cannot read approves nothing.
+  return parsed.success ? parsed.data : null;
+}
+
+export function initializeTaskRecipeSchema(database: DatabaseSync): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS task_recipes (
+      principal_id TEXT NOT NULL,
+      repository TEXT NOT NULL,
+      name TEXT NOT NULL,
+      detected_json TEXT,
+      detected_at INTEGER,
+      approved_json TEXT,
+      approved_at INTEGER,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(principal_id, repository, name)
+    );
+  `);
+}
+
+/**
+ * Detected recipe candidates and the owner's approval pins, per (principal, repository, recipe). Every
+ * method takes the principal explicitly; nothing reads across principals. Additive and idempotent,
+ * like the policy tables, so a code-only rollback leaves the table unused.
+ */
+export class TaskRecipeStore {
+  constructor(readonly database: DatabaseSync, private readonly now: () => number = Date.now) {
+    initializeTaskRecipeSchema(database);
+  }
+
+  /**
+   * Records what detection found in one repository: each candidate replaces the detected value of its
+   * recipe, and a recipe detection no longer finds loses its detected value (an approval stays, and the
+   * recipe then reads as `missing`). Approvals are never written here.
+   */
+  observe(principalId: string, repository: string, candidates: readonly TaskRecipeCandidate[]): void {
+    const now = this.now();
+    withEventSavepoint(this.database, () => {
+      const found = new Set<string>();
+      for (const candidate of candidates) {
+        found.add(candidate.name);
+        const detected = JSON.stringify({ argv: candidate.argv, source: candidate.source, manifestDigest: candidate.manifestDigest });
+        this.database.prepare(`INSERT INTO task_recipes (principal_id, repository, name, detected_json, detected_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(principal_id, repository, name) DO UPDATE SET
+            detected_at = CASE WHEN task_recipes.detected_json IS excluded.detected_json THEN task_recipes.detected_at ELSE excluded.detected_at END,
+            detected_json = excluded.detected_json, updated_at = excluded.updated_at`)
+          .run(principalId, repository, candidate.name, detected, now, now);
+      }
+      for (const name of TASK_RECIPE_NAMES) {
+        if (found.has(name)) continue;
+        this.database.prepare(`UPDATE task_recipes SET detected_json = NULL, detected_at = NULL, updated_at = ?
+          WHERE principal_id = ? AND repository = ? AND name = ? AND detected_json IS NOT NULL`).run(now, principalId, repository, name);
+      }
+      this.database.prepare(`DELETE FROM task_recipes WHERE principal_id = ? AND repository = ? AND detected_json IS NULL AND approved_json IS NULL`)
+        .run(principalId, repository);
+    });
+  }
+
+  /** Recipes of one principal (optionally one repository), at most `maxListed`, ordered by repository and name. */
+  list(principalId: string, repository?: string): { recipes: TaskRecipeView[]; truncated: boolean } {
+    const rows = (repository === undefined
+      ? this.database.prepare(`SELECT * FROM task_recipes WHERE principal_id = ? ORDER BY repository, name LIMIT ?`)
+        .all(principalId, TASK_RECIPE_LIMITS.maxListed + 1)
+      : this.database.prepare(`SELECT * FROM task_recipes WHERE principal_id = ? AND repository = ? ORDER BY name LIMIT ?`)
+        .all(principalId, repository, TASK_RECIPE_LIMITS.maxListed + 1)) as RecipeRow[];
+    const recipes = rows.slice(0, TASK_RECIPE_LIMITS.maxListed).map((row) => this.view(row));
+    return { recipes, truncated: rows.length > TASK_RECIPE_LIMITS.maxListed };
+  }
+
+  get(principalId: string, repository: string, name: TaskRecipeName): TaskRecipeView | null {
+    const row = this.row(principalId, repository, name);
+    return row ? this.view(row) : null;
+  }
+
+  /** The owner's approval pin the gate compares a recipe command with, or null. */
+  pin(principalId: string, repository: string, name: TaskRecipeName): { name: TaskRecipeName; argv: TaskRecipeArgv; manifestDigest: string } | null {
+    const pin = readPin(this.row(principalId, repository, name)?.approved_json ?? null);
+    return pin ? { name, argv: pin.argv, manifestDigest: pin.manifestDigest } : null;
+  }
+
+  /**
+   * Pins the owner's approval to exactly the candidate the owner was shown. The argv and digest must
+   * equal the latest detected candidate, so an approval can never be spent on content nobody reviewed.
+   * Runs in the caller's transaction when there is one, so the audit row lands with it.
+   */
+  approve(principalId: string, repository: string, name: TaskRecipeName, argv: TaskRecipeArgv, manifestDigest: string): TaskRecipeView {
+    const row = this.row(principalId, repository, name);
+    const detected = readPin(row?.detected_json ?? null);
+    if (!row || !detected) throw new TaskRecipeError('NOT_FOUND', 'the repository does not define this recipe; list the recipes again');
+    if (detected.manifestDigest !== manifestDigest || !sameArgv(detected.argv, argv)) {
+      throw new TaskRecipeError('CONFLICT', 'the recipe changed since it was listed; review the new candidate and approve again');
+    }
+    const now = this.now();
+    this.database.prepare(`UPDATE task_recipes SET approved_json = ?, approved_at = ?, updated_at = ?
+      WHERE principal_id = ? AND repository = ? AND name = ?`)
+      .run(JSON.stringify(detected), now, now, principalId, repository, name);
+    return this.view(this.row(principalId, repository, name)!);
+  }
+
+  /** Removes the approval pin; the recipe needs approval again. */
+  revoke(principalId: string, repository: string, name: TaskRecipeName): TaskRecipeView {
+    const row = this.row(principalId, repository, name);
+    if (!row?.approved_json) throw new TaskRecipeError('NOT_FOUND', 'this recipe has no approval');
+    const now = this.now();
+    this.database.prepare(`UPDATE task_recipes SET approved_json = NULL, approved_at = NULL, updated_at = ?
+      WHERE principal_id = ? AND repository = ? AND name = ?`).run(now, principalId, repository, name);
+    const remaining = this.row(principalId, repository, name)!;
+    const view = this.view(remaining);
+    if (remaining.detected_json === null) {
+      this.database.prepare('DELETE FROM task_recipes WHERE principal_id = ? AND repository = ? AND name = ?').run(principalId, repository, name);
+    }
+    return view;
+  }
+
+  private row(principalId: string, repository: string, name: TaskRecipeName): RecipeRow | undefined {
+    return this.database.prepare('SELECT * FROM task_recipes WHERE principal_id = ? AND repository = ? AND name = ?')
+      .get(principalId, repository, name) as RecipeRow | undefined;
+  }
+
+  private view(row: RecipeRow): TaskRecipeView {
+    const detected = readPin(row.detected_json);
+    const approved = readPin(row.approved_json);
+    return {
+      repository: row.repository,
+      name: row.name,
+      state: recipeState(detected, approved),
+      detected: detected && row.detected_at !== null ? { ...detected, detectedAt: iso(row.detected_at) } : null,
+      approved: approved && row.approved_at !== null ? { ...approved, approvedAt: iso(row.approved_at) } : null
+    };
+  }
+}
+
+export function recipeState(detected: Pin | null, approved: Pin | null): TaskRecipeState {
+  if (!approved) return 'suggested';
+  if (!detected) return 'missing';
+  return detected.manifestDigest === approved.manifestDigest && detected.source === approved.source && sameArgv(detected.argv, approved.argv)
+    ? 'approved' : 'changed';
+}

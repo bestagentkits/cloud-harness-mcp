@@ -1,5 +1,7 @@
 import { z } from 'zod';
-import { AGENT_POLICY_LIMITS, EXEC_ARGV_LIMITS, EXEC_ENV_LIMITS, ExecArgvSchema, type AgentActionDescriptorInput } from '@cloud-harness/contracts';
+import {
+  AGENT_POLICY_LIMITS, EXEC_ARGV_LIMITS, EXEC_ENV_LIMITS, ExecArgvSchema, TaskRecipeNameSchema, type AgentActionDescriptorInput, type TaskRecipeName
+} from '@cloud-harness/contracts';
 
 /** Token shape the policy command scope uses; anything else is shell syntax the gate cannot analyze. */
 const PLAIN_COMMAND = /^[A-Za-z0-9._:@/=+-]+(?: [A-Za-z0-9._:@/=+-]+)*$/u;
@@ -96,4 +98,19 @@ export function brokeredExecInput(
     privileged: false,
     async: false
   };
+}
+
+/**
+ * Validates an agent's `recipe` input: a recipe name, run at the checkout root, with no `command`,
+ * `argv` or other `cwd`. Returns the input without `recipe`, ready for the detected argv.
+ */
+export function recipeExecInput(toolInput: Record<string, unknown>):
+  { ok: true; name: TaskRecipeName; toolInput: Record<string, unknown> } | { ok: false; message: string } {
+  const name = TaskRecipeNameSchema.safeParse(toolInput.recipe);
+  if (!name.success) return { ok: false, message: 'recipe must be one of test, lint, typecheck or build' };
+  if (toolInput.command !== undefined || toolInput.argv !== undefined) return { ok: false, message: 'provide exactly one of command, argv or recipe' };
+  if (toolInput.cwd !== undefined && toolInput.cwd !== '.') return { ok: false, message: 'a recipe runs at the repository root; omit cwd' };
+  const rest: Record<string, unknown> = { ...toolInput, cwd: '.' };
+  delete rest.recipe;
+  return { ok: true, name: name.data, toolInput: rest };
 }

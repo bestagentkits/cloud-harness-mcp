@@ -37,4 +37,12 @@ describe('agent proxy operation parity', () => {
     expect(Object.keys(env?.patternProperties ?? {})).toEqual([EXEC_ENV_KEY_PATTERN.source]);
     expect(Object.values(env?.patternProperties ?? {})[0]?.maxLength).toBe(EXEC_ENV_LIMITS.maxValueLength);
   });
+
+  it('offers exec_run exactly the project recipe names', async () => {
+    const { TASK_RECIPE_NAMES } = await import('../../../packages/contracts/src/task-recipes.js');
+    const broker = new ProxyToolBroker(() => undefined, createRedactor([]), 1_048_576);
+    const [execRun] = broker.createDefinitions(['exec_run']);
+    const recipe = (execRun?.parameters as { properties: Record<string, { enum?: string[] }> }).properties.recipe;
+    expect(recipe?.enum).toEqual([...TASK_RECIPE_NAMES]);
+  });
 });

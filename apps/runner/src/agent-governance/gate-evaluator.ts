@@ -221,6 +221,26 @@ function runtimeViolation(input: GateInput, effective: EffectivePolicy): Verdict
   return undefined;
 }
 
+/**
+ * Step 8b. A project recipe runs without a further approval only when the owner approved exactly this
+ * recipe: same name, same argv, and the manifest digest the runner computed when it built the command.
+ * Anything else (no pin, a changed manifest, another argv, a class other than `test`) needs approval.
+ * The step comes after every deny and mandatory approval, so a recipe never lowers those.
+ */
+function recipeVerdict(input: GateInput): Verdict {
+  const { descriptor } = input;
+  const recipe = descriptor.recipe;
+  const pin = input.context?.recipePin;
+  const sameArgv = pin !== null && pin !== undefined && descriptor.command !== undefined
+    && pin.argv.length === descriptor.command.length && pin.argv.every((token, index) => token === descriptor.command?.[index]);
+  if (recipe && descriptor.actionClass === 'test' && pin && pin.name === recipe.name && pin.manifestDigest === recipe.manifestDigest && sameArgv) {
+    return { decision: 'ALLOW', code: 'RECIPE_APPROVED', source: 'runtime', detail: `the owner approved the ${recipe.name} recipe for this manifest`, rule: `recipe.${recipe.name}` };
+  }
+  const detail = !pin ? `the ${recipe?.name ?? 'requested'} recipe has no owner approval`
+    : `the ${recipe?.name ?? 'requested'} recipe changed since the owner approved it`;
+  return { decision: 'REQUIRE_APPROVAL', code: 'RECIPE_APPROVAL_REQUIRED', source: 'runtime', detail, rule: `recipe.${recipe?.name ?? 'unknown'}` };
+}
+
 /** Step 4. Deny on any miss; a class that needs a target and has none is denied too. */
 function scopeViolation(
   descriptor: AgentActionDescriptor,
@@ -251,7 +271,8 @@ function scopeViolation(
     if (!listAdmits('pathScopes', scope.pathScopes, path)) return deny('PATH_OUT_OF_SCOPE', `${source} path scopes do not include a requested path`);
   }
   if (actionClass === 'test' && !descriptor.command) return deny('COMMAND_REQUIRED', 'test must name its command');
-  if (descriptor.command && !commandAdmitted(scope.commands, descriptor.command)) return deny('COMMAND_NOT_ALLOWED', `${source} commands do not include this command`);
+  // A recipe command is admitted by the owner's recipe approval (the recipe step), not by the command scope.
+  if (descriptor.command && !descriptor.recipe && !commandAdmitted(scope.commands, descriptor.command)) return deny('COMMAND_NOT_ALLOWED', `${source} commands do not include this command`);
   const envKeys = scopeList(scope, 'envKeys');
   for (const key of descriptor.envKeys ?? []) {
     if (!listAdmits('envKeys', envKeys, key)) return deny('ENV_NOT_ALLOWED', `${source} environment keys do not include a requested key`);
@@ -390,6 +411,7 @@ function evaluateAs(input: GateInput, actionClass: AgentActionClass, inspection:
   if (effective.mandatoryApproval.includes(actionClass)) {
     return finish({ decision: 'REQUIRE_APPROVAL', code: 'PROJECT_MANDATORY_APPROVAL', source: 'project', detail: `the project policy always requires approval for ${actionClass}`, rule: `project.mandatoryApproval.${actionClass}` });
   }
+  if (descriptor.recipe) return finish(recipeVerdict(input));
   const rule = effective.effects.find((entry) => entry.actionClass === actionClass);
   // The merge returns an effect for every allowed class; a missing one would be a merge defect, so fail closed.
   if (!rule) return finish({ decision: 'DENY', code: 'ACTION_CLASS_NOT_ALLOWED', source: 'global', detail: `no effect resolved for ${actionClass}` });

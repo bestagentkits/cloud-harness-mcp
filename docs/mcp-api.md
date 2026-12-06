@@ -1558,6 +1558,28 @@ idempotency rules above.
   If its API request disconnects or reaches the API deadline, the
   runner terminates and verifies the operation's process groups; the workspace
   remains active for later calls.
+- `task_recipe` lists or runs the checkout's project recipes: `test`, `lint`,
+  `typecheck` and `build`, detected from `package.json` scripts as
+  `npm run <name>` and from `Makefile` targets as `make <name>`
+  (`packages/contracts/src/task-recipes.ts` owns the names and argv
+  templates). `action: "list"` records what it detects and returns each
+  recipe's state (`suggested`, `approved`, `changed`, `missing`) with its
+  detected and approved argv, source and manifest digest. `action: "run"`
+  re-detects and runs the recipe at the checkout root through the `exec_run`
+  engine only while the owner's approval pin matches the argv and digest
+  detected now; otherwise it is `OWNER_APPROVAL_REQUIRED` with the recipe view
+  and runs nothing. The digest covers the whole `scripts` object plus `.npmrc`,
+  or the whole `Makefile`; a Makefile with an `include`, or a `GNUmakefile` or
+  `makefile` beside it, yields no candidate. Recipes are keyed by the
+  lower-case GitHub `owner/name`, so other hosts are `NOT_SUPPORTED`, and local
+  mode is `NOT_SUPPORTED`. Approving happens only on the Dashboard (Agent
+  policies, Task recipes, through the BFF `recipe_approve` operation, a
+  compare-and-set against the latest detected candidate); no MCP tool can
+  approve. A coding agent passes `recipe` to `exec_run` instead of `command` or
+  `argv`; the gate then allows it as `RECIPE_APPROVED` outside the policy's
+  command scope when the pin matches, and otherwise requires approval
+  (`RECIPE_APPROVAL_REQUIRED`). Platform denies, hard denies, scope and
+  mandatory approval still apply first.
 - `bash` is a convenience entry point, not a second engine. With
   `target: "workspace"` (the default) it is `exec_run` without the privileged
   fields: the same workspace resolution, lease and mutation lock, output
@@ -2333,7 +2355,7 @@ When running Cloud Harness MCP over local stdio (`--transport stdio --workspace 
 2. **Lifecycle operations:** `workspace_list` lists the active local workspace. `workspace_status` and `workspace_capabilities` return structured repository and workspace capabilities (`mode: 'local'`, `gitNetwork`, `gitPush`, `sandboxed: false`, granular operations and permissions). `workspace_close` terminates owned child processes but **never deletes the local folder**.
 3. **Subprocess execution:** `exec_run`, `shell_*`, `sessions_*`, and `tasks_*` execute on the local host with the current user's permissions. Output is bounded by ring buffers and paginated with monotonic cursors.
 4. **Single checkout only:** `repositoryId`, `scope: "all"` on the search tools, `workspace_repos_list`, `workspace_repo_status`, `workspace_repo_add`, and `workspace_repo_remove` return `INVALID_INPUT`, because a local workspace is one directory chosen at startup; [multi-repository workspaces](#multi-repository-workspaces) need the remote runner.
-5. **Gated capabilities:** `git_fetch` and `git_pull` require `--git-network`. `git_push` requires `--git-push`. `github_action`, `github_repository_create` and `github_repositories_list` (`NOT_SUPPORTED`), `exec_run.privileged=true`, and `bash` with `target: "toolbox"` return structured unsupported errors; `bash` with `target: "workspace"` behaves like `exec_run`.
+5. **Gated capabilities:** `git_fetch` and `git_pull` require `--git-network`. `git_push` requires `--git-push`. `github_action`, `github_repository_create` and `github_repositories_list` (`NOT_SUPPORTED`), `exec_run.privileged=true`, `task_recipe`, and `bash` with `target: "toolbox"` return structured unsupported errors; `bash` with `target: "workspace"` behaves like `exec_run`.
 6. **Filesystem operations:** File reading, writing, patching, deletion, and searching apply within the canonical workspace root. Traversal escapes are rejected.
 
 ### Local multi-workspace mode

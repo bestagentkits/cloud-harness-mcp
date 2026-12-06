@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentActionDescriptorInput, GlobalExecutionPolicy, RunnerPrincipalSelector, RunnerResponse } from '@cloud-harness/contracts';
-import { CodingActionBroker, editActionClass, plainArgv, type AgentToolRequest } from '../src/agent-governance/action-broker.js';
+import { CodingActionBroker, editActionClass, plainArgv, type AgentToolRequest, type CodingRecipes } from '../src/agent-governance/action-broker.js';
 import { CodingActionCursorError } from '../src/agent-governance/action-store.js';
 import type { AgentActionTraceSink, TraceActionEvent } from '../src/agent-trace-recorder.js';
 import {
@@ -24,7 +24,10 @@ afterEach(() => {
   for (const database of databases.splice(0)) database.close();
 });
 
-async function setup(options: { enabled?: boolean; generation?: number | null; repositories?: number; policy?: boolean | GlobalExecutionPolicy; advisorDecisionId?: string } = {}) {
+async function setup(options: {
+  enabled?: boolean; generation?: number | null; repositories?: number; policy?: boolean | GlobalExecutionPolicy; advisorDecisionId?: string;
+  recipes?: (policies: ReturnType<typeof createPolicyService>) => CodingRecipes;
+} = {}) {
   const database = new DatabaseSync(':memory:');
   databases.push(database);
   const policies = createPolicyService(database, (selector) => (selector.kind === 'owner' ? selector.ownerId : 'external'), owner);
@@ -52,6 +55,7 @@ async function setup(options: { enabled?: boolean; generation?: number | null; r
     },
     workspaces: { generation: () => facts.generation, repositoryCount: () => facts.repositories },
     traces,
+    ...(options.recipes ? { recipes: options.recipes(policies) } : {}),
     now: () => clock
   });
   const admitted = await broker.admit(OWNER, CODING_PROJECT, { version: 1, actionClass: 'read', repository: CODING_REPOSITORY }, 0);
@@ -435,6 +439,84 @@ describe('CodingActionBroker.executeAgentTool', () => {
     expect(inner).not.toHaveBeenCalled();
     const ok = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env: { CI: '1' } }, 'req-f'), inner);
     expect(ok.ok).toBe(true);
+  });
+
+  describe('project recipes', () => {
+    const DIGEST = 'd'.repeat(64);
+    const candidate = (manifestDigest = DIGEST) => ({ name: 'test' as const, argv: ['npm', 'run', 'test'] as ['npm', 'run', 'test'], source: 'package.json' as const, manifestDigest });
+
+    async function recipeSetup(detected: () => Promise<ReturnType<typeof candidate>[]>) {
+      return await setup({ recipes: (policies) => ({ pins: policies.service.recipes, detect: async () => await detected() }) });
+    }
+
+    function approve(context: Setup, manifestDigest = DIGEST) {
+      context.policies.service.recipes.observe(OWNER, CODING_REPOSITORY, [candidate(manifestDigest)]);
+      context.policies.service.recipes.approve(OWNER, CODING_REPOSITORY, 'test', ['npm', 'run', 'test'], manifestDigest);
+    }
+
+    it('runs the detected argv of an approved recipe at the checkout root, outside the command scope', async () => {
+      const context = await recipeSetup(async () => [candidate()]);
+      approve(context);
+      const inner = vi.fn<(request: AgentToolRequest) => Promise<typeof okResponse>>(async () => okResponse);
+      const result = await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test', env: { CI: '1' } }), inner);
+      expect(result.ok).toBe(true);
+      expect(inner.mock.calls[0]?.[0].toolInput).toEqual({ workspaceId: WORKSPACE, cwd: '.', argv: ['npm', 'run', 'test'], env: { CI: '1' }, privileged: false, async: false });
+      expect(context.broker.actions.receipts(OWNER, WORKFLOW).receipts[0]).toMatchObject({ step: 'exec_run', command: ['npm', 'run', 'test'], decision: 'ALLOW', reasonCode: 'RECIPE_APPROVED' });
+    });
+
+    it('needs approval when the manifest changed since the approval, or after a revoke', async () => {
+      let digest = 'e'.repeat(64);
+      const context = await recipeSetup(async () => [candidate(digest)]);
+      approve(context);
+      const inner = vi.fn(async () => okResponse);
+      const changed = await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test' }, 'req-a'), inner);
+      expect(changed).toMatchObject({ ok: false, data: { decision: 'REQUIRE_APPROVAL', reasonCode: 'RECIPE_APPROVAL_REQUIRED' } });
+      digest = DIGEST;
+      expect((await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test' }, 'req-b'), inner)).ok).toBe(true);
+      context.policies.service.recipes.revoke(OWNER, CODING_REPOSITORY, 'test');
+      const revoked = await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test' }, 'req-c'), inner);
+      expect(revoked).toMatchObject({ ok: false, data: { reasonCode: 'RECIPE_APPROVAL_REQUIRED' } });
+      expect(inner).toHaveBeenCalledTimes(1);
+    });
+
+    it('never runs an unapproved npm run through the command scope', async () => {
+      const context = await recipeSetup(async () => [candidate()]);
+      const inner = vi.fn(async () => okResponse);
+      const unapproved = await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test' }, 'req-a'), inner);
+      expect(unapproved).toMatchObject({ ok: false, data: { reasonCode: 'RECIPE_APPROVAL_REQUIRED' } });
+      // The same argv sent directly is an ordinary command and the policy's command scope refuses it.
+      approve(context);
+      const direct = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['npm', 'run', 'test'] }, 'req-b'), inner);
+      expect(direct).toMatchObject({ ok: false, data: { decision: 'DENY', reasonCode: 'COMMAND_NOT_ALLOWED' } });
+      expect(inner).not.toHaveBeenCalled();
+    });
+
+    it('refuses a recipe with command, argv or cwd, an unknown name, a missing candidate and unreadable manifests', async () => {
+      let fail = false;
+      const context = await recipeSetup(async () => { if (fail) throw new Error('read failed'); return [candidate()]; });
+      approve(context);
+      const inner = vi.fn(async () => okResponse);
+      for (const [index, input] of [
+        { recipe: 'test', command: 'npm run test' },
+        { recipe: 'test', argv: ['npm', 'run', 'test'] },
+        { recipe: 'test', cwd: 'packages/evil' },
+        { recipe: 'deploy' },
+        { recipe: 'lint' }
+      ].entries()) {
+        const refused = await context.broker.executeAgentTool(toolRequest('exec_run', input, `req-${index}`), inner);
+        expect(refused).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+      }
+      fail = true;
+      expect(await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test' }, 'req-x'), inner)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', message: 'the repository manifests could not be read' } });
+      expect(inner).not.toHaveBeenCalled();
+    });
+
+    it('refuses a recipe when the instance has no recipe store', async () => {
+      const context = await setup();
+      const inner = vi.fn(async () => okResponse);
+      expect(await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test' }), inner)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+      expect(inner).not.toHaveBeenCalled();
+    });
   });
 
   it('refuses a workspace with several repositories', async () => {

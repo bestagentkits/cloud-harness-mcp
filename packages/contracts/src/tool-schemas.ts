@@ -3,6 +3,7 @@ import { AgentIdSchema, ExecutorNetworkProfileSchema, IdempotencyKeySchema, Oper
 import { AgentProxyOperationSchema, AgentRuntimeKindSchema, AgentStatusSchema, HookEventSchema, MemoryScopeSchema, ProvenanceSourceSchema, type RunnerOperation } from './runner-api.js';
 import { SkillSuggestInputSchema } from './typesafe-schemas.js';
 import { ExecEnvSchema } from './exec-env.js';
+import { TaskRecipeNameSchema } from './task-recipes.js';
 import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
@@ -1167,6 +1168,17 @@ const schemas = {
     approvalGrantToken: z.string().min(1).max(128).optional(),
     async: z.boolean().default(false)
   }).superRefine(refineExecCommand),
+  task_recipe: z.object({
+    ...workspace,
+    ...repository,
+    action: z.enum(['list', 'run']),
+    name: TaskRecipeNameSchema.optional().describe('The recipe to run: test, lint, typecheck or build. Required for run, refused for list.'),
+    timeoutMs: z.number().int().min(100).max(COMMAND_MAX_TIMEOUT_MS).default(COMMAND_MAX_TIMEOUT_MS),
+    maxOutputBytes: z.number().int().min(1_024).max(1_048_576).default(262_144)
+  }).superRefine((value, context) => {
+    if (value.action === 'run' && value.name === undefined) context.addIssue({ code: 'custom', path: ['name'], message: 'run needs the recipe name' });
+    if (value.action === 'list' && value.name !== undefined) context.addIssue({ code: 'custom', path: ['name'], message: 'list takes no recipe name' });
+  }),
   // `bash` deliberately has no `privileged` or `approvalGrantToken`: a strict object refuses them, so
   // privileged commands can only take the `exec_run` approval path.
   bash: z.object({
@@ -1573,7 +1585,7 @@ const titles: Record<RunnerOperation, string> = {
   workspace_repos_finalize: 'Finalize several workspace repositories in order',
   files_list: 'List files', files_read: 'Read file', files_write: 'Write file', files_write_batch: 'Write batch files', files_apply_patch: 'Apply text patch', files_delete: 'Delete file or directory', files_move: 'Move file or directory', files_mkdir: 'Create directory', grep_search: 'Search workspace',
   symbols_search: 'Find symbol definitions', symbols_references: 'Find lexical symbol references',
-  exec_run: 'Run command', bash: 'Run bash command',
+  exec_run: 'Run command', bash: 'Run bash command', task_recipe: 'Project recipe',
   packages_plan: 'Plan managed package change', packages_apply: 'Apply managed package plan', packages_list: 'List managed packages', packages_status: 'Managed package status', packages_rollback: 'Roll back managed package', packages_remove: 'Uninstall managed package',
   model_provider_list: 'List model providers', model_catalog_search: 'Search model catalog', model_connection_verify: 'Check model connection',
   model_profile_list: 'List agent model profiles', model_profile_validate: 'Dry-run agent model profile change', model_profile_create: 'Create agent model profile',
@@ -1641,6 +1653,7 @@ const descriptions: Record<RunnerOperation, string> = {
   packages_status: 'Read a managed package apply by applyId (state, error code, bounded output tail, release id) or a plan resolution by resolutionId (RESOLVING, READY with the plan, or FAILED with its error), optionally waiting up to waitMs for it to change. Without either, summarize in-flight applies, plans waiting for approval, missing releases, and workspaces that need recreation to pick up a change.',
   packages_rollback: 'Point a managed package binding back to an earlier verified release from its history. Needs bindingId, releaseId, and the binding generation you last read (expectedGeneration); a moved generation returns STALE_GENERATION. Needs no new approval. Workspaces pick up the change when recreated.',
   packages_remove: 'Uninstall a managed package from one scope: deletes the binding (bindingId from packages_list, with its current generation as expectedGeneration) and its rollback history, and collects releases no retained workspace still mounts. A moved generation returns STALE_GENERATION; a running apply returns CONFLICT. Needs no approval. New workspaces and the bash toolbox stop seeing the tool at once; existing workspaces keep it until recreated. Reinstalling needs a new plan.',
+  task_recipe: 'List or run the project recipes (test, lint, typecheck, build) detected from the repository root: npm run <name> from package.json scripts, or make <name> from the Makefile. list returns each recipe with its state (approved, changed, suggested, missing), the detected argv and manifest digest, and the approval pin. run executes the detected argv with no shell, only when the owner approved that argv for the current manifest digest on the Dashboard (Settings, Agent policies); otherwise it returns OWNER_APPROVAL_REQUIRED with the recipe and runs nothing. A changed script needs approval again. This tool cannot approve.',
   bash: 'Run one bounded bash command. target "workspace" (default) uses the exec_run path in the workspace executor. target "toolbox" runs in a disposable no-network container with no workspace checkout, no secrets, and no workspaceId; it is available only when the operator enables packages. Both targets accept async: true for an operation handle. bash has no privileged mode: use exec_run with its approval flow for privileged commands.',
   model_provider_list: 'List the supported model providers (auth header modes, API modes and endpoints, catalog source) and your connected provider credentials as metadata (id, provider, status, key version, last check). Keys are never returned, and no tool creates, rotates, or reads one: the owner adds keys on the Dashboard. Optional provider narrows both lists.',
   model_catalog_search: 'Search the cached model catalog for one provider, optionally through your credential\'s models listing (credentialId). Prices are integer micro-USD per million tokens and are estimates; null means unknown, not free. A cold or stale cache may be filled from the provider, so the call can be slow. When saving a profile, use an entry\'s providerModelId as model and its pricing.provenance.sourceModelId as catalogPriceRef.sourceModelId to pin catalog-verified prices.',
@@ -1748,7 +1761,7 @@ const destructive = new Set<RunnerOperation>([
   'workspace_close', 'workspace_recover', 'workspace_finalize', 'workspace_repos_finalize', 'workspace_repo_remove',
   'files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move',
   'exec_run', 'bash', 'shell_io', 'shell_close', 'sessions_io', 'sessions_close',
-  'tasks_run', 'tasks_cancel', 'operation_cancel',
+  'tasks_run', 'tasks_cancel', 'operation_cancel', 'task_recipe',
   'git_branch', 'git_checkout', 'git_pull', 'git_push', 'git_merge', 'git_rebase', 'git_identity_set',
   'worktrees_remove', 'skills_run', 'hooks_run', 'hooks_activate', 'hooks_deactivate', 'memories_write', 'memories_delete',
   'knowledge_create', 'knowledge_update', 'knowledge_delete', 'knowledge_link', 'knowledge_unlink',
@@ -1775,7 +1788,7 @@ const idempotent = new Set<RunnerOperation>([
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
 const openWorld = new Set<RunnerOperation>([
-  'workspace_open', 'workspace_repo_add', 'workspace_finalize', 'workspace_repos_finalize', 'exec_run', 'bash', 'shell_io', 'sessions_io', 'tasks_run',
+  'workspace_open', 'workspace_repo_add', 'workspace_finalize', 'workspace_repos_finalize', 'exec_run', 'bash', 'shell_io', 'sessions_io', 'tasks_run', 'task_recipe',
   'git_fetch', 'git_pull', 'git_push', 'skills_run', 'skill_suggest', 'hooks_run', 'deployments_run', 'github_action', 'github_read', 'github_repository_create', 'github_repositories_list',
   'packages_plan', 'packages_apply',
   'agent_spawn', 'agent_message',

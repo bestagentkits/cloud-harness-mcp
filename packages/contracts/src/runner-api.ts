@@ -17,7 +17,7 @@ export const RunnerOperationSchema = z.enum([
   'workspace_finalize', 'workspace_repos_finalize', 'workspace_repos_list', 'workspace_repo_status', 'workspace_repo_add', 'workspace_repo_remove',
   'files_list', 'files_read', 'files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move', 'files_mkdir', 'grep_search',
   'symbols_search', 'symbols_references',
-  'exec_run', 'bash', 'shell_open', 'shell_io', 'shell_close',
+  'exec_run', 'bash', 'shell_open', 'shell_io', 'shell_close', 'task_recipe',
   'sessions_list', 'sessions_open', 'sessions_io', 'sessions_close',
   'tasks_list', 'tasks_run', 'tasks_status', 'tasks_cancel', 'tasks_graph',
   'operation_status', 'operation_cancel', 'operation_wait',

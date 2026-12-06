@@ -62,11 +62,17 @@ export function remediationFor(result: ToolResult, context: RemediationContext =
       };
       break;
     case 'OWNER_APPROVAL_REQUIRED':
-      remediation = {
-        kind: 'owner_approval',
-        summary: 'Only the owner can make this model profile change, on the Dashboard Models page. Nothing was applied.',
-        ...dashboard('/dashboard/models')
-      };
+      remediation = tool === 'task_recipe'
+        ? {
+          kind: 'owner_approval',
+          summary: 'The owner must approve this project recipe for its current manifest on the Dashboard (Settings, Agent policies, Task recipes); then retry the same call. Nothing ran.',
+          ...dashboard('/dashboard/settings/agent-policies')
+        }
+        : {
+          kind: 'owner_approval',
+          summary: 'Only the owner can make this model profile change, on the Dashboard Models page. Nothing was applied.',
+          ...dashboard('/dashboard/models')
+        };
       break;
     case 'STALE_HEAD':
       remediation = {

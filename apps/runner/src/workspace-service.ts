@@ -35,6 +35,8 @@ import {
   InternalRunnerRequestSchema,
   RunnerOperationSchema,
   RunnerResponseSchema,
+  TASK_RECIPE_LIMITS,
+  TaskRecipeNameSchema,
   TOOL_SCHEMA_BY_NAME,
   applyGuidanceActivity,
   normalizedRepositoryUrlKey,
@@ -146,7 +148,10 @@ import { AgentStateRepository } from './agent-state-repository.js';
 import { ModelSpendLedger } from './model-spend-ledger.js';
 import { AgentTraceStore, executeAgentTraceOperation } from './agent-trace-store.js';
 import { AgentTraceRecorder, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
-import type { CodingActionBroker } from './agent-governance/action-broker.js';
+import type { CodingActionBroker, CodingRecipes } from './agent-governance/action-broker.js';
+import {
+  TASK_RECIPE_MANIFEST_FILES, detectTaskRecipes, taskRecipeRepository, type TaskRecipeManifests, type TaskRecipeStore
+} from './agent-governance/task-recipes.js';
 import { LockfileInstallExecutor, type InstallResult } from './agent-governance/install-executor.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
 import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
@@ -455,7 +460,7 @@ const REPOSITORY_SELECTOR_REQUIRED = new Set<RunnerOperation>([
   'workspace_finalize', 'github_read', 'github_action',
   // Execution and activation run repository-provided code, so they never fall back to a repository
   // the caller did not name.
-  'skills_run', 'hooks_run', 'hooks_activate'
+  'skills_run', 'hooks_run', 'hooks_activate', 'task_recipe'
 ]);
 /**
  * Read-only discovery and memories: without a selector a multi-repository workspace answers from its
@@ -757,6 +762,7 @@ export class WorkspaceService {
   readonly actionTraces: (AgentActionTraceSink & AgentApprovalTraceSink) | undefined;
   /** The coding action broker, attached only when coding automations are enabled. */
   private codingBroker: CodingActionBroker | undefined;
+  private taskRecipes: TaskRecipeStore | undefined;
   private readonly metadata?: MetadataStore | undefined;
   private failureIntelligence?: FailureIntelligence | undefined;
   /** Workspace-independent organization repository creation through the principal's App installation. */
@@ -957,6 +963,83 @@ export class WorkspaceService {
   /** Attaches the coding action broker; from then on every agent tool call of a coding workspace is brokered. */
   useCodingBroker(broker: CodingActionBroker): void {
     this.codingBroker = broker;
+  }
+
+  /** Attaches the recipe store (owned by the policy service); without it task_recipe is unavailable. */
+  useTaskRecipes(store: TaskRecipeStore): void {
+    this.taskRecipes = store;
+  }
+
+  /** Recipe pins and detection for the coding broker: detection reads the workspace's checkout root now. */
+  codingRecipes(store: TaskRecipeStore): CodingRecipes {
+    return {
+      pins: store,
+      detect: async (ownerId, workspaceId) => {
+        const record = this.store.byId(workspaceId);
+        if (!record || record.ownerId !== ownerId || record.status !== 'ACTIVE') throw new HarnessError('NOT_FOUND', 'workspace not found', 404, false);
+        return detectTaskRecipes(await this.readTaskRecipeManifests(record));
+      }
+    };
+  }
+
+  /**
+   * Reads the recipe manifests from a checkout root on the host, never following a link. A manifest that
+   * is missing, not a regular file or over the size cap counts as absent, so it yields no candidate.
+   */
+  private async readTaskRecipeManifests(record: WorkspaceRecord): Promise<TaskRecipeManifests> {
+    const root = await this.verifiedCheckoutPath(record);
+    const read = async (name: string): Promise<string | null> => {
+      try {
+        return (await readVerifiedWorkspaceFile(root, name, TASK_RECIPE_LIMITS.maxManifestBytes)).toString('utf8');
+      } catch (error) {
+        if (error instanceof HarnessError) return null;
+        throw error;
+      }
+    };
+    const entries = new Set(await readdir(root));
+    return {
+      packageJson: await read(TASK_RECIPE_MANIFEST_FILES.packageJson),
+      npmrc: await read(TASK_RECIPE_MANIFEST_FILES.npmrc),
+      makefile: await read(TASK_RECIPE_MANIFEST_FILES.makefile),
+      otherMakefile: TASK_RECIPE_MANIFEST_FILES.otherMakefiles.some((name) => entries.has(name))
+    };
+  }
+
+  /**
+   * `task_recipe`: detects the checkout's recipes, records them as suggestions, and lists them or runs
+   * one. A recipe runs only when the owner's approval pin matches the argv and manifest digest detected
+   * now; anything else is OWNER_APPROVAL_REQUIRED and runs nothing. Approving happens on the Dashboard.
+   */
+  private async handleTaskRecipe(record: WorkspaceRecord, validated: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
+    const store = this.taskRecipes;
+    if (!store) throw new HarnessError('UNAVAILABLE', 'project recipes are not available on this runner', 503, false);
+    const repository = taskRecipeRepository(record.repositoryUrl);
+    if (!repository) throw new HarnessError('NOT_SUPPORTED', 'project recipes are available for GitHub repositories only', 400, false);
+    const candidates = detectTaskRecipes(await this.readTaskRecipeManifests(record));
+    store.observe(record.ownerId, repository, candidates);
+    if (validated.action === 'list') {
+      const { recipes, truncated } = store.list(record.ownerId, repository);
+      return { ok: true, message: `Listed ${recipes.length} project recipe(s)`, data: { repository, recipes }, truncated };
+    }
+    const name = TaskRecipeNameSchema.parse(validated.name);
+    const candidate = candidates.find((entry) => entry.name === name);
+    if (!candidate) throw new HarnessError('NOT_FOUND', `the repository does not define a ${name} recipe`, 404, false);
+    const pin = store.pin(record.ownerId, repository, name);
+    const view = store.get(record.ownerId, repository, name);
+    if (!pin || pin.manifestDigest !== candidate.manifestDigest || pin.argv.join('\0') !== candidate.argv.join('\0')) {
+      const message = pin
+        ? `the ${name} recipe changed since the owner approved it; the owner approves the new manifest on the Dashboard`
+        : `the ${name} recipe has no owner approval; the owner approves it on the Dashboard`;
+      return { ok: false, message, data: { repository, recipe: view }, error: { code: 'OWNER_APPROVAL_REQUIRED', message, retryable: false }, truncated: false };
+    }
+    // The recipe runs at the root of the checkout its manifests were read from (a scoped record roots the
+    // executor at `repos/<alias>`), never at a directory the caller picks.
+    const input = TOOL_SCHEMA_BY_NAME.exec_run.parse({
+      argv: [...candidate.argv], cwd: '.', timeoutMs: validated.timeoutMs, maxOutputBytes: Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes)
+    }) as Record<string, unknown>;
+    const result = await this.handleExecRun(record, input, signal);
+    await this.enforceActiveLimits(record);
+    return { ...result, data: { ...(result.data as Record<string, unknown> | undefined), repository, recipe: { name, argv: candidate.argv, manifestDigest: candidate.manifestDigest } } };
   }
 
   /** Workspace facts the coding broker re-checks before each action: the live generation and the checkout count. */
@@ -6165,6 +6248,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
       return response;
     }
+    if (operation === 'task_recipe') {
+      return await this.handleTaskRecipe(record, validated, signal);
+    }
     if (operation === 'exec_run' || operation === 'bash') {
       validated.maxOutputBytes = Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes);
       const result = operation === 'bash'
@@ -7840,6 +7926,9 @@ function isMutationOperation(operation: RunnerOperation, validated: Record<strin
   }
   if (operation === 'tasks_run') {
     return false;
+  }
+  if (operation === 'task_recipe') {
+    return validated.action === 'run';
   }
   if (['files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move', 'files_mkdir',
        'git_checkout', 'git_add', 'git_commit', 'git_fetch', 'git_pull', 'git_merge', 'git_rebase', 'git_push',

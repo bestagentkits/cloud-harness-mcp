@@ -171,9 +171,11 @@ const codingBroker = new CodingActionBroker({
   enabled: () => config.agentCodingEnabled,
   policies: agentPolicies,
   workspaces: service.codingWorkspaceFacts(),
+  recipes: service.codingRecipes(agentPolicies.recipes),
   traces: service.actionTraces
 });
 service.useCodingBroker(codingBroker);
+service.useTaskRecipes(agentPolicies.recipes);
 /** A runner response as the automation engine sees it; a harness error becomes a failed result. */
 async function automationResult(run: () => Promise<RunnerResponse>): Promise<AutomationOperationResult> {
   try {

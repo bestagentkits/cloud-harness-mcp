@@ -26,6 +26,7 @@ import {
   readPolicyView, readValidation, savedDocument, type SimulationForm, unconfirmable
 } from './policy-model';
 import { PolicySimulation } from './policy-simulation';
+import { TaskRecipesPanel } from './task-recipes-panel';
 import { EffectivePolicyView, InheritanceTable, PolicyChanges, PolicyTable, Row, ValidationResult } from './policy-views';
 
 const OVERVIEW_PATH = '/agent-policies';
@@ -445,6 +446,8 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
           ) : <p className="text-sm text-muted-foreground">No project narrows the global policy. Open a project to add one.</p>}
         </Section>
       ) : null}
+
+      {scope === 'global' ? <TaskRecipesPanel /> : null}
 
       {confirmState ? (
         <ConfirmDialog

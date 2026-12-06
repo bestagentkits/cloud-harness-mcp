@@ -44,7 +44,8 @@ export const ErrorCodeSchema = z.enum([
   'PACKAGE_BUILD_FAILED',
   'PACKAGE_VERIFICATION_FAILED',
   // A model profile change raises spend capacity, widens agent permissions, or sends a
-  // key to a new host; only the owner can make it, on the Dashboard.
+  // key to a new host, or a project recipe has no approval for its current manifest; only the
+  // owner can make or approve it, on the Dashboard.
   'OWNER_APPROVAL_REQUIRED',
   // The operation belongs to a feature the operator has not enabled on this instance.
   'FEATURE_DISABLED',
@@ -62,7 +63,8 @@ export const REMEDIATION_DASHBOARD_PATHS = [
   '/dashboard/approvals',
   '/dashboard/models',
   '/dashboard/integrations/github',
-  '/dashboard/mcp-servers'
+  '/dashboard/mcp-servers',
+  '/dashboard/settings/agent-policies'
 ] as const;
 export const RemediationDashboardPathSchema = z.enum(REMEDIATION_DASHBOARD_PATHS);
 

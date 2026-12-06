@@ -212,6 +212,10 @@ export class LocalWorkspaceBackend implements OperationBackend {
         truncated: false
       };
     }
+    if (operation === 'task_recipe') {
+      const message = 'task_recipe is unsupported in local mode because recipe approvals live in the remote runner; run the command with exec_run instead';
+      return { ok: false, message, error: { code: 'NOT_SUPPORTED', message, retryable: false, operation }, truncated: false };
+    }
     if (operation === 'github_repository_create') {
       return {
         ok: false,
