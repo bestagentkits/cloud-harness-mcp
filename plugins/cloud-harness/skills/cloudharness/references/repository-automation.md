@@ -115,7 +115,7 @@ may change with the checked-out ref.
 
 ## Memories (deprecated aliases)
 
-`memories_*` are deprecated aliases; prefer `knowledge_*`. Memories are scoped notes (owner, repository, workspace) with CAS and TTL; names permit 1–120 ASCII letters, digits, `.`, `_`, or `-`. Answers are unchanged; each write is also copied, secrets removed, into a `memory` knowledge item in the same scope, and a delete removes the copy. Agent launches read only knowledge, so older notes reach them once the owner runs "Copy memory notes into knowledge" on the Dashboard.
+`memories_*` are deprecated aliases; prefer `knowledge_*`. Memories are scoped notes (owner, repository, workspace) with CAS and TTL; names permit 1–120 ASCII letters, digits, `.`, `_`, or `-`. Answers are unchanged; each write is also copied, secrets removed, into a `memory` knowledge item in the same scope, and a delete removes the copy. Agent launches read only knowledge; older notes are copied when the runner starts.
 
 <!-- cloudharness-tool:memories_list -->
 ### `memories_list`

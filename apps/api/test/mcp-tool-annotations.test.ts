@@ -64,7 +64,7 @@ describe('MCP tool annotations', () => {
       'files_delete', 'files_move', 'exec_run', 'task_recipe', 'bash', 'tasks_run', 'shell_io', 'sessions_io', 'skills_run', 'hooks_run',
       'git_push', 'git_pull', 'git_merge', 'git_rebase', 'git_checkout', 'github_action', 'deployments_run', 'agent_spawn',
       'packages_remove', 'packages_rollback', 'artifacts_delete', 'artifacts_restore', 'memories_delete', 'knowledge_delete',
-      'automation_rule_disable', 'automation_run_cancel', 'operation_cancel', 'tasks_cancel', 'agent_cancel'
+      'automation_rule_disable', 'automation_run_cancel', 'operation_cancel', 'tasks_cancel', 'agent_cancel', 'agent_verify'
     ]) expect(destructive.has(name), name).toBe(true);
   });
 
