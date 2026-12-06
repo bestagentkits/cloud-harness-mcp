@@ -29,6 +29,8 @@ import type { WebhookSender } from './events/webhook-sender.js';
 import { callAutomationTool, type AutomationsBackend } from './automations/automation-tools.js';
 import { callAppTool, registerAppResources } from './mcp-apps/app-tools.js';
 import { appResources } from './mcp-apps/workspace-explorer-resource.js';
+import { contextResources } from './mcp-context-resources.js';
+import { registerPrompts } from './mcp-prompts.js';
 
 /** MCP Events wiring; absent (no `events` capability) unless the API runs its delivery egress. */
 export type EventsOptions = { sender: WebhookSender };
@@ -193,8 +195,13 @@ export function createCloudHarnessServer(
     }));
     presentToolSubset(server, registered, CORE_PROFILE_TOOL_NAMES);
   }
-  if (supportsSkillsExtension(backend)) registerSkillsExtension(server, backend, backend.apps ? appResources : undefined);
-  else if (backend.apps) registerAppResources(server);
+  // Context resources ride on the servers that already serve resources (the runner-backed ones), so a
+  // backend without them, such as the local stdio one, still advertises none. Both they and the
+  // prompts read and suggest only through the session's own tool path.
+  const context = contextResources(backend);
+  if (supportsSkillsExtension(backend)) registerSkillsExtension(server, backend, backend.apps ? appResources : undefined, context);
+  else if (backend.apps) registerAppResources(server, context);
+  registerPrompts(server);
   if (backend.events) registerEventsExtension(server, backend.events);
   return server;
 }
