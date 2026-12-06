@@ -1,3 +1,10 @@
+# [2.7.0-beta.18](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.17...v2.7.0-beta.18) (2026-12-06)
+
+
+### Features
+
+* **agents:** capability presets and policy-governed interactive spawning ([#786](https://github.com/bestagentkits/cloud-harness-mcp/issues/786)) ([ea2b8f1](https://github.com/bestagentkits/cloud-harness-mcp/commit/ea2b8f137c2fc697a502f9b8bd51da87b51ebb79))
+
 # [2.7.0-beta.17](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.16...v2.7.0-beta.17) (2026-12-06)
 
 
