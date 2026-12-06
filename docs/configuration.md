@@ -22,6 +22,70 @@ Use those files when an exact default or allowed range matters; this document
 records the decisions behind the settings rather than copying a second mutable
 inventory.
 
+## Deployment capability profiles
+
+`CLOUD_HARNESS_PROFILE` (`minimal`, `standard` or `autonomous`) bundles
+defaults for feature flags that already exist, so turning on a tier does not
+mean coordinating a dozen variables. Set it once in the env file that the
+`api` and `runner` share.
+
+- `minimal` (the default when unset) applies nothing. A deployment that never
+  sets the variable reads exactly the flags it did before.
+- `standard` defaults traces, notifications, packages, agent session
+  persistence and Agent Events v2 on.
+- `autonomous` adds policies, automations, coding automations, approvals,
+  autonomy, missions and every implemented Decision Plane purpose. A purpose
+  still runs only for an owner who stored a TypeSafe key, and
+  `TYPESAFE_EGRESS=off` still stops every call.
+
+The executable list is `deploymentProfileDefaults()` in
+[`packages/contracts/src/deployment-profile.ts`](../packages/contracts/src/deployment-profile.ts).
+
+Precedence is deliberate:
+
+- A variable you set always wins, including an empty value. `FLAG=false`
+  stays the kill switch under every profile.
+- A profile never defaults a dependent flag on when you explicitly turned off
+  its prerequisite. With `AUTOMATIONS_ENABLED=false`, `autonomous` leaves
+  `AGENT_CODING_ENABLED` and `AGENT_APPROVALS_ENABLED` off instead of failing
+  startup, so rolling back one flag never needs a second edit.
+- A profile never sets anything else: network profile, egress attestation,
+  `AGENT_CODING_PACKAGE_INSTALL_ENABLED`, authentication, CSP and the CSRF
+  and Origin checks keep their own defaults. It does not configure managed
+  agents either; those still need `AGENT_IMAGE`, `AGENT_GATEWAY_URL` and the
+  model profiles.
+- The merged result goes through the same schema validation as before, so an
+  explicit flag without its prerequisites still fails startup.
+- An unknown value fails startup on both services.
+
+The runner logs which flags the profile defaulted (names only) at startup.
+`cloudharness doctor` (or `cloud-harness doctor` inside the runner) prints the
+effective profile, the flags it defaulted and the flags set explicitly.
+
+### `doctor` and `connect`
+
+The runner image ships a small operator CLI,
+[`apps/runner/src/cli/cloud-harness.ts`](../apps/runner/src/cli/cloud-harness.ts).
+`cloudharness doctor` and `cloudharness connect <client>` run it in the
+running runner container, which holds the Docker authority it checks.
+
+- `doctor` checks the deployment profile, runner configuration, Docker
+  authority, dependency-access egress attestation, GitHub authorization, the
+  authentication mode and OAuth redirect settings, and the agent model
+  profiles. It exits non-zero when a check fails. `--json` prints the same
+  report as JSON.
+- `connect <claude|codex|cursor|gemini|chatgpt>` prints the client
+  configuration for this instance, on `/mcp?profile=core` by default
+  (`--full` for every tool). It picks the lane from `AUTH_MODE` and
+  `API_KEY_AUTH_ENABLED`; `--lane oauth|api-key|bearer` and `--url <origin>`
+  override it.
+
+Both print whether a secret is present, never its value. `connect` never
+reads a token: every credential appears as a reference to
+`CLOUD_HARNESS_MCP_TOKEN`, which the user exports on their own machine, and
+`doctor` passes every line through a redaction of the configured secret
+values in case an error message quotes one.
+
 ## Authentication and request policy
 
 `AUTH_MODE` selects one mutually exclusive deployment contract:
@@ -206,6 +270,11 @@ The data flow and its risks are in the
 owners are
 [`packages/contracts/src/config.ts`](../packages/contracts/src/config.ts) and
 [`apps/api/src/dashboard-dewee-router.ts`](../apps/api/src/dashboard-dewee-router.ts).
+
+The owner chooses where the assistant opens under Display preferences: the
+floating popup (the default) or a pane docked beside every page. The choice is
+a browser-local display preference like text size; nothing about the
+conversation is stored with it.
 
 ### Dashboard-managed API-key gateway
 
