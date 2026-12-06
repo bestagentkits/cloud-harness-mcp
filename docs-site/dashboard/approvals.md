@@ -18,8 +18,10 @@ description: One inbox for everything waiting on you, held agent actions, privil
 - **Reconnect requests**: a GitHub or MCP server authorization that broke and needs you to
   connect it again.
 
-Only you decide, on this page. No AI tool and no agent can approve or deny anything here;
-an AI tool can only wait for your decision.
+Only you decide, on this page or in the [assistant's docked pane](/dashboard/assistant#approvals-in-the-docked-pane),
+which shows the same pending requests with the same buttons and confirmations. No AI tool,
+no agent and not the assistant itself can approve or deny anything; an AI tool can only wait
+for your decision.
 
 ## Waiting on you
 

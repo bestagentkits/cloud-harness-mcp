@@ -11,6 +11,7 @@ import { usePageActionsVersion } from '@/lib/page-actions';
 import { type AssistantLayout, usePreferences } from '@/lib/preferences';
 import { markSessionEnded } from '@/lib/session-state';
 import { applyActionEvent, TIMELINE_STATUS_LABELS, type TimelineEntry, type TimelineStatus } from './action-timeline';
+import { AssistantApprovals } from './assistant-approvals';
 import { createAssistantController, type PendingRequest } from './assistant-controller';
 import { PreparedRequestCard } from './prepared-request-card';
 import { adoptWidgetStyles, createWidgetFetch, DEWEE_ENDPOINT, scrubWidgetSession } from './widget-host-setup';
@@ -59,7 +60,9 @@ export type DeweeAssistantProps = {
  * One widget element lives for the whole session. `floating` keeps it in the launcher popup;
  * `docked` moves it, in inline mode, into the shell's pane beside the page, which stays mounted
  * across routes so an agent-driven navigation never interrupts a turn. Switching layout moves
- * the element, which stops a reply still streaming; the conversation itself is kept.
+ * the element, which stops a reply still streaming; the conversation itself is kept. The docked
+ * pane also lists pending approvals (`assistant-approvals.tsx`) as host-rendered cards the owner
+ * decides; no page action reaches them.
  */
 export default function DeweeAssistant({ openSignal, layout, paneHost }: DeweeAssistantProps) {
   const router = useRouter();
@@ -157,6 +160,8 @@ export default function DeweeAssistant({ openSignal, layout, paneHost }: DeweeAs
       {docked && paneHost ? createPortal(
         <div className="flex min-h-0 flex-1 flex-col">
           <div ref={setSlot} className="min-h-0 flex-1" data-testid="dewee-assistant-pane-slot" />
+          {/* Rendered by the host, outside the widget: the owner decides here, the model cannot. */}
+          <AssistantApprovals />
           <ActionTimeline entries={timeline} />
         </div>,
         paneHost

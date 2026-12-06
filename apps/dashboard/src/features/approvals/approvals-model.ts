@@ -1,4 +1,7 @@
+import type { QueryClient } from '@tanstack/react-query';
 import { apiClient } from '@/lib/api-client';
+import { bffPrefix } from '@/lib/bff-mutation';
+import { bffQuery } from '@/lib/bff-query';
 import { agentApprovalIsActionable } from '@/lib/approvals-summary';
 
 export type GrantStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CONSUMED' | 'EXPIRED';
@@ -311,6 +314,11 @@ export const approvalsApi = {
 
 export const APPROVAL_READS = ['/approvals', '/privilege-grants', '/package-plans', '/agent-approvals'] as const;
 
+/** Refetches every approvals read after a decision, wherever it was made (the Approvals page or the assistant pane). */
+export function refreshApprovalReads(queryClient: QueryClient): Promise<unknown> {
+  return Promise.all(APPROVAL_READS.map((path) => queryClient.invalidateQueries({ queryKey: bffPrefix(path) })));
+}
+
 // ---------------------------------------------------------------------------
 // The unified approval feed (`/approvals`): one principal-scoped list over privilege grants, package
 // plans, agent action approvals, and the link-only owner-activation and reauthorization items. The shape
@@ -355,11 +363,19 @@ export const APPROVAL_FEED_KIND_LABELS: Record<ApprovalFeedKind, string> = {
 export const APPROVAL_FEED_STATE_LABELS: Record<string, string> = {
   PENDING: 'Pending', APPROVED: 'Approved', DENIED: 'Denied', EXPIRED: 'Expired', CONSUMED: 'Approved and used', RESOLVED: 'Resolved'
 };
+/** One item's kind, as a card that is not grouped by kind names it. */
+export const APPROVAL_FEED_KIND_LABEL: Record<ApprovalFeedKind, string> = {
+  agent_action: 'Agent action', privilege_grant: 'Privilege request', package_plan: 'Package plan',
+  activation: 'Activation request', reauthorization: 'Reconnect request'
+};
+export const approvalItemKindLabel = (item: ApprovalFeedItem): string => APPROVAL_FEED_KIND_LABEL[item.kind as ApprovalFeedKind] ?? 'Other request';
 /** Item ids by kind, the same prefixes the runner issues; anything else is never sent back to the BFF. */
 export const APPROVAL_FEED_ITEM_ID = /^(?:apv|pvg|pkp|oar|rea)_[a-f0-9]{32}$/u;
 /** The Dashboard pages an item may link to; the server picks one, and the page still checks it. */
 export const APPROVAL_FEED_LINKS = ['/dashboard/approvals', '/dashboard/models', '/dashboard/automations', '/dashboard/integrations/github', '/dashboard/mcp-servers'] as const;
 export const APPROVAL_FEED_LIST_LIMIT = 50;
+/** The pending feed read; one cache entry shared by the Approvals page and the assistant pane. */
+export const pendingApprovalFeedQuery = () => bffQuery<unknown>('/approvals', { state: 'PENDING' });
 
 /** Reads the list body; anything that is not `{ items[] }` is treated as unreadable. */
 export function approvalFeedFrom(body: unknown): ApprovalFeed | undefined {
