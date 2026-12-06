@@ -150,9 +150,13 @@ describe('task_recipe', () => {
     const changed = await context.service.execute(principal, 'task_recipe', { workspaceId, action: 'run', name: 'test' });
     expect(changed).toMatchObject({ ok: false, error: { code: 'OWNER_APPROVAL_REQUIRED' }, data: { recipe: { state: 'changed' } } });
     writeFileSync(join(checkout, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }));
-    writeFileSync(join(checkout, '.npmrc'), 'script-shell=/tmp/evil\n');
+    writeFileSync(join(checkout, '.npmrc'), 'engine-strict=true\n');
     commit(checkout);
     expect(await context.service.execute(principal, 'task_recipe', { workspaceId, action: 'run', name: 'test' })).toMatchObject({ ok: false, error: { code: 'OWNER_APPROVAL_REQUIRED' } });
+    // An .npmrc that changes how scripts start offers no npm recipe at all, so even a pin cannot run it.
+    writeFileSync(join(checkout, '.npmrc'), 'script-shell=/tmp/evil\n');
+    commit(checkout);
+    await expect(context.service.execute(principal, 'task_recipe', { workspaceId, action: 'run', name: 'test' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(execCalls()).toHaveLength(0);
   });
 

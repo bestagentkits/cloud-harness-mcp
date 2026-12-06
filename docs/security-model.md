@@ -608,8 +608,14 @@ runner publishes":
   only committed content: it compares each file with its blob at `HEAD` by
   object ID (so index flags such as `--skip-worktree` cannot hide an edit) and
   refuses with `CONFLICT` while one differs. An `.npmrc` that is a link, too
-  large or unreadable offers no `package.json` recipe, and a pinned one stops
-  running. The approval dialog shows the commit and what runs: the named
+  large or unreadable, or that sets a key changing what a reviewed script runs
+  (`script-shell`, `shell`, `node-options`, `init-module`, `globalconfig`,
+  `userconfig`, `prefix`, a workspace selection, `ignore-scripts` turned off
+  and the others in `npmrcChangesExecution`), offers no `package.json` recipe,
+  and a pinned one stops running. `HEAD` is the workspace clone's commit, which
+  repository code an agent ran may have made, so the dialog labels it that way
+  instead of presenting it as the repository's own. The approval dialog shows
+  the commit and what runs: the named
   script with its `pre`/`post` hooks, or the target's Makefile rules. The owner's
   approval on the Dashboard pins the exact argv and a SHA-256 digest of
   everything detection read that steers the command: the whole `scripts`

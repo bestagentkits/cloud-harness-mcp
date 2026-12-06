@@ -78,6 +78,7 @@ describe('task recipes panel', () => {
     // The owner sees the pinned script text with its hook, the .npmrc note and the commit, not only a digest.
     const review = within(dialog).getByTestId('task-recipe-review');
     expect(within(review).getByText(COMMIT)).toBeInTheDocument();
+    expect(review).toHaveTextContent('in the workspace clone. That commit may have been made by an agent, not pushed by you.');
     expect(within(review).getByText('prelint')).toBeInTheDocument();
     expect(within(review).getByText('node setup.js')).toBeInTheDocument();
     expect(within(review).getByText('run-lint')).toBeInTheDocument();

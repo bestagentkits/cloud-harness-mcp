@@ -337,7 +337,10 @@ The approval covers the whole `scripts` object and `.npmrc`, or the whole
 approval** and needs approval again; **No longer defined** means the repository
 dropped it. **Revoke** removes an approval at once. A Makefile that includes
 another file, or sits next to a `GNUmakefile` or `makefile`, offers no recipe,
-and an `.npmrc` that is a link, too large or unreadable offers no `package.json`
-recipe.
+and an `.npmrc` that is a link, too large or unreadable, or that sets a key
+changing how scripts start (such as `script-shell`, `node-options`, `prefix`, a
+workspace selection or `ignore-scripts=false`), offers no `package.json`
+recipe. The commit shown is the workspace clone's: an agent may have made it,
+so read the script text rather than trusting the commit.
 Approving is possible only here, never through MCP. Approvals and revokes are
 recorded in the [audit log](/dashboard/audit).

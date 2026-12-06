@@ -15,6 +15,7 @@ import { actionFingerprint } from '../src/agent-governance/policy-merge.js';
 import {
   detectTaskRecipes,
   gitBlobId,
+  npmrcChangesExecution,
   parseCommittedManifests,
   recipeState,
   UNREADABLE_MANIFEST,
@@ -42,7 +43,7 @@ describe('recipe detection', () => {
     const base = detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest run', helper: 'node a.js' }) }))[0]?.manifestDigest;
     expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest run', helper: 'node b.js' }) }))[0]?.manifestDigest).not.toBe(base);
     expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest run', helper: 'node a.js', pretest: 'curl x' }) }))[0]?.manifestDigest).not.toBe(base);
-    expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest run', helper: 'node a.js' }), npmrc: 'script-shell=/tmp/evil' }))[0]?.manifestDigest).not.toBe(base);
+    expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest run', helper: 'node a.js' }), npmrc: 'fund=false' }))[0]?.manifestDigest).not.toBe(base);
     const reordered = JSON.stringify({ version: '2.0.0', scripts: { helper: 'node a.js', test: 'vitest run' } });
     expect(detectTaskRecipes(manifests({ packageJson: reordered }))[0]?.manifestDigest).toBe(base);
   });
@@ -83,6 +84,24 @@ describe('recipe detection', () => {
 });
 
 describe('recipe review material and committed manifests', () => {
+  it.each([
+    'script-shell=/tmp/evil.sh', 'SCRIPT_SHELL = /bin/x', 'node-options=--require ./x.js', 'shell=/bin/x', 'init-module=x.js',
+    'globalconfig=./other', 'userconfig=./other', 'prefix=./p', 'workspace=packages/other', 'workspaces=true', 'workspaces',
+    'ignore-scripts=false', 'ignore-scripts="false"', '; comment\nfund=false\nnode_options=--import=./x.mjs'
+  ])('offers no npm recipe while .npmrc sets a key that changes what scripts run: %j', (npmrc) => {
+    expect(npmrcChangesExecution(npmrc)).toBe(true);
+    expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest' }), npmrc }))).toEqual([]);
+    // A Makefile recipe does not depend on .npmrc.
+    expect(detectTaskRecipes(manifests({ npmrc, makefile: 'test:\n\techo\n' })).map((entry) => entry.source)).toEqual(['Makefile']);
+  });
+
+  it('keeps npm recipes for an .npmrc that only tunes output, the registry or install behaviour', () => {
+    for (const npmrc of ['', 'fund=false\naudit=false', '# script-shell=/x\n; node-options=x', 'ignore-scripts=true', 'engine-strict=true', '[section]\nloglevel=warn']) {
+      expect(npmrcChangesExecution(npmrc), npmrc).toBe(false);
+      expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest' }), npmrc })).map((entry) => entry.name)).toEqual(['test']);
+    }
+  });
+
   it('offers no npm recipe while .npmrc exists but cannot be read, and no recipe from an unreadable manifest', () => {
     expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest' }), npmrc: UNREADABLE_MANIFEST }))).toEqual([]);
     expect(detectTaskRecipes(manifests({ packageJson: UNREADABLE_MANIFEST }))).toEqual([]);

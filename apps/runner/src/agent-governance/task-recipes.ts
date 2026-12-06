@@ -30,7 +30,8 @@ export type TaskRecipeManifests = {
   packageJson: TaskRecipeManifestFile;
   /**
    * `.npmrc` changes how `npm run` starts scripts (`script-shell`, `node-options`), so it is pinned with
-   * them. npm follows a link and reads a file of any size, so an unreadable one offers no npm recipe.
+   * them, and one that sets such a key offers no npm recipe (`npmrcChangesExecution`). npm follows a link
+   * and reads a file of any size, so an unreadable one offers no npm recipe either.
    */
   npmrc: TaskRecipeManifestFile;
   makefile: TaskRecipeManifestFile;
@@ -134,6 +135,33 @@ function makeRules(makefile: string): Array<{ targets: Set<string>; text: string
 const REVIEW_MAX = TASK_RECIPE_REVIEW_LIMITS.maxTextLength;
 const cut = (text: string) => (text.length > REVIEW_MAX ? text.slice(0, REVIEW_MAX) : text);
 
+/**
+ * `.npmrc` keys that change what `npm run <name>` executes or which package's scripts it runs: the shell
+ * and Node options it starts scripts with, a module loaded at start-up, another config file or prefix,
+ * a workspace selection, or turning `ignore-scripts` off. An owner reviewing the scripts would not see
+ * their effect, so a `.npmrc` that sets one offers no `package.json` recipe. Key names are compared
+ * case-insensitively with `_` read as `-`, as npm does.
+ */
+const NPMRC_EXECUTION_KEYS = new Set([
+  'script-shell', 'shell', 'node-options', 'init-module', 'onload-script', 'globalconfig', 'userconfig', 'prefix',
+  'workspace', 'workspaces', 'include-workspace-root', 'scripts-prepend-node-path', 'node-gyp'
+]);
+
+/** True when `.npmrc` sets a key that changes what a reviewed script runs. */
+export function npmrcChangesExecution(text: string): boolean {
+  for (const raw of text.split(/\r?\n/u)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith(';') || line.startsWith('#') || line.startsWith('[')) continue;
+    const separator = line.indexOf('=');
+    // npm reads a bare key as `key=true`.
+    const key = (separator === -1 ? line : line.slice(0, separator)).trim().toLowerCase().replaceAll('_', '-').replace(/\[\]$/u, '');
+    const value = separator === -1 ? 'true' : line.slice(separator + 1).trim().replace(/^(["'])(.*)\1$/u, '$2').toLowerCase();
+    if (NPMRC_EXECUTION_KEYS.has(key)) return true;
+    if (key === 'ignore-scripts' && value !== 'true') return true;
+  }
+  return false;
+}
+
 /** The named script with its `pre`/`post` hooks, as npm runs them, for the owner to read. */
 function scriptReview(scripts: Record<string, string>, name: TaskRecipeName, npmrc: boolean): TaskRecipeReview {
   const chain = [`pre${name}`, name, `post${name}`].filter((key) => Object.hasOwn(scripts, key));
@@ -155,8 +183,8 @@ export function detectTaskRecipes(manifests: TaskRecipeManifests): TaskRecipeCan
   const candidates = new Map<TaskRecipeName, TaskRecipeCandidate>();
   const commit = manifests.commit === undefined ? {} : { commit: manifests.commit };
   const npmrc = manifests.npmrc;
-  const scripts = typeof manifests.packageJson === 'string' && (npmrc === null || typeof npmrc === 'string')
-    ? packageScripts(manifests.packageJson) : null;
+  const npmrcAdmitted = npmrc === null || (typeof npmrc === 'string' && !npmrcChangesExecution(npmrc));
+  const scripts = typeof manifests.packageJson === 'string' && npmrcAdmitted ? packageScripts(manifests.packageJson) : null;
   if (scripts) {
     const manifestDigest = sha256(canonicalJson({ source: 'package.json', scripts, npmrc }));
     for (const name of TASK_RECIPE_NAMES) {

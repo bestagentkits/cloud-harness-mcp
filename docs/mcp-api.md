@@ -1660,7 +1660,10 @@ idempotency rules above.
   The digest covers the whole `scripts` object plus `.npmrc`, or the whole
   `Makefile`; a Makefile with an `include`, or a `GNUmakefile` or `makefile`
   beside it, yields no candidate, and an `.npmrc` that is a link, too large or
-  unreadable yields no `package.json` candidate. The digest does not cover the
+  unreadable, or that sets a key changing how scripts start (`script-shell`,
+  `shell`, `node-options`, `init-module`, `globalconfig`, `userconfig`,
+  `prefix`, a workspace selection, or `ignore-scripts` other than `true`),
+  yields no `package.json` candidate. The digest does not cover the
   files those scripts call (source, configs, `node_modules`), so pair recipes
   with a policy path scope that keeps agents out of the files you rely on. Recipes are keyed by the
   lower-case GitHub `owner/name`, so other hosts are `NOT_SUPPORTED`, and local

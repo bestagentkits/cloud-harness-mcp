@@ -54,7 +54,8 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
   `OWNER_APPROVAL_REQUIRED` and runs nothing; a changed script needs a new
   approval. This tool cannot approve. A Makefile with `include`, or a
   `GNUmakefile`/`makefile` beside it, offers no recipe, nor does a
-  `package.json` beside an unreadable or linked `.npmrc`.
+  `package.json` beside an unreadable or linked `.npmrc`, or one that sets
+  `script-shell`, `node-options`, `prefix`, a workspace or similar keys.
 - Recipes come from the committed manifests: while `package.json`, `.npmrc`
   or `Makefile` has uncommitted changes, `list` and `run` return `CONFLICT`.
   Commit or discard the change first.

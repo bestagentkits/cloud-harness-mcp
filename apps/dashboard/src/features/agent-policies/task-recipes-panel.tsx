@@ -51,7 +51,9 @@ function ReviewDetails({ value }: { value: Pin }) {
   return (
     <div className="grid gap-2 text-sm" data-testid="task-recipe-review">
       <p className="text-muted-foreground">
-        {value.commit ? <>Detected at commit <code className="font-mono text-xs break-all">{value.commit}</code>.</> : 'The detection commit was not recorded.'}
+        {value.commit
+          ? <>Detected at commit <code className="font-mono text-xs break-all">{value.commit}</code> in the workspace clone. That commit may have been made by an agent, not pushed by you.</>
+          : 'The detection commit was not recorded.'}
       </p>
       {material?.scripts.length ? (
         <dl className="grid gap-1">
@@ -64,7 +66,7 @@ function ReviewDetails({ value }: { value: Pin }) {
         </dl>
       ) : null}
       {material?.makeRule ? <pre className="max-h-40 overflow-auto rounded-md bg-muted px-2 py-1 font-mono text-xs whitespace-pre-wrap break-all">{material.makeRule}</pre> : null}
-      {material?.npmrc ? <p className="text-muted-foreground">The repository's .npmrc is pinned with the scripts.</p> : null}
+      {material?.npmrc ? <p className="text-muted-foreground">The repository's .npmrc is pinned with the scripts. It sets no key that changes how scripts start (such as script-shell or node-options); one that does offers no recipe.</p> : null}
       {material?.truncated ? <p className="text-muted-foreground">Long text is cut here; the approval still pins all of it.</p> : null}
       {!material ? <p className="text-muted-foreground">No script text was recorded for this detection; list the recipes again to see it.</p> : null}
       <p className="text-muted-foreground">The approval does not cover files these commands call, such as test scripts or configuration.</p>
