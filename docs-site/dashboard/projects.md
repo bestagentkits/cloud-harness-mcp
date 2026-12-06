@@ -65,8 +65,8 @@ Agents see your launchable projects in `workspace_capabilities`.
 ## Project knowledge
 
 Agents of a workspace opened from a project receive the project's
-[knowledge](/dashboard/knowledge) items (scope **Project**) and the repository
-memory notes before their task. The block is size-limited, secrets are
+[knowledge](/dashboard/knowledge) items (scope **Project**), then the knowledge
+items of the workspace's repository (scope **Repository**), before their task. The block is size-limited, secrets are
 redacted, and it is labelled as reference data: it never grants a permission
 or overrides the task or your policy.
 
@@ -78,7 +78,8 @@ interrupted, or succeeds after failing tool calls, it leaves a
 status and its failing tools; it never contains model output.
 
 - **Save as knowledge** opens the suggestion for editing. Rewrite it into the
-  fix or workaround, then save it as project knowledge for later agents.
+  fix or workaround, then save it as project knowledge for later agents. It is
+  saved as a **Note**, so it stays apart from hand-written runbooks.
 - **Dismiss** closes it.
 
 Only you can accept a suggestion; agents cannot.

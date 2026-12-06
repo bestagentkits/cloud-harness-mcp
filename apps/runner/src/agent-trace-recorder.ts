@@ -208,7 +208,15 @@ export function redactTraceValue(value: unknown, depth = 0, budget: { chars: num
 }
 
 export function redactTraceText(text: string): string {
-  let output = text.length > REDACT_MAX_CHARS ? `${text.slice(0, REDACT_MAX_CHARS)}[TRUNCATED]` : text;
+  return redactSecretPatterns(text.length > REDACT_MAX_CHARS ? `${text.slice(0, REDACT_MAX_CHARS)}[TRUNCATED]` : text);
+}
+
+/**
+ * Replaces credential-shaped substrings without cutting the text. Every pattern is bounded, so the
+ * cost stays linear in the length of the input; callers bound that length themselves.
+ */
+export function redactSecretPatterns(text: string): string {
+  let output = text;
   for (const pattern of SECRET_PATTERNS) {
     output = output.replace(pattern, (match: string, prefix: unknown) => {
       if (typeof prefix === 'string' && /^(?:bearer|basic)$/iu.test(prefix)) return `${prefix} ${REDACTED}`;

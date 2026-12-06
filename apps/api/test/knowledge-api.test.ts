@@ -111,6 +111,14 @@ beforeEach(async () => {
           }
         };
       }
+      if (operation === 'knowledge_dashboard_migrate_memories') {
+        return {
+          ok: true, message: 'preview', truncated: false, data: {
+            dryRun: true, scanned: 1, copied: 1, updated: 0, unchanged: 0, skipped: 0, redacted: 0,
+            conflicts: [{ memoryId: 'mem_abcdefghijklmnop', scope: 'owner', reason: 'title_in_use' }], pendingBefore: 1
+          }
+        };
+      }
       if (operation === 'knowledge_dashboard_graph') {
         return {
           ok: true, message: 'graph', truncated: false, data: {
@@ -216,6 +224,20 @@ describe('Dashboard Knowledge REST API', () => {
     expect(res.status).toBe(200);
     expect(res.json.data.results.length).toBe(1);
     expect(res.json.data.results[0].relevancePercent).toBe(95);
+  });
+
+  it('POST /api/v1/knowledge/memory-migration forwards the owner-initiated migration', async () => {
+    const res = await send('/api/v1/knowledge/memory-migration', { method: 'POST', headers: csrfHeaders, body: JSON.stringify({ dryRun: true, limit: 50 }) });
+    expect(res.status).toBe(200);
+    expect(res.json.data).toMatchObject({ dryRun: true, copied: 1, conflicts: [{ memoryId: 'mem_abcdefghijklmnop', reason: 'title_in_use' }] });
+    expect(calls.at(-1)).toMatchObject({ operation: 'knowledge_dashboard_migrate_memories', input: { dryRun: true, limit: 50 } });
+  });
+
+  it('POST /api/v1/knowledge/memory-migration refuses a request without the CSRF header', async () => {
+    const headers = Object.fromEntries(Object.entries(csrfHeaders).filter(([name]) => name !== 'x-csrf-token'));
+    const res = await send('/api/v1/knowledge/memory-migration', { method: 'POST', headers, body: JSON.stringify({ dryRun: false }) });
+    expect(res.status).toBe(403);
+    expect(calls.some((call) => call.operation === 'knowledge_dashboard_migrate_memories')).toBe(false);
   });
 
   it('GET /api/v1/knowledge-graph retrieves graph', async () => {

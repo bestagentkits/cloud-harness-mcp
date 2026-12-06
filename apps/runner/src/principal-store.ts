@@ -1251,7 +1251,212 @@ export function migratePrincipalSchema(database: DatabaseSync): void {
     });
     version = 17;
   }
-  if (version !== 17) throw new Error(`unsupported state schema version ${version}`);
+  if (version === 17) {
+    // Rebuilding knowledge_items widens its kind and scope CHECKs. Child tables keep their
+    // references by name, so foreign keys are off for the swap and checked before commit.
+    database.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      transaction(database, () => {
+        database.exec(`
+          ${knowledgeItemsTableSql('knowledge_items_v18', 18)}
+          INSERT INTO knowledge_items_v18
+            (id, principal_id, kind, scope, project_id, workspace_id, repository_key, source_memory_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
+            SELECT id, principal_id, kind, scope, project_id, workspace_id, NULL, NULL, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json
+            FROM knowledge_items;
+          DROP TABLE knowledge_items;
+          ALTER TABLE knowledge_items_v18 RENAME TO knowledge_items;
+          ${KNOWLEDGE_ITEMS_V10_INDEXES_SQL}
+          ${KNOWLEDGE_ITEMS_V18_INDEXES_SQL}
+        `);
+        // After the indexes, so each lookup of the repair is indexed rather than a scan.
+        repairImportedMemoryMirrors(database);
+        database.exec('UPDATE schema_meta SET version = 18;');
+        const fkViolations = database.prepare('PRAGMA foreign_key_check').all();
+        if (fkViolations.length > 0) {
+          throw new Error(`foreign key integrity check failed after schema v18 migration: ${JSON.stringify(fkViolations)}`);
+        }
+      });
+      version = 18;
+    } finally {
+      database.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+  if (version !== 18) throw new Error(`unsupported state schema version ${version}`);
+}
+
+/**
+ * The knowledge_items table as of a schema version. Version 18 adds the `note` and `runbook`
+ * kinds, the `repository` scope keyed by the same normalized repository key as repository
+ * memories, and `source_memory_id`, which marks a row as the copy of one legacy memory.
+ */
+function knowledgeItemsTableSql(name: string, schemaVersion: 10 | 18): string {
+  const v18 = schemaVersion === 18;
+  return `
+    CREATE TABLE ${name} (
+      id TEXT PRIMARY KEY,
+      principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE RESTRICT,
+      kind TEXT NOT NULL CHECK (kind IN (${v18 ? "'memory','journal','note','runbook'" : "'memory','journal'"})),
+      scope TEXT NOT NULL CHECK (scope IN (${v18 ? "'owner','project','workspace','repository'" : "'owner','project','workspace'"})),
+      project_id TEXT,
+      workspace_id TEXT,${v18 ? `
+      repository_key TEXT CHECK (repository_key IS NULL OR (length(repository_key) = 64 AND repository_key NOT GLOB '*[^0-9a-f]*')),
+      source_memory_id TEXT,` : ''}
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      content_sha256 TEXT NOT NULL,
+      journal_type TEXT CHECK (journal_type IN ('engineering-log','decision-record','session-reflection') OR journal_type IS NULL),
+      occurred_at INTEGER,
+      generation INTEGER NOT NULL CHECK (generation > 0),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      expires_at INTEGER,
+      deleted_at INTEGER,
+      provenance_json TEXT NOT NULL,
+      CHECK (${v18 ? `
+        (scope='owner' AND project_id IS NULL AND workspace_id IS NULL AND repository_key IS NULL) OR
+        (scope='project' AND project_id IS NOT NULL AND workspace_id IS NULL AND repository_key IS NULL) OR
+        (scope='workspace' AND workspace_id IS NOT NULL AND repository_key IS NULL) OR
+        (scope='repository' AND repository_key IS NOT NULL AND project_id IS NULL AND workspace_id IS NULL)` : `
+        (scope='owner' AND project_id IS NULL AND workspace_id IS NULL) OR
+        (scope='project' AND project_id IS NOT NULL AND workspace_id IS NULL) OR
+        (scope='workspace' AND workspace_id IS NOT NULL)`}
+      ),
+      CHECK (
+        (kind='journal' AND journal_type IS NOT NULL AND occurred_at IS NOT NULL) OR
+        (${v18 ? "kind IN ('memory','note','runbook')" : "kind='memory'"} AND journal_type IS NULL)
+      ),
+      FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );`;
+}
+
+const KNOWLEDGE_ITEMS_V10_INDEXES_SQL = `
+  CREATE UNIQUE INDEX IF NOT EXISTS knowledge_items_owner_mem_active ON knowledge_items(principal_id, title) WHERE deleted_at IS NULL AND kind='memory' AND scope='owner';
+  CREATE UNIQUE INDEX IF NOT EXISTS knowledge_items_project_mem_active ON knowledge_items(principal_id, project_id, title) WHERE deleted_at IS NULL AND kind='memory' AND scope='project';
+  CREATE UNIQUE INDEX IF NOT EXISTS knowledge_items_workspace_mem_active ON knowledge_items(principal_id, workspace_id, title) WHERE deleted_at IS NULL AND kind='memory' AND scope='workspace';
+  CREATE INDEX IF NOT EXISTS knowledge_items_scope_lookup ON knowledge_items(principal_id, kind, scope, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS knowledge_items_project_lookup ON knowledge_items(principal_id, project_id, occurred_at DESC, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS knowledge_items_workspace_lookup ON knowledge_items(principal_id, workspace_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS knowledge_items_timeline ON knowledge_items(principal_id, occurred_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS knowledge_items_expiry ON knowledge_items(expires_at, deleted_at);
+`;
+
+/**
+ * Titles stay unique only for `memory`, now also per repository. `note`, `runbook` and `journal`
+ * titles may repeat, so two accepted suggestions with one title never collide. A legacy memory
+ * has at most one knowledge copy.
+ */
+const KNOWLEDGE_ITEMS_V18_INDEXES_SQL = `
+  CREATE UNIQUE INDEX IF NOT EXISTS knowledge_items_repository_mem_active ON knowledge_items(principal_id, repository_key, title) WHERE deleted_at IS NULL AND kind='memory' AND scope='repository';
+  CREATE UNIQUE INDEX IF NOT EXISTS knowledge_items_source_memory ON knowledge_items(principal_id, source_memory_id) WHERE source_memory_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS knowledge_items_repository_lookup ON knowledge_items(principal_id, repository_key, updated_at DESC) WHERE repository_key IS NOT NULL;
+`;
+
+/**
+ * Schema v10 copied each legacy memory into knowledge_items under a derived `kn_` id, filed
+ * repository memories under a synthetic project, and never redacted, updated or retired those
+ * copies. The repair links each copy to its memory, retires the copy of a memory that is deleted
+ * or expired, and marks every remaining copy out of date (`updated_at = 0`, older than any memory
+ * write). It moves nothing into the repository scope that agent admission reads: the memory copy
+ * (run at runner start and from the Dashboard) counts each marked copy as pending and rewrites it
+ * from its live memory through the secret redactor, which this schema step cannot reach. Without
+ * the mark an owner or workspace copy would look current, since v10 kept the memory's scope and
+ * `updated_at`. A marked copy that cannot be rewritten is retired, failing closed. A copy the owner
+ * deleted stays deleted and is not rewritten.
+ */
+function repairImportedMemoryMirrors(database: DatabaseSync): void {
+  const hasMemories = (database.prepare("SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='memories'").get() as { count: number }).count;
+  if (hasMemories === 0) return;
+  const now = Date.now();
+  // SAFETY: node:sqlite returns untyped rows; the selected columns are named here.
+  const rows = database.prepare(`
+    SELECT m.id AS memory_id, m.principal_id AS principal_id, m.deleted_at AS memory_deleted_at, m.expires_at AS memory_expires_at,
+      k.id AS item_id, k.deleted_at AS item_deleted_at
+    FROM memories m JOIN knowledge_items k ON k.id = 'kn_' || substr(m.id, 5) AND k.principal_id = m.principal_id AND k.kind = 'memory'
+    WHERE m.id LIKE 'mem\\_%' ESCAPE '\\'
+    ORDER BY m.id
+  `).all() as unknown as { memory_id: string; principal_id: string; memory_deleted_at: number | null; memory_expires_at: number; item_id: string; item_deleted_at: number | null }[];
+  const link = database.prepare('UPDATE knowledge_items SET source_memory_id = ? WHERE id = ?');
+  const retire = database.prepare('UPDATE knowledge_items SET deleted_at = ?, generation = generation + 1, updated_at = ? WHERE id = ?');
+  const markOutOfDate = database.prepare('UPDATE knowledge_items SET updated_at = 0 WHERE id = ?');
+  const dropSearch = database.prepare('DELETE FROM knowledge_fts WHERE item_id = ?');
+  const dropJobs = database.prepare('DELETE FROM knowledge_index_jobs WHERE principal_id = ? AND item_id = ?');
+  const dropLinks = database.prepare('DELETE FROM knowledge_links WHERE principal_id = ? AND (source_id = ? OR target_id = ?)');
+  for (const row of rows) {
+    link.run(row.memory_id, row.item_id);
+    if (row.item_deleted_at !== null) continue;
+    const memoryGone = row.memory_deleted_at !== null || row.memory_expires_at <= now;
+    if (!memoryGone) {
+      markOutOfDate.run(row.item_id);
+      continue;
+    }
+    retire.run(now, now, row.item_id);
+    dropSearch.run(row.item_id);
+    dropJobs.run(row.principal_id, row.item_id);
+    dropLinks.run(row.principal_id, row.item_id, row.item_id);
+  }
+}
+
+/**
+ * Note, runbook and repository-scoped knowledge have no v17 representation, so dropping them
+ * needs explicit consent while any exist. Copies of legacy memories keep their rows; repository
+ * copies return to the synthetic project schema v10 filed them under.
+ */
+export function downgradeStateSchemaToV17(database: DatabaseSync, allowDataLoss = false): void {
+  const version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
+  if (version !== 18) throw new Error(`state schema must be version 18 before downgrade, got ${version}`);
+  const unrepresentable = "kind IN ('note','runbook') OR (scope='repository' AND source_memory_id IS NULL)";
+  if (!allowDataLoss) {
+    const count = (database.prepare(`SELECT count(*) as count FROM knowledge_items WHERE ${unrepresentable}`).get() as { count: number }).count;
+    if (count > 0) {
+      throw new Error('cannot downgrade state schema to v17: note, runbook or repository knowledge exists (allowDataLoss required)');
+    }
+  }
+  database.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    transaction(database, () => {
+      database.exec(`
+        DELETE FROM knowledge_fts WHERE item_id IN (SELECT id FROM knowledge_items WHERE ${unrepresentable});
+        DELETE FROM knowledge_tags WHERE item_id IN (SELECT id FROM knowledge_items WHERE ${unrepresentable});
+        DELETE FROM knowledge_links WHERE source_id IN (SELECT id FROM knowledge_items WHERE ${unrepresentable}) OR target_id IN (SELECT id FROM knowledge_items WHERE ${unrepresentable});
+        DELETE FROM knowledge_embeddings WHERE item_id IN (SELECT id FROM knowledge_items WHERE ${unrepresentable});
+        DELETE FROM knowledge_index_jobs WHERE item_id IN (SELECT id FROM knowledge_items WHERE ${unrepresentable});
+        DELETE FROM knowledge_items WHERE ${unrepresentable};
+        DROP INDEX IF EXISTS knowledge_items_repository_mem_active;
+        DROP INDEX IF EXISTS knowledge_items_source_memory;
+        DROP INDEX IF EXISTS knowledge_items_repository_lookup;
+        ${knowledgeItemsTableSql('knowledge_items_v17', 10)}
+        INSERT INTO knowledge_items_v17
+          (id, principal_id, kind, scope, project_id, workspace_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
+          SELECT id, principal_id, kind,
+            CASE WHEN scope='repository' THEN 'project' ELSE scope END,
+            CASE WHEN scope='repository' THEN 'prj_imported_' || substr(repository_key, 1, 16) ELSE project_id END,
+            workspace_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json
+          FROM knowledge_items ORDER BY id;
+        DELETE FROM knowledge_fts WHERE item_id NOT IN (SELECT id FROM knowledge_items_v17);
+        DELETE FROM knowledge_tags WHERE item_id NOT IN (SELECT id FROM knowledge_items_v17);
+        DELETE FROM knowledge_links WHERE source_id NOT IN (SELECT id FROM knowledge_items_v17) OR target_id NOT IN (SELECT id FROM knowledge_items_v17);
+        DELETE FROM knowledge_embeddings WHERE item_id NOT IN (SELECT id FROM knowledge_items_v17);
+        DELETE FROM knowledge_index_jobs WHERE item_id NOT IN (SELECT id FROM knowledge_items_v17);
+        DROP TABLE knowledge_items;
+        ALTER TABLE knowledge_items_v17 RENAME TO knowledge_items;
+        ${KNOWLEDGE_ITEMS_V10_INDEXES_SQL}
+        UPDATE schema_meta SET version = 17;
+      `);
+      const fkViolations = database.prepare('PRAGMA foreign_key_check').all();
+      if (fkViolations.length > 0) {
+        throw new Error(`foreign key integrity check failed after schema v17 downgrade: ${JSON.stringify(fkViolations)}`);
+      }
+    });
+  } finally {
+    database.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+function assertNoDurableAgents(database: DatabaseSync): void {
+  const durable = (database.prepare("SELECT count(*) as count FROM agents WHERE runtime='pi-durable'").get() as { count: number }).count;
+  if (durable > 0) {
+    throw new Error('cannot downgrade state schema to v16: durable-runtime agents exist (allowDataLoss required)');
+  }
 }
 
 /**
@@ -1260,14 +1465,15 @@ export function migratePrincipalSchema(database: DatabaseSync): void {
  * while any durable agent exists.
  */
 export function downgradeStateSchemaToV16(database: DatabaseSync, allowDataLoss = false): void {
-  const version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
-  if (version !== 17) throw new Error(`state schema must be version 17 before downgrade, got ${version}`);
-  if (!allowDataLoss) {
-    const durable = (database.prepare("SELECT count(*) as count FROM agents WHERE runtime='pi-durable'").get() as { count: number }).count;
-    if (durable > 0) {
-      throw new Error('cannot downgrade state schema to v16: durable-runtime agents exist (allowDataLoss required)');
-    }
+  let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
+  // Every refusal check runs before stepping down from the head, so a refused downgrade leaves it untouched.
+  if (version === 18) {
+    if (!allowDataLoss) assertNoDurableAgents(database);
+    downgradeStateSchemaToV17(database, allowDataLoss);
+    version = 17;
   }
+  if (version !== 17) throw new Error(`state schema must be version 17 before downgrade, got ${version}`);
+  if (!allowDataLoss) assertNoDurableAgents(database);
   transaction(database, () => {
     database.exec(`
       ALTER TABLE agent_sessions DROP COLUMN run_resumable;
@@ -1286,7 +1492,7 @@ export function downgradeStateSchemaToV16(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV15(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The receipt check runs before stepping down from the head, so a refused downgrade leaves it untouched.
-  if (version === 17) {
+  if (version === 18 || version === 17) {
     if (!allowDataLoss) assertNoReceipts(database);
     downgradeStateSchemaToV16(database, allowDataLoss);
     version = 16;
@@ -1338,7 +1544,7 @@ export function downgradeStateSchemaToV14(database: DatabaseSync, allowDataLoss 
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first. The
   // session check runs before that step, so a refused downgrade leaves the head schema untouched.
-  if (version === 17 || version === 16) {
+  if (version === 18 || version === 17 || version === 16) {
     if (!allowDataLoss) assertNoPersistedSessions(database);
     downgradeStateSchemaToV15(database, allowDataLoss);
     version = 15;
@@ -1361,7 +1567,7 @@ export function downgradeStateSchemaToV14(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV13(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15) {
+  if (version === 18 || version === 17 || version === 16 || version === 15) {
     downgradeStateSchemaToV14(database, allowDataLoss);
     version = 14;
   }
@@ -1378,7 +1584,7 @@ export function downgradeStateSchemaToV13(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV12(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14) {
     downgradeStateSchemaToV13(database, allowDataLoss);
     version = 13;
   }
@@ -1403,7 +1609,7 @@ export function downgradeStateSchemaToV12(database: DatabaseSync, allowDataLoss 
 
 export function downgradeStateSchemaToV11(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1442,7 +1648,7 @@ export function downgradeStateSchemaToV11(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV10(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1483,7 +1689,7 @@ export function downgradeStateSchemaToV10(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV9(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1529,7 +1735,7 @@ export function downgradeStateSchemaToV9(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV8(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1567,7 +1773,7 @@ export function downgradeStateSchemaToV8(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV7(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1604,7 +1810,7 @@ export function downgradeStateSchemaToV7(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV6(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1645,7 +1851,7 @@ export function downgradeStateSchemaToV6(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV5(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1730,7 +1936,7 @@ export function downgradeStateSchemaToV5(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV4(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1784,7 +1990,7 @@ export function downgradeStateSchemaToV4(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV3(database: DatabaseSync): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, true);
     version = 12;
   }

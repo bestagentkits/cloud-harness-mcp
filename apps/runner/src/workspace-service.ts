@@ -74,6 +74,11 @@ import {
   type ProjectCapabilitySummary,
   type ProjectDefaults,
   PROJECT_DEFAULTS_LIMITS,
+  type KnowledgeKind,
+  type KnowledgeMemoryMigrationInput,
+  KNOWLEDGE_MEMORY_MIGRATION_LIMITS,
+  type KnowledgeMemoryMigrationResult,
+  type KnowledgeScope,
   TERMINAL_MAX_INPUT_BYTES,
   isAgentTraceOperation
 } from '@cloud-harness/contracts';
@@ -120,6 +125,7 @@ import {
   type GitOperationStatus,
   type PrincipalSelector,
   type HookActivationRecord,
+  type MemoryCopyOption,
   type StateStore,
   type WorkspaceRecord,
   type WorkspaceRepositoryRecord,
@@ -135,6 +141,7 @@ import { assertSkillSetGenerations, resolveWorkspaceSkills, SkillSetGenerationEr
 import { NetworkProfileManager } from './network-profile-manager.js';
 import type { FirewallAttestationResult } from './host-firewall-attestor.js';
 import { SecretSnapshotRedactor } from './output-redactor.js';
+import type { MemoryMirrorCleaner, MemoryMirrorSource } from './knowledge-store.js';
 import type { EncryptedSecret } from './secret-keyring.js';
 import { opaqueId } from './metadata-records.js';
 import { ProjectLaunchInputError, ProjectWideningError, resolveProjectAgentDefaults, resolveProjectWorkspaceOpen } from './project-launch.js';
@@ -160,7 +167,7 @@ import { AgentCheckpointStore } from './agent-checkpoints.js';
 import { AgentStateRepository, type AgentRecord } from './agent-state-repository.js';
 import { ModelSpendLedger } from './model-spend-ledger.js';
 import { AgentTraceStore, executeAgentTraceOperation, traceIdFor } from './agent-trace-store.js';
-import { AgentTraceRecorder, redactTraceText, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
+import { AgentTraceRecorder, redactSecretPatterns, redactTraceText, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
 import { composeProjectKnowledgeBlock, truncateUtf8Bytes, type ProjectKnowledgeReport, type ProjectKnowledgeSnippet } from './project-knowledge.js';
 import { githubRepositoryOf, type CodingActionBroker, type CodingRecipes, type CodingWorkspaceFacts } from './agent-governance/action-broker.js';
 import {
@@ -521,10 +528,13 @@ const REPOSITORY_SELECTOR_REQUIRED = new Set<RunnerOperation>([
  */
 const REPOSITORY_PRIMARY_DEFAULT = new Set<RunnerOperation>([
   'workspace_context', 'skills_list', 'skills_read', 'hooks_list',
-  'memories_list', 'memories_read', 'memories_write', 'memories_search', 'memories_delete'
+  'memories_list', 'memories_read', 'memories_write', 'memories_search', 'memories_delete',
+  'knowledge_create', 'knowledge_list', 'knowledge_search'
 ]);
+/** Memory and knowledge calls that fall back to the primary repository only for `scope: "repository"`. */
 const MEMORY_OPERATIONS = new Set<RunnerOperation>([
-  'memories_list', 'memories_read', 'memories_write', 'memories_search', 'memories_delete'
+  'memories_list', 'memories_read', 'memories_write', 'memories_search', 'memories_delete',
+  'knowledge_create', 'knowledge_list', 'knowledge_search'
 ]);
 /** Operations whose result names the repository that answered, in a multi-repository workspace. */
 const REPOSITORY_PROVENANCE_OPERATIONS = new Set<RunnerOperation>([
@@ -763,6 +773,7 @@ export class WorkspaceService {
   private readonly agentInstalls = new Map<string, Promise<AgentDependencyBootstrapReport>>();
   private readonly bootId: string = randomBytes(16).toString('hex');
   private readonly redactorCache = new Map<string, SecretSnapshotRedactor>();
+  private readonly ownerMemoryRedactorCache = new Map<string, { fingerprint: string; redactor: SecretSnapshotRedactor }>();
   /** Workspaces whose emergency checkpoint ran or is running, so each gets one. */
   private readonly checkpointed = new Set<string>();
   private readonly checkpointTasks = new Set<Promise<void>>();
@@ -1280,9 +1291,10 @@ export class WorkspaceService {
   }
 
   /**
-   * The knowledge block for an agent of a workspace opened from a Project: the project's own
-   * knowledge items, newest first, then the repository-scope memory notes of the guided checkout.
-   * Each note passes the workspace secret redactor before it is measured or placed.
+   * The knowledge block for an agent of a workspace opened from a Project, read from the one
+   * knowledge store: the project's own items, newest first, then the repository-scoped items of the
+   * guided checkout (including copies of legacy repository memories). Each item passes the
+   * workspace secret redactor before it is measured or placed.
    */
   projectKnowledgeBlock(request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number }): { text: string; report: ProjectKnowledgeReport } | undefined {
     const metadata = this.metadata;
@@ -1301,8 +1313,10 @@ export class WorkspaceService {
     const repositories = this.store.workspaceRepositories(record.id);
     const guided = request.repositoryId ? repositories.find((entry) => entry.id === request.repositoryId) : repositories.find((entry) => entry.primary);
     const repositoryKey = memoryRepositoryKey({ repositoryUrl: guided?.repositoryUrl ?? record.repositoryUrl });
-    for (const memory of this.store.listMemories({ principalId: request.ownerId, scope: 'repository', repositoryKey, limit: 10 }).memories) {
-      snippets.push({ id: memory.id, kind: 'memory', scope: 'repository', title: memory.name, content: memory.content });
+    for (const item of this.store.knowledge.listItems({
+      principalId: request.ownerId, scope: 'repository', repositoryKey, limit: PROJECT_DEFAULTS_LIMITS.repositoryKnowledgeItems
+    }).items) {
+      snippets.push({ id: item.id, kind: item.kind, scope: 'repository', title: item.title, content: item.content });
     }
     const redactor = this.getRedactor(record.id);
     return composeProjectKnowledgeBlock(projectId, snippets, limit, (value) => redactor.sanitizeString(value));
@@ -1791,6 +1805,143 @@ export class WorkspaceService {
     return redactor;
   }
 
+  /**
+   * Removes secrets from memory text before it is copied into knowledge: every secret value of the
+   * owner's active environments, every active global secret value, the GitHub fallback credential,
+   * the workspace's own snapshot for a workspace memory, and credential-shaped patterns. The owner
+   * redactor is cached and rebuilt only when an environment, environment secret or global secret
+   * reference changes (its id, version, generation or state) or the fallback credential changes, so
+   * a memories_* write does not decrypt every secret again.
+   */
+  private memoryCopyCleaner(ownerId: string): MemoryMirrorCleaner {
+    const ownerRedactor = this.ownerMemoryRedactor(ownerId);
+    return (memory) => {
+      const workspace = memory.scope === 'workspace' && memory.workspaceId && this.store.byId(memory.workspaceId)?.ownerId === ownerId
+        ? this.getRedactor(memory.workspaceId)
+        : undefined;
+      return (text) => redactSecretPatterns(workspace ? workspace.sanitizeString(ownerRedactor.sanitizeString(text)) : ownerRedactor.sanitizeString(text));
+    };
+  }
+
+  private ownerMemoryRedactor(ownerId: string): SecretSnapshotRedactor {
+    const metadata = this.metadata;
+    const environments = metadata
+      ? metadata.listProjects(ownerId).flatMap((project) => metadata.listEnvironments(ownerId, project.id))
+      : [];
+    const globals = metadata?.listGlobalSecrets(ownerId) ?? [];
+    const fallbackToken = resolveGitHubFallbackToken({ config: this.config, principalId: ownerId, metadata });
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      environments.map((environment) => [
+        environment.id, environment.generation,
+        (metadata?.listSecretReferences(ownerId, environment.id) ?? []).map((secret) => [secret.id, secret.version, secret.generation, secret.state])
+      ]),
+      globals.map((secret) => [secret.id, secret.version, secret.generation, secret.state]),
+      fallbackToken ? createHash('sha256').update(fallbackToken).digest('hex') : null
+    ])).digest('hex');
+    const cached = this.ownerMemoryRedactorCache.get(ownerId);
+    if (cached?.fingerprint === fingerprint) return cached.redactor;
+    const values: Record<string, string> = {};
+    for (const environment of environments) {
+      for (const [name, value] of Object.entries(metadata?.environmentValues(ownerId, environment.id) ?? {})) {
+        values[`${environment.id}:${name}`] = value;
+      }
+    }
+    for (const secret of globals) {
+      const value = metadata?.globalSecretValue(ownerId, secret.name);
+      if (value) values[`global:${secret.name}`] = value;
+    }
+    if (fallbackToken) values['CLOUD_HARNESS_GITHUB_FALLBACK_TOKEN'] = fallbackToken;
+    const redactor = new SecretSnapshotRedactor(values);
+    this.ownerMemoryRedactorCache.set(ownerId, { fingerprint, redactor });
+    return redactor;
+  }
+
+  /**
+   * The memories_* alias's request to keep the knowledge copy current inside the memory write's
+   * transaction. A cleaner that cannot be built retires the copy rather than copying unredacted text.
+   */
+  private memoryCopyOption(ownerId: string, memory: Pick<MemoryMirrorSource, 'scope' | 'workspaceId'>): MemoryCopyOption {
+    try {
+      return { clean: this.memoryCopyCleaner(ownerId)(memory) };
+    } catch {
+      return { clean: null };
+    }
+  }
+
+  /**
+   * Copies every principal's legacy memories that have no current knowledge copy, in bounded
+   * batches, once at runner start, so agent admission (which reads only knowledge) keeps every
+   * repository note after the upgrade without waiting for the owner. Each copy goes through the same
+   * redaction as the Dashboard copy, copies the owner deleted stay deleted, and a failure never
+   * stops startup: the Dashboard copy reports what is left. An unredacted schema v10 copy that
+   * cannot be rewritten (a conflict, a skip, or a redactor that cannot be built) is retired.
+   */
+  copyPendingMemoriesToKnowledge(): void {
+    const now = Date.now();
+    let principals: string[];
+    try {
+      principals = this.store.knowledge.principalsWithMemories(now);
+    } catch {
+      return;
+    }
+    for (const principalId of principals) {
+      try {
+        if (this.store.knowledge.pendingMemoryCopies(principalId, now) === 0) continue;
+        const cleaner = this.memoryCopyCleaner(principalId);
+        let cursor: string | undefined;
+        do {
+          const result = this.store.knowledge.migrateMemories({
+            principalId, dryRun: false, limit: KNOWLEDGE_MEMORY_MIGRATION_LIMITS.maxBatch, ...(cursor ? { cursor } : {}), cleaner
+          });
+          cursor = result.nextCursor;
+        } while (cursor);
+      } catch {
+        // Left for the owner's Dashboard copy, which reports the notes it cannot copy. An unredacted
+        // v10 copy is not left readable meanwhile: it is retired, failing closed.
+        try {
+          this.store.knowledge.retireUnrewrittenImportedCopies(principalId, Date.now());
+        } catch {
+          // Startup never stops on the copy.
+        }
+      }
+    }
+  }
+
+  /**
+   * The owner-initiated, bounded and idempotent copy of legacy memories into knowledge, from the
+   * Dashboard. Source memories are never deleted or changed.
+   */
+  migrateMemoriesToKnowledge(ownerId: string, input: KnowledgeMemoryMigrationInput): KnowledgeMemoryMigrationResult {
+    return this.store.knowledge.migrateMemories({
+      principalId: ownerId,
+      dryRun: input.dryRun,
+      limit: input.limit,
+      ...(input.cursor ? { cursor: input.cursor } : {}),
+      cleaner: this.memoryCopyCleaner(ownerId)
+    });
+  }
+
+  /**
+   * A workspace reaches repository-scoped knowledge only of its own checkouts (the primary and any
+   * added repository), as list and search already do: an item of another repository answers
+   * NOT_FOUND, the same as an unknown id. Unknown ids are left to the store, which answers as before.
+   */
+  private requireKnowledgeFromRepository(ownerId: string, record: WorkspaceRecord, ids: readonly string[]): void {
+    const keys = this.workspaceRepositoryKeys(record);
+    for (const id of ids) {
+      const scope = this.store.knowledge.itemRepositoryScope(ownerId, id);
+      if (scope && scope.repositoryKey !== null && !keys.has(scope.repositoryKey)) {
+        throw new HarnessError('NOT_FOUND', 'knowledge item not found', 404, false);
+      }
+    }
+  }
+
+  private workspaceRepositoryKeys(record: WorkspaceRecord): Set<string> {
+    return new Set([record.repositoryUrl, ...this.store.workspaceRepositories(record.id).map((entry) => entry.repositoryUrl)]
+      .filter((url): url is string => typeof url === 'string' && url.length > 0)
+      .map((repositoryUrl) => memoryRepositoryKey({ repositoryUrl })));
+  }
+
   private requireArtifacts(): ArtifactStore {
     if (!this.artifacts) throw new HarnessError('UNAVAILABLE', 'artifact store is unavailable', 503);
     return this.artifacts;
@@ -1885,6 +2036,8 @@ export class WorkspaceService {
     // After leftover containers are gone, so no builder can still be writing below the packages root.
     if (this.config.packagesEnabled === true) await this.packages.reconcileStartup();
     await this.reconcileJobDirectories();
+    // Before any agent launches, so admission finds the knowledge copies of older memories.
+    this.copyPendingMemoriesToKnowledge();
     await this.agentManager?.start();
     this.reaper = setInterval(() => {
       if (this.reaperRunning || this.reaperPaused) return;
@@ -4341,8 +4494,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
    * exists), and command tools that take a `cwd` are rebased onto the chosen checkout.
    */
   private scopeRecordForOperation(record: WorkspaceRecord, operation: RunnerOperation, validated: Record<string, unknown>): WorkspaceRecord {
-    // Owner- and workspace-scoped memories do not belong to a checkout, so only a repository-scoped
-    // memory call falls back to the primary repository.
+    // Owner-, project- and workspace-scoped memories and knowledge do not belong to a checkout, so only
+    // a repository-scoped call falls back to the primary repository.
     const primaryDefault = REPOSITORY_PRIMARY_DEFAULT.has(operation)
       && (!MEMORY_OPERATIONS.has(operation) || validated.scope === 'repository');
     const mode = REPOSITORY_SELECTOR_REQUIRED.has(operation) ? 'required' : primaryDefault ? 'primary' : 'optional';
@@ -6343,6 +6496,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       const expectedGen = typeof validated.expectedGeneration === 'number' ? validated.expectedGeneration : 0;
       let mem;
       try {
+        const copy = this.memoryCopyOption(ownerId, { scope, workspaceId: scope === 'workspace' ? record.id : null });
         if (expectedGen === 0) {
           mem = this.store.createMemory({
             principalId: ownerId,
@@ -6353,7 +6507,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
             content: validated.content as string,
             ...(Array.isArray(validated.tags) ? { tags: validated.tags as string[] } : {}),
             ...(typeof validated.retentionSeconds === 'number' ? { retentionSeconds: validated.retentionSeconds } : {})
-          });
+          }, copy);
         } else {
           mem = this.store.updateMemory({
             principalId: ownerId,
@@ -6365,7 +6519,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
             ...(Array.isArray(validated.tags) ? { tags: validated.tags as string[] } : {}),
             ...(typeof validated.retentionSeconds === 'number' ? { retentionSeconds: validated.retentionSeconds } : {}),
             expectedGeneration: expectedGen
-          });
+          }, copy);
         }
         this.auditWorkspaceMutation(ownerId, 'memory.written', record, { name: String(validated.name), scope, generation: mem.generation });
       } catch (err: unknown) {
@@ -6462,14 +6616,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Memory note deleted', data: { deleted: true }, truncated: false };
     }
     if (operation === 'knowledge_create') {
-      const scope = (validated.scope || 'workspace') as 'owner' | 'project' | 'workspace';
-      const kind = (validated.kind || 'memory') as 'memory' | 'journal';
+      const scope = (validated.scope || 'workspace') as KnowledgeScope;
+      const kind = (validated.kind || 'memory') as KnowledgeKind;
       const item = this.store.knowledge.createItem({
         principalId: ownerId,
         kind,
         scope,
         projectId: scope === 'project' ? (validated.projectId as string ?? null) : null,
         workspaceId: scope === 'workspace' ? record.id : null,
+        repositoryKey: scope === 'repository' ? memoryRepositoryKey(record) : null,
         title: validated.title as string,
         content: validated.content as string,
         journalType: validated.journalType as any,
@@ -6483,6 +6638,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge item created', data: item, truncated: false };
     }
     if (operation === 'knowledge_read') {
+      this.requireKnowledgeFromRepository(ownerId, record, [validated.id as string]);
       const item = this.store.knowledge.readItem({ principalId: ownerId, id: validated.id as string });
       if (!item) {
         throw new HarnessError('NOT_FOUND', 'knowledge item not found', 404, false);
@@ -6490,6 +6646,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge item read', data: item, truncated: false };
     }
     if (operation === 'knowledge_update') {
+      this.requireKnowledgeFromRepository(ownerId, record, [validated.id as string]);
       const res = this.store.knowledge.updateItem({
         principalId: ownerId,
         id: validated.id as string,
@@ -6508,6 +6665,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge item updated', data: res.item, truncated: false };
     }
     if (operation === 'knowledge_delete') {
+      this.requireKnowledgeFromRepository(ownerId, record, [validated.id as string]);
       const res = this.store.knowledge.deleteItem({
         principalId: ownerId,
         id: validated.id as string,
@@ -6520,13 +6678,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge item deleted', data: { deleted: true }, truncated: false };
     }
     if (operation === 'knowledge_list') {
-      const scope = validated.scope as 'owner' | 'project' | 'workspace' | undefined;
+      const scope = validated.scope as KnowledgeScope | undefined;
       const { items, nextCursor } = this.store.knowledge.listItems({
         principalId: ownerId,
         ...(validated.kind ? { kind: validated.kind as any } : {}),
         ...(scope ? { scope } : {}),
         ...(validated.projectId ? { projectId: validated.projectId as string } : {}),
         workspaceId: scope === 'workspace' ? record.id : null,
+        // Repository-scoped knowledge of other repositories stays out of a workspace's answers.
+        repositoryKey: memoryRepositoryKey(record),
         ...(validated.journalType ? { journalType: validated.journalType as any } : {}),
         ...(Array.isArray(validated.tags) ? { tags: validated.tags as string[] } : {}),
         ...(validated.tagMatch ? { tagMatch: validated.tagMatch as any } : {}),
@@ -6542,7 +6702,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       };
     }
     if (operation === 'knowledge_search') {
-      const scope = validated.scope as 'owner' | 'project' | 'workspace' | undefined;
+      const scope = validated.scope as KnowledgeScope | undefined;
       const { results, nextCursor } = this.store.knowledge.searchItems({
         principalId: ownerId,
         query: validated.query as string,
@@ -6550,6 +6710,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         ...(scope ? { scope } : {}),
         ...(validated.projectId ? { projectId: validated.projectId as string } : {}),
         workspaceId: scope === 'workspace' ? record.id : null,
+        repositoryKey: memoryRepositoryKey(record),
         ...(validated.journalType ? { journalType: validated.journalType as any } : {}),
         ...(Array.isArray(validated.tags) ? { tags: validated.tags as string[] } : {}),
         ...(validated.tagMatch ? { tagMatch: validated.tagMatch as any } : {}),
@@ -6565,6 +6726,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       };
     }
     if (operation === 'knowledge_link') {
+      this.requireKnowledgeFromRepository(ownerId, record, [validated.sourceId as string, validated.targetId as string]);
       const link = this.store.knowledge.createLink({
         principalId: ownerId,
         sourceId: validated.sourceId as string,
@@ -6575,6 +6737,12 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge link created', data: link, truncated: false };
     }
     if (operation === 'knowledge_unlink') {
+      const endpoints = typeof validated.linkId === 'string' ? this.store.knowledge.linkEndpoints(ownerId, validated.linkId) : undefined;
+      this.requireKnowledgeFromRepository(ownerId, record, [
+        ...(endpoints ? [endpoints.sourceId, endpoints.targetId] : []),
+        ...(typeof validated.sourceId === 'string' ? [validated.sourceId] : []),
+        ...(typeof validated.targetId === 'string' ? [validated.targetId] : [])
+      ]);
       const unlinked = this.store.knowledge.deleteLink({
         principalId: ownerId,
         ...(typeof validated.linkId === 'string' ? { linkId: validated.linkId } : {}),
@@ -6592,7 +6760,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         ...(typeof validated.depth === 'number' ? { depth: validated.depth } : {}),
         ...(typeof validated.maxNodes === 'number' ? { maxNodes: validated.maxNodes } : {}),
         ...(Array.isArray(validated.kinds) ? { kinds: validated.kinds as any } : {}),
-        ...(typeof validated.projectId === 'string' ? { projectId: validated.projectId } : {})
+        ...(typeof validated.projectId === 'string' ? { projectId: validated.projectId } : {}),
+        repositoryKeys: [...this.workspaceRepositoryKeys(record)]
       });
       return {
         ok: true,

@@ -74,12 +74,15 @@ Only a passing verification makes `agent_result` report `VERIFIED`, never the ag
 
 A mission member admitted under a capability preset can orchestrate its own mission when its profile lists the brokered `mission_spawn` and `mission_status` operations and its spawn grants them. `mission_spawn` starts a child with only the prompt, tools, budget caps, isolation and preset the agent asks for; the runner makes the caller the parent and admits the child exactly as your own `agent_spawn` would: narrowed to the caller, reserved from the mission pool, under the inherited or a narrower preset, at most three levels below the root. `mission_status` shows the caller's own mission and a redacted view of its members, and nothing else. The runner broker gates and records every call. An agent still cannot verify, ship or remediate: only your `agent_verify` decides the mission.
 
-### Scoped Memories
-Persistent notes stored in SQLite `StateStore` v5 isolated by `principal_id` across 3 scopes:
-- `owner`: Principal-wide notes persistent across all workspaces.
-- `repository`: Notes bound to `(principal_id, repository_key)`, persistent across workspaces for the same repository.
-- `workspace`: Notes bound to `(principal_id, workspace_id)`, reaped when the workspace terminates.
-Enforces Optimistic Concurrency Control via `expectedGeneration` (CAS: 0 for create, positive integer for update/delete) and automatic TTL cleanup.
+### Knowledge and Scoped Memories
+Knowledge items are principal-isolated reference data in four kinds: `memory` (a fact), `note`, `runbook` (a procedure) and `journal` (a dated entry), in four scopes:
+- `owner`: principal-wide, across all workspaces.
+- `project`: one Project; agents of its workspaces receive these items at launch.
+- `repository`: one repository, keyed by a hash of its URL; `knowledge_*` tools pick it from the workspace's primary checkout or `repositoryId`, and agents of a Project workspace receive the items of their repository at launch.
+- `workspace`: one workspace, removed when it is reaped.
+Writes use optimistic concurrency via `expectedGeneration` (0 to create). Knowledge is untrusted reference data: it never grants a permission or overrides the task.
+
+The older `memories_*` tools (owner, repository and workspace notes) are deprecated aliases with unchanged answers. Each note they write also gets a redacted knowledge copy, and notes from before state schema v18 are copied automatically when the runner starts (the [Knowledge](/dashboard/knowledge#copying-memory-notes-into-knowledge) page shows anything left). Prefer `knowledge_*` for new work.
 
 ### Declarative Lifecycle Hooks
 Pre-configured automation commands declared in `.cloud-harness/hooks.json` for named lifecycle events (`on_workspace_open`, `post_checkout`, `pre_commit`, `post_commit`, `manual`). Automatic lifecycle execution requires explicit owner activation (`hooks_activate`) pinned to the manifest SHA-256 digest and runs exclusively inside an unprivileged executor container. Each hook runs for its own manifest `timeoutMs` (100–300,000 ms, default 60,000) unless a `hooks_run` call names a `timeoutMs` of its own.

@@ -391,7 +391,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'model_catalog_search', 'model_catalog_refresh',
   'model_connection_verify',
   'model_spend_summary', 'model_spend_policy_list', 'model_spend_policy_set', 'model_spend_policy_delete',
-  'knowledge_dashboard_list', 'knowledge_dashboard_get', 'knowledge_dashboard_create', 'knowledge_dashboard_update', 'knowledge_dashboard_delete', 'knowledge_dashboard_search', 'knowledge_dashboard_graph', 'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete',
+  'knowledge_dashboard_list', 'knowledge_dashboard_get', 'knowledge_dashboard_create', 'knowledge_dashboard_update', 'knowledge_dashboard_delete', 'knowledge_dashboard_search', 'knowledge_dashboard_graph', 'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete', 'knowledge_dashboard_migrate_memories',
   'mcp_server_list', 'mcp_server_get', 'mcp_server_create', 'mcp_server_update', 'mcp_server_delete',
   'mcp_server_set_enabled', 'mcp_server_set_permissions', 'mcp_server_replace_tools',
   'mcp_server_connection_result', 'mcp_server_get_credentials',
@@ -437,7 +437,7 @@ const knowledgeSuggestionKeys = ['suggestionId', 'projectId', 'workspaceId', 'ag
 const secretKeys = ['id', 'environmentId', 'name', 'description', 'state', 'version', 'generation', 'createdAt', 'updatedAt', 'deletedAt'] as const;
 const artifactKeys = ['artifactId', 'logicalName', 'sha256', 'sizeBytes', 'projectId', 'environmentId', 'workspaceId', 'createdAt', 'updatedAt', 'expiresAt', 'retentionMs', 'generation'] as const;
 const privilegeGrantKeys = ['id', 'workspaceId', 'command', 'cwd', 'commandSha256', 'status', 'createdAt', 'expiresAt', 'consumedAt'] as const;
-const knowledgeItemKeys = ['id', 'kind', 'scope', 'projectId', 'workspaceId', 'title', 'content', 'contentSha256', 'journalType', 'occurredAt', 'generation', 'createdAt', 'updatedAt', 'expiresAt', 'tags', 'provenance', 'outboundLinks', 'backlinks'] as const;
+const knowledgeItemKeys = ['id', 'kind', 'scope', 'projectId', 'workspaceId', 'repositoryKey', 'sourceMemoryId', 'title', 'content', 'contentSha256', 'journalType', 'occurredAt', 'generation', 'createdAt', 'updatedAt', 'expiresAt', 'tags', 'provenance', 'outboundLinks', 'backlinks'] as const;
 const mcpServerKeys = ['id', 'name', 'description', 'transport', 'endpoint', 'headers', 'oauth', 'enabled', 'status', 'toolCount', 'lastConnectedAt', 'lastError', 'lastCheckedAt', 'permissionDefault', 'generation', 'createdAt', 'updatedAt'] as const;
 const mcpToolKeys = ['id', 'serverId', 'qualifiedName', 'upstreamName', 'description', 'inputSchema', 'annotations', 'availability', 'permission', 'discoveredAt'] as const;
 const mcpTraceKeys = ['id', 'serverId', 'serverName', 'tool', 'operation', 'clientId', 'durationMs', 'status', 'errorCode', 'errorMessage', 'requestBytes', 'responseBytes', 'createdAt'] as const;
@@ -774,6 +774,12 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
   if (operation === 'knowledge_dashboard_graph') return { nodes: Array.isArray(data.nodes) ? data.nodes.map((n) => pick(n, ['id', 'kind', 'scope', 'title', 'journalType', 'tags', 'updatedAt'])) : [], edges: Array.isArray(data.edges) ? data.edges.map((e) => pick(e, knowledgeLinkKeys)) : [], truncated: Boolean(data.truncated) };
   if (operation === 'knowledge_dashboard_link_create') return pick(data, knowledgeLinkKeys);
   if (operation === 'knowledge_dashboard_link_delete') return pick(data, ['unlinked']);
+  if (operation === 'knowledge_dashboard_migrate_memories') {
+    return {
+      ...pick(data, ['dryRun', 'scanned', 'copied', 'updated', 'unchanged', 'skipped', 'redacted', 'pendingBefore', 'nextCursor']),
+      conflicts: Array.isArray(data.conflicts) ? data.conflicts.map((conflict) => pick(conflict, ['memoryId', 'scope', 'reason'])) : []
+    };
+  }
   if (operation === 'mcp_server_list') return { servers: Array.isArray(data.servers) ? data.servers.map((server) => mcpServer(server)) : [] };
   if (operation === 'mcp_server_get') return mcpServerResult(data);
   if (operation === 'mcp_server_create' || operation === 'mcp_server_update' || operation === 'mcp_server_set_enabled' || operation === 'mcp_server_set_permissions' || operation === 'mcp_server_delete' || operation === 'mcp_server_replace_tools') return mcpServer(data);
@@ -885,7 +891,7 @@ const descriptiveOperations = new Set<string>([
   'environment_create', 'environment_update', 'environment_delete',
   'artifact_snapshot', 'artifact_read', 'artifact_restore', 'artifact_delete',
   'knowledge_dashboard_create', 'knowledge_dashboard_update', 'knowledge_dashboard_delete',
-  'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete',
+  'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete', 'knowledge_dashboard_migrate_memories',
   'mcp_server_create', 'mcp_server_update', 'mcp_server_delete', 'mcp_server_set_enabled', 'mcp_server_set_permissions',
   'mcp_server_replace_tools', 'mcp_server_connection_result',
   'mcp_server_list', 'mcp_server_get', 'mcp_gateway_trace_list',
