@@ -346,3 +346,23 @@ export const ModelConfigStatusSchema = z.object({
   error: z.string().nullable()
 }).strict();
 export type ModelConfigStatus = z.infer<typeof ModelConfigStatusSchema>;
+
+/**
+ * The owner's default model profile: what `agent_spawn` runs on when the caller names no profileId and
+ * continues no agent. Only a saved Dashboard profile can be the default; the owner sets or clears it on
+ * the Dashboard, guarded by `generation` (0 before it was ever set). A disabled or deleted default makes
+ * such a spawn fail closed rather than fall back to another profile.
+ */
+export const AgentModelDefaultProfileSchema = z.object({
+  profileId: ModelProfileIdSchema.nullable(),
+  generation: z.number().int().min(0),
+  updatedAt: z.number().int().min(0).nullable()
+}).strict();
+export type AgentModelDefaultProfile = z.infer<typeof AgentModelDefaultProfileSchema>;
+
+export const AgentModelDefaultProfileSetInputSchema = z.object({
+  profileId: ModelProfileIdSchema.nullable()
+    .describe('A saved, active model profile to use when agent_spawn names none; null clears the default.'),
+  expectedGeneration: z.number().int().min(0)
+}).strict();
+export type AgentModelDefaultProfileSetInput = z.infer<typeof AgentModelDefaultProfileSetInputSchema>;

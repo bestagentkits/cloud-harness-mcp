@@ -16,6 +16,7 @@ import { reportActionError } from '../shared/report-error';
 import { Section } from '../shared/section';
 import { type BadgeTone, StatusBadge } from '../shared/status-badge';
 import { CredentialDialog } from './credential-dialog';
+import { DefaultProfilePanel } from './default-profile-panel';
 import { MODELS_READS, modelsApi } from './models-api';
 import {
   CONDITIONAL_PRICING_TEXT, PRICING_UNKNOWN_TEXT, formatPrice, formatSavedPrice, pricingReviewContext, pricingReviewNotice, profileVerification,
@@ -313,6 +314,7 @@ export function ModelsPage() {
                     </div>
                   )}
                 >
+                  <DefaultProfilePanel profiles={list} />
                   <ProfilesTable profiles={list} credentials={data.credentials ?? []} providers={providerList} wizard={wizard} />
                 </Section>
                 <Section title="Provider keys" testId="provider-keys">

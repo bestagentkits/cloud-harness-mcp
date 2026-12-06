@@ -175,6 +175,8 @@ export function registerDashboardControlRoutes(
   // A dry run of a create or update body; registered before any POST /:id route so "validate" is never read as an id.
   router.post('/api/v1/agent-model-profiles/validate', endpoint('model_profile_validate', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.patch('/api/v1/agent-model-profiles/:id', endpoint('model_profile_update', (request) => withPathIds(request.body, { profileId: request.params.id })));
+  router.get('/api/v1/agent-model-default-profile', endpoint('model_default_profile_get', () => ({})));
+  router.put('/api/v1/agent-model-default-profile', endpoint('model_default_profile_set', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.post('/api/v1/agent-model-profiles/:id/activate', endpoint('model_profile_activate', (request) => ({ profileId: request.params.id, ...generation.parse(request.body) })));
   router.post('/api/v1/agent-model-profiles/:id/disable', endpoint('model_profile_disable', (request) => ({ profileId: request.params.id, ...generation.parse(request.body) })));
   router.delete('/api/v1/agent-model-profiles/:id', endpoint('model_profile_delete', (request) => ({ profileId: request.params.id, ...generation.parse(request.body) })));

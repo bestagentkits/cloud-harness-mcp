@@ -18,6 +18,7 @@ import {
   resolveEffectivePricing,
   resolveProviderUpstreamUrl,
   type AgentModelApiMode,
+  type AgentModelDefaultProfile,
   type AgentModelPriceProvenance,
   type AgentModelPricing,
   type AgentModelProfileInput,
@@ -354,6 +355,21 @@ function lastProfileVerification(
   };
 }
 
+/** Records a default model profile change inside the transaction that makes it. */
+export type DefaultProfileChangeRecorder = (database: DatabaseSync, change: AgentModelDefaultProfile, previousProfileId: string | null) => void;
+
+/** One row per principal; the row stays when the default is cleared so its generation keeps rising. */
+export function initializeDefaultModelProfileSchema(database: DatabaseSync): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS agent_model_default_profiles (
+      principal_id TEXT PRIMARY KEY,
+      profile_id TEXT,
+      generation INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+}
+
 export class ModelProfileStateRepository {
   constructor(
     private readonly database: DatabaseSync,
@@ -361,6 +377,54 @@ export class ModelProfileStateRepository {
   ) {
     initializeModelVerificationSchema(database);
     initializeModelProfilePricingColumns(database);
+    initializeDefaultModelProfileSchema(database);
+  }
+
+  getDefaultProfile(principalId: string): AgentModelDefaultProfile {
+    const row = this.database.prepare(
+      'SELECT profile_id, generation, updated_at FROM agent_model_default_profiles WHERE principal_id = ?'
+    ).get(principalId) as { profile_id: string | null; generation: number; updated_at: number } | undefined;
+    if (!row) return { profileId: null, generation: 0, updatedAt: null };
+    return {
+      profileId: row.profile_id === null ? null : ModelProfileIdSchema.parse(row.profile_id),
+      generation: row.generation,
+      updatedAt: row.updated_at
+    };
+  }
+
+  /**
+   * Sets or clears the default profile, guarded by its generation. The default may name only one of
+   * the principal's saved profiles while it is active, so it never points at a static or foreign one.
+   */
+  setDefaultProfile(
+    principalId: string,
+    profileId: string | null,
+    expectedGeneration: number,
+    record?: DefaultProfileChangeRecorder
+  ): AgentModelDefaultProfile {
+    return this.inTransaction(() => {
+      const current = this.getDefaultProfile(principalId);
+      if (current.generation !== expectedGeneration) {
+        throw new HarnessError('CONFLICT', 'default model profile generation conflict: it changed since you read it; re-read it and retry', 409, false);
+      }
+      if (profileId !== null) {
+        const profile = this.database.prepare(
+          'SELECT status FROM agent_model_profiles WHERE id = ? AND principal_id = ?'
+        ).get(profileId, principalId) as { status: string } | undefined;
+        if (!profile) throw new HarnessError('NOT_FOUND', 'model profile was not found', 404, false);
+        if (profile.status !== 'ACTIVE') {
+          throw new HarnessError('INVALID_INPUT', 'only an active model profile can be the default; activate it first', 400, false);
+        }
+      }
+      const now = Date.now();
+      this.database.prepare(`
+        INSERT INTO agent_model_default_profiles (principal_id, profile_id, generation, updated_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(principal_id) DO UPDATE SET profile_id = excluded.profile_id, generation = excluded.generation, updated_at = excluded.updated_at
+      `).run(principalId, profileId, current.generation + 1, now);
+      const updated = this.getDefaultProfile(principalId);
+      record?.(this.database, updated, current.profileId);
+      return updated;
+    });
   }
 
   private inTransaction<T>(write: () => T): T {
@@ -1124,6 +1188,11 @@ export class ModelProfileStateRepository {
       // The profile as it was, so the record names what was deleted.
       const deleted = record ? this.listProfiles(principalId).find((p) => p.id === profileId) : undefined;
       this.database.prepare('DELETE FROM agent_model_profiles WHERE id = ? AND principal_id = ?').run(profileId, principalId);
+      // A deleted profile stops being the default; a spawn without profileId then fails closed.
+      this.database.prepare(`
+        UPDATE agent_model_default_profiles SET profile_id = NULL, generation = generation + 1, updated_at = ?
+        WHERE principal_id = ? AND profile_id = ?
+      `).run(Date.now(), principalId, profileId);
       this.deleteVerification(principalId, 'profile', profileId);
       if (deleted) record?.(this.database, deleted);
     });

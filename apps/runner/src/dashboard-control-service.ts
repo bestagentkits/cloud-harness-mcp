@@ -87,7 +87,7 @@ const MAX_REVISION_BYTES = 262_144;
 import { resolveWorkspaceSkills, type SkillCandidate, type SkillTier } from './skill-resolver.js';
 import type { WorkspaceService } from './workspace-service.js';
 import type {
-  ModelProfileStateRepository, ProfileChangeRecorder, ProfileRevisionOptions, ProfileRevisionPlan
+  ModelProfileStateRepository, ProfileChangeRecorder, DefaultProfileChangeRecorder, ProfileRevisionOptions, ProfileRevisionPlan
 } from './model-profile-state-repository.js';
 import {
   customUpstreamBound, profileAuditDetails, profileChangeRefusedDetails, profileEscalations, type ModelChangeActor
@@ -607,6 +607,13 @@ export class DashboardControlService {
           return mutation('Agent model profile updated', updated);
         }
         case 'model_profile_validate': return ok('Agent model profile validated', this.validateProfile(principalId, parsed.input));
+        case 'model_default_profile_get': return ok('Default model profile read', this.models().getDefaultProfile(principalId));
+        case 'model_default_profile_set': {
+          const updated = this.models().setDefaultProfile(
+            principalId, parsed.input.profileId, parsed.input.expectedGeneration, this.recordDefaultProfileChange(principalId)
+          );
+          return mutation(updated.profileId === null ? 'Default model profile cleared' : 'Default model profile set', updated);
+        }
         case 'model_profile_activate': {
           const activated = this.models().activateProfile(
             principalId, parsed.input.profileId, parsed.input.expectedGeneration, this.profileRecorder(principalId, 'activated', 'dashboard')
@@ -1809,7 +1816,8 @@ export class DashboardControlService {
       case 'model_profile_list': {
         const { profileId } = TOOL_SCHEMA_BY_NAME.model_profile_list.parse(input);
         return modelToolResult(operation, 'Agent model profiles listed', {
-          profiles: this.reviewedProfiles(principalId).filter((profile) => profileId === undefined || profile.id === profileId)
+          profiles: this.reviewedProfiles(principalId).filter((profile) => profileId === undefined || profile.id === profileId),
+          defaultProfileId: this.models().getDefaultProfile(principalId).profileId
         });
       }
       case 'model_profile_validate':
@@ -1999,6 +2007,15 @@ export class DashboardControlService {
   }
 
   /** Audits a policy change in the same transaction as the change, with ids, the period, and the limit only. */
+  /** Audits a default model profile change in the transaction that makes it; it names profile ids only. */
+  private recordDefaultProfileChange(principalId: string): DefaultProfileChangeRecorder {
+    return (database, change, previousProfileId) => this.metadata.recordAuditInTransaction(
+      database, principalId, change.profileId === null ? 'model_default_profile.cleared' : 'model_default_profile.set',
+      'model_default_profile', change.profileId ?? previousProfileId ?? 'none', change.generation,
+      { actor: 'dashboard', ...(change.profileId === null ? {} : { profileId: change.profileId }), ...(previousProfileId === null ? {} : { previousProfileId }) }
+    );
+  }
+
   private recordSpendPolicyChange(principalId: string): NonNullable<ModelSpendPolicyHooks['record']> {
     return (action, policy) => this.metadata.recordAuditInTransaction(
       this.principals.database, principalId, `model_spend_policy.${action}`, 'model_spend_policy', policy.id, policy.generation,
