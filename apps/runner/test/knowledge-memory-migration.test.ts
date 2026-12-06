@@ -142,4 +142,78 @@ describe('knowledge kinds, repository scope and the memory migration', () => {
       store.close();
     }
   });
+
+  it('writes the redacted copy in the memory write’s transaction', () => {
+    const { store, principalId } = open();
+    try {
+      const clean = cleaner({ scope: 'owner', workspaceId: null });
+      const memory = store.createMemory({ principalId, scope: 'owner', name: 'deploy', content: `token ${SECRET}` }, { clean });
+      const copy = store.knowledge.readItem({ principalId, id: knowledgeIdForMemory(memory.id) })!;
+      expect(copy).toMatchObject({ kind: 'memory', scope: 'owner', sourceMemoryId: memory.id, content: 'token [REDACTED]' });
+
+      const updated = store.updateMemory({ principalId, id: memory.id, content: `rotated ${SECRET}`, expectedGeneration: memory.generation }, { clean });
+      expect(store.knowledge.readItem({ principalId, id: copy.id })).toMatchObject({ content: 'rotated [REDACTED]' });
+      expect(updated.content).toBe(`rotated ${SECRET}`);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('retires the copy when the memory write cannot copy, and still writes the memory', () => {
+    const { store, principalId } = open();
+    try {
+      const clean = cleaner({ scope: 'owner', workspaceId: null });
+      const memory = store.createMemory({ principalId, scope: 'owner', name: 'draft', content: 'first' }, { clean });
+      const copyId = knowledgeIdForMemory(memory.id);
+      expect(store.knowledge.readItem({ principalId, id: copyId })).not.toBeNull();
+      // The owner renames the copy in knowledge and reuses the memory's title for another item.
+      store.database.prepare("UPDATE knowledge_items SET title = 'renamed' WHERE id = ?").run(copyId);
+      store.knowledge.createItem({ principalId, kind: 'memory', scope: 'owner', title: 'draft', content: 'hand-written' });
+
+      // The next memory write cannot copy into a taken title: the old copy is retired, the memory written.
+      const updated = store.updateMemory({ principalId, id: memory.id, content: 'second', expectedGeneration: memory.generation }, { clean });
+      expect(updated).toMatchObject({ name: 'draft', content: 'second' });
+      expect(store.knowledge.readItem({ principalId, id: copyId })).toBeNull();
+
+      // A cleaner that fails, or none at all, never leaves an unredacted copy behind.
+      const failing = store.createMemory({ principalId, scope: 'owner', name: 'other', content: SECRET }, { clean: () => { throw new Error('no redactor'); } });
+      expect(store.knowledge.readItem({ principalId, id: knowledgeIdForMemory(failing.id) })).toBeNull();
+      const unclean = store.createMemory({ principalId, scope: 'owner', name: 'third', content: SECRET }, { clean: null });
+      expect(store.knowledge.readItem({ principalId, id: knowledgeIdForMemory(unclean.id) })).toBeNull();
+      expect(store.readMemory({ principalId, id: failing.id })).not.toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('retires the copies of workspace memories it reaps', () => {
+    const { store, principalId } = open();
+    try {
+      store.database.prepare(`
+        INSERT INTO workspaces (id, owner_id, idempotency_key, repository_url, workspace_path, status, network_profile, created_at, last_activity_at, expires_at, generation)
+        VALUES ('ws_reap', ?, 'idem_reap', 'https://github.com/example/repo', '/tmp/ws-reap', 'ACTIVE', 'network-none', 1000, 1000, 9999999999, 1)
+      `).run(principalId);
+      const memory = store.createMemory({ principalId, scope: 'workspace', workspaceId: 'ws_reap', name: 'session', content: 'x' }, { clean: cleaner({ scope: 'workspace', workspaceId: 'ws_reap' }) });
+      const copyId = knowledgeIdForMemory(memory.id);
+      expect(store.knowledge.readItem({ principalId, id: copyId })).toMatchObject({ scope: 'workspace', workspaceId: 'ws_reap' });
+      expect(store.reapWorkspaceMemories(principalId, 'ws_reap')).toBe(1);
+      expect(store.knowledge.readItem({ principalId, id: copyId })).toBeNull();
+      expect(store.database.prepare('SELECT count(*) AS count FROM knowledge_fts WHERE item_id = ?').get(copyId)).toEqual({ count: 0 });
+    } finally {
+      store.close();
+    }
+  });
+
+  it('counts only text the cleaner changed as redacted, not trimming or truncation', () => {
+    const { store, principalId } = open();
+    try {
+      store.createMemory({ principalId, scope: 'owner', name: 'padded', content: `${'x'.repeat(10)}` });
+      store.database.prepare("UPDATE memories SET name = '  padded  ' WHERE name = 'padded'").run();
+      store.createMemory({ principalId, scope: 'owner', name: 'secret', content: `has ${SECRET}` });
+      const result = store.knowledge.migrateMemories({ principalId, dryRun: false, limit: 100, cleaner });
+      expect(result).toMatchObject({ copied: 2, redacted: 1 });
+    } finally {
+      store.close();
+    }
+  });
 });

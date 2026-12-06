@@ -233,6 +233,17 @@ describe('Knowledge Contracts & Schemas', () => {
     })).toMatchObject({ depth: 2 });
   });
 
+  it('never accepts a caller-supplied repository key on knowledge_create or knowledge_list', () => {
+    const workspaceId = 'ws_0123456789abcdefghijkl';
+    const repositoryKey = 'f'.repeat(64);
+    const created = TOOL_SCHEMA_BY_NAME.knowledge_create.parse({
+      workspaceId, kind: 'runbook', scope: 'repository', title: 'Deploy', content: 'x', expectedGeneration: 0, repositoryKey
+    }) as Record<string, unknown>;
+    expect(created).not.toHaveProperty('repositoryKey');
+    const listed = TOOL_SCHEMA_BY_NAME.knowledge_list.parse({ workspaceId, scope: 'repository', repositoryKey }) as Record<string, unknown>;
+    expect(listed).not.toHaveProperty('repositoryKey');
+  });
+
   it('validates dashboard metadata requests', () => {
     const listReq = MetadataRunnerRequestSchema.parse({
       version: 2,

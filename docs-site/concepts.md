@@ -70,7 +70,7 @@ Knowledge items are principal-isolated reference data in four kinds: `memory` (a
 - `workspace`: one workspace, removed when it is reaped.
 Writes use optimistic concurrency via `expectedGeneration` (0 to create). Knowledge is untrusted reference data: it never grants a permission or overrides the task.
 
-The older `memories_*` tools (owner, repository and workspace notes) are deprecated aliases with unchanged answers. Each note they write also gets a redacted knowledge copy, and notes from before state schema v18 are copied once by the owner from the [Knowledge](/dashboard/knowledge#copying-memory-notes-into-knowledge) page. Prefer `knowledge_*` for new work.
+The older `memories_*` tools (owner, repository and workspace notes) are deprecated aliases with unchanged answers. Each note they write also gets a redacted knowledge copy, and notes from before state schema v18 are copied automatically when the runner starts (the [Knowledge](/dashboard/knowledge#copying-memory-notes-into-knowledge) page shows anything left). Prefer `knowledge_*` for new work.
 
 ### Declarative Lifecycle Hooks
 Pre-configured automation commands declared in `.cloud-harness/hooks.json` for named lifecycle events (`on_workspace_open`, `post_checkout`, `pre_commit`, `post_commit`, `manual`). Automatic lifecycle execution requires explicit owner activation (`hooks_activate`) pinned to the manifest SHA-256 digest and runs exclusively inside an unprivileged executor container. Each hook runs for its own manifest `timeoutMs` (100–300,000 ms, default 60,000) unless a `hooks_run` call names a `timeoutMs` of its own.

@@ -279,23 +279,32 @@ belongs to one repository: `knowledge_create`, `knowledge_list` and
 from `repositoryId`, as the SHA-256 of the lower-cased repository URL (the key
 repository memories already use). The URL is never stored. `knowledge_list`
 and `knowledge_search` return repository items only for the workspace's own
-repository. The Dashboard cannot create repository items, because it has no
+repository (the selected checkout). `knowledge_read`, `knowledge_update`,
+`knowledge_delete`, `knowledge_link`, `knowledge_unlink` and `knowledge_graph`
+reach repository items of every checkout of the workspace; an item of any other
+repository answers `NOT_FOUND`, the same as an unknown id. The Dashboard cannot create repository items, because it has no
 checkout to name.
 
 The `memories_*` tools are deprecated aliases with unchanged answers: they read
 and write the legacy memories store, return the same `mem_` records and
 errors, and keep their schemas. Each `memories_write` also copies the note into
 knowledge (kind `memory`, the same scope, id `kn_` plus the memory id's
-suffix, `sourceMemoryId` set) after removing owner and workspace secret values.
-A later write of the note replaces the copy, including an owner's edits to it.
-`memories_delete` and workspace reaping retire the copy in the same
-transaction. A copy that cannot be written (another active memory holds the
-title) leaves the alias's answer unchanged.
+suffix, `sourceMemoryId` set) after removing owner and workspace secret values,
+in the same transaction as the memory write. A later write of the note replaces
+the copy, including an owner's edits to it. `memories_delete` and workspace
+reaping retire the copy in the same transaction. A copy that cannot be written
+(another active memory holds the title, or the redactor cannot be built) leaves
+the alias's answer unchanged and retires the earlier copy, so no stale text
+stays in knowledge.
 
-Notes written before state schema v18 need one owner-initiated copy before
-admission sees them. Schema v18 links and rescopes the copies schema v10 made
-automatically; anything else is copied with the Dashboard Knowledge page's
-"Copy memory notes into knowledge" panel (`POST /api/v1/knowledge/memory-migration`,
+Notes written before state schema v18 are copied automatically once the runner
+starts: for each principal with notes that have no current copy, it runs the
+copy below in bounded batches, with the same redaction, before agents start. A
+failure never stops startup. The schema v18 upgrade itself only links the copies
+schema v10 made to their notes and retires those whose note is deleted or
+expired; it moves none of them into the repository scope, so every copy that
+reaches admission has passed the redactor. The owner can also run the copy from
+the Dashboard Knowledge page's "Copy memory notes into knowledge" panel (`POST /api/v1/knowledge/memory-migration`,
 schemas `KnowledgeMemoryMigrationInputSchema` and
 `KnowledgeMemoryMigrationResultSchema` in
 [`packages/contracts/src/knowledge-schemas.ts`](../packages/contracts/src/knowledge-schemas.ts)).

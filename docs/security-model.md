@@ -2524,13 +2524,16 @@ the guided checkout's repository key, each still labelled with its id, kind and
 scope.
 
 Knowledge stays principal-scoped: another principal's item, repository item or
-memory copy reads as `NOT_FOUND`, and the memory migration reads only the
-caller's memories. The copy of a legacy memory note (written by the deprecated
-`memories_write` alias or by the owner-initiated migration) passes the owner's
+memory copy reads as `NOT_FOUND`, a workspace reaches repository items only of
+its own checkouts, and the memory migration reads only the caller's memories.
+The copy of a legacy memory note (written by the deprecated `memories_write`
+alias in the same transaction as the note, by the copy at runner start, or by
+the owner-initiated migration) passes the owner's
 environment secret values, the GitHub fallback token, the workspace redactor for
 workspace notes, and the trace secret patterns before it is stored, so a secret
 in a note does not reach the knowledge store, its search index or an admission
-block. The migration never edits or deletes a memory and reports conflicts by
+block. A copy that cannot be redacted or written is retired instead, and the
+schema v18 upgrade moves no copy into a scope that admission reads. The migration never edits or deletes a memory and reports conflicts by
 id and reason, never by title or content.
 
 Post-run "Save as Project Knowledge" suggestions are built from runner-recorded

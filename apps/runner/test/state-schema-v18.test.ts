@@ -51,7 +51,7 @@ describe('state schema v18', () => {
     }
   });
 
-  it('links v10 memory copies to their source and moves repository copies to the repository scope', () => {
+  it('links v10 memory copies to their source without moving any into the repository scope', () => {
     const { store, path } = open();
     let copyId = '';
     let ownerCopyId = '';
@@ -75,10 +75,53 @@ describe('state schema v18', () => {
     const reopened = new StateStore(path);
     try {
       expect(schemaVersion(reopened.database)).toBe(18);
-      expect(item(reopened.database, copyId)).toMatchObject({ scope: 'repository', project_id: null, repository_key: repositoryKey, source_memory_id: memoryId });
+      // The repair leaves the copy where schema v10 filed it, outside admission.
+      expect(item(reopened.database, copyId)).toMatchObject({ scope: 'project', project_id: `prj_imported_${repositoryKey.slice(0, 16)}`, repository_key: null, source_memory_id: memoryId, deleted_at: null });
       expect(item(reopened.database, ownerCopyId)).toMatchObject({ scope: 'owner', repository_key: null });
       expect(item(reopened.database, ownerCopyId)!.source_memory_id).toMatch(/^mem_/);
       expect(reopened.database.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('retires v10 copies of deleted or expired memories and leaves edited ones for the redacting copy', () => {
+    const { store, path } = open();
+    const ids: Record<string, string> = {};
+    let principalId = '';
+    try {
+      principalId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+      const deleted = store.createMemory({ principalId, scope: 'repository', repositoryKey, name: 'old secret', content: 'token sk-live-1' });
+      const expired = store.createMemory({ principalId, scope: 'repository', repositoryKey, name: 'stale', content: 'token sk-live-2' });
+      const edited = store.createMemory({ principalId, scope: 'repository', repositoryKey, name: 'deploy', content: 'run deploy with sk-live-3' });
+      downgradeStateSchemaToV17(store.database);
+      ids.deleted = insertV10Copy(store.database, principalId, deleted.id, 'old secret');
+      ids.expired = insertV10Copy(store.database, principalId, expired.id, 'stale');
+      // Schema v10 copied an earlier title; the memory was edited afterwards.
+      ids.edited = insertV10Copy(store.database, principalId, edited.id, 'deploy (draft)');
+      ids.editedMemory = edited.id;
+      store.database.prepare('UPDATE memories SET deleted_at = 5 WHERE id = ?').run(deleted.id);
+      store.database.prepare('UPDATE memories SET expires_at = 5 WHERE id = ?').run(expired.id);
+    } finally {
+      store.close();
+    }
+    const reopened = new StateStore(path);
+    try {
+      expect(item(reopened.database, ids.deleted!)!.deleted_at).not.toBeNull();
+      expect(item(reopened.database, ids.expired!)!.deleted_at).not.toBeNull();
+      expect(reopened.database.prepare('SELECT count(*) AS count FROM knowledge_fts WHERE item_id IN (?, ?)').get(ids.deleted!, ids.expired!)).toEqual({ count: 0 });
+      expect(item(reopened.database, ids.edited!)).toMatchObject({ scope: 'project', repository_key: null, source_memory_id: ids.editedMemory, deleted_at: null });
+
+      expect(reopened.knowledge.pendingMemoryCopies(principalId, Date.now())).toBe(1);
+      const result = reopened.knowledge.migrateMemories({
+        principalId, dryRun: false, limit: 10, cleaner: () => (text) => text.replace(/sk-live-\d/g, '[REDACTED]')
+      });
+      expect(result).toMatchObject({ updated: 1, copied: 0, redacted: 1, conflicts: [] });
+      const moved = reopened.database.prepare('SELECT scope, project_id, repository_key, title, content FROM knowledge_items WHERE id = ?').get(ids.edited!);
+      expect(moved).toEqual({ scope: 'repository', project_id: null, repository_key: repositoryKey, title: 'deploy', content: 'run deploy with [REDACTED]' });
+      // Retired copies stay retired.
+      expect(item(reopened.database, ids.deleted!)!.deleted_at).not.toBeNull();
+      expect(reopened.knowledge.pendingMemoryCopies(principalId, Date.now())).toBe(0);
     } finally {
       reopened.close();
     }

@@ -41,7 +41,7 @@ export function MemoryMigrationPanel({ onRun }: {
       <div className="grid gap-1">
         <h2 id="memory-migration-heading" className="text-base font-semibold">Copy memory notes into knowledge</h2>
         <p className="max-w-prose text-sm text-muted-foreground">
-          Memory notes written with the deprecated memories_* tools before this upgrade reach agents only once they have a knowledge copy.
+          The runner copies memory notes written with the deprecated memories_* tools into knowledge when it starts; this panel copies anything left.
           The copy removes secret values, keeps every note in place, and can run again safely. Preview a batch first.
         </p>
       </div>

@@ -1266,12 +1266,11 @@ export function migratePrincipalSchema(database: DatabaseSync): void {
           DROP TABLE knowledge_items;
           ALTER TABLE knowledge_items_v18 RENAME TO knowledge_items;
           ${KNOWLEDGE_ITEMS_V10_INDEXES_SQL}
-        `);
-        repairImportedMemoryMirrors(database);
-        database.exec(`
           ${KNOWLEDGE_ITEMS_V18_INDEXES_SQL}
-          UPDATE schema_meta SET version = 18;
         `);
+        // After the indexes, so each lookup of the repair is indexed rather than a scan.
+        repairImportedMemoryMirrors(database);
+        database.exec('UPDATE schema_meta SET version = 18;');
         const fkViolations = database.prepare('PRAGMA foreign_key_check').all();
         if (fkViolations.length > 0) {
           throw new Error(`foreign key integrity check failed after schema v18 migration: ${JSON.stringify(fkViolations)}`);
@@ -1353,32 +1352,38 @@ const KNOWLEDGE_ITEMS_V18_INDEXES_SQL = `
 `;
 
 /**
- * Schema v10 copied each legacy memory into knowledge_items under a derived `kn_` id, and filed
- * repository memories under a synthetic project. Link those copies to their source memory and,
- * where no other active repository memory holds the title, move them to the repository scope.
+ * Schema v10 copied each legacy memory into knowledge_items under a derived `kn_` id, filed
+ * repository memories under a synthetic project, and never redacted, updated or retired those
+ * copies. The repair links each copy to its memory and retires the copy of a memory that is
+ * deleted or expired. It moves nothing into the repository scope that agent admission reads: the
+ * memory copy (run at runner start and from the Dashboard) rewrites each remaining copy from its
+ * live memory through the secret redactor, which this schema step cannot reach.
  */
 function repairImportedMemoryMirrors(database: DatabaseSync): void {
   const hasMemories = (database.prepare("SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='memories'").get() as { count: number }).count;
   if (hasMemories === 0) return;
+  const now = Date.now();
   // SAFETY: node:sqlite returns untyped rows; the selected columns are named here.
   const rows = database.prepare(`
-    SELECT m.id AS memory_id, m.scope AS scope, m.repository_key AS repository_key, k.id AS item_id, k.title AS title, k.deleted_at AS deleted_at
+    SELECT m.id AS memory_id, m.principal_id AS principal_id, m.deleted_at AS memory_deleted_at, m.expires_at AS memory_expires_at,
+      k.id AS item_id, k.deleted_at AS item_deleted_at
     FROM memories m JOIN knowledge_items k ON k.id = 'kn_' || substr(m.id, 5) AND k.principal_id = m.principal_id AND k.kind = 'memory'
     WHERE m.id LIKE 'mem\\_%' ESCAPE '\\'
     ORDER BY m.id
-  `).all() as unknown as { memory_id: string; scope: string; repository_key: string | null; item_id: string; title: string; deleted_at: number | null }[];
+  `).all() as unknown as { memory_id: string; principal_id: string; memory_deleted_at: number | null; memory_expires_at: number; item_id: string; item_deleted_at: number | null }[];
   const link = database.prepare('UPDATE knowledge_items SET source_memory_id = ? WHERE id = ?');
-  const toRepository = database.prepare("UPDATE knowledge_items SET scope = 'repository', repository_key = ?, project_id = NULL, workspace_id = NULL WHERE id = ?");
-  const titleTaken = database.prepare(`
-    SELECT 1 FROM knowledge_items k JOIN memories m ON m.id = 'mem_' || substr(k.id, 4)
-    WHERE k.principal_id = m.principal_id AND k.scope = 'repository' AND k.kind = 'memory' AND k.deleted_at IS NULL AND k.repository_key = ? AND k.title = ? AND k.id <> ?
-    LIMIT 1
-  `);
+  const retire = database.prepare('UPDATE knowledge_items SET deleted_at = ?, generation = generation + 1, updated_at = ? WHERE id = ?');
+  const dropSearch = database.prepare('DELETE FROM knowledge_fts WHERE item_id = ?');
+  const dropJobs = database.prepare('DELETE FROM knowledge_index_jobs WHERE principal_id = ? AND item_id = ?');
+  const dropLinks = database.prepare('DELETE FROM knowledge_links WHERE principal_id = ? AND (source_id = ? OR target_id = ?)');
   for (const row of rows) {
     link.run(row.memory_id, row.item_id);
-    if (row.scope !== 'repository' || row.repository_key === null || !/^[0-9a-f]{64}$/.test(row.repository_key)) continue;
-    if (row.deleted_at === null && titleTaken.get(row.repository_key, row.title, row.item_id)) continue;
-    toRepository.run(row.repository_key, row.item_id);
+    const memoryGone = row.memory_deleted_at !== null || row.memory_expires_at <= now;
+    if (!memoryGone || row.item_deleted_at !== null) continue;
+    retire.run(now, now, row.item_id);
+    dropSearch.run(row.item_id);
+    dropJobs.run(row.principal_id, row.item_id);
+    dropLinks.run(row.principal_id, row.item_id, row.item_id);
   }
 }
 
@@ -1411,7 +1416,7 @@ export function downgradeStateSchemaToV17(database: DatabaseSync, allowDataLoss 
         DROP INDEX IF EXISTS knowledge_items_source_memory;
         DROP INDEX IF EXISTS knowledge_items_repository_lookup;
         ${knowledgeItemsTableSql('knowledge_items_v17', 10)}
-        INSERT OR IGNORE INTO knowledge_items_v17
+        INSERT INTO knowledge_items_v17
           (id, principal_id, kind, scope, project_id, workspace_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
           SELECT id, principal_id, kind,
             CASE WHEN scope='repository' THEN 'project' ELSE scope END,

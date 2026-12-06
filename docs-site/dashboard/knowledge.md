@@ -26,7 +26,7 @@ Links come from `[[kn_…]]` wikilinks in an entry's content. The entry page lis
 
 ## Copying memory notes into knowledge
 
-The `memories_*` tools are deprecated aliases: they keep working unchanged, and every note they write also gets a knowledge copy. Notes written before the upgrade to state schema v18 need a one-time copy before agents receive them, done with **Copy memory notes into knowledge** on this page:
+The `memories_*` tools are deprecated aliases: they keep working unchanged, and every note they write also gets a knowledge copy. Notes written before the upgrade to state schema v18 are copied automatically when the runner starts, with secret values removed. **Copy memory notes into knowledge** on this page shows what is left and copies it by hand:
 
 1. **Preview** counts what the next batch of up to 100 notes would copy. Nothing is written.
 2. **Copy this batch** writes those copies. Secret values are removed first, and the notes themselves are never changed or deleted.

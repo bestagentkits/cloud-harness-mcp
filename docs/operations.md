@@ -638,14 +638,16 @@ such a downgrade.
 State schema v18 adds the `note` and `runbook` kinds, the `repository` scope
 and the link from a knowledge copy to its legacy memory note
 ([knowledge kinds](mcp-api.md#knowledge-kinds-repository-scope-and-the-memories_-aliases)).
-The upgrade links the memory copies schema v10 made and moves repository ones
-out of their synthetic project; it never deletes a memory. A rollback to a v17
+The upgrade links the memory copies schema v10 made to their notes and retires
+those whose note is deleted or expired; it moves none of them and never deletes
+a memory. At startup the runner then copies every note without a current copy
+into knowledge, redacted, in bounded batches. A rollback to a v17
 runner needs `downgradeStateSchemaToV17` (also reached from
 `downgradeStateSchemaToV16`), which refuses while note, runbook or repository
 items not copied from a memory exist unless data loss is allowed. Copies of
-memories return to the synthetic project schema v10 used. After an upgrade,
-preview the memory copy on the Dashboard Knowledge page and run it until no
-batch is left, so every repository note reaches agent launches.
+memories return to the synthetic project schema v10 used. If the Dashboard
+Knowledge page's memory copy panel still reports notes to copy after a restart,
+it lists each one it cannot copy by id and reason.
 
 ## MCP Events deployment verification
 

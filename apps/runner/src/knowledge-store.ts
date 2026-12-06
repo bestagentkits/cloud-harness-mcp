@@ -174,8 +174,8 @@ export interface MemoryMirrorSource {
   provenance: Provenance;
 }
 
-/** Removes secrets from one text of a memory before it is copied. */
-export type MemoryMirrorCleaner = (memory: MemoryMirrorSource) => (text: string) => string;
+/** Removes secrets from one text of a memory before it is copied; only the scope and workspace pick the redactor. */
+export type MemoryMirrorCleaner = (memory: Pick<MemoryMirrorSource, 'scope' | 'workspaceId'>) => (text: string) => string;
 
 export type MemoryMirrorOutcome =
   | { outcome: 'copied' | 'updated' | 'unchanged' | 'skipped'; redacted: boolean; index?: { id: string; generation: number; title: string; content: string } }
@@ -654,9 +654,12 @@ export class KnowledgeStore {
    */
   mirrorMemoryInTransaction(memory: MemoryMirrorSource, clean: (text: string) => string, options: { dryRun: boolean; revive: boolean; now: number }): MemoryMirrorOutcome {
     const id = knowledgeIdForMemory(memory.id);
-    const title = clean(memory.name).trim().slice(0, KNOWLEDGE_TITLE_MAX);
-    const content = clean(memory.content).slice(0, KNOWLEDGE_CONTENT_MAX);
-    const redacted = title !== memory.name || content !== memory.content;
+    const cleanName = clean(memory.name);
+    const cleanContent = clean(memory.content);
+    // Only a change the cleaner made counts as a redaction, not trimming or truncation.
+    const redacted = cleanName !== memory.name || cleanContent !== memory.content;
+    const title = cleanName.trim().slice(0, KNOWLEDGE_TITLE_MAX);
+    const content = cleanContent.slice(0, KNOWLEDGE_CONTENT_MAX);
     if (title.length === 0) return { outcome: 'conflict', redacted, reason: 'invalid_title' };
     const tags = Array.from(new Set(memory.tags.map((tag) => tag.trim().toLowerCase()).filter((tag) => KNOWLEDGE_TAG_PATTERN.test(tag)))).slice(0, KNOWLEDGE_TAGS_MAX).sort();
     const repositoryKey = memory.scope === 'repository' ? memory.repositoryKey : null;
@@ -777,14 +780,42 @@ export class KnowledgeStore {
     return retired;
   }
 
-  /** Active memories of a principal with no up-to-date knowledge copy (a copy the owner deleted counts as settled). */
+  /**
+   * Active memories of a principal with no up-to-date knowledge copy: none at all, or one that is
+   * older than the memory or still filed where schema v10 put it. A copy the owner deleted counts
+   * as settled.
+   */
   pendingMemoryCopies(principalId: string, now: number): number {
     return (this.database.prepare(`
       SELECT count(*) AS count FROM memories m
       LEFT JOIN knowledge_items k ON k.principal_id = m.principal_id AND k.source_memory_id = m.id
       WHERE m.principal_id = ? AND m.deleted_at IS NULL AND m.expires_at > ?
-        AND (k.id IS NULL OR (k.deleted_at IS NULL AND k.updated_at < m.updated_at))
+        AND (k.id IS NULL OR (k.deleted_at IS NULL AND (k.updated_at < m.updated_at OR k.scope <> m.scope OR k.repository_key IS NOT m.repository_key)))
     `).get(principalId, now) as { count: number }).count;
+  }
+
+  /** Principals that own at least one active memory, for the memory copy at runner start. */
+  principalsWithMemories(now: number): string[] {
+    return (this.database.prepare('SELECT DISTINCT principal_id FROM memories WHERE deleted_at IS NULL AND expires_at > ? ORDER BY principal_id')
+      .all(now) as unknown as { principal_id: string }[]).map((row) => row.principal_id);
+  }
+
+  /**
+   * The repository key of a principal's item when it is repository-scoped (`repositoryKey` set),
+   * `null` for every other scope, and undefined for an id the principal does not own.
+   */
+  itemRepositoryScope(principalId: string, id: string): { repositoryKey: string | null } | undefined {
+    const row = this.database.prepare('SELECT scope, repository_key FROM knowledge_items WHERE id = ? AND principal_id = ?')
+      .get(id, principalId) as { scope: string; repository_key: string | null } | undefined;
+    if (!row) return undefined;
+    return { repositoryKey: row.scope === 'repository' ? row.repository_key : null };
+  }
+
+  /** The endpoints of one link of a principal, for the repository check of knowledge_unlink. */
+  linkEndpoints(principalId: string, linkId: string): { sourceId: string; targetId: string } | undefined {
+    const row = this.database.prepare('SELECT source_id, target_id FROM knowledge_links WHERE id = ? AND principal_id = ?')
+      .get(linkId, principalId) as { source_id: string; target_id: string } | undefined;
+    return row ? { sourceId: row.source_id, targetId: row.target_id } : undefined;
   }
 
   /**

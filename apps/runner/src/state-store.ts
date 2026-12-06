@@ -24,7 +24,7 @@ import {
   type PrincipalSelector
 } from './principal-store.js';
 
-import { KnowledgeStore } from './knowledge-store.js';
+import { KnowledgeStore, type MemoryMirrorSource } from './knowledge-store.js';
 import { initializeAgentTraceSchema } from './agent-trace-schema.js';
 import { initializeNotificationSchema } from './notifications/notification-schema.js';
 export { KnowledgeStore } from './knowledge-store.js';
@@ -78,6 +78,12 @@ export type MemoryRecord = {
   deletedAt: number | null;
   provenance: Record<string, unknown>;
 };
+
+/**
+ * Asks a memory write to keep its knowledge copy current in the same transaction. `clean` removes
+ * secrets from the copied text; `null` means no cleaner could be built, so the copy is retired.
+ */
+export type MemoryCopyOption = { clean: ((text: string) => string) | null };
 
 export type HookActivationRecord = {
   principalId: string;
@@ -2251,7 +2257,7 @@ export class StateStore {
     content: string;
     tags?: string[];
     retentionSeconds?: number;
-  }): MemoryRecord {
+  }, copy?: MemoryCopyOption): MemoryRecord {
     const now = Date.now();
     const id = `mem_${randomBytes(16).toString('base64url')}`;
     const contentSha256 = createHash('sha256').update(params.content).digest('hex');
@@ -2313,8 +2319,7 @@ export class StateStore {
           .run(params.principalId, id, tag);
       }
 
-      this.database.exec('COMMIT');
-      return {
+      const record: MemoryRecord = {
         id,
         principalId: params.principalId,
         scope: params.scope,
@@ -2331,6 +2336,10 @@ export class StateStore {
         deletedAt: null,
         provenance
       };
+      const index = copy ? this.copyMemoryInTransaction(record, copy.clean, now) : undefined;
+      this.database.exec('COMMIT');
+      if (index) this.knowledge.indexMirrors(record.principalId, [index]);
+      return record;
     } catch (error) {
       this.database.exec('ROLLBACK');
       throw error;
@@ -2348,7 +2357,7 @@ export class StateStore {
     tags?: string[];
     retentionSeconds?: number;
     expectedGeneration: number;
-  }): MemoryRecord {
+  }, copy?: MemoryCopyOption): MemoryRecord {
     const now = Date.now();
     const contentSha256 = createHash('sha256').update(params.content).digest('hex');
     const ttl = params.retentionSeconds ? params.retentionSeconds * 1000 : (90 * 86_400_000);
@@ -2401,8 +2410,7 @@ export class StateStore {
           .run(params.principalId, row.id, tag);
       }
 
-      this.database.exec('COMMIT');
-      return {
+      const record: MemoryRecord = {
         id: row.id,
         principalId: row.principal_id,
         scope: row.scope,
@@ -2419,10 +2427,42 @@ export class StateStore {
         deletedAt: null,
         provenance: prov
       };
+      const index = copy ? this.copyMemoryInTransaction(record, copy.clean, now) : undefined;
+      this.database.exec('COMMIT');
+      if (index) this.knowledge.indexMirrors(record.principalId, [index]);
+      return record;
     } catch (error) {
       this.database.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  /**
+   * Writes the knowledge copy of a memory inside the memory write's own transaction, so the two never
+   * diverge. A copy that cannot be written (no cleaner, a title another knowledge memory holds, an
+   * invalid title, a gone workspace, or an error) retires the existing copy instead, so agents get
+   * nothing rather than replaced text, and the memory write itself still commits. Returns the copy
+   * to index after the commit.
+   */
+  private copyMemoryInTransaction(record: MemoryRecord, clean: ((text: string) => string) | null, now: number): { id: string; generation: number; title: string; content: string } | undefined {
+    if (clean) {
+      const source: MemoryMirrorSource = {
+        id: record.id, principalId: record.principalId, scope: record.scope, repositoryKey: record.repositoryKey, workspaceId: record.workspaceId,
+        name: record.name, content: record.content, tags: record.tags, expiresAt: record.expiresAt, provenance: record.provenance as unknown as MemoryMirrorSource['provenance']
+      };
+      this.database.exec('SAVEPOINT memory_copy');
+      try {
+        const outcome = this.knowledge.mirrorMemoryInTransaction(source, clean, { dryRun: false, revive: true, now });
+        this.database.exec('RELEASE memory_copy');
+        if (outcome.outcome === 'copied' || outcome.outcome === 'updated') return outcome.index;
+        if (outcome.outcome === 'unchanged') return undefined;
+      } catch {
+        this.database.exec('ROLLBACK TO memory_copy');
+        this.database.exec('RELEASE memory_copy');
+      }
+    }
+    this.knowledge.retireMemoryMirrorsInTransaction(record.principalId, [record.id], now);
+    return undefined;
   }
 
   deleteMemory(params: {

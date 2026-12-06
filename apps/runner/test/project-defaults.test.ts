@@ -247,6 +247,66 @@ describe('Project knowledge injection and suggestions', () => {
     expect(foreign.data).toMatchObject({ scanned: 0, copied: 0 });
   });
 
+  it('copies legacy memories into knowledge once at runner start, redacted, and keeps owner-deleted copies deleted', async () => {
+    const { service, store, ownerId, workspaceId } = await boundWorkspace();
+    for (const alias of ['api', 'docs']) mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', alias), { recursive: true });
+    const repositoryKey = (await service.execute(owner, 'knowledge_create', { workspaceId, kind: 'note', scope: 'repository', title: 'probe', content: 'x' })).data as { repositoryKey: string };
+    const legacy = store.createMemory({ principalId: ownerId, scope: 'repository', repositoryKey: repositoryKey.repositoryKey, name: 'release', content: 'Token tok_live_project_secret_42.' });
+    const dropped = store.createMemory({ principalId: ownerId, scope: 'owner', name: 'dropped', content: 'x' });
+    expect(store.knowledge.pendingMemoryCopies(ownerId, Date.now())).toBe(2);
+
+    service.copyPendingMemoriesToKnowledge();
+    const copy = store.knowledge.readItem({ principalId: ownerId, id: `kn_${legacy.id.slice(4)}` })!;
+    expect(copy).toMatchObject({ scope: 'repository', repositoryKey: repositoryKey.repositoryKey, sourceMemoryId: legacy.id });
+    expect(copy.content).not.toContain('tok_live_project_secret_42');
+    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).toContain(copy.id);
+
+    const droppedCopy = store.knowledge.readItem({ principalId: ownerId, id: `kn_${dropped.id.slice(4)}` })!;
+    store.knowledge.deleteItem({ principalId: ownerId, id: droppedCopy.id, expectedGeneration: droppedCopy.generation });
+    service.copyPendingMemoriesToKnowledge();
+    expect(store.knowledge.readItem({ principalId: ownerId, id: droppedCopy.id })).toBeNull();
+    expect(store.knowledge.pendingMemoryCopies(ownerId, Date.now())).toBe(0);
+  });
+
+  it('keeps repository knowledge to the workspace\'s own checkouts and derives the repository key itself', async () => {
+    const { service, store, ownerId, workspaceId } = await boundWorkspace();
+    for (const alias of ['api', 'docs']) mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', alias), { recursive: true });
+    const create = async (input: Record<string, unknown>) =>
+      (await service.execute(owner, 'knowledge_create', { workspaceId, kind: 'runbook', scope: 'repository', content: 'steps', ...input })).data as { id: string; repositoryKey: string; generation: number };
+    const api = await create({ title: 'API deploy', repositoryKey: 'f'.repeat(64) });
+    const docs = await create({ title: 'Docs deploy', repositoryId: 'docs' });
+    expect(api.repositoryKey).toMatch(/^[0-9a-f]{64}$/);
+    expect(api.repositoryKey).not.toBe('f'.repeat(64));
+    expect(docs.repositoryKey).not.toBe(api.repositoryKey);
+
+    const list = async (input: Record<string, unknown>) =>
+      ((await service.execute(owner, 'knowledge_list', { workspaceId, scope: 'repository', ...input })).data as { items: Array<{ id: string }> }).items.map((item) => item.id);
+    expect(await list({})).toEqual([api.id]);
+    expect(await list({ repositoryKey: docs.repositoryKey })).toEqual([api.id]);
+    expect(await list({ repositoryId: 'docs' })).toEqual([docs.id]);
+    const searched = ((await service.execute(owner, 'knowledge_search', { workspaceId, query: 'deploy', repositoryId: 'docs' })).data as { results: Array<{ item: { id: string } }> }).results.map((result) => result.item.id);
+    expect(searched).not.toContain(api.id);
+
+    // Every checkout of the workspace is reachable by id; another repository's item is not.
+    expect((await service.execute(owner, 'knowledge_read', { workspaceId, id: docs.id })).data).toMatchObject({ id: docs.id });
+    const foreign = store.knowledge.createItem({ principalId: ownerId, kind: 'runbook', scope: 'repository', repositoryKey: 'e'.repeat(64), title: 'Elsewhere', content: 'other repository' });
+    const notFound = { code: 'NOT_FOUND' };
+    await expect(service.execute(owner, 'knowledge_read', { workspaceId, id: foreign.id })).rejects.toMatchObject(notFound);
+    await expect(service.execute(owner, 'knowledge_update', { workspaceId, id: foreign.id, content: 'changed', expectedGeneration: foreign.generation })).rejects.toMatchObject(notFound);
+    await expect(service.execute(owner, 'knowledge_delete', { workspaceId, id: foreign.id, expectedGeneration: foreign.generation })).rejects.toMatchObject(notFound);
+    await expect(service.execute(owner, 'knowledge_link', { workspaceId, sourceId: api.id, targetId: foreign.id })).rejects.toMatchObject(notFound);
+    const link = store.knowledge.createLink({ principalId: ownerId, sourceId: api.id, targetId: foreign.id });
+    await expect(service.execute(owner, 'knowledge_unlink', { workspaceId, linkId: link.id })).rejects.toMatchObject(notFound);
+    const graphIds = async (input: Record<string, unknown>) => {
+      const result = await service.execute(owner, 'knowledge_graph', { workspaceId, ...input });
+      return (result.data as { nodes: Array<{ id: string }> }).nodes.map((node) => node.id);
+    };
+    expect(await graphIds({})).toEqual(expect.arrayContaining([api.id, docs.id]));
+    expect(await graphIds({})).not.toContain(foreign.id);
+    expect(await graphIds({ rootId: api.id })).not.toContain(foreign.id);
+    expect(store.knowledge.readItem({ principalId: ownerId, id: foreign.id })).toMatchObject({ content: 'other repository' });
+  });
+
   it('skips workspaces not opened from a project and projects that turned injection off', async () => {
     const { service, call, ownerId, project, workspaceId, store } = await boundWorkspace();
     store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title: 'Note', content: 'Some note.' });
