@@ -117,7 +117,13 @@ describe('agent spawn on a dependency-access workspace', () => {
     await harness.cancel(second);
     await harness.waitForStatus(second, 'CANCELLED');
     await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
-    expect(release!.mock.calls[0]![0]).toEqual({ ownerId: harness.ownerId, workspaceId: harness.workspace.id, workspaceGeneration: 1 });
+    const request = release!.mock.calls[0]![0] as unknown as { stillIdle: () => boolean };
+    expect(request).toEqual({ ownerId: harness.ownerId, workspaceId: harness.workspace.id, workspaceGeneration: 1, stillIdle: expect.any(Function) });
+    expect(request.stillIdle()).toBe(true);
+    // An agent that starts while the release is still running makes the release keep the sandbox.
+    const third = await harness.spawn();
+    await harness.waitForStatus(third, 'RUNNING');
+    expect(request.stillIdle()).toBe(false);
   });
 
   it('never fails an ending agent when the sandbox release fails', async () => {

@@ -152,6 +152,46 @@ describe('agent tool sandbox lifecycle', () => {
     expect(docker.remove).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a released sandbox when an agent became active after the release started', async () => {
+    const docker = fakeDocker({ [agentSandboxName(WORKSPACE)]: owned(2) });
+    const sandboxes = new AgentToolSandboxes('inst-1', docker);
+    let active = 0;
+    // The new agent starts while the release awaits Docker's inspection.
+    docker.inspect.mockImplementationOnce(async (name: string) => {
+      active = 1;
+      const container = docker.containers.get(name)!;
+      return { Config: { Labels: container.labels }, HostConfig: { NetworkMode: container.network }, State: { Running: true, Paused: false } };
+    });
+    expect(await sandboxes.release(WORKSPACE, () => active === 0)).toBe(false);
+    expect(docker.remove).not.toHaveBeenCalled();
+    expect(docker.containers.has(agentSandboxName(WORKSPACE))).toBe(true);
+    // Once no agent is active, the release removes it.
+    active = 0;
+    expect(await sandboxes.release(WORKSPACE, () => active === 0)).toBe(true);
+    expect(docker.containers.has(agentSandboxName(WORKSPACE))).toBe(false);
+  });
+
+  it('makes a caller wait for a release that is removing the sandbox before it ensures one', async () => {
+    const docker = fakeDocker({ [agentSandboxName(WORKSPACE)]: owned(2) });
+    const sandboxes = new AgentToolSandboxes('inst-1', docker);
+    let finishRemoval: () => void = () => undefined;
+    docker.remove.mockImplementationOnce(async (name: string) => {
+      await new Promise<void>((resolve) => { finishRemoval = resolve; });
+      docker.containers.delete(name);
+    });
+    const released = sandboxes.release(WORKSPACE, () => true);
+    await vi.waitFor(() => expect(docker.remove).toHaveBeenCalledTimes(1));
+    // A spawn that ensures now must not adopt the container being removed.
+    const ensured = sandboxes.ensure(WORKSPACE, 2, async () => spec());
+    await Promise.resolve();
+    expect(docker.run).not.toHaveBeenCalled();
+    finishRemoval();
+    expect(await released).toBe(true);
+    expect(await ensured).toBe(agentSandboxName(WORKSPACE));
+    expect(docker.run.mock.calls.map((call) => call[0][0])).toEqual(['create', 'start']);
+    expect(docker.containers.get(agentSandboxName(WORKSPACE))?.running).toBe(true);
+  });
+
   it('refuses a specification that names another workspace or generation', async () => {
     const docker = fakeDocker();
     await expect(new AgentToolSandboxes('inst-1', docker).ensure(WORKSPACE, 2, async () => spec({ generation: 1 }))).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });

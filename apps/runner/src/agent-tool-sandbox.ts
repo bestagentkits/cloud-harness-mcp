@@ -108,6 +108,7 @@ function labelsOf(inspected: Record<string, unknown>): Record<string, string> {
 export class AgentToolSandboxes {
   private readonly docker: AgentSandboxDocker;
   private readonly pending = new Map<string, Promise<string>>();
+  private readonly removals = new Map<string, Promise<void>>();
 
   constructor(private readonly instanceId: string, docker: Partial<AgentSandboxDocker> = {}) {
     this.docker = {
@@ -127,6 +128,9 @@ export class AgentToolSandboxes {
    * creation. Every failure refuses the call; nothing falls back to the networked executor.
    */
   async ensure(workspaceId: string, generation: number, spec: () => Promise<AgentSandboxSpec>): Promise<string> {
+    // A release that is removing the sandbox finishes first, so a new caller never adopts a dying container.
+    const removal = this.removals.get(workspaceId);
+    if (removal) await removal.catch(() => undefined);
     const inFlight = this.pending.get(workspaceId);
     if (inFlight) return await inFlight;
     const task = this.ensureNow(workspaceId, generation, spec).finally(() => this.pending.delete(workspaceId));
@@ -140,6 +144,23 @@ export class AgentToolSandboxes {
     const inspected = await this.docker.inspect(name);
     if (!inspected || !this.owns(inspected, workspaceId)) return;
     await this.docker.remove(name);
+  }
+
+  /**
+   * Removes an idle sandbox. `stillIdle` is asked right before the container is removed, after every
+   * await, and a sandbox being created or a false answer keeps it. Until the removal ends, `ensure` waits
+   * for it, so an agent that starts meanwhile gets a new sandbox instead of the one being removed.
+   * Returns whether it removed the container.
+   */
+  async release(workspaceId: string, stillIdle: () => boolean): Promise<boolean> {
+    const name = agentSandboxName(workspaceId);
+    const inspected = await this.docker.inspect(name);
+    if (!inspected || !this.owns(inspected, workspaceId)) return false;
+    if (this.pending.has(workspaceId) || this.removals.has(workspaceId) || !stillIdle()) return false;
+    const removal = this.docker.remove(name).finally(() => this.removals.delete(workspaceId));
+    this.removals.set(workspaceId, removal);
+    await removal;
+    return true;
   }
 
   private async ensureNow(workspaceId: string, generation: number, specFactory: () => Promise<AgentSandboxSpec>): Promise<string> {

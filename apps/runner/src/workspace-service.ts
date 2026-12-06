@@ -1195,12 +1195,15 @@ export class WorkspaceService {
     return await tracked;
   }
 
-  /** Removes an idle dependency-access workspace's tool sandbox; a spawn that is creating one keeps it. */
-  private async releaseAgentSandbox(request: { ownerId: string; workspaceId: string; workspaceGeneration: number }): Promise<void> {
+  /**
+   * Removes an idle dependency-access workspace's tool sandbox. A spawn that is creating one keeps it, and
+   * `stillIdle` is asked again right before the removal, so an agent that became active meanwhile keeps it.
+   */
+  private async releaseAgentSandbox(request: { ownerId: string; workspaceId: string; workspaceGeneration: number; stillIdle?: () => boolean }): Promise<void> {
     const record = this.store.byId(request.workspaceId);
     if (!record || record.ownerId !== request.ownerId || record.generation !== request.workspaceGeneration) return;
     if (record.networkProfile !== 'dependency-access' || this.agentSandboxes.creating(record.id)) return;
-    await this.agentSandboxes.remove(record.id);
+    await this.agentSandboxes.release(record.id, request.stillIdle ?? (() => true));
   }
 
   private requireAgentBootstrapFence(request: { ownerId: string; workspaceId: string; workspaceGeneration: number }): WorkspaceRecord {

@@ -234,7 +234,13 @@ export type AgentDependencyBootstrapControl = {
    * Called once the workspace's last active agent has ended, to remove its tool sandbox. Best-effort: a
    * failure never fails the agent, and the next agent tool call recreates a sandbox that is still needed.
    */
-  release(request: { ownerId: string; workspaceId: string; workspaceGeneration: number }): Promise<void>;
+  release(request: {
+    ownerId: string;
+    workspaceId: string;
+    workspaceGeneration: number;
+    /** Re-checked right before the removal: false once another agent of the workspace is active again. */
+    stillIdle: () => boolean;
+  }): Promise<void>;
 };
 
 export type AgentManagerDependencies = {
@@ -1070,9 +1076,12 @@ export class AgentManager {
     const control = this.dependencies.dependencyBootstrap;
     if (!control) return;
     try {
-      if (this.repository.listActiveAgents(record.ownerId, record.workspaceId).length !== 0) return;
+      const stillIdle = () => this.repository.listActiveAgents(record.ownerId, record.workspaceId).length === 0;
+      if (!stillIdle()) return;
+      // An agent can start while the release awaits, so the release asks again right before it removes.
       void control.release({
-        ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration
+        ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
+        stillIdle: () => { try { return stillIdle(); } catch { return false; } }
       }).catch(() => undefined);
     } catch {
       // A failed lookup keeps the sandbox; workspace close or expiry removes it.
