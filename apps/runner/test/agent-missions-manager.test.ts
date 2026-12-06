@@ -4,7 +4,7 @@ import {
   type RunnerResponse
 } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MISSION_DEADLINE_TERMINAL_REASON, type AgentToolExecutor } from '../src/agent-manager.js';
+import { MISSION_DEADLINE_TERMINAL_REASON, type AdmittedProjectRecipe, type AgentMissionToolRequest, type AgentToolExecutor } from '../src/agent-manager.js';
 import { AgentOutputRecordSchema } from '../src/agent-protocol.js';
 import type { MissionGitPort, MissionRecipeRunner } from '../src/agent-mission-verifier.js';
 import { STUCK_LOOP_STEER_MESSAGE } from '../src/agent-stuck-loop.js';
@@ -74,6 +74,7 @@ type HarnessDependencies = NonNullable<Parameters<typeof createAgentHarness>[0]>
 function setup(options: {
   config?: Partial<RunnerAgentsConfig>; limits?: Record<string, unknown>; now?: () => number;
   toolExecutor?: Parameters<typeof createAgentHarness>[0]['toolExecutor']; dependencies?: HarnessDependencies;
+  networkProfile?: Parameters<typeof createAgentHarness>[0]['networkProfile'];
 } = {}) {
   const config = RunnerAgentsConfigSchema.parse({
     ...TEST_AGENTS_CONFIG, autonomyEnabled: true, ...options.config,
@@ -84,7 +85,8 @@ function setup(options: {
   const harness = createAgentHarness({
     config, dependencies: { missionGit: git.git, missionRecipes: recipes.recipes, ...options.dependencies },
     ...(options.now ? { now: options.now } : {}),
-    ...(options.toolExecutor ? { toolExecutor: options.toolExecutor } : {})
+    ...(options.toolExecutor ? { toolExecutor: options.toolExecutor } : {}),
+    ...(options.networkProfile ? { networkProfile: options.networkProfile } : {})
   });
   harness.gateway.defaultSettlement = { costMicros: 100 };
   harnesses.push(harness);
@@ -574,12 +576,13 @@ const brokerDouble: AgentToolExecutor = async (request) => request.runInRunner
 
 const MISSION_OPERATIONS = ['files_read', 'files_write', 'mission_spawn', 'mission_status'] as const;
 
-function orchestratorSetup(limits?: Record<string, unknown>) {
+function orchestratorSetup(limits?: Record<string, unknown>, extra: Pick<Parameters<typeof setup>[0], 'dependencies' | 'networkProfile'> = {}) {
   const preset = presetDependencies();
   const profile = TEST_AGENTS_CONFIG.profiles[0]!;
   const context = setup({
     config: { profiles: [{ ...profile, maxProxyOperations: [...MISSION_OPERATIONS] }] },
-    toolExecutor: brokerDouble, dependencies: preset.dependencies, ...(limits ? { limits } : {})
+    toolExecutor: brokerDouble, dependencies: { ...preset.dependencies, ...extra.dependencies }, ...(limits ? { limits } : {}),
+    ...(extra.networkProfile ? { networkProfile: extra.networkProfile } : {})
   });
   return { ...context, admit: preset.admit };
 }
@@ -623,6 +626,21 @@ async function spawnThrough(harness: AgentHarness, parent: string, toolCallId: s
 
 function refusalCode(answer: ToolAnswer): string | undefined {
   return answer.body?.error?.code;
+}
+
+/** A brokered mission request as the coding broker hands it to the runner once the gate allowed it. */
+function missionRequest(harness: AgentHarness, agentId: string, operation: 'mission_spawn' | 'mission_status', toolInput: Record<string, unknown>, requestId = 'req-direct'): AgentMissionToolRequest {
+  const agent = harness.repository.findAgent(harness.ownerId, harness.workspace.id, agentId)!;
+  return {
+    ownerId: harness.ownerId, workspaceId: harness.workspace.id, workspaceGeneration: harness.workspace.generation,
+    agentId, agentGeneration: agent.generation, requestId, operation, toolInput
+  };
+}
+
+/** Runs a mission operation in the runner directly, as the broker's `runInRunner` does. */
+async function runMissionOperation(harness: AgentHarness, request: AgentMissionToolRequest): Promise<RunnerResponse> {
+  const manager = harness.manager as unknown as { runMissionOperation(request: AgentMissionToolRequest): Promise<RunnerResponse> };
+  return await manager.runMissionOperation(request);
 }
 
 describe('brokered mission operations', () => {
@@ -748,6 +766,82 @@ describe('brokered mission operations', () => {
       const answer = await proxyCall(harness, loner, `loner-${operation}`, operation, operation === 'mission_spawn' ? childRequest() : {});
       expect(answer.isError, operation).toBe(true);
       expect(refusalCode(answer), operation).toBe('FORBIDDEN');
+    }
+  });
+
+  it('passes the parent run project recipes to a brokered child, and refuses a child of an unreadable parent run', async () => {
+    // The root was admitted with an empty project recipe list; every descendant records what its parent had.
+    let readable = true;
+    const admissions = { calls: (): Array<{ agentId: string; parentRecipes?: AdmittedProjectRecipe[] }> => [] };
+    const { harness, admit } = orchestratorSetup({ workspaceActive: 8, principalActive: 8 }, {
+      dependencies: {
+        admittedRecipesFor: (_owner, _workspace, agentId) => readable
+          ? { recipes: admissions.calls().findLast((call) => call.agentId === agentId)?.parentRecipes ?? [] }
+          : undefined
+      }
+    });
+    admissions.calls = () => admit.mock.calls.map((call) => call[0]);
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    await harness.waitForStatus(root, 'RUNNING');
+    const child = await spawnThrough(harness, root, 'recipes-child', childRequest({ proxyOperations: ['files_read', 'mission_spawn', 'mission_status'] }));
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: child.agentId, parentRecipes: [] }));
+    await harness.waitForStatus(child.agentId, 'RUNNING');
+    const grandchild = await spawnThrough(harness, child.agentId, 'recipes-grandchild', childRequest());
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: grandchild.agentId, parentRecipes: [] }));
+
+    readable = false;
+    const refused = await proxyCall(harness, root, 'recipes-unreadable', 'mission_spawn', childRequest());
+    expect(refused.isError).toBe(true);
+    expect(refusalCode(refused)).toBe('CONFLICT');
+    expect((await result(harness, root)).mission).toMatchObject({ members: 3 });
+  });
+
+  it('never lets a brokered child install dependencies wider than its parent', async () => {
+    const prepare = vi.fn(async () => ({ outcome: 'skipped' as const, reason: 'not requested' }));
+    const { harness } = orchestratorSetup(undefined, {
+      networkProfile: 'dependency-access',
+      dependencies: { dependencyBootstrap: { prepare, release: vi.fn(async () => undefined) } }
+    });
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS], dependencyBootstrap: 'none' }));
+    await harness.waitForStatus(root, 'RUNNING');
+    // The agent cannot ask for an install: the field is not part of a brokered spawn.
+    const asked = await proxyCall(harness, root, 'bootstrap-asked', 'mission_spawn', childRequest({ dependencyBootstrap: 'lockfile' }));
+    expect(asked.isError).toBe(true);
+    const child = await spawnThrough(harness, root, 'bootstrap-child', childRequest());
+    await harness.waitForStatus(child.agentId, 'RUNNING');
+    expect(prepare.mock.calls.map((call) => (call as unknown as [{ mode: string }])[0].mode)).toEqual(['none', 'none']);
+  });
+
+  it('spawns exactly one child for a re-sent request id', async () => {
+    const { harness } = orchestratorSetup();
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    await harness.waitForStatus(root, 'RUNNING');
+    const first = await spawnThrough(harness, root, 'same-request', childRequest());
+    // The runtime re-sends the same tool call: the effect ledger refuses to issue it again.
+    const again = await proxyCall(harness, root, 'same-request', 'mission_spawn', childRequest());
+    expect(again.isError).toBe(true);
+    expect(refusalCode(again)).toBe('EFFECT_RECEIPT_UNAVAILABLE');
+    // A broker that dispatches the same request id twice still gets the one child back.
+    const direct = missionRequest(harness, root, 'mission_spawn', childRequest(), 'req-same-request');
+    const replayed = await runMissionOperation(harness, direct);
+    expect(MissionSpawnToolResultSchema.parse(replayed.data)).toMatchObject({ agentId: first.agentId, replayed: true });
+    expect((await result(harness, root)).mission).toMatchObject({ members: 2 });
+  });
+
+  it('refuses mission status for another owner, another workspace or a stale caller generation', async () => {
+    const { harness } = orchestratorSetup();
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    await harness.waitForStatus(root, 'RUNNING');
+    const fresh = missionRequest(harness, root, 'mission_status', {});
+    expect((await runMissionOperation(harness, fresh)).ok).toBe(true);
+    for (const [name, request] of [
+      ['owner', { ...fresh, ownerId: 'someone-else' }],
+      ['workspace', { ...fresh, workspaceId: `ws_${'x'.repeat(24)}` }],
+      ['generation', { ...fresh, agentGeneration: fresh.agentGeneration + 1 }]
+    ] as const) {
+      const refused = await runMissionOperation(harness, request);
+      expect(refused, name).toMatchObject({ ok: false, error: { code: 'EXPIRED' } });
+      expect(refused.data, name).toBeUndefined();
     }
   });
 

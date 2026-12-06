@@ -2698,9 +2698,18 @@ It does not change what an agent may touch:
   reaches the executor or carries a credential. The runner forces the parent
   (the caller), the profile, the runtime and the idempotency key, and the
   strict input refuses every other field, so a child is narrowed, reserved
-  and preset-admitted exactly as an owner spawn of that parent. Brokered
+  and preset-admitted exactly as an owner spawn of that parent. A child also
+  inherits its parent run's admitted project recipes (or a narrower list),
+  so it never runs a recipe without asking that its parent would have had to
+  ask for, and a parent whose preset run cannot be read refuses the spawn. A
+  brokered child never runs its own dependency install: it shares the install
+  of the running agents. Brokered
   spawns stop `AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth` levels below the
-  root. `mission_status` answers only for the caller's own mission, under its
+  root. The gate decides both operations as a `read`, so a policy's action
+  rules and approval roles do not single them out: the owner controls
+  orchestration by withholding `mission_spawn` at spawn (from the profile's
+  `maxProxyOperations` or the spawn's `proxyOperations`), and every child it
+  can make is bounded by the narrowing, pool, preset and depth rules above. `mission_status` answers only for the caller's own mission, under its
   principal and workspace, through a redacted projection without lease,
   profile, logs or terminal reason text; any other agent reads as not found.
   There is no proxy operation for `agent_verify`, `ship` or remediation.

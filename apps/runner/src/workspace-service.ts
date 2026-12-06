@@ -861,6 +861,7 @@ export class WorkspaceService {
             release: async (request) => await this.releaseAgentSandbox(request)
           },
           governedRunFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.governedRun(ownerId, workspaceId, agentId, generation),
+          admittedRecipesFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.admittedRecipes(ownerId, workspaceId, agentId, generation),
           missionGit: this.missionGitPort(),
           missionRecipes: async (target, name, timeoutMs, signal) => await this.runMissionRecipe(target, name, timeoutMs, signal),
           admitPresetSpawn: (request) => {

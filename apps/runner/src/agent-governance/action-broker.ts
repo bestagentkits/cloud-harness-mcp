@@ -143,6 +143,11 @@ export type InteractiveSpawnRequest = {
   /** The digest-pinned recipes a project launch admits, resolved by the runner from the Project defaults. */
   recipes?: ProjectRecipe[] | undefined;
   /**
+   * The recipes a mission child's parent run was admitted with. Present, the run admits at most these:
+   * its own recipes narrowed to them (same name and digest), or exactly these when it names none.
+   */
+  parentRecipes?: Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>> | undefined;
+  /**
    * The ship run whose pull request this run updates. Everything else about the update (branch, commit
    * to move from, verify command, base branch, pull request) comes from the runner's lease of that run.
    */
@@ -426,7 +431,10 @@ export class CodingActionBroker implements ActionBroker {
       });
       if (verify.decision === 'DENY') forbid('ACTION_DENIED', `the policy gate refused the verify command (${verify.reasonCode})`);
     }
-    const recipes = request.recipes === undefined ? undefined : this.admitProjectRecipes(request.ownerId, repository, request.recipes, forbid);
+    const own = request.recipes === undefined ? undefined : this.admitProjectRecipes(request.ownerId, repository, request.recipes, forbid);
+    const inherited = request.parentRecipes;
+    const recipes = inherited === undefined ? own
+      : (own ?? inherited).filter((recipe) => inherited.some((parent) => parent.name === recipe.name && parent.manifestDigest === recipe.manifestDigest));
     const workflowId = `wfl_${createHash('sha256').update(`${request.ownerId}\0${request.agentId}\0${request.agentGeneration}`).digest('hex').slice(0, 32)}`;
     const pinned = { globalRevisionId: decision.policy.globalRevisionId, projectRevisionId: decision.policy.projectRevisionId };
     // A remediation run starts on the leased branch and pull request; its base is recorded (and checked
@@ -570,6 +578,15 @@ export class CodingActionBroker implements ActionBroker {
     const row = this.database.prepare(`SELECT * FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
       .get(principalId, workspaceId, agentId, generation) as InteractiveRow | undefined;
     return row ? this.interactiveBindingOf(row) : undefined;
+  }
+
+  /**
+   * The project recipes an agent generation's interactive run was admitted with (`recipes` undefined for a
+   * run without a project recipe restriction); undefined when it has no readable interactive run.
+   */
+  admittedRecipes(principalId: string, workspaceId: string, agentId: string, generation: number): { recipes: Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>> | undefined } | undefined {
+    const binding = this.bindingForAgent(principalId, workspaceId, agentId, generation);
+    return binding ? { recipes: binding.recipes } : undefined;
   }
 
   /**

@@ -813,7 +813,13 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   tool call, then admits the child exactly as an owner `agent_spawn` with that
   `parentAgentId`: narrowed to the caller (`FORBIDDEN`), reserved from the
   mission pool (`LIMIT_EXCEEDED`) and admitted under the inherited or a
-  narrower preset. A brokered spawn may sit at most
+  narrower preset. The child inherits the project recipes its parent run was
+  admitted with (its own list narrowed to them), and a parent whose preset run
+  cannot be read refuses the spawn (`CONFLICT`); a brokered child runs with
+  `dependencyBootstrap: "none"`, sharing the running agents' install. Because
+  the gate decides both operations as a `read`, an owner restricts
+  orchestration by leaving `mission_spawn` out of the agent's spawn, not with
+  a policy action rule. A brokered spawn may sit at most
   `AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth` levels below the root
   (`LIMIT_EXCEEDED`); an owner `agent_spawn` stays bounded only by the member
   limit. `mission_status` returns the caller's mission summary and a redacted

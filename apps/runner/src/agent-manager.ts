@@ -186,6 +186,9 @@ export type AgentToolExecutor = (input: {
   runInRunner?: ((request: AgentMissionToolRequest) => Promise<RunnerResponse>) | undefined;
 }) => Promise<RunnerResponse>;
 
+/** A project recipe as a preset run records it at admission: its name and the manifest digest it is pinned to. */
+export type AdmittedProjectRecipe = Pick<ProjectRecipe, 'name' | 'manifestDigest'>;
+
 /** The fields of a brokered tool request a mission operation reads. */
 export type AgentMissionToolRequest = {
   ownerId: string;
@@ -320,9 +323,20 @@ export type AgentManagerDependencies = {
     ship?: CodingShipAction;
     /** The digest-pinned project recipes a project launch admits; absent when no project recipe applies. */
     recipes?: ProjectRecipe[];
+    /**
+     * The recipes a mission child's parent run was admitted with. Present, the child runs at most these
+     * (its own project recipes narrowed to them, or exactly these), so it never runs a recipe its parent
+     * would have had to ask for.
+     */
+    parentRecipes?: AdmittedProjectRecipe[];
     /** The ship run whose pull request this run updates; only with a preset that ships, never with `ship`. */
     remediate?: CodingRemediateAction;
   }) => void) | undefined;
+  /**
+   * The project recipes the preset run of an agent generation was admitted with: `{ recipes: undefined }`
+   * for a run admitted without a project recipe restriction, undefined when the agent has no preset run.
+   */
+  admittedRecipesFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => { recipes: AdmittedProjectRecipe[] | undefined } | undefined) | undefined;
   /** The policy-governed run a preset agent generation was admitted under, for its status. */
   governedRunFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => AgentGovernedRun | undefined) | undefined;
   /**
@@ -843,7 +857,8 @@ export class AgentManager {
         if (preset !== undefined && admitPreset) {
           admitPreset({
             ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset,
-            ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}), ...(projectRecipes ? { recipes: projectRecipes } : {})
+            ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}), ...(projectRecipes ? { recipes: projectRecipes } : {}),
+            ...(missionPlan?.kind === 'member' && missionPlan.parentRecipes !== undefined ? { parentRecipes: missionPlan.parentRecipes } : {})
           });
         }
         crossings = this.spendLedger.admit({
@@ -915,7 +930,10 @@ export class AgentManager {
     ship: CodingShipAction | undefined,
     continueFrom: string | undefined
   ): { kind: 'root'; mission: AgentMissionSpawn }
-    | { kind: 'member'; rootAgentId: string; isolation: AgentIsolation; deadlineAt: number; preset: CapabilityPreset | undefined }
+    | {
+      kind: 'member'; rootAgentId: string; isolation: AgentIsolation; deadlineAt: number; preset: CapabilityPreset | undefined;
+      parentRecipes: AdmittedProjectRecipe[] | undefined;
+    }
     | undefined {
     const mission = input.mission as AgentMissionSpawn | undefined;
     const isolation = input.isolation as AgentIsolation | undefined;
@@ -974,10 +992,22 @@ export class AgentManager {
     if (isolation === 'worktree' && !this.dependencies.missionGit) {
       throw new HarnessError('NOT_SUPPORTED', 'mission worktrees are not available on this instance', 400, false);
     }
+    // A parent admitted with a project recipe restriction passes it on, so a child never runs a recipe
+    // without asking that its parent would have had to ask for. A preset parent whose admission cannot be
+    // read refuses the child rather than spawning it unrestricted.
+    let parentRecipes: AdmittedProjectRecipe[] | undefined;
+    if (parentPreset !== undefined) {
+      const admitted = this.dependencies.admittedRecipesFor?.(ownerId, workspaceId, parent.id, parent.generation);
+      if (this.dependencies.admittedRecipesFor && admitted === undefined) {
+        throw new HarnessError('CONFLICT', 'the parent agent preset run could not be read', 409, false);
+      }
+      parentRecipes = admitted?.recipes;
+    }
     return {
       kind: 'member', rootAgentId: root.rootAgentId, isolation: isolation ?? 'shared', deadlineAt: root.deadlineAt,
       // Without its own preset the child inherits its parent's, so its edits still pass the policy gate.
-      preset: preset ?? parentPreset
+      preset: preset ?? parentPreset,
+      parentRecipes
     };
   }
 
@@ -1744,6 +1774,9 @@ export class AgentManager {
       maxOutputTokens: input.maxOutputTokens,
       maxCostMicros: input.maxCostMicros,
       ...(caller.runtime === 'pi-coding' ? {} : { runtime: caller.runtime }),
+      // A brokered child never installs dependencies itself: it shares the install of the running workspace
+      // agents, and its parent may have been spawned not to install at all.
+      dependencyBootstrap: 'none',
       ...(input.isolation ? { isolation: input.isolation } : {}),
       ...(input.preset ? { preset: input.preset } : {})
     }) as Record<string, unknown>;
