@@ -279,7 +279,8 @@ function setup(options: SetupOptions = {}) {
   /** Makes the run due again, as the poll delay would. */
   const due = (id: string) => database.prepare('UPDATE interactive_coding_runs SET next_attempt_at = 0 WHERE id = ?').run(id);
   const merges = () => calls.filter((call) => call.operation === 'github_action' && call.input.action === 'pr_merge');
-  return { database, broker, policies, calls, run, ticks, ship, due, merges };
+  const lease = (id: string) => database.prepare('SELECT holder_run_id, closed FROM interactive_branch_leases WHERE root_run_id = ?').get(id) as Record<string, unknown> | undefined;
+  return { database, broker, policies, calls, run, ticks, ship, due, merges, lease };
 }
 
 function readyFactsFor(branch: string): MergeFacts {
@@ -303,6 +304,8 @@ describe('interactive full-autonomy runs', () => {
     const receipts = runnerReceipts(context, binding.workflowId);
     expect(receipts.at(-1)).toEqual(['merge', 'APPLIED', null]);
     expect(context.broker.governedRun(OWNER, WORKSPACE, AGENT, 1)).toMatchObject({ preset: 'full-autonomy', state: 'COMPLETED', phase: 'DONE', mergeCommitSha: MERGE_SHA });
+    // The merged pull request's branch lease closes, so no remediation run can push to it.
+    expect(context.lease(binding.workflowId)).toEqual({ holder_run_id: null, closed: 1 });
   });
 
   it('tells the reviewer in the pull request body whether the run may merge it itself', async () => {
@@ -323,6 +326,8 @@ describe('interactive full-autonomy runs', () => {
     expect(context.merges()).toHaveLength(0);
     const decision = context.broker.actions.receipts(OWNER, binding.workflowId).receipts.find((receipt) => receipt.step === 'merge');
     expect(decision).toMatchObject({ decision: 'DENY' });
+    // The pull request stays open, so its lease is released for a remediation run but not closed.
+    expect(context.lease(binding.workflowId)).toEqual({ holder_run_id: null, closed: 0 });
   });
 
   it('never merges once the owner withdraws the opt-in after the run started', async () => {
@@ -422,6 +427,8 @@ describe('interactive full-autonomy runs', () => {
     expect(context.merges()).toHaveLength(1);
     expect(runnerReceipts(context, binding.workflowId).at(-1)).toEqual(['merge', 'APPLIED', 'MERGE_QUEUED']);
     expect(context.broker.governedRun(OWNER, WORKSPACE, AGENT, 1)).toMatchObject({ state: 'COMPLETED', phase: 'DONE', errorCode: 'MERGE_QUEUED', mergeCommitSha: null });
+    // An update push would drop the queued pull request from the merge queue: its lease closes.
+    expect(context.lease(binding.workflowId)).toEqual({ holder_run_id: null, closed: 1 });
   });
 
   it('retries a merge whose answer was lost without merging twice, recognising its own merge', async () => {

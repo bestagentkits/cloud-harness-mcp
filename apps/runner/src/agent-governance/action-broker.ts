@@ -5,6 +5,7 @@ import {
   AgentGovernedRunSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   CODING_PROXY_OPERATIONS,
+  CodingRemediateActionSchema,
   CodingRuleActionSchema,
   CodingShipActionSchema,
   CapabilityPresetSchema,
@@ -22,6 +23,7 @@ import {
   type CodingActionState,
   type CodingActionStep,
   type CodingErrorCode,
+  type CodingRemediateAction,
   type CodingShipAction,
   type GateContext,
   type GateDecision,
@@ -126,6 +128,35 @@ export type InteractiveSpawnRequest = {
   preset: CapabilityPreset;
   /** The caller's explicit publish settings; the runner then verifies, commits, pushes and opens the pull request. */
   ship?: CodingShipAction | undefined;
+  /**
+   * The ship run whose pull request this run updates. Everything else about the update (branch, commit
+   * to move from, verify command, base branch, pull request) comes from the runner's lease of that run.
+   */
+  remediate?: CodingRemediateAction | undefined;
+};
+
+/** The runner's record of the `agent/` branch a ship run created and opened its pull request from. */
+export type BranchLease = {
+  rootRunId: string;
+  branch: string;
+  /** The commit the runner last pushed to the branch: the only value an update push may move it from. */
+  headSha: string;
+  prNumber: number;
+  prUrl: string;
+  attempts: number;
+};
+
+type LeaseRow = {
+  root_run_id: string; owner_id: string; workspace_id: string; repository: string; project_id: string | null; branch: string;
+  head_sha: string; pr_number: number; pr_url: string; ship_json: string; attempts: number; holder_run_id: string | null; closed: number;
+};
+
+/** Remediation runs as the broker sees them; absent, every remediation spawn is refused. */
+export type CodingRemediationSettings = {
+  /** `AGENT_REMEDIATION_ENABLED`, read on every admission and update push; also the kill switch. */
+  enabled(): boolean;
+  /** `AGENT_REMEDIATION_MAX_ATTEMPTS`: remediation runs one ship run's pull request may admit. */
+  maxAttempts(): number;
 };
 
 export type CodingActionBrokerOptions = {
@@ -145,6 +176,8 @@ export type CodingActionBrokerOptions = {
   recipes?: CodingRecipes | undefined;
   /** Preset admission for interactive spawns; without it every spawn that names a preset is refused. */
   presets?: CodingPresetPolicies | undefined;
+  /** Remediation runs (`agent_spawn.remediate`); without it every remediation spawn is refused. */
+  remediation?: CodingRemediationSettings | undefined;
   traces?: AgentActionTraceSink | undefined;
   now?: () => number;
 };
@@ -257,6 +290,7 @@ export class CodingActionBroker implements ActionBroker {
   private readonly policies: Pick<AgentPolicyService, 'decide' | 'evaluate'>;
   readonly workspaces: CodingWorkspaceFacts;
   private readonly presets: CodingPresetPolicies | undefined;
+  private readonly remediation: CodingRemediationSettings | undefined;
   private readonly traces: AgentActionTraceSink | undefined;
   private readonly recipes: CodingRecipes | undefined;
   private readonly now: () => number;
@@ -267,6 +301,7 @@ export class CodingActionBroker implements ActionBroker {
     this.policies = options.policies;
     this.workspaces = options.workspaces;
     this.presets = options.presets;
+    this.remediation = options.remediation;
     this.traces = options.traces;
     this.recipes = options.recipes;
     this.now = options.now ?? Date.now;
@@ -275,6 +310,11 @@ export class CodingActionBroker implements ActionBroker {
 
   get isEnabled(): boolean {
     return this.enabled();
+  }
+
+  /** Whether remediation runs may be admitted and may push: coding and AGENT_REMEDIATION_ENABLED both on. */
+  get remediationEnabled(): boolean {
+    return this.enabled() && this.remediation?.enabled() === true;
   }
 
   /** The ActionBroker port: one decision with no receipt, for callers that hold their own context. */
@@ -336,8 +376,11 @@ export class CodingActionBroker implements ActionBroker {
       throw new HarnessError('FORBIDDEN', `${code}: ${message}`, 403, false);
     };
     const preset = CapabilityPresetSchema.parse(request.preset);
-    const ship = request.ship === undefined ? null : CodingShipActionSchema.parse(request.ship);
-    if (ship !== null && !presetWithin('ship-pr', preset)) forbid('ACTION_DENIED', `preset ${preset} does not publish; ship needs ship-pr or full-autonomy`);
+    const requestedShip = request.ship === undefined ? null : CodingShipActionSchema.parse(request.ship);
+    const remediate = request.remediate === undefined ? null : CodingRemediateActionSchema.parse(request.remediate);
+    if (requestedShip !== null && remediate !== null) forbid('CODING_RULE_INVALID', 'ship and remediate are mutually exclusive');
+    if (requestedShip !== null && !presetWithin('ship-pr', preset)) forbid('ACTION_DENIED', `preset ${preset} does not publish; ship needs ship-pr or full-autonomy`);
+    if (remediate !== null && !presetWithin('ship-pr', preset)) forbid('ACTION_DENIED', `preset ${preset} does not publish; remediate needs ship-pr or full-autonomy`);
     if (!this.enabled()) forbid('CODING_DISABLED', 'policy-governed agents are disabled on this instance');
     const presets = this.presets;
     if (!presets || !presets.isEnabled) return forbid('CODING_DISABLED', 'capability presets need agent policies, which are disabled on this instance');
@@ -356,6 +399,8 @@ export class CodingActionBroker implements ActionBroker {
       usage: { concurrentRuns }, preset
     });
     if (decision.decision !== 'ALLOW') forbid('ACTION_DENIED', `the policy gate refused the run (${decision.reasonCode})`);
+    const lease = remediate === null ? null : this.remediableLease(request, remediate.runId, projectId, repository, preset, concurrentRuns, forbid);
+    const ship = lease?.ship ?? requestedShip;
     if (ship !== null) {
       // A verify command the gate would refuse could never let the run publish: refuse it before the agent works.
       const argv = plainArgv(ship.verifyCommand);
@@ -367,17 +412,119 @@ export class CodingActionBroker implements ActionBroker {
     }
     const workflowId = `wfl_${createHash('sha256').update(`${request.ownerId}\0${request.agentId}\0${request.agentGeneration}`).digest('hex').slice(0, 32)}`;
     const pinned = { globalRevisionId: decision.policy.globalRevisionId, projectRevisionId: decision.policy.projectRevisionId };
+    // A remediation run starts on the leased branch and pull request; its base is recorded (and checked
+    // against the lease) by the driver before anything is committed.
     this.database.prepare(`INSERT INTO interactive_coding_runs
       (id, owner_id, workspace_id, workspace_generation, agent_id, agent_generation, project_id, repository, preset, rule_snapshot_json,
-       state, coding_phase, coding_started_at, policy_revision_json, next_attempt_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 'AGENT', ?, ?, ?, ?, ?)`).run(
+       state, coding_phase, coding_started_at, policy_revision_json, next_attempt_at, created_at, updated_at,
+       branch, pr_number, pr_url, remediates_run_id, remediation_attempt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 'AGENT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       workflowId, request.ownerId, request.workspaceId, request.workspaceGeneration, request.agentId, request.agentGeneration,
       projectId, repository, preset, JSON.stringify({ name: 'interactive agent', match: { repository }, ...(ship ? { action: { coding: ship } } : {}) }),
-      now, JSON.stringify(pinned), now, now, now
+      now, JSON.stringify(pinned), now, now, now,
+      lease?.row.branch ?? null, lease?.row.pr_number ?? null, lease?.row.pr_url ?? null, lease?.row.root_run_id ?? null,
+      lease ? lease.row.attempts + 1 : null
     );
+    if (lease) {
+      // The attempt is counted when the run is admitted, in the same transaction, so neither a restart
+      // nor a replayed spawn can hand out an attempt twice; the run holds the branch until it ends.
+      const taken = this.database.prepare(`UPDATE interactive_branch_leases SET attempts = attempts + 1, holder_run_id = ?, updated_at = ?
+        WHERE root_run_id = ? AND owner_id = ? AND attempts = ?`).run(workflowId, now, lease.row.root_run_id, request.ownerId, lease.row.attempts);
+      if (Number(taken.changes) !== 1) forbid('REMEDIATION_BUSY', 'another remediation run took the branch first');
+    }
     const binding = this.binding(request.ownerId, workflowId);
     if (!binding) throw new Error('the admitted interactive run could not be read back');
     return binding;
+  }
+
+  /**
+   * The lease a remediation spawn may take, or a refusal. Lineage is proven only from the runner's own
+   * record: a lease exists only for a branch a ship run created and opened its pull request from, and it
+   * is looked up by that run's id (or a remediation run of it), never by a branch name, a pull request
+   * head or anything else the caller, the agent or a review comment could choose. The lease must belong
+   * to this workspace, repository and project, its pull request must not be merged, no other run may
+   * hold it, the attempt bound must not be reached, and the pure gate must allow the update push under
+   * the requested preset now, so a policy or preset without `update_branch` refuses before the agent works.
+   */
+  private remediableLease(
+    request: InteractiveSpawnRequest, runId: string, projectId: string | null, repository: string, preset: CapabilityPreset, concurrentRuns: number,
+    forbid: (code: string, message: string) => never
+  ): { row: LeaseRow; ship: CodingShipAction } {
+    const settings = this.remediation;
+    if (!settings || !this.remediationEnabled) forbid('REMEDIATION_DISABLED', 'pull request remediation is disabled on this instance');
+    const named = this.database.prepare('SELECT remediates_run_id FROM interactive_coding_runs WHERE owner_id = ? AND id = ?')
+      .get(request.ownerId, runId) as { remediates_run_id: string | null } | undefined;
+    const rootRunId = named?.remediates_run_id ?? runId;
+    const row = this.database.prepare('SELECT * FROM interactive_branch_leases WHERE owner_id = ? AND root_run_id = ?')
+      .get(request.ownerId, rootRunId) as LeaseRow | undefined;
+    if (!row || row.workspace_id !== request.workspaceId || row.repository !== repository || row.project_id !== projectId) {
+      return forbid('LEASE_NOT_OWNED', 'the run did not create and open a pull request from a branch of this workspace');
+    }
+    if (row.closed !== 0) forbid('LEASE_STALE', 'the pull request of this run was merged, closed or queued to merge');
+    if (row.holder_run_id !== null) {
+      const holder = this.database.prepare("SELECT 1 AS active FROM interactive_coding_runs WHERE owner_id = ? AND id = ? AND state IN ('RUNNING', 'WAITING_FOR_HUMAN')")
+        .get(request.ownerId, row.holder_run_id);
+      if (holder) forbid('REMEDIATION_BUSY', 'another run of this pull request is still running');
+    }
+    if (row.attempts >= settings!.maxAttempts()) forbid('REMEDIATION_LIMIT', `the pull request already used its ${settings!.maxAttempts()} remediation attempts`);
+    const ship = CodingShipActionSchema.safeParse(JSON.parse(row.ship_json));
+    if (!ship.success) return forbid('CODING_RULE_INVALID', 'the recorded publish settings of the run are invalid');
+    const update = this.policies.evaluate(request.ownerId, projectId, AgentActionDescriptorSchema.parse({
+      version: 1, actionClass: 'update_branch', repository, branch: row.branch
+    }), { usage: { concurrentRuns }, preset });
+    if (update.decision !== 'ALLOW') forbid('ACTION_DENIED', `the policy gate refused the update push (${update.reasonCode})`);
+    return { row, ship: ship.data };
+  }
+
+  /**
+   * Records the branch a ship run (not a remediation run) created and opened its pull request from, with
+   * the commit the runner pushed there. Only a running run whose recorded branch and commit are its own
+   * gets a lease; a replay keeps the first record. `holds`: the run goes on (the merge step) and keeps
+   * the branch until it ends.
+   */
+  openBranchLease(principalId: string, runId: string, prNumber: number, prUrl: string, holds: boolean): void {
+    const run = this.database.prepare(`SELECT owner_id, workspace_id, repository, project_id, rule_snapshot_json, branch, commit_sha, remediates_run_id
+      FROM interactive_coding_runs WHERE owner_id = ? AND id = ? AND state = 'RUNNING'`).get(principalId, runId) as {
+        owner_id: string; workspace_id: string; repository: string; project_id: string | null; rule_snapshot_json: string;
+        branch: string | null; commit_sha: string | null; remediates_run_id: string | null;
+      } | undefined;
+    if (!run || run.remediates_run_id !== null || !run.branch || !run.commit_sha) return;
+    const ship = (JSON.parse(run.rule_snapshot_json) as { action?: { coding?: unknown } }).action?.coding;
+    if (!CodingShipActionSchema.safeParse(ship).success) return;
+    const now = this.now();
+    this.database.prepare(`INSERT INTO interactive_branch_leases
+      (root_run_id, owner_id, workspace_id, repository, project_id, branch, head_sha, pr_number, pr_url, ship_json, attempts, holder_run_id, closed, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?) ON CONFLICT DO NOTHING`).run(
+      runId, run.owner_id, run.workspace_id, run.repository, run.project_id, run.branch, run.commit_sha, prNumber, prUrl.slice(0, 2_048),
+      JSON.stringify(ship), holds ? runId : null, now, now
+    );
+  }
+
+  /** The lease a run holds now, if any: only the holder of a lease may move its branch. */
+  heldLease(principalId: string, runId: string): BranchLease | undefined {
+    const row = this.database.prepare('SELECT * FROM interactive_branch_leases WHERE owner_id = ? AND holder_run_id = ? AND closed = 0')
+      .get(principalId, runId) as LeaseRow | undefined;
+    return row ? { rootRunId: row.root_run_id, branch: row.branch, headSha: row.head_sha, prNumber: row.pr_number, prUrl: row.pr_url, attempts: row.attempts } : undefined;
+  }
+
+  /**
+   * Moves the lease to the commit its holder pushed, compare-and-swap from the commit it moved from; a
+   * replay that already advanced it is a no-op. False when the run no longer holds the lease or the lease
+   * names another commit.
+   */
+  advanceLease(principalId: string, runId: string, from: string, to: string): boolean {
+    const result = this.database.prepare(`UPDATE interactive_branch_leases SET head_sha = ?, updated_at = ?
+      WHERE owner_id = ? AND holder_run_id = ? AND (head_sha = ? OR head_sha = ?)`).run(to, this.now(), principalId, runId, from, to);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Releases the lease a run held, when the run ends; `close`: its pull request merged, was closed, or
+   * entered the merge queue, so the lease closes and no remediation may push to the branch again.
+   */
+  releaseLease(runId: string, close: boolean): void {
+    this.database.prepare(`UPDATE interactive_branch_leases SET holder_run_id = NULL, closed = CASE WHEN ? THEN 1 ELSE closed END, updated_at = ?
+      WHERE holder_run_id = ?`).run(close ? 1 : 0, this.now(), runId);
   }
 
   /** The interactive run an agent generation was admitted under, if any. */
@@ -398,18 +545,26 @@ export class CodingActionBroker implements ActionBroker {
 
   /** The status of the interactive run an agent generation was admitted under, if any. */
   governedRun(principalId: string, workspaceId: string, agentId: string, generation: number): AgentGovernedRun | undefined {
-    const row = this.database.prepare(`SELECT id, preset, state, coding_phase, rule_snapshot_json, branch, commit_sha, pr_number, pr_url, merge_commit_sha, error_code
+    const row = this.database.prepare(`SELECT id, preset, state, coding_phase, rule_snapshot_json, branch, commit_sha, pr_number, pr_url, merge_commit_sha, error_code,
+      remediates_run_id, remediation_attempt
       FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
       .get(principalId, workspaceId, agentId, generation) as {
         id: string; preset: string; state: string; coding_phase: string; rule_snapshot_json: string; branch: string | null;
         commit_sha: string | null; pr_number: number | null; pr_url: string | null; merge_commit_sha: string | null; error_code: string | null;
+        remediates_run_id: string | null; remediation_attempt: number | null;
       } | undefined;
     if (!row) return undefined;
     const snapshot = JSON.parse(row.rule_snapshot_json) as { action?: { coding?: unknown } };
     const parsed = AgentGovernedRunSchema.safeParse({
       runId: row.id, preset: row.preset, state: row.state, phase: row.coding_phase, ships: snapshot.action?.coding !== undefined,
       branch: row.branch, commitSha: row.commit_sha, prNumber: row.pr_number, prUrl: row.pr_url, mergeCommitSha: row.merge_commit_sha,
-      errorCode: row.error_code
+      errorCode: row.error_code,
+      ...(row.remediates_run_id !== null && row.remediation_attempt !== null ? {
+        remediation: {
+          runId: row.remediates_run_id, attempt: row.remediation_attempt,
+          maxAttempts: Math.max(row.remediation_attempt, this.remediation?.maxAttempts() ?? row.remediation_attempt)
+        }
+      } : {})
     });
     return parsed.success ? parsed.data : undefined;
   }

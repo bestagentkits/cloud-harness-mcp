@@ -55,6 +55,13 @@ describe('deployment capability profiles', () => {
     }
   });
 
+  it('never defaults pull request remediation on: the operator opts in to update pushes explicitly', () => {
+    expect(DEPLOYMENT_PROFILE_FLAG_NAMES).not.toContain('AGENT_REMEDIATION_ENABLED');
+    for (const profile of ['minimal', 'standard', 'autonomous'] as const) {
+      expect(deploymentProfileDefaults(profile)).not.toHaveProperty('AGENT_REMEDIATION_ENABLED');
+    }
+  });
+
   it('lets an explicit value win over the profile, including false and empty values', () => {
     const resolved = resolveDeploymentProfile({
       CLOUD_HARNESS_PROFILE: 'autonomous',

@@ -60,7 +60,7 @@ export const CodingActionOriginSchema = z.enum(['agent', 'runner']);
 export const CodingActionStepSchema = z.enum([
   'files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'exec_run', 'git_status', 'git_diff',
   'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr',
-  'files_write_batch', 'git_log', 'github_read', 'merge'
+  'files_write_batch', 'git_log', 'github_read', 'merge', 'update_push'
 ]);
 
 /** Phases of the runner-owned part of a coding workflow, after the agent has finished editing. */
@@ -70,7 +70,8 @@ export const CODING_ERROR_CODES = [
   'CODING_DISABLED', 'ACTION_DENIED', 'ACTION_REQUIRES_APPROVAL', 'EFFECT_UNKNOWN', 'COMMAND_UNSUPPORTED',
   'REPOSITORY_AMBIGUOUS', 'CODING_RULE_INVALID', 'CODING_VERIFY_FAILED', 'CODING_NO_CHANGES', 'CODING_AGENT_FAILED',
   'CODING_PUBLISH_FAILED', 'CODING_INSTALL_FAILED', 'LOCKFILE_REJECTED', 'HEAD_MOVED', 'PATHS_UNVERIFIABLE', 'COMMIT_UNVERIFIED',
-  'APPROVALS_DISABLED', 'APPROVAL_DENIED', 'APPROVAL_EXPIRED'
+  'APPROVALS_DISABLED', 'APPROVAL_DENIED', 'APPROVAL_EXPIRED',
+  'REMEDIATION_DISABLED', 'REMEDIATION_LIMIT', 'REMEDIATION_BUSY', 'LEASE_NOT_OWNED', 'LEASE_STALE'
 ] as const;
 export const CodingErrorCodeSchema = z.enum(CODING_ERROR_CODES);
 
@@ -156,6 +157,15 @@ export const CodingRuleActionSchema = z.object({
  */
 export const CodingShipActionSchema = CodingRuleActionSchema.omit({ projectId: true });
 
+/**
+ * What an interactive remediation run names: only the `ship-pr` or `full-autonomy` run whose pull request
+ * it updates. The branch, the commit it must move from, the verify command, the base branch and the pull
+ * request all come from the runner's branch lease for that run, never from the caller.
+ */
+export const CodingRemediateActionSchema = z.object({
+  runId: z.string().regex(/^wfl_[a-f0-9]{32}$/u)
+}).strict();
+
 export const CodingWorkflowSummarySchema = z.object({
   projectId: AgentPolicyProjectIdSchema,
   phase: CodingPhaseSchema,
@@ -173,6 +183,7 @@ export type CodingPhase = z.infer<typeof CodingPhaseSchema>;
 export type CodingErrorCode = z.infer<typeof CodingErrorCodeSchema>;
 export type CodingActionOutcome = z.infer<typeof CodingActionOutcomeSchema>;
 export type CodingShipAction = z.infer<typeof CodingShipActionSchema>;
+export type CodingRemediateAction = z.infer<typeof CodingRemediateActionSchema>;
 export type CodingActionRequest = z.infer<typeof CodingActionRequestSchema>;
 export type CodingActionReceipt = z.infer<typeof CodingActionReceiptSchema>;
 export type CodingRuleAction = z.infer<typeof CodingRuleActionSchema>;
