@@ -162,7 +162,8 @@ describe('durable worker', () => {
     ['429 Token limit exceeded for this minute', 'FAILED', 'model provider rate limited: '],
     ['503 Service Unavailable', 'FAILED', 'model provider unavailable: '],
     ['429 model_input_budget_exhausted: input tokens budget exhausted: requested 50, remaining 10', 'LIMIT_EXCEEDED', ''],
-    ['413 model_bound_exceeded', 'LIMIT_EXCEEDED', '']
+    ['413 model_bound_exceeded', 'LIMIT_EXCEEDED', ''],
+    ['413 Request Entity Too Large', 'FAILED', '']
   ] as const)('classifies a model failure %s as %s', async (errorMessage, state, prefix) => {
     const { terminal } = await run(startRecord(), [fauxAssistantMessage('', { stopReason: 'error', errorMessage })], () => undefined);
     const result = await terminal;

@@ -36,6 +36,19 @@ describe('session policy alignment', () => {
     expect(durable.providerFailureReason(error)).toBe(worker.providerFailureReason(error));
   });
 
+  it.each([
+    ['429 budget_exceeded: model budget exhausted', true],
+    ['429 model_input_budget_exhausted: input tokens budget exhausted', true],
+    ['413 model_bound_exceeded', true],
+    ['413 Request Entity Too Large', false],
+    ['413 Payload Too Large: output token limit exceeded', false],
+    ['429 Token limit exceeded for this minute', false],
+    ['context length exceeded', false]
+  ] as const)('classifies %s as a gateway limit (%s) on both runtimes', (error, expected) => {
+    expect(worker.isGatewayLimitError(error)).toBe(expected);
+    expect(durable.isGatewayLimitError(error)).toBe(expected);
+  });
+
   it.each([[2_000_000, 64_000], [132_000, 32_000], [20_000, 4_000], [10_000, 8_000], [2, 1]])(
     'derives the same compaction policy for a %i-token window with a %i-token output cap',
     (window, output) => {

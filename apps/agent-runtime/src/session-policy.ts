@@ -61,6 +61,15 @@ export const PROVIDER_RATE_LIMITED_REASON = 'model provider rate limited: ';
 export const PROVIDER_TRANSIENT_REASON = 'model provider unavailable: ';
 
 /**
+ * True only for a harness limit: a Model Gateway budget refusal or request bound, matched by the
+ * gateway's own error codes. A provider's own 413, 429 or "limit exceeded" wording is a provider
+ * failure, so status numbers and generic limit wording never count.
+ */
+export function isGatewayLimitError(text: string): boolean {
+  return /\bbudget_exceeded\b|\bmodel[\s_](?:(?:(?:input|output|cost)[\s_])?budget[\s_]exhausted|bound[\s_]exceeded)\b/iu.test(text);
+}
+
+/**
  * Names a provider throttling or transient failure in the terminal reason. The caller checks
  * for a lease budget refusal first; anything else is returned unchanged.
  */

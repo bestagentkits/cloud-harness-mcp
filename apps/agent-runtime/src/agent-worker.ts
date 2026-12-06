@@ -5,7 +5,7 @@ import { OutputLimitError } from './output.js';
 import type { BoundedOutput } from './output.js';
 import { type AgentSessionFactory, type AgentSessionLike, usageFromSession } from './pi-session.js';
 import { ProxyToolBroker, ToolResultLimitError } from './proxy-tools.js';
-import { providerFailureReason } from './session-policy.js';
+import { isGatewayLimitError, providerFailureReason } from './session-policy.js';
 import {
   type InputRecord,
   type MessageRecord,
@@ -20,18 +20,14 @@ const ZERO_USAGE: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, to
 function safeTokenCount(value: number): number {
   return Number.isFinite(value) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(value))) : 0;
 }
-/**
- * True only for a harness limit: a Model Gateway budget refusal or request bound, matched by the
- * gateway's own error codes. Provider throttling and provider size errors are provider failures,
- * so status numbers and generic "limit exceeded" wording never count.
- */
+/** True when the error, or a cause up to four levels down, carries a Model Gateway limit code. */
 function isLimitExceeded(error: unknown): boolean {
   let current = error;
   for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
     const record = current as Record<string, unknown>;
     const code = typeof record.code === 'string' ? record.code : '';
     const message = typeof record.message === 'string' ? record.message : '';
-    if (/\bbudget_exceeded\b|\bmodel[\s_](?:(?:(?:input|output|cost)[\s_])?budget[\s_]exhausted|bound[\s_]exceeded)\b/i.test(`${code} ${message}`)) return true;
+    if (isGatewayLimitError(`${code} ${message}`)) return true;
     current = record.cause;
   }
   return false;

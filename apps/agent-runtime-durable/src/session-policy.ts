@@ -41,6 +41,11 @@ export function providerRetryPolicy(deadlineMs: number): ProviderRetryPolicy {
 export const PROVIDER_RATE_LIMITED_REASON = 'model provider rate limited: ';
 export const PROVIDER_TRANSIENT_REASON = 'model provider unavailable: ';
 
+/** True only for a Model Gateway budget refusal or request bound, by the gateway's own error codes. */
+export function isGatewayLimitError(text: string): boolean {
+  return /\bbudget_exceeded\b|\bmodel[\s_](?:(?:(?:input|output|cost)[\s_])?budget[\s_]exhausted|bound[\s_]exceeded)\b/iu.test(text);
+}
+
 const BUDGET = /\b(?:budget_exceeded|model_(?:(?:input|output|cost)_)?budget_exhausted)\b/u;
 const CONTEXT_LENGTH = /context[\s_-]{0,3}(?:length|window)|maximum context|too many tokens|prompt is too long/iu;
 const RATE_LIMIT = /\b429\b|rate[\s_-]?limit|too many requests|quota/iu;

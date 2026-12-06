@@ -428,11 +428,12 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   runner cannot classify honestly at read time. A model request that fails
   before any response arrives (a transport error, or a provider 429, 502 or 503
   that the model gateway marks `x-should-retry: true`) is retried a bounded
-  number of times with jittered backoff, honouring `Retry-After`; all retry
-  waits together stay within half of the agent's remaining deadline, and a
-  longer `Retry-After` fails the request at once. Each attempt is a separate
+  number of times with jittered backoff, honouring `Retry-After`; the retry
+  waits of each request stay within half of the agent's deadline (a bound per
+  request, not for the whole run), and a longer `Retry-After` fails the
+  request at once. Each attempt is a separate
   gateway request that reserves and settles against the same lease, so retries
-  never escape the hard budget. A gateway budget refusal or bound is marked
+  never escape the hard budget; a failed attempt keeps its whole reservation. A gateway budget refusal or bound is marked
   `x-should-retry: false` and is never retried. When retries are spent, the run
   ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` (provider
   throttling) or `PROVIDER_TRANSIENT` (provider unavailable, transport failure
