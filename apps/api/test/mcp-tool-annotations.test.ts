@@ -61,7 +61,7 @@ describe('MCP tool annotations', () => {
     const destructive = new Set(tools.filter((tool) => tool.annotations?.destructiveHint === true).map((tool) => tool.name));
     for (const name of [
       'workspace_close', 'workspace_recover', 'workspace_repo_remove', 'files_write', 'files_write_batch', 'files_apply_patch',
-      'files_delete', 'files_move', 'exec_run', 'bash', 'tasks_run', 'shell_io', 'sessions_io', 'skills_run', 'hooks_run',
+      'files_delete', 'files_move', 'exec_run', 'task_recipe', 'bash', 'tasks_run', 'shell_io', 'sessions_io', 'skills_run', 'hooks_run',
       'git_push', 'git_pull', 'git_merge', 'git_rebase', 'git_checkout', 'github_action', 'deployments_run', 'agent_spawn',
       'packages_remove', 'packages_rollback', 'artifacts_delete', 'artifacts_restore', 'memories_delete', 'knowledge_delete',
       'automation_rule_disable', 'automation_run_cancel', 'operation_cancel', 'tasks_cancel', 'agent_cancel'

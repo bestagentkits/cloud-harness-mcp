@@ -30,9 +30,10 @@ used, and `narrowed` lists the fields your call narrowed.
 {"projectId":"prj_aaaaaaaaaaaaaaaaaaaaaaaa","prompt":"Fix the failing unit test in the parser and open a pull request.","proxyOperations":["files_read","files_write","exec_run"],"idempotencyKey":"spawn-project-api-1"}
 -->
 
-- Without `workspaceId`, the harness opens a `network-none` project workspace
-  for the spawn (agents always run network-disabled). A retry with the same
-  idempotency key reuses that workspace.
+- Without `workspaceId`, the harness opens a project workspace for the spawn.
+  It keeps the project network profile when the instance hosts agents on
+  `dependency-access` workspaces, and is narrowed to `network-none` otherwise.
+  A retry with the same idempotency key reuses that workspace.
 - The project preset, model profile, and ship recipe fill in when you omit
   them. `proxyOperations` is still required.
 - With `workspaceId`, the workspace must have been opened from the same project;

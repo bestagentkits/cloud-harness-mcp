@@ -245,11 +245,11 @@ describe('Project knowledge injection and suggestions', () => {
 });
 
 describe('agent_spawn({ projectId })', () => {
-  function withManager() {
+  function withManager(hostsDependencyAccess = false) {
     const dispatch = vi.fn(async (_ownerId: string, workspace: { id: string; networkProfile: string }, _operation: string, input: Record<string, unknown>) => ({
       ok: true, message: 'agent started', data: { agentId: `agent_${'d'.repeat(24)}`, workspaceId: workspace.id, networkProfile: workspace.networkProfile, input }
     }));
-    const manager = { dispatch, hasActiveAgents: () => false } as unknown as AgentManager;
+    const manager = { dispatch, hasActiveAgents: () => false, hostsDependencyAccessAgents: () => hostsDependencyAccess } as unknown as AgentManager;
     return { ...fixture(manager), dispatch };
   }
   const projectDefaults = (environmentId: string): ProjectDefaultsInput => ({ ...defaults(environmentId), networkProfile: 'dependency-access', preset: 'ship-pr', profileId: 'fast', ship: { verifyCommand: 'npm test', baseBranch: 'dev' } });
@@ -270,6 +270,18 @@ describe('agent_spawn({ projectId })', () => {
     const retried = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix the failing test.', proxyOperations: ['files_read'], idempotencyKey: 'project-spawn-1' });
     expect((retried.data as { workspaceId: string }).workspaceId).toBe(data.workspaceId);
     expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the project network profile when agents can run on a dependency-access workspace, failing closed without egress', async () => {
+    const { service, call, project, environment, dispatch } = withManager(true);
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    const open = vi.spyOn(service, 'open');
+    // No Docker here, so the egress attestation fails, and the spawn is refused rather than silently narrowed.
+    await expect(service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix the failing test.', proxyOperations: ['files_read'], idempotencyKey: 'project-spawn-egress' }))
+      .rejects.toMatchObject({ code: 'DEPENDENCY_EGRESS_UNAVAILABLE' });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0]![1]).not.toHaveProperty('networkProfile');
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it('refuses another principal\'s project, a wider preset, and a workspace of another project', async () => {

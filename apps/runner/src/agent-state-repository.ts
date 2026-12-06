@@ -13,6 +13,7 @@ import {
   type AgentRuntimeKind,
   type AgentStatus,
   type AgentUsage,
+  type ExecutorNetworkProfile,
   type RunnerAgentLimits
 } from '@cloud-harness/contracts';
 import { emitAgentTerminalEvent, withEventSavepoint } from './event-outbox.js';
@@ -621,11 +622,21 @@ export class AgentStateRepository {
   /** Sizes of the runner-side durable session stores; without it they count toward no budget. */
   private durableStorage?: DurableStorageUsage | undefined;
 
+  /**
+   * Network profiles whose workspaces may host agents. Only `network-none` unless the runner wires the
+   * two-phase dependency bootstrap, which runs a dependency-access workspace's agent tools in a
+   * network-disabled sandbox (docs/adr/0012).
+   */
+  private readonly agentNetworkProfiles: ReadonlySet<string>;
+
   constructor(
     private readonly database: DatabaseSync,
     private readonly limits: RunnerAgentLimits,
-    private readonly instanceId?: string
-  ) {}
+    private readonly instanceId?: string,
+    options: { agentNetworkProfiles?: readonly ExecutorNetworkProfile[] } = {}
+  ) {
+    this.agentNetworkProfiles = new Set(options.agentNetworkProfiles ?? ['network-none']);
+  }
 
   /** Counts the durable runtime's lineage databases toward the aggregate session byte budgets. */
   countDurableStorage(usage: DurableStorageUsage): void {
@@ -742,7 +753,7 @@ export class AgentStateRepository {
           id: string; generation: number; status: string; network_profile: string; expires_at: number;
         } | undefined;
       if (!workspace) throw new HarnessError('NOT_FOUND', 'workspace was not found', 404, false);
-      if (workspace.status !== 'ACTIVE' || workspace.network_profile !== 'network-none') {
+      if (workspace.status !== 'ACTIVE' || !this.agentNetworkProfiles.has(workspace.network_profile)) {
         throw notEligibleForAgents();
       }
 
@@ -962,7 +973,7 @@ export class AgentStateRepository {
       if (!workspace) throw new HarnessError('NOT_FOUND', 'workspace was not found', 404, false);
       // A workspace that exists but cannot host agents is a precondition failure, not a missing
       // workspace; report it the same way reserveSpawn does.
-      if (workspace.status !== 'ACTIVE' || workspace.network_profile !== 'network-none') {
+      if (workspace.status !== 'ACTIVE' || !this.agentNetworkProfiles.has(workspace.network_profile)) {
         throw notEligibleForAgents();
       }
       const active = this.database.prepare(`SELECT COUNT(*) AS count FROM agents
@@ -1000,14 +1011,14 @@ export class AgentStateRepository {
     now: number;
   }): { replayed: boolean; message: AgentMessageRecord } {
     return immediate(this.database, () => {
-      const agent = this.database.prepare(`SELECT agents.generation, agents.status, agents.message_admission_open FROM agents
+      const agent = this.database.prepare(`SELECT agents.generation, agents.status, agents.message_admission_open, workspaces.network_profile FROM agents
         JOIN workspaces ON workspaces.id=agents.workspace_id AND workspaces.owner_id=agents.owner_id
         WHERE agents.owner_id=? AND agents.workspace_id=? AND agents.id=? AND agents.generation=?
-          AND workspaces.status='ACTIVE' AND workspaces.generation=agents.workspace_generation AND workspaces.network_profile='network-none'`)
+          AND workspaces.status='ACTIVE' AND workspaces.generation=agents.workspace_generation`)
         .get(input.ownerId, input.workspaceId, input.agentId, input.generation) as {
-          generation: number; status: AgentStatus; message_admission_open: number;
+          generation: number; status: AgentStatus; message_admission_open: number; network_profile: string;
         } | undefined;
-      if (!agent) throw notFound();
+      if (!agent || !this.agentNetworkProfiles.has(agent.network_profile)) throw notFound();
       const replay = this.database.prepare(`SELECT * FROM agent_messages
         WHERE owner_id=? AND workspace_id=? AND agent_id=? AND idempotency_key=?`)
         .get(input.ownerId, input.workspaceId, input.agentId, input.idempotencyKey) as MessageRow | undefined;

@@ -209,12 +209,15 @@ secret).
   (`{ projectId, generation, applied, narrowed }`). The workspace is bound to the
   project, so its agents are governed by that project's agent policy.
 - `agent_spawn({ projectId, prompt, idempotencyKey })` without a `workspaceId`
-  opens such a workspace, narrowed to `network-none` because agents require a
-  network-disabled workspace, under a key derived from the spawn key (a retried
-  spawn reuses it) and fills the preset, model profile and ship recipe the call
+  opens such a workspace under a key derived from the spawn key (a retried spawn
+  reuses it) and fills the preset, model profile and ship recipe the call
   omits. With a `workspaceId`, the workspace must have been opened from that
-  project (`CONFLICT` otherwise). A continuation (`continueFrom`) keeps its own
-  profile. Project defaults never supply `proxyOperations`; the call still
+  project (`CONFLICT` otherwise). The opened workspace keeps the project
+  network profile when the runner hosts agents on `dependency-access`
+  workspaces (the dependency bootstrap is wired) and is narrowed to
+  `network-none` otherwise; an unavailable egress attestation fails closed
+  with `DEPENDENCY_EGRESS_UNAVAILABLE`, never a silent downgrade. A
+  continuation (`continueFrom`) keeps its own profile. Project defaults never supply `proxyOperations`; the call still
   passes them. The project ID joins the idempotency fingerprint, so a retry
   replays only through the same project.
 - A per-call field may only narrow a default; widening is `FORBIDDEN` and names
@@ -502,7 +505,11 @@ The design record is
 ## Coding-agent operations
 
 The six `agent_*` tools run a bounded Pi coding session against an existing
-workspace opened with `networkProfile: "network-none"`. Their exact input limits and result shapes
+workspace. An agent never gets network access: on a `network-none` workspace
+its tools run in the executor, and on a `dependency-access` workspace they run
+in a network-disabled sibling sandbox after a lockfile-only install (see
+`dependencyBootstrap` below and
+[ADR 0012](adr/0012-two-phase-dependency-bootstrap.md)). Their exact input limits and result shapes
 are the executable `TOOL_SCHEMA_BY_NAME` and `Agent*DataSchema` definitions in
 [`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts)
 and
@@ -586,6 +593,33 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   spend in each window; no MCP tool changes them. The owner manages them
   through the dashboard routes described in
   [Models & Budgets](../docs-site/dashboard/models.md#spend-policies).
+- `dependencyBootstrap` (optional, no default in the schema, so an omitted
+  value keeps the idempotency payload unchanged) controls the first phase on a
+  `dependency-access` workspace. The runner treats an omitted value as `auto`,
+  which installs the checkout's `package-lock.json` when there is one and
+  skips the install otherwise; `lockfile` requires the lockfile; `none`
+  installs nothing. The install runs before any model lease: the lockfile must
+  contain only registry tarballs with sha512 integrity, and `npm ci
+  --ignore-scripts` runs in a one-shot helper that receives the checkout and no
+  secret. The egress path is attested first, so an unattested workspace fails
+  with `DEPENDENCY_EGRESS_UNAVAILABLE` before the lockfile is read. The helper
+  installs from a private staged copy holding only `package.json` and the
+  admitted `package-lock.json`, with empty npm user and global configs, so the
+  checkout's `.npmrc` and any other file do not steer npm; a checkout with an
+  `npm-shrinkwrap.json` is refused with `CONFLICT` (pass `none` to skip the
+  install). While another agent of the workspace is running, a spawn reuses
+  the install already in place instead of re-running it under that agent's
+  tools, and a spawn that arrives during another spawn's install waits for it
+  and reuses its result (`skipped` with the reason in the event). The sandbox
+  is removed when the workspace's last active agent ends. An unattested egress path fails the agent with
+  `DEPENDENCY_EGRESS_UNAVAILABLE`; a refused lockfile, a failed install, or a
+  sandbox Docker does not report as network-disabled fails it too, with a
+  terminal reason starting `dependency bootstrap failed`. Nothing falls back
+  to the networked executor. A `dependency_bootstrap` event in `agent_logs`
+  records the mode and whether the install ran (`installed` with a package
+  count, or `skipped` with a reason). Agent commands on such a workspace see no
+  runtime secret, including `GH_TOKEN`. `lockfile` on a `network-none`
+  workspace is `INVALID_INPUT`.
 - `agent_status` accepts exactly one of the agent ID or spawn idempotency key.
   While full state is retained, it reports lineage, configured policy and
   budgets, usage, timestamps, terminal reason, `terminalReasonCode`, and
@@ -1659,7 +1693,31 @@ idempotency rules above.
   request with `approvalGrantToken`; a changed retry is `FORBIDDEN` and leaves the grant
   unused.
 - `exec_run` accepts raw Bash and is intentionally remote code execution
-  inside the executor. It is request-owned and bounded by timeout/output
+  inside the executor. It takes exactly one of `command`, a shell string run
+  by `bash -lc`, or `argv`, a program and its arguments run as one process
+  with no shell: each element is one literal argument, so spaces, quotes and
+  shell syntax inside it are never parsed. The program resolves against the
+  executor's login-shell `PATH`. `argv[0]` may not be a `NAME=value`
+  assignment, `argv` cannot be `privileged`, and its bounds are the policy
+  descriptor's command bounds (`EXEC_ARGV_LIMITS`). Optional `env` sets at
+  most 16 variables whose keys are on the platform allowlist
+  (`DEFAULT_EXEC_ENV_KEYS` in `packages/contracts/src/exec-env.ts`: `NODE_ENV`,
+  `CI`, `FORCE_COLOR`, `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*`), with values
+  of at most 1,024 characters. Keys that change how a program, its loader, the
+  shell or Git start (`PATH`, `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`, `LD_*`,
+  `GIT_*` and the others listed there) and keys that look like credentials are
+  refused whatever any list says; an error names the key and the rule, never
+  the value. A `GOFLAGS` value may hold only space-separated build-tuning
+  flags from the allowlist in `exec-env.ts` (`-mod`, `-tags`, `-trimpath`,
+  `-buildvcs`, `-count`, `-p`, `-race`, `-v`, `-run`, `-timeout` and similar),
+  without quotes; any other flag, including `-ldflags`, `-gcflags`,
+  `-gccgoflags`, `-toolexec` or `-overlay`, is refused. For a coding agent's shell-form command, the names of
+  leading `NAME=value` assignments are recorded with the `env` keys, so a
+  policy `envKeys` list governs both; setting the same name both ways is
+  `INVALID_INPUT`. In local mode `argv` runs the program without a shell, so on
+  Windows a `.cmd` or `.bat` shim such as `npm` or `npx` cannot run through
+  `argv` (Node refuses to spawn a batch file without a shell); use `command`
+  for those. `env` cannot be `privileged`. It is request-owned and bounded by timeout/output
   settings. Standard execution runs as user `10001:10001` with `--read-only` rootfs
   and dropped capabilities. When `privileged: true` is requested in `cloudflare-access` mode,
   it requires a valid `approvalGrantToken`. An unapproved request returns `PRIVILEGE_APPROVAL_REQUIRED`
@@ -1669,6 +1727,44 @@ idempotency rules above.
   If its API request disconnects or reaches the API deadline, the
   runner terminates and verifies the operation's process groups; the workspace
   remains active for later calls.
+- `task_recipe` lists or runs the checkout's project recipes: `test`, `lint`,
+  `typecheck` and `build`, detected from `package.json` scripts as
+  `npm run <name>` and from `Makefile` targets as `make <name>`
+  (`packages/contracts/src/task-recipes.ts` owns the names and argv
+  templates). `action: "list"` records what it detects and returns each
+  recipe's state (`suggested`, `approved`, `changed`, `missing`) with its
+  detected and approved argv, source and manifest digest. `action: "run"`
+  re-detects and runs the recipe at the checkout root through the `exec_run`
+  engine only while the owner's approval pin matches the argv and digest
+  detected now; otherwise it is `OWNER_APPROVAL_REQUIRED` with the recipe view
+  and runs nothing. Detection reads the manifests committed at `HEAD` and
+  refuses with `CONFLICT` while `package.json`, `.npmrc` or `Makefile` differs
+  from `HEAD` (commit or discard the change first); each candidate carries
+  that commit and review material: the named script with its `pre`/`post`
+  hooks and whether `.npmrc` is pinned, or the Makefile rules of the target.
+  The digest covers the whole `scripts` object plus `.npmrc`, or the whole
+  `Makefile`; a Makefile with an `include`, or a `GNUmakefile` or `makefile`
+  beside it, yields no candidate, and an `.npmrc` that is a link, too large or
+  unreadable, or that sets a key changing how scripts start (`script-shell`,
+  `shell`, `node-options`, `init-module`, `globalconfig`, `userconfig`,
+  `prefix`, a workspace selection, or `ignore-scripts` other than `true`),
+  or whose key the check cannot resolve (an environment reference such as
+  `${VAR}` in a key, characters outside plain config names, or a `[section]`
+  header), yields no `package.json` candidate. Quoted keys and `_` for `-`
+  are read as npm reads them. The digest does not cover the
+  files those scripts call (source, configs, `node_modules`), so pair recipes
+  with a policy path scope that keeps agents out of the files you rely on. Recipes are keyed by the
+  lower-case GitHub `owner/name`, so other hosts are `NOT_SUPPORTED`, and local
+  mode is `NOT_SUPPORTED`. Approving happens only on the Dashboard (Agent
+  policies, Task recipes, through the BFF `recipe_approve` operation, a
+  compare-and-set against the latest detected candidate); no MCP tool can
+  approve. A coding agent passes `recipe` to `exec_run` instead of `command` or
+  `argv`; when the pin matches, the pin stands in for the policy's command
+  list and the class rule still applies: an `allow` rule gives
+  `RECIPE_APPROVED`, while a rule that requires approval or the advisor keeps
+  that verdict. Without a matching pin the call requires approval
+  (`RECIPE_APPROVAL_REQUIRED`). Platform denies, hard denies, scope and
+  mandatory approval still apply first.
 - `bash` is a convenience entry point, not a second engine. With
   `target: "workspace"` (the default) it is `exec_run` without the privileged
   fields: the same workspace resolution, lease and mutation lock, output
@@ -2444,7 +2540,7 @@ When running Cloud Harness MCP over local stdio (`--transport stdio --workspace 
 2. **Lifecycle operations:** `workspace_list` lists the active local workspace. `workspace_status` and `workspace_capabilities` return structured repository and workspace capabilities (`mode: 'local'`, `gitNetwork`, `gitPush`, `sandboxed: false`, granular operations and permissions). `workspace_close` terminates owned child processes but **never deletes the local folder**.
 3. **Subprocess execution:** `exec_run`, `shell_*`, `sessions_*`, and `tasks_*` execute on the local host with the current user's permissions. Output is bounded by ring buffers and paginated with monotonic cursors.
 4. **Single checkout only:** `repositoryId`, `scope: "all"` on the search tools, `workspace_repos_list`, `workspace_repo_status`, `workspace_repo_add`, and `workspace_repo_remove` return `INVALID_INPUT`, because a local workspace is one directory chosen at startup; [multi-repository workspaces](#multi-repository-workspaces) need the remote runner.
-5. **Gated capabilities:** `git_fetch` and `git_pull` require `--git-network`. `git_push` requires `--git-push`. `github_action`, `github_repository_create` and `github_repositories_list` (`NOT_SUPPORTED`), `exec_run.privileged=true`, and `bash` with `target: "toolbox"` return structured unsupported errors; `bash` with `target: "workspace"` behaves like `exec_run`.
+5. **Gated capabilities:** `git_fetch` and `git_pull` require `--git-network`. `git_push` requires `--git-push`. `github_action`, `github_repository_create` and `github_repositories_list` (`NOT_SUPPORTED`), `exec_run.privileged=true`, `task_recipe`, and `bash` with `target: "toolbox"` return structured unsupported errors; `bash` with `target: "workspace"` behaves like `exec_run`.
 6. **Filesystem operations:** File reading, writing, patching, deletion, and searching apply within the canonical workspace root. Traversal escapes are rejected.
 
 ### Local multi-workspace mode

@@ -34,7 +34,7 @@ The page shows the effective value and its source — **Set in this dashboard** 
 
 ## Credential warning
 
-Dependency access grants outbound network access to repository-controlled code. Any credential injected into such a workspace — including a global `GH_TOKEN` or `GITHUB_TOKEN` runtime secret — can then be exfiltrated by a dependency, build script, or agent command. Prefer a fine-grained token scoped only to the repositories a workspace needs, or keep the instance default, or the individual workspace, on `network-none`. See [Secrets & Credentials](/dashboard/secrets) for the injection boundary.
+Dependency access grants outbound network access to repository-controlled code. Any credential injected into such a workspace — including a global `GH_TOKEN` or `GITHUB_TOKEN` runtime secret — can then be exfiltrated by a dependency, build script, or command you run. Managed agents' commands never receive it: on a dependency-access workspace they run in a network-disabled sandbox without runtime secrets. Prefer a fine-grained token scoped only to the repositories a workspace needs, or keep the instance default, or the individual workspace, on `network-none`. See [Secrets & Credentials](/dashboard/secrets) for the injection boundary.
 
 ## Upgrading an existing deployment
 

@@ -45,7 +45,8 @@ Every agent action has a class: **Read**, **Edit files**, **Run tests**,
   which projects may then change.
 
 The policy also sets the scope agents work in (repositories, branch prefixes
-for publishing, paths, commands, packages, registries and network hosts), per
+for publishing, paths, commands, packages, registries, network hosts and the
+environment keys a command may set), per
 run budgets, and how long an approval request stays open. Until you save a
 global policy, a read-only default applies that allows only **Read**.
 
@@ -53,6 +54,17 @@ A command scope entry is a prefix match on the command's arguments, word by
 word. `npm test` admits `npm test` and `npm test -- --watch`, but a bare
 program name such as `git` admits every git subcommand, and `*` admits any
 command.
+
+**Environment keys** lists the variables an agent's command may set, such as
+`CI` or `VITEST_*`. It can only narrow the platform list (`NODE_ENV`, `CI`,
+`FORCE_COLOR`, `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*`); a global policy that
+never set it uses that list, and an empty list allows none. The list also
+covers assignments at the start of a shell command (`CI=1 npm test` sets
+`CI`). Keys such as `PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` or anything that
+looks like a credential are refused whatever the list says, and a
+`GOFLAGS` value may hold only build-tuning flags such as `-mod`, `-tags`,
+`-count`, `-race` or `-v` (no `-ldflags`, `-gcflags`, `-toolexec` and the
+like, and no quotes).
 
 Some actions are denied whatever the policy says: access to credentials or the
 Docker socket, network escalation, privilege escalation, and paths outside the
@@ -295,3 +307,43 @@ lists them with their notes. **Compare with current** shows the differences, and
 **Roll back** creates a new revision with the older document. A rollback that
 weakens the effective policy asks for confirmation. **Remove project policy**
 returns the project to the global policy; its history stays.
+
+## Task recipes
+
+The global Agent policies page lists **Task recipes**: the `test`, `lint`,
+`typecheck` and `build` commands found in a repository's `package.json` scripts
+(run as `npm run <name>`) and `Makefile` (run as `make <name>`). A recipe appears
+after an agent or the `task_recipe` tool lists or runs it, and starts as
+**Suggested**: nothing runs without your approval.
+
+Recipes are read from the repository's last commit. While `package.json`,
+`.npmrc` or `Makefile` has uncommitted changes, listing or running recipes is
+refused until the change is committed or discarded.
+
+**Approve** shows the exact command, where it came from, the commit, the
+manifest digest and what runs: the named script with its `pre` and `post`
+scripts (and whether `.npmrc` is part of the approval), or the Makefile rules
+of the target. An approved recipe lets agents and `task_recipe` run that
+command even though the policy's command list does not include it. It replaces
+only the command list: hard denies, the repository scope, mandatory approval
+and a rule that makes tests need approval or the advisor still apply.
+
+The approval does not cover the files those scripts call, such as source
+files, test configs or `node_modules`. Pair recipes with a path scope that
+keeps agents out of the files you rely on.
+
+The approval covers the whole `scripts` object and `.npmrc`, or the whole
+`Makefile`. When any of them changes, the recipe shows **Changed since
+approval** and needs approval again; **No longer defined** means the repository
+dropped it. **Revoke** removes an approval at once. A Makefile that includes
+another file, or sits next to a `GNUmakefile` or `makefile`, offers no recipe,
+and an `.npmrc` that is a link, too large or unreadable, or that sets a key
+changing how scripts start (such as `script-shell`, `node-options`, `prefix`, a
+workspace selection or `ignore-scripts=false`), offers no `package.json`
+recipe. So does a key that could name such a setting in a form that is only
+resolved when npm runs: a key with an environment reference such as `${CI}`,
+a key with characters outside plain setting names, or a `[section]` header.
+Quoted keys and `_` for `-` count as the setting they name. The commit shown is the workspace clone's: an agent may have made it,
+so read the script text rather than trusting the commit.
+Approving is possible only here, never through MCP. Approvals and revokes are
+recorded in the [audit log](/dashboard/audit).

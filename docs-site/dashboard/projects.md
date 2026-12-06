@@ -15,9 +15,11 @@ Set **Launch defaults** on the project page so an agent can start work with one
 call:
 
 - `workspace_open({ projectId })` opens a workspace from the defaults.
-- `agent_spawn({ projectId, prompt, idempotencyKey })` opens such a workspace
-  without network access (agents always run network-disabled) and starts an
-  agent in it, with the project preset, model profile and ship recipe.
+- `agent_spawn({ projectId, prompt, proxyOperations, idempotencyKey })` opens
+  such a workspace and starts an agent in it, with the project preset, model
+  profile and ship recipe. The workspace keeps the project network profile when
+  your instance runs agents on `dependency-access` workspaces, and opens with
+  `network-none` otherwise.
 
 The defaults are a JSON document. It can hold:
 

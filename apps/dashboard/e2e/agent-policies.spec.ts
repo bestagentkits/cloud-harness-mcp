@@ -13,6 +13,11 @@ import { TYPESAFE_STATUS } from './fixtures/settings';
 type Write = { method: string; path: string; body: Record<string, unknown>; csrf: boolean };
 
 const GLOBAL = '/agent-policies/global';
+const RECIPE_DIGEST = 'd'.repeat(64);
+const RECIPES = { data: { truncated: false, recipes: [{
+  repository: 'acme/widgets', name: 'test', state: 'suggested', approved: null,
+  detected: { argv: ['npm', 'run', 'test'], source: 'package.json', manifestDigest: RECIPE_DIGEST, detectedAt: '2026-12-01T10:00:00.000Z' }
+}] } };
 const PROJECT = `/agent-policies/projects/${PROJECT_ID}`;
 
 /** Records every non-GET request to `path` and answers it from `writes` in order (the last answer repeats). */
@@ -37,6 +42,7 @@ async function openGlobal(page: Page, handlers: Record<string, ReadHandler> = {}
     '/agent-policies': answer(200, overview),
     '/projects': answer(200, projectsList),
     '/typesafe/status': answer(200, TYPESAFE_STATUS),
+    '/agent-policies/recipes': answer(200, RECIPES),
     ...handlers
   });
   await page.goto('/dashboard/settings/agent-policies');
@@ -46,6 +52,25 @@ async function openGlobal(page: Page, handlers: Record<string, ReadHandler> = {}
 }
 
 const status = (page: Page) => page.getByTestId('policy-status');
+
+test('a task recipe is approved with the exact detected argv and digest, behind a confirmation and CSRF', async ({ page }) => {
+  const writes: Write[] = [];
+  await openGlobal(page, {
+    '/agent-policies/recipes/approve': postOnly(writes, [answer(200, { data: { recipe: { ...RECIPES.data.recipes[0], state: 'approved' } } })])
+  });
+  const table = page.getByTestId('task-recipes-table');
+  await expect(table.getByText('Suggested')).toBeVisible();
+  await table.getByRole('button', { name: 'Approve test' }).click();
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toContainText(RECIPE_DIGEST);
+  expect(writes).toEqual([]);
+  await dialog.getByRole('button', { name: 'Approve recipe' }).click();
+  await expect(page.getByTestId('task-recipes-status')).toHaveText('Approved test for acme/widgets.');
+  expect(writes).toEqual([{
+    method: 'POST', path: '/agent-policies/recipes/approve', csrf: true,
+    body: { repository: 'acme/widgets', name: 'test', argv: ['npm', 'run', 'test'], manifestDigest: RECIPE_DIGEST }
+  }]);
+});
 
 test('the global page renders the saved policy, the effective preview, history and project policies', async ({ page }) => {
   const problems = watchConsole(page);

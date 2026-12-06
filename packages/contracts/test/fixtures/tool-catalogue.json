@@ -218,6 +218,14 @@
       "openWorld": true
     },
     {
+      "name": "task_recipe",
+      "title": "Project recipe",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": false,
+      "openWorld": true
+    },
+    {
       "name": "bash",
       "title": "Run bash command",
       "readOnly": false,
