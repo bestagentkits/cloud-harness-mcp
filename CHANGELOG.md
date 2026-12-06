@@ -1,3 +1,10 @@
+# [2.7.0-beta.28](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.27...v2.7.0-beta.28) (2026-12-06)
+
+
+### Features
+
+* **files:** create-only fence for files_write_batch, used when a review bundle is applied ([#809](https://github.com/bestagentkits/cloud-harness-mcp/issues/809)) ([41d85b7](https://github.com/bestagentkits/cloud-harness-mcp/commit/41d85b7b66c8bb610c9133334b7d22b3e6671283))
+
 # [2.7.0-beta.27](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.26...v2.7.0-beta.27) (2026-12-06)
 
 
