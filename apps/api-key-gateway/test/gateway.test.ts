@@ -39,13 +39,25 @@ describe('API-key gateway boundary', () => {
     '/mcp/gateway',
     '/mcp-api-key',
     '/mcp-api-key/gateway',
-    '/MCP-GATEWAY'
+    '/MCP-GATEWAY',
+    '/mcp?profile=core&target=other',
+    '/mcp?profile=core&profile=full',
+    '/mcp?profile=unknown',
+    '/mcp?profile=',
+    '/mcp-gateway?profile=core'
   ])('rejects non-exact route %s', async (path) => {
     const { handler, upstreamFetch } = handlerReturning();
     const response = await handler(request(path), ENV);
     expect(response.status).toBe(404);
     expect(response.headers.get('content-type')).toContain('application/json');
     expect(upstreamFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['core', 'full'])('forwards only the tool profile %s, rebuilt from a fixed set', async (profile) => {
+    const { handler, upstreamFetch } = handlerReturning();
+    const response = await handler(request(`/mcp?profile=${profile}`), ENV);
+    expect(response.status).toBe(200);
+    expect(upstreamFetch.mock.calls[0]![0]).toBe(`https://harness.zuey.me/mcp-api-key?profile=${profile}`);
   });
 
   it.each(['HEAD', 'OPTIONS', 'PATCH', 'PUT'])('rejects method %s', async (method) => {

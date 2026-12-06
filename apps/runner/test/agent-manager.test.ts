@@ -1796,3 +1796,56 @@ describe('AgentManager persisted sessions', () => {
     expect(repository.findSession(predecessorId)).toMatchObject({ state: 'SEALED' });
   });
 });
+
+describe('AgentManager default model profile', () => {
+  function withSavedProfiles() {
+    const context = setup();
+    const modelProfiles = createCachedProfile(context.store, context.record.ownerId);
+    const manager = new AgentManager(agentsConfig, context.store, {
+      repository: context.repository, launcher: context.launcher, gateway: context.gateway, toolExecutor: context.toolExecutor,
+      spendLedger: context.spendLedger, modelProfiles
+    });
+    openManagers.push(manager);
+    const withoutProfile = (overrides: Record<string, unknown> = {}) => {
+      const input: Record<string, unknown> = spawnInput(context.record, overrides);
+      delete input.profileId;
+      return input;
+    };
+    return { ...context, manager, modelProfiles, withoutProfile };
+  }
+
+  it('fails closed with a Dashboard Models resume action when no default is set', async () => {
+    const { manager, record, repository, launcher, gateway, withoutProfile } = withSavedProfiles();
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', withoutProfile()))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT', resumeAction: 'dashboard:models', message: expect.stringContaining('no default model profile is set') });
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'spawn-key')).toBeUndefined();
+    expect(gateway.issued).toHaveLength(0);
+    expect(launcher.launches).toHaveLength(0);
+  });
+
+  it('runs a spawn without profileId on the owner\'s default, and an explicit profileId still wins', async () => {
+    const { manager, record, repository, modelProfiles, withoutProfile } = withSavedProfiles();
+    modelProfiles.setDefaultProfile(record.ownerId, 'cached', 0);
+    const cached = modelProfiles.listProfiles(record.ownerId).find((profile) => profile.id === 'cached')!;
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', withoutProfile());
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'spawn-key')?.profileId).toBe(cached.activeRevisionId);
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { idempotencyKey: 'explicit-key', profileId: 'default' }));
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'explicit-key')?.profileId).toBe('default');
+  });
+
+  it('refuses rather than falls back when the default profile is disabled', async () => {
+    const { manager, record, modelProfiles, launcher, withoutProfile } = withSavedProfiles();
+    modelProfiles.setDefaultProfile(record.ownerId, 'cached', 0);
+    modelProfiles.disableProfile(record.ownerId, 'cached', 1);
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', withoutProfile()))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT', resumeAction: 'dashboard:models', message: expect.stringContaining('not active') });
+    expect(launcher.launches).toHaveLength(0);
+  });
+
+  it('fails closed on an instance without saved profiles', async () => {
+    const { manager, record } = setup();
+    const input: Record<string, unknown> = spawnInput(record);
+    delete input.profileId;
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', input)).rejects.toMatchObject({ code: 'INVALID_INPUT', resumeAction: 'dashboard:models' });
+  });
+});

@@ -37,6 +37,39 @@ a replacement, updating the client, verifying it, then revoking the old key.
 The lifecycle contract is owned by
 [`packages/contracts/src/api-key-api.ts`](../packages/contracts/src/api-key-api.ts).
 
+### Tool profiles
+
+`/mcp` (and the workspace-bound endpoint) accepts `?profile=core` or
+`?profile=full`. `full`, the default when the parameter is absent, lists the
+same tool set as before, and no parameter and `?profile=full` give identical
+`tools/list` payloads, pinned going forward by
+[`apps/api/test/mcp-tool-profiles.test.ts`](../apps/api/test/mcp-tool-profiles.test.ts).
+The release that added profiles also changed that payload additively: on
+`workspace_open`, `shell_open`, `sessions_open`, and `tasks_run` the
+`idempotencyKey` became optional with a new description, `agent_spawn`'s
+`profileId` became optional with a new description, and remote endpoints now
+advertise the workflow prompts and three context resource templates
+([below](#prompts-and-workspace-context-resources)).
+`core` lists the curated `CORE_PROFILE_TOOL_NAMES` from
+[`packages/contracts/src/tool-profiles.ts`](../packages/contracts/src/tool-profiles.ts)
+(workspace, file, shell, finalize, operation, and agent essentials) plus
+`tools_discover`, which pages through the tools the session does not list,
+filtered by words or domain (the tool-name prefix before the first
+underscore), each with a one-line summary. Prefer `core` for clients that
+spend context on every listed tool: its `tools/list` payload is about an
+eighth of `full`'s.
+
+A profile is presentation only. Every registered tool stays callable by name
+under either profile, through the same handler and with the same
+authorization, so an unlisted tool the session is not granted is still
+refused at `tools/call`. `tools_discover` omits automation tools the session's
+scopes or the automation switch rule out; tools gated by a runner feature
+switch are listed and answer `FEATURE_DISABLED` when called. A repeated, empty,
+or unknown `profile` value is refused with HTTP 400 `invalid_profile` before
+any MCP processing; the managed API-key gateway forwards only an exact
+`profile=core` or `profile=full`. Clients that ignore the parameter keep the
+`full` surface.
+
 ### MCP gateway
 
 A second composition root, `https://<host>/mcp-gateway`, exposes five
@@ -61,7 +94,8 @@ of the Managed OAuth lane that authenticates the client to Cloud Harness.
 ## Normal workflow
 
 1. Call `workspace_open` with a credential-free HTTPS repository URL, an
-   optional ref, and a fresh idempotency key. To inject a retained dashboard
+   optional ref, and, when a lost response may be retried, a fresh idempotency
+   key. To inject a retained dashboard
    environment, select its opaque ID and explicitly confirm the injection in
    the same request; omitting either injects nothing.
    The default clone is a single-commit shallow checkout. When an agent needs
@@ -127,6 +161,18 @@ duplicating work:
 
 - Creation ops (`workspace_open`, `shell_open`, `sessions_open`, `tasks_run`,
   `agent_spawn`, `agent_message`) return the existing handle or reservation.
+  On `workspace_open`, `shell_open`, `sessions_open`, and `tasks_run` the key
+  is optional: when it is omitted the server (the runner, or the local
+  backend) generates one after validation (the
+  `GENERATED_IDEMPOTENCY_KEY_OPERATIONS` list in
+  [`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts)),
+  so a retry without a key is a new operation that opens a second handle.
+  Pass a key whenever a lost response could be retried. A caller key keeps
+  its strict format. `agent_spawn` and `agent_message` still require a key,
+  because they spend model budget and a retry after a lost response must not
+  start a second agent or deliver a message twice; so do multi-step, external,
+  and owner-configuration operations (for example `workspace_repos_finalize`,
+  `github_repository_create`, `workspace_repo_add`, `model_profile_create`).
   For `workspace_open`, an omitted `networkProfile` resolves through the
   instance default and is a different parameter from an explicit
   `network-none`; reusing a key across the two returns `CONFLICT` instead of
@@ -547,8 +593,9 @@ then given the new `prompt`.
   was produced by that model and replaying it into another provider or model
   is not supported. `profileId` may be omitted on a `continueFrom` spawn and
   then inherits that profile; a `profileId` that resolves to a different
-  profile is refused with `INVALID_INPUT`. Every other spawn still requires
-  `profileId`.
+  profile is refused with `INVALID_INPUT`. Any other spawn that omits
+  `profileId` runs on the owner's
+  [default model profile](#default-model-profile).
 - `agent_status` and `agent_list` add `session` (`persisted`, `continuable`,
   `messages`, `bytes`), `run.resumable` (`false` except for the durable engine below), and
   `continuedFrom` for an agent spawned with persistence. Agents spawned with
@@ -876,6 +923,19 @@ The Dashboard keeps the owner's decisions:
   A save whose draft check could not be kept after the commit still succeeds;
   its result, and every replay of it, then omits `lastVerification`. Update also requires `expectedGeneration`; a moved generation
   returns `CONFLICT`, recovered by re-reading `model_profile_list`.
+- **Default model profile.** <a id="default-model-profile"></a>The owner may
+  name one active saved profile as the default for `agent_spawn` calls that
+  omit `profileId`. It is set only on the Dashboard Models page (BFF
+  `GET`/`PUT /api/v1/agent-model-default-profile`, generation-guarded, audited
+  as `model_default_profile.set` or `model_default_profile.cleared` with the
+  actor `dashboard`) and cleared when its profile is deleted, which is audited
+  as `model_default_profile.cleared` in the same transaction;
+  `model_profile_list` reports it read-only as `defaultProfileId`. With no
+  default, or a default that is no longer active, such a spawn fails closed
+  with `INVALID_INPUT` and `resumeAction: "dashboard:models"`, whose
+  remediation points at `/dashboard/models` and suggests
+  `model_profile_list`; it is never routed to another profile or a static
+  profile.
 - **Audit.** Saves and connection checks are audited with the actor `mcp`;
   reads are not audited. Audit details name the route, limits, and price
   source, never a key, price, or URL path.
@@ -1108,6 +1168,42 @@ Executable owners:
 and
 [`apps/api/test/mcp-apps-workspace-explorer.test.ts`](../apps/api/test/mcp-apps-workspace-explorer.test.ts).
 
+## Prompts and workspace context resources
+
+The remote server offers four MCP prompts, defined with their argument
+schemas in
+[`packages/contracts/src/mcp-prompts.ts`](../packages/contracts/src/mcp-prompts.ts):
+`fix-issue` (`repositoryUrl`, `issue`, optional `ref`), `review-pr`
+(`repositoryUrl`, `pullRequest`, optional `focus`), `ship-feature`
+(`repositoryUrl`, `feature`, optional `ref`), and `multi-repo-change`
+(`repositories`, two to ten HTTPS URLs, and `change`). A prompt returns fixed
+workflow text around its validated arguments; it calls no tool, and malformed
+arguments (a credential-bearing or non-HTTPS URL, a non-numeric issue, an
+unknown argument) are refused. Prompts are listed under both tool profiles on
+the remote endpoints. Local stdio and local HTTP servers do not advertise them,
+because every prompt starts with `workspace_open`, which local mode refuses.
+
+Three read-only resource templates expose workspace context without a tool
+call:
+
+| URI | Content |
+| --- | --- |
+| `cloudharness://workspaces/{workspaceId}/summary` | Lifecycle state, repository, ref, network profile, lease, and checkouts |
+| `cloudharness://workspaces/{workspaceId}/git-status` | Branch, change counts, up to 200 changed paths, and staged and unstaged diff sizes of the primary repository |
+| `cloudharness://workspaces/{workspaceId}/agents` | Up to 25 agents with ID, parent, profile, status, timestamps, and `terminalReasonCode` |
+
+Each body is JSON (`application/json`), bounded by `CONTEXT_RESOURCE_LIMITS`,
+and built from an allowlist of fields of `workspace_status`, `git_status`,
+`git_diff`, and `agent_list`, read through the session's own principal-bound
+runner call ([`apps/api/src/mcp-context-resources.ts`](../apps/api/src/mcp-context-resources.ts)).
+Every read checks the workspace first: a workspace the principal does not
+own, an unknown one, and an unauthenticated session all answer the JSON-RPC
+error `Resource not found` without further reads, and a malformed URI answers
+`Invalid resource URI`. The templates are listed by `resources/templates/list`
+on the servers that serve resources (the remote endpoints), next to the MCP
+App `ui://` views in `resources/list`; local stdio mode advertises no
+resources.
+
 ## MCP Events (webhook delivery)
 
 The remote Streamable HTTP API (`/mcp`, `/mcp/workspaces/<workspaceId>`, and
@@ -1326,6 +1422,32 @@ Tests:
 [`apps/api/test/mcp-automation-tools.test.ts`](../apps/api/test/mcp-automation-tools.test.ts)
 and
 [`packages/contracts/test/automation-tool-contract.test.ts`](../packages/contracts/test/automation-tool-contract.test.ts).
+
+## Error remediation
+
+A failed result may carry `error.remediation` (`ToolRemediationSchema` in
+[`packages/contracts/src/mcp-results.ts`](../packages/contracts/src/mcp-results.ts)):
+a `kind` (`owner_approval`, `refresh_and_retry`, `reduce_request`,
+`authorize`, `configure`, or `wait_for_operation`), a fixed `summary`, and
+optionally a `suggestedCall` (a tool name with schema-checked arguments such
+as the call's own `workspaceId` or `operationId`), `waitOperationId`, and a
+relative `dashboardUrl` from `REMEDIATION_DASHBOARD_PATHS`. The mapping from
+error code and tool is owned by
+[`apps/api/src/mcp-remediation.ts`](../apps/api/src/mcp-remediation.ts) and
+covers approval-required codes, `STALE_HEAD`, `STALE_GENERATION`, `CONFLICT`,
+`LIMIT_EXCEEDED`, the authorization-required codes, a `TIMEOUT` on a known
+operation, and `resumeAction: "dashboard:models"`. The text content repeats it
+as `Next step [kind]: …`, `Suggested call: …`, and `Dashboard: …` lines.
+
+Remediation is additive and advisory. It never repeats the error message, so
+nothing a repository or runner wrote reaches it; `dashboardUrl` appears only
+where the instance serves the operator Dashboard and never carries an ID,
+token, query string, or host. It is a path on the harness origin (the host that
+serves `/mcp` and `/dashboard`), so resolve it there. A managed API-key session
+reaches the harness through the edge host, which serves no Dashboard, so its
+results carry no `dashboardUrl`. An existing remediation from the runner is kept
+as is. Retrying is still the caller's decision: follow `retryable` and the
+idempotency rules above.
 
 ## Semantics that are easy to misread
 

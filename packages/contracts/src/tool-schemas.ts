@@ -915,9 +915,40 @@ function refineSearchScope(input: { repositoryId?: string | undefined; scope?: '
   }
 }
 
+/**
+ * Interactive creates take an optional key. Omitted, the backend generates one, so the call is still
+ * recorded once; a retry without a key is a new operation. A caller-supplied key keeps strict replay
+ * semantics. Creates whose duplicate is costly or irreversible keep the key required, and so do
+ * agent spawns and messages: they spend model budget, so a retry after a lost response must not
+ * start a second agent or deliver a message twice.
+ */
+export const GENERATED_IDEMPOTENCY_KEY_OPERATIONS = [
+  'workspace_open', 'shell_open', 'sessions_open', 'tasks_run'
+] as const satisfies readonly RunnerOperation[];
+
+const GENERATED_KEY_OPERATIONS: ReadonlySet<string> = new Set(GENERATED_IDEMPOTENCY_KEY_OPERATIONS);
+
+/** A fresh key for a create the caller sent without one; it matches IdempotencyKeySchema. */
+export function generateIdempotencyKey(): string {
+  return `gen.${globalThis.crypto.randomUUID()}`;
+}
+
+/**
+ * Gives an interactive create a generated key when the caller omitted it, so every later step
+ * records the call exactly as a keyed one. Every backend that serves these tools applies it after
+ * validation. A caller-supplied key is kept unchanged; other operations are returned as validated.
+ */
+export function withGeneratedIdempotencyKey(operation: string, validated: Record<string, unknown>): Record<string, unknown> {
+  if (!GENERATED_KEY_OPERATIONS.has(operation) || typeof validated.idempotencyKey === 'string') return validated;
+  return { ...validated, idempotencyKey: generateIdempotencyKey() };
+}
+
+const optionalCreateKey = IdempotencyKeySchema.optional()
+  .describe('Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation.');
+
 const schemas = {
   workspace_open: z.object({
-    repositoryUrl: z.url().optional(), ref: gitArgument.optional(), idempotencyKey: IdempotencyKeySchema,
+    repositoryUrl: z.url().optional(), ref: gitArgument.optional(), idempotencyKey: optionalCreateKey,
     repositories: z.array(WorkspaceRepositoryInputSchema).min(1).max(MAX_WORKSPACE_REPOSITORIES_LIMIT).optional()
       .describe('Open a multi-repository workspace: one independent checkout per entry under `repos/<alias>/`. Mutually exclusive with repositoryUrl and ref.'),
     primaryRepositoryAlias: RepositoryAliasSchema.optional()
@@ -1139,15 +1170,15 @@ const schemas = {
   agent_trace_get: AgentTraceGetInputSchema,
   agent_trace_spans: AgentTraceSpansInputSchema,
   agent_trace_export: AgentTraceExportInputSchema,
-  shell_open: z.object({ ...workspace, ...repository, cwd: relativePath.default('.'), idempotencyKey: IdempotencyKeySchema }),
+  shell_open: z.object({ ...workspace, ...repository, cwd: relativePath.default('.'), idempotencyKey: optionalCreateKey }),
   shell_io: z.object({ ...workspace, shellId: ShellIdSchema, input: z.string().max(65_536).optional(), cursor: z.string().max(256).optional(), waitMs: z.number().int().min(0).max(5_000).default(100) }),
   shell_close: z.object({ ...workspace, shellId: ShellIdSchema }),
   sessions_list: z.object({ ...workspace, ...pagination }),
-  sessions_open: z.object({ ...workspace, ...repository, name: sessionName, cwd: relativePath.default('.'), idempotencyKey: IdempotencyKeySchema }),
+  sessions_open: z.object({ ...workspace, ...repository, name: sessionName, cwd: relativePath.default('.'), idempotencyKey: optionalCreateKey }),
   sessions_io: z.object({ ...workspace, sessionId: SessionIdSchema, input: z.string().max(65_536).optional(), cursor: z.string().max(256).optional(), waitMs: z.number().int().min(0).max(5_000).default(100) }),
   sessions_close: z.object({ ...workspace, sessionId: SessionIdSchema }),
   tasks_list: z.object({ ...workspace, ...pagination }),
-  tasks_run: z.object({ ...workspace, ...repository, command: z.string().min(1).max(32_768), cwd: relativePath.default('.'), idempotencyKey: IdempotencyKeySchema, timeoutMs: z.number().int().min(100).max(86_400_000).default(900_000), dependsOn: z.array(TaskIdSchema).max(32).default([]) }),
+  tasks_run: z.object({ ...workspace, ...repository, command: z.string().min(1).max(32_768), cwd: relativePath.default('.'), idempotencyKey: optionalCreateKey, timeoutMs: z.number().int().min(100).max(86_400_000).default(900_000), dependsOn: z.array(TaskIdSchema).max(32).default([]) }),
   tasks_status: z.object({ ...workspace, taskId: TaskIdSchema, cursor: z.string().max(256).optional() }),
   tasks_cancel: z.object({ ...workspace, taskId: TaskIdSchema }),
   tasks_graph: z.object(workspace),
@@ -1431,9 +1462,9 @@ const schemas = {
     ...workspace,
     prompt: boundedUtf8Text(131_072),
     idempotencyKey: IdempotencyKeySchema,
-    // Required unless continueFrom is set; a continuation runs on its predecessor's profile.
+    // Omitted means the owner's default model profile; a continuation runs on its predecessor's profile.
     profileId: profileId.optional()
-      .describe('Model profile to run on. Required unless continueFrom is set; a continuation inherits the profile of the agent it continues and refuses a different one.'),
+      .describe('Model profile to run on. Omitted uses the default model profile the owner set on the Dashboard Models page, and fails with a configure remediation when none is set; a continuation inherits the profile of the agent it continues and refuses a different one.'),
     parentAgentId: AgentIdSchema.optional(),
     proxyOperations: uniqueProxyOperations,
     ttlSeconds: z.number().int().min(30).max(86_400).default(900),
@@ -1455,11 +1486,7 @@ const schemas = {
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     runtime: AgentRuntimeKindSchema.optional()
       .describe('Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it.')
-  }).strict().superRefine((input, context) => {
-    if (input.profileId === undefined && input.continueFrom === undefined) {
-      context.addIssue({ code: 'custom', path: ['profileId'], message: 'profileId is required unless continueFrom is set' });
-    }
-  }),
+  }).strict(),
   agent_status: agentLookup,
   agent_result: agentLookup,
   agent_logs: z.object({

@@ -85,14 +85,29 @@ function buildClientHeaders(upstream: Response): Headers {
   return headers;
 }
 
+/**
+ * The only query the edge forwards is the MCP tool profile on `/mcp`, written back from a fixed set
+ * rather than copied, so no other parameter ever reaches the origin. Any other query is refused.
+ */
+const TOOL_PROFILES = new Set(['core', 'full']);
+function withToolProfile(url: URL, routeUrl: string): string | undefined {
+  if (url.search === '') return routeUrl;
+  if (url.pathname !== '/mcp') return undefined;
+  const keys = [...url.searchParams.keys()];
+  const profile = url.searchParams.get('profile');
+  if (keys.length !== 1 || keys[0] !== 'profile' || profile === null || !TOOL_PROFILES.has(profile)) return undefined;
+  return `${routeUrl}?profile=${profile}`;
+}
+
 export function createGatewayHandler(upstreamFetch: UpstreamFetch): (
   request: Request,
   env: GatewayEnv
 ) => Promise<Response> {
   return async (request, env) => {
     const url = new URL(request.url);
-    const upstreamUrl = UPSTREAM_ROUTES.get(url.pathname);
-    if (upstreamUrl === undefined || url.search !== '') {
+    const routeUrl = UPSTREAM_ROUTES.get(url.pathname);
+    const upstreamUrl = routeUrl === undefined ? undefined : withToolProfile(url, routeUrl);
+    if (upstreamUrl === undefined) {
       return errorResponse(404, 'not_found');
     }
     if (!ALLOWED_METHODS.has(request.method)) {

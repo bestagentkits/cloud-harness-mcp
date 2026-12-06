@@ -88,7 +88,10 @@ function unauthenticated(): ToolResult {
   };
 }
 
-export function registerGatewayTools(server: McpServer, service: McpGatewayService, authInfo: AuthInfo | undefined): void {
+export function registerGatewayTools(
+  server: McpServer, service: McpGatewayService, authInfo: AuthInfo | undefined, options: { dashboard?: boolean } = {}
+): void {
+  const remediation = { dashboard: options.dashboard === true };
   const principal: RunnerPrincipalSelector | undefined = principalFromAuthInfo(authInfo);
   const clientId = typeof authInfo?.clientId === 'string' && authInfo.clientId.length > 0 ? authInfo.clientId : undefined;
 
@@ -103,7 +106,7 @@ export function registerGatewayTools(server: McpServer, service: McpGatewayServi
       annotations: readOnly
     },
     async (input, context) =>
-      resultToMcp(principal ? await service.search(principal, input, callContext(context, clientId)) : unauthenticated())
+      resultToMcp(principal ? await service.search(principal, input, callContext(context, clientId)) : unauthenticated(), remediation)
   );
 
   server.registerTool(
@@ -117,7 +120,7 @@ export function registerGatewayTools(server: McpServer, service: McpGatewayServi
       annotations: readOnly
     },
     async (input, context) =>
-      resultToMcp(principal ? await service.inspect(principal, input, callContext(context, clientId)) : unauthenticated())
+      resultToMcp(principal ? await service.inspect(principal, input, callContext(context, clientId)) : unauthenticated(), remediation)
   );
 
   server.registerTool(
@@ -131,7 +134,7 @@ export function registerGatewayTools(server: McpServer, service: McpGatewayServi
       annotations: mutating
     },
     async (input, context) =>
-      resultToMcp(principal ? await service.execute(principal, input, callContext(context, clientId)) : unauthenticated())
+      resultToMcp(principal ? await service.execute(principal, input, callContext(context, clientId)) : unauthenticated(), remediation)
   );
 
   server.registerTool(
@@ -145,7 +148,7 @@ export function registerGatewayTools(server: McpServer, service: McpGatewayServi
       annotations: readOnly
     },
     async (input, context) =>
-      resultToMcp(principal ? await service.permissions(principal, input, callContext(context, clientId)) : unauthenticated())
+      resultToMcp(principal ? await service.permissions(principal, input, callContext(context, clientId)) : unauthenticated(), remediation)
   );
 
   server.registerTool(
@@ -159,6 +162,6 @@ export function registerGatewayTools(server: McpServer, service: McpGatewayServi
       annotations: readOnly
     },
     async (_input, context) =>
-      resultToMcp(principal ? await service.status(principal, callContext(context, clientId)) : unauthenticated())
+      resultToMcp(principal ? await service.status(principal, callContext(context, clientId)) : unauthenticated(), remediation)
   );
 }

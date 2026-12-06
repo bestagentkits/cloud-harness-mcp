@@ -276,8 +276,8 @@ export class LocalOperationManager {
     prefix: 'sh' | 'sess',
     kind: 'shell' | 'session',
     workspaceId: string,
-    cwdInput?: string,
-    key = 'default',
+    cwdInput: string | undefined,
+    key: string,
     maxBytes = 1_048_576,
     name?: string,
     command?: string
@@ -333,7 +333,7 @@ export class LocalOperationManager {
     return record;
   }
 
-  async openShell(workspaceId: string, cwd?: string, key = 'default', maxBytes = 1_048_576): Promise<Managed> {
+  async openShell(workspaceId: string, cwd: string | undefined, key: string, maxBytes = 1_048_576): Promise<Managed> {
     return await this.openInteractive(this.shells, 'sh', 'shell', workspaceId, cwd, key, maxBytes);
   }
 
@@ -370,9 +370,9 @@ export class LocalOperationManager {
   async openSession(
     workspaceId: string,
     name: string,
-    command?: string,
-    cwd?: string,
-    key = 'default',
+    command: string | undefined,
+    cwd: string | undefined,
+    key: string,
     maxBytes = 1_048_576
   ): Promise<Managed> {
     return await this.openInteractive(this.sessions, 'sess', 'session', workspaceId, cwd, key, maxBytes, name, command);
@@ -395,8 +395,8 @@ export class LocalOperationManager {
   async runTask(
     workspaceId: string,
     command: string,
-    cwdInput?: string,
-    key = 'default',
+    cwdInput: string | undefined,
+    key: string,
     timeoutMs = 60_000,
     maxBytes = 1_048_576,
     dependsOn: string[] = []

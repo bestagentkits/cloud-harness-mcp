@@ -130,3 +130,6 @@ export type SpendWindow = {
 };
 
 export type SpendSummary = { isEstimate?: boolean; windows: SpendWindow[] };
+
+/** The profile `agent_spawn` runs on when the caller names none; `generation` is 0 before it was ever set. */
+export type DefaultModelProfile = { profileId: string | null; generation: number; updatedAt: number | null };

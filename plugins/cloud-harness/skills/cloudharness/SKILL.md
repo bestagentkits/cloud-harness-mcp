@@ -28,6 +28,7 @@ This skill grants no credentials, host access, Docker or deployment authority, o
 | Choose a subagent model, check a connection, save an agent model profile, or read estimated model spend | [Models and spend](references/models-and-spend.md) |
 | Explain where a finished coding-agent run spent time, tokens, and cost; compare profiles; export a run trace | [Agent traces](references/agent-traces.md) |
 | Let the user browse a workspace's files, Git diff, and task states inline (MCP Apps hosts) | [Workspace explorer app](references/workspace-explorer-app.md) |
+| Find a tool missing under `?profile=core` (`tools_discover`), use MCP prompts or `cloudharness://` context resources, act on `error.remediation`, or omit an idempotency key or `profileId` | [Profiles, prompts, and remediation](references/profiles-prompts-and-remediation.md) |
 
 Read a reference before using an unfamiliar, destructive, networked, or
 recovery-sensitive operation. The references are bundled with this skill and do
@@ -115,12 +116,11 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    its continuation resumes that unfinished work. Leave `runtime` unset unless
    the owner asked for the durable engine. Both are off by default: on
    `NOT_SUPPORTED`, spawn a fresh agent and brief it in the prompt instead.
-   `model_spend_summary` shows the
-   headroom; no MCP tool changes policies, only the owner can, through the
-   dashboard. A profile you save with `model_profile_create` stays disabled
-   until the owner activates it. Workspaces
-   automatically inherit active **Global Secrets** for your signed-in identity.
-   When project-specific environment credentials are also required, provide
+   `model_spend_summary` shows the headroom; no MCP tool changes policies, only
+   the owner can, through the dashboard. A profile you save with
+   `model_profile_create` stays disabled until the owner activates it; omit
+   `profileId` only when the owner set a default. Workspaces inherit active
+   **Global Secrets** for your identity; for project credentials too, provide
    `environmentId` with `confirmEnvironmentInjection: true` (environment secrets
    override global secrets on key name collision).
    A global runtime secret named `GH_TOKEN` or `GITHUB_TOKEN` additionally lets the
@@ -140,7 +140,7 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    enable it, and a lock with non-kit entries is refused rather than installed
    in part.
 2. **Open and set active context.** Call `workspace_open` with a fresh
-   idempotency key. Preserve the returned opaque `workspaceId` exactly. A
+   idempotency key (omitted, a keyless retry opens a second one). Preserve the returned opaque `workspaceId` exactly. A
    principal may hold several concurrent workspaces, bounded by the instance's
    `MAX_ACTIVE_WORKSPACES_PER_OWNER` limit, so once more than one is counted pass
    that exact id on every operation except `workspace_list`. An implicit target is

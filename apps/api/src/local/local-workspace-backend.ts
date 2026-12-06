@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { readdir, readFile } from 'node:fs/promises';
-import { applyGuidanceActivity, isModelToolOperation, sanitizeAndAttributeProvenance, type GitHubRepositoryCreateCapability, type GuidanceProfile, type RunnerOperation, type RunnerResponse } from '@cloud-harness/contracts';
+import { applyGuidanceActivity, generateIdempotencyKey, isModelToolOperation, sanitizeAndAttributeProvenance, type GitHubRepositoryCreateCapability, type GuidanceProfile, type RunnerOperation, type RunnerResponse } from '@cloud-harness/contracts';
 import type { OperationBackend } from '../operation-backend.js';
 import type { CliOptions } from '../cli-options.js';
 import { LocalPathPolicy } from './local-path-policy.js';
@@ -659,7 +659,7 @@ export class LocalWorkspaceBackend implements OperationBackend {
         const record = await this.operationManager.openShell(
           this.workspaceId,
           typeof input.cwd === 'string' ? input.cwd : undefined,
-          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : 'default',
+          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : generateIdempotencyKey(),
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576
         );
         return {
@@ -715,7 +715,7 @@ export class LocalWorkspaceBackend implements OperationBackend {
           String(input.name || ''),
           typeof input.command === 'string' ? input.command : undefined,
           typeof input.cwd === 'string' ? input.cwd : undefined,
-          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : 'default',
+          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : generateIdempotencyKey(),
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576
         );
         return {
@@ -780,7 +780,7 @@ export class LocalWorkspaceBackend implements OperationBackend {
           this.workspaceId,
           String(input.command || ''),
           typeof input.cwd === 'string' ? input.cwd : undefined,
-          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : 'default',
+          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : generateIdempotencyKey(),
           typeof input.timeoutMs === 'number' ? input.timeoutMs : 60_000,
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576,
           Array.isArray(input.dependsOn) ? (input.dependsOn as string[]) : []

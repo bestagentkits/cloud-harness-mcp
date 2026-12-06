@@ -1015,10 +1015,11 @@ describe('contracts', () => {
       proxyOperations: ['files_read'],
       ownerId: 'public-identity-is-forbidden'
     })).toThrow();
-    // profileId may be omitted only by a continuation, which inherits its predecessor's profile.
-    expect(() => TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
+    // An omitted profileId is valid input: the runner resolves the owner's default model profile and
+    // fails closed with a configure remediation when none is set (covered by the agent manager tests).
+    expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
       workspaceId, prompt: 'p', idempotencyKey: 'spawn-key-1234', proxyOperations: ['files_read']
-    })).toThrow(/profileId is required/);
+    })).not.toHaveProperty('profileId');
     expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
       workspaceId, prompt: 'p', idempotencyKey: 'spawn-key-1234', proxyOperations: ['files_read'], continueFrom: agentId
     })).not.toHaveProperty('profileId');
