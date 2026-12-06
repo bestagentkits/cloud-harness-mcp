@@ -119,6 +119,15 @@ function AgentOverview({ agent }: { agent: Agent }) {
         { label: 'Started', value: agent.startedAt ? formatDateTime(agent.startedAt) : 'Not reported' },
         { label: 'Finished', value: agent.terminalAt ? formatDateTime(agent.terminalAt) : 'Still running or not reported' },
         { label: 'Expires', value: agent.expiresAt ? `${formatDateTime(agent.expiresAt)} (${agentTtl(agent)})` : 'Not reported' },
+        ...(agent.status === 'WAITING_FOR_HUMAN' ? [{
+          label: 'Waiting for',
+          value: <Link to="/approvals" className="hover:underline">Your decision on {agent.pendingApprovalId ?? 'a held tool call'} in Approvals</Link>
+        }] : []),
+        ...(agent.continuedBy ? [{
+          label: 'Continued by',
+          mono: true,
+          value: <Link to="/agents/$agentId" params={{ agentId: agent.continuedBy }} search={agent.workspaceId ? { workspaceId: agent.workspaceId } : {}} className="hover:underline">{agent.continuedBy}</Link>
+        }] : []),
         { label: 'Terminal reason', value: agent.terminalReason ?? 'Not reported' },
         { label: 'Outcome', value: agent.outcomeUnknown === true ? 'Unknown — no terminal state was recorded' : 'Reported' },
         { label: 'Allowed proxy operations', value: operations }

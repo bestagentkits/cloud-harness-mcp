@@ -4,6 +4,7 @@ import { API_KEY_MAX_EXPIRY_DAYS, ApiKeyManagementResponseSchema, AutomationsRun
 import { z } from 'zod';
 import { sendRunnerResponse } from './dashboard-response.js';
 import { registerAgentApprovalRoutes } from './dashboard-action-approvals-router.js';
+import { registerApprovalFeedRoutes } from './dashboard-approvals-router.js';
 import { registerInboxRoutes } from './dashboard-inbox-router.js';
 import { registerAgentPolicyRoutes } from './dashboard-policies-router.js';
 import { requireArchiveMediaType, SKILL_ARCHIVE_MEDIA_TYPES, SKILL_ARCHIVE_PATH } from './dashboard-security.js';
@@ -349,6 +350,7 @@ export function registerDashboardControlRoutes(
   registerAgentPolicyRoutes(router, runner, principal);
   registerInboxRoutes(router, runner, principal);
   registerAgentApprovalRoutes(router, runner, principal);
+  registerApprovalFeedRoutes(router, runner, principal);
   router.get('/api/v1/knowledge', endpoint('knowledge_dashboard_list', (request) => ({
     ...(request.query.kind ? { kind: String(request.query.kind) } : {}),
     ...(request.query.scope ? { scope: String(request.query.scope) } : {}),

@@ -16,6 +16,7 @@ import { usePageData } from '../shared/feature-read';
 import { formatTime } from '../shared/format';
 import { reportActionError } from '../shared/report-error';
 import { Section } from '../shared/section';
+import { ApprovalInbox } from './approval-inbox';
 import { type BadgeTone, StatusBadge } from '../shared/status-badge';
 import {
   AGENT_APPROVAL_PATHS_SHOWN, AGENT_APPROVALS_DISABLED_COPY, AGENT_APPROVALS_LIST_LIMIT, type AgentApproval, agentAdvisorText, agentApprovalIsActionable, agentApprovalsFrom,
@@ -313,11 +314,14 @@ export function ApprovalsPage() {
   const plans = useQuery({ ...bffQuery<PackagePlans>('/package-plans'), select: (body) => body.data, retry: false });
   // Same key as the approvals badge and Activity summary (`approvalsQueries`), so one request serves all.
   const agentApprovals = useQuery({ ...bffQuery<unknown>('/agent-approvals'), retry: false });
+  // The unified feed: every pending request, of every kind, with its digest and Approve & Remember.
+  const feed = useQuery({ ...bffQuery<unknown>('/approvals', { state: 'PENDING' }), retry: false });
   const [pending, setPending] = useState<Decision | undefined>();
   const copy = pending ? confirmCopy(pending) : undefined;
   const refresh = () => Promise.all(APPROVAL_READS.map((path) => queryClient.invalidateQueries({ queryKey: bffPrefix(path) })));
   return (
     <div className="grid gap-(--stack-gap)" data-testid="approvals-page">
+      <ApprovalInbox query={feed} onDecided={refresh} />
       <AgentActionsSection query={agentApprovals} onDecide={setPending} />
       <Callout title="Privilege grants.">Approving lets one command run in a workspace under your identity. Both decisions are audited.</Callout>
       <AsyncStatus query={grants} label="approvals">

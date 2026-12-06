@@ -1,0 +1,105 @@
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as ApiClientModule from '@/lib/api-client';
+import { ApiError } from '@/lib/api-client';
+import { bffQuery } from '@/lib/bff-query';
+import { ApprovalInbox } from './approval-inbox';
+
+const api = vi.hoisted(() => ({ get: vi.fn(), request: vi.fn() }));
+vi.mock('@/lib/api-client', async (importOriginal) => ({
+  ...await importOriginal<typeof ApiClientModule>(),
+  apiClient: api
+}));
+
+const ID = `apv_${'a'.repeat(32)}`;
+const DIGEST = 'd'.repeat(64);
+const WEAKENING = 'w'.repeat(64);
+const future = new Date(Date.now() + 3_600_000).toISOString();
+const agentItem = {
+  approvalId: ID, kind: 'agent_action', state: 'PENDING', title: 'Run tests', summary: 'test held by a project rule',
+  subject: { type: 'agent', id: `agent_${'c'.repeat(24)}` }, workspaceId: `ws_${'e'.repeat(24)}`, decidable: true, digest: DIGEST,
+  dashboardUrl: '/dashboard/approvals', createdAt: new Date().toISOString(), expiresAt: future, decidedAt: null, rememberable: true, risk: null
+};
+const activation = {
+  ...agentItem, approvalId: `oar_${'b'.repeat(32)}`, kind: 'activation', title: 'Enable a model profile', decidable: false, digest: null,
+  rememberable: false, dashboardUrl: '/dashboard/models', subject: { type: 'model_profile', id: 'fast' }
+};
+const PREVIEW = {
+  approvalId: ID, scope: 'project', projectId: `prj_${'1'.repeat(32)}`, changes: [{ path: 'rules.test', before: null, after: 'allow' }],
+  weakenings: ['allows test without approval'], weakeningDigest: WEAKENING, expectedVersion: 2,
+  scopeWarning: 'Every test action in this project will run without approval.'
+};
+
+function Harness({ onDecided }: { onDecided: () => Promise<unknown> }) {
+  const query = useQuery({ ...bffQuery<unknown>('/approvals', { state: 'PENDING' }), retry: false });
+  return <ApprovalInbox query={query} onDecided={onDecided} />;
+}
+
+function setup(items: unknown[] | Error = [agentItem, activation]) {
+  api.get.mockImplementation(() => (items instanceof Error ? Promise.reject(items) : Promise.resolve({ data: { items, nextCursor: null } })));
+  const onDecided = vi.fn(async () => undefined);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={queryClient}><Harness onDecided={onDecided} /></QueryClientProvider>);
+  return { user: userEvent.setup(), onDecided };
+}
+
+beforeEach(() => { api.get.mockReset(); api.request.mockReset(); });
+
+describe('approval inbox', () => {
+  it('groups items by kind and links a link-only item to its settings page instead of deciding it', async () => {
+    setup();
+    const agentGroup = await screen.findByTestId('approval-group-agent_action');
+    expect(within(agentGroup).getByRole('button', { name: 'Approve: Run tests' })).toBeInTheDocument();
+    expect(within(agentGroup).getByRole('button', { name: 'Approve and remember: Run tests' })).toBeInTheDocument();
+    const activationGroup = screen.getByTestId('approval-group-activation');
+    expect(within(activationGroup).queryByRole('button')).toBeNull();
+    expect(within(activationGroup).getByRole('link', { name: 'Open settings' })).toHaveAttribute('href', '/dashboard/models');
+  });
+
+  it('hides Approve & remember when the runner did not mark the item rememberable', async () => {
+    setup([{ ...agentItem, rememberable: false }]);
+    await screen.findByRole('button', { name: 'Approve: Run tests' });
+    expect(screen.queryByRole('button', { name: 'Approve and remember: Run tests' })).toBeNull();
+  });
+
+  it('previews the rule, shows its weakenings and scope, and confirms with only the preview values', async () => {
+    const { user, onDecided } = setup();
+    api.request.mockImplementation((path: string) => Promise.resolve(path.endsWith('/remember-preview') ? { data: PREVIEW } : { data: {} }));
+    await user.click(await screen.findByRole('button', { name: 'Approve and remember: Run tests' }));
+    const preview = await screen.findByTestId('remember-preview');
+    expect(preview).toHaveTextContent('Every test action in this project will run without approval.');
+    expect(preview).toHaveTextContent('rules.test: unset → allow');
+    expect(within(preview).getByTestId('remember-weakenings')).toHaveTextContent('allows test without approval');
+    await user.click(screen.getByRole('button', { name: 'Approve and write rule' }));
+    await waitFor(() => expect(onDecided).toHaveBeenCalled());
+    expect(api.request).toHaveBeenCalledWith(`/approvals/${ID}/remember-preview`, { method: 'POST', body: {} });
+    expect(api.request).toHaveBeenLastCalledWith(`/approvals/${ID}/decision`, {
+      method: 'POST', body: { decision: 'approve', digest: DIGEST, remember: { expectedVersion: 2, weakeningDigest: WEAKENING } }
+    });
+  });
+
+  it('refreshes and writes nothing when the preview is refused', async () => {
+    const { user, onDecided } = setup();
+    api.request.mockRejectedValue(new ApiError(422, 'not allowed', 'remember_not_allowed'));
+    await user.click(await screen.findByRole('button', { name: 'Approve and remember: Run tests' }));
+    await waitFor(() => expect(onDecided).toHaveBeenCalled());
+    expect(screen.queryByTestId('remember-preview')).toBeNull();
+    expect(api.request).toHaveBeenCalledTimes(1);
+  });
+
+  it('denies with the reviewed digest and no remember', async () => {
+    const { user } = setup();
+    api.request.mockResolvedValue({ data: {} });
+    await user.click(await screen.findByRole('button', { name: 'Deny: Run tests' }));
+    await user.click(screen.getByRole('button', { name: 'Deny' }));
+    await waitFor(() => expect(api.request).toHaveBeenCalledWith(`/approvals/${ID}/decision`, { method: 'POST', body: { decision: 'deny', digest: DIGEST } }));
+  });
+
+  it('says the inbox is unavailable instead of empty when the read fails', async () => {
+    setup(new Error('down'));
+    expect(await screen.findByTestId('approval-inbox-unavailable')).toBeInTheDocument();
+    expect(screen.queryByText('Nothing is waiting on you.')).toBeNull();
+  });
+});

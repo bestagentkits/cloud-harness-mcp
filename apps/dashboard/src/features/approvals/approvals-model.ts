@@ -309,4 +309,148 @@ export const approvalsApi = {
   }
 };
 
-export const APPROVAL_READS = ['/privilege-grants', '/package-plans', '/agent-approvals'] as const;
+export const APPROVAL_READS = ['/approvals', '/privilege-grants', '/package-plans', '/agent-approvals'] as const;
+
+// ---------------------------------------------------------------------------
+// The unified approval feed (`/approvals`): one principal-scoped list over privilege grants, package
+// plans, agent action approvals, and the link-only owner-activation and reauthorization items. The shape
+// is `ApprovalItemSchema` (`packages/contracts/src/approvals-api.ts`), which the BFF parses strictly; an
+// item carries ids, states, a digest and bounded server-written text, never a command, diff or token.
+
+export const APPROVAL_FEED_KINDS = ['agent_action', 'privilege_grant', 'package_plan', 'activation', 'reauthorization'] as const;
+export type ApprovalFeedKind = (typeof APPROVAL_FEED_KINDS)[number];
+export type ApprovalFeedItem = {
+  approvalId: string;
+  kind: ApprovalFeedKind | string;
+  state: string;
+  title: string;
+  summary?: string | null;
+  subject?: { type?: string; id?: string } | null;
+  workspaceId?: string | null;
+  decidable?: boolean;
+  digest?: string | null;
+  dashboardUrl?: string | null;
+  createdAt?: string | null;
+  expiresAt?: string | null;
+  decidedAt?: string | null;
+  rememberable?: boolean;
+  risk?: { level?: string; confidence?: number | null } | null;
+};
+export type ApprovalFeed = { items: ApprovalFeedItem[]; nextCursor: string | null };
+export type ApprovalRememberPreview = {
+  approvalId: string;
+  scope: 'global' | 'project' | string;
+  projectId: string | null;
+  changes: Array<{ path: string; before?: string | null; after?: string | null }>;
+  weakenings: string[];
+  weakeningDigest: string;
+  expectedVersion: number;
+  scopeWarning: string;
+};
+
+export const APPROVAL_FEED_KIND_LABELS: Record<ApprovalFeedKind, string> = {
+  agent_action: 'Agent actions', privilege_grant: 'Privilege requests', package_plan: 'Package plans',
+  activation: 'Activation requests', reauthorization: 'Reconnect requests'
+};
+export const APPROVAL_FEED_STATE_LABELS: Record<string, string> = {
+  PENDING: 'Pending', APPROVED: 'Approved', DENIED: 'Denied', EXPIRED: 'Expired', CONSUMED: 'Approved and used', RESOLVED: 'Resolved'
+};
+/** Item ids by kind, the same prefixes the runner issues; anything else is never sent back to the BFF. */
+export const APPROVAL_FEED_ITEM_ID = /^(?:apv|pvg|pkp|oar|rea)_[a-f0-9]{32}$/u;
+/** The Dashboard pages an item may link to; the server picks one, and the page still checks it. */
+export const APPROVAL_FEED_LINKS = ['/dashboard/approvals', '/dashboard/models', '/dashboard/automations', '/dashboard/integrations/github', '/dashboard/mcp-servers'] as const;
+export const APPROVAL_FEED_LIST_LIMIT = 50;
+
+/** Reads the list body; anything that is not `{ items[] }` is treated as unreadable. */
+export function approvalFeedFrom(body: unknown): ApprovalFeed | undefined {
+  const data = body && typeof body === 'object' ? (body as { data?: unknown }).data : undefined;
+  if (!data || typeof data !== 'object') return undefined;
+  const { items, nextCursor } = data as { items?: unknown; nextCursor?: unknown };
+  if (!Array.isArray(items)) return undefined;
+  return {
+    items: items.filter((item): item is ApprovalFeedItem => Boolean(item) && typeof item === 'object'
+      && typeof (item as ApprovalFeedItem).approvalId === 'string' && typeof (item as ApprovalFeedItem).title === 'string'),
+    nextCursor: typeof nextCursor === 'string' ? nextCursor : null
+  };
+}
+
+function itemExpired(item: ApprovalFeedItem, now: number): boolean {
+  if (!item.expiresAt) return false;
+  const time = Date.parse(item.expiresAt);
+  return Number.isFinite(time) && time <= now;
+}
+
+/** Only an unexpired PENDING, decidable item with a well-formed id and digest offers Approve and Deny. */
+export function approvalItemIsDecidable(item: ApprovalFeedItem, now = Date.now()): boolean {
+  return item.state === 'PENDING' && item.decidable === true && APPROVAL_FEED_ITEM_ID.test(item.approvalId)
+    && AGENT_APPROVAL_DIGEST.test(String(item.digest ?? '')) && !itemExpired(item, now);
+}
+
+/** Approve & Remember is offered only on an item the runner marked rememberable and that can be decided now. */
+export function approvalItemIsRememberable(item: ApprovalFeedItem, now = Date.now()): boolean {
+  return item.rememberable === true && item.kind === 'agent_action' && approvalItemIsDecidable(item, now);
+}
+
+/** A pending item past its deadline reads "Expired"; an unknown state says so. */
+export function approvalItemStateLabel(item: ApprovalFeedItem, now = Date.now()): string {
+  if (item.state === 'PENDING' && itemExpired(item, now)) return 'Expired';
+  return APPROVAL_FEED_STATE_LABELS[item.state] ?? 'Unknown';
+}
+
+/** The settings page a link-only item points at, or undefined when it names a page the Dashboard does not know. */
+export function approvalItemHref(item: ApprovalFeedItem): string | undefined {
+  const url = item.dashboardUrl ?? '';
+  return (APPROVAL_FEED_LINKS as readonly string[]).includes(url) && url !== '/dashboard/approvals' ? url : undefined;
+}
+
+/** Pending items grouped by kind, in a fixed order, with empty groups left out. */
+export function groupApprovalItems(items: readonly ApprovalFeedItem[]): Array<{ kind: string; label: string; items: ApprovalFeedItem[] }> {
+  const known = APPROVAL_FEED_KINDS as readonly string[];
+  const groups = APPROVAL_FEED_KINDS.map((kind) => ({ kind, label: APPROVAL_FEED_KIND_LABELS[kind], items: items.filter((item) => item.kind === kind) }));
+  const other = items.filter((item) => !known.includes(item.kind));
+  return [...groups, { kind: 'other', label: 'Other requests', items: other }].filter((group) => group.items.length > 0);
+}
+
+/** The owner-facing explanation of a refused feed decision, keyed by the BFF's error code. Undefined means "use the generic text". */
+export function approvalFeedErrorText(code: string | undefined): string | undefined {
+  switch (code) {
+    case 'approval_stale': return 'The request changed since it was shown, so the decision was refused. The list was refreshed; review the current request.';
+    case 'approval_already_decided': return 'This request was already decided, possibly from another tab. The list was refreshed.';
+    case 'approval_expired': return 'This request expired before the decision arrived. The list was refreshed.';
+    case 'approval_not_found': return 'This request no longer exists. The list was refreshed.';
+    case 'approval_not_decidable': return 'This request is resolved from its settings page, not here.';
+    case 'remember_not_allowed': return 'This request cannot become a policy rule. Approve it once instead.';
+    case 'conflict': return 'The policy changed since the preview, so nothing was written and the request is still pending. Review the new preview.';
+    case 'confirmation_required': return 'The weakenings changed since the preview, so nothing was written and the request is still pending. Review the new preview.';
+    case 'feature_disabled': return 'This kind of approval was turned off on the runner, so no decision can be recorded.';
+    default: return undefined;
+  }
+}
+
+export const approvalFeedApi = {
+  /**
+   * The exact BFF body `{ decision, digest }`, plus the preview's `{ expectedVersion, weakeningDigest }`
+   * for Approve & Remember. The browser never sends a policy patch: the runner recomputes the change.
+   */
+  decide: (item: ApprovalFeedItem, decision: 'approve' | 'deny', remember?: Pick<ApprovalRememberPreview, 'expectedVersion' | 'weakeningDigest'>) => {
+    if (!APPROVAL_FEED_ITEM_ID.test(item.approvalId) || !AGENT_APPROVAL_DIGEST.test(String(item.digest ?? ''))) {
+      return Promise.reject(new Error('This request cannot be decided.'));
+    }
+    return apiClient.request(`/approvals/${encodeURIComponent(item.approvalId)}/decision`, {
+      method: 'POST',
+      body: { decision, digest: item.digest, ...(remember ? { remember: { expectedVersion: remember.expectedVersion, weakeningDigest: remember.weakeningDigest } } : {}) }
+    });
+  },
+  rememberPreview: async (item: ApprovalFeedItem): Promise<ApprovalRememberPreview> => {
+    if (!APPROVAL_FEED_ITEM_ID.test(item.approvalId)) throw new Error('This request cannot be remembered.');
+    const body = await apiClient.request(`/approvals/${encodeURIComponent(item.approvalId)}/remember-preview`, { method: 'POST', body: {} });
+    const data = body && typeof body === 'object' ? (body as { data?: unknown }).data : undefined;
+    const preview = data as Partial<ApprovalRememberPreview> | undefined;
+    if (!preview || typeof preview.weakeningDigest !== 'string' || typeof preview.expectedVersion !== 'number' || !Array.isArray(preview.changes)) {
+      throw new Error('The policy preview could not be read.');
+    }
+    return { approvalId: item.approvalId, scope: String(preview.scope ?? ''), projectId: preview.projectId ?? null, changes: preview.changes,
+      weakenings: Array.isArray(preview.weakenings) ? preview.weakenings : [], weakeningDigest: preview.weakeningDigest,
+      expectedVersion: preview.expectedVersion, scopeWarning: String(preview.scopeWarning ?? '') };
+  }
+};

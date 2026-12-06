@@ -6,7 +6,7 @@
  */
 import { formatCostMicros, formatNumber } from '@/lib/format';
 
-export const AGENT_STATUSES = ['SPAWNING', 'RUNNING', 'CANCELLING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED'] as const;
+export const AGENT_STATUSES = ['SPAWNING', 'RUNNING', 'CANCELLING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED', 'WAITING_FOR_HUMAN', 'CONTINUED'] as const;
 export type AgentStatus = (typeof AGENT_STATUSES)[number];
 
 /** The attention filter values the BFF understands (`agentNeedsAttention` in the router). */
@@ -33,6 +33,10 @@ export type Agent = {
   terminalReason?: string | null;
   outcomeUnknown?: boolean;
   proxyOperations?: string[];
+  /** The owner approval a parked agent waits for (status WAITING_FOR_HUMAN). */
+  pendingApprovalId?: string | null;
+  /** The continuation that carried the work on after an approve (status CONTINUED). */
+  continuedBy?: string | null;
   budget?: AgentBudget;
   usage?: AgentUsage;
 };
@@ -57,7 +61,8 @@ export type AgentFilters = {
 
 const STATUS_LABELS: Record<AgentStatus, string> = {
   SPAWNING: 'Spawning', RUNNING: 'Running', CANCELLING: 'Cancelling', SUCCEEDED: 'Succeeded',
-  FAILED: 'Failed', CANCELLED: 'Cancelled', TIMED_OUT: 'Timed out', LIMIT_EXCEEDED: 'Limit exceeded', INTERRUPTED: 'Interrupted'
+  FAILED: 'Failed', CANCELLED: 'Cancelled', TIMED_OUT: 'Timed out', LIMIT_EXCEEDED: 'Limit exceeded', INTERRUPTED: 'Interrupted',
+  WAITING_FOR_HUMAN: 'Waiting for approval', CONTINUED: 'Continued'
 };
 
 export function agentStatusLabel(status: unknown): string {

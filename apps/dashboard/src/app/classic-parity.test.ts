@@ -49,7 +49,9 @@ const SERVER_DEEP_LINKS = [
   '/mcp-servers/:serverId',
   '/integrations/github',
   // Error remediation links (REMEDIATION_DASHBOARD_PATHS in the contracts package).
-  '/models'
+  '/models',
+  // Approval feed item links (APPROVAL_DASHBOARD_PATHS in the contracts package); the rest are listed above.
+  '/automations'
 ];
 
 const SAMPLE_PARAMS: Record<string, string> = {
