@@ -131,6 +131,13 @@ Turning it off lets the agent merge code no human has read. The required checks
 run code the agent wrote, so it can change a test or a build script to make
 them pass. Turning it off is a weakening you confirm.
 
+The review only protects you while the agent cannot approve as you. If the
+project's workspaces have a `GH_TOKEN` or `GITHUB_TOKEN` runtime secret, the
+agent can use it to approve its own pull request, so do not combine that secret
+with **Auto-merge**. Without a GitHub App the pull request is opened with your
+own token and GitHub does not let you approve it, so the run stops with
+`MERGE_REVIEW_REQUIRED` unless another collaborator approves.
+
 If anything is missing or cannot be read, the run stops with a `MERGE_` code
 and the pull request stays open for you. When the base branch uses a merge
 queue, the run ends with `MERGE_QUEUED` and the queue decides the merge. The

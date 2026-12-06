@@ -83,8 +83,13 @@ releases, deployments, and other contributors' work. The relevant actors are:
 
 - **The agent and everything it reads.** The agent runs repository-controlled
   code inside the executor and reads untrusted input (issues, files, web pages).
-  Treat it as potentially hostile. It has no repository credentials, cannot
-  call the merge, and cannot change its own preset, Project or policy revision.
+  Treat it as potentially hostile. By default it has no repository
+  credentials. The one exception is an owner-created `GH_TOKEN` or
+  `GITHUB_TOKEN` runtime secret, which the executor inherits; with it the agent
+  can act on GitHub as the owner, including approving its own pull request when
+  a GitHub App opened it. That token could already push and merge directly, so
+  the review requirement does not hold against an agent that has it. The agent
+  cannot call the runner's merge, and cannot change its own preset, Project or policy revision.
   The runner merges only the commit it verified and pushed, and the agent does
   not run the checks. It does write the code they run, though. The pushed commit
   is the agent's work, so it can change a test, a build script or anything
@@ -93,7 +98,12 @@ releases, deployments, and other contributors' work. The relevant actors are:
   definitions call. Green checks therefore do not prove the change is safe.
   This is why the merge waits for an approving review from another identity by
   default. An owner who turns `requireApprovingReview` off accepts that the
-  agent's own code decides the checks, and confirms that as a weakening.
+  agent's own code decides the checks, and confirms that as a weakening. The
+  review only means something when the agent cannot act as the reviewer, so do
+  not give workspaces of an auto-merge Project a GitHub runtime secret. Without
+  a GitHub App the pull request is opened with the owner's token, GitHub does
+  not let the owner approve it, and such a run always ends with
+  `MERGE_REVIEW_REQUIRED` unless another collaborator approves.
 - **The MCP caller.** A caller can ask for `full-autonomy` and pass `ship`, but
   only at or below the bound preset. It cannot create the Project opt-in, which
   is a Dashboard/BFF owner action with a weakening confirmation.

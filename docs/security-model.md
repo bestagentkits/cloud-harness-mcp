@@ -1969,6 +1969,11 @@ Project execution policy. It never grants anything by itself:
   The review default exists because the required checks run code the agent
   wrote: without a human review, an agent can change a test or build script so
   that its own checks pass. Turning the review off is a confirmed weakening.
+  The review is only independent of the agent while the executor holds no
+  GitHub credential. An owner-created `GH_TOKEN`/`GITHUB_TOKEN` runtime secret
+  lets the agent approve its own pull request as the owner (when a GitHub App
+  opened it), so it voids the review guarantee; that token could already push
+  and merge directly. Do not combine it with an auto-merge Project.
   The harness's GitHub App must not be a bypass actor of the branch protection,
   or GitHub skips its own enforcement for the merge. Anything unreadable or
   unrecognised is `MERGE_STATE_UNKNOWN` and never merges, and a refusal leaves

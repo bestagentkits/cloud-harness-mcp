@@ -221,7 +221,7 @@ function PresetFields({ scope, form, onChange, globalDocument }: EditorProps & {
             <div className="grid gap-1" data-testid="policy-auto-merge-review">
               <CheckField label="Require an approving review" checked={form.autoMergeRequireReview} onChange={(on) => onChange({ ...form, autoMergeRequireReview: on })} />
               <p className="text-xs text-muted-foreground">
-                The run waits until someone other than the harness approves its head commit, and stops after about an hour without one. Turning this off lets the agent merge code no human has read: the required checks run code the agent wrote, so it can change a test or build script to make them pass. Saving it off needs your confirmation.
+                The run waits until someone other than the harness approves its head commit, and stops after about an hour without one. Turning this off lets the agent merge code no human has read: the required checks run code the agent wrote, so it can change a test or build script to make them pass. Saving it off needs your confirmation. The review protects nothing if the project's workspaces have a GH_TOKEN or GITHUB_TOKEN runtime secret, because the agent can approve as you.
               </p>
             </div>
           ) : null}
