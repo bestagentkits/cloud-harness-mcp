@@ -8,6 +8,9 @@ import { type BffEnvelope, bffPath } from '@/lib/bff-query';
  */
 export type ProjectRepositoryDefault = { url: string; alias: string; access?: 'read-write' | 'read-only'; ref?: string };
 
+/** A task recipe the project offers to preset agents, pinned to the manifest digest of the owner's approval. */
+export type ProjectRecipeDefault = { repository: string; name: string; manifestDigest: string };
+
 export type ProjectDefaultsDocument = {
   repositoryUrl?: string;
   ref?: string;
@@ -21,6 +24,7 @@ export type ProjectDefaultsDocument = {
   profileId?: string;
   ship?: { verifyCommand?: string; baseBranch?: string };
   knowledge?: { inject?: boolean; maxBytes?: number; suggestAfterRuns?: boolean };
+  recipes?: ProjectRecipeDefault[];
   [key: string]: unknown;
 };
 
@@ -90,6 +94,41 @@ export function repositorySummary(defaults: ProjectDefaultsDocument | null): str
     return defaults.repositories.map((entry) => `${entry.alias}: ${entry.url}${entry.ref ? ` @ ${entry.ref}` : ''}${entry.access === 'read-only' ? ' (read-only)' : ''}${entry.alias === defaults.primaryRepositoryAlias ? ' (primary)' : ''}`);
   }
   return defaults.repositoryUrl ? [`${defaults.repositoryUrl}${defaults.ref ? ` @ ${defaults.ref}` : ''}`] : [];
+}
+
+const isRecipe = (value: unknown): value is ProjectRecipeDefault => isObject(value)
+  && typeof value.repository === 'string' && typeof value.name === 'string' && typeof value.manifestDigest === 'string';
+
+/** The task recipes a defaults document lists; entries of an unexpected shape are left to the runner to refuse. */
+export function projectRecipes(defaults: ProjectDefaultsDocument | null): ProjectRecipeDefault[] {
+  return Array.isArray(defaults?.recipes) ? defaults.recipes.filter(isRecipe) : [];
+}
+
+/** One line per listed task recipe: `owner/repo: name`. */
+export function recipeSummary(defaults: ProjectDefaultsDocument | null): string[] {
+  return projectRecipes(defaults).map((recipe) => `${recipe.repository}: ${recipe.name}`);
+}
+
+const sameRecipe = (a: { repository: string; name: string }, b: { repository: string; name: string }) => a.repository === b.repository && a.name === b.name;
+
+/**
+ * The document with `recipe` listed (pinned to the digest given) or removed. Removing the last recipe
+ * drops the field, so the saved document stays what an owner who never used recipes would write.
+ */
+export function withRecipe(defaults: ProjectDefaultsDocument | null, recipe: ProjectRecipeDefault, listed: boolean): ProjectDefaultsDocument {
+  const others = projectRecipes(defaults).filter((entry) => !sameRecipe(entry, recipe));
+  const next = listed ? [...others, recipe] : others;
+  const rest: ProjectDefaultsDocument = { ...defaults };
+  delete rest.recipes;
+  return next.length ? { ...rest, recipes: next } : rest;
+}
+
+/**
+ * Listed recipes the owner no longer approves at the listed digest: revoked, re-approved under
+ * another manifest, or never approved. The runner refuses a save that still lists one.
+ */
+export function staleRecipes(defaults: ProjectDefaultsDocument | null, approved: ProjectRecipeDefault[]): ProjectRecipeDefault[] {
+  return projectRecipes(defaults).filter((entry) => !approved.some((pin) => sameRecipe(pin, entry) && pin.manifestDigest === entry.manifestDigest));
 }
 
 export type DefaultsDraft = { ok: true; defaults: ProjectDefaultsDocument | null } | { ok: false; error: string };

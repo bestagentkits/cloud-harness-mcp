@@ -180,7 +180,8 @@ export class MetadataStore {
         cleared: defaults === null,
         environmentPinned: environmentId !== undefined,
         repositoryCount: defaults?.repositories?.length ?? (defaults?.repositoryUrl ? 1 : 0),
-        preset: defaults?.preset ?? 'none'
+        preset: defaults?.preset ?? 'none',
+        recipeCount: defaults?.recipes.length ?? 0
       }, now);
       return value;
     });

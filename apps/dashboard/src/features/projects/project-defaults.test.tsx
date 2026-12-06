@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ApiClientModule from '@/lib/api-client';
 import { KnowledgeSuggestionsSection } from './knowledge-suggestions-section';
-import { defaultsBody, defaultsFrom, parseDefaultsDraft, pinNeedsConfirmation, repositorySummary } from './project-defaults-model';
+import { defaultsBody, defaultsFrom, parseDefaultsDraft, pinNeedsConfirmation, recipeSummary, repositorySummary, staleRecipes, withRecipe } from './project-defaults-model';
 import { ProjectDefaultsSection } from './project-defaults-section';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), request: vi.fn() }));
@@ -57,6 +57,28 @@ describe('project defaults model', () => {
   });
 });
 
+describe('project recipe defaults', () => {
+  const DIGEST = 'd'.repeat(64);
+  const test = { repository: 'acme/api', name: 'test', manifestDigest: DIGEST };
+  const lint = { repository: 'acme/api', name: 'lint', manifestDigest: DIGEST };
+
+  it('adds, replaces and removes a recipe, dropping the field once none is left', () => {
+    const one = withRecipe({ preset: 'safe-coding' }, test, true);
+    expect(one).toEqual({ preset: 'safe-coding', recipes: [test] });
+    expect(withRecipe(one, lint, true).recipes).toEqual([test, lint]);
+    // Re-picking pins the current approval's digest instead of keeping a stale one.
+    expect(withRecipe({ recipes: [{ ...test, manifestDigest: 'e'.repeat(64) }] }, test, true).recipes).toEqual([test]);
+    expect(withRecipe(one, test, false)).toEqual({ preset: 'safe-coding' });
+    expect(recipeSummary(withRecipe(one, lint, true))).toEqual(['acme/api: test', 'acme/api: lint']);
+  });
+
+  it('flags listed recipes the owner no longer approves at the listed digest', () => {
+    expect(staleRecipes({ recipes: [test, lint] }, [test])).toEqual([lint]);
+    expect(staleRecipes({ recipes: [test] }, [{ ...test, manifestDigest: 'e'.repeat(64) }])).toEqual([test]);
+    expect(staleRecipes(null, [test])).toEqual([]);
+  });
+});
+
 describe('ProjectDefaultsSection', () => {
   it('summarises the saved defaults', async () => {
     api.get.mockResolvedValue({ data: { projectId, generation: 1, defaults: { repositoryUrl: 'https://github.com/acme/api', environmentId, preset: 'safe-coding' }, environmentConfirmedAt: 5, updatedAt: 5 } });
@@ -82,6 +104,43 @@ describe('ProjectDefaultsSection', () => {
     await waitFor(() => expect(api.request).toHaveBeenCalledWith(`/projects/${projectId}/defaults`, {
       method: 'PUT',
       body: { defaults: { repositoryUrl: 'https://github.com/acme/api', environmentId }, expectedGeneration: 0, confirmEnvironmentInjection: true }
+    }));
+  });
+
+  it('lists listed task recipes and lets the owner pick approved ones, read only while editing', async () => {
+    const DIGEST = 'd'.repeat(64);
+    const approved = (name: string, state = 'approved') => ({
+      repository: 'acme/api', name, state, detected: null,
+      approved: { argv: ['npm', 'run', name], source: 'package.json', manifestDigest: DIGEST, approvedAt: '2026-12-01T00:00:00.000Z', commit: '' }
+    });
+    api.get.mockImplementation(async (path: string) => path === '/agent-policies/recipes'
+      ? { data: { recipes: [approved('test'), approved('lint', 'changed'), { repository: 'acme/api', name: 'build', state: 'suggested', detected: null, approved: null }], truncated: false } }
+      : { data: { projectId, generation: 2, defaults: { repositoryUrl: 'https://github.com/acme/api', preset: 'safe-coding', recipes: [{ repository: 'acme/api', name: 'typecheck', manifestDigest: 'e'.repeat(64) }] }, environmentConfirmedAt: null, updatedAt: 1 } });
+    api.request.mockResolvedValue({ data: {} });
+    const user = renderWith(<ProjectDefaultsSection projectId={projectId} environments={environments} />);
+    expect(await screen.findByText('acme/api: typecheck')).toBeInTheDocument();
+    expect(api.get).not.toHaveBeenCalledWith('/agent-policies/recipes', expect.anything());
+
+    await user.click(screen.getByRole('button', { name: 'Edit defaults' }));
+    const dialog = await screen.findByTestId('project-defaults-dialog');
+    const picker = within(dialog).getByTestId('project-recipes-picker');
+    const options = await within(picker).findByRole('list', { name: 'Approved task recipes' });
+    // Only approved recipes are offered; a suggestion is not.
+    expect(within(options).getAllByRole('checkbox')).toHaveLength(2);
+    expect(within(options).getByText(/manifest changed since approval/u)).toBeInTheDocument();
+    expect(within(picker).getByTestId('stale-project-recipes')).toHaveTextContent('acme/api · typecheck');
+
+    await user.click(within(options).getByRole('checkbox', { name: /test/u }));
+    await user.click(within(dialog).getByRole('button', { name: 'Save defaults' }));
+    await waitFor(() => expect(api.request).toHaveBeenCalledWith(`/projects/${projectId}/defaults`, {
+      method: 'PUT',
+      body: {
+        defaults: {
+          repositoryUrl: 'https://github.com/acme/api', preset: 'safe-coding',
+          recipes: [{ repository: 'acme/api', name: 'typecheck', manifestDigest: 'e'.repeat(64) }, { repository: 'acme/api', name: 'test', manifestDigest: DIGEST }]
+        },
+        expectedGeneration: 2
+      }
     }));
   });
 

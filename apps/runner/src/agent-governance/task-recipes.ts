@@ -5,7 +5,7 @@ import {
   TASK_RECIPE_NAMES,
   TASK_RECIPE_REVIEW_LIMITS,
   TaskRecipeCandidateSchema,
-  TaskRecipeRepositorySchema,
+  taskRecipeRepositoryOf,
   type TaskRecipeArgv,
   type TaskRecipeCandidate,
   type TaskRecipeName,
@@ -228,19 +228,7 @@ export function detectTaskRecipes(manifests: TaskRecipeManifests): TaskRecipeCan
 }
 
 /** The lower-case `owner/name` key of a GitHub HTTPS repository URL, or null for any other URL. */
-export function taskRecipeRepository(repositoryUrl: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(repositoryUrl);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.username || url.password || url.search || url.hash) return null;
-  const match = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u.exec(url.pathname);
-  if (!match?.[1] || !match[2]) return null;
-  const parsed = TaskRecipeRepositorySchema.safeParse(`${match[1]}/${match[2]}`.toLowerCase());
-  return parsed.success ? parsed.data : null;
-}
+export const taskRecipeRepository = taskRecipeRepositoryOf;
 
 export class TaskRecipeError extends Error {
   constructor(readonly code: 'CONFLICT' | 'NOT_FOUND', message: string) {
