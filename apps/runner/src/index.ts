@@ -174,6 +174,11 @@ const codingBroker = new CodingActionBroker({
   policies: agentPolicies,
   // Interactive spawns that name a capability preset are admitted against the owner's bound preset.
   presets: agentPolicies,
+  // Remediation runs update a ship run's pull request; AGENT_REMEDIATION_ENABLED is also their kill switch.
+  remediation: {
+    enabled: () => config.agentRemediationEnabled,
+    maxAttempts: () => config.agentRemediationMaxAttempts
+  },
   workspaces: service.codingWorkspaceFacts(),
   recipes: service.codingRecipes(agentPolicies.recipes),
   traces: service.actionTraces

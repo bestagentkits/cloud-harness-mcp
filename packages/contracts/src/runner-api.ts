@@ -582,7 +582,16 @@ export const AgentGovernedRunSchema = z.object({
    * Why a run failed, or the outcome code of a COMPLETED `full-autonomy` run that is not merged yet:
    * MERGE_QUEUED when its pull request entered the base branch's merge queue (mergeCommitSha stays null).
    */
-  errorCode: z.string().max(100).nullable()
+  errorCode: z.string().max(100).nullable(),
+  /**
+   * Present only for a remediation run (`agent_spawn.remediate`): the ship run whose pull request it
+   * updates, this run's update-push attempt number on that pull request, and the instance bound.
+   */
+  remediation: z.object({
+    runId: z.string().regex(/^wfl_[a-f0-9]{32}$/u),
+    attempt: z.number().int().positive(),
+    maxAttempts: z.number().int().positive()
+  }).strict().optional()
 }).strict();
 
 export const AgentLiveStatusDataSchema = z.object({

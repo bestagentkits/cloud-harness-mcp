@@ -9,7 +9,7 @@ import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema } from './github-repository-schemas.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
-import { CodingShipActionSchema } from './coding-actions.js';
+import { CodingRemediateActionSchema, CodingShipActionSchema } from './coding-actions.js';
 import {
   ModelConnectionVerifyToolInputSchema,
   ModelProfileCreateToolInputSchema,
@@ -1563,7 +1563,9 @@ const schemas = {
     recipes: z.array(TaskRecipeNameSchema).max(TaskRecipeNameSchema.options.length)
       .refine((values) => new Set(values).size === values.length, 'recipes must be unique')
       .optional()
-      .describe('Project launches only: the task recipes of the workspace repository this preset agent may run without asking, a subset of the recipes the project lists (an empty list admits none). Omitted admits every recipe the project lists for that repository. A recipe the project does not list is FORBIDDEN; one whose owner approval no longer pins the project digest refuses the spawn.')
+      .describe('Project launches only: the task recipes of the workspace repository this preset agent may run without asking, a subset of the recipes the project lists (an empty list admits none). Omitted admits every recipe the project lists for that repository. A recipe the project does not list is FORBIDDEN; one whose owner approval no longer pins the project digest refuses the spawn.'),
+    remediate: CodingRemediateActionSchema.optional()
+      .describe('Update the pull request an earlier ship run (runId) of this workspace opened, to address its failed checks or requested changes: once the agent finishes, the runner re-runs that run\'s verify command, commits on top of the branch head it recorded and moves the run\'s own agent/ branch from that commit with a compare-and-swap push, never a force push. The branch, commit, verify command and pull request come from the runner\'s record, not from this call. Needs preset ship-pr or full-autonomy and the update_branch class; excludes ship; attempts per pull request are bounded.')
   }).strict(),
   agent_status: agentLookup,
   agent_result: agentLookup,
