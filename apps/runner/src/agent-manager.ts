@@ -208,7 +208,7 @@ export type AgentDependencyBootstrapReport =
   | { outcome: 'skipped'; reason: string };
 
 /**
- * The two-phase dependency bootstrap of a `dependency-access` workspace (docs/adr/0011). `prepare` runs
+ * The two-phase dependency bootstrap of a `dependency-access` workspace (docs/adr/0012). `prepare` runs
  * before any gateway lease or agent container exists: phase one installs the admitted npm lockfile in a
  * credential-free helper on the attested egress path, phase two readies the network-disabled tool sandbox
  * every agent tool call of that workspace then runs in. A rejection fails the agent; nothing falls back.

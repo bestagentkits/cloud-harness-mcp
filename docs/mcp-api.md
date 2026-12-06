@@ -426,7 +426,7 @@ workspace. An agent never gets network access: on a `network-none` workspace
 its tools run in the executor, and on a `dependency-access` workspace they run
 in a network-disabled sibling sandbox after a lockfile-only install (see
 `dependencyBootstrap` below and
-[ADR 0011](adr/0011-two-phase-dependency-bootstrap.md)). Their exact input limits and result shapes
+[ADR 0012](adr/0012-two-phase-dependency-bootstrap.md)). Their exact input limits and result shapes
 are the executable `TOOL_SCHEMA_BY_NAME` and `Agent*DataSchema` definitions in
 [`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts)
 and

@@ -361,7 +361,7 @@ Managed agents run on either profile without a separate setting: on a
 `dependency-access` workspace the runner installs the npm lockfile through the
 same attested path and then runs every agent tool call in a network-disabled
 sandbox, so the profile never gives an agent egress
-([ADR 0011](adr/0011-two-phase-dependency-bootstrap.md)).
+([ADR 0012](adr/0012-two-phase-dependency-bootstrap.md)).
 Runner-owned remote Git helpers do not depend on the executor network profile.
 
 `WORKSPACE_WALL_TTL_SECONDS`, `WORKSPACE_MAX_WALL_TTL_SECONDS`,

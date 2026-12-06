@@ -625,7 +625,7 @@ export class AgentStateRepository {
   /**
    * Network profiles whose workspaces may host agents. Only `network-none` unless the runner wires the
    * two-phase dependency bootstrap, which runs a dependency-access workspace's agent tools in a
-   * network-disabled sandbox (docs/adr/0011).
+   * network-disabled sandbox (docs/adr/0012).
    */
   private readonly agentNetworkProfiles: ReadonlySet<string>;
 

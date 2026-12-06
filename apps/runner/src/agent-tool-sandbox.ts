@@ -4,7 +4,7 @@ import { EXECUTOR_HARDENING_ARGS, isSafeBindPath } from './toolbox-runner.js';
 
 /**
  * The network-disabled tool sandbox of a `dependency-access` workspace's agents (the second phase of the
- * dependency bootstrap, see docs/adr/0011-two-phase-dependency-bootstrap.md).
+ * dependency bootstrap, see docs/adr/0012-two-phase-dependency-bootstrap.md).
  *
  * Agents never run their tools in a networked executor. On a `network-none` workspace they use its
  * executor; on a `dependency-access` workspace every agent tool call runs in this sibling container

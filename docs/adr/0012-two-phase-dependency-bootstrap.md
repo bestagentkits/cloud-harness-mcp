@@ -1,4 +1,4 @@
-# ADR 0011: Two-Phase Dependency Bootstrap for Agents on Dependency-Access Workspaces
+# ADR 0012: Two-Phase Dependency Bootstrap for Agents on Dependency-Access Workspaces
 
 - **Status:** Accepted
 - **Date:** 2026-12-06

@@ -2435,7 +2435,7 @@ An agent never runs a tool with network access. On a `network-none` workspace
 its tools run in the executor. On a `dependency-access` workspace the runner
 first runs a two-phase bootstrap, and every agent tool call then runs in a
 separate network-disabled sandbox on the same checkout. The design and threat
-model are in [ADR 0011](adr/0011-two-phase-dependency-bootstrap.md).
+model are in [ADR 0012](adr/0012-two-phase-dependency-bootstrap.md).
 
 - **Phase one installs without credentials.** Before any model lease or agent
   container exists, the checkout's `package-lock.json` is admitted (registry

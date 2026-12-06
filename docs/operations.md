@@ -757,7 +757,7 @@ To verify live provider connectivity and obtain the operational receipts require
 
 - Verify exact release SHA, image digests, and staging deployment status.
 - Prepare a disposable test repository (no private secrets, PII, or customer data).
-- Open the workspace with `networkProfile: "network-none"` so the check needs no attested egress (agents also run on `dependency-access` through the two-phase bootstrap, ADR 0011).
+- Open the workspace with `networkProfile: "network-none"` so the check needs no attested egress (agents also run on `dependency-access` through the two-phase bootstrap, ADR 0012).
 - Configure an operator profile in `/etc/cloud-harness-model-gateway/profiles.json` with low hard caps (`maxCostMicros: 500000`, approximately $0.50 maximum spending ceiling).
 - Mount the provider API key exclusively into Model Gateway (`/etc/cloud-harness-model-gateway/provider-api-key`).
 

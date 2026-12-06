@@ -1088,7 +1088,7 @@ export class WorkspaceService {
   }
 
   /**
-   * Both phases of an agent's dependency bootstrap on a dependency-access workspace (docs/adr/0011).
+   * Both phases of an agent's dependency bootstrap on a dependency-access workspace (docs/adr/0012).
    *
    * Phase one installs the checkout's npm lockfile, admitted first (registry tarballs with sha512 integrity
    * only), with `npm ci --ignore-scripts` in a one-shot helper on the attested dependency-access path. The
