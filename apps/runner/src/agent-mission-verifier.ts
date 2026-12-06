@@ -131,7 +131,8 @@ export async function runMissionVerification(input: {
   const restore = async (): Promise<void> => {
     if (baseSha === null) return;
     try {
-      if (rootSha !== null && rootSha !== baseSha) await git.reset(target, rootSha, 'hard');
+      // Hard even when the root had nothing to commit (rootSha === baseSha): merged member files must still go.
+      if (rootSha !== null) await git.reset(target, rootSha, 'hard');
       await git.reset(target, baseSha, 'mixed');
     } catch {
       // The evidence still names the start commit, so the owner can reset by hand.

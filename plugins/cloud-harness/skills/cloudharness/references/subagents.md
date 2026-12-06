@@ -92,7 +92,7 @@ Run the runner-side verifier on a finished mission root. It path-checks the pend
 
 - Required: `agentId` (the mission root), `idempotencyKey`. Optional: `workspaceId`, `remediate` (default `false`).
 - The call returns the verification `RUNNING`; poll `agent_result` until `verification.state` leaves `RUNNING`. Reusing the key replays; reusing it with another `remediate` value is `CONFLICT`.
-- `BLOCKED` with `code`: `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE` (wait for the children), `UNKNOWN_EFFECTS`, `NO_DEFINITION_OF_DONE`, `RECIPE_NOT_APPROVED` (ask the owner to pin it), `WORKTREE_UNAVAILABLE`, `TOO_MANY_MEMBERS`, `FAILED_MEMBER_CHANGES` (a failed or cancelled child changed the shared tree: inspect and clean it up), `GIT_FAILED`, or `RUNNER_RESTART` (verify again). `FAILED` (`RECIPE_FAILED`, `PATH_CHECK_FAILED`) or `CONFLICT` (`MERGE_CONFLICT`) comes with bounded evidence.
+- `BLOCKED` with `code`: `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE` (wait for the children), `UNKNOWN_EFFECTS`, `NO_DEFINITION_OF_DONE`, `RECIPE_NOT_APPROVED` (ask the owner to pin it), `WORKTREE_UNAVAILABLE`, `TOO_MANY_MEMBERS`, `FAILED_MEMBER_CHANGES` (a failed or cancelled child changed the shared tree; verifying again cannot clear it, so start a new mission and give children that may fail `isolation: "worktree"`), `GIT_FAILED`, or `RUNNER_RESTART` (verify again). `FAILED` (`RECIPE_FAILED`, `PATH_CHECK_FAILED`) or `CONFLICT` (`MERGE_CONFLICT`) comes with bounded evidence.
 - `remediate: true` spawns one remediation child under the root when a verification fails and budget remains, at most twice per mission. Verify again after it finishes: a member that joins later marks the old verification `stale`.
 
 <!-- cloudharness-example:agent_verify

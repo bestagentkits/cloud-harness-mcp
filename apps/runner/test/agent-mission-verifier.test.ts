@@ -24,6 +24,7 @@ function fakeGit(options: {
   pending?: Record<string, string[]>;
   pendingTruncated?: boolean;
   failMergeOf?: string;
+  rootClean?: boolean;
 } = {}) {
   const calls: string[] = [];
   let head = sha('0');
@@ -32,6 +33,7 @@ function fakeGit(options: {
     async prepareWorktree() { return { baseSha: head }; },
     async commit(_target, worktree) {
       calls.push(`commit:${worktree ?? 'root'}`);
+      if (worktree === null && options.rootClean === true) return { committed: false, sha: head };
       counter += 1;
       const next = String(counter % 10).repeat(40);
       if (worktree === null) head = next;
@@ -177,6 +179,18 @@ describe('runMissionVerification', () => {
     expect(outcome).toMatchObject({ state: 'BLOCKED', code: 'GIT_FAILED' });
     expect(calls).toContain('merge:mission-aaaaaaaa-aaaaaaaa');
     expect(calls.slice(-2)).toEqual([`reset-hard:${sha('1')}`, `reset-mixed:${sha('0')}`]);
+    expect(head()).toBe(sha('0'));
+  });
+
+  it('drops merged member files on failure even when the root had nothing to commit', async () => {
+    const { git, calls, head } = fakeGit({ rootClean: true });
+    const outcome = await runMissionVerification({
+      target, rootAgentId: ROOT, members: [member('a', 10)], definitionOfDone: { recipes: ['test'] }, git, recipes: recipes({ test: 'failed' })
+    });
+    expect(outcome).toMatchObject({ state: 'FAILED', code: 'RECIPE_FAILED' });
+    expect(calls).toContain('merge:mission-aaaaaaaa-aaaaaaaa');
+    // The root commit is the start commit, so a hard reset to it removes the merge and a mixed reset is a no-op.
+    expect(calls.slice(-2)).toEqual([`reset-hard:${sha('0')}`, `reset-mixed:${sha('0')}`]);
     expect(head()).toBe(sha('0'));
   });
 
