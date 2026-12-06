@@ -40,6 +40,8 @@ describe('turn outcome projection', () => {
     ['503 Service Unavailable', 'server'],
     ['request timed out after 60s', 'timeout'],
     ['fetch failed: ECONNRESET', 'network'],
+    // What the OpenAI SDK reports when the connection fails before a response.
+    ['Connection error.', 'network'],
     ['This model maximum context length is 8192 tokens', 'context_length'],
     ['400 Bad Request', 'invalid_request'],
     ['something odd', 'other']

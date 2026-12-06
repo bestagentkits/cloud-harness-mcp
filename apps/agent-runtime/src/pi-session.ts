@@ -8,6 +8,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { ControlledResourceLoader } from './controlled-resources.js';
 import type { ProxyToolBroker } from './proxy-tools.js';
+import { providerRetryPolicy } from './session-policy.js';
 import type { StartRecord, Usage } from './protocol-schemas.js';
 import type { SessionMessage } from './session-replay.js';
 
@@ -89,6 +90,30 @@ export function assertExactTools(session: AgentSessionLike, expectedNames: reado
   }
 }
 
+/**
+ * Settings of every controlled Pi session: no extensions, skills, prompts or themes; provider
+ * retries bounded by the agent deadline; the proxy tools only.
+ */
+export function controlledSessionSettings(start: StartRecord) {
+  return {
+    compaction: { enabled: false },
+    retry: {
+      enabled: false,
+      maxRetries: 0,
+      provider: providerRetryPolicy(start.limits.deadlineMs)
+    },
+    images: { autoResize: false, blockImages: true },
+    enableSkillCommands: false,
+    enableAnalytics: false,
+    packages: [],
+    extensions: [],
+    skills: [],
+    prompts: [],
+    themes: [],
+    defaultTools: start.tools
+  } satisfies Parameters<typeof SettingsManager.inMemory>[0];
+}
+
 export function createPiSessionFactory(gatewayBaseUrl: string): AgentSessionFactory {
   const parsedGatewayUrl = new URL(gatewayBaseUrl);
   if (!['http:', 'https:'].includes(parsedGatewayUrl.protocol)) {
@@ -127,23 +152,7 @@ export function createPiSessionFactory(gatewayBaseUrl: string): AgentSessionFact
     const model = modelRuntime.getModel(GATEWAY_PROVIDER_ID, start.model.id);
     if (!model) throw new Error('configured gateway model is unavailable');
 
-    const settingsManager = SettingsManager.inMemory({
-      compaction: { enabled: false },
-      retry: {
-        enabled: false,
-        maxRetries: 0,
-        provider: { timeoutMs: start.limits.deadlineMs, maxRetries: 0, maxRetryDelayMs: 0 }
-      },
-      images: { autoResize: false, blockImages: true },
-      enableSkillCommands: false,
-      enableAnalytics: false,
-      packages: [],
-      extensions: [],
-      skills: [],
-      prompts: [],
-      themes: [],
-      defaultTools: start.tools
-    });
+    const settingsManager = SettingsManager.inMemory(controlledSessionSettings(start));
     const resourceLoader = new ControlledResourceLoader();
     const customTools = broker.createDefinitions(start.tools);
     const { session, extensionsResult } = await createAgentSession({

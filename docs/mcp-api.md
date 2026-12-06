@@ -424,7 +424,20 @@ Agent calls do not refresh the parent workspace idle TTL.
   [`apps/runner/src/agent-manager.ts`](../apps/runner/src/agent-manager.ts)):
   `null` while non-terminal, on `SUCCEEDED`, or when no reason is recorded, and
   `UNCLASSIFIED` for runtime/provider errors or custom cancel text that the
-  runner cannot classify honestly at read time. It also
+  runner cannot classify honestly at read time. A model request that fails
+  before any response arrives (a transport error, or a provider 429, 502 or 503
+  that the model gateway marks `x-should-retry: true`) is retried a bounded
+  number of times with jittered backoff, honouring `Retry-After`; all retry
+  waits together stay within half of the agent's remaining deadline, and a
+  longer `Retry-After` fails the request at once. Each attempt is a separate
+  gateway request that reserves and settles against the same lease, so retries
+  never escape the hard budget. A gateway budget refusal or bound is marked
+  `x-should-retry: false` and is never retried. When retries are spent, the run
+  ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` (provider
+  throttling) or `PROVIDER_TRANSIENT` (provider unavailable, transport failure
+  or request timeout), never `LIMIT_EXCEEDED`; the policy is owned by
+  [`apps/agent-runtime/src/session-policy.ts`](../apps/agent-runtime/src/session-policy.ts).
+  It also
   reports `lease`, the gateway lease accounting the runner enforces: its
   `state` (`reserved`, `issuing`, `settled`, `unreconciled` or `released`),
   `reservedMicros`, `chargedMicros`, the settlement's token dimensions
@@ -467,8 +480,9 @@ Agent calls do not refresh the parent workspace idle TTL.
   replay class counts as a mutation. `RAISE_BUDGET` is advised for a TTL
   timeout and for a `LIMIT_EXCEEDED` run whose `terminalReasonCode` is
   `OUTPUT_BYTES_EXHAUSTED`, `USAGE_RECORDS_EXHAUSTED`, or
-  `GATEWAY_BUDGET_REFUSED`; provider throttling, a per-request bound or any
-  other limit gets `INSPECT_LOGS`. Live results include the same `lease` and
+  `GATEWAY_BUDGET_REFUSED`; provider throttling (`PROVIDER_RATE_LIMITED`,
+  `PROVIDER_TRANSIENT`), a per-request bound or any other limit gets
+  `INSPECT_LOGS`. Live results include the same `lease` and
   `lineageSpend` projections as `agent_status`. When the owner also set
   `AGENT_MISSIONS_ENABLED`, `agent_result` includes `latestCheckpoint`
   (`AgentCheckpointSummarySchema` in

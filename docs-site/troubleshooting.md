@@ -557,3 +557,13 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it.
 3. `RAISE_BUDGET` appears only when the agent's own budget ended the run; for provider throttling or a per-request bound the next action is `INSPECT_LOGS`.
 4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 39.
+
+---
+
+### 44. An agent ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` or `PROVIDER_TRANSIENT`
+**Cause:** The model provider kept throttling the agent (`PROVIDER_RATE_LIMITED`, reason `model provider rate limited: ...`) or kept failing before it answered (`PROVIDER_TRANSIENT`, reason `model provider unavailable: ...`: a 502 or 503, a dropped connection or a request timeout). The agent already retried each request a few times with backoff, honouring the provider's `Retry-After`, within half of its remaining deadline. A `Retry-After` longer than the retry limit fails the request at once rather than waiting out the deadline. Every attempt was charged to the agent's lease like any other request, so retries never pass its hard budget. This is not an exhausted budget: a lease refusal ends the run `LIMIT_EXCEEDED` with `GATEWAY_BUDGET_REFUSED` and is never retried.
+
+**Fix:**
+1. Raising the agent's budget does not help. Wait for the provider's limit to reset, or pick another model profile.
+2. Continue the work with `continueFrom` when `agent_status` reports `session.continuable: true`, or spawn a new agent.
+3. If it happens on every run, check the provider account's rate limits and status page with the operator.

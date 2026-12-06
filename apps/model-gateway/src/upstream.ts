@@ -186,7 +186,8 @@ export async function startUpstreamRequest(options: {
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
         'x-model-gateway-request-id': requestId,
-        ...(retryAfter === undefined ? {} : { 'retry-after': retryAfter })
+        ...(retryAfter === undefined ? {} : { 'retry-after': retryAfter }),
+        ...(status >= 400 ? { 'x-should-retry': RETRYABLE_UPSTREAM_STATUSES.has(status) ? 'true' : 'false' } : {})
       });
       // Releases the checked bytes and the bound error event; a stream that is not SSE, or
       // whose released bytes could disclose any part of the credential, is cut off instead.
@@ -327,6 +328,11 @@ export async function startUpstreamRequest(options: {
 }
 
 const RETRY_AFTER_STATUSES = new Set([429, 503]);
+/**
+ * Provider statuses a model client may retry: throttling and a failed or unavailable upstream.
+ * Every other error status is final, so the client never re-sends a request the provider rejected.
+ */
+const RETRYABLE_UPSTREAM_STATUSES = new Set([429, 502, 503]);
 const RETRY_AFTER_SECONDS = /^\d{1,9}$/u;
 const RETRY_AFTER_DATE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/u;
 

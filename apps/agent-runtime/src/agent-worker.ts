@@ -5,6 +5,7 @@ import { OutputLimitError } from './output.js';
 import type { BoundedOutput } from './output.js';
 import { type AgentSessionFactory, type AgentSessionLike, usageFromSession } from './pi-session.js';
 import { ProxyToolBroker, ToolResultLimitError } from './proxy-tools.js';
+import { providerFailureReason } from './session-policy.js';
 import {
   type InputRecord,
   type MessageRecord,
@@ -45,7 +46,8 @@ function completionFailure(session: AgentSessionLike, firstMessage: number): { s
     }
     if (message.stopReason === 'error') {
       const error = message.errorMessage || 'model provider request failed';
-      return { state: isLimitExceeded(new Error(error)) ? 'LIMIT_EXCEEDED' : 'FAILED', error };
+      if (isLimitExceeded(new Error(error))) return { state: 'LIMIT_EXCEEDED', error };
+      return { state: 'FAILED', error: providerFailureReason(error) };
     }
     if (message.stopReason === 'aborted') {
       return { state: 'FAILED', error: 'model request aborted without a cancellation request' };

@@ -26,6 +26,7 @@ import {
 } from './protocol.js';
 import { DurableToolBroker, ToolResultLimitError } from './proxy-tools.js';
 import { RemoteStorage, StorageRpcError, type RemoteStorageOptions } from './remote-storage.js';
+import { providerFailureReason, providerRetryPolicy } from './session-policy.js';
 
 export const CONTROLLED_SYSTEM_PROMPT = [
   'You are a bounded coding agent.',
@@ -54,8 +55,15 @@ export interface DurableWorkerOptions {
   readonly partialIntervalMs?: number;
 }
 
+/**
+ * A run a bound ended: a gateway lease budget refusal or bound, or a session or output limit.
+ * Provider throttling (a provider 429, a rate or quota limit) is not one, even when its text
+ * mentions a token limit: it ends the run FAILED with a provider rate-limit reason instead.
+ */
 function isLimitExceeded(text: string): boolean {
-  return /\b(?:413|429)\b|model_(?:budget_exhausted|bound_exceeded)|(?:budget|quota|token|cost|output|rate)[\s_-]*(?:limit|exhaust|exceed)/i.test(text);
+  if (/\bbudget_exceeded\b|\bmodel_(?:(?:input|output|cost)_)?budget_exhausted\b|\bmodel_bound_exceeded\b/iu.test(text)) return true;
+  if (/\b429\b|rate[\s_-]?limit|too many requests|quota/iu.test(text)) return false;
+  return /\b413\b|(?:budget|token|cost|output)[\s_-]*(?:limit|exhaust|exceed)/iu.test(text);
 }
 
 function detailText(detail: unknown): string | undefined {
@@ -240,7 +248,7 @@ class DurableAgentWorker implements DurableWorker {
       models,
       registry,
       settings: {
-        stream: { timeoutMs: this.#start.limits.deadlineMs, maxRetries: 0, maxRetryDelayMs: 0 },
+        stream: providerRetryPolicy(this.#start.limits.deadlineMs),
         retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 },
         compaction: { enabled: false },
         progress: { partialIntervalMs: this.#options.partialIntervalMs ?? PROGRESS_INTERVAL_MS, outputIntervalMs: PROGRESS_INTERVAL_MS }
@@ -258,7 +266,7 @@ class DurableAgentWorker implements DurableWorker {
     }
     if (settled.status === 'unanswered') {
       const error = detailText(settled.detail) ?? `agent input was not answered: ${settled.reason}`;
-      return { state: isLimitExceeded(error) ? 'LIMIT_EXCEEDED' : 'FAILED', error };
+      return isLimitExceeded(error) ? { state: 'LIMIT_EXCEEDED', error } : { state: 'FAILED', error: providerFailureReason(error) };
     }
     return { state: 'FAILED', error: 'agent input settled without an answer' };
   }

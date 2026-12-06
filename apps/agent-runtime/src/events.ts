@@ -37,7 +37,7 @@ export function classifyModelError(message: string): NonNullable<TurnErrorClass>
   if (/\b40[13]\b|unauthori[sz]ed|forbidden|invalid[\s_-]api[\s_-]key|authentication/iu.test(message)) return 'auth';
   if (/timed?[\s_-]?out|timeout|deadline exceeded/iu.test(message)) return 'timeout';
   if (/\b5\d\d\b|internal server error|bad gateway|service unavailable|overloaded/iu.test(message)) return 'server';
-  if (/econnreset|econnrefused|enotfound|socket hang up|fetch failed|network|terminated/iu.test(message)) return 'network';
+  if (/econnreset|econnrefused|enotfound|socket hang up|fetch failed|connection error|network|terminated/iu.test(message)) return 'network';
   if (/\b400\b|\b422\b|bad request|invalid request/iu.test(message)) return 'invalid_request';
   return 'other';
 }

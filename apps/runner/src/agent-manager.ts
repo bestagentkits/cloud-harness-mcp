@@ -270,6 +270,9 @@ export function classifyTerminalReason(record: Pick<AgentRecord, 'status' | 'ter
   if ((record.status === 'LIMIT_EXCEEDED' || record.status === 'FAILED') && GATEWAY_BUDGET_REFUSAL.test(reason)) {
     return 'GATEWAY_BUDGET_REFUSED';
   }
+  // Fixed prefixes the agent runtimes put on a provider failure once its bounded retries are spent.
+  if (record.status === 'FAILED' && reason.startsWith('model provider rate limited: ')) return 'PROVIDER_RATE_LIMITED';
+  if (record.status === 'FAILED' && reason.startsWith('model provider unavailable: ')) return 'PROVIDER_TRANSIENT';
   if (
     record.status === 'INTERRUPTED'
     && (reason.startsWith('agent runtime exited before terminal record') || reason === 'agent runtime failed')
