@@ -2017,8 +2017,8 @@ Project execution policy. It never grants anything by itself:
   owner's, and the save shows the runner's weakening diff like any other.
 - **The same broker as coding automations.** An admitted agent is bound to its
   pinned revisions and workspace generation in `interactive_coding_runs`. Its
-  edits, `exec_run`, Git reads and `github_read` go through the coding broker
-  exactly as a coding workflow's do (receipt, trace span, revocation, budget,
+  edits, `exec_run`, Git reads, `github_read` and the mission operations go
+  through the coding broker exactly as a coding workflow's do (receipt, trace span, revocation, budget,
   kill switch); `REQUIRE_APPROVAL` fails closed. Other agents of the same
   workspace keep the behaviour they had without presets and cannot reach the
   brokered tools. A spawn without a preset is unchanged.
@@ -2678,6 +2678,19 @@ It does not change what an agent may touch:
   reserves its full
   caps from one pool in the spawn transaction, so a fan-out cannot overdraw
   the pool, whatever its concurrency.
+- **An orchestrator agent spawns only through the same admission.** The
+  brokered `mission_spawn` and `mission_status` operations need a preset
+  agent whose profile lists them, and each call is decided by the coding
+  broker's gate and recorded as a receipt before the runner runs it; neither
+  reaches the executor or carries a credential. The runner forces the parent
+  (the caller), the profile, the runtime and the idempotency key, and the
+  strict input refuses every other field, so a child is narrowed, reserved
+  and preset-admitted exactly as an owner spawn of that parent. Brokered
+  spawns stop `AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth` levels below the
+  root. `mission_status` answers only for the caller's own mission, under its
+  principal and workspace, through a redacted projection without lease,
+  profile, logs or terminal reason text; any other agent reads as not found.
+  There is no proxy operation for `agent_verify`, `ship` or remediation.
 - **A worktree is not a sandbox.** Mission children with
   `isolation: "worktree"` work in their own linked worktree, but they share
   the workspace executor and its authority. Worktrees prevent overlapping
