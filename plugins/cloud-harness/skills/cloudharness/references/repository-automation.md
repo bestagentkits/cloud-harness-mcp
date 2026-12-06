@@ -113,10 +113,9 @@ may change with the checked-out ref.
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","events":["pre_commit"]}
 -->
 
-## Memories
+## Memories (deprecated aliases)
 
-Memories are scoped notes (owner, repository, workspace) for durable, non-secret context with optimistic concurrency (CAS) and TTL.
-Names permit 1–120 ASCII letters, digits, `.`, `_`, or `-`.
+`memories_*` are deprecated aliases; prefer `knowledge_*`. Memories are scoped notes (owner, repository, workspace) with CAS and TTL; names permit 1–120 ASCII letters, digits, `.`, `_`, or `-`. Answers are unchanged; each write is also copied, secrets removed, into a `memory` knowledge item in the same scope, and a delete removes the copy. Agent launches read only knowledge; older notes are copied when the runner starts.
 
 <!-- cloudharness-tool:memories_list -->
 ### `memories_list`
@@ -159,19 +158,20 @@ Names permit 1–120 ASCII letters, digits, `.`, `_`, or `-`.
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","memoryId":"mem_aaaaaaaaaaaaaaaaaaaa","expectedGeneration":1}
 -->
 
-## Knowledge (Memories & Journals)
+## Knowledge
 
-Knowledge items are control-plane scoped memories (`owner`, `project`, `workspace`) or chronological engineering journals (`engineering-log`, `decision-record`, `session-reflection`). They are stored in SQLite and completely separate from repository files.
+Knowledge items are control-plane records in SQLite, separate from repository files. Kinds: `memory` (a fact, title unique per scope), `note` (reference; accepted post-run suggestions), `runbook` (procedure), `journal` (dated, with `journalType` `engineering-log`, `decision-record` or `session-reflection`).
+Scopes: `owner`, `project`, `workspace`, `repository`. A `repository` item belongs to the primary (or `repositoryId`) checkout, keyed by its URL, so list and search return only that repository's items. Project agents get project, then repository items in one bounded, redacted block labelled untrusted reference data.
 
 <!-- cloudharness-tool:knowledge_create -->
 ### `knowledge_create`
 
 - Required: `title`, `content` (up to 262,144 characters).
-- Optional: `workspaceId`, `kind` (`memory` | `journal`), `scope` (`owner` | `project` | `workspace`), `projectId`, `journalType`, `occurredAt`, `tags`, `retentionSeconds`, `expectedGeneration` (0), `idempotencyKey`.
-- Creates a new scoped memory note or chronological journal entry.
+- Optional: `workspaceId`, `repositoryId`, `kind` (`memory` | `note` | `runbook` | `journal`), `scope` (`owner` | `project` | `workspace` | `repository`), `projectId`, `journalType`, `occurredAt`, `tags`, `retentionSeconds`, `expectedGeneration` (0), `idempotencyKey`.
+- Creates a new scoped knowledge item. `scope: "repository"` needs a workspace with a checkout.
 
 <!-- cloudharness-example:knowledge_create
-{"title":"Architecture Guide","content":"# System Overview\nDetails here","scope":"owner","kind":"memory"}
+{"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","title":"Release checklist","content":"1. Run the tests\n2. Tag the release","scope":"repository","kind":"runbook"}
 -->
 
 <!-- cloudharness-tool:knowledge_read -->
@@ -210,8 +210,8 @@ Knowledge items are control-plane scoped memories (`owner`, `project`, `workspac
 <!-- cloudharness-tool:knowledge_list -->
 ### `knowledge_list`
 
-- Optional: `workspaceId`, `kind`, `scope`, `projectId`, `journalType`, `tags`, `tagMatch` (`all` | `any`), `limit`, `cursor`.
-- Lists knowledge items across scopes with project, category, tag, and date filters.
+- Optional: `workspaceId`, `repositoryId`, `kind`, `scope`, `projectId`, `journalType`, `tags`, `tagMatch` (`all` | `any`), `limit`, `cursor`.
+- Lists knowledge items across scopes with kind, project, category, tag, and date filters. Repository items come only from this workspace's checkout.
 
 <!-- cloudharness-example:knowledge_list
 {"kind":"journal","journalType":"engineering-log","limit":25}
@@ -221,11 +221,11 @@ Knowledge items are control-plane scoped memories (`owner`, `project`, `workspac
 ### `knowledge_search`
 
 - Required: `query` (1–512 characters).
-- Optional: `workspaceId`, `kinds`, `scope`, `projectId`, `journalType`, `tags`, `tagMatch`, `limit`, `cursor`.
+- Optional: `workspaceId`, `repositoryId`, `kinds`, `scope`, `projectId`, `journalType`, `tags`, `tagMatch`, `limit`, `cursor`.
 - Performs hybrid search combining FTS5 lexical matching and semantic vector similarity with 0–100 relevance score.
 
 <!-- cloudharness-example:knowledge_search
-{"query":"database architecture","kinds":["memory","journal"],"limit":10}
+{"query":"database architecture","kinds":["memory","note","runbook"],"limit":10}
 -->
 
 <!-- cloudharness-tool:knowledge_link -->

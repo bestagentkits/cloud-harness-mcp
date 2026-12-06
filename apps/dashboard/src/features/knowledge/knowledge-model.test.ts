@@ -31,6 +31,7 @@ describe('knowledge model', () => {
   it('sends the classic search body and maps filters to it', () => {
     expect(searchBody({ q: 'pool', kind: 'memory', scope: 'project', projectId: PROJECT, cursor: 'c1' })).toEqual({ query: 'pool', kinds: ['memory'], scope: 'project', projectId: PROJECT, cursor: 'c1' });
     expect(searchBody({ q: 'pool' })).toEqual({ query: 'pool' });
+    expect(searchBody({ q: 'deploy', kind: 'runbook', scope: 'repository' })).toEqual({ query: 'deploy', kinds: ['runbook'], scope: 'repository' });
   });
 
   it('shares the unfiltered list key with the registry read, so the warm prefetch is reused', () => {
@@ -57,6 +58,10 @@ describe('knowledge model', () => {
     expect(createKnowledgeSchema.safeParse({ ...valid, scope: 'project' }).success).toBe(false);
     expect(createKnowledgeSchema.safeParse({ ...valid, scope: 'project', projectId: PROJECT }).success).toBe(true);
     expect(createKnowledgeSchema.safeParse({ ...valid, scope: 'workspace', workspaceId: 'ws_short' }).success).toBe(false);
+    expect(createKnowledgeSchema.safeParse({ ...valid, kind: 'runbook' }).success).toBe(true);
+    expect(createKnowledgeSchema.safeParse({ ...valid, kind: 'note' }).success).toBe(true);
+    // The server refuses repository scope on the Dashboard: only a workspace call can name the repository.
+    expect(createKnowledgeSchema.safeParse({ ...valid, scope: 'repository' }).success).toBe(false);
     expect(parseTags(' a , ,b,a ')).toEqual(['a', 'b']);
   });
 });

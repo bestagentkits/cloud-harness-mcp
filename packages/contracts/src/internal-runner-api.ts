@@ -20,7 +20,9 @@ import {
   JournalTypeSchema,
   KnowledgeItemIdSchema,
   KnowledgeKindSchema,
+  KNOWLEDGE_KINDS,
   KnowledgeLinkIdSchema,
+  KnowledgeMemoryMigrationInputSchema,
   KnowledgeRelationSchema,
   KnowledgeScopeSchema,
   KnowledgeTagSchema
@@ -224,7 +226,7 @@ export const MetadataRunnerOperationSchema = z.enum([
   'model_spend_summary', 'model_spend_policy_list', 'model_spend_policy_set', 'model_spend_policy_delete',
   'knowledge_dashboard_list', 'knowledge_dashboard_get', 'knowledge_dashboard_create', 'knowledge_dashboard_update',
   'knowledge_dashboard_delete', 'knowledge_dashboard_search', 'knowledge_dashboard_graph',
-  'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete',
+  'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete', 'knowledge_dashboard_migrate_memories',
   'mcp_server_list', 'mcp_server_get', 'mcp_server_create', 'mcp_server_update', 'mcp_server_delete',
   'mcp_server_set_enabled', 'mcp_server_set_permissions', 'mcp_server_replace_tools', 'mcp_server_connection_result',
   'mcp_server_get_credentials', 'mcp_gateway_catalog', 'mcp_gateway_trace_append', 'mcp_gateway_trace_list',
@@ -443,7 +445,11 @@ const metadataInputs = {
     tags: z.array(KnowledgeTagSchema).max(16).default([]),
     retentionSeconds: z.number().int().min(60).max(31_536_000).optional(),
     expectedGeneration: z.literal(0)
-  }).strict(),
+  }).strict().refine((input) => input.scope !== 'repository', {
+    // A repository key is derived from a workspace checkout URL; the Dashboard has no checkout to derive it from.
+    message: 'repository-scoped knowledge is created from a workspace (knowledge_create) or by the memory migration',
+    path: ['scope']
+  }),
   knowledge_dashboard_update: z.object({
     id: KnowledgeItemIdSchema,
     title: z.string().min(1).max(120).optional(),
@@ -460,7 +466,7 @@ const metadataInputs = {
   }).strict(),
   knowledge_dashboard_search: z.object({
     query: z.string().min(1).max(512),
-    kinds: z.array(KnowledgeKindSchema).max(2).optional(),
+    kinds: z.array(KnowledgeKindSchema).max(KNOWLEDGE_KINDS.length).optional(),
     scope: KnowledgeScopeSchema.optional(),
     projectId: internalId('prj').optional(),
     journalType: JournalTypeSchema.optional(),
@@ -473,7 +479,7 @@ const metadataInputs = {
     rootId: KnowledgeItemIdSchema.optional(),
     depth: z.number().int().min(1).max(3).default(1),
     maxNodes: z.number().int().min(1).max(200).default(50),
-    kinds: z.array(KnowledgeKindSchema).max(2).optional(),
+    kinds: z.array(KnowledgeKindSchema).max(KNOWLEDGE_KINDS.length).optional(),
     projectId: internalId('prj').optional()
   }).strict(),
   knowledge_dashboard_link_create: z.object({
@@ -489,6 +495,7 @@ const metadataInputs = {
     relation: KnowledgeRelationSchema.optional(),
     expectedGeneration: generation.optional()
   }).strict(),
+  knowledge_dashboard_migrate_memories: KnowledgeMemoryMigrationInputSchema,
   mcp_server_list: z.object({}).strict(),
   mcp_server_get: z.object({ serverId: internalId('mcps') }).strict(),
   mcp_server_create: McpGatewayCreateInputSchema,
@@ -716,7 +723,7 @@ export const MetadataRunnerRequestSchema = z.discriminatedUnion('operation', [
   metadataRequest('model_spend_policy_set'), metadataRequest('model_spend_policy_delete'),
   metadataRequest('knowledge_dashboard_list'), metadataRequest('knowledge_dashboard_get'), metadataRequest('knowledge_dashboard_create'), metadataRequest('knowledge_dashboard_update'),
   metadataRequest('knowledge_dashboard_delete'), metadataRequest('knowledge_dashboard_search'), metadataRequest('knowledge_dashboard_graph'),
-  metadataRequest('knowledge_dashboard_link_create'), metadataRequest('knowledge_dashboard_link_delete'),
+  metadataRequest('knowledge_dashboard_link_create'), metadataRequest('knowledge_dashboard_link_delete'), metadataRequest('knowledge_dashboard_migrate_memories'),
   metadataRequest('mcp_server_list'), metadataRequest('mcp_server_get'), metadataRequest('mcp_server_create'), metadataRequest('mcp_server_update'),
   metadataRequest('mcp_server_delete'), metadataRequest('mcp_server_set_enabled'), metadataRequest('mcp_server_set_permissions'),
   metadataRequest('mcp_server_replace_tools'), metadataRequest('mcp_server_connection_result'), metadataRequest('mcp_server_get_credentials'),

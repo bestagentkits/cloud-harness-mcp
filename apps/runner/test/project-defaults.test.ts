@@ -266,6 +266,146 @@ describe('Project knowledge injection and suggestions', () => {
     expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 100 })).toBeUndefined();
   });
 
+  it('keeps memories_* answers unchanged while mirroring them into repository knowledge that admission reads', async () => {
+    const { service, store, ownerId, workspaceId } = await boundWorkspace();
+    mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', 'api'), { recursive: true });
+    const written = await service.execute(owner, 'memories_write', { workspaceId, scope: 'repository', name: 'release', content: 'Tag from dev. Token tok_live_project_secret_42.' });
+    expect(written.ok).toBe(true);
+    const memory = written.data as { id: string; name: string; scope: string; generation: number };
+    expect(memory.id).toMatch(/^mem_/);
+    const read = await service.execute(owner, 'memories_read', { workspaceId, scope: 'repository', memoryId: memory.id });
+    expect(read.data).toMatchObject({ id: memory.id, name: 'release', scope: 'repository', content: 'Tag from dev. Token tok_live_project_secret_42.' });
+
+    const copy = store.knowledge.listItems({ principalId: ownerId, scope: 'repository', limit: 10 }).items.find((entry) => entry.sourceMemoryId === memory.id)!;
+    expect(copy).toMatchObject({ id: `kn_${memory.id.slice(4)}`, kind: 'memory', scope: 'repository', repositoryKey: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(copy.content).not.toContain('tok_live_project_secret_42');
+
+    const created = await service.execute(owner, 'knowledge_create', { workspaceId, kind: 'runbook', scope: 'repository', title: 'Deploy', content: 'Run the deploy workflow.' });
+    const runbook = created.data as { id: string; kind: string; repositoryKey?: string };
+    expect(runbook).toMatchObject({ kind: 'runbook', repositoryKey: copy.repositoryKey });
+    const listed = await service.execute(owner, 'knowledge_list', { workspaceId, scope: 'repository', kind: 'runbook' });
+    expect((listed.data as { items: Array<{ id: string }> }).items.map((entry) => entry.id)).toEqual([runbook.id]);
+    const block = service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!;
+    expect(block.text).toContain('trust="untrusted-context"');
+    expect(block.text).toContain(`<item id="${runbook.id}" kind="runbook" scope="repository">`);
+    expect(block.text).toContain(`<item id="${copy.id}" kind="memory" scope="repository">`);
+    expect(block.text).not.toContain('tok_live_project_secret_42');
+    expect(block.text).not.toContain(memory.id);
+
+    const deleted = await service.execute(owner, 'memories_delete', { workspaceId, scope: 'repository', memoryId: memory.id, expectedGeneration: memory.generation });
+    expect(deleted.ok).toBe(true);
+    expect(store.knowledge.readItem({ principalId: ownerId, id: copy.id })).toBeNull();
+    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).not.toContain(copy.id);
+  });
+
+  it('previews the owner-initiated memory migration by default and copies only the caller\'s memories', async () => {
+    const { service, call, store, ownerId, workspaceId } = await boundWorkspace();
+    await service.execute(owner, 'memories_write', { workspaceId, scope: 'owner', name: 'pre-existing', content: 'kept' });
+    store.database.prepare('DELETE FROM knowledge_items WHERE source_memory_id IS NOT NULL').run();
+    const preview = await call('knowledge_dashboard_migrate_memories', {});
+    expect(preview.data).toMatchObject({ dryRun: true, scanned: 1, copied: 1, pendingBefore: 1 });
+    expect(store.knowledge.listItems({ principalId: ownerId, limit: 10 }).items.filter((entry) => entry.sourceMemoryId)).toEqual([]);
+    const run = await call('knowledge_dashboard_migrate_memories', { dryRun: false });
+    expect(run.data).toMatchObject({ dryRun: false, copied: 1 });
+    const foreign = await call('knowledge_dashboard_migrate_memories', { dryRun: false }, intruder);
+    expect(foreign.data).toMatchObject({ scanned: 0, copied: 0 });
+  });
+
+  it('copies legacy memories into knowledge once at runner start, redacted, and keeps owner-deleted copies deleted', async () => {
+    const { service, store, ownerId, workspaceId } = await boundWorkspace();
+    for (const alias of ['api', 'docs']) mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', alias), { recursive: true });
+    const repositoryKey = (await service.execute(owner, 'knowledge_create', { workspaceId, kind: 'note', scope: 'repository', title: 'probe', content: 'x' })).data as { repositoryKey: string };
+    const legacy = store.createMemory({ principalId: ownerId, scope: 'repository', repositoryKey: repositoryKey.repositoryKey, name: 'release', content: 'Token tok_live_project_secret_42.' });
+    const dropped = store.createMemory({ principalId: ownerId, scope: 'owner', name: 'dropped', content: 'x' });
+    expect(store.knowledge.pendingMemoryCopies(ownerId, Date.now())).toBe(2);
+
+    service.copyPendingMemoriesToKnowledge();
+    const copy = store.knowledge.readItem({ principalId: ownerId, id: `kn_${legacy.id.slice(4)}` })!;
+    expect(copy).toMatchObject({ scope: 'repository', repositoryKey: repositoryKey.repositoryKey, sourceMemoryId: legacy.id });
+    expect(copy.content).not.toContain('tok_live_project_secret_42');
+    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).toContain(copy.id);
+
+    const droppedCopy = store.knowledge.readItem({ principalId: ownerId, id: `kn_${dropped.id.slice(4)}` })!;
+    store.knowledge.deleteItem({ principalId: ownerId, id: droppedCopy.id, expectedGeneration: droppedCopy.generation });
+    service.copyPendingMemoriesToKnowledge();
+    expect(store.knowledge.readItem({ principalId: ownerId, id: droppedCopy.id })).toBeNull();
+    expect(store.knowledge.pendingMemoryCopies(ownerId, Date.now())).toBe(0);
+  });
+
+  it('removes global secret values from memory copies and rebuilds the cached redactor when a global rotates', async () => {
+    const { service, store, metadata, ownerId, workspaceId } = await boundWorkspace();
+    const first = 'globalvalue-alpha-7731';
+    const second = 'globalvalue-bravo-9902';
+    const created = metadata.createGlobalSecret(ownerId, 'SHARED_KEY', first)!;
+    const legacy = store.createMemory({ principalId: ownerId, scope: 'owner', name: 'shared', content: `use ${first} here` });
+    service.copyPendingMemoriesToKnowledge();
+    const copy = store.knowledge.readItem({ principalId: ownerId, id: `kn_${legacy.id.slice(4)}` })!;
+    expect(copy.content).not.toContain(first);
+    expect(copy.content).toContain('use ');
+
+    metadata.rotateGlobalSecret(ownerId, 'SHARED_KEY', second, created.generation);
+    const written = await service.execute(owner, 'memories_write', { workspaceId, scope: 'owner', name: 'rotated', content: `now ${second}` });
+    const memory = written.data as { id: string };
+    const rotated = store.knowledge.readItem({ principalId: ownerId, id: `kn_${memory.id.slice(4)}` })!;
+    expect(rotated.content).not.toContain(second);
+    expect(rotated.content).toContain('now ');
+  });
+
+  it('retires unredacted v10 copies at runner start when the owner redactor cannot be built', async () => {
+    const { service, store, metadata, ownerId } = await boundWorkspace();
+    const legacy = store.createMemory({ principalId: ownerId, scope: 'owner', name: 'marked', content: 'token tok_live_project_secret_42' });
+    const copyId = `kn_${legacy.id.slice(4)}`;
+    // The schema v18 repair links a verbatim v10 copy and marks it out of date.
+    store.database.prepare(`
+      INSERT INTO knowledge_items (id, principal_id, kind, scope, project_id, workspace_id, source_memory_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
+      VALUES (?, ?, 'memory', 'owner', NULL, NULL, ?, 'marked', 'token tok_live_project_secret_42', ?, NULL, NULL, 1, 1, 0, NULL, NULL, '{}')
+    `).run(copyId, ownerId, legacy.id, 'c'.repeat(64));
+    const failing = vi.spyOn(metadata, 'listGlobalSecrets').mockImplementation(() => { throw new Error('keyring unavailable'); });
+    service.copyPendingMemoriesToKnowledge();
+    failing.mockRestore();
+    expect(store.knowledge.readItem({ principalId: ownerId, id: copyId })).toBeNull();
+    expect(store.knowledge.pendingMemoryCopies(ownerId, Date.now())).toBe(0);
+  });
+
+  it('keeps repository knowledge to the workspace\'s own checkouts and derives the repository key itself', async () => {
+    const { service, store, ownerId, workspaceId } = await boundWorkspace();
+    for (const alias of ['api', 'docs']) mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', alias), { recursive: true });
+    const create = async (input: Record<string, unknown>) =>
+      (await service.execute(owner, 'knowledge_create', { workspaceId, kind: 'runbook', scope: 'repository', content: 'steps', ...input })).data as { id: string; repositoryKey: string; generation: number };
+    const api = await create({ title: 'API deploy', repositoryKey: 'f'.repeat(64) });
+    const docs = await create({ title: 'Docs deploy', repositoryId: 'docs' });
+    expect(api.repositoryKey).toMatch(/^[0-9a-f]{64}$/);
+    expect(api.repositoryKey).not.toBe('f'.repeat(64));
+    expect(docs.repositoryKey).not.toBe(api.repositoryKey);
+
+    const list = async (input: Record<string, unknown>) =>
+      ((await service.execute(owner, 'knowledge_list', { workspaceId, scope: 'repository', ...input })).data as { items: Array<{ id: string }> }).items.map((item) => item.id);
+    expect(await list({})).toEqual([api.id]);
+    expect(await list({ repositoryKey: docs.repositoryKey })).toEqual([api.id]);
+    expect(await list({ repositoryId: 'docs' })).toEqual([docs.id]);
+    const searched = ((await service.execute(owner, 'knowledge_search', { workspaceId, query: 'deploy', repositoryId: 'docs' })).data as { results: Array<{ item: { id: string } }> }).results.map((result) => result.item.id);
+    expect(searched).not.toContain(api.id);
+
+    // Every checkout of the workspace is reachable by id; another repository's item is not.
+    expect((await service.execute(owner, 'knowledge_read', { workspaceId, id: docs.id })).data).toMatchObject({ id: docs.id });
+    const foreign = store.knowledge.createItem({ principalId: ownerId, kind: 'runbook', scope: 'repository', repositoryKey: 'e'.repeat(64), title: 'Elsewhere', content: 'other repository' });
+    const notFound = { code: 'NOT_FOUND' };
+    await expect(service.execute(owner, 'knowledge_read', { workspaceId, id: foreign.id })).rejects.toMatchObject(notFound);
+    await expect(service.execute(owner, 'knowledge_update', { workspaceId, id: foreign.id, content: 'changed', expectedGeneration: foreign.generation })).rejects.toMatchObject(notFound);
+    await expect(service.execute(owner, 'knowledge_delete', { workspaceId, id: foreign.id, expectedGeneration: foreign.generation })).rejects.toMatchObject(notFound);
+    await expect(service.execute(owner, 'knowledge_link', { workspaceId, sourceId: api.id, targetId: foreign.id })).rejects.toMatchObject(notFound);
+    const link = store.knowledge.createLink({ principalId: ownerId, sourceId: api.id, targetId: foreign.id });
+    await expect(service.execute(owner, 'knowledge_unlink', { workspaceId, linkId: link.id })).rejects.toMatchObject(notFound);
+    const graphIds = async (input: Record<string, unknown>) => {
+      const result = await service.execute(owner, 'knowledge_graph', { workspaceId, ...input });
+      return (result.data as { nodes: Array<{ id: string }> }).nodes.map((node) => node.id);
+    };
+    expect(await graphIds({})).toEqual(expect.arrayContaining([api.id, docs.id]));
+    expect(await graphIds({})).not.toContain(foreign.id);
+    expect(await graphIds({ rootId: api.id })).not.toContain(foreign.id);
+    expect(store.knowledge.readItem({ principalId: ownerId, id: foreign.id })).toMatchObject({ content: 'other repository' });
+  });
+
   it('skips workspaces not opened from a project and projects that turned injection off', async () => {
     const { service, call, ownerId, project, workspaceId, store } = await boundWorkspace();
     store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title: 'Note', content: 'Some note.' });
@@ -297,7 +437,7 @@ describe('Project knowledge injection and suggestions', () => {
     expect(accepted.data).toMatchObject({ status: 'accepted', knowledgeItemId: expect.stringMatching(/^kn_/) });
     const itemId = (accepted.data as ProjectKnowledgeSuggestion).knowledgeItemId!;
     expect(store.knowledge.listItems({ principalId: ownerId, scope: 'project', projectId: project.id, limit: 10 }).items)
-      .toEqual([expect.objectContaining({ id: itemId, title: 'Runbook: flaky tests', content: 'Re-run with --runInBand.', tags: expect.arrayContaining(['runbook']) })]);
+      .toEqual([expect.objectContaining({ id: itemId, kind: 'note', title: 'Runbook: flaky tests', content: 'Re-run with --runInBand.', tags: expect.arrayContaining(['runbook']) })]);
     expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).toContain('Re-run with --runInBand.');
 
     await expect(call('project_knowledge_suggestion_review', { suggestionId: failed.suggestionId, decision: 'dismiss' })).rejects.toMatchObject({ code: 'CONFLICT' });

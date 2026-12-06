@@ -1,4 +1,7 @@
+import type { QueryClient } from '@tanstack/react-query';
 import { apiClient } from '@/lib/api-client';
+import { bffPrefix } from '@/lib/bff-mutation';
+import { bffQuery } from '@/lib/bff-query';
 import { agentApprovalIsActionable } from '@/lib/approvals-summary';
 
 export type GrantStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CONSUMED' | 'EXPIRED';
@@ -311,6 +314,11 @@ export const approvalsApi = {
 
 export const APPROVAL_READS = ['/approvals', '/privilege-grants', '/package-plans', '/agent-approvals'] as const;
 
+/** Refetches every approvals read after a decision, wherever it was made (the Approvals page or the assistant pane). */
+export function refreshApprovalReads(queryClient: QueryClient): Promise<unknown> {
+  return Promise.all(APPROVAL_READS.map((path) => queryClient.invalidateQueries({ queryKey: bffPrefix(path) })));
+}
+
 // ---------------------------------------------------------------------------
 // The unified approval feed (`/approvals`): one principal-scoped list over privilege grants, package
 // plans, agent action approvals, and the link-only owner-activation and reauthorization items. The shape
@@ -348,10 +356,15 @@ export type ApprovalRememberPreview = {
   scopeWarning: string;
 };
 
-export const APPROVAL_FEED_KIND_LABELS: Record<ApprovalFeedKind, string> = {
-  agent_action: 'Agent actions', privilege_grant: 'Privilege requests', package_plan: 'Package plans',
-  activation: 'Activation requests', reauthorization: 'Reconnect requests'
+/** Each kind's names: `group` heads a list grouped by kind, `item` names the kind on a single card. */
+export const APPROVAL_FEED_KIND_NAMES: Record<ApprovalFeedKind, { group: string; item: string }> = {
+  agent_action: { group: 'Agent actions', item: 'Agent action' },
+  privilege_grant: { group: 'Privilege requests', item: 'Privilege request' },
+  package_plan: { group: 'Package plans', item: 'Package plan' },
+  activation: { group: 'Activation requests', item: 'Activation request' },
+  reauthorization: { group: 'Reconnect requests', item: 'Reconnect request' }
 };
+export const approvalItemKindLabel = (item: ApprovalFeedItem): string => APPROVAL_FEED_KIND_NAMES[item.kind as ApprovalFeedKind]?.item ?? 'Other request';
 export const APPROVAL_FEED_STATE_LABELS: Record<string, string> = {
   PENDING: 'Pending', APPROVED: 'Approved', DENIED: 'Denied', EXPIRED: 'Expired', CONSUMED: 'Approved and used', RESOLVED: 'Resolved'
 };
@@ -360,6 +373,8 @@ export const APPROVAL_FEED_ITEM_ID = /^(?:apv|pvg|pkp|oar|rea)_[a-f0-9]{32}$/u;
 /** The Dashboard pages an item may link to; the server picks one, and the page still checks it. */
 export const APPROVAL_FEED_LINKS = ['/dashboard/approvals', '/dashboard/models', '/dashboard/automations', '/dashboard/integrations/github', '/dashboard/mcp-servers'] as const;
 export const APPROVAL_FEED_LIST_LIMIT = 50;
+/** The pending feed read; one cache entry shared by the Approvals page and the assistant pane. */
+export const pendingApprovalFeedQuery = () => bffQuery<unknown>('/approvals', { state: 'PENDING' });
 
 /** Reads the list body; anything that is not `{ items[] }` is treated as unreadable. */
 export function approvalFeedFrom(body: unknown): ApprovalFeed | undefined {
@@ -406,7 +421,7 @@ export function approvalItemHref(item: ApprovalFeedItem): string | undefined {
 /** Pending items grouped by kind, in a fixed order, with empty groups left out. */
 export function groupApprovalItems(items: readonly ApprovalFeedItem[]): Array<{ kind: string; label: string; items: ApprovalFeedItem[] }> {
   const known = APPROVAL_FEED_KINDS as readonly string[];
-  const groups = APPROVAL_FEED_KINDS.map((kind) => ({ kind, label: APPROVAL_FEED_KIND_LABELS[kind], items: items.filter((item) => item.kind === kind) }));
+  const groups = APPROVAL_FEED_KINDS.map((kind) => ({ kind, label: APPROVAL_FEED_KIND_NAMES[kind].group, items: items.filter((item) => item.kind === kind) }));
   const other = items.filter((item) => !known.includes(item.kind));
   return [...groups, { kind: 'other', label: 'Other requests', items: other }].filter((group) => group.items.length > 0);
 }

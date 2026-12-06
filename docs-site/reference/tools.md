@@ -1307,7 +1307,7 @@ Execute one named repository-defined hook as a bounded shell command.
 
 **List memories**
 
-List Cloud Harness memory note names across owner, repository, and workspace scopes. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
+List Cloud Harness memory note names across owner, repository, and workspace scopes. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
@@ -1324,7 +1324,7 @@ List Cloud Harness memory note names across owner, repository, and workspace sco
 
 **Read memory**
 
-Read one bounded Cloud Harness memory note by name or ID. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
+Read one bounded Cloud Harness memory note by name or ID. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
@@ -1340,7 +1340,7 @@ Read one bounded Cloud Harness memory note by name or ID. Kept as the legacy not
 
 **Write memory**
 
-Create or replace one scoped Cloud Harness memory note with optimistic concurrency. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
+Create or replace one scoped Cloud Harness memory note with optimistic concurrency. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent`
 
@@ -1823,7 +1823,7 @@ Deactivate enrolled lifecycle hooks for a workspace.
 
 **Search memories**
 
-Search scoped memory notes by literal text query and tag filters with bounded pagination. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
+Search scoped memory notes by literal text query and tag filters with bounded pagination. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
@@ -1842,7 +1842,7 @@ Search scoped memory notes by literal text query and tag filters with bounded pa
 
 **Delete memory note**
 
-Delete one scoped memory note with generation guard. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
+Delete one scoped memory note with generation guard. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.
 
 **Attributes:** <span class="badge-destructive">destructive</span>
 
@@ -1859,15 +1859,16 @@ Delete one scoped memory note with generation guard. Kept as the legacy notes fa
 
 **Create knowledge note or journal**
 
-Create a new scoped memory or chronological journal entry in the control plane with CAS generation 0.
+Create one scoped knowledge item with CAS generation 0: kind memory (a fact), note, runbook (step-by-step procedure), or journal (chronological entry); scope owner, project, workspace, or repository (the workspace's primary or repositoryId checkout).
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent`
 
 | Parameter | Type | Required | Constraints & Notes |
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
-| `kind` | `"memory"` \| `"journal"` | No | default: `"memory"` |
-| `scope` | `"owner"` \| `"project"` \| `"workspace"` | No | default: `"workspace"` |
+| `repositoryId` | `string` | No | Repository of a multi-repository workspace, by repo_ id or alias. Required for Git, worktree, finalize, recovery export, GitHub, skill-run, and hook run/activate tools when the workspace holds more than one repository; read-only discovery without it uses the primary repository. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
+| `kind` | `"memory"` \| `"journal"` \| `"note"` \| `"runbook"` | No | default: `"memory"` |
+| `scope` | `"owner"` \| `"project"` \| `"workspace"` \| `"repository"` | No | default: `"workspace"` |
 | `projectId` | `string` | No | pattern: `^prj_[A-Za-z0-9_-]{20,80}$` |
 | `title` | `string` | **Yes** | length: 1–120 |
 | `content` | `string` | **Yes** | max length: 262144 |
@@ -1882,7 +1883,7 @@ Create a new scoped memory or chronological journal entry in the control plane w
 
 **Read knowledge item**
 
-Read one scoped knowledge item by stable ID with metadata, tags, and link relationships.
+Read one scoped knowledge item by stable ID with metadata, tags, and link relationships. A repository item of a repository this workspace has not checked out answers NOT_FOUND.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
@@ -1895,7 +1896,7 @@ Read one scoped knowledge item by stable ID with metadata, tags, and link relati
 
 **Update knowledge item**
 
-Atomically update title, content, or metadata of one knowledge item with CAS expectedGeneration.
+Atomically update title, content, or metadata of one knowledge item with CAS expectedGeneration. A repository item of a repository this workspace has not checked out answers NOT_FOUND.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent`
 
@@ -1915,7 +1916,7 @@ Atomically update title, content, or metadata of one knowledge item with CAS exp
 
 **Delete knowledge item**
 
-Soft-delete one knowledge item by ID with generation guard.
+Soft-delete one knowledge item by ID with generation guard. A repository item of a repository this workspace has not checked out answers NOT_FOUND.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent`
 
@@ -1929,15 +1930,16 @@ Soft-delete one knowledge item by ID with generation guard.
 
 **List knowledge items**
 
-List knowledge items across scopes with project, journal-type, tag, and date filters.
+List knowledge items across scopes with kind, project, journal-type, tag, and date filters; repository items come only from this workspace's repository.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
 | Parameter | Type | Required | Constraints & Notes |
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
-| `kind` | `"memory"` \| `"journal"` | No | — |
-| `scope` | `"owner"` \| `"project"` \| `"workspace"` | No | — |
+| `repositoryId` | `string` | No | Repository of a multi-repository workspace, by repo_ id or alias. Required for Git, worktree, finalize, recovery export, GitHub, skill-run, and hook run/activate tools when the workspace holds more than one repository; read-only discovery without it uses the primary repository. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
+| `kind` | `"memory"` \| `"journal"` \| `"note"` \| `"runbook"` | No | — |
+| `scope` | `"owner"` \| `"project"` \| `"workspace"` \| `"repository"` | No | — |
 | `projectId` | `string` | No | pattern: `^prj_[A-Za-z0-9_-]{20,80}$` |
 | `journalType` | `"engineering-log"` \| `"decision-record"` \| `"session-reflection"` | No | — |
 | `tags` | string[] | No | — |
@@ -1949,16 +1951,17 @@ List knowledge items across scopes with project, journal-type, tag, and date fil
 
 **Hybrid search knowledge items**
 
-Perform hybrid search combining FTS5 lexical matching and semantic vector similarity with 0–100 relevance scoring.
+Perform hybrid search combining FTS5 lexical matching and semantic vector similarity with 0–100 relevance scoring; repository items come only from this workspace's repository.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
 | Parameter | Type | Required | Constraints & Notes |
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
+| `repositoryId` | `string` | No | Repository of a multi-repository workspace, by repo_ id or alias. Required for Git, worktree, finalize, recovery export, GitHub, skill-run, and hook run/activate tools when the workspace holds more than one repository; read-only discovery without it uses the primary repository. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
 | `query` | `string` | **Yes** | length: 1–512 |
 | `kinds` | string[] | No | — |
-| `scope` | `"owner"` \| `"project"` \| `"workspace"` | No | — |
+| `scope` | `"owner"` \| `"project"` \| `"workspace"` \| `"repository"` | No | — |
 | `projectId` | `string` | No | pattern: `^prj_[A-Za-z0-9_-]{20,80}$` |
 | `journalType` | `"engineering-log"` \| `"decision-record"` \| `"session-reflection"` | No | — |
 | `tags` | string[] | No | — |
@@ -1970,7 +1973,7 @@ Perform hybrid search combining FTS5 lexical matching and semantic vector simila
 
 **Link knowledge items**
 
-Create a typed relationship link between two knowledge items.
+Create a typed relationship link between two knowledge items. A repository item of a repository this workspace has not checked out answers NOT_FOUND.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent`
 
@@ -1986,7 +1989,7 @@ Create a typed relationship link between two knowledge items.
 
 **Unlink knowledge items**
 
-Remove a relationship link between two knowledge items.
+Remove a relationship link between two knowledge items. A repository item of a repository this workspace has not checked out answers NOT_FOUND.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent`
 
@@ -2003,7 +2006,7 @@ Remove a relationship link between two knowledge items.
 
 **Query knowledge neighborhood graph**
 
-Traverse and query the bounded neighborhood knowledge graph for a root node.
+Traverse and query the bounded neighborhood knowledge graph for a root node; repository items come only from this workspace's checkouts.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 

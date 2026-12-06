@@ -382,6 +382,8 @@ export function registerDashboardControlRoutes(
   })));
   router.post('/api/v1/knowledge/links', endpoint('knowledge_dashboard_link_create', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.delete('/api/v1/knowledge/links', endpoint('knowledge_dashboard_link_delete', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
+  // Owner-initiated copy of legacy memory notes into knowledge; dryRun (the default) only counts.
+  router.post('/api/v1/knowledge/memory-migration', endpoint('knowledge_dashboard_migrate_memories', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.get('/api/v1/mcp-servers', endpoint('mcp_server_list', () => ({})));
   router.post('/api/v1/mcp-servers', endpoint('mcp_server_create', (request) => (request.body && typeof request.body === 'object' ? request.body : {}), { evict: true, validateEndpoint: true }));
   router.get('/api/v1/mcp-servers/:serverId', endpoint('mcp_server_get', (request) => ({ serverId: internalId('mcps').parse(request.params.serverId) })));
