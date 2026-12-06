@@ -72,6 +72,8 @@ Only a passing verification keeps those commits. Any other outcome resets the br
 
 Only a passing verification makes `agent_result` report `VERIFIED`, never the agent's own claim. With `remediate: true`, a failure with budget left spawns a bounded remediation child. A deterministic stuck-loop guard steers, then stops, any agent that keeps repeating the same failing tool call. See [`agent_verify`](/reference/tools#agent-verify).
 
+A mission member admitted under a capability preset can orchestrate its own mission when its profile lists the brokered `mission_spawn` and `mission_status` operations and its spawn grants them. `mission_spawn` starts a child with only the prompt, tools, budget caps, isolation and preset the agent asks for; the runner makes the caller the parent and admits the child exactly as your own `agent_spawn` would: narrowed to the caller, reserved from the mission pool, under the inherited or a narrower preset, at most three levels below the root. `mission_status` shows the caller's own mission and a redacted view of its members, and nothing else. The runner broker gates and records every call. An agent still cannot verify, ship or remediate: only your `agent_verify` decides the mission.
+
 ### Knowledge and Scoped Memories
 Knowledge items are principal-isolated reference data in four kinds: `memory` (a fact), `note`, `runbook` (a procedure) and `journal` (a dated entry), in four scopes:
 - `owner`: principal-wide, across all workspaces.

@@ -40,6 +40,7 @@ export * from './agent-traces-api.js';
 export * from './agent-events-api.js';
 export * from './agent-checkpoints-api.js';
 export * from './agent-missions-api.js';
+export * from './mission-proxy-api.js';
 export * from './coding-actions.js';
 export * from './notifications-api.js';
 export * from './agent-approvals-api.js';

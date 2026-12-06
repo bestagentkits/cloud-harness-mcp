@@ -1,3 +1,10 @@
+# [2.7.0-beta.25](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.24...v2.7.0-beta.25) (2026-12-06)
+
+
+### Features
+
+* unified approvals with agent park, approval waits and approve and remember ([#801](https://github.com/bestagentkits/cloud-harness-mcp/issues/801)) ([47590bf](https://github.com/bestagentkits/cloud-harness-mcp/commit/47590bf65e4105ebdba1341001c3d268539221ac))
+
 # [2.7.0-beta.24](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.23...v2.7.0-beta.24) (2026-12-06)
 
 

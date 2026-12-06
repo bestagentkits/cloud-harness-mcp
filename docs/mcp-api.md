@@ -597,8 +597,8 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   with an opaque ID, generation, status, and replay flag—not prompt
   completion.
   The proxy-tool enum also lists the brokered operations `exec_run`,
-  `git_status`, `git_diff`, `files_write_batch`, `git_log` and `github_read`,
-  and a profile's `maxProxyOperations` may hold every entry of the enum, so an
+  `git_status`, `git_diff`, `files_write_batch`, `git_log`, `github_read`,
+  `mission_spawn` and `mission_status`, and a profile's `maxProxyOperations` may hold every entry of the enum, so an
   owner can build a profile for coding automations. The brokered operations
   are granted to an agent a coding automation starts and to an interactive
   agent spawned with a capability `preset`; in both cases the coding broker decides each call
@@ -843,6 +843,42 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   contains, with its branch. Any other worktree stays until the workspace
   closes, and a mission that lost one this way can no longer be verified
   (`WORKTREE_UNAVAILABLE`).
+- The brokered proxy operations `mission_spawn` and `mission_status` let a
+  mission member orchestrate its own mission from inside the run. An owner
+  grants them like any brokered operation: the profile's `maxProxyOperations`
+  must list them, and the agent must be spawned with a `preset` (an
+  automation workflow agent is refused `ACTION_DENIED`). Each call is decided
+  by the coding broker as a `read` under the run's pinned policy, budget and
+  kill switch, and recorded as a coding action receipt with step
+  `mission_spawn` or `mission_status`; both run in the runner and never reach
+  the executor. `mission_spawn` takes only the child's `prompt`,
+  `proxyOperations`, budget caps, `isolation` and `preset`
+  (`MissionSpawnToolInputSchema` in
+  [`packages/contracts/src/mission-proxy-api.ts`](../packages/contracts/src/mission-proxy-api.ts));
+  any other field, a parent, profile, runtime, mission, `ship` or
+  `remediate` included, is refused. The runner sets the calling agent as the
+  parent, its profile and runtime, and an idempotency key derived from the
+  tool call, then admits the child exactly as an owner `agent_spawn` with that
+  `parentAgentId`: narrowed to the caller (`FORBIDDEN`), reserved from the
+  mission pool (`LIMIT_EXCEEDED`) and admitted under the inherited or a
+  narrower preset. The child inherits the project recipes its parent run was
+  admitted with (its own list narrowed to them), and a parent whose preset run
+  cannot be read refuses the spawn (`CONFLICT`); a brokered child runs with
+  `dependencyBootstrap: "none"`, sharing the running agents' install. Because
+  the gate decides both operations as a `read`, an owner restricts
+  orchestration by leaving `mission_spawn` out of the agent's spawn, not with
+  a policy action rule. A brokered spawn may sit at most
+  `AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth` levels below the root
+  (`LIMIT_EXCEEDED`); an owner `agent_spawn` stays bounded only by the member
+  limit. `mission_status` returns the caller's mission summary and a redacted
+  view of its members (status, budget, operations, worktree branch and state,
+  terminal reason code), or of one member by `agentId`; an agent outside the
+  caller's mission, principal or workspace is `NOT_FOUND`, and a caller that is
+  not a mission member is `FORBIDDEN`. A refusal comes back as an ordinary
+  failed tool result. `mission_spawn` is replayed like a destructive
+  operation: a lost outcome is reported unknown, never retried blindly. Neither
+  operation verifies, ships or remediates: `agent_verify` stays an owner
+  tool.
 - `agent_verify` (needs `AGENT_AUTONOMY_ENABLED`; `INVALID_INPUT` for an agent
   that is not a mission root) runs the runner-side verifier and returns the
   verification at once as `RUNNING`; poll `agent_result` (or replay the same
