@@ -1,3 +1,10 @@
+# [2.7.0-beta.22](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.21...v2.7.0-beta.22) (2026-12-06)
+
+
+### Features
+
+* **agents:** lease-based update push for ship-pr remediation runs ([#797](https://github.com/bestagentkits/cloud-harness-mcp/issues/797)) ([a64c3ba](https://github.com/bestagentkits/cloud-harness-mcp/commit/a64c3ba1897b520ceca2d7e20ae3590562922e8c))
+
 # [2.7.0-beta.21](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.20...v2.7.0-beta.21) (2026-12-06)
 
 

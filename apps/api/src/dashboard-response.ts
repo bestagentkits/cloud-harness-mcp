@@ -157,7 +157,8 @@ function workspaceFinalizeProjection(data: Record<string, unknown>): Record<stri
   return pick(data, ['branch', 'commitSha', 'committed', 'pushed', 'filesChanged', 'summary', 'message', 'truncated']);
 }
 
-const agentKeys = ['agentId', 'workspaceId', 'parentAgentId', 'profileId', 'status', 'generation', 'createdAt', 'startedAt', 'terminalAt', 'expiresAt', 'terminalReason', 'outcomeUnknown', 'proxyOperations'] as const;const agentBudgetKeys = ['ttlSeconds', 'maxOutputBytes', 'maxInputTokens', 'maxOutputTokens', 'maxCostMicros'] as const;
+const agentKeys = ['agentId', 'workspaceId', 'parentAgentId', 'profileId', 'status', 'generation', 'createdAt', 'startedAt', 'terminalAt', 'expiresAt', 'terminalReason', 'outcomeUnknown', 'proxyOperations'] as const;
+const agentBudgetKeys = ['ttlSeconds', 'maxOutputBytes', 'maxInputTokens', 'maxOutputTokens', 'maxCostMicros'] as const;
 const agentUsageKeys = ['inputTokens', 'outputTokens', 'costMicros', 'outputBytes', 'eventCount', 'toolTimeMs', 'wallTimeMs'] as const;
 /** One log event may be 65 KB on the runner; the browser gets a bounded slice. */
 const AGENT_LOG_CONTENT_LIMIT = 4_000;
@@ -169,7 +170,69 @@ const AGENT_LOG_CONTENT_LIMIT = 4_000;
  */
 function agentProjection(value: unknown): Record<string, unknown> {
   const source = value && typeof value === 'object' ? value as Record<string, unknown> : {};
-  return { ...pick(source, agentKeys), budget: pick(source.budget, agentBudgetKeys), usage: pick(source.usage, agentUsageKeys) };
+  return {
+    ...pick(source, agentKeys), budget: pick(source.budget, agentBudgetKeys), usage: pick(source.usage, agentUsageKeys),
+    ...(source.mission ? { mission: missionProjection(source.mission) } : {}),
+    // The worktree path stays in the runner; the cockpit names the worktree and its branch.
+    ...(source.worktree ? { worktree: pick(source.worktree, ['name', 'branch', 'baseSha', 'state']) } : {}),
+    ...(source.supervision ? { supervision: pick(source.supervision, ['repeatedFailures', 'steered']) } : {})
+  };
+}
+
+const missionAmountKeys = ['costMicros', 'inputTokens', 'outputTokens'] as const;
+const MAX_PROJECTED_VERIFICATION_ITEMS = 64;
+/** A recipe output tail is already redacted and bounded by the runner; the browser gets a shorter slice. */
+const RECIPE_OUTPUT_TAIL_LIMIT = 2_000;
+
+/** The shared mission pool: caps, reserved, settled and remaining amounts, and the recipe names to verify. */
+function missionProjection(value: unknown): Record<string, unknown> {
+  const source = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const definitionOfDone = source.definitionOfDone && typeof source.definitionOfDone === 'object'
+    ? pick(source.definitionOfDone, ['recipes', 'allowCiChanges', 'timeoutMs'])
+    : null;
+  return {
+    ...pick(source, ['rootAgentId', 'state', 'activeChildren', 'members', 'deadlineAt']),
+    budget: pick(source.budget, ['maxCostMicros', 'maxInputTokens', 'maxOutputTokens', 'maxDurationSeconds', 'maxConcurrentChildren']),
+    reserved: pick(source.reserved, missionAmountKeys),
+    settled: pick(source.settled, missionAmountKeys),
+    remaining: pick(source.remaining, missionAmountKeys),
+    definitionOfDone
+  };
+}
+
+function boundedList(value: unknown): unknown[] {
+  return Array.isArray(value) ? value.slice(0, MAX_PROJECTED_VERIFICATION_ITEMS) : [];
+}
+
+/** Runner verification evidence: verdict, reconciled branches, conflicts, recipe results and path findings. */
+function verificationProjection(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object') return null;
+  const source = value as Record<string, unknown>;
+  return {
+    ...pick(source, ['verificationId', 'rootAgentId', 'state', 'code', 'attempt', 'baseSha', 'headSha', 'remediationAgentId', 'stale', 'startedAt', 'finishedAt']),
+    reconciled: boundedList(source.reconciled).map((entry) => pick(entry, ['agentId', 'branch', 'commitSha', 'merged'])),
+    conflicts: boundedList(source.conflicts).map((entry) => {
+      const conflict = pick(entry, ['agentId']);
+      const paths = entry && typeof entry === 'object' ? boundedList((entry as Record<string, unknown>).paths) : [];
+      return { ...conflict, paths: paths.filter((path) => typeof path === 'string') };
+    }),
+    recipes: boundedList(source.recipes).map((entry) => {
+      const recipe = pick(entry, ['name', 'ok', 'exitCode', 'errorCode', 'durationMs']);
+      const tail = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).outputTail : undefined;
+      const text = typeof tail === 'string' ? tail : '';
+      return { ...recipe, outputTail: text.length > RECIPE_OUTPUT_TAIL_LIMIT ? `… truncated\n${text.slice(-RECIPE_OUTPUT_TAIL_LIMIT)}` : text };
+    }),
+    pathFindings: boundedList(source.pathFindings).map((entry) => pick(entry, ['path', 'rule']))
+  };
+}
+
+/** The runner verdict on one agent. Effect-ledger detail, lease accounting and prompts stay in the runner. */
+function agentResultProjection(data: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...pick(data, ['agentId', 'workspaceId', 'status', 'ready', 'outcome', 'nextAction', 'terminalReasonCode', 'outcomeUnknown', 'durationMs']),
+    ...(data.mission ? { mission: missionProjection(data.mission) } : {}),
+    ...(data.verification !== undefined ? { verification: verificationProjection(data.verification) } : {})
+  };
 }
 
 /** Bounded log events: an oversized event is truncated with an explicit marker. */
@@ -265,9 +328,11 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'workspace_repo_status',
   'agent_list',
   'agent_status',
+  'agent_result',
   'agent_logs',
   'agent_message',
   'agent_cancel',
+  'agent_verify',
   'tasks_status',
   'tasks_cancel',
   'tasks_graph',
@@ -564,6 +629,8 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
     return { agents };
   }
   if (operation === 'agent_status') return agentProjection(data.agent ?? data);
+  if (operation === 'agent_result') return agentResultProjection(data);
+  if (operation === 'agent_verify') return { verification: verificationProjection(data.verification), replayed: data.replayed === true };
   if (operation === 'agent_logs') {
     return {
       agentId: data.agentId, cursor: data.cursor, nextCursor: data.nextCursor, retainedBaseCursor: data.retainedBaseCursor,

@@ -580,6 +580,13 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
     });
   });
 
+  router.get('/api/v1/agents/:agentId/result', async (request: DashboardRequest, response, next) => {
+    await call(runner, request, response, next, 'agent_result', {
+      agentId: agentId.parse(request.params.agentId),
+      ...(typeof request.query.workspaceId === 'string' ? { workspaceId: workspaceId.parse(request.query.workspaceId) } : {})
+    });
+  });
+
   router.get('/api/v1/agents/:agentId/logs', async (request: DashboardRequest, response, next) => {
     await call(runner, request, response, next, 'agent_logs', {
       agentId: agentId.parse(request.params.agentId),
@@ -596,6 +603,12 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
 
   router.post('/api/v1/agents/:agentId/cancel', async (request: DashboardRequest, response, next) => {
     await call(runner, request, response, next, 'agent_cancel', withPathIds(request.body, {
+      agentId: agentId.parse(request.params.agentId)
+    }));
+  });
+
+  router.post('/api/v1/agents/:agentId/verify', async (request: DashboardRequest, response, next) => {
+    await call(runner, request, response, next, 'agent_verify', withPathIds(request.body, {
       agentId: agentId.parse(request.params.agentId)
     }));
   });

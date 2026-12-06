@@ -62,6 +62,16 @@ Agents started with `agent_spawn` receive the workspace's applicable instruction
 ### Persisted Agent Sessions
 When the operator sets `AGENT_SESSION_PERSISTENCE_ENABLED=true` (off by default), the runner keeps each new agent's conversation in its own state store, never in the agent container. Once an agent ends and `agent_status` reports `session.continuable`, `agent_spawn` with `continueFrom` starts a *new* agent (its own ID, container, lease, and budget) on the same model profile that first replays that conversation and then receives the new `prompt`. A run is never resumed in place (`run.resumable` is always `false`), each agent can be continued once, and closing the workspace or the retention window deletes the stored sessions. A continuation never repeats the earlier run's workspace edits: the runner keeps a receipt per proxied tool call, a repeated call gets the recorded result, and a call the earlier run left unanswered is closed with its settled outcome. A lost mutation is judged from workspace state and never issued again; one it cannot prove either way reaches the agent as `EFFECT_UNKNOWN`, so inspect the named paths before asking for the work again. See [`agent_spawn`](/reference/tools#agent-spawn) and the [environment variables](/reference/environment-variables).
 
+### Agent Missions and Verification
+When the operator sets `AGENT_AUTONOMY_ENABLED=true`, `agent_spawn` with `mission` makes a root agent a mission. Every agent of its lineage reserves its full caps out of one shared pool: cost, input and output tokens, a wall-clock deadline, and a limit on concurrent children. A child can never get more operations, budget or preset than its parent, and a child that names no preset inherits its parent's. Children spawned with `isolation: "worktree"` each work in their own linked worktree and branch, so parallel edits do not collide. The worktree is not a sandbox: every agent still runs in the same executor. When the agents finish, `agent_verify` runs the runner-side verifier:
+1. It checks the pending changes and refuses to commit credential-like files or `.worktrees/` paths.
+2. It commits the checkout, then merges each succeeded child's branch in a fixed order onto the checkout's current branch. A conflict is reported, never overwritten.
+3. It checks the changed paths and runs the owner-pinned recipes of the Definition of Done.
+
+Only a passing verification keeps those commits. Any other outcome resets the branch to its head before verification and leaves the files in the working tree.
+
+Only a passing verification makes `agent_result` report `VERIFIED`, never the agent's own claim. With `remediate: true`, a failure with budget left spawns a bounded remediation child. A deterministic stuck-loop guard steers, then stops, any agent that keeps repeating the same failing tool call. See [`agent_verify`](/reference/tools#agent-verify).
+
 ### Scoped Memories
 Persistent notes stored in SQLite `StateStore` v5 isolated by `principal_id` across 3 scopes:
 - `owner`: Principal-wide notes persistent across all workspaces.

@@ -104,6 +104,29 @@ beforeEach(async () => {
           ownerId: 'internal-owner', containerName: 'executor-secret', workspacePath: '/host/jobs/private', prompt: 'do the thing'
         }
       ] } };
+      if (operation === 'agent_result' || operation === 'agent_verify') {
+        const verification = {
+          verificationId: `ver_${'a'.repeat(32)}`, rootAgentId: `agent_${'g'.repeat(24)}`, state: 'FAILED', code: 'RECIPE_FAILED', attempt: 1,
+          baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40), remediationAgentId: null, stale: false,
+          startedAt: '2026-08-17T00:01:00.000Z', finishedAt: '2026-08-17T00:02:00.000Z',
+          reconciled: [{ agentId: `agent_${'g'.repeat(24)}`, branch: null, commitSha: 'b'.repeat(40), merged: true, workspacePath: '/host/jobs/private' }],
+          conflicts: [], pathFindings: [{ path: '.env', rule: 'credential-like' }],
+          recipes: [{ name: 'test', ok: false, exitCode: 1, errorCode: null, durationMs: 40, outputTail: `${'y'.repeat(5_000)}TAIL` }]
+        };
+        if (operation === 'agent_verify') return { ok: true, message: 'verified', truncated: false, data: { verification, replayed: false } };
+        return { ok: true, message: 'result', truncated: false, data: {
+          agentId: `agent_${'g'.repeat(24)}`, workspaceId, generation: 3, status: 'SUCCEEDED', ready: true, outcome: 'FAILED', nextAction: 'REMEDIATE',
+          terminalReason: 'do the thing', terminalReasonCode: null, outcomeUnknown: false, durationMs: 1_000,
+          lease: { ownerId: 'internal-owner' },
+          mission: {
+            rootAgentId: `agent_${'g'.repeat(24)}`, state: 'OPEN', activeChildren: 0, members: 3, deadlineAt: '2026-08-17T01:00:00.000Z',
+            budget: { maxCostMicros: 3_000, maxInputTokens: 300, maxOutputTokens: 30, maxDurationSeconds: 600, maxConcurrentChildren: 2 },
+            reserved: { costMicros: 0, inputTokens: 0, outputTokens: 0 }, settled: { costMicros: 1_000, inputTokens: 100, outputTokens: 10 },
+            remaining: { costMicros: 2_000, inputTokens: 200, outputTokens: 20 }, definitionOfDone: { recipes: ['test'] }
+          },
+          verification
+        } };
+      }
       if (operation === 'agent_logs') return { ok: true, message: 'logs', truncated: false, data: {
         agentId: `agent_${'g'.repeat(24)}`, cursor: '0', nextCursor: '1', retainedBaseCursor: '0', truncated: false, hasMore: false,
         events: [{ cursor: '0', nextCursor: '1', timestamp: '2026-08-17T00:00:30.000Z', type: 'tool.call', content: `hello ${'x'.repeat(5_000)}` }]
@@ -679,6 +702,36 @@ describe('dashboard BFF', () => {
     expect(logs.json.data.events[0].content).toContain('… truncated');
     expect(logs.json.data.events[0].content.length).toBeLessThan(4_100);
     expect(logs.json.data.events[0].type).toBe('tool.call');
+  });
+
+  it('projects the runner verdict and verification evidence, and forwards verify with the path agent id', async () => {
+    const agent = `agent_${'g'.repeat(24)}`;
+    const result = await send(`/api/v1/agents/${agent}/result`);
+    expect(result.status).toBe(200);
+    const raw = JSON.stringify(result.json);
+    for (const forbidden of ['internal-owner', '/host/jobs', 'do the thing']) expect(raw, forbidden).not.toContain(forbidden);
+    expect(result.json.data).toMatchObject({
+      outcome: 'FAILED', nextAction: 'REMEDIATE',
+      mission: { members: 3, remaining: { costMicros: 2_000 }, definitionOfDone: { recipes: ['test'] } },
+      verification: { state: 'FAILED', code: 'RECIPE_FAILED', pathFindings: [{ path: '.env', rule: 'credential-like' }] }
+    });
+    const tail = result.json.data.verification.recipes[0].outputTail as string;
+    expect(tail.endsWith('TAIL')).toBe(true);
+    expect(tail.length).toBeLessThan(2_100);
+
+    const session = await send('/api/v1/session');
+    const cookie = String(session.headers['set-cookie']?.[0] ?? '').split(';')[0] ?? '';
+    const headers = { origin: 'https://dashboard.example', cookie, 'content-type': 'application/json', 'x-csrf-token': session.json.csrfToken };
+    const verified = await send(`/api/v1/agents/${agent}/verify`, { method: 'POST', headers, body: JSON.stringify({ idempotencyKey: 'verify-0001', remediate: true }) });
+    expect(verified.status).toBe(200);
+    expect(verified.json.data).toMatchObject({ replayed: false, verification: { state: 'FAILED' } });
+    expect(calls.findLast((call) => call.operation === 'agent_verify')?.input).toEqual({ agentId: agent, idempotencyKey: 'verify-0001', remediate: true });
+
+    // A verify without the CSRF header never reaches the runner.
+    calls = [];
+    const refused = await send(`/api/v1/agents/${agent}/verify`, { method: 'POST', headers: { origin: 'https://dashboard.example', cookie, 'content-type': 'application/json' }, body: JSON.stringify({ idempotencyKey: 'verify-0002' }) });
+    expect(refused.status).toBe(403);
+    expect(calls.some((call) => call.operation === 'agent_verify')).toBe(false);
   });
 
   it('serves the workspace-scoped agent list and rejects an unknown agent status', async () => {
