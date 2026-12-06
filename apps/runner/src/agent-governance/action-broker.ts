@@ -27,6 +27,7 @@ import {
   type GateDecision,
   type RunnerResponse
 } from '@cloud-harness/contracts';
+import { hintFor, type AlternativeHintInput } from './alternative-hint.js';
 import type { AgentActionTraceSink } from '../agent-trace-recorder.js';
 import { traceInputDigest } from '../agent-trace-recorder.js';
 import { CodingActionStore, type CodingActionRecord } from './action-store.js';
@@ -194,6 +195,11 @@ function refusal(code: string, message: string, data?: Record<string, unknown>):
     error: { code: 'FORBIDDEN', message: `${code}: ${message}`.slice(0, 2_000), retryable: false },
     truncated: false
   };
+}
+
+/** A refusal of an agent tool call, carrying the allowed alternative computed from the decision. */
+function agentRefusal(code: string, message: string, data: Record<string, unknown> | undefined, hint: Omit<AlternativeHintInput, 'refusalCode'>): RunnerResponse {
+  return refusal(code, message, { ...(data ?? {}), alternativeHint: hintFor({ refusalCode: code, ...hint }) });
 }
 
 /** Splits a plain command into argv; null when it contains anything but plain tokens. */
@@ -607,12 +613,12 @@ export class CodingActionBroker implements ActionBroker {
     const binding = this.bindingForAgent(request.ownerId, request.workspaceId, request.agentId, request.agentGeneration)
       ?? this.bindingForWorkspace(request.ownerId, request.workspaceId);
     if (!binding) {
-      if (brokeredOnly) return refusal('ACTION_DENIED', `${request.operation} is available only to a coding workflow or preset agent`);
+      if (brokeredOnly) return agentRefusal('ACTION_DENIED', `${request.operation} is available only to a coding workflow or preset agent`, undefined, { reasonCode: null, step: null, actionClass: null });
       return await inner(request);
     }
     if (!EDIT_OPERATIONS.has(request.operation) && !brokeredOnly) return await inner(request);
     if (!(CODING_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
-      return refusal('ACTION_DENIED', `${request.operation} is not part of the coding tool set`);
+      return agentRefusal('ACTION_DENIED', `${request.operation} is not part of the coding tool set`, undefined, { reasonCode: null, step: null, actionClass: null });
     }
     const agent = { agentId: request.agentId, generation: request.agentGeneration, requestId: request.requestId };
     const key = `agent:${request.agentId}:${request.agentGeneration}:${request.requestId}`;
@@ -628,7 +634,7 @@ export class CodingActionBroker implements ActionBroker {
       descriptor = { version: 1, actionClass: 'test', repository: binding.repository, ...(cwd !== '.' ? { paths: [cwd] } : {}), ...(argv ? { command: argv } : {}) };
       if (!argv) {
         const record = this.refuse({ ...base, step, descriptor: { version: 1, actionClass: 'test', repository: binding.repository } }, 'COMMAND_UNSUPPORTED');
-        return refusal('COMMAND_UNSUPPORTED', 'commands must be plain space-separated tokens without shell syntax', { actionId: record.actionId });
+        return agentRefusal('COMMAND_UNSUPPORTED', 'commands must be plain space-separated tokens without shell syntax', { actionId: record.actionId }, { reasonCode: null, step, actionClass: 'test' });
       }
       // The broker owns these fields: an agent command never runs privileged, detached or with a grant.
       const { approvalGrantToken: _grant, ...rest } = toolInput;
@@ -647,30 +653,30 @@ export class CodingActionBroker implements ActionBroker {
     }
     if (this.workspaces.repositoryCount(request.workspaceId) > 1) {
       const record = this.refuse({ ...base, step, descriptor }, 'REPOSITORY_AMBIGUOUS');
-      return refusal('REPOSITORY_AMBIGUOUS', 'the coding workspace holds more than one repository', { actionId: record.actionId });
+      return agentRefusal('REPOSITORY_AMBIGUOUS', 'the coding workspace holds more than one repository', { actionId: record.actionId }, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     if (binding.kind === 'interactive' && (binding.workspaceId !== request.workspaceId || binding.agentGeneration !== request.agentGeneration)) {
-      return refusal('ACTION_DENIED', 'the tool request does not belong to the admitted agent');
+      return agentRefusal('ACTION_DENIED', 'the tool request does not belong to the admitted agent', undefined, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     const startedAt = this.now();
     const admission = await this.begin({ ...base, step, descriptor, signal: request.signal });
     if (admission.refusal !== null) {
-      return refusal('ACTION_DENIED', admission.refusal, { actionId: admission.record.actionId });
+      return agentRefusal('ACTION_DENIED', admission.refusal, { actionId: admission.record.actionId }, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     if (!admission.allowed) {
       this.traceRefusal(binding, admission.record, request.requestId);
       const code = admission.decision === null ? 'CODING_DISABLED'
         : admission.decision.decision === 'REQUIRE_APPROVAL' ? 'ACTION_REQUIRES_APPROVAL' : 'ACTION_DENIED';
-      return refusal(code, admission.decision?.reasonCode ?? 'coding is disabled on this instance', {
+      return agentRefusal(code, admission.decision?.reasonCode ?? 'coding is disabled on this instance', {
         actionId: admission.record.actionId, decision: admission.decision?.decision ?? 'DENY', reasonCode: admission.record.reasonCode
-      });
+      }, { reasonCode: admission.decision?.reasonCode ?? null, step, actionClass: descriptor.actionClass });
     }
     if (admission.replayed && admission.record.state !== 'INTENT') {
-      return refusal('ACTION_DENIED', 'this tool request was already brokered', { actionId: admission.record.actionId });
+      return agentRefusal('ACTION_DENIED', 'this tool request was already brokered', { actionId: admission.record.actionId }, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     if (!this.dispatched(admission.record)) {
       // Another writer settled this action first; dispatching it again could act twice.
-      return refusal('ACTION_DENIED', 'this tool request was already brokered', { actionId: admission.record.actionId });
+      return agentRefusal('ACTION_DENIED', 'this tool request was already brokered', { actionId: admission.record.actionId }, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     try {
       const result = await inner({ ...request, toolInput });
