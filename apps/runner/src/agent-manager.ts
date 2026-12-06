@@ -1166,11 +1166,6 @@ export class AgentManager {
     return success('Agent status', 'profileId' in record ? this.publicStatus(record) : this.compactedStatus(record));
   }
 
-  /**
-   * The runner's verdict on an agent, derived from its persisted terminal state and effect ledger.
-   * A successful run is UNVERIFIED: nothing here checks the task's Definition of Done, and the
-   * model's own claim never makes it VERIFIED.
-   */
   /** The post-run knowledge suggestion card, present only when this generation produced one. */
   private knowledgeSuggestionField(record: AgentRecord): { knowledgeSuggestion?: ProjectKnowledgeSuggestionCard } {
     if (!terminalStatuses.has(record.status) || !this.dependencies.knowledgeSuggestionCard) return {};
@@ -1182,6 +1177,11 @@ export class AgentManager {
     }
   }
 
+  /**
+   * The runner's verdict on an agent, derived from its persisted terminal state and effect ledger.
+   * A successful run is UNVERIFIED: nothing here checks the task's Definition of Done, and the
+   * model's own claim never makes it VERIFIED.
+   */
   private result(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
     if (!this.config.autonomyEnabled) {
       throw new HarnessError('NOT_SUPPORTED', 'agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance', 400, false);

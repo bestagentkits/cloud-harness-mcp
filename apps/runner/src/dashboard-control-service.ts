@@ -388,6 +388,7 @@ export class DashboardControlService {
           if (result === 'environment_confirmation_required') {
             throw new HarnessError('INVALID_INPUT', 'pinning an environment injects its secrets into every workspace opened from this project; confirm it with confirmEnvironmentInjection', 400, false);
           }
+          if (result === 'not_found') throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
           if (result === 'environment_not_in_project') throw new HarnessError('INVALID_INPUT', 'the pinned environment must be an active environment of this project', 400, false);
           return mutation('Project defaults saved', result);
         }

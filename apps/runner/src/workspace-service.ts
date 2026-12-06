@@ -1282,8 +1282,16 @@ export class WorkspaceService {
       const network = this.agentManager?.hostsDependencyAccessAgents() === true ? {} : { networkProfile: 'network-none' };
       const result = await this.open(ownerId, { projectId, ...network, idempotencyKey: openKey });
       const workspace = this.store.byIdempotency(ownerId, openKey);
-      if (!result.ok || !workspace || workspace.status !== 'ACTIVE') {
-        throw new HarnessError('UNAVAILABLE', 'the project workspace could not be opened', 503, true);
+      if (workspace && (workspace.status === 'FAILED' || workspace.status === 'CLOSED')) {
+        // The derived key replays this workspace, so retrying the same spawn key can never succeed.
+        throw new HarnessError('CONFLICT', `the project workspace for this idempotency key is ${workspace.status}; retry with a new idempotencyKey`, 409, false);
+      }
+      if (!result.ok) {
+        const error = result.error ?? { code: 'UNAVAILABLE' as const, message: 'the project workspace could not be opened', retryable: true };
+        return { ...result, error };
+      }
+      if (!workspace || workspace.status !== 'ACTIVE') {
+        throw new HarnessError('UNAVAILABLE', `the project workspace is ${workspace?.status ?? 'not ready'}`, 503, true);
       }
       targetWorkspace = workspace;
       opened = (result.data as { project?: ProjectLaunchSummary } | undefined)?.project;
@@ -5956,6 +5964,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         return await this.spawnFromProject(ownerId, validated);
       }
       const targetWorkspace = this.requireWorkspace(ownerId, workspaceId, false, true);
+      // A workspace opened from a Project keeps that project's narrow-only agent defaults even when
+      // the call names only the workspace; one whose project is gone admits no new agent.
+      if (operation === 'agent_spawn' && this.metadata?.projectDefaults.hasWorkspaceBinding(ownerId, targetWorkspace.id)) {
+        const bound = this.metadata.projectDefaults.projectOfWorkspace(ownerId, targetWorkspace.id);
+        if (bound === null) {
+          throw new HarnessError('CONFLICT', 'the project this workspace was opened from no longer exists; open a new workspace to start an agent', 409, false);
+        }
+        return await this.spawnFromProject(ownerId, { ...validated, projectId: bound, workspaceId: targetWorkspace.id });
+      }
       // A spawn's guidance selector is normalized to the stable id (or dropped for a single repository,
       // keeping its idempotency payload unchanged) and an unknown repository is refused before admission.
       if (operation === 'agent_spawn' && validated.repositoryId !== undefined) {

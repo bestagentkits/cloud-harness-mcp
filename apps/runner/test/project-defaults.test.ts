@@ -115,7 +115,7 @@ describe('Project defaults on the Dashboard control plane', () => {
   it('hides a project and its defaults from another principal', async () => {
     const { call, project } = fixture();
     await expect(call('project_defaults_get', { projectId: project.id }, intruder)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: { preset: 'research' } }, intruder)).rejects.toThrow();
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: { preset: 'research' } }, intruder)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     await expect(call('project_knowledge_suggestion_list', { projectId: project.id }, intruder)).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });
@@ -282,6 +282,36 @@ describe('agent_spawn({ projectId })', () => {
     expect(open).toHaveBeenCalledTimes(1);
     expect(open.mock.calls[0]![1]).not.toHaveProperty('networkProfile');
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('applies the project defaults to a plain spawn on a project workspace, and refuses one whose project is gone', async () => {
+    const { service, call, project, environment, dispatch, ownerId, metadata } = withManager();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    const opened = await service.execute(owner, 'workspace_open', { projectId: project.id, networkProfile: 'network-none', idempotencyKey: 'bound-open' });
+    const workspaceId = (opened.data as { workspaceId: string }).workspaceId;
+    // Naming only the workspace never escapes the project's narrow-only preset.
+    await expect(service.execute(owner, 'agent_spawn', { workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'bound-wide', preset: 'full-autonomy' }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(dispatch).not.toHaveBeenCalled();
+    const spawned = await service.execute(owner, 'agent_spawn', { workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'bound-plain' });
+    expect((spawned.data as { input: Record<string, unknown> }).input).toMatchObject({ preset: 'ship-pr', profileId: 'fast', projectId: project.id, workspaceId });
+
+    metadata.deleteEnvironment(ownerId, environment.id, environment.generation);
+    const current = metadata.listProjects(ownerId).find((entry) => entry.id === project.id)!;
+    expect(metadata.deleteProject(ownerId, project.id, current.generation)).toBeTruthy();
+    await expect(service.execute(owner, 'agent_spawn', { workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'bound-gone' }))
+      .rejects.toMatchObject({ code: 'CONFLICT', retryable: false });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a retried spawn whose derived project workspace ended, asking for a new idempotency key', async () => {
+    const { service, call, project, environment, dispatch, store } = withManager();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    const spawned = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix it.', proxyOperations: ['files_read'], idempotencyKey: 'ended-spawn' });
+    store.update((spawned.data as { workspaceId: string }).workspaceId, { status: 'FAILED' });
+    await expect(service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix it.', proxyOperations: ['files_read'], idempotencyKey: 'ended-spawn' }))
+      .rejects.toMatchObject({ code: 'CONFLICT', retryable: false, message: expect.stringContaining('new idempotencyKey') });
+    expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
   it('refuses another principal\'s project, a wider preset, and a workspace of another project', async () => {

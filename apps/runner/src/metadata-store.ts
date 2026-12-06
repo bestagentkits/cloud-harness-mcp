@@ -150,7 +150,8 @@ export class MetadataStore {
    * explicit owner authorization: it must name an active environment of this same project, and
    * setting or changing it requires `confirmEnvironmentInjection`, recorded with the audit event.
    * Returns `environment_confirmation_required` or `environment_not_in_project` for those
-   * refusals, and undefined for a missing project or a stale generation.
+   * refusals, `not_found` for a project that is missing or another principal's, and undefined for
+   * a stale generation.
    */
   setProjectDefaults(
     principalId: string,
@@ -158,10 +159,11 @@ export class MetadataStore {
     expectedGeneration: number,
     defaults: ProjectDefaults | null,
     confirmEnvironmentInjection: boolean
-  ): ProjectDefaultsRecord | 'environment_confirmation_required' | 'environment_not_in_project' | undefined {
+  ): ProjectDefaultsRecord | 'environment_confirmation_required' | 'environment_not_in_project' | 'not_found' | undefined {
     return transaction(this.database, () => {
       const current = this.projectDefaults.get(principalId, projectId);
-      if (!current || current.generation !== expectedGeneration) return undefined;
+      if (!current) return 'not_found';
+      if (current.generation !== expectedGeneration) return undefined;
       const environmentId = defaults?.environmentId;
       let confirmedAt: number | null = null;
       const now = Date.now();
