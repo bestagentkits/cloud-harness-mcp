@@ -88,6 +88,13 @@ describe('install container', () => {
     expect(args).toContain('npm_config_ignore_scripts=true');
     expect(NPM_LOCKFILE_INSTALL_SCRIPT).toContain('npm ci --ignore-scripts');
     expect(NPM_LOCKFILE_INSTALL_SCRIPT).toContain('/node_modules/');
+    // npm refuses to load one file as both the user and the global config, so each has its own empty file.
+    const userconfig = /--userconfig (\S+)/u.exec(NPM_LOCKFILE_INSTALL_SCRIPT)?.[1];
+    const globalconfig = /--globalconfig (\S+)/u.exec(NPM_LOCKFILE_INSTALL_SCRIPT)?.[1];
+    expect(userconfig).toBeDefined();
+    expect(globalconfig).toBeDefined();
+    expect(userconfig).not.toBe(globalconfig);
+    for (const file of [userconfig, globalconfig]) expect(NPM_LOCKFILE_INSTALL_SCRIPT).toContain(`: > ${file}\n`);
     // The registry is a positional argument to a fixed script, never part of the script text.
     expect(args.slice(-4)).toEqual(['-c', NPM_LOCKFILE_INSTALL_SCRIPT, 'coding-install', REGISTRY]);
   });

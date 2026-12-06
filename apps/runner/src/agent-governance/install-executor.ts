@@ -93,7 +93,8 @@ export const NPM_INSTALL_STAGE = '.cloud-harness-npm-stage';
  * install in a staging directory that holds only copies of `package.json` and the admitted
  * `package-lock.json`. No repository npm configuration is read: not the checkout's `.npmrc`, not an
  * `npm-shrinkwrap.json` (whose presence refuses the install), and not a parent `package.json`
- * workspace declaration. User and global config point at an empty file. The installed tree is then moved
+ * workspace declaration. User and global config each point at their own empty, read-only file (npm
+ * refuses to load one file as both). The installed tree is then moved
  * into the checkout with a same-filesystem rename. Nothing in the script comes from the repository, the
  * agent or the workflow; the registry arrives as a positional argument. When the runner admitted the
  * lockfile itself, the SHA-256 of the bytes it admitted is the second argument, and the staged copy must
@@ -133,10 +134,13 @@ mkdir "$stage"
 cat package.json > "$stage/package.json"
 cat package-lock.json > "$stage/package-lock.json"
 check_lockfile "$stage/package-lock.json"
-: > /tmp/cloud-harness-home/empty-npmrc
+rm -f /tmp/cloud-harness-home/empty-user-npmrc /tmp/cloud-harness-home/empty-global-npmrc
+: > /tmp/cloud-harness-home/empty-user-npmrc
+: > /tmp/cloud-harness-home/empty-global-npmrc
+chmod 0444 /tmp/cloud-harness-home/empty-user-npmrc /tmp/cloud-harness-home/empty-global-npmrc
 cd "$stage"
 npm ci --ignore-scripts --no-audit --no-fund --workspaces=false \\
-  --userconfig /tmp/cloud-harness-home/empty-npmrc --globalconfig /tmp/cloud-harness-home/empty-npmrc \\
+  --userconfig /tmp/cloud-harness-home/empty-user-npmrc --globalconfig /tmp/cloud-harness-home/empty-global-npmrc \\
   --registry "$registry"
 cd ..
 check_lockfile "$stage/package-lock.json"
