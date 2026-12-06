@@ -20,7 +20,23 @@ curl -fsSL https://raw.githubusercontent.com/bestagentkits/cloud-harness-mcp/mai
 
 - **Caddy Ingress:** Automatically requests and renews Let's Encrypt TLS certificates, proxying traffic to the loopback ingress `127.0.0.1:3100`.
 - **Cloudflare Tunnel:** Connects `cloudflared` directly to the `ingress` network, exposing zero host listening ports.
-- **Management:** Uses the `cloudharness` CLI (`cloudharness status`, `cloudharness logs`, `cloudharness token`).
+- **Management:** Uses the `cloudharness` CLI (`cloudharness status`, `cloudharness logs`, `cloudharness token`, `cloudharness doctor`, `cloudharness connect <client>`).
+
+### Choose a capability profile
+
+Instead of turning features on one flag at a time, set `CLOUD_HARNESS_PROFILE` in the env file the API and runner share:
+
+| Profile | What it turns on by default |
+|---|---|
+| `minimal` (default) | Nothing beyond the core workspaces, files, git and exec. An instance that never sets the variable behaves exactly as before. |
+| `standard` | Agent traces, notifications, packages, agent session persistence and Agent Events v2. |
+| `autonomous` | Everything in `standard`, plus agent policies, automations, coding automations, approvals, autonomy, missions and the Decision Plane purposes (each still needs a stored TypeSafe key). |
+
+A profile only supplies defaults. Any flag you set yourself wins, so `AGENT_CODING_ENABLED=false` still switches coding automations off under `autonomous`, and turning off a prerequisite such as `AUTOMATIONS_ENABLED=false` also keeps the flags that depend on it off. A profile never changes the network profile, egress attestation, authentication, CSP or CSRF checks, and it does not configure managed agents, which still need their image, gateway and model profiles. The [configuration guide](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/configuration.md#deployment-capability-profiles) has the details.
+
+### Check an instance with `doctor`
+
+`cloudharness doctor` checks a running instance from inside the runner container: the effective profile and which flags it set, the runner configuration, Docker access, the dependency-access egress attestation, GitHub authorization, the authentication mode and OAuth redirect settings, and the agent model profiles. It exits non-zero when a check fails, and `--json` prints the report as JSON. It reports whether each secret is present and never prints a value. To print a client configuration for this instance, use `cloudharness connect <client>` ([Connecting MCP Clients](/connect#generate-a-client-configuration)).
 
 ### 2. Traditional NGINX Reverse Proxy Runbook
 

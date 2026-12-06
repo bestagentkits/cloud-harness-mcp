@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { ApiConfigSchema, type ApiConfig } from '@cloud-harness/contracts';
+import { ApiConfigSchema, resolveDeploymentProfile, type ApiConfig } from '@cloud-harness/contracts';
 
 function secret(name: string): string | undefined {
   const file = process.env[`${name}_FILE`];
@@ -12,7 +12,10 @@ const environment = (name: string): string | undefined => process.env[name];
 const csv = (value: string | undefined, fallback = '') => (value ?? fallback).split(',').map((entry) => entry.trim()).filter(Boolean);
 
 export function loadApiConfig(): ApiConfig {
+  // CLOUD_HARNESS_PROFILE only fills in flags the environment left unset; an explicit value always wins.
+  const profile = resolveDeploymentProfile(process.env);
   return ApiConfigSchema.parse({
+    deploymentProfile: profile.profile,
     host: process.env.API_HOST,
     port: process.env.API_PORT,
     ownerId: process.env.OWNER_ID,
@@ -53,7 +56,7 @@ export function loadApiConfig(): ApiConfig {
     deweeTenantId: environment('DEWEE_TENANT_ID') || undefined,
     deweeAgentId: environment('DEWEE_AGENT_ID') || undefined,
     deweeChatTimeoutMs: environment('DEWEE_CHAT_TIMEOUT_MS') || undefined,
-    automationsEnabled: environment('AUTOMATIONS_ENABLED'),
+    automationsEnabled: profile.environment.AUTOMATIONS_ENABLED,
     agentkitAuthEnabled: environment('AGENTKIT_AUTH_ENABLED'),
     agentkitAuthIssuer: environment('AGENTKIT_AUTH_ISSUER'),
     agentkitAuthResource: environment('AGENTKIT_AUTH_RESOURCE'),

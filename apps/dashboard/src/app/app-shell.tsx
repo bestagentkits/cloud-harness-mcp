@@ -1,5 +1,5 @@
 import { useRouterState } from '@tanstack/react-router';
-import { BotMessageSquareIcon, CommandIcon, LogOutIcon, MenuIcon, PanelLeftCloseIcon, PanelLeftOpenIcon } from 'lucide-react';
+import { BotMessageSquareIcon, CommandIcon, LogOutIcon, MenuIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PictureInPicture2Icon, XIcon } from 'lucide-react';
 import { lazy, type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ClassicDashboardLink } from '@/components/feedback/classic-dashboard-link';
 import { NavProgress } from '@/components/feedback/nav-progress';
@@ -43,8 +43,22 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteLoaded, setPaletteLoaded] = useState(false);
   // Each click toggles the assistant; the widget and its chunk load on the first one only.
+  // Docked, the click also shows or hides the pane, which stays mounted while hidden so the
+  // conversation survives; floating, the widget toggles its own popup.
+  const docked = preferences.assistantLayout === 'docked';
   const [assistantSignal, setAssistantSignal] = useState(0);
-  const toggleAssistant = useCallback(() => setAssistantSignal((count) => count + 1), []);
+  const [paneOpen, setPaneOpen] = useState(false);
+  const [paneHost, setPaneHost] = useState<HTMLDivElement | null>(null);
+  const toggleAssistant = useCallback(() => {
+    setAssistantSignal((count) => count + 1);
+    if (docked) setPaneOpen((open) => !open);
+  }, [docked]);
+  // Docking from the preferences dialog shows the pane at once if the assistant is in use.
+  const [dockedSeen, setDockedSeen] = useState(docked);
+  if (dockedSeen !== docked) {
+    setDockedSeen(docked);
+    setPaneOpen(docked && assistantSignal > 0);
+  }
   const headingRef = useRef<HTMLHeadingElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const pathname = useRouterState({ select: (state) => state.matches[state.matches.length - 1]?.pathname ?? '' });
@@ -128,7 +142,16 @@ export function AppShell({ children }: { children: ReactNode }) {
             </Button>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" className="size-8" aria-label="Assistant" aria-haspopup="dialog" data-testid="assistant-trigger" onPointerEnter={() => { void loadAssistant(); }} onClick={toggleAssistant}>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8"
+                  aria-label="Assistant"
+                  {...(docked ? { 'aria-expanded': paneOpen, 'aria-controls': 'assistant-pane' } : { 'aria-haspopup': 'dialog' as const })}
+                  data-testid="assistant-trigger"
+                  onPointerEnter={() => { void loadAssistant(); }}
+                  onClick={toggleAssistant}
+                >
                   <BotMessageSquareIcon aria-hidden="true" />
                 </Button>
               </TooltipTrigger>
@@ -159,8 +182,31 @@ export function AppShell({ children }: { children: ReactNode }) {
           <CommandPalette open={paletteOpen} onOpenChange={openPalette} onToggleSidebar={toggleSidebar} onOpenAssistant={toggleAssistant} />
         </Suspense>
       ) : null}
+      {docked ? (
+        <aside
+          id="assistant-pane"
+          aria-label="Assistant"
+          hidden={!paneOpen}
+          data-testid="assistant-pane"
+          onKeyDown={(event) => { if (event.key === 'Escape' && !event.defaultPrevented) setPaneOpen(false); }}
+          className="fixed inset-0 z-50 flex flex-col bg-background lg:sticky lg:top-0 lg:z-auto lg:h-dvh lg:w-[min(28rem,38vw)] lg:shrink-0 lg:border-l"
+        >
+          <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b px-3">
+            <h2 className="text-sm font-semibold">Assistant</h2>
+            <div className="flex items-center gap-1">
+              <Button variant="ghost" size="icon" className="size-8" aria-label="Undock assistant" title="Undock assistant" onClick={() => updatePreferences({ assistantLayout: 'floating' })}>
+                <PictureInPicture2Icon aria-hidden="true" />
+              </Button>
+              <Button variant="ghost" size="icon" className="size-8" aria-label="Close assistant pane" title="Close assistant pane" onClick={() => setPaneOpen(false)}>
+                <XIcon aria-hidden="true" />
+              </Button>
+            </div>
+          </div>
+          <div ref={setPaneHost} className="flex min-h-0 flex-1 flex-col" />
+        </aside>
+      ) : null}
       {assistantSignal > 0 ? (
-        <Suspense fallback={null}><DeweeAssistant openSignal={assistantSignal} /></Suspense>
+        <Suspense fallback={null}><DeweeAssistant openSignal={assistantSignal} layout={preferences.assistantLayout} paneHost={docked ? paneHost : null} /></Suspense>
       ) : null}
     </div>
   );

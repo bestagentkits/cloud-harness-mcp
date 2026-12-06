@@ -1806,8 +1806,11 @@ Three rules hold for every action:
   confirmation; `navigate`, `read`, filter and open-wizard actions change only
   what the page shows and run directly. A `mutate` or `destructive` action only
   prepares a request. The Dashboard validates the agent's arguments strictly,
-  builds the exact typed body itself, and shows the method, path and body in a
-  confirmation dialog. It sends that stored request only after the operator
+  builds the exact typed body itself, and shows it in a confirmation dialog: a
+  plain-language card (effect, risk badge, the fields it sets) derived from
+  that same request, with the exact method, path and body behind "Inspect raw
+  payload". The card only reads the stored request; it is never a second
+  source of what is sent. It sends that stored request only after the operator
   clicks confirm; dismissing the dialog is a denial reported to the agent.
   Agent arguments never reach the API as a raw payload, and no action is ever
   executed automatically. Creating secrets or API keys and deciding approvals
@@ -1821,7 +1824,9 @@ Three rules hold for every action:
   text; the operator's toast shows that message. The BFF backstop applies the
   same redaction as page context to every `dewee-action-result` block in a
   chat message, so results of reads and writes are stripped too; the
-  operator's own typed words are forwarded as written.
+  operator's own typed words are forwarded as written. The docked assistant
+  pane's step list keeps only each action's name and outcome, in memory; the
+  only thing persisted for it is the floating-or-docked display preference.
 - **The widget holds no stored credential.** Every widget request sends the
   in-memory CSRF header and the session cookie. The widget's own visitor token
   is removed from `localStorage` as soon as the widget writes it, so it lives

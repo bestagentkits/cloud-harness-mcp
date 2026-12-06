@@ -1,5 +1,6 @@
 export * from './api-key-api.js';
 export * from './config.js';
+export * from './deployment-profile.js';
 export * from './identifiers.js';
 export * from './typesafe-schemas.js';
 export * from './decision-plane.js';
