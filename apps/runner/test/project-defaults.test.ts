@@ -10,6 +10,7 @@ import { DashboardControlService } from '../src/dashboard-control-service.js';
 import { MetadataStore } from '../src/metadata-store.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
+import { TaskRecipeStore } from '../src/agent-governance/task-recipes.js';
 
 const docker = vi.hoisted(() => ({
   runDocker: vi.fn(async (args: string[]) => {
@@ -91,6 +92,26 @@ const defaults = (environmentId: string): ProjectDefaultsInput => ({
   preset: 'safe-coding'
 });
 
+const DIGEST = 'd'.repeat(64);
+const STALE = 'e'.repeat(64);
+
+/** Wires the owner recipe approvals into the runner and approves `names` for acme/api at `digest`. */
+function approveRecipes(context: ReturnType<typeof fixture>, names: Array<'test' | 'lint'>, principalId = context.ownerId, digest = DIGEST): TaskRecipeStore {
+  const recipes = new TaskRecipeStore(context.store.database);
+  context.service.useTaskRecipes(recipes);
+  for (const name of names) {
+    recipes.observe(principalId, 'acme/api', [{ name, argv: ['npm', 'run', name], source: 'package.json', manifestDigest: digest }]);
+    recipes.approve(principalId, 'acme/api', name, ['npm', 'run', name], digest);
+  }
+  return recipes;
+}
+
+const recipeDefaults = (names: Array<'test' | 'lint'>, digest = DIGEST): ProjectDefaultsInput => ({
+  repositoryUrl: 'https://github.com/acme/api',
+  preset: 'safe-coding',
+  recipes: names.map((name) => ({ repository: 'acme/api', name, manifestDigest: digest }))
+});
+
 describe('Project defaults on the Dashboard control plane', () => {
   it('requires an explicit confirmation to pin an environment, and only one of the same project', async () => {
     const { call, project, environment, otherEnvironment, metadata, ownerId } = fixture();
@@ -110,6 +131,40 @@ describe('Project defaults on the Dashboard control plane', () => {
     // A stale generation is refused, never applied over a newer write.
     await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 1, defaults: null })).rejects.toThrow();
     expect(metadata.listAudit(ownerId, 50).filter((event) => event.action === 'project.defaults_updated')).toHaveLength(2);
+  });
+
+  it('saves only recipes the owner approves at exactly the listed manifest digest', async () => {
+    const context = fixture();
+    const { call, project, metadata, ownerId } = context;
+    // No recipe store, or no approval yet: nothing can be listed.
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: recipeDefaults(['test']) })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    const recipes = approveRecipes(context, ['test']);
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: recipeDefaults(['test', 'lint']) })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: recipeDefaults(['test'], STALE) })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    const saved = await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: recipeDefaults(['test']) });
+    expect(saved.ok).toBe(true);
+    const read = await call('project_defaults_get', { projectId: project.id });
+    expect(read.data).toMatchObject({ defaults: { recipes: [{ repository: 'acme/api', name: 'test', manifestDigest: DIGEST }] } });
+    expect(metadata.listAudit(ownerId, 10).find((event) => event.action === 'project.defaults_updated')?.details).toMatchObject({ recipeCount: 1 });
+    // A revoked approval refuses the next save that still lists the recipe.
+    recipes.revoke(ownerId, 'acme/api', 'test');
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 1, defaults: recipeDefaults(['test']) })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+  });
+
+  it('reads an existing defaults row without recipes as listing none', async () => {
+    const { call, project } = fixture();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: { repositoryUrl: 'https://github.com/acme/api', preset: 'research' } });
+    const read = await call('project_defaults_get', { projectId: project.id });
+    expect((read.data as { defaults: { recipes: unknown[] } }).defaults.recipes).toEqual([]);
+  });
+
+  it('never counts another principal\'s approval toward a project recipe', async () => {
+    const context = fixture();
+    approveRecipes(context, ['test'], context.intruderId);
+    await expect(context.call('project_defaults_set', { projectId: context.project.id, expectedGeneration: 0, defaults: recipeDefaults(['test']) }))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(context.call('project_defaults_set', { projectId: context.project.id, expectedGeneration: 0, defaults: recipeDefaults(['test']) }, intruder))
+      .rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 
   it('hides a project and its defaults from another principal', async () => {
@@ -312,6 +367,48 @@ describe('agent_spawn({ projectId })', () => {
     await expect(service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix it.', proxyOperations: ['files_read'], idempotencyKey: 'ended-spawn' }))
       .rejects.toMatchObject({ code: 'CONFLICT', retryable: false, message: expect.stringContaining('new idempotencyKey') });
     expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('admits the project task recipes in the same call, and lets the caller only narrow them', async () => {
+    const context = withManager();
+    const { service, call, project, dispatch } = context;
+    approveRecipes(context, ['test', 'lint']);
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: recipeDefaults(['test', 'lint']) });
+    const spawned = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix the failing test.', proxyOperations: ['files_read'], idempotencyKey: 'recipe-spawn-all' });
+    expect((spawned.data as { project: { applied: string[]; recipes: string[] } }).project).toMatchObject({ recipes: ['test', 'lint'] });
+    expect((spawned.data as { project: { applied: string[] } }).project.applied).toContain('recipes');
+    expect(dispatch.mock.calls[0]![4]).toEqual({ projectRecipes: recipeDefaults(['test', 'lint']).recipes });
+    // The digest-pinned list never rides in the caller input the agent manager re-validates.
+    expect(dispatch.mock.calls[0]![3]).not.toHaveProperty('recipes');
+
+    const narrowed = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Lint only.', proxyOperations: ['files_read'], idempotencyKey: 'recipe-spawn-lint', recipes: ['lint'] });
+    expect((narrowed.data as { project: { narrowed: string[]; recipes: string[] } }).project).toMatchObject({ recipes: ['lint'], narrowed: expect.arrayContaining(['recipes']) });
+    expect(dispatch.mock.calls[1]![4]).toEqual({ projectRecipes: [{ repository: 'acme/api', name: 'lint', manifestDigest: DIGEST }] });
+
+    await expect(service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Build it.', proxyOperations: ['files_read'], idempotencyKey: 'recipe-spawn-wide', recipes: ['build'] }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(service.execute(intruder, 'agent_spawn', { projectId: project.id, prompt: 'Lint only.', proxyOperations: ['files_read'], idempotencyKey: 'recipe-spawn-intruder', recipes: ['lint'] }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses caller recipes on a spawn that is not a project launch', async () => {
+    const { service, dispatch } = withManager();
+    const plain = await service.execute(owner, 'workspace_open', { repositoryUrl: 'https://github.com/acme/api', networkProfile: 'network-none', idempotencyKey: 'plain-recipe-open' });
+    await expect(service.execute(owner, 'agent_spawn', {
+      workspaceId: (plain.data as { workspaceId: string }).workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'plain-recipe', preset: 'research', recipes: ['test']
+    })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('lists the project task recipes in workspace_capabilities without digests', async () => {
+    const context = withManager();
+    approveRecipes(context, ['test']);
+    await context.call('project_defaults_set', { projectId: context.project.id, expectedGeneration: 0, defaults: recipeDefaults(['test']) });
+    const capabilities = await context.service.execute(owner, 'workspace_capabilities', {});
+    const entry = (capabilities.data as { projects: Array<Record<string, unknown>> }).projects.find((item) => item.projectId === context.project.id);
+    expect(entry).toMatchObject({ recipes: [{ repository: 'acme/api', name: 'test' }] });
+    expect(JSON.stringify(entry)).not.toContain(DIGEST);
   });
 
   it('refuses another principal\'s project, a wider preset, and a workspace of another project', async () => {

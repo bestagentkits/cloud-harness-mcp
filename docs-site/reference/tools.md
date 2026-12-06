@@ -2057,7 +2057,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 | Parameter | Type | Required | Constraints & Notes |
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
-| `projectId` | `string` | No | Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile and ship recipe apply when the call omits them; a call may only narrow them. Another principal's project returns NOT_FOUND. (pattern: `^prj_[A-Za-z0-9_-]{20,80}$`) |
+| `projectId` | `string` | No | Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile, ship recipe and task recipes apply when the call omits them; a call may only narrow the preset and task recipes. Another principal's project returns NOT_FOUND. (pattern: `^prj_[A-Za-z0-9_-]{20,80}$`) |
 | `prompt` | `string` | **Yes** | min length: 1 |
 | `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
 | `profileId` | `string` | No | Model profile to run on. Omitted uses the default model profile the owner set on the Dashboard Models page, and fails with a configure remediation when none is set; a continuation inherits the profile of the agent it continues and refuses a different one. (pattern: `^[A-Za-z0-9._-]{1,80}$`) |
@@ -2075,6 +2075,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 | `dependencyBootstrap` | `"auto"` \| `"lockfile"` \| `"none"` | No | Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there. |
 | `preset` | `"research"` \| `"safe-coding"` \| `"ship-pr"` \| `"full-autonomy"` | No | Capability preset to run under, bound to the owner policy. It must be at or below the preset the Global or Project policy binds; it unlocks the policy-gated brokered tools, and every action is decided by the policy gate and recorded. Omitted runs an ordinary agent without brokered tools. |
 | `ship` | `object` | No | Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded. |
+| `recipes` | string[] | No | Project launches only: the task recipes of the workspace repository this preset agent may run without asking, a subset of the recipes the project lists (an empty list admits none). Omitted admits every recipe the project lists for that repository. A recipe the project does not list is FORBIDDEN; one whose owner approval no longer pins the project digest refuses the spawn. |
 
 ### `agent_status`
 

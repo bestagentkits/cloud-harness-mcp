@@ -347,3 +347,8 @@ Quoted keys and `_` for `-` count as the setting they name. The commit shown is 
 so read the script text rather than trusting the commit.
 Approving is possible only here, never through MCP. Approvals and revokes are
 recorded in the [audit log](/dashboard/audit).
+
+A project can offer approved recipes to the preset agents it launches: tick
+them under **Task recipes** in the project's [launch defaults](/dashboard/projects).
+Revoking or re-approving a recipe a project lists makes its next launch fail
+until you save the project defaults again.

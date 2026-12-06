@@ -2,7 +2,7 @@
 
 A Project can carry owner-set **launch defaults**: repositories, a pinned
 environment, skill sets, toolkits, a capability preset, a model profile, a ship
-recipe, and knowledge settings. With them, one call opens a workspace or starts
+recipe, owner-approved task recipes, and knowledge settings. With them, one call opens a workspace or starts
 an agent for that project.
 
 Only the owner sets defaults, on the Dashboard project page. No MCP tool writes
@@ -43,6 +43,26 @@ used, and `narrowed` lists the fields your call narrowed.
 - The model profile and ship recipe are defaults you may replace; neither
   grants anything beyond the effective preset.
 
+## Task recipes
+
+A project may list owner-approved task recipes (`test`, `lint`, `typecheck`,
+`build`) for its repositories; `workspace_capabilities` shows them under each
+project's `recipes`. A preset agent launched from the project gets the listed
+recipes of its workspace repository in the same call, and its `exec_run`
+with `recipe` runs only those without asking. Pass `recipes` to narrow them:
+
+<!-- cloudharness-example:agent_spawn
+{"projectId":"prj_aaaaaaaaaaaaaaaaaaaaaaaa","prompt":"Make the lint recipe pass without changing behaviour.","proxyOperations":["files_read","files_write","exec_run"],"recipes":["lint"],"idempotencyKey":"spawn-project-lint-1"}
+-->
+
+- Omit `recipes` for every listed recipe of the repository; `[]` admits none.
+- A name the project does not list returns `FORBIDDEN`; `recipes` without a
+  preset, or outside a project launch, returns `INVALID_INPUT`.
+- If the owner revoked or re-approved a listed recipe, the spawn fails with
+  `FORBIDDEN` (`RECIPE_APPROVAL_REQUIRED`) naming it. Tell the owner to save
+  the project defaults again; do not retry around it.
+- `data.project.recipes` names the recipes the launch admitted.
+
 ## Calls only narrow
 
 | You may | Refused |
@@ -52,6 +72,7 @@ used, and `narrowed` lists the fields your call narrowed.
 | Choose `network-none` | `dependency-access` when the project sets `network-none` |
 | Pick a subset of the project skill sets and toolkits | Other skill sets, toolkits, `skillOverrides`, or `kitLocks` over pinned content |
 | Ask for a preset at or below the project preset | A wider preset (`FORBIDDEN`) |
+| Name fewer task recipes (`recipes`) | A recipe the project does not list for the repository |
 
 The preset is still checked against the owner's agent policy, so a project
 never grants more than that policy allows.
@@ -86,6 +107,6 @@ the user it is there rather than trying to save it yourself.
 | Code | Meaning | Next step |
 | --- | --- | --- |
 | `NOT_FOUND` | Unknown project, or not yours | Re-read `workspace_capabilities` |
-| `FORBIDDEN` | A field widens the defaults, or the preset exceeds policy | Drop the field or narrow it |
+| `FORBIDDEN` | A field widens the defaults, the preset exceeds policy, or a listed recipe is no longer approved at its digest (`RECIPE_APPROVAL_REQUIRED`) | Drop the field or narrow it; for a recipe, ask the owner to save the project defaults again |
 | `INVALID_INPUT` | No default repositories, or the environment pin lacks the owner authorization or left the project | Ask the owner to fix the defaults on the Dashboard |
 | `CONFLICT` | `workspaceId` of another project, a workspace whose project was deleted, a project workspace for this key that ended `FAILED`/`CLOSED`, or a retry that no longer matches after the defaults changed | Use a workspace of this project, or retry with a new idempotency key |

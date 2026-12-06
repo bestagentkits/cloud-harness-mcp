@@ -197,12 +197,12 @@ A Project can hold owner-set launch defaults, edited on the Dashboard project
 page and never over MCP: the repository or multi-repository topology, a pinned
 `environmentId`, the network profile, pinned skill sets and toolkits, the
 capability preset, the default model profile, the ship recipe
-(`verifyCommand`, `baseBranch`) and knowledge settings. The schema is
+(`verifyCommand`, `baseBranch`), task recipes and knowledge settings. The schema is
 `ProjectDefaultsSchema` in
 [`packages/contracts/src/project-defaults.ts`](../packages/contracts/src/project-defaults.ts);
 `workspace_capabilities` lists the caller's projects under `projects` (names,
-counts, whether an environment is pinned, the preset and profile, never a
-secret).
+counts, whether an environment is pinned, the preset and profile, the listed
+task recipes by repository and name, never a secret or digest).
 
 - `workspace_open({ projectId })` expands the defaults into an ordinary open and
   reports what it applied and narrowed in `data.project`
@@ -240,6 +240,23 @@ secret).
   authority. A profile only chooses the model and its budget, and a caller
   ship recipe still needs a project preset that admits shipping, and stays
   bounded by the effective preset and owner policy.
+- Task recipes (`recipes`: `{ repository, name, manifestDigest }` entries) are
+  the owner-approved repository recipes the project offers to preset agents.
+  The Dashboard saves an entry only while the owner's recipe approval pins
+  exactly that digest (`INVALID_INPUT` otherwise); rows saved before the field
+  existed list none. A project launch of a preset agent admits the project
+  recipes of the workspace repository in the same call; `agent_spawn` may
+  pass `recipes` (names) to narrow them, down to `[]`, and a name the project
+  does not list for that repository is `FORBIDDEN` (`recipes`). Recipes need a
+  preset (`INVALID_INPUT` without one), and outside a project launch `recipes`
+  is `INVALID_INPUT`. Admission re-checks every admitted recipe: a revoked
+  approval, or one that now pins another digest, refuses the spawn with
+  `FORBIDDEN` (`RECIPE_APPROVAL_REQUIRED`) naming the recipe. The run records
+  the admitted names and digests; only those run without asking, and only
+  while the approval still pins the admitted digest, so any other recipe
+  requires approval. A project that lists no recipe, launched without
+  `recipes`, leaves preset agents exactly as before: the owner's approval alone
+  decides. `data.project.recipes` names what the launch admitted.
 - The environment pin is an explicit owner authorization recorded at the
   Project level: setting or changing it on the Dashboard requires a
   confirmation stored with the `project.defaults_updated` audit event. A pin

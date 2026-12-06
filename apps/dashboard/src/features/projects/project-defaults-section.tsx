@@ -17,8 +17,9 @@ import { formatDateTime } from '@/lib/format';
 import { FormDialog } from '../shared/form-dialog';
 import {
   DEFAULTS_TEMPLATE, defaultsBody, defaultsFrom, draftText, parseDefaultsDraft, pinNeedsConfirmation,
-  type ProjectDefaultsRecord, projectDefaultsPath, repositorySummary
+  type ProjectDefaultsRecord, projectDefaultsPath, recipeSummary, repositorySummary
 } from './project-defaults-model';
+import { ProjectRecipesPicker } from './project-recipes-picker';
 import { displayName, type Environment } from './project-model';
 import { useFencedMutation } from './use-fenced-mutation';
 
@@ -74,7 +75,7 @@ function DefaultsEditor({ record, environments, open, onOpenChange }: {
           .catch((error: unknown) => { if (error instanceof ConflictError) setConfirmed(false); });
       }}
     >
-      <Field label="Defaults (JSON)" description="Fields: repositoryUrl and ref, or repositories with primaryRepositoryAlias; environmentId; networkProfile; skillSets; toolkits; preset; profileId; ship; knowledge.">
+      <Field label="Defaults (JSON)" description="Fields: repositoryUrl and ref, or repositories with primaryRepositoryAlias; environmentId; networkProfile; skillSets; toolkits; preset; profileId; ship; recipes; knowledge.">
         <Textarea
           rows={16}
           spellCheck={false}
@@ -84,6 +85,7 @@ function DefaultsEditor({ record, environments, open, onOpenChange }: {
           onChange={(event) => { setText(event.target.value); setParseError(undefined); }}
         />
       </Field>
+      <ProjectRecipesPicker open={open} draft={draft} onChange={(next) => { setText(JSON.stringify(next, null, 2)); setParseError(undefined); }} />
       {needsConfirmation ? (
         <div className="grid gap-2 rounded-md border border-warning/50 bg-warning/10 p-3" data-testid="environment-pin-confirmation">
           <p className="text-sm">
@@ -126,6 +128,7 @@ export function ProjectDefaultsSection({ projectId, environments }: { projectId:
           }
           const environment = environments.find((candidate) => candidate.id === defaults.environmentId);
           const repositories = repositorySummary(defaults);
+          const recipes = recipeSummary(defaults);
           return (
             <DetailList
               items={[
@@ -137,6 +140,7 @@ export function ProjectDefaultsSection({ projectId, environments }: { projectId:
                 { label: 'Skill sets', value: defaults.skillSets?.length ? defaults.skillSets.map((entry) => `${entry.skillSetId} (generation ${entry.expectedGeneration})`).join(', ') : 'None' },
                 { label: 'Toolkits', value: defaults.toolkits?.length ? `${defaults.toolkits.length} pinned` : 'None' },
                 { label: 'Ship recipe', value: defaults.ship?.verifyCommand ? `${defaults.ship.verifyCommand} → ${defaults.ship.baseBranch ?? 'default branch'}` : 'None' },
+                { label: 'Task recipes', value: recipes.length ? <ul className="grid gap-0.5 break-all">{recipes.map((line) => <li key={line}>{line}</li>)}</ul> : 'None listed (your approvals decide)' },
                 { label: 'Knowledge', value: defaults.knowledge?.inject === false ? 'Not injected' : `Injected, up to ${defaults.knowledge?.maxBytes ?? 8192} bytes${defaults.knowledge?.suggestAfterRuns === false ? '' : '; suggestions after notable runs'}` },
                 { label: 'Generation', value: record.generation }
               ]}

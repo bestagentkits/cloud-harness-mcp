@@ -6,6 +6,8 @@ import {
   type ProjectDefaults,
   type ProjectLaunchField,
   type ProjectLaunchSummary,
+  type ProjectRecipe,
+  type TaskRecipeName,
   type ToolkitSelection
 } from '@cloud-harness/contracts';
 import type { ProjectDefaultsRecord } from './project-defaults-store.js';
@@ -205,19 +207,60 @@ export type ProjectAgentDefaults = {
   preset?: CapabilityPreset;
   profileId?: string;
   ship?: ProjectDefaults['ship'];
+  /**
+   * The project recipes the launch admits for the workspace repository, each with the digest the
+   * project pins. Undefined when the project lists none and the call names none: recipe approval
+   * alone then decides, as for any preset agent. An empty list admits no recipe.
+   */
+  recipes?: ProjectRecipe[];
   applied: ProjectLaunchField[];
   narrowed: ProjectLaunchField[];
 };
 
 /**
+ * The project recipes a launch admits. They apply only to a preset agent, because only its commands
+ * pass the gate that honours them, so a call that names recipes without a preset is refused rather
+ * than silently ignored. A recipe the project does not list for the workspace repository is a
+ * widening. The owner's approval of each admitted digest is re-checked at admission and at every
+ * run, never here.
+ */
+function resolveProjectRecipes(
+  defaults: ProjectDefaults | null,
+  repository: string | null,
+  requested: TaskRecipeName[] | undefined,
+  preset: CapabilityPreset | undefined,
+  applied: ProjectLaunchField[],
+  narrowed: ProjectLaunchField[]
+): ProjectRecipe[] | undefined {
+  const listed = defaults?.recipes ?? [];
+  if (requested !== undefined && preset === undefined) throw new ProjectLaunchInputError('recipes apply to a preset agent; pass a preset or omit recipes');
+  if (preset === undefined || (listed.length === 0 && requested === undefined)) return undefined;
+  const offered = repository === null ? [] : listed.filter((recipe) => recipe.repository === repository);
+  if (requested === undefined) {
+    if (offered.length > 0) applied.push('recipes');
+    return offered;
+  }
+  for (const name of requested) {
+    if (!offered.some((recipe) => recipe.name === name)) {
+      throw new ProjectWideningError('recipes', `the project does not list the ${name} recipe for ${repository ?? 'this workspace repository'}`);
+    }
+  }
+  if (requested.length < offered.length) narrowed.push('recipes');
+  return offered.filter((recipe) => requested.includes(recipe.name));
+}
+
+/**
  * The agent launch fields a project-bound `agent_spawn` takes from the Project. A caller preset
  * must be at or below the project preset (it is still admitted against the owner policy
  * afterwards); a caller ship recipe needs a project preset that admits shipping. The project ship
- * recipe applies only while the resolved preset admits shipping.
+ * recipe applies only while the resolved preset admits shipping. `repository` is the recipe key
+ * of the workspace checkout (null when it is not one GitHub repository), which selects the
+ * project recipes the launch may admit.
  */
 export function resolveProjectAgentDefaults(
   defaults: ProjectDefaults | null,
-  input: { preset?: CapabilityPreset; profileId?: string; ship?: ProjectDefaults['ship']; continueFrom?: string }
+  input: { preset?: CapabilityPreset; profileId?: string; ship?: ProjectDefaults['ship']; continueFrom?: string; recipes?: TaskRecipeName[] },
+  repository: string | null = null
 ): ProjectAgentDefaults {
   const applied: ProjectLaunchField[] = [];
   const narrowed: ProjectLaunchField[] = [];
@@ -239,11 +282,13 @@ export function resolveProjectAgentDefaults(
   if (input.ship !== undefined && pinnedPreset !== undefined && !presetWithin('ship-pr', pinnedPreset)) {
     throw new ProjectWideningError('ship', 'the project preset does not admit shipping');
   }
+  const recipes = resolveProjectRecipes(defaults, repository, input.recipes, preset, applied, narrowed);
   if (defaults?.knowledge.inject) applied.push('knowledge');
   return {
     ...(preset === undefined ? {} : { preset }),
     ...(profileId === undefined ? {} : { profileId }),
     ...(ship === undefined ? {} : { ship }),
+    ...(recipes === undefined ? {} : { recipes }),
     applied,
     narrowed
   };

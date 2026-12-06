@@ -144,6 +144,50 @@ describe('resolveProjectAgentDefaults', () => {
   it('does not impose the project profile on a continuation', () => {
     expect(resolveProjectAgentDefaults(defaults, { continueFrom: `agent_${'c'.repeat(24)}` })).not.toHaveProperty('profileId');
   });
+
+  describe('task recipes', () => {
+    const DIGEST = 'd'.repeat(64);
+    const withRecipes = ProjectDefaultsSchema.parse({
+      ...multi,
+      recipes: [
+        { repository: 'acme/api', name: 'test', manifestDigest: DIGEST },
+        { repository: 'acme/api', name: 'lint', manifestDigest: DIGEST },
+        { repository: 'acme/docs', name: 'build', manifestDigest: DIGEST }
+      ]
+    });
+
+    it('admits every project recipe of the workspace repository when the call names none', () => {
+      const resolved = resolveProjectAgentDefaults(withRecipes, {}, 'acme/api');
+      expect(resolved.recipes?.map((recipe) => recipe.name)).toEqual(['test', 'lint']);
+      expect(resolved.applied).toEqual(['preset', 'profileId', 'ship', 'recipes', 'knowledge']);
+      // Another repository of the project offers only its own recipes; a non-GitHub checkout none.
+      expect(resolveProjectAgentDefaults(withRecipes, {}, 'acme/docs').recipes).toEqual([withRecipes.recipes[2]]);
+      expect(resolveProjectAgentDefaults(withRecipes, {}, null)).toMatchObject({ recipes: [] });
+    });
+
+    it('lets a call narrow the project recipes, down to none', () => {
+      const narrowed = resolveProjectAgentDefaults(withRecipes, { recipes: ['lint'] }, 'acme/api');
+      expect(narrowed.recipes).toEqual([withRecipes.recipes[1]]);
+      expect(narrowed.narrowed).toEqual(['recipes']);
+      const none = resolveProjectAgentDefaults(withRecipes, { recipes: [] }, 'acme/api');
+      expect(none.recipes).toEqual([]);
+      expect(none.narrowed).toEqual(['recipes']);
+    });
+
+    it('refuses a recipe the project does not list for the workspace repository', () => {
+      expect(() => resolveProjectAgentDefaults(withRecipes, { recipes: ['typecheck'] }, 'acme/api')).toThrow(ProjectWideningError);
+      expect(() => resolveProjectAgentDefaults(withRecipes, { recipes: ['build'] }, 'acme/api')).toThrow(/does not list the build recipe/u);
+      // A project without recipes offers none, so any named recipe widens.
+      expect(() => resolveProjectAgentDefaults(defaults, { recipes: ['test'] }, 'acme/api')).toThrow(ProjectWideningError);
+    });
+
+    it('refuses recipes without a preset, and leaves a project without recipes unrestricted', () => {
+      const presetless = ProjectDefaultsSchema.parse({ repositoryUrl: 'https://github.com/acme/api' });
+      expect(() => resolveProjectAgentDefaults(presetless, { recipes: ['test'] }, 'acme/api')).toThrow(ProjectLaunchInputError);
+      expect(resolveProjectAgentDefaults(defaults, {}, 'acme/api')).not.toHaveProperty('recipes');
+      expect(resolveProjectAgentDefaults(null, { preset: 'research' }, 'acme/api')).not.toHaveProperty('recipes');
+    });
+  });
 });
 
 describe('ProjectDefaultsSchema', () => {
@@ -151,5 +195,24 @@ describe('ProjectDefaultsSchema', () => {
     expect(ProjectDefaultsSchema.safeParse({ ship: { verifyCommand: 'npm test', baseBranch: 'dev' } }).success).toBe(false);
     expect(ProjectDefaultsSchema.safeParse({ repositoryUrl: 'https://github.com/a/b', repositories: [{ url: 'https://github.com/a/c', alias: 'c' }] }).success).toBe(false);
     expect(ProjectDefaultsSchema.safeParse({ knowledge: { maxBytes: 1_000_000 } }).success).toBe(false);
+  });
+
+  it('defaults recipes to none and rejects duplicate recipes or a repository the project does not open', () => {
+    const recipe = { repository: 'acme/api', name: 'test', manifestDigest: 'd'.repeat(64) };
+    expect(ProjectDefaultsSchema.parse({}).recipes).toEqual([]);
+    expect(ProjectDefaultsSchema.safeParse({ repositoryUrl: 'https://github.com/acme/api', recipes: [recipe] }).success).toBe(true);
+    expect(ProjectDefaultsSchema.safeParse({ recipes: [recipe, recipe] }).success).toBe(false);
+    expect(ProjectDefaultsSchema.safeParse({ repositoryUrl: 'https://github.com/acme/other', recipes: [recipe] }).success).toBe(false);
+    expect(ProjectDefaultsSchema.safeParse({ recipes: [{ ...recipe, name: 'deploy' }] }).success).toBe(false);
+    expect(ProjectDefaultsSchema.safeParse({ recipes: [{ ...recipe, manifestDigest: 'short' }] }).success).toBe(false);
+  });
+
+  it('takes agent_spawn recipes as unique task recipe names only', () => {
+    const spawn = (recipes: unknown) => TOOL_SCHEMA_BY_NAME.agent_spawn.safeParse({ projectId, prompt: 'Fix it.', proxyOperations: ['files_read'], idempotencyKey: 'spawn-key-1', recipes }).success;
+    expect(spawn(['test', 'lint'])).toBe(true);
+    expect(spawn([])).toBe(true);
+    expect(spawn(['test', 'test'])).toBe(false);
+    expect(spawn(['deploy'])).toBe(false);
+    expect(spawn([{ name: 'test', manifestDigest: 'd'.repeat(64) }])).toBe(false);
   });
 });

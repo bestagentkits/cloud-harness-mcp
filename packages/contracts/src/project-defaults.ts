@@ -4,6 +4,7 @@ import { CapabilityPresetSchema, presetWithin } from './capability-presets.js';
 import { CodingShipActionSchema } from './coding-actions.js';
 import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { ProjectIdSchema } from './knowledge-schemas.js';
+import { TaskRecipeDigestSchema, TaskRecipeNameSchema, TaskRecipeRepositorySchema, taskRecipeRepositoryOf } from './task-recipes.js';
 import {
   AgentProfileSelectorSchema,
   EnvironmentIdSchema,
@@ -18,7 +19,7 @@ import {
 /**
  * Project defaults turn a Project into the anchor of a launch: `workspace_open({projectId})` and
  * `agent_spawn({projectId, prompt})` resolve the repositories, the owner-pinned environment, skill
- * sets, toolkits, capability preset, model profile, and ship recipe stored here. They are written
+ * sets, toolkits, capability preset, model profile, ship recipe and task recipes stored here. They are written
  * only from the Dashboard (an owner action); MCP callers read them through a launch and can only
  * narrow them per call.
  */
@@ -28,7 +29,8 @@ export const PROJECT_DEFAULTS_LIMITS = Object.freeze({
   suggestionTitleBytes: 120,
   suggestionContentBytes: 4_096,
   pendingSuggestionsPerProject: 50,
-  capabilityProjects: 50
+  capabilityProjects: 50,
+  recipes: 32
 });
 
 const gitRef = z.string().min(1).max(255).refine((value) => !value.startsWith('-') && !value.includes('\0'), 'Git argument cannot start with a dash');
@@ -45,6 +47,18 @@ export const ProjectKnowledgeDefaultsSchema = z.object({
 }).strict();
 export type ProjectKnowledgeDefaults = z.infer<typeof ProjectKnowledgeDefaultsSchema>;
 
+/**
+ * A task recipe the project offers its preset agents: one the owner approved under Agent policies,
+ * pinned here to the manifest digest of that approval. A launch admits it only while the owner's
+ * approval still pins this digest, and an agent then runs it only while the checkout still matches.
+ */
+export const ProjectRecipeSchema = z.object({
+  repository: TaskRecipeRepositorySchema,
+  name: TaskRecipeNameSchema,
+  manifestDigest: TaskRecipeDigestSchema
+}).strict();
+export type ProjectRecipe = z.infer<typeof ProjectRecipeSchema>;
+
 export const ProjectDefaultsSchema = z.object({
   repositoryUrl: z.url().optional(),
   ref: gitRef.optional(),
@@ -58,6 +72,8 @@ export const ProjectDefaultsSchema = z.object({
   preset: CapabilityPresetSchema.optional(),
   profileId: AgentProfileSelectorSchema.optional(),
   ship: CodingShipActionSchema.optional(),
+  recipes: z.array(ProjectRecipeSchema).max(PROJECT_DEFAULTS_LIMITS.recipes).default([])
+    .describe('Approved task recipes a preset agent launched from this project may run without asking; a launch may only narrow them.'),
   knowledge: ProjectKnowledgeDefaultsSchema.default({ inject: true, maxBytes: PROJECT_DEFAULTS_LIMITS.knowledgeMaxBytes.default, suggestAfterRuns: true })
 }).strict().superRefine((value, context) => {
   if (value.repositoryUrl !== undefined && value.repositories !== undefined) {
@@ -96,6 +112,18 @@ export const ProjectDefaultsSchema = z.object({
     if (skillSetIds.has(set.skillSetId)) context.addIssue({ code: 'custom', path: ['skillSets'], message: `duplicate skill set: ${set.skillSetId}` });
     skillSetIds.add(set.skillSetId);
   }
+  const recipeKeys = new Set<string>();
+  const projectRepositories = value.repositoryUrl !== undefined ? [value.repositoryUrl]
+    : value.repositories?.map((entry) => entry.url);
+  const repositoryKeys = projectRepositories === undefined ? undefined : new Set(projectRepositories.map(taskRecipeRepositoryOf));
+  value.recipes.forEach((recipe, index) => {
+    const key = `${recipe.repository}:${recipe.name}`;
+    if (recipeKeys.has(key)) context.addIssue({ code: 'custom', path: ['recipes', index], message: `duplicate recipe: ${key}` });
+    recipeKeys.add(key);
+    if (repositoryKeys !== undefined && !repositoryKeys.has(recipe.repository)) {
+      context.addIssue({ code: 'custom', path: ['recipes', index, 'repository'], message: `recipe repository ${recipe.repository} is not a repository of this project` });
+    }
+  });
   if (value.ship !== undefined && (value.preset === undefined || !presetWithin('ship-pr', value.preset))) {
     context.addIssue({ code: 'custom', path: ['ship'], message: 'a ship recipe needs preset ship-pr or full-autonomy' });
   }
@@ -105,7 +133,7 @@ export type ProjectDefaultsInput = z.input<typeof ProjectDefaultsSchema>;
 
 /** Fields a launch reports it took from the project rather than from the call. */
 export const ProjectLaunchFieldSchema = z.enum([
-  'repositories', 'environment', 'networkProfile', 'skillSets', 'toolkits', 'preset', 'profileId', 'ship', 'knowledge'
+  'repositories', 'environment', 'networkProfile', 'skillSets', 'toolkits', 'preset', 'profileId', 'ship', 'recipes', 'knowledge'
 ]);
 export type ProjectLaunchField = z.infer<typeof ProjectLaunchFieldSchema>;
 
@@ -113,7 +141,9 @@ export const ProjectLaunchSummarySchema = z.object({
   projectId: ProjectIdSchema,
   generation: z.number().int().nonnegative(),
   applied: z.array(ProjectLaunchFieldSchema),
-  narrowed: z.array(ProjectLaunchFieldSchema)
+  narrowed: z.array(ProjectLaunchFieldSchema),
+  /** The task recipes an agent launch admitted from the project; absent when the project lists none and the call names none. */
+  recipes: z.array(TaskRecipeNameSchema).optional()
 }).strict();
 export type ProjectLaunchSummary = z.infer<typeof ProjectLaunchSummarySchema>;
 

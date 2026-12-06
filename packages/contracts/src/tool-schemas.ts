@@ -1523,7 +1523,7 @@ const schemas = {
     ...workspace,
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     projectId: ProjectIdSchema.optional()
-      .describe('Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile and ship recipe apply when the call omits them; a call may only narrow them. Another principal\'s project returns NOT_FOUND.'),
+      .describe('Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile, ship recipe and task recipes apply when the call omits them; a call may only narrow the preset and task recipes. Another principal\'s project returns NOT_FOUND.'),
     prompt: boundedUtf8Text(131_072),
     idempotencyKey: IdempotencyKeySchema,
     // Omitted means the owner's default model profile; a continuation runs on its predecessor's profile.
@@ -1558,7 +1558,12 @@ const schemas = {
       .describe('Capability preset to run under, bound to the owner policy. It must be at or below the preset the Global or Project policy binds; it unlocks the policy-gated brokered tools, and every action is decided by the policy gate and recorded. Omitted runs an ordinary agent without brokered tools.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     ship: CodingShipActionSchema.optional()
-      .describe('Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded.')
+      .describe('Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    recipes: z.array(TaskRecipeNameSchema).max(TaskRecipeNameSchema.options.length)
+      .refine((values) => new Set(values).size === values.length, 'recipes must be unique')
+      .optional()
+      .describe('Project launches only: the task recipes of the workspace repository this preset agent may run without asking, a subset of the recipes the project lists (an empty list admits none). Omitted admits every recipe the project lists for that repository. A recipe the project does not list is FORBIDDEN; one whose owner approval no longer pins the project digest refuses the spawn.')
   }).strict(),
   agent_status: agentLookup,
   agent_result: agentLookup,
