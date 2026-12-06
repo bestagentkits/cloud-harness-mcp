@@ -1161,11 +1161,23 @@ const schemas = {
     files: z.array(z.object({
       path: relativePath,
       content: z.string().max(1_048_576),
-      expectedSha256: z.string().length(64).optional()
+      expectedSha256: z.string().length(64).optional(),
+      createOnly: z.boolean().optional()
+        .describe('Refuse the whole batch with CONFLICT, writing nothing, when this path already exists, including when it appears while the batch is being written. Requires atomic and cannot be combined with expectedSha256.')
     })).min(1).max(100),
     createParents: z.boolean().default(true),
     atomic: z.boolean().default(true),
     idempotencyKey: IdempotencyKeySchema.optional()
+  }).superRefine((input, context) => {
+    input.files.forEach((file, index) => {
+      if (file.createOnly !== true) return;
+      if (file.expectedSha256 !== undefined) {
+        context.addIssue({ code: 'custom', path: ['files', index, 'createOnly'], message: 'createOnly cannot be combined with expectedSha256' });
+      }
+      if (!input.atomic) {
+        context.addIssue({ code: 'custom', path: ['files', index, 'createOnly'], message: 'createOnly requires atomic' });
+      }
+    });
   }),
   files_apply_patch: z.object({ ...workspace, ...repository, path: relativePath, oldText: z.string().max(262_144), newText: z.string().max(262_144), expectedSha256: z.string().length(64).optional() }),
   files_delete: z.object({ ...workspace, ...repository, path: entryPath, recursive: z.boolean().default(false), expectedSha256: z.string().length(64).optional() }),
@@ -1702,7 +1714,7 @@ const descriptions: Record<RunnerOperation, string> = {
   files_list: 'List one workspace directory with bounded cursor pagination.',
   files_read: 'Read a bounded byte range from a workspace file with its size, SHA-256, and continuation cursor.',
   files_write: 'Atomically create or replace a workspace file, optionally guarded by its current SHA-256.',
-  files_write_batch: 'Atomically write multiple workspace files in one call, automatically creating missing parent directories.',
+  files_write_batch: 'Atomically write multiple workspace files in one call, automatically creating missing parent directories. An entry marked createOnly refuses the whole batch when its path already exists.',
   files_apply_patch: 'Replace one unique exact text occurrence, optionally guarded by the file SHA-256.',
   files_delete: 'Delete one workspace file or directory, with explicit recursion and optional file hash guard.',
   files_move: 'Move or rename one workspace entry, optionally overwriting an existing file.',

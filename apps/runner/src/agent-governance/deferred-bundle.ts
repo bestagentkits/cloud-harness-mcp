@@ -214,7 +214,8 @@ export type StageResult =
   /** The call cannot be staged (bounds, unreadable base, unsupported input); the ordinary refusal applies. */
   | { kind: 'unavailable' };
 
-type PlannedWrite = { path: string; content: string; expectedSha256: string | undefined } | { path: string; patch: { oldText: string; newText: string }; expectedSha256: string | undefined };
+type PlannedWrite = { path: string; content: string; expectedSha256: string | undefined; createOnly?: true }
+  | { path: string; patch: { oldText: string; newText: string }; expectedSha256: string | undefined };
 
 function plannedWrites(operation: AgentProxyOperation, input: Record<string, unknown>): PlannedWrite[] | null {
   const expected = (value: unknown) => (typeof value === 'string' ? value : undefined);
@@ -230,13 +231,28 @@ function plannedWrites(operation: AgentProxyOperation, input: Record<string, unk
     if (!Array.isArray(input.files) || input.files.length === 0) return null;
     const writes: PlannedWrite[] = [];
     for (const file of input.files as unknown[]) {
-      const entry = file as { path?: unknown; content?: unknown; expectedSha256?: unknown } | null;
+      const entry = file as { path?: unknown; content?: unknown; expectedSha256?: unknown; createOnly?: unknown } | null;
       if (typeof entry?.path !== 'string' || typeof entry.content !== 'string') return null;
-      writes.push({ path: entry.path, content: entry.content, expectedSha256: expected(entry.expectedSha256) });
+      writes.push({ path: entry.path, content: entry.content, expectedSha256: expected(entry.expectedSha256), ...(entry.createOnly === true ? { createOnly: true as const } : {}) });
     }
     return writes;
   }
   return null;
+}
+
+/**
+ * True when the executor confirmed every created entry as written create-only. The worker echoes
+ * `createOnly: true` on each such result entry; a worker older than the flag ignores it and omits the echo.
+ */
+function createOnlyConfirmed(pending: readonly DeferredEntry[], result: RunnerResponse): boolean {
+  const files = (result.data as { files?: unknown } | undefined)?.files;
+  const confirmed = new Set(Array.isArray(files)
+    ? files.flatMap((file) => {
+      const entry = file as { path?: unknown; createOnly?: unknown } | null;
+      return entry?.createOnly === true && typeof entry.path === 'string' ? [entry.path] : [];
+    })
+    : []);
+  return pending.every((entry) => entry.baseSha256 !== null || confirmed.has(entry.path));
 }
 
 /** The table of staged entries; every query is scoped by the runner-held run id. */
@@ -259,7 +275,8 @@ export class DeferredBundleStore {
 
   /**
    * Stages one held edit call. Each path is applied on top of what the run already staged for it (or the
-   * file on disk), with the tool's own fences: `expectedSha256` must name that content, and a patch needs
+   * file on disk), with the tool's own fences: `expectedSha256` must name that content, a `createOnly`
+   * entry needs no content at all (neither a file on disk nor an earlier staged entry), and a patch needs
    * exactly one occurrence of its old text. The whole call stages or none of it does. The bounds are checked
    * before the checkout is read and again where the rows are written; each row is written only if the entry
    * it was computed from is still the staged one, so two concurrent calls on a path never lose an edit.
@@ -297,6 +314,9 @@ export class DeferredBundleStore {
       }
       if (write.expectedSha256 !== undefined && write.expectedSha256 !== current.sha256) {
         return { kind: 'conflict', message: current.sha256 === null ? 'target does not exist for expectedSha256' : 'file changed since it was read' };
+      }
+      if ('createOnly' in write && current.sha256 !== null) {
+        return { kind: 'conflict', message: `file ${path} already exists and createOnly refuses to replace it` };
       }
       let content: string;
       if ('content' in write) {
@@ -593,8 +613,10 @@ export class DeferredBundleService {
    * (or its advisor answer): every brokered step is admitted on a live decision, so a revocation or a policy
    * change since the owner was asked still wins.
    * Every file must still be the base it was staged on (or already hold the staged bytes, after a restart).
-   * Only then is the approval spent and the entries written in one atomic batch fenced by each base hash.
-   * Any drift spends nothing more, writes nothing and ends as APPROVAL_STALE. A write that throws has an
+   * Only then is the approval spent and the entries written in one atomic batch fenced by each base hash;
+   * a created entry is written create-only, so a file that appeared at its path since it was observed
+   * refuses the batch rather than being replaced. Any drift spends nothing more, writes nothing and ends
+   * as APPROVAL_STALE. A write that throws has an
    * unknown outcome and is reported as BundleWriteUnknownError; the caller decides whether to try again.
    */
   async apply(run: BundleRun, record: AgentApprovalRecord, signal?: AbortSignal): Promise<BundleApplyResult> {
@@ -647,7 +669,7 @@ export class DeferredBundleService {
       try {
         result = await this.options.execute(run.owner_id, 'files_write_batch', {
           workspaceId: run.workspace_id, atomic: true, createParents: true,
-          files: pending.map((entry) => ({ path: entry.path, content: entry.content, ...(entry.baseSha256 === null ? {} : { expectedSha256: entry.baseSha256 }) }))
+          files: pending.map((entry) => ({ path: entry.path, content: entry.content, ...(entry.baseSha256 === null ? { createOnly: true } : { expectedSha256: entry.baseSha256 }) }))
         });
       } catch (error) {
         for (const admission of admissions) this.options.broker.settle(binding, admission.record, 'UNKNOWN', { errorCode: 'UNKNOWN' }, startedAt);
@@ -659,6 +681,15 @@ export class DeferredBundleService {
         }
         this.store.discard(run.id);
         return { ok: false, code: result.error?.code === 'CONFLICT' ? 'APPROVAL_STALE' : 'BUNDLE_APPLY_FAILED' };
+      }
+      if (!createOnlyConfirmed(pending, result)) {
+        // The batch landed, but the executor did not confirm the create-only fence: a worker older than
+        // createOnly ignores the flag and may have replaced a file that appeared at a created path. The
+        // run fails closed before anything is committed, and the drift is audited.
+        for (const admission of admissions) {
+          this.options.broker.settle(binding, admission.record, 'APPLIED', { errorCode: 'CREATE_ONLY_UNVERIFIED' }, startedAt);
+        }
+        return this.stale(run, record, 'CREATE_ONLY_UNVERIFIED');
       }
     }
     for (const admission of admissions) this.options.broker.settle(binding, admission.record, 'APPLIED', {}, startedAt);

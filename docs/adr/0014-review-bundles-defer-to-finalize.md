@@ -81,12 +81,14 @@ once the agent is done.
      bytes after a restart.
    Only then does it consume the approval (`APPROVED` to `CONSUMED`, before
    its deadline) and write all pending entries in one atomic
-   `files_write_batch`, fenced by each existing file's base hash. Any drift
+   `files_write_batch`, fenced by each existing file's base hash, with each
+   file it creates marked `createOnly`. Any drift
    writes nothing, revokes the approval as stale and fails the run with
    `APPROVAL_STALE`; drift found after the approval was spent is audited with
    a `CONSUMED_` reason. An approval whose deadline passed before it could be
    spent fails the run with `APPROVAL_EXPIRED`. A write the executor refuses
-   other than by a base conflict fails it with `BUNDLE_APPLY_FAILED`. A write
+   other than by a base or create-only conflict fails it with
+   `BUNDLE_APPLY_FAILED`. A write
    that throws has an unknown outcome: the next pass observes the files again
    and writes only what is still missing. Asking for or applying a bundle is
    tried a bounded number of times, like the other driver steps; the run then
@@ -122,13 +124,22 @@ once the agent is done.
   agent is told so in the refusal.
 - A conflict at apply is a refusal, never a merge: a file changed under the
   bundle fails the run as `APPROVAL_STALE`.
-- A file that was absent at staging is fenced only by the observation just
-  before the atomic write, so a file created in that window (the agent has
-  already finished; another writer such as a terminal or a background process
-  in the workspace) can be overwritten. Existing files are fenced by their
-  base hash. Closing it needs a create-only option on `files_write_batch`,
-  which is a public tool schema change; pausing the executor does not help,
-  because the batch write itself runs in the executor.
+- A file that was absent at staging is written create-only, so the window
+  between the observation just before the atomic write and the write itself
+  is closed: a file created there (the agent has already finished; another
+  writer such as a terminal or a background process in the workspace) makes
+  the executor refuse the whole batch, nothing is written, and the run fails
+  as `APPROVAL_STALE`. Existing files are fenced by their base hash. An
+  executor started before `createOnly` existed runs an older worker that
+  ignores the flag, so apply trusts a created entry only when the result
+  echoes `createOnly: true` for it. Without the echo the write has already
+  landed and may have replaced such a file: the run fails closed as
+  `APPROVAL_STALE` before anything is committed, the step is recorded as
+  applied with `CREATE_ONLY_UNVERIFIED`, and the approval is audited stale
+  with that reason. Recreating the workspace's executor restores the fence.
+- An agent's own `createOnly` is a staging fence too: a create-only entry for
+  a path that holds a file on disk or an entry the run already staged is
+  refused with `CONFLICT` when it is staged.
 - Ship and remediation runs get no bundles: their held edits park the agent
   per call, and a runner step the gate holds (path check, commit, push) still
   fails closed.

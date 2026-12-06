@@ -61,15 +61,21 @@ function checkout(initial: Record<string, string>) {
   };
   const writeBatch = (input: Record<string, unknown>): RunnerResponse => {
     writes.push({ operation: 'files_write_batch', input });
-    const batch = input.files as Array<{ path: string; content: string; expectedSha256?: string }>;
+    const batch = input.files as Array<{ path: string; content: string; expectedSha256?: string; createOnly?: boolean }>;
     for (const file of batch) {
       const current = files.get(file.path);
+      // As the worker does: a create-only entry whose path exists refuses the whole batch.
+      if (file.createOnly === true && current !== undefined) {
+        const message = `file ${file.path} already exists and createOnly refuses to replace it`;
+        return { ok: false, message, error: { code: 'CONFLICT', message, retryable: false }, truncated: false };
+      }
       if (file.expectedSha256 !== undefined && (current === undefined || sha(current) !== file.expectedSha256)) {
         return { ok: false, message: 'file changed since it was read', error: { code: 'CONFLICT', message: 'file changed since it was read', retryable: false }, truncated: false };
       }
     }
     for (const file of batch) files.set(file.path, file.content);
-    return { ok: true, message: 'written', data: { files: batch.length }, truncated: false };
+    const results = batch.map((file) => ({ path: file.path, ...(file.createOnly === true ? { createOnly: true } : {}) }));
+    return { ok: true, message: 'written', data: { totalFiles: batch.length, files: results }, truncated: false };
   };
   const execute = async (operation: string, input: Record<string, unknown>): Promise<RunnerResponse> => {
     if (operation === 'files_read') return read(input);
@@ -234,6 +240,30 @@ describe('review bundles: staging held edits', () => {
     expect(hasOpenBundle(context.database, OWNER, WORKSPACE)).toBe(true);
   });
 
+  it('keeps the agent\'s createOnly when staging: a file on disk is a conflict and nothing is staged', async () => {
+    const context = setup();
+    const refused = await context.call('files_write_batch', { files: [
+      { path: 'src/fresh.ts', content: 'fresh\n', createOnly: true },
+      { path: 'src/app.ts', content: 'replaced\n', createOnly: true }
+    ] });
+    expect(refused.error?.code).toBe('CONFLICT');
+    expect(refused.error?.message).toContain('src/app.ts already exists');
+    expect(context.bundles.hasEntries(context.binding.workflowId)).toBe(false);
+    expect(context.disk.writes).toEqual([]);
+  });
+
+  it('keeps the agent\'s createOnly when staging: a path the run already staged is a conflict', async () => {
+    const context = setup();
+    await context.call('files_write', { path: 'src/new.ts', content: 'first\n' });
+    const refused = await context.call('files_write_batch', { files: [{ path: 'src/new.ts', content: 'second\n', createOnly: true }] });
+    expect(refused.error?.code).toBe('CONFLICT');
+    expect(context.bundles.store.list(context.binding.workflowId).map((entry) => [entry.path, entry.content])).toEqual([['src/new.ts', 'first\n']]);
+    // An absent path that nothing staged is still created create-only at apply.
+    const accepted = await context.call('files_write_batch', { files: [{ path: 'src/other.ts', content: 'other\n', createOnly: true }] });
+    expect(accepted.message).toMatch(/^ACTION_DEFERRED:/u);
+    expect(context.bundles.store.list(context.binding.workflowId).map((entry) => entry.path)).toEqual(['src/new.ts', 'src/other.ts']);
+  });
+
   it('applies the tool fences to staged content: a stale expectedSha256 or an ambiguous patch is a conflict', async () => {
     const context = setup({ initial: { 'src/app.ts': 'x\nx\n' } });
     const conflict = await context.call('files_write', { path: 'src/app.ts', content: 'y', expectedSha256: 'f'.repeat(64) });
@@ -396,6 +426,52 @@ describe('review bundles: the owner decides once at finalize', () => {
     expect(context.disk.files.get('src/app.ts')).toBe('changed by someone else');
     expect(context.approvals.store.get(record.approvalId)!.state).toBe('EXPIRED');
     expect(context.audits).toContain('agent.approval.stale');
+  });
+
+  it('writes a created entry create-only, so a file that appears after the drift check stays and nothing is written', async () => {
+    const context = setup();
+    await context.call('files_write', { path: 'src/app.ts', content: 'edited' });
+    await context.call('files_write', { path: 'src/new.ts', content: 'created by the agent' });
+    const record = await context.finish();
+    context.approve(record.approvalId);
+    // Another writer creates the new path after apply observed it absent and before the batch lands.
+    const original = context.disk.execute;
+    context.disk.execute = async (operation, input) => {
+      if (operation === 'files_write_batch') context.disk.files.set('src/new.ts', 'created by the owner');
+      return await original(operation, input);
+    };
+    await context.driver.tick();
+    await context.driver.tick();
+    expect(context.disk.writes).toHaveLength(1);
+    expect(context.disk.writes[0]!.input.files).toEqual([
+      { path: 'src/app.ts', content: 'edited', expectedSha256: sha('export const a = 1;\n') },
+      { path: 'src/new.ts', content: 'created by the agent', createOnly: true }
+    ]);
+    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'APPROVAL_STALE' });
+    expect(context.disk.files.get('src/new.ts')).toBe('created by the owner');
+    expect(context.disk.files.get('src/app.ts')).toBe('export const a = 1;\n');
+  });
+
+  it('fails closed as APPROVAL_STALE when the executor does not confirm a create-only write', async () => {
+    const context = setup();
+    await context.call('files_write', { path: 'src/new.ts', content: 'created by the agent' });
+    const record = await context.finish();
+    context.approve(record.approvalId);
+    // A worker older than createOnly ignores the flag, writes anyway and echoes nothing.
+    const original = context.disk.execute;
+    context.disk.execute = async (operation, input) => {
+      if (operation !== 'files_write_batch') return await original(operation, input);
+      context.disk.writes.push({ operation, input });
+      for (const file of input.files as Array<{ path: string; content: string }>) context.disk.files.set(file.path, file.content);
+      return { ok: true, message: 'written', data: { files: (input.files as Array<{ path: string }>).map((file) => ({ path: file.path, status: 'created' })) }, truncated: false };
+    };
+    await context.driver.tick();
+    await context.driver.tick();
+    expect(context.disk.writes).toHaveLength(1);
+    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'APPROVAL_STALE' });
+    expect(context.auditDetails).toContainEqual({ action: 'agent.approval.stale', details: expect.objectContaining({ reason: 'CONSUMED_CREATE_ONLY_UNVERIFIED' }) });
+    expect(context.database.prepare("SELECT state, outcome_json FROM coding_actions WHERE idempotency_key LIKE 'bundle:%'").all())
+      .toEqual([{ state: 'APPLIED', outcome_json: expect.stringContaining('CREATE_ONLY_UNVERIFIED') }]);
   });
 
   it('applies nothing when the staged bytes no longer match the approved digest', async () => {

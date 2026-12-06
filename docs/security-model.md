@@ -823,7 +823,12 @@ runner publishes":
   fingerprint and reason code) and checks each
   file is still at its base, then spends the approval once and writes exactly
   those bytes in one atomic batch; any drift writes nothing
-  (`APPROVAL_STALE`). Deny discards the entries. The owner sees paths and line
+  (`APPROVAL_STALE`). Files the bundle creates are written `createOnly`, so a
+  file that appears at such a path before the write refuses the batch. Apply
+  trusts that fence only when the executor echoes `createOnly: true` for each
+  created entry; an executor older than the flag ignores it, and the run then
+  fails closed as `APPROVAL_STALE` (audited `CREATE_ONLY_UNVERIFIED`) before
+  anything is committed, although its write has landed. Deny discards the entries. The owner sees paths and line
   counts, never staged contents. `AGENT_APPROVAL_DEFER_ENABLED=false` returns to per-call approvals
   ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md),
   [`apps/runner/src/agent-governance/deferred-bundle.ts`](../apps/runner/src/agent-governance/deferred-bundle.ts)).
