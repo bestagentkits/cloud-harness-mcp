@@ -430,6 +430,64 @@ describe('UX Improvements and Feature Enhancements', () => {
     expect(lastCallArgs.includes('--read-only')).toBe(true);
   });
 
+  it('passes a create-only batch entry through the owner path and never caches its refusal', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'cloud-harness-ux-batch-create-only-'));
+    temporaryDirectories.push(directory);
+    const jobsRoot = join(directory, 'jobs');
+    mkdirSync(jobsRoot, { recursive: true });
+    const config = {
+      jobsRoot,
+      stateDb: join(directory, 'state.db'),
+      idleTtlSeconds: 3600,
+      wallTtlSeconds: 14400,
+      maxOutputBytes: 262144,
+      maxWorkspaceBytes: 104857600,
+      minFreeBytes: 1048576
+    } as RunnerConfig;
+    const store = new StateStore(config.stateDb);
+    openStores.push(store);
+    const ownerId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner-6' });
+    const wsPath = join(jobsRoot, `ws_${'6'.repeat(24)}`);
+    mkdirSync(join(wsPath, 'repo'), { recursive: true });
+    const ws = createWorkspaceRecord(ownerId, { id: `ws_${'6'.repeat(24)}`, workspacePath: wsPath, idempotencyKey: 'key-6' });
+    store.create(ws);
+    const service = new WorkspaceService(config, store);
+    const workerInputs = () => docker.runDocker.mock.calls
+      .filter(([args]) => (args as string[]).includes('/opt/harness/worker-runner.sh'))
+      .map(([, options]) => JSON.parse((options as { stdin: string }).stdin) as { operation: string; input: Record<string, unknown> })
+      .filter((request) => request.operation === 'files_write_batch');
+
+    docker.workerResult = {
+      ok: false,
+      message: 'file new.md already exists and createOnly refuses to replace it',
+      error: { code: 'CONFLICT', message: 'file new.md already exists and createOnly refuses to replace it', retryable: false },
+      truncated: false
+    } as typeof docker.workerResult;
+    const request = {
+      workspaceId: ws.id,
+      files: [{ path: 'new.md', content: 'fresh', createOnly: true }, { path: 'old.md', content: 'edit' }],
+      idempotencyKey: 'batch-create-only-1'
+    };
+    const refused = await service.execute(ownerId, 'files_write_batch', request);
+    expect(refused.ok).toBe(false);
+    expect(refused.error?.code).toBe('CONFLICT');
+    expect(workerInputs()[0]?.input.files).toEqual([{ path: 'new.md', content: 'fresh', createOnly: true }, { path: 'old.md', content: 'edit' }]);
+
+    // A refusal is not stored under the key, so the same request reaches the worker again.
+    docker.workerResult = { ok: true, message: 'Batch wrote 2 files', data: { createdCount: 1, updatedCount: 1, totalFiles: 2, files: [] }, truncated: false };
+    const retried = await service.execute(ownerId, 'files_write_batch', request);
+    expect(retried.ok).toBe(true);
+    expect(workerInputs()).toHaveLength(2);
+
+    // An owner batch that pairs createOnly with atomic: false is refused before the executor runs.
+    await expect(service.execute(ownerId, 'files_write_batch', {
+      workspaceId: ws.id,
+      atomic: false,
+      files: [{ path: 'new.md', content: 'fresh', createOnly: true }]
+    })).rejects.toThrow(/createOnly requires atomic/);
+    expect(workerInputs()).toHaveLength(2);
+  });
+
   it('Issue #93: workspace_finalize validates preflight conflicts and enforces journal idempotency', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'cloud-harness-ux-finalize-preflight-'));
     temporaryDirectories.push(directory);

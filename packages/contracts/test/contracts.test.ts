@@ -388,6 +388,23 @@ describe('contracts', () => {
     expect(() => TOOL_SCHEMA_BY_NAME.files_write_batch.parse({ files: [{ path: '../outside.txt', content: 'hack' }] })).toThrow();
   });
 
+  it('accepts a create-only batch entry only inside an atomic batch and without a content fence', () => {
+    const schema = TOOL_SCHEMA_BY_NAME.files_write_batch;
+    expect(schema.parse({ files: [{ path: 'src/new.ts', content: 'x', createOnly: true }] }).files[0])
+      .toEqual({ path: 'src/new.ts', content: 'x', createOnly: true });
+    // The flag is optional and omitted entries keep their previous meaning.
+    expect(schema.parse({ files: [{ path: 'src/new.ts', content: 'x' }] }).files[0]).not.toHaveProperty('createOnly');
+    expect(schema.safeParse({ files: [{ path: 'src/new.ts', content: 'x', createOnly: 'yes' }] }).success).toBe(false);
+    const nonAtomic = schema.safeParse({ atomic: false, files: [{ path: 'src/new.ts', content: 'x', createOnly: true }] });
+    expect(nonAtomic.success).toBe(false);
+    expect(nonAtomic.error?.issues[0]).toMatchObject({ path: ['files', 0, 'createOnly'], message: 'createOnly requires atomic' });
+    const fenced = schema.safeParse({ files: [{ path: 'src/new.ts', content: 'x', createOnly: true, expectedSha256: 'a'.repeat(64) }] });
+    expect(fenced.success).toBe(false);
+    expect(fenced.error?.issues[0]?.message).toBe('createOnly cannot be combined with expectedSha256');
+    // createOnly: false is the ordinary write and combines with either.
+    expect(schema.safeParse({ atomic: false, files: [{ path: 'a.ts', content: 'x', createOnly: false, expectedSha256: 'a'.repeat(64) }] }).success).toBe(true);
+  });
+
   it('validates workspace_finalize schemas and options', () => {
     const validFinalize = {
       commitMessage: 'feat(ux): improve developer experience',

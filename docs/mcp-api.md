@@ -2570,7 +2570,11 @@ idempotency rules above.
 - `files_write_batch` writes an array of files in a single atomic transaction. It
   creates missing parent directories by default and verifies expected SHA256 hashes
   prior to modifying any file. If any file fails validation or write, original files
-  are restored.
+  are restored. An entry marked `createOnly` must not exist yet: when its path
+  already exists, or appears while the batch is being written, the whole batch
+  returns `CONFLICT` and writes nothing. The worker places those entries with an
+  exclusive link before any existing file is replaced. `createOnly` requires
+  `atomic` and cannot be combined with that entry's `expectedSha256`.
 - `workspace_finalize` provides a single transactional endpoint to stage changes,
   run diff preflight checks, commit with workspace/owner default Git identity, and
   push to remote. When supplied with an `idempotencyKey`, finalize is crash-durable:

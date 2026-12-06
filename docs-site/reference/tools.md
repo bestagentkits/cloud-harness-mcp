@@ -293,7 +293,7 @@ Atomically create or replace a workspace file, optionally guarded by its current
 
 **Write batch files**
 
-Atomically write multiple workspace files in one call, automatically creating missing parent directories.
+Atomically write multiple workspace files in one call, automatically creating missing parent directories. An entry marked createOnly refuses the whole batch when its path already exists.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent`
 

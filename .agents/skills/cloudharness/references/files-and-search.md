@@ -71,6 +71,10 @@ Atomically create or update multiple workspace files in one operation with paren
 
 - Required: `files` array of 1–100 path/content objects.
 - Optional: `workspaceId`, `createParents` (default true), `atomic` (default true), `idempotencyKey`.
+- Per file: optional `expectedSha256` (refuse unless the file has that hash) or
+  `createOnly: true` (refuse unless the path does not exist yet), not both.
+  Either refusal is a `CONFLICT` that writes nothing, even when the path appears
+  mid-write. `createOnly` requires `atomic`.
 - Returns created/updated counts, hashes, and per-file write details.
 - With `idempotencyKey`, a successful batch is cached and a same-key retry
   replays that stored result instead of writing again — use it only to recover a

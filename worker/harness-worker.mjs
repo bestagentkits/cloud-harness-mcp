@@ -117,6 +117,13 @@ async function removePlacedEntry(destination, placed) {
   }
 }
 
+// A create-only batch entry whose path appeared between the batch's checks and its placement.
+class BatchCreateOnlyConflict extends Error {
+  constructor(path) {
+    super(`file ${path} already exists and createOnly refuses to replace it`);
+  }
+}
+
 async function safeBatchFilePath(input, allowMissingParent = false) {
   const normalized = input.replaceAll('\\', '/');
   if (normalized.startsWith('/') || normalized.split('/').includes('..') || /^[A-Za-z]:/.test(normalized) || normalized.includes('\0')) throw new Error('path escapes workspace');
@@ -1335,6 +1342,9 @@ const handlers = {
     }
     const createParents = input.createParents !== false;
     const atomic = input.atomic !== false;
+    if (input.files.some((f) => f?.createOnly === true && (!atomic || f.expectedSha256))) {
+      return fail('INVALID_INPUT', 'createOnly requires atomic and cannot be combined with expectedSha256');
+    }
     const prepared = [];
     const normalizedPaths = input.files.map((f) => f.path.replaceAll('\\', '/'));
     for (let i = 0; i < normalizedPaths.length; i++) {
@@ -1353,6 +1363,15 @@ const handlers = {
       } catch {
         return fail('INVALID_INPUT', `path ${item.path} escapes workspace`);
       }
+      const createOnly = item.createOnly === true;
+      if (createOnly) {
+        try {
+          await lstat(target);
+          return fail('CONFLICT', `file ${item.path} already exists and createOnly refuses to replace it`);
+        } catch (err) {
+          if (err?.code !== 'ENOENT') return fail('INTERNAL_ERROR', `failed to inspect ${item.path}`);
+        }
+      }
       let existingContent = null;
       let exists = false;
       try {
@@ -1370,12 +1389,14 @@ const handlers = {
         target,
         content: item.content,
         exists,
+        createOnly,
         originalContent: existingContent,
         parentDir: dirname(target)
       });
     }
 
     const tempFiles = [];
+    const placed = [];
     const writtenResults = [];
     let createdCount = 0;
     let updatedCount = 0;
@@ -1396,15 +1417,33 @@ const handlers = {
         await writeFile(tempPath, item.content, { mode: 0o600, flag: 'wx' });
       }
 
-      for (const { tempPath, target, item } of tempFiles) {
-        await rename(tempPath, target);
-        const fileHash = sha256(item.content);
+      // Create-only entries go first, placed with link(), which refuses an existing path atomically.
+      // A path that appeared after the checks above therefore aborts the batch before any existing
+      // file is replaced, and the rollback removes only the entries this call placed.
+      const ordered = [...tempFiles.filter((entry) => entry.item.createOnly), ...tempFiles.filter((entry) => !entry.item.createOnly)];
+      for (const { tempPath, target, item } of ordered) {
+        if (item.createOnly) {
+          let identity;
+          try {
+            identity = await placeEntryExclusively(tempPath, target);
+          } catch (err) {
+            if (err?.code === 'EEXIST') throw new BatchCreateOnlyConflict(item.path);
+            throw err;
+          }
+          placed.push({ item, identity });
+          await rm(tempPath, { force: true });
+        } else {
+          await rename(tempPath, target);
+          placed.push({ item });
+        }
+      }
+      for (const item of prepared) {
         const status = item.exists ? 'updated' : 'created';
         if (item.exists) updatedCount++;
         else createdCount++;
         writtenResults.push({
           path: item.path,
-          sha256: fileHash,
+          sha256: sha256(item.content),
           bytes: Buffer.byteLength(item.content),
           status
         });
@@ -1414,9 +1453,11 @@ const handlers = {
         try { await rm(tempPath, { force: true }); } catch { /* temporary file cleanup */ }
       }
       if (atomic) {
-        for (const item of prepared) {
+        for (const { item, identity } of placed.reverse()) {
           try {
-            if (item.exists) {
+            if (identity) {
+              await removePlacedEntry(item.target, identity);
+            } else if (item.exists) {
               const rollbackTemp = `${item.target}.cloud-harness-rollback-${process.pid}-${randomBytes(8).toString('hex')}.tmp`;
               await writeFile(rollbackTemp, item.originalContent, { mode: 0o600, flag: 'wx' });
               await rename(rollbackTemp, item.target);
@@ -1426,6 +1467,7 @@ const handlers = {
           } catch { /* rollback error ignore */ }
         }
       }
+      if (error instanceof BatchCreateOnlyConflict) return fail('CONFLICT', error.message);
       return fail('INTERNAL_ERROR', error instanceof Error ? error.message : 'batch write failed');
     }
 
