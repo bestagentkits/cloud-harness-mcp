@@ -84,6 +84,13 @@ export function registerDashboardControlRoutes(
   router.post('/api/v1/projects', endpoint('project_create', (request) => createName.parse(request.body)));
   router.patch('/api/v1/projects/:projectId', endpoint('project_update', (request) => ({ projectId: internalId('prj').parse(request.params.projectId), ...createName.omit({ expectedGeneration: true }).extend({ expectedGeneration: z.number().int().positive() }).parse(request.body) })));
   router.delete('/api/v1/projects/:projectId', endpoint('project_delete', (request) => ({ projectId: internalId('prj').parse(request.params.projectId), ...generation.parse(request.body) })));
+  router.get('/api/v1/projects/:projectId/defaults', endpoint('project_defaults_get', (request) => ({ projectId: internalId('prj').parse(request.params.projectId) })));
+  router.put('/api/v1/projects/:projectId/defaults', endpoint('project_defaults_set', (request) => withPathIds(request.body, { projectId: internalId('prj').parse(request.params.projectId) })));
+  router.get('/api/v1/projects/:projectId/knowledge-suggestions', endpoint('project_knowledge_suggestion_list', (request) => ({
+    projectId: internalId('prj').parse(request.params.projectId),
+    ...(request.query.status === undefined ? {} : { status: z.enum(['pending', 'accepted', 'dismissed']).parse(request.query.status) })
+  })));
+  router.post('/api/v1/knowledge-suggestions/:suggestionId/review', endpoint('project_knowledge_suggestion_review', (request) => withPathIds(request.body, { suggestionId: internalId('kns').parse(request.params.suggestionId) })));
   router.get('/api/v1/projects/:projectId/environments', endpoint('environment_list', (request) => ({ projectId: internalId('prj').parse(request.params.projectId) })));
   router.post('/api/v1/projects/:projectId/environments', endpoint('environment_create', (request) => ({ projectId: internalId('prj').parse(request.params.projectId), ...createName.parse(request.body) })));
   router.patch('/api/v1/environments/:environmentId', endpoint('environment_update', (request) => ({ environmentId: internalId('env').parse(request.params.environmentId), ...createName.omit({ expectedGeneration: true }).extend({ expectedGeneration: z.number().int().positive() }).parse(request.body) })));

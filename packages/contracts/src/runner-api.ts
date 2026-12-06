@@ -130,6 +130,18 @@ export const RepositoryCapabilitiesSchema = z.object({
   pullRequestsWrite: z.boolean()
 }).strict();
 
+/** A launchable Project as `workspace_capabilities` lists it: names and counts only, never secrets. */
+export const ProjectCapabilitySummarySchema = z.object({
+  projectId: z.string().regex(/^prj_[A-Za-z0-9_-]{20,80}$/),
+  name: z.string(),
+  hasDefaults: z.boolean(),
+  repositoryCount: z.number().int().nonnegative(),
+  environmentPinned: z.boolean(),
+  preset: CapabilityPresetSchema.nullable(),
+  profileId: z.string().nullable()
+}).strict();
+export type ProjectCapabilitySummary = z.infer<typeof ProjectCapabilitySummarySchema>;
+
 export const WorkspaceCapabilitiesSchema = z.object({
   shell: z.boolean(),
   tasks: z.boolean(),
@@ -227,7 +239,9 @@ export const WorkspaceCapabilityResultSchema = z.object({
   githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema.optional()
     .describe('Principal-level availability of github_repository_create; independent of the workspace repository'),
   workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional()
-    .describe('Lifetime limits for the next workspace_open on this instance')
+    .describe('Lifetime limits for the next workspace_open on this instance'),
+  projects: z.array(ProjectCapabilitySummarySchema).max(50).optional()
+    .describe('Active Projects this principal can launch with workspace_open({projectId}) or agent_spawn({projectId})')
 }).passthrough();
 
 /**
@@ -238,7 +252,8 @@ export const PrincipalCapabilityResultSchema = z.object({
   workspaceId: z.null(),
   repository: z.null(),
   githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema,
-  workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional()
+  workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional(),
+  projects: z.array(ProjectCapabilitySummarySchema).max(50).optional()
 }).strict();
 
 export type RepositoryCapabilities = z.infer<typeof RepositoryCapabilitiesSchema>;
@@ -681,6 +696,20 @@ export const AgentEffectCountsSchema = z.object({
   unknown: z.number().int().nonnegative()
 }).strict();
 
+/**
+ * The owner-reviewable "Save as Project Knowledge" card `agent_result` carries when a finished run
+ * of a project-bound workspace produced a suggestion. Accepting it is a Dashboard action only.
+ */
+export const ProjectKnowledgeSuggestionCardSchema = z.object({
+  suggestionId: z.string().regex(/^kns_[A-Za-z0-9_-]{20,80}$/),
+  projectId: z.string().regex(/^prj_[A-Za-z0-9_-]{20,80}$/),
+  status: z.enum(['pending', 'accepted', 'dismissed']),
+  trigger: z.enum(['failure', 'recovered']),
+  title: z.string().max(512),
+  reviewPath: z.string().max(256)
+}).strict();
+export type ProjectKnowledgeSuggestionCard = z.infer<typeof ProjectKnowledgeSuggestionCardSchema>;
+
 export const AgentResultDataSchema = z.object({
   agentId: AgentIdSchema,
   workspaceId: WorkspaceIdSchema,
@@ -709,6 +738,8 @@ export const AgentResultDataSchema = z.object({
   runtime: AgentRuntimeKindSchema.optional(),
   // Present only when AGENT_MISSIONS_ENABLED is on; null when no active checkpoint exists or after compaction.
   latestCheckpoint: AgentCheckpointSummarySchema.nullable().optional(),
+  // Present only when this generation of a project-bound workspace produced a knowledge suggestion.
+  knowledgeSuggestion: ProjectKnowledgeSuggestionCardSchema.optional(),
   compacted: z.literal(true).optional()
 }).strict();
 

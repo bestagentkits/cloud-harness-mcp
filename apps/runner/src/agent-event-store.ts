@@ -85,6 +85,10 @@ function classifyChunk(eventType: string, content: string): {
     const parsed = parseJsonObject(content);
     return { source: 'runner', type: 'repository_context', payload: parsed ?? { text: content } };
   }
+  if (eventType === 'project_knowledge') {
+    const parsed = parseJsonObject(content);
+    return { source: 'runner', type: 'project_knowledge', payload: parsed ?? { text: content } };
+  }
   if (eventType === 'stderr') {
     return { source: 'runtime', type: 'stderr', payload: { text: content } };
   }
