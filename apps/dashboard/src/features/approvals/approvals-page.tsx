@@ -9,7 +9,6 @@ import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { toast } from '@/components/ui/toast-store';
 import { ApiError } from '@/lib/api-client';
-import { bffPrefix } from '@/lib/bff-mutation';
 import { bffQuery } from '@/lib/bff-query';
 import { Callout } from '../shared/callout';
 import { usePageData } from '../shared/feature-read';
@@ -21,8 +20,8 @@ import { type BadgeTone, StatusBadge } from '../shared/status-badge';
 import {
   AGENT_APPROVAL_PATHS_SHOWN, AGENT_APPROVALS_DISABLED_COPY, AGENT_APPROVALS_LIST_LIMIT, type AgentApproval, agentAdvisorText, agentApprovalIsActionable, agentApprovalsFrom,
   agentApprovalStateLabel, agentApprovalStepLabel, agentCommandText, agentDecisionErrorText, agentDiffText, agentGateReasons, agentRunHref,
-  APPROVAL_READS, approvalsApi, ECOSYSTEM_LABELS, formatPackageBytes, grantIsActionable, grantStatusLabel, type PackagePlan,
-  type PackagePlans, planCanWithdraw, planIsActionable, planRisks, planStatusLabel, type PrivilegeGrant, runtimeText, shortDigest
+  approvalsApi, ECOSYSTEM_LABELS, formatPackageBytes, grantIsActionable, grantStatusLabel, type PackagePlan,
+  type PackagePlans, planCanWithdraw, planIsActionable, planRisks, planStatusLabel, pendingApprovalFeedQuery, type PrivilegeGrant, refreshApprovalReads, runtimeText, shortDigest
 } from './approvals-model';
 
 const GRANT_TONES: Record<string, BadgeTone> = { Pending: 'warning', Approved: 'success', Rejected: 'danger', Used: 'neutral', Expired: 'neutral' };
@@ -315,10 +314,10 @@ export function ApprovalsPage() {
   // Same key as the approvals badge and Activity summary (`approvalsQueries`), so one request serves all.
   const agentApprovals = useQuery({ ...bffQuery<unknown>('/agent-approvals'), retry: false });
   // The unified feed: every pending request, of every kind, with its digest and Approve & Remember.
-  const feed = useQuery({ ...bffQuery<unknown>('/approvals', { state: 'PENDING' }), retry: false });
+  const feed = useQuery({ ...pendingApprovalFeedQuery(), retry: false });
   const [pending, setPending] = useState<Decision | undefined>();
   const copy = pending ? confirmCopy(pending) : undefined;
-  const refresh = () => Promise.all(APPROVAL_READS.map((path) => queryClient.invalidateQueries({ queryKey: bffPrefix(path) })));
+  const refresh = () => refreshApprovalReads(queryClient);
   return (
     <div className="grid gap-(--stack-gap)" data-testid="approvals-page">
       <ApprovalInbox query={feed} onDecided={refresh} />
