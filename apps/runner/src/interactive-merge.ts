@@ -19,6 +19,12 @@ export const MERGE_REFUSAL_CODES = [
   'MERGE_BRANCH_BEHIND', 'MERGE_BASE_UNPROTECTED', 'MERGE_CHECKS_FAILED', 'MERGE_STATE_UNKNOWN'
 ] as const;
 export type MergeRefusalCode = (typeof MERGE_REFUSAL_CODES)[number];
+/**
+ * The outcome code of a run that completed without a merge commit: the pull request entered the base
+ * branch's merge queue, which runs the required checks again and may still drop it. It is not a merge.
+ */
+export const MERGE_QUEUED = 'MERGE_QUEUED';
+export type MergeOutcomeCode = typeof MERGE_QUEUED;
 
 export type MergeVerdict =
   | { kind: 'ready' }
@@ -150,7 +156,8 @@ export type InteractiveMergeHost = {
   branchProtection?: ((ownerId: string, workspaceId: string, branch: string) => Promise<AutomationOperationResult>) | undefined;
   update(id: string, fields: Record<string, string | number | null>): boolean;
   fail(id: string, code: string): void;
-  complete(id: string, fields: Record<string, string | number | null>): void;
+  /** Ends the run COMPLETED; `outcome` is the run's outcome code when it completed without a merge commit yet (MERGE_QUEUED). */
+  complete(id: string, fields: Record<string, string | number | null>, outcome?: MergeOutcomeCode): void;
   now(): number;
 };
 
@@ -197,7 +204,8 @@ export class InteractiveMergeStep {
     }
     const action = admission.record;
     if (action.state === 'APPLIED') {
-      this.host.complete(row.id, { coding_phase: 'DONE' satisfies CodingPhase, merge_commit_sha: action.outcome.commitSha ?? null });
+      const queued = action.outcome.errorCode === MERGE_QUEUED;
+      this.host.complete(row.id, { coding_phase: 'DONE' satisfies CodingPhase, merge_commit_sha: queued ? null : action.outcome.commitSha ?? null }, ...(queued ? [MERGE_QUEUED] as const : []));
       return;
     }
     if (action.state !== 'INTENT' && action.state !== 'DISPATCHED' && action.state !== 'UNKNOWN') {
@@ -244,8 +252,9 @@ export class InteractiveMergeStep {
     }
     if (result?.isInMergeQueue === true) {
       // The base branch merges through a merge queue, which runs the required checks again before it merges.
-      this.broker.settle(binding, action, 'APPLIED', { prNumber, errorCode: 'MERGE_QUEUED' }, startedAt);
-      this.host.complete(row.id, { coding_phase: 'DONE' satisfies CodingPhase, merge_commit_sha: null });
+      // The run reports MERGE_QUEUED rather than a plain DONE, and no merge commit, until GitHub merges it.
+      this.broker.settle(binding, action, 'APPLIED', { prNumber, errorCode: MERGE_QUEUED }, startedAt);
+      this.host.complete(row.id, { coding_phase: 'DONE' satisfies CodingPhase, merge_commit_sha: null }, MERGE_QUEUED);
       return;
     }
     // GitHub accepted the call but the pull request is not merged, or its state could not be read back.

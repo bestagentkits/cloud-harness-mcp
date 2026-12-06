@@ -94,7 +94,7 @@ export class InteractiveCodingDriver {
       branchProtection: options.branchProtection,
       update: (id, fields) => this.update(id, fields),
       fail: (id, code) => { this.finish(id, 'FAILED', code, {}); },
-      complete: (id, fields) => { this.finish(id, 'COMPLETED', null, fields); },
+      complete: (id, fields, outcome) => { this.finish(id, 'COMPLETED', outcome ?? null, fields); },
       now: () => this.now()
     });
   }

@@ -552,6 +552,10 @@ export const AgentGovernedRunSchema = z.object({
   prUrl: z.string().max(2_048).nullable(),
   /** Set once a `full-autonomy` run merged its pull request: the merge commit GitHub reported. */
   mergeCommitSha: z.string().max(64).nullable(),
+  /**
+   * Why a run failed, or the outcome code of a COMPLETED `full-autonomy` run that is not merged yet:
+   * MERGE_QUEUED when its pull request entered the base branch's merge queue (mergeCommitSha stays null).
+   */
   errorCode: z.string().max(100).nullable()
 }).strict();
 

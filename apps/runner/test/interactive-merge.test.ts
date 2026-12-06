@@ -342,6 +342,15 @@ describe('interactive full-autonomy runs', () => {
     expect(runnerReceipts(unconfirmed, second.workflowId).at(-1)).toEqual(['merge', 'BLOCKED', 'EFFECT_UNKNOWN']);
   });
 
+  it('reports a pull request that entered the merge queue as MERGE_QUEUED, without a merge commit', async () => {
+    const context = setup({ merge: () => json({ number: 31, state: 'OPEN', merged: false, isInMergeQueue: true }) });
+    const binding = await context.ship();
+    expect(context.run(binding.workflowId)).toMatchObject({ state: 'COMPLETED', coding_phase: 'DONE', error_code: 'MERGE_QUEUED', merge_commit_sha: null });
+    expect(context.merges()).toHaveLength(1);
+    expect(runnerReceipts(context, binding.workflowId).at(-1)).toEqual(['merge', 'APPLIED', 'MERGE_QUEUED']);
+    expect(context.broker.governedRun(OWNER, WORKSPACE, AGENT, 1)).toMatchObject({ state: 'COMPLETED', phase: 'DONE', errorCode: 'MERGE_QUEUED', mergeCommitSha: null });
+  });
+
   it('retries a merge whose answer was lost without merging twice, recognising its own merge', async () => {
     let attempts = 0;
     let merged = false;
