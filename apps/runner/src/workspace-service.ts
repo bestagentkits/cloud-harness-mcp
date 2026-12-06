@@ -163,6 +163,12 @@ interface RepositoryCredentialDecision {
 
 /** Where a repository Git credential came from; reported in clone failures, never the token itself. */
 type RepositoryCredentialSource = Exclude<GitHubCredentialSource, 'none'>;
+
+/** The owner approvals a parked agent waits for, as the agent manager reads and ends them. */
+export type AgentParkApprovals = {
+  approval(approvalId: string): { state: string; expiresAt: number } | undefined;
+  expireApproval(approvalId: string, code: 'APPROVAL_STALE' | 'AGENT_CANCELLED'): void;
+};
 interface RepositoryCredential {
   token: string;
   source: RepositoryCredentialSource;
@@ -757,6 +763,8 @@ export class WorkspaceService {
   readonly actionTraces: (AgentActionTraceSink & AgentApprovalTraceSink) | undefined;
   /** The coding action broker, attached only when coding automations are enabled. */
   private codingBroker: CodingActionBroker | undefined;
+  /** Owner approvals parked agents wait for; wired once the approval service exists. */
+  private agentApprovals: AgentParkApprovals | undefined;
   private readonly metadata?: MetadataStore | undefined;
   private failureIntelligence?: FailureIntelligence | undefined;
   /** Workspace-independent organization repository creation through the principal's App installation. */
@@ -815,6 +823,22 @@ export class WorkspaceService {
           admitPresetSpawn: (request) => {
             if (!this.codingBroker) throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
             this.codingBroker.admitInteractive(request);
+          },
+          // A preset agent whose tool call waits on the owner parks under its interactive run.
+          approvalPark: {
+            parkable: (ownerId, workspaceId, agentId, generation) => {
+              const run = this.agentApprovals ? this.codingBroker?.governedRun(ownerId, workspaceId, agentId, generation) : undefined;
+              return run?.state === 'RUNNING' && run.phase === 'AGENT';
+            },
+            holdRun: (ownerId, workspaceId, agentId, generation, approvalId) =>
+              this.codingBroker?.holdInteractiveRun(ownerId, workspaceId, agentId, generation, approvalId) === true,
+            resumeRun: (ownerId, workspaceId, agentId, generation, successorId, successorGeneration) =>
+              this.codingBroker?.resumeInteractiveRun(ownerId, workspaceId, agentId, generation, successorId, successorGeneration) === true,
+            failRun: (ownerId, workspaceId, agentId, generation, code) => {
+              this.codingBroker?.failInteractiveRun(ownerId, workspaceId, agentId, generation, code);
+            },
+            approval: (approvalId) => this.agentApprovals?.approval(approvalId),
+            expireApproval: (approvalId, code) => this.agentApprovals?.expireApproval(approvalId, code)
           },
           ...managerDependencies,
           repository: agentRepository,
@@ -962,6 +986,16 @@ export class WorkspaceService {
   /** Attaches the coding action broker; from then on every agent tool call of a coding workspace is brokered. */
   useCodingBroker(broker: CodingActionBroker): void {
     this.codingBroker = broker;
+  }
+
+  /** Attaches the owner approvals agents park on; without them a held agent tool call is only refused. */
+  useAgentApprovals(approvals: AgentParkApprovals): void {
+    this.agentApprovals = approvals;
+  }
+
+  /** Continues or fails the agent parked on an approval the owner decided or that expired. */
+  async onAgentApprovalSettled(approvalId: string, state: string, expiry: string | null): Promise<void> {
+    await this.agentManager?.onApprovalSettled(approvalId, state, expiry);
   }
 
   /**
@@ -2913,7 +2947,10 @@ export class WorkspaceService {
     for (const record of records) {
       if (record.status !== 'ACTIVE' || record.hardExpiresAt <= now) continue;
       const idleWindowMs = (record.idleTtlSeconds ?? this.config.idleTtlSeconds) * 1_000;
-      const live = this.agentManager?.hasActiveAgents(record.ownerId, record.id) === true || this.operations.hasLiveWork(record.id, idleWindowMs, now);
+      // A parked agent keeps its workspace until its approval's deadline, so an approve can continue it there.
+      const live = this.agentManager?.hasActiveAgents(record.ownerId, record.id) === true
+        || this.agentManager?.hasParkedAgents(record.ownerId, record.id) === true
+        || this.operations.hasLiveWork(record.id, idleWindowMs, now);
       if (!live) continue;
       try {
         this.touch(record);
@@ -7354,6 +7391,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
    */
   private async autoCloseBlocker(record: WorkspaceRecord): Promise<string | undefined> {
     if (this.agentManager?.hasActiveAgents(record.ownerId, record.id)) return 'agents are still running';
+    if (this.agentManager?.hasParkedAgents(record.ownerId, record.id)) return 'an agent is waiting for an owner approval';
     const repositories = this.store.workspaceRepositories(record.id);
     if (repositories.length === 0) return await this.checkoutCloseBlocker(record);
     // Every checkout of a multi-repository workspace is checked; the reasons name each blocked repository.

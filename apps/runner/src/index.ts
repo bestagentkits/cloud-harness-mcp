@@ -224,6 +224,28 @@ const automations = new AutomationService({
   }
 });
 automations.start();
+// Agent tool calls the gate holds for approval ask the owner; a parked preset agent is continued (or
+// failed) when that approval is decided or expires.
+codingBroker.useAgentApprovals({
+  enabled: () => automations.approvals.enabled,
+  lift: (principalId, agentRootId, stepKey, actionDigest) => automations.approvals.liftForAgent(principalId, agentRootId, stepKey, actionDigest),
+  request: (input) => {
+    const record = automations.approvals.requestForAgent(input);
+    return record ? { approvalId: record.approvalId } : null;
+  }
+});
+service.useAgentApprovals({
+  approval: (approvalId) => {
+    const record = automations.approvals.store.get(approvalId);
+    return record ? { state: record.state, expiresAt: record.expiresAt } : undefined;
+  },
+  expireApproval: (approvalId, code) => automations.approvals.expireAgentApproval(approvalId, code)
+});
+automations.approvals.onAgentDecision((record, expiry) => {
+  void service.onAgentApprovalSettled(record.approvalId, record.state, expiry).catch((error: unknown) => {
+    logger.warn({ event: 'agent_park_settle_failed', error: error instanceof Error ? error.name : 'unknown' }, 'agent approvals');
+  });
+});
 // One principal-scoped feed over every decision that waits on the owner. Each source keeps its own state and
 // compare-and-set decision; the feed reads them at request time, so nothing is mirrored.
 const approvalFeed = new ApprovalFeedService({

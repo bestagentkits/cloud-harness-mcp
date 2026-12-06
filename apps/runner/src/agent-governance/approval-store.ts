@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   AgentApprovalDiffSchema,
@@ -68,7 +68,21 @@ export type NewAgentApproval = {
   diff: AgentApprovalDiff;
   contentDigest: string;
   expiresAt: number;
+  /**
+   * The digest a decision must name. Omitted for a workflow approval, whose digest is the gate's input
+   * fingerprint; an agent approval binds the tool call's payload too (`agentActionDigest`).
+   */
+  descriptorDigest?: string | undefined;
 };
+
+/**
+ * The digest an agent approval is decided under and lifted by: the gate's input fingerprint of the
+ * described action joined with the effect payload hash of the exact tool input. Edit descriptors carry
+ * paths only, so the payload hash is what binds the content; any byte of drift is a different digest.
+ */
+export function agentActionDigest(inputFingerprint: string, payloadHash: string): string {
+  return createHash('sha256').update(`${inputFingerprint}:${payloadHash}`).digest('hex');
+}
 
 const iso = (value: number) => new Date(value).toISOString();
 
@@ -130,7 +144,7 @@ export class AgentApprovalStore {
       approvalId, input.principalId, subject.kind === 'workflow' ? subject.workflowId : null, subject.kind,
       agent?.agentRootId ?? null, agent?.agentId ?? null, agent?.agentGeneration ?? null, agent?.workspaceId ?? null,
       agent?.workspaceGeneration ?? null, input.actionId, input.step, input.stepKey,
-      input.gate.inputFingerprint, JSON.stringify(input.descriptor), JSON.stringify(input.gate),
+      input.descriptorDigest ?? input.gate.inputFingerprint, JSON.stringify(input.descriptor), JSON.stringify(input.gate),
       JSON.stringify({ globalRevisionId: input.gate.policy.globalRevisionId, projectRevisionId: input.gate.policy.projectRevisionId }),
       input.gate.advisor.decisionId, input.generation, JSON.stringify(AgentApprovalDiffSchema.parse(input.diff)), input.contentDigest, input.expiresAt, now
     );
@@ -216,10 +230,36 @@ export class AgentApprovalStore {
     return rows.map(recordOf);
   }
 
-  /** Removes the approvals of workflows that no longer exist, once they are older than the horizon. */
+  /** The PENDING approval of this agent lineage for exactly this digest, if any. */
+  pendingForAgent(principalId: string, agentRootId: string, digest: string): AgentApprovalRecord | undefined {
+    const row = this.database.prepare(`SELECT * FROM agent_action_approvals WHERE principal_id = ? AND subject_kind = 'agent' AND agent_root_id = ?
+      AND descriptor_digest = ? AND state = 'PENDING' ORDER BY created_at DESC, approval_id LIMIT 1`).get(principalId, agentRootId, digest) as ApprovalRow | undefined;
+    return row ? recordOf(row) : undefined;
+  }
+
+  /** The agent lineage's approvals of one step key in the given states, newest first. */
+  forAgentStep(principalId: string, agentRootId: string, stepKey: string, states: readonly AgentApprovalState[]): AgentApprovalRecord[] {
+    const rows = this.database.prepare(`SELECT * FROM agent_action_approvals WHERE principal_id = ? AND subject_kind = 'agent' AND agent_root_id = ?
+      AND step_key = ? AND state IN (${states.map(() => '?').join(', ')}) ORDER BY created_at DESC, approval_id LIMIT 20`)
+      .all(principalId, agentRootId, stepKey, ...states) as ApprovalRow[];
+    return rows.map(recordOf);
+  }
+
+  /** PENDING agent approvals, oldest deadline first; the sweeper checks their deadline and workspace. */
+  pendingAgents(limit: number): AgentApprovalRecord[] {
+    const rows = this.database.prepare(`SELECT * FROM agent_action_approvals WHERE state = 'PENDING' AND subject_kind = 'agent'
+      ORDER BY expires_at, approval_id LIMIT ?`).all(limit) as ApprovalRow[];
+    return rows.map(recordOf);
+  }
+
+  /**
+   * Removes, once older than the horizon, the approvals of workflows that no longer exist and the agent
+   * approvals that are settled (an agent approval has no workflow to outlive).
+   */
   purgeOrphans(horizon: number): number {
-    const result = this.database.prepare(`DELETE FROM agent_action_approvals WHERE created_at < ? AND subject_kind = 'workflow'
-      AND workflow_id NOT IN (SELECT id FROM automation_workflows)`).run(horizon);
+    const result = this.database.prepare(`DELETE FROM agent_action_approvals WHERE created_at < ? AND (
+      (subject_kind = 'workflow' AND workflow_id NOT IN (SELECT id FROM automation_workflows))
+      OR (subject_kind = 'agent' AND state NOT IN ('PENDING', 'APPROVED')))`).run(horizon);
     return Number(result.changes);
   }
 

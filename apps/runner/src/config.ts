@@ -252,6 +252,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
       autonomyEnabled: process.env.AGENT_AUTONOMY_ENABLED,
       eventsV2Enabled: process.env.AGENT_EVENTS_V2,
       missionsEnabled: process.env.AGENT_MISSIONS_ENABLED,
+      approvalParkEnabled: process.env.AGENT_APPROVAL_PARK_ENABLED,
       limits: {
         globalActive: process.env.AGENT_GLOBAL_ACTIVE,
         principalActive: process.env.AGENT_PRINCIPAL_ACTIVE,

@@ -265,6 +265,11 @@ export const RunnerAgentsConfigSchema = z.object({
   // Owner switch for Track A durable agent checkpoints and later Phase 4 mission features (#682),
   // off by default. Off omits checkpoint projections and refuses checkpoint sealing/restore.
   missionsEnabled: enabled,
+  // Kill switch for parking a preset agent whose tool call waits on an owner approval, on by default.
+  // On, the agent's runtime and model lease are released while it waits and a continuation resumes it
+  // after an approve; off (or without session persistence), the call is refused with the pending
+  // approval and the same agent retries it once the owner decided.
+  approvalParkEnabled: z.preprocess((value) => !(value === false || value === 'false'), z.boolean()).default(true),
   limits: RunnerAgentLimitsSchema.default(DEFAULT_RUNNER_AGENT_LIMITS)
 }).strict();
 
