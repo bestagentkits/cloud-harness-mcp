@@ -375,6 +375,10 @@ tools. Editing such a profile in the wizard keeps them and lists them on the rev
 a duplicate drops them. Only an agent a coding automation starts can use them, and the
 execution policy decides each call.
 
+The brokered mission operations `mission_spawn` and `mission_status` are added the same way.
+Only a mission agent spawned with a capability preset can use them, to spawn and inspect
+children of its own mission; the execution policy decides each call.
+
 **Saving is gated.** The wizard refuses to save until:
 
 - the connection for the current key, model, API mode, and upstream is verified, or you tick

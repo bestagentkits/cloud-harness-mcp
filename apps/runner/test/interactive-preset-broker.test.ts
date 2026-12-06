@@ -63,9 +63,18 @@ function setup(options: {
   });
   let detected: TaskRecipeCandidate[] = [];
   let agents = 0;
-  const admit = (preset: CapabilityPreset, agentId = `agent_${String(++agents).padStart(24, 'a')}`, recipes?: ProjectRecipe[]) => {
+  const admit = (
+    preset: CapabilityPreset, agentId = `agent_${String(++agents).padStart(24, 'a')}`, recipes?: ProjectRecipe[],
+    parentRecipes?: Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>>
+  ) => {
     database.prepare("INSERT INTO agents (id, owner_id, generation, status) VALUES (?, ?, 1, 'RUNNING')").run(agentId, OWNER);
-    return { agentId, binding: broker.admitInteractive({ ownerId: OWNER, workspaceId: WORKSPACE, workspaceGeneration: 1, agentId, agentGeneration: 1, preset, ...(recipes ? { recipes } : {}) }) };
+    return {
+      agentId,
+      binding: broker.admitInteractive({
+        ownerId: OWNER, workspaceId: WORKSPACE, workspaceGeneration: 1, agentId, agentGeneration: 1, preset,
+        ...(recipes ? { recipes } : {}), ...(parentRecipes ? { parentRecipes } : {})
+      })
+    };
   };
   const tool = (agentId: string, operation: AgentToolRequest['operation'], toolInput: Record<string, unknown>, requestId = `req-${Math.random()}`): AgentToolRequest => ({
     ownerId: OWNER, workspaceId: WORKSPACE, workspaceGeneration: 1, agentId, agentGeneration: 1, requestId, operation, toolInput,
@@ -205,6 +214,54 @@ describe('interactive preset brokering', () => {
     expect(inner).not.toHaveBeenCalled();
   });
 
+  it('decides each mission operation through the gate and records it before running it in the runner', async () => {
+    const context = setup();
+    const { agentId, binding } = context.admit('safe-coding');
+    const inner = vi.fn(ok);
+    const spawn = await context.broker.executeAgentTool(context.tool(agentId, 'mission_spawn', { prompt: 'fix the parser' }, 'req-spawn'), inner);
+    expect(spawn.ok).toBe(true);
+    const status = await context.broker.executeAgentTool(context.tool(agentId, 'mission_status', {}, 'req-status'), inner);
+    expect(status.ok).toBe(true);
+    expect(inner).toHaveBeenCalledTimes(2);
+    const receipts = context.broker.actions.receipts(OWNER, binding.workflowId).receipts;
+    expect(receipts.map((receipt) => ({ step: receipt.step, decision: receipt.decision, state: receipt.state, agentId: receipt.agentId }))).toEqual(expect.arrayContaining([
+      { step: 'mission_spawn', decision: 'ALLOW', state: 'APPLIED', agentId },
+      { step: 'mission_status', decision: 'ALLOW', state: 'APPLIED', agentId }
+    ]));
+  });
+
+  it('refuses a mission spawn the live policy no longer allows, and one from an agent without a preset', async () => {
+    const stale = setup();
+    const { agentId } = stale.admit('safe-coding');
+    stale.policies.saveGlobal({ ...CODING_GLOBAL_POLICY, preset: 'safe-coding', approval: { ttlSeconds: 1_800, approverRoles: ['owner'] } });
+    const inner = vi.fn(ok);
+    expect((await stale.broker.executeAgentTool(stale.tool(agentId, 'mission_spawn', { prompt: 'x' }), inner)).message).toMatch(/POLICY_STALE/u);
+    const disabled = setup();
+    const admitted = disabled.admit('safe-coding');
+    disabled.setCodingEnabled(false);
+    expect((await disabled.broker.executeAgentTool(disabled.tool(admitted.agentId, 'mission_spawn', { prompt: 'x' }), inner)).message).toMatch(/CODING_DISABLED/u);
+    const plain = await disabled.broker.executeAgentTool(disabled.tool(`agent_${'z'.repeat(24)}`, 'mission_status', {}), inner);
+    expect(plain.message).toMatch(/available only to a coding workflow or preset agent/u);
+    expect(inner).not.toHaveBeenCalled();
+  });
+
+  it('never runs a mission operation in the runner once the gate refused it', async () => {
+    const context = setup();
+    const { agentId, binding } = context.admit('safe-coding');
+    const runInRunner = vi.fn(ok);
+    // The same composition the workspace service wires: a mission operation runs in the runner after the gate.
+    const inner = vi.fn(async (brokered: AgentToolRequest) => await runInRunner(brokered));
+    context.policies.saveGlobal({ ...CODING_GLOBAL_POLICY, preset: 'safe-coding', approval: { ttlSeconds: 1_800, approverRoles: ['owner'] } });
+    for (const operation of ['mission_spawn', 'mission_status'] as const) {
+      const refused = await context.broker.executeAgentTool(context.tool(agentId, operation, operation === 'mission_spawn' ? { prompt: 'x' } : {}, `req-${operation}`), inner);
+      expect(refused, operation).toMatchObject({ ok: false, message: expect.stringMatching(/POLICY_STALE/u) });
+    }
+    expect(runInRunner).not.toHaveBeenCalled();
+    // Each refusal is still audited as a receipt of the run.
+    const receipts = context.broker.actions.receipts(OWNER, binding.workflowId).receipts;
+    expect(receipts.filter((receipt) => receipt.step.startsWith('mission_')).map((receipt) => receipt.decision)).toEqual(['DENY', 'DENY']);
+  });
+
   it('labels the agent trace with its interactive run', () => {
     const context = setup();
     const { agentId, binding } = context.admit('research');
@@ -218,8 +275,8 @@ describe('project recipes on an interactive run', () => {
   const candidate = (name: 'test' | 'lint', manifestDigest = DIGEST): TaskRecipeCandidate => ({ name, argv: ['npm', 'run', name], source: 'package.json', manifestDigest });
   const listed = (name: 'test' | 'lint', manifestDigest = DIGEST): ProjectRecipe => ({ repository: REPOSITORY, name, manifestDigest });
 
-  function recipeSetup() {
-    const context = setup({ recipes: true });
+  function recipeSetup(maxConcurrentRuns?: number) {
+    const context = setup({ recipes: true, ...(maxConcurrentRuns ? { maxConcurrentRuns } : {}) });
     context.setDetected([candidate('test'), candidate('lint')]);
     const approve = (name: 'test' | 'lint', manifestDigest = DIGEST) => {
       context.policies.service.recipes.observe(OWNER, REPOSITORY, [candidate(name, manifestDigest)]);
@@ -289,6 +346,33 @@ describe('project recipes on an interactive run', () => {
     context.database.prepare("UPDATE interactive_coding_runs SET rule_snapshot_json = json_set(rule_snapshot_json, '$.recipes', 'all') WHERE id = ?").run(binding.workflowId);
     expect(context.broker.bindingForAgent(OWNER, WORKSPACE, agentId, 1)).toBeUndefined();
     expect(inner).not.toHaveBeenCalled();
+  });
+  it('admits a mission child at most the recipes its parent run was admitted with', async () => {
+    const context = recipeSetup(10);
+    context.approve('test');
+    context.approve('lint');
+    const root = context.admit('safe-coding', undefined, []);
+    expect(context.broker.presetAdmission(OWNER, WORKSPACE, root.agentId, 1)).toEqual({ state: 'admitted', recipes: [] });
+    // A child of a root admitted with no recipe gets none, even though the owner approves both.
+    const child = context.admit('safe-coding', undefined, undefined, []);
+    expect(child.binding.recipes).toEqual([]);
+    const inner = vi.fn(ok);
+    const refused = await context.broker.executeAgentTool(context.tool(child.agentId, 'exec_run', { recipe: 'test' }), inner);
+    expect(refused).toMatchObject({ ok: false, message: expect.stringMatching(/^ACTION_REQUIRES_APPROVAL:/u), data: { decision: 'REQUIRE_APPROVAL', reasonCode: 'RECIPE_APPROVAL_REQUIRED' } });
+    expect(inner).not.toHaveBeenCalled();
+    // A child's own recipes narrow to its parent's (same name and digest), and a parent list stands alone.
+    const narrowed = context.admit('safe-coding', undefined, [listed('test'), listed('lint')], [{ name: 'test', manifestDigest: DIGEST }]);
+    expect(narrowed.binding.recipes).toEqual([{ name: 'test', manifestDigest: DIGEST }]);
+    const stale = context.admit('safe-coding', undefined, [listed('test')], [{ name: 'test', manifestDigest: STALE }]);
+    expect(stale.binding.recipes).toEqual([]);
+    const inherited = context.admit('safe-coding', undefined, undefined, [{ name: 'lint', manifestDigest: DIGEST }]);
+    expect(inherited.binding.recipes).toEqual([{ name: 'lint', manifestDigest: DIGEST }]);
+    // A run admitted without a restriction reports no recipe list; an agent without a run reports none.
+    expect(context.broker.presetAdmission(OWNER, WORKSPACE, context.admit('safe-coding').agentId, 1)).toEqual({ state: 'admitted', recipes: undefined });
+    expect(context.broker.presetAdmission(OWNER, WORKSPACE, `agent_${'q'.repeat(24)}`, 1)).toEqual({ state: 'none' });
+    // A recorded run this release cannot read is unreadable, never none, so a child is refused rather than ungoverned.
+    context.database.prepare("UPDATE interactive_coding_runs SET preset = 'root-access' WHERE id = ?").run(inherited.binding.workflowId);
+    expect(context.broker.presetAdmission(OWNER, WORKSPACE, inherited.agentId, 1)).toEqual({ state: 'unreadable' });
   });
 });
 
