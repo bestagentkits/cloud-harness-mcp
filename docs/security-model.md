@@ -776,6 +776,51 @@ runner publishes":
   still holds its concurrency slot and workspace
   ([`apps/runner/src/agent-governance/approval-service.ts`](../apps/runner/src/agent-governance/approval-service.ts),
   [`test/integration/hitl-approval-resume.test.ts`](../test/integration/hitl-approval-resume.test.ts)).
+- **A held agent tool call asks once and parks the agent.** With
+  `AGENT_APPROVALS_ENABLED`, a preset agent's tool call that the gate answers
+  with `REQUIRE_APPROVAL` is refused with one PENDING agent approval and the
+  `wait_for_approval` hint, unless a task recipe or package plan is the owner's
+  way to allow it. The approval binds the agent's session lineage and
+  `sha256(gate fingerprint ":" effect payload hash)`, so it covers exactly one
+  described action with one exact payload; an approved match is consumed once,
+  and a payload that no longer matches revokes it and refuses the call as
+  `APPROVAL_STALE`. The gate decides the call again every time, and an approval
+  never lifts a `DENY`. A top-level agent then parks: its model lease is
+  revoked and its container removed, while the workspace stays alive until the
+  approval's deadline. An approve starts one continuation on the same governed
+  run with the parked agent's remaining budget; a deny, expiry, cancel or lost
+  workspace fails it. `AGENT_APPROVAL_PARK_ENABLED=false` keeps the refusal and
+  the approval but never parks
+  ([ADR 0013](adr/0013-agent-approval-park-and-resume.md),
+  [`apps/runner/src/agent-governance/agent-park.ts`](../apps/runner/src/agent-governance/agent-park.ts)).
+- **Only the Dashboard decides.** The approval feed projects privilege grants,
+  package plans, agent action approvals, owner-activation requests for
+  MCP-created rules, recipes and model profiles, and broken authorizations into
+  one principal-scoped list read at request time; items carry ids, kinds,
+  states, digests and bounded server-written text, never command text, diffs,
+  environment values or tokens. A decision goes only through the BFF's
+  session-, Origin- and CSRF-checked `/api/v1/approvals` routes to the runner's
+  internal channel, and must name the digest the owner was shown. No MCP tool
+  or agent can decide; `operation_wait` and the
+  `cloudharness.approval.*` events only observe
+  ([`apps/runner/src/approval-feed/`](../apps/runner/src/approval-feed/),
+  [`apps/api/src/dashboard-approvals-router.ts`](../apps/api/src/dashboard-approvals-router.ts)).
+- **Approve & Remember writes the narrowest rule, confirmed.** Only an agent
+  action approval held by a project mandatory approval, a project rule that
+  requires approval, or a missing task-recipe pin can become a rule; a `DENY`,
+  a global mandatory approval, a platform rule, a hard deny and an advisor
+  escalation never can. The runner recomputes the change from the stored
+  approval, never from the request. Its preview lists the policy change and the
+  weakenings, and the decision must carry the preview's `expectedVersion` and
+  `weakeningDigest`: a moved policy head is `CONFLICT` and a changed weakening
+  list is `CONFIRMATION_REQUIRED`. The rule and the approval's decision are
+  written in one savepoint, so either both land or neither does. The requesting
+  run's pinned policy revision then moves to the remembered revision by a
+  compare-and-set that applies only when the run still pins exactly the heads
+  the change was computed from, for that agent generation, workspace and
+  project; any other policy edit still stops a pinned run as `POLICY_STALE`
+  ([`apps/runner/src/approval-feed/approval-remember.ts`](../apps/runner/src/approval-feed/approval-remember.ts),
+  [`apps/runner/test/approve-and-remember.test.ts`](../apps/runner/test/approve-and-remember.test.ts)).
 - **Installs are lockfile-only and separate.** With
   `AGENT_CODING_PACKAGE_INSTALL_ENABLED`, a checkout's npm lockfile is admitted
   only if every entry is a registry tarball with a sha512 integrity from an

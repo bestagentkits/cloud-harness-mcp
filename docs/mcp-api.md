@@ -600,9 +600,12 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   `reservedMicros`, `unreconciledMicros`, `committedMicros`, plus `limitMicros`
   and `remainingMicros` when `AGENT_MAX_COST_MICROS_PER_LINEAGE` is configured;
   null when the ledger holds no row for the lease).
-  `SPAWNING`, `RUNNING`, and `CANCELLING` are nonterminal; `SUCCEEDED`,
-  `FAILED`, `CANCELLED`, `TIMED_OUT`, `LIMIT_EXCEEDED`, and `INTERRUPTED` are
-  terminal. `LIMIT_EXCEEDED` means a harness limit stopped the run, for
+  `SPAWNING`, `RUNNING`, `CANCELLING`, and `WAITING_FOR_HUMAN` are
+  nonterminal; `SUCCEEDED`, `FAILED`, `CANCELLED`, `TIMED_OUT`,
+  `LIMIT_EXCEEDED`, `INTERRUPTED`, and `CONTINUED` are terminal.
+  `WAITING_FOR_HUMAN` (with `pendingApprovalId`) and `CONTINUED` (with
+  `continuedBy`) are the additive statuses of an agent parked on an owner
+  approval; see [Owner approvals and waits](#owner-approvals-and-waits). `LIMIT_EXCEEDED` means a harness limit stopped the run, for
   example its output, event, or tool-result byte bounds, its per-agent record
   budget (a run that reports more `usage` records than `AGENT_MAX_LOG_EVENTS`
   ends `LIMIT_EXCEEDED` and further usage records are dropped, while its
@@ -1325,6 +1328,68 @@ on the servers that serve resources (the remote endpoints), next to the MCP
 App `ui://` views in `resources/list`; local stdio mode advertises no
 resources.
 
+## Owner approvals and waits
+
+Every decision that waits on the owner appears in one principal-scoped
+approval feed: privilege grants, package plans, agent action approvals,
+owner-activation requests (a model profile, automation rule or task recipe an
+MCP client saved disabled), and broken authorizations to reconnect. The feed is
+read from each source at request time; nothing is mirrored. Item ids, kinds
+and states are owned by
+[`packages/contracts/src/approvals-api.ts`](../packages/contracts/src/approvals-api.ts).
+
+- **Only the owner decides, on the Dashboard.** No MCP tool approves or denies
+  an item, and an agent cannot either. A decision goes through the Dashboard's
+  session-bound BFF and names the digest the owner was shown; a changed digest
+  is `APPROVAL_STALE`. Activation and reauthorization items are settled by
+  enabling or reconnecting their subject on its settings page, which marks
+  them `RESOLVED`. States are `PENDING`, then `APPROVED`, `DENIED`,
+  `EXPIRED`, `CONSUMED` (an approval whose single use was spent) or
+  `RESOLVED`.
+- **A refused agent tool call says what to do instead.** When the broker
+  refuses a preset agent's tool call, the refusal carries `alternativeHint`
+  (`AlternativeHintSchema` in
+  [`packages/contracts/src/coding-actions.ts`](../packages/contracts/src/coding-actions.ts)):
+  `use_argv` (run plain tokens on `exec_run`), `use_recipe`,
+  `use_package_plan` (`packages_plan`), `request_privilege`,
+  `wait_for_approval` (with the `approvalId` and `/dashboard/approvals`), or
+  `not_available`. The server picks the code from the gate's reason code; the
+  summary is fixed text that never echoes the call, and a `DENY` is always
+  `not_available`.
+- **A held call parks the agent.** With `AGENT_APPROVALS_ENABLED`, a call the
+  policy holds for approval opens one PENDING agent approval (an identical call
+  reuses it while it is pending). A top-level agent then parks: `agent_status`
+  reports `WAITING_FOR_HUMAN` with `pendingApprovalId`, and its container and
+  model lease are released while the workspace stays. An approve starts one
+  continuation that retries the held call; the parked agent then reports
+  `CONTINUED` with `continuedBy` naming the continuation. A deny, expiry or
+  stale payload ends it `FAILED` with `terminalReasonCode` `APPROVAL_DENIED`,
+  `APPROVAL_EXPIRED` or `APPROVAL_STALE`. Sub-agents, agents without a recorded
+  session, agents with too little time left, and every agent while
+  `AGENT_APPROVAL_PARK_ENABLED=false` are not parked: they get the refusal and
+  retry the identical call once the owner decided
+  ([ADR 0013](adr/0013-agent-approval-park-and-resume.md)).
+- **`operation_wait` names exactly one target.** `operationId` waits for an
+  operation to finish, `approvalId` waits until the approval leaves `PENDING`,
+  and `agentId` waits until the agent is terminal or parked on an approval,
+  following continuations (`followed` lists the agents it passed through, and
+  `agentId` in the result is the one it ended on). A parked agent returns
+  `ok: true` with `status: "WAITING_FOR_HUMAN"`, `terminal: false`, the
+  `approvalId` and the Dashboard link; wait on that approval next, then on the
+  agent again. A wait that runs out returns `TIMEOUT` with the latest view and
+  a remediation to wait again; it never retries the action. `missionId` is
+  accepted by the schema and answered `NOT_SUPPORTED`. `operation_wait` only
+  observes: it never decides, extends or cancels anything.
+- **Events replace polling.** Subscribe to `cloudharness.approval.requested`
+  and `cloudharness.approval.decided` ([MCP Events](#mcp-events-webhook-delivery))
+  instead of polling the feed.
+
+Tests:
+[`apps/runner/test/approval-feed.test.ts`](../apps/runner/test/approval-feed.test.ts),
+[`apps/runner/test/agent-approval-park.test.ts`](../apps/runner/test/agent-approval-park.test.ts)
+and
+[`apps/api/test/dashboard-approvals-router.test.ts`](../apps/api/test/dashboard-approvals-router.test.ts).
+
 ## MCP Events (webhook delivery)
 
 The remote Streamable HTTP API (`/mcp`, `/mcp/workspaces/<workspaceId>`, and
@@ -1371,6 +1436,16 @@ Decisions that are easy to misread:
   `NOTIFICATIONS_ENABLED=true` and the principal's MCP Events preference for
   that kind is on. Turning the flag off (the rollback) stops new events;
   existing subscriptions stay listed and simply receive nothing.
+- **Approval events.** `cloudharness.approval.requested` fires when a
+  decision starts waiting on the owner (a privilege grant, a package plan, an
+  agent action, an activation request or a broken authorization), and
+  `cloudharness.approval.decided` fires once when it leaves `PENDING`
+  (`APPROVED`, `DENIED`, `EXPIRED`, `CONSUMED`, or `RESOLVED`). Both take
+  optional `kind` and `workspaceId` filters and carry the approval id, kind,
+  subject type and id, workspace id, a relative Dashboard link, the state and
+  the time. They are recorded with the transition, so a subscriber can stop
+  polling and call `operation_wait({approvalId})` or `agent_status` after the
+  event; see [Owner approvals and waits](#owner-approvals-and-waits).
 - **Payloads only grow.** An event payload may gain optional fields in a later
   release without a new event name, so a consumer must ignore fields it does
   not know rather than reject the payload. The optional `links` object of
@@ -1549,15 +1624,18 @@ and
 A failed result may carry `error.remediation` (`ToolRemediationSchema` in
 [`packages/contracts/src/mcp-results.ts`](../packages/contracts/src/mcp-results.ts)):
 a `kind` (`owner_approval`, `refresh_and_retry`, `reduce_request`,
-`authorize`, `configure`, or `wait_for_operation`), a fixed `summary`, and
-optionally a `suggestedCall` (a tool name with schema-checked arguments such
-as the call's own `workspaceId` or `operationId`), `waitOperationId`, and a
+`authorize`, `configure`, `wait_for_operation`, or `wait_for_approval`), a
+fixed `summary`, and optionally a `suggestedCall` (a tool name with
+schema-checked arguments such as the call's own `workspaceId` or
+`operationId`), `waitOperationId`, `waitApprovalId`, and a
 relative `dashboardUrl` from `REMEDIATION_DASHBOARD_PATHS`. The mapping from
 error code and tool is owned by
 [`apps/api/src/mcp-remediation.ts`](../apps/api/src/mcp-remediation.ts) and
 covers approval-required codes, `STALE_HEAD`, `STALE_GENERATION`, `CONFLICT`,
 `LIMIT_EXCEEDED`, the authorization-required codes, a `TIMEOUT` on a known
-operation, and `resumeAction: "dashboard:models"`. The text content repeats it
+operation, a `TIMEOUT` of `operation_wait` on an approval
+(`wait_for_approval`) or an agent (`wait_for_operation`), and
+`resumeAction: "dashboard:models"`. The text content repeats it
 as `Next step [kind]: …`, `Suggested call: …`, and `Dashboard: …` lines.
 
 Remediation is additive and advisory. It never repeats the error message, so
@@ -2356,6 +2434,8 @@ idempotency rules above.
   - **Output Redaction (Defense-in-Depth):** When streaming commands (`tasks_status`, `shell_io`, `sessions_io`) emit exact matches of injected secret values (≥ 4 UTF-8 bytes), the runner's stream redactor sanitizes matches across chunks to `[REDACTED_SECRET: <NAME>]` before retained buffering, preserving monotonic byte cursor offsets. Synchronous `exec_run` outputs and worker error messages are sanitized after capture before return. Redaction does not match transformed, encoded (e.g. base64/hex), hashed, or partial secrets.
 - `operation_status`, `operation_cancel`, and `operation_wait` provide observable,
   cancellable, and reconnectable management of long-running operations.
+  `operation_wait` also waits on an approval (`approvalId`) or an agent
+  (`agentId`); see [Owner approvals and waits](#owner-approvals-and-waits).
 - `symbols_search` uses Universal Ctags to find definitions. It is not a
   language server. `symbols_references` is a bounded lexical word search, so it
   can include definitions and same-spelling identifiers rather than semantic

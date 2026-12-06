@@ -45,6 +45,12 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 Read the execution state, budgets, lease and cumulative `lineageSpend` accounting, and terminal summary (including structured `terminalReasonCode`) of one coding agent.
 
 - Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`.
+- `WAITING_FOR_HUMAN` (with `pendingApprovalId`): a tool call the policy holds
+  parked the agent until the owner decides on the Dashboard; nothing runs and
+  no tool can approve. `CONTINUED` (with `continuedBy`): the owner approved and
+  the named continuation carries the work on. A deny, expiry, or changed call
+  ends it `FAILED` with `APPROVAL_DENIED`, `APPROVAL_EXPIRED`, or
+  `APPROVAL_STALE`. Wait with `operation_wait({agentId})`, not by polling.
 <!-- cloudharness-example:agent_status
 {"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}
 -->

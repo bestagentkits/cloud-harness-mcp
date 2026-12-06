@@ -1014,7 +1014,8 @@ them on every action a coding workflow takes.
 |---|---|---|
 | `AGENT_CODING_ENABLED` | off | Runner only. Lets an automation rule with a `coding` action edit, test, commit, push an `agent/` branch and open a pull request, each action decided by the execution policy. Needs `AGENT_POLICIES_ENABLED` and `AUTOMATIONS_ENABLED`; the runner refuses to start otherwise. It is also the kill switch: setting it back to off fails running coding workflows with `CODING_DISABLED` at their next step, before anything else is published. |
 | `AGENT_CODING_PACKAGE_INSTALL_ENABLED` | off | Runner only. Lets a coding workflow install the checkout's npm lockfile once, before the agent starts, in a one-shot `dependency-access` container with lifecycle scripts off. Needs `AGENT_CODING_ENABLED`. Each locked package is still a `package_install` action the policy must allow; with the flag off, a lockfile is ignored and the agent works without installed dependencies. |
-| `AGENT_APPROVALS_ENABLED` | off | Runner only. Lets a runner step of a coding workflow (verify, path checks, commit, push, opening the pull request) that the execution policy holds for approval pause the run as `WAITING_FOR_HUMAN` until the owner approves or denies it once on the Dashboard Approvals page. Off: such a step fails as `ACTION_DENIED:APPROVALS_DISABLED`, and the sweeper fails runs still waiting with `APPROVALS_DISABLED`. Agent tool calls are never paused; one that needs approval is refused as before. It has no effect while `AGENT_CODING_ENABLED` is off. |
+| `AGENT_APPROVALS_ENABLED` | off | Runner only. Lets a runner step of a coding workflow (verify, path checks, commit, push, opening the pull request) that the execution policy holds for approval pause the run as `WAITING_FOR_HUMAN` until the owner approves or denies it once on the Dashboard Approvals page. Off: such a step fails as `ACTION_DENIED:APPROVALS_DISABLED`, and the sweeper fails runs still waiting with `APPROVALS_DISABLED`. It also lets a preset agent's tool call that the policy holds for approval open one agent approval, which the refusal names (see `AGENT_APPROVAL_PARK_ENABLED`); off, such a call is only refused. The coding-workflow pause has no effect while `AGENT_CODING_ENABLED` is off. |
+| `AGENT_APPROVAL_PARK_ENABLED` | on | Runner only, kill switch. While `AGENT_APPROVALS_ENABLED` is on, a top-level preset agent whose tool call waits on an owner approval is parked: its container and model lease are released, the workspace stays until the approval's deadline, and an approve starts a continuation that retries the call ([ADR 0013](adr/0013-agent-approval-park-and-resume.md)). Needs agent session persistence; agents without a recorded session are not parked. `false`: the call is refused with the pending approval and the same agent retries it once the owner decided. |
 | `AGENT_APPROVAL_TTL_MINUTES` | 60 | Runner only, 1 to 10080. The longest a run waits for a decision. The policy's `approval.ttlSeconds` and the workspace lease (renewed for the wait) can only shorten it; an undecided approval then expires and the run fails with `APPROVAL_EXPIRED`. |
 
 Rule fields (`coding.projectId`, `verifyCommand`, `baseBranch`) and receipt
@@ -1035,7 +1036,10 @@ and are purged with their workflow. No table is dropped, so turning the flag on
 again needs no migration. To stop only the pauses, set
 `AGENT_APPROVALS_ENABLED=false`: waiting runs fail with `APPROVALS_DISABLED` on
 the next sweep, their approvals expire, and later held steps fail instead of
-waiting. Approval records stay readable until their workflow is purged.
+waiting. Approval records stay readable until their workflow is purged. To
+stop only agent parking, set `AGENT_APPROVAL_PARK_ENABLED=false`: agents
+already parked still continue or fail on the owner's decision, and later held
+calls are refused with their approval instead.
 
 ## Managed agents
 

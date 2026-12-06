@@ -56,6 +56,31 @@ interactive agents could not.
    approvals off (`AGENT_APPROVALS_ENABLED=false`), nothing is asked, as
    before.
 
+7. **One feed, decided only on the Dashboard.** Agent approvals join
+   privilege grants, package plans, owner-activation requests and broken
+   authorizations in one principal-scoped approval feed read from each
+   source at request time. Only the Dashboard's session-bound BFF decides an
+   item; `operation_wait` (`approvalId` or `agentId`) and the
+   `cloudharness.approval.requested`/`decided` events only observe. An
+   `operation_wait` on a `missionId` is `NOT_SUPPORTED`.
+8. **Approve & Remember.** An agent approval held by a project mandatory
+   approval, a project rule or a missing task-recipe pin can also write the
+   narrowest rule that would have allowed it. The runner recomputes the
+   change from the stored approval, the owner confirms its weakenings, and the
+   decision carries the preview's `expectedVersion` and `weakeningDigest`. The
+   rule and the approve are written in one savepoint. A hard deny, a global
+   mandatory approval, a platform rule and an advisor escalation are never
+   rememberable.
+9. **Remembering does not stop the requesting run.** A governed run pins its
+   policy revisions and is stopped as `POLICY_STALE` by any change. The
+   remember therefore moves that run's pin to the remembered revision by a
+   compare-and-set, only when the run still pins exactly the heads the change
+   was computed from, for that agent generation, workspace and project. A
+   parked agent's continuation takes over the same run and inherits the pin.
+   Every other policy edit still stops pinned runs. Under the new rule the
+   retried call is allowed without the approval, so it stays `APPROVED` until
+   it expires instead of becoming `CONSUMED`.
+
 ## Consequences
 
 - A waiting agent holds no container and no model lease. The cost is a
@@ -72,5 +97,7 @@ interactive agents could not.
 `apps/runner/src/agent-governance/action-broker.ts`,
 `apps/runner/src/agent-governance/approval-service.ts`,
 `apps/runner/src/agent-governance/agent-park.ts`,
-`apps/runner/src/agent-manager.ts`, and
-`apps/runner/test/agent-approval-park.test.ts`.
+`apps/runner/src/agent-manager.ts`, `apps/runner/src/approval-feed/`,
+`apps/api/src/dashboard-approvals-router.ts`,
+`apps/runner/test/agent-approval-park.test.ts`, and
+`apps/runner/test/approve-and-remember.test.ts`.
