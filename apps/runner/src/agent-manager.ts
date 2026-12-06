@@ -29,8 +29,10 @@ import {
   type RepositoryGuidanceSnapshot,
   type RunnerAgentsConfig,
   type RunnerOperation,
-  type RunnerResponse
+  type RunnerResponse,
+  type ProjectKnowledgeSuggestionCard
 } from '@cloud-harness/contracts';
+import type { ProjectKnowledgeReport } from './project-knowledge.js';
 import {
   AGENT_TERMINAL_STATUSES,
   AgentStateRepository,
@@ -247,6 +249,19 @@ export type AgentManagerDependencies = {
    * provider request; absent or unknown means the window is derived from the profile and budget alone.
    */
   modelCapabilities?: ((provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined) | undefined;
+  /**
+   * The bounded, provenance-tagged Project and Repository knowledge block for an agent of a
+   * project-bound workspace, within `maxBytes`; undefined when the workspace has no project, the
+   * project turned injection off, or nothing fits. Never throws for a missing project.
+   */
+  projectKnowledge?: ((request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number }) => { text: string; report: ProjectKnowledgeReport } | undefined) | undefined;
+  /**
+   * Runs once an agent generation reached a terminal status and its trace is finished, to offer an
+   * owner-reviewable knowledge suggestion. Its failures never affect the agent.
+   */
+  onAgentTerminal?: ((record: AgentRecord) => void) | undefined;
+  /** The knowledge suggestion card a finished agent generation produced, for `agent_result`. */
+  knowledgeSuggestionCard?: ((ownerId: string, agentId: string, generation: number) => ProjectKnowledgeSuggestionCard | undefined) | undefined;
 };
 
 /**
@@ -724,7 +739,9 @@ export class AgentManager {
     session?: { bytes: number; messages: unknown[] },
     repositoryId?: string
   ): Promise<string> {
-    if (repositoryContext === 'none' || !this.dependencies.repositoryGuidance) return prompt;
+    if (repositoryContext === 'none') return prompt;
+    prompt = this.withProjectKnowledge(record, prompt, session, repositoryId);
+    if (!this.dependencies.repositoryGuidance) return prompt;
     let resolved: Awaited<ReturnType<AgentRepositoryGuidance>>;
     try {
       resolved = await this.dependencies.repositoryGuidance({
@@ -770,6 +787,41 @@ export class AgentManager {
       }
     }
     return composed.prompt;
+  }
+
+  /**
+   * Places the project's knowledge block before the task. It gets at most half of the room the
+   * guidance budget leaves for the task (so guidance keeps the rest), capped by the project's own
+   * byte limit. A `project_knowledge` log event records item ids, kinds, scopes and digests only.
+   */
+  private withProjectKnowledge(record: AgentRecord, prompt: string, session?: { bytes: number; messages: unknown[] }, repositoryId?: string): string {
+    if (!this.dependencies.projectKnowledge) return prompt;
+    const promptBytes = Buffer.byteLength(prompt, 'utf8');
+    const room = Math.max(0, Math.floor(Math.min(
+      Math.floor(record.budget.maxInputTokens / 4) - promptBytes,
+      AGENT_START_PROMPT_MAX_BYTES - promptBytes - 2_048,
+      session ? Math.floor(startRecordHeadroom({ bytes: session.bytes, messageCount: session.messages.length }, prompt) / 6) : Infinity
+    ) / 2));
+    const block = this.dependencies.projectKnowledge({
+      ownerId: record.ownerId,
+      workspaceId: record.workspaceId,
+      ...(repositoryId ? { repositoryId } : {}),
+      maxBytes: room
+    });
+    if (!block) return prompt;
+    const eventLimit = Math.min(this.config.limits.maxLogEventBytes, Math.floor(record.budget.maxOutputBytes / 4));
+    let serialized = JSON.stringify(block.report);
+    if (Buffer.byteLength(serialized, 'utf8') > eventLimit) {
+      serialized = JSON.stringify({ projectId: block.report.projectId, injected: block.report.injected.length, skipped: block.report.skipped, bytes: block.report.bytes, listsOmitted: true });
+    }
+    if (Buffer.byteLength(serialized, 'utf8') <= eventLimit) {
+      try {
+        this.repository.appendLog(record.ownerId, record.workspaceId, record.id, record.generation, 'project_knowledge', serialized, this.now());
+      } catch (error) {
+        if (!(error instanceof HarnessError && error.code === 'LIMIT_EXCEEDED')) throw error;
+      }
+    }
+    return `${block.text}${prompt}`;
   }
 
   private async launch(
@@ -993,6 +1045,17 @@ export class AgentManager {
    * A successful run is UNVERIFIED: nothing here checks the task's Definition of Done, and the
    * model's own claim never makes it VERIFIED.
    */
+  /** The post-run knowledge suggestion card, present only when this generation produced one. */
+  private knowledgeSuggestionField(record: AgentRecord): { knowledgeSuggestion?: ProjectKnowledgeSuggestionCard } {
+    if (!terminalStatuses.has(record.status) || !this.dependencies.knowledgeSuggestionCard) return {};
+    try {
+      const card = this.dependencies.knowledgeSuggestionCard(record.ownerId, record.id, record.generation);
+      return card ? { knowledgeSuggestion: card } : {};
+    } catch {
+      return {};
+    }
+  }
+
   private result(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
     if (!this.config.autonomyEnabled) {
       throw new HarnessError('NOT_SUPPORTED', 'agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance', 400, false);
@@ -1045,7 +1108,8 @@ export class AgentManager {
       ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime }),
       ...(this.config.missionsEnabled ? {
         latestCheckpoint: this.checkpoints?.latestForAgent(record.ownerId, record.workspaceId, record.id, this.now()) ?? null
-      } : {})
+      } : {}),
+      ...this.knowledgeSuggestionField(record)
     });
   }
 
@@ -1730,6 +1794,11 @@ export class AgentManager {
         this.traced(record, (traces) => traces.finish(traceKey(record), {
           terminal, reason, ledger: this.ledgerTotals(record), at: this.now()
         }));
+        try {
+          this.dependencies.onAgentTerminal?.({ ...record, status: terminal, terminalReason: reason.slice(0, 2_000) });
+        } catch {
+          // A knowledge suggestion is advisory; failing to record one never affects the agent.
+        }
       }
       this.cleanupTargets.delete(record.id);
     } catch (error) {

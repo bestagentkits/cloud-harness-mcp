@@ -6,7 +6,8 @@ import {
   appendAudit, auditView, environmentView, opaqueId, projectView, transaction,
   secretView, type AuditView, type EnvironmentView, type ProjectView, type SecretView
 } from './metadata-records.js';
-import type { SecretPurpose } from '@cloud-harness/contracts';
+import type { ProjectDefaults, SecretPurpose } from '@cloud-harness/contracts';
+import { ProjectDefaultsStore, type ProjectDefaultsRecord } from './project-defaults-store.js';
 import { McpGatewayStore } from './mcp-gateway-store.js';
 import { McpOAuthStore } from './mcp-oauth-store.js';
 import { GitHubUserAuthorizationStore, readGitHubUserAuthorization, type GitHubUserAuthorizationRecord } from './github-user-authorization-store.js';
@@ -22,6 +23,8 @@ const normalizedName = (name: string): string => {
 export class MetadataStore {
   readonly database: DatabaseSync;
   private readonly availableMcpGateway: McpGatewayStore;
+  /** Owner-set Project launch defaults, project-bound workspaces, and knowledge suggestions. */
+  readonly projectDefaults: ProjectDefaultsStore;
   private readonly availableSecretStore?: SecretMetadataStore;
   private readonly availableMcpOAuth?: McpOAuthStore;
   private readonly availableGitHubUserAuthorizations?: GitHubUserAuthorizationStore;
@@ -33,6 +36,7 @@ export class MetadataStore {
     this.database.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
     migrateMetadataSchema(this.database);
     this.availableMcpGateway = new McpGatewayStore(this.database);
+    this.projectDefaults = new ProjectDefaultsStore(this.database);
     if (!keyring) {
       this.secretReadinessError = new Error(secretReadinessError ?? 'secret keyring is unavailable');
       return;
@@ -134,8 +138,48 @@ export class MetadataStore {
         WHERE principal_id = ? AND id = ? AND generation = ? AND state = 'ACTIVE'`)
         .run(principalId, id, expectedGeneration);
       if (result.changes !== 1) throw new Error('project generation changed during deletion');
+      this.projectDefaults.removeProject(principalId, id);
       const value: ProjectView = { ...current, state: 'DELETED', generation: current.generation + 1, updatedAt: now, deletedAt: now };
       appendAudit(this.database, principalId, 'project.deleted', 'project', id, value.generation, {}, now);
+      return value;
+    });
+  }
+
+  /**
+   * Replaces a project's launch defaults under compare-and-set. Pinning an environment is an
+   * explicit owner authorization: it must name an active environment of this same project, and
+   * setting or changing it requires `confirmEnvironmentInjection`, recorded with the audit event.
+   * Returns `environment_confirmation_required` or `environment_not_in_project` for those
+   * refusals, and undefined for a missing project or a stale generation.
+   */
+  setProjectDefaults(
+    principalId: string,
+    projectId: string,
+    expectedGeneration: number,
+    defaults: ProjectDefaults | null,
+    confirmEnvironmentInjection: boolean
+  ): ProjectDefaultsRecord | 'environment_confirmation_required' | 'environment_not_in_project' | undefined {
+    return transaction(this.database, () => {
+      const current = this.projectDefaults.get(principalId, projectId);
+      if (!current || current.generation !== expectedGeneration) return undefined;
+      const environmentId = defaults?.environmentId;
+      let confirmedAt: number | null = null;
+      const now = Date.now();
+      if (environmentId !== undefined) {
+        const environment = this.activeEnvironment(principalId, environmentId);
+        if (!environment || environment.projectId !== projectId) return 'environment_not_in_project';
+        const unchanged = current.defaults?.environmentId === environmentId && current.environmentConfirmedAt !== null;
+        if (!unchanged && !confirmEnvironmentInjection) return 'environment_confirmation_required';
+        confirmedAt = unchanged && !confirmEnvironmentInjection ? current.environmentConfirmedAt : now;
+      }
+      const value = this.projectDefaults.put(principalId, projectId, expectedGeneration, defaults, confirmedAt, now);
+      if (!value) return undefined;
+      appendAudit(this.database, principalId, 'project.defaults_updated', 'project', projectId, value.generation, {
+        cleared: defaults === null,
+        environmentPinned: environmentId !== undefined,
+        repositoryCount: defaults?.repositories?.length ?? (defaults?.repositoryUrl ? 1 : 0),
+        preset: defaults?.preset ?? 'none'
+      }, now);
       return value;
     });
   }

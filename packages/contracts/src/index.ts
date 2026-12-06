@@ -42,3 +42,4 @@ export * from './agent-approvals-api.js';
 export * from './github-user-authorization.js';
 export * from './tool-profiles.js';
 export * from './mcp-prompts.js';
+export * from './project-defaults.js';

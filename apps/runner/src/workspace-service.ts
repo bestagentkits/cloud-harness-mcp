@@ -62,6 +62,11 @@ import {
   type WorkspaceLifecycleSettingName,
   type WorkspaceLifecycleSettingsUpdate,
   type WorkspaceLifecycleSettingsView,
+  type ProjectLaunchSummary,
+  type ProjectKnowledgeSuggestionCard,
+  type ProjectCapabilitySummary,
+  type ProjectDefaults,
+  PROJECT_DEFAULTS_LIMITS,
   TERMINAL_MAX_INPUT_BYTES,
   isAgentTraceOperation
 } from '@cloud-harness/contracts';
@@ -124,6 +129,7 @@ import type { FirewallAttestationResult } from './host-firewall-attestor.js';
 import { SecretSnapshotRedactor } from './output-redactor.js';
 import type { EncryptedSecret } from './secret-keyring.js';
 import { opaqueId } from './metadata-records.js';
+import { ProjectLaunchInputError, ProjectWideningError, resolveProjectAgentDefaults, resolveProjectWorkspaceOpen } from './project-launch.js';
 import { classifyGitHubFailure } from './github-error-classifier.js';
 import { GitHubRepositoryCreator } from './github-repository-creator.js';
 import { GitHubRepositoryLister } from './github-repository-lister.js';
@@ -142,10 +148,11 @@ import {
 } from './github-credential-fallback.js';
 import { AgentManager, type AgentManagerDependencies } from './agent-manager.js';
 import { AgentCheckpointStore } from './agent-checkpoints.js';
-import { AgentStateRepository } from './agent-state-repository.js';
+import { AgentStateRepository, type AgentRecord } from './agent-state-repository.js';
 import { ModelSpendLedger } from './model-spend-ledger.js';
-import { AgentTraceStore, executeAgentTraceOperation } from './agent-trace-store.js';
-import { AgentTraceRecorder, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
+import { AgentTraceStore, executeAgentTraceOperation, traceIdFor } from './agent-trace-store.js';
+import { AgentTraceRecorder, redactTraceText, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
+import { composeProjectKnowledgeBlock, truncateUtf8Bytes, type ProjectKnowledgeReport, type ProjectKnowledgeSnippet } from './project-knowledge.js';
 import { githubRepositoryOf, type CodingActionBroker, type CodingWorkspaceFacts } from './agent-governance/action-broker.js';
 import { LockfileInstallExecutor, type InstallResult } from './agent-governance/install-executor.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
@@ -370,6 +377,7 @@ export function computeWorkspaceOpenFingerprint(input: {
   shallowSince?: string | undefined;
   ttlSeconds?: number | undefined;
   idleTtlSeconds?: number | undefined;
+  projectId?: string | undefined;
 }): string {
   const canonicalToolkits = [...(input.toolkits ?? [])].sort((a, b) =>
     toolkitSelectionIdentity(a).localeCompare(toolkitSelectionIdentity(b)));
@@ -397,6 +405,8 @@ export function computeWorkspaceOpenFingerprint(input: {
     // Lifetime requests join only when set, so replays of requests without them keep matching.
     ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}),
     ...(input.idleTtlSeconds !== undefined ? { idleTtlSeconds: input.idleTtlSeconds } : {}),
+    // A project launch joins only when made, so a replay through another project is a different request.
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     // A repository set joins only multi-repository requests, so single-repository replays keep matching.
     ...(input.repositories !== undefined ? {
       repositories: input.repositories.map((entry) => ({ url: entry.url, alias: entry.alias, ref: entry.ref ?? null, access: entry.access })),
@@ -413,6 +423,15 @@ export function computeWorkspaceOpenFingerprint(input: {
  * answer it with a workspace opened under another profile. An omitted profile accepts whatever the
  * instance default resolved to at open time, so it is never compared with the current default.
  */
+type WorkspaceOpenRequest = ReturnType<typeof TOOL_SCHEMA_BY_NAME.workspace_open.parse>;
+
+/** Maps a project resolution refusal to the public error envelope; other errors pass through. */
+function projectLaunchHarnessError(error: unknown): unknown {
+  if (error instanceof ProjectWideningError) return new HarnessError('FORBIDDEN', `${error.message}; per-call overrides may only narrow the project defaults`, 403, false);
+  if (error instanceof ProjectLaunchInputError) return new HarnessError('INVALID_INPUT', error.message, 400, false);
+  return error;
+}
+
 function workspaceOpenReplayMatches(
   prior: Pick<WorkspaceRecord, 'requestFingerprint' | 'networkProfile'>,
   parsed: { networkProfile?: string | undefined },
@@ -816,6 +835,9 @@ export class WorkspaceService {
             if (!this.codingBroker) throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
             this.codingBroker.admitInteractive(request);
           },
+          projectKnowledge: (request) => this.projectKnowledgeBlock(request),
+          onAgentTerminal: (record) => this.recordKnowledgeSuggestion(record),
+          knowledgeSuggestionCard: (ownerId, agentId, generation) => this.knowledgeSuggestionCard(ownerId, agentId, generation),
           ...managerDependencies,
           repository: agentRepository,
           spendLedger: agentSpendLedger,
@@ -965,9 +987,181 @@ export class WorkspaceService {
   }
 
   /**
+   * The active project a workspace belongs to: the project it was opened from, else the project of
+   * its environment. Both come from runner state, never from a caller.
+   */
+  workspaceProject(ownerId: string, record: Pick<WorkspaceRecord, 'id' | 'environmentId'>): string | null {
+    const bound = this.metadata?.projectDefaults.projectOfWorkspace(ownerId, record.id) ?? null;
+    if (bound !== null) return bound;
+    if (this.metadata?.projectDefaults.hasWorkspaceBinding(ownerId, record.id)) return null;
+    return record.environmentId ? this.metadata?.activeProjectOfEnvironment(ownerId, record.environmentId) ?? null : null;
+  }
+
+  /**
+   * The knowledge block for an agent of a workspace opened from a Project: the project's own
+   * knowledge items, newest first, then the repository-scope memory notes of the guided checkout.
+   * Each note passes the workspace secret redactor before it is measured or placed.
+   */
+  projectKnowledgeBlock(request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number }): { text: string; report: ProjectKnowledgeReport } | undefined {
+    const metadata = this.metadata;
+    if (!metadata) return undefined;
+    const record = this.store.byId(request.workspaceId);
+    if (!record || record.ownerId !== request.ownerId) return undefined;
+    const projectId = metadata.projectDefaults.projectOfWorkspace(request.ownerId, record.id);
+    if (projectId === null) return undefined;
+    const settings = metadata.projectDefaults.get(request.ownerId, projectId)?.defaults?.knowledge
+      ?? { inject: true, maxBytes: PROJECT_DEFAULTS_LIMITS.knowledgeMaxBytes.default, suggestAfterRuns: true };
+    if (!settings.inject) return undefined;
+    const limit = Math.min(request.maxBytes, settings.maxBytes);
+    const snippets: ProjectKnowledgeSnippet[] = this.store.knowledge.listItems({
+      principalId: request.ownerId, scope: 'project', projectId, limit: PROJECT_DEFAULTS_LIMITS.knowledgeItems
+    }).items.map((item) => ({ id: item.id, kind: item.kind, scope: 'project' as const, title: item.title, content: item.content }));
+    const repositories = this.store.workspaceRepositories(record.id);
+    const guided = request.repositoryId ? repositories.find((entry) => entry.id === request.repositoryId) : repositories.find((entry) => entry.primary);
+    const repositoryKey = memoryRepositoryKey({ repositoryUrl: guided?.repositoryUrl ?? record.repositoryUrl });
+    for (const memory of this.store.listMemories({ principalId: request.ownerId, scope: 'repository', repositoryKey, limit: 10 }).memories) {
+      snippets.push({ id: memory.id, kind: 'memory', scope: 'repository', title: memory.name, content: memory.content });
+    }
+    const redactor = this.getRedactor(record.id);
+    return composeProjectKnowledgeBlock(projectId, snippets, limit, (value) => redactor.sanitizeString(value));
+  }
+
+  /**
+   * Offers an owner-reviewable "Save as Project Knowledge" suggestion after a notable run of a
+   * project-bound workspace: a failed, timed-out, over-limit or interrupted run, or a run that
+   * succeeded after failing tool calls. The text is built only from runner-recorded facts (the
+   * terminal status and reason, failing tool names and error classes from the Agent Trace), with
+   * secrets redacted; it never contains model output, and it becomes knowledge only when the owner
+   * accepts it on the Dashboard.
+   */
+  recordKnowledgeSuggestion(record: AgentRecord): void {
+    const metadata = this.metadata;
+    if (!metadata) return;
+    const projectId = metadata.projectDefaults.projectOfWorkspace(record.ownerId, record.workspaceId);
+    if (projectId === null) return;
+    if (metadata.projectDefaults.get(record.ownerId, projectId)?.defaults?.knowledge.suggestAfterRuns === false) return;
+    const failedSpans = (this.traceStore?.spanRows(traceIdFor(record.id, record.generation), 2_000) ?? [])
+      .filter((span) => span.kind === 'tool_call' && span.state === 'ERROR');
+    const failure = ['FAILED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED'].includes(record.status);
+    if (!failure && !(record.status === 'SUCCEEDED' && failedSpans.length > 0)) return;
+    const redactor = this.getRedactor(record.workspaceId);
+    const clean = (value: string, max: number): string => truncateUtf8Bytes(redactor.sanitizeString(redactTraceText(value)), max);
+    const tools = new Map<string, { count: number; classes: Set<string> }>();
+    for (const span of failedSpans) {
+      const entry = tools.get(span.name) ?? { count: 0, classes: new Set<string>() };
+      entry.count += 1;
+      if (span.errorClass) entry.classes.add(span.errorClass);
+      tools.set(span.name, entry);
+    }
+    const toolLines = [...tools.entries()].slice(0, 12)
+      .map(([name, entry]) => `- ${name}: ${entry.count} failed call${entry.count === 1 ? '' : 's'}${entry.classes.size ? ` (${[...entry.classes].join(', ')})` : ''}`);
+    const trigger = failure ? 'failure' as const : 'recovered' as const;
+    const title = clean(failure
+      ? `Runbook: agent run ended ${record.status}${toolLines.length ? ` after failing ${[...tools.keys()][0]}` : ''}`
+      : `Runbook: recovered from failing ${[...tools.keys()].slice(0, 3).join(', ')}`, PROJECT_DEFAULTS_LIMITS.suggestionTitleBytes);
+    const content = clean([
+      `Agent ${record.id} generation ${record.generation} in workspace ${record.workspaceId} ended ${record.status}.`,
+      record.terminalReason ? `Terminal reason: ${record.terminalReason}` : '',
+      toolLines.length ? `Failing tool calls from the Agent Trace:\n${toolLines.join('\n')}` : '',
+      'Edit this into the fix or the known workaround before saving it, so the next agent of this project starts with it.'
+    ].filter(Boolean).join('\n\n'), PROJECT_DEFAULTS_LIMITS.suggestionContentBytes);
+    metadata.projectDefaults.addSuggestion(record.ownerId, {
+      projectId, workspaceId: record.workspaceId, agentId: record.id, generation: record.generation, trigger, title, content
+    });
+  }
+
+  /** Launchable projects for `workspace_capabilities`: names, counts and the bound preset, never secrets. */
+  private projectCapabilities(ownerId: string): ProjectCapabilitySummary[] | undefined {
+    const metadata = this.metadata;
+    if (!metadata) return undefined;
+    return metadata.listProjects(ownerId).slice(0, PROJECT_DEFAULTS_LIMITS.capabilityProjects).map((project) => {
+      let defaults: ProjectDefaults | null = null;
+      try {
+        defaults = metadata.projectDefaults.get(ownerId, project.id)?.defaults ?? null;
+      } catch {
+        defaults = null;
+      }
+      return {
+        projectId: project.id,
+        name: project.name,
+        hasDefaults: defaults !== null,
+        repositoryCount: defaults?.repositories?.length ?? (defaults?.repositoryUrl ? 1 : 0),
+        environmentPinned: defaults?.environmentId !== undefined,
+        preset: defaults?.preset ?? null,
+        profileId: defaults?.profileId ?? null
+      };
+    });
+  }
+
+  private projectCapabilityField(ownerId: string): { projects?: ProjectCapabilitySummary[] } {
+    const projects = this.projectCapabilities(ownerId);
+    return projects ? { projects } : {};
+  }
+
+  private knowledgeSuggestionCard(ownerId: string, agentId: string, generation: number): ProjectKnowledgeSuggestionCard | undefined {
+    const suggestion = this.metadata?.projectDefaults.suggestionForAgent(ownerId, agentId, generation);
+    if (!suggestion) return undefined;
+    return {
+      suggestionId: suggestion.suggestionId,
+      projectId: suggestion.projectId,
+      status: suggestion.status,
+      trigger: suggestion.trigger,
+      title: suggestion.title,
+      reviewPath: `/dashboard/projects/${suggestion.projectId}`
+    };
+  }
+
+  /**
+   * `agent_spawn({projectId, ...})`: without a workspaceId it opens a workspace from the Project
+   * defaults under a key derived from the spawn key (so a retried spawn reuses it); with one,
+   * the workspace must belong to that project. The project preset, model profile and ship recipe
+   * fill the fields the call omits, a caller field may only narrow them, and the preset is still
+   * admitted against the owner policy by the coding broker.
+   */
+  private async spawnFromProject(ownerId: string, validated: Record<string, unknown>): Promise<RunnerResponse> {
+    const projectId = validated.projectId as string;
+    const record = this.metadata?.projectDefaults.get(ownerId, projectId);
+    if (!record) throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
+    let targetWorkspace: WorkspaceRecord;
+    let opened: ProjectLaunchSummary | undefined;
+    if (validated.workspaceId !== undefined) {
+      targetWorkspace = this.requireWorkspace(ownerId, validated.workspaceId as string, false, true);
+      if (this.workspaceProject(ownerId, targetWorkspace) !== projectId) {
+        throw new HarnessError('CONFLICT', 'the workspace does not belong to this project', 409, false);
+      }
+    } else {
+      const openKey = `prj.${createHash('sha256').update(`${projectId}\0${String(validated.idempotencyKey)}`).digest('hex').slice(0, 48)}`;
+      const result = await this.open(ownerId, { projectId, idempotencyKey: openKey });
+      const workspace = this.store.byIdempotency(ownerId, openKey);
+      if (!result.ok || !workspace || workspace.status !== 'ACTIVE') {
+        throw new HarnessError('UNAVAILABLE', 'the project workspace could not be opened', 503, true);
+      }
+      targetWorkspace = workspace;
+      opened = (result.data as { project?: ProjectLaunchSummary } | undefined)?.project;
+    }
+    let agentDefaults: ReturnType<typeof resolveProjectAgentDefaults>;
+    try {
+      agentDefaults = resolveProjectAgentDefaults(record.defaults, validated as Parameters<typeof resolveProjectAgentDefaults>[1]);
+    } catch (error) {
+      throw projectLaunchHarnessError(error);
+    }
+    const { applied, narrowed, ...fields } = agentDefaults;
+    const spawnInput: Record<string, unknown> = { ...validated, ...fields, workspaceId: targetWorkspace.id };
+    if (spawnInput.repositoryId !== undefined) this.resolveRepositoryView(targetWorkspace, spawnInput, 'optional', 'agent_spawn');
+    const response = await this.agentManager!.dispatch(ownerId, targetWorkspace, 'agent_spawn', spawnInput);
+    const summary: ProjectLaunchSummary = {
+      projectId,
+      generation: record.generation,
+      applied: [...new Set([...(opened?.applied ?? []), ...applied])],
+      narrowed: [...new Set([...(opened?.narrowed ?? []), ...narrowed])]
+    };
+    return { ...response, data: { ...(response.data as Record<string, unknown> | undefined ?? {}), project: summary } };
+  }
+
+  /**
    * Workspace facts the coding broker reads: the live generation and the checkout count before each
-   * action, and, when it admits a preset agent, the checkout's GitHub repository and the project of the
-   * workspace's environment. All of them come from the state and metadata stores, never from a caller.
+   * action, and, when it admits a preset agent, the checkout's GitHub repository and the project the
+   * workspace was opened from or the project of its environment. All of them come from the state and metadata stores, never from a caller.
    */
   codingWorkspaceFacts(): CodingWorkspaceFacts {
     return {
@@ -984,6 +1178,11 @@ export class WorkspaceService {
       project: (ownerId, workspaceId) => {
         const record = this.store.byId(workspaceId);
         if (!record || record.ownerId !== ownerId) return { state: 'unknown' };
+        // A workspace opened from a Project is governed by that project's policy even without an
+        // environment; a bound project that is gone is unknown, never "none".
+        const bound = this.metadata?.projectDefaults.projectOfWorkspace(ownerId, record.id) ?? null;
+        if (bound !== null) return { state: 'active', projectId: bound };
+        if (this.metadata?.projectDefaults.hasWorkspaceBinding(ownerId, record.id)) return { state: 'unknown' };
         if (!record.environmentId) return { state: 'none' };
         const projectId = this.metadata?.activeProjectOfEnvironment(ownerId, record.environmentId) ?? null;
         return projectId === null ? { state: 'unknown' } : { state: 'active', projectId };
@@ -1907,8 +2106,30 @@ export class WorkspaceService {
     return updated;
   }
 
+  /**
+   * Expands `workspace_open({projectId})` from the owner's Project defaults. Another principal's
+   * project, or one that is gone, is NOT_FOUND; a field that would widen a default is FORBIDDEN.
+   * The expanded request is validated again with the public schema.
+   */
+  private resolveProjectOpen(ownerId: string, input: WorkspaceOpenRequest): { request: WorkspaceOpenRequest; summary: ProjectLaunchSummary } {
+    const metadata = this.metadata;
+    if (!metadata || input.projectId === undefined) throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
+    const record = metadata.projectDefaults.get(ownerId, input.projectId);
+    if (!record) throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
+    try {
+      const resolution = resolveProjectWorkspaceOpen(record, input, (environmentId) => metadata.activeProjectOfEnvironment(ownerId, environmentId));
+      return { request: TOOL_SCHEMA_BY_NAME.workspace_open.parse(resolution.request), summary: resolution.summary };
+    } catch (error) {
+      throw projectLaunchHarnessError(error);
+    }
+  }
+
   async open(ownerId: string, input: Record<string, unknown>): Promise<RunnerResponse> {
-    const validatedRequest = TOOL_SCHEMA_BY_NAME.workspace_open.parse(input);
+    const callerRequest = TOOL_SCHEMA_BY_NAME.workspace_open.parse(input);
+    // A project launch expands into an ordinary request first, so every later step (fingerprint,
+    // skill-set plan, environment injection, clone) sees the same validated shape as a direct open.
+    const project = callerRequest.projectId === undefined ? undefined : this.resolveProjectOpen(ownerId, callerRequest);
+    const validatedRequest = project ? project.request : callerRequest;
     const request = { ...validatedRequest, idempotencyKey: validatedRequest.idempotencyKey ?? generateIdempotencyKey() };
     // Lock-derived kits join the explicit toolkits before fingerprinting, so a replay with a different
     // lock is a different request and every later step sees one toolkit list.
@@ -1919,13 +2140,14 @@ export class WorkspaceService {
     const parsed = kitLockPlan.toolkits.length > 0
       ? { ...request, toolkits: [...request.toolkits, ...kitLockPlan.toolkits] }
       : request;
-    const requestFingerprint = computeWorkspaceOpenFingerprint(parsed);
+    const requestFingerprint = computeWorkspaceOpenFingerprint({ ...parsed, projectId: project?.summary.projectId });
+    const projectData = project ? { project: project.summary } : {};
     const prior = this.store.byIdempotency(ownerId, parsed.idempotencyKey);
     if (prior) {
       if (!workspaceOpenReplayMatches(prior, parsed, requestFingerprint)) {
         throw new HarnessError('CONFLICT', 'idempotency key reused with mismatched request parameters', 409, true);
       }
-      return { ok: prior.status === 'ACTIVE', message: 'Idempotent workspace result', data: this.openedWorkspaceData(prior, parsed), truncated: false };
+      return { ok: prior.status === 'ACTIVE', message: 'Idempotent workspace result', data: { ...this.openedWorkspaceData(prior, parsed), ...projectData }, truncated: false };
     }
     // Skill sets are resolved before a record, clone, or container exists, so an unknown set, a stale
     // generation, or an unusable member refuses the launch instead of dropping the selection.
@@ -1962,13 +2184,14 @@ export class WorkspaceService {
         if (!workspaceOpenReplayMatches(replay, parsed, requestFingerprint)) {
           throw new HarnessError('CONFLICT', 'idempotency key reused with mismatched request parameters', 409, true);
         }
-        return { ok: replay.status === 'ACTIVE', message: 'Idempotent workspace result', data: this.openedWorkspaceData(replay, parsed), truncated: false };
+        return { ok: replay.status === 'ACTIVE', message: 'Idempotent workspace result', data: { ...this.openedWorkspaceData(replay, parsed), ...projectData }, truncated: false };
       }
       if (error instanceof ActiveWorkspaceLimitReachedError) {
         throw this.activeWorkspaceLimitError(error.active, error.limit);
       }
       throw error;
     }
+    if (project) this.metadata?.projectDefaults.bindWorkspace(ownerId, project.summary.projectId, workspaceId, now);
     try {
       let environment: Record<string, string> = {};
       const hasGlobals = Boolean(this.metadata?.hasActiveGlobalSecrets(ownerId));
@@ -2063,7 +2286,8 @@ export class WorkspaceService {
         message: 'Workspace opened',
         data: {
           ...this.withOpenedLifetime(this.publicWorkspaceRecord(active), active, parsed),
-          ...(guidance ? { repositoryContext: repositoryGuidanceSummary(guidance.snapshot) } : {})
+          ...(guidance ? { repositoryContext: repositoryGuidanceSummary(guidance.snapshot) } : {}),
+          ...projectData
         },
         truncated: false
       };
@@ -5103,14 +5327,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         rec = this.requireWorkspace(ownerId, workspaceId, false, true);
       } catch (error) {
         if (workspaceId !== undefined || !(error instanceof HarnessError) || error.code !== 'NOT_FOUND') throw error;
-        const data: PrincipalCapabilityResult = { workspaceId: null, repository: null, githubRepositoryCreate, workspaceLifetime: this.workspaceLifetimeCapability() };
+        const projects = this.projectCapabilities(ownerId);
+        const data: PrincipalCapabilityResult = { workspaceId: null, repository: null, githubRepositoryCreate, workspaceLifetime: this.workspaceLifetimeCapability(), ...(projects ? { projects } : {}) };
         return { ok: true, message: 'Principal capabilities retrieved (no active workspace)', data, truncated: false };
       }
       const caps = this.computeWorkspaceCapabilities(this.resolveRepositoryView(rec, validated, 'primary', operation).scoped);
       return {
         ok: true,
         message: 'Workspace capabilities retrieved',
-        data: { ...caps, githubRepositoryCreate, workspaceLifetime: this.workspaceLifetimeCapability() },
+        data: { ...caps, githubRepositoryCreate, workspaceLifetime: this.workspaceLifetimeCapability(), ...this.projectCapabilityField(ownerId) },
         truncated: false
       };
     }
@@ -5367,6 +5592,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
     if (AgentManager.isPublicOperation(operation)) {
       if (!this.agentManager) throw new HarnessError('UNAVAILABLE', 'agent execution is not configured', 503, false);
+      if (operation === 'agent_spawn' && validated.projectId !== undefined) {
+        return await this.spawnFromProject(ownerId, validated);
+      }
       const targetWorkspace = this.requireWorkspace(ownerId, workspaceId, false, true);
       // A spawn's guidance selector is normalized to the stable id (or dropped for a single repository,
       // keeping its idempotency payload unchanged) and an unknown repository is refused before admission.

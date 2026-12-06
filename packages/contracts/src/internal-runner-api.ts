@@ -14,6 +14,7 @@ import { ModelCatalogRefreshInputSchema, ModelCatalogSearchInputSchema } from '.
 import { RunnerPrincipalSelectorSchema } from './runner-api.js';
 import { SecretDescriptionSchema, SecretNameSchema, SecretNameShapeSchema, SecretPurposeSchema, SecretValueSchema } from './secret-policy.js';
 import { ToolkitSelectionSchema } from './tool-schemas.js';
+import { ProjectDefaultsGetInputSchema, ProjectDefaultsSetInputSchema, ProjectKnowledgeSuggestionListInputSchema, ProjectKnowledgeSuggestionReviewInputSchema } from './project-defaults.js';
 import { InstanceSettingsUpdateInputSchema } from './workspace-lifecycle.js';
 import {
   JournalTypeSchema,
@@ -205,6 +206,7 @@ const registryPath = z.string().min(1).max(1_024).refine((value) => {
 
 export const MetadataRunnerOperationSchema = z.enum([
   'project_list', 'project_create', 'project_update', 'project_delete',
+  'project_defaults_get', 'project_defaults_set', 'project_knowledge_suggestion_list', 'project_knowledge_suggestion_review',
   'environment_list', 'environment_create', 'environment_update', 'environment_delete',
   'secret_list', 'secret_create', 'secret_rotate', 'secret_update', 'secret_delete', 'secret_bulk_apply',
   'global_secret_list', 'global_secret_create', 'global_secret_rotate', 'global_secret_update', 'global_secret_delete', 'global_secret_bulk_apply',
@@ -302,6 +304,10 @@ const metadataInputs = {
   project_create: z.object({ name, expectedGeneration: z.literal(0) }).strict(),
   project_update: z.object({ projectId: internalId('prj'), name, expectedGeneration: generation }).strict(),
   project_delete: z.object({ projectId: internalId('prj'), expectedGeneration: generation }).strict(),
+  project_defaults_get: ProjectDefaultsGetInputSchema,
+  project_defaults_set: ProjectDefaultsSetInputSchema,
+  project_knowledge_suggestion_list: ProjectKnowledgeSuggestionListInputSchema,
+  project_knowledge_suggestion_review: ProjectKnowledgeSuggestionReviewInputSchema,
   environment_list: z.object({ projectId: internalId('prj') }).strict(),
   environment_create: z.object({ projectId: internalId('prj'), name, expectedGeneration: z.literal(0) }).strict(),
   environment_update: z.object({ environmentId: internalId('env'), name, expectedGeneration: generation }).strict(),
@@ -689,6 +695,8 @@ const metadataRequest = <Operation extends keyof typeof metadataInputs>(operatio
 
 export const MetadataRunnerRequestSchema = z.discriminatedUnion('operation', [
   metadataRequest('project_list'), metadataRequest('project_create'), metadataRequest('project_update'), metadataRequest('project_delete'),
+  metadataRequest('project_defaults_get'), metadataRequest('project_defaults_set'),
+  metadataRequest('project_knowledge_suggestion_list'), metadataRequest('project_knowledge_suggestion_review'),
   metadataRequest('environment_list'), metadataRequest('environment_create'), metadataRequest('environment_update'), metadataRequest('environment_delete'),
   metadataRequest('secret_list'), metadataRequest('secret_create'), metadataRequest('secret_rotate'), metadataRequest('secret_update'), metadataRequest('secret_delete'), metadataRequest('secret_bulk_apply'),
   metadataRequest('global_secret_list'), metadataRequest('global_secret_create'), metadataRequest('global_secret_rotate'), metadataRequest('global_secret_update'), metadataRequest('global_secret_delete'), metadataRequest('global_secret_bulk_apply'),
