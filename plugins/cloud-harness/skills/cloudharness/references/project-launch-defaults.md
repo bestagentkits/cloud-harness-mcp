@@ -37,7 +37,11 @@ used, and `narrowed` lists the fields your call narrowed.
 - The project preset, model profile, and ship recipe fill in when you omit
   them. `proxyOperations` is still required.
 - With `workspaceId`, the workspace must have been opened from the same project;
-  a workspace of another project, or of none, returns `CONFLICT`.
+  a workspace of another project, or of none, returns `CONFLICT`. A plain
+  `agent_spawn({ workspaceId })` on a project workspace gets the same project
+  defaults and narrow-only checks.
+- The model profile and ship recipe are defaults you may replace; neither
+  grants anything beyond the effective preset.
 
 ## Calls only narrow
 
@@ -84,4 +88,4 @@ the user it is there rather than trying to save it yourself.
 | `NOT_FOUND` | Unknown project, or not yours | Re-read `workspace_capabilities` |
 | `FORBIDDEN` | A field widens the defaults, or the preset exceeds policy | Drop the field or narrow it |
 | `INVALID_INPUT` | No default repositories, or the environment pin lacks the owner authorization or left the project | Ask the owner to fix the defaults on the Dashboard |
-| `CONFLICT` | `workspaceId` of another project, or an idempotent retry that no longer matches after the defaults changed | Use a workspace of this project; use a new idempotency key after a change |
+| `CONFLICT` | `workspaceId` of another project, a workspace whose project was deleted, a project workspace for this key that ended `FAILED`/`CLOSED`, or a retry that no longer matches after the defaults changed | Use a workspace of this project, or retry with a new idempotency key |

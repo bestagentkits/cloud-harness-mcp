@@ -219,7 +219,13 @@ secret).
   with `DEPENDENCY_EGRESS_UNAVAILABLE`, never a silent downgrade. A
   continuation (`continueFrom`) keeps its own profile. Project defaults never supply `proxyOperations`; the call still
   passes them. The project ID joins the idempotency fingerprint, so a retry
-  replays only through the same project.
+  replays only through the same project. If the derived workspace ended
+  `FAILED` or `CLOSED`, the spawn is a non-retryable `CONFLICT`: retry with a
+  new `idempotencyKey`.
+- `agent_spawn({ workspaceId })` on a workspace opened from a project applies
+  that project's agent defaults and narrow-only checks exactly as if the call
+  had named the project. If that project was deleted, the spawn is refused with
+  `CONFLICT`.
 - A per-call field may only narrow a default; widening is `FORBIDDEN` and names
   the field. Narrowing means: a subset of the project repositories (matched by
   normalized URL), with `read-only` winning over `read-write`; the same
@@ -229,13 +235,19 @@ secret).
   `skillOverrides` or `kitLocks` over pinned skill content; a preset at or below
   the project preset. The resolved preset is still admitted against the owner
   agent policy, as for any spawn.
+- The model profile and the ship recipe are defaults, not limits: a caller may
+  name another active profile or another ship recipe. Neither carries
+  authority. A profile only chooses the model and its budget, and a caller
+  ship recipe still needs a project preset that admits shipping, and stays
+  bounded by the effective preset and owner policy.
 - The environment pin is an explicit owner authorization recorded at the
   Project level: setting or changing it on the Dashboard requires a
   confirmation stored with the `project.defaults_updated` audit event. A pin
   without that confirmation, or one whose environment was deleted or moved, is
   refused with `INVALID_INPUT` instead of opening without it. With no pin, a
   caller may name only an environment of the same project.
-- Another principal's project is `NOT_FOUND`. A workspace opened from a project
+- Another principal's project is `NOT_FOUND`, for launches and for the
+  Dashboard defaults write (`project_defaults_set`) alike. A workspace opened from a project
   that is later deleted resolves to an unknown project and fails closed; it
   never falls back to the Global policy.
 
