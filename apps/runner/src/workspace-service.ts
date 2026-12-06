@@ -23,6 +23,8 @@ import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import {
   AgentProxyOperationSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
+  isMissionProxyOperation,
+  type MissionProxyOperation,
   COMMAND_MAX_TIMEOUT_MS,
   DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER,
   DEFAULT_MAX_WORKSPACE_REPOSITORIES,
@@ -887,6 +889,7 @@ export class WorkspaceService {
             release: async (request) => await this.releaseAgentSandbox(request)
           },
           governedRunFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.governedRun(ownerId, workspaceId, agentId, generation),
+          presetAdmissionFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.presetAdmission(ownerId, workspaceId, agentId, generation) ?? { state: 'none' },
           missionGit: this.missionGitPort(),
           missionRecipes: async (target, name, timeoutMs, signal) => await this.runMissionRecipe(target, name, timeoutMs, signal),
           admitPresetSpawn: (request) => {
@@ -928,7 +931,12 @@ export class WorkspaceService {
           // Every agent tool call passes the coding broker when one is attached; without it the
           // brokered-only operations are refused here as well as at spawn.
           toolExecutor: async (request) => {
-            if (this.codingBroker) return await this.codingBroker.executeAgentTool(request, async (brokered) => await this.executeAgentProxy(brokered));
+            // A mission operation runs in the runner, never the executor, and only after the broker decided it.
+            if (this.codingBroker) {
+              return await this.codingBroker.executeAgentTool(request, async (brokered) => request.runInRunner && isMissionProxyOperation(brokered.operation)
+                ? await request.runInRunner(brokered)
+                : await this.executeAgentProxy(brokered));
+            }
             if ((BROKERED_ONLY_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
               throw new HarnessError('FORBIDDEN', `${request.operation} is available only to a coding workflow agent`, 403, false);
             }
@@ -8572,7 +8580,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     };
   }
   private async executeAgentProxy(request: Parameters<AgentManagerDependencies['toolExecutor']>[0]): Promise<RunnerResponse> {
-    const operation = AgentProxyOperationSchema.parse(request.operation) as AgentProxyOperation;
+    const parsed = AgentProxyOperationSchema.parse(request.operation) as AgentProxyOperation;
+    if (isMissionProxyOperation(parsed)) {
+      throw new HarnessError('FORBIDDEN', `${parsed} runs in the runner and never reaches the executor`, 403, false);
+    }
+    const operation: Exclude<AgentProxyOperation, MissionProxyOperation> = parsed;
     const validated = TOOL_SCHEMA_BY_NAME[operation].parse(request.toolInput) as Record<string, unknown>;
     if (operation === 'exec_run') {
       // An agent command is always foreground and unprivileged; there is no approval path through the proxy.

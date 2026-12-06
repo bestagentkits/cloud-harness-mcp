@@ -249,6 +249,18 @@ describe('two-phase dependency bootstrap', () => {
     expect(sandboxCreates()).toHaveLength(0);
   });
 
+  it('never sends a mission operation to the executor or its sandbox', async () => {
+    const context = await fixture();
+    vi.clearAllMocks();
+    const call = { ownerId: context.record.ownerId, workspaceId: context.workspaceId, workspaceGeneration: context.record.generation };
+    for (const [operation, toolInput] of [['mission_spawn', { prompt: 'fix the parser' }], ['mission_status', {}]] as const) {
+      await expect(context.internals.executeAgentProxy.bind(context.service)({ ...call, operation, toolInput }))
+        .rejects.toMatchObject({ code: 'FORBIDDEN', message: `${operation} runs in the runner and never reaches the executor` });
+    }
+    expect(workerTargets()).toHaveLength(0);
+    expect(sandboxCreates()).toHaveLength(0);
+  });
+
   it('refuses the tool call when the sandbox does not report network none, and removes it', async () => {
     const context = await fixture();
     vi.clearAllMocks();

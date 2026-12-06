@@ -37,10 +37,11 @@ export const CODING_PROXY_OPERATIONS = [
 
 /**
  * Proxy operations only a coding broker may execute: each one is decided by the policy gate and leaves a
- * receipt. Without a coding binding the runner refuses them.
+ * receipt. Without a coding binding the runner refuses them. The mission operations are not part of the
+ * coding tool set: only an agent admitted under a capability preset may be granted them.
  */
 export const BROKERED_ONLY_PROXY_OPERATIONS = [
-  'exec_run', 'git_status', 'git_diff', 'files_write_batch', 'git_log', 'github_read'
+  'exec_run', 'git_status', 'git_diff', 'files_write_batch', 'git_log', 'github_read', 'mission_spawn', 'mission_status'
 ] as const satisfies readonly AgentProxyOperation[];
 
 export const CodingActionIdSchema = z.string().regex(/^act_[a-f0-9]{32}$/u);
@@ -79,7 +80,7 @@ export const CodingActionOriginSchema = z.enum(['agent', 'runner']);
 export const CodingActionStepSchema = z.enum([
   'files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'exec_run', 'git_status', 'git_diff',
   'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr',
-  'files_write_batch', 'git_log', 'github_read', 'merge', 'update_push'
+  'files_write_batch', 'git_log', 'github_read', 'merge', 'update_push', 'mission_spawn', 'mission_status'
 ]);
 
 /** Phases of the runner-owned part of a coding workflow, after the agent has finished editing. */
