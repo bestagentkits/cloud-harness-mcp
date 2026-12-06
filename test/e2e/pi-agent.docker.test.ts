@@ -46,6 +46,8 @@ const terminalAgentStatuses: Record<string, true> = {
 };
 let ownerId = 'owner';
 const activeWorkspaceIds = new Set<string>();
+/** The agents the runner asked the model gateway to issue a lease for, recorded before each issue call. */
+const leaseIssuedFor: string[] = [];
 let directory: string;
 let stack: GatewayTestStack;
 let store: StateStore;
@@ -101,9 +103,13 @@ beforeAll(async () => {
   store = new StateStore(runnerConfig.stateDb);
   ownerId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
   repository = new AgentStateRepository(store.database, limits, store.instanceId());
-  service = new WorkspaceService(runnerConfig, store, {
-    gateway: new DockerAgentGatewayControl(stack.gatewayContainer)
-  });
+  const gateway = new DockerAgentGatewayControl(stack.gatewayContainer);
+  const issueLease = gateway.issue.bind(gateway);
+  gateway.issue = async (input) => {
+    leaseIssuedFor.push(input.agentId);
+    return await issueLease(input);
+  };
+  service = new WorkspaceService(runnerConfig, store, { gateway });
   await service.start();
   runnerServer = createServer(createRunnerApp(runnerConfig, service));
   const runnerPort = await listen(runnerServer);
@@ -379,7 +385,8 @@ describe.skipIf(Boolean(prerequisiteIssue))('actual Pi agent through MCP and the
       );
       const terminal = (await call('agent_status', { workspaceId, agentId })).data;
       expect(terminal.status).toBe('FAILED');
-      // The spend reservation was released without ever reaching the issuing state: no lease existed.
+      // The runner never asked the gateway for a lease, and the spend reservation was released uncharged.
+      expect(leaseIssuedFor).not.toContain(agentId);
       expect(terminal.lease).toMatchObject({ state: 'released', chargedMicros: 0 });
       // Phase one attests the egress path before any lease, install helper, sandbox or agent container.
       // A reaper pass that quarantines the workspace first fails the bootstrap fence with the same cause.
