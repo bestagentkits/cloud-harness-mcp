@@ -38,7 +38,7 @@ export const AGENT_POLICY_LIMITS = {
 } as const;
 
 /** Action classes a policy governs. Order is stable; new classes are appended in a later version. */
-export const AGENT_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install', 'merge'] as const;
+export const AGENT_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install', 'merge', 'update_branch'] as const;
 export const AgentActionClassSchema = z.enum(AGENT_ACTION_CLASSES);
 
 /**
@@ -187,7 +187,7 @@ export const PolicyDefaultRuleSchema = z.object({
 const perClass = <T extends z.ZodType>(value: T) => z.object({
   read: value.optional(), edit: value.optional(), test: value.optional(), vcs_local: value.optional(),
   publish_branch: value.optional(), open_pr: value.optional(), network: value.optional(), package_install: value.optional(),
-  merge: value.optional()
+  merge: value.optional(), update_branch: value.optional()
 }).strict();
 
 /** How an opted-in project merges the pull requests its `full-autonomy` runs open. */
@@ -283,8 +283,8 @@ export const DEFAULT_GLOBAL_EXECUTION_POLICY: GlobalExecutionPolicy = Object.fre
 export const CAPABILITY_PRESET_CLASSES: Readonly<Record<CapabilityPreset, readonly AgentActionClass[]>> = Object.freeze({
   research: Object.freeze(['read', 'test'] as const),
   'safe-coding': Object.freeze(['read', 'edit', 'test', 'vcs_local'] as const),
-  'ship-pr': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'] as const),
-  'full-autonomy': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'merge'] as const)
+  'ship-pr': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'update_branch'] as const),
+  'full-autonomy': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'merge', 'update_branch'] as const)
 });
 
 /**

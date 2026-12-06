@@ -18,6 +18,7 @@ import {
   type PolicyScope,
   type ProjectExecutionPolicy,
   CAPABILITY_PRESET_CLASSES,
+  CODING_LIMITS,
   narrowerPreset
 } from '@cloud-harness/contracts';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type GateEvaluator as GateEvaluatorPort } from './ports.js';
@@ -120,8 +121,8 @@ const PLATFORM_EFFECT_CODES: Record<AgentPlatformEffect, GateReasonCode> = {
   outside_workspace: 'PLATFORM_OUTSIDE_WORKSPACE',
   privilege_escalation: 'PLATFORM_PRIVILEGE_ESCALATION'
 };
-const BRANCH_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'merge']);
-const BRANCH_CHECKED_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'vcs_local', 'merge']);
+const BRANCH_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'merge', 'update_branch']);
+const BRANCH_CHECKED_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'vcs_local', 'merge', 'update_branch']);
 
 function escapesWorkspace(path: string): boolean {
   return path.startsWith('/') || /^[A-Za-z]:/u.test(path) || path.includes('\\') || path.split('/').includes('..');
@@ -154,6 +155,12 @@ function inspectUnchecked(descriptor: AgentActionDescriptor): Inspection {
   const effect = descriptor.platformEffects[0];
   if (effect) {
     return { verdict: { decision: 'DENY', code: PLATFORM_EFFECT_CODES[effect], source: 'platform', detail: `the platform never permits ${effect.replaceAll('_', ' ')}` }, pushes: [] };
+  }
+  // An update push moves a branch that already exists, so it is confined to the runner's own `agent/`
+  // branches whatever the policy's branch prefixes say, and it never carries a command or paths of its own.
+  if (descriptor.actionClass === 'update_branch'
+    && (!descriptor.branch?.startsWith(CODING_LIMITS.branchPrefix) || descriptor.command !== undefined || (descriptor.paths?.length ?? 0) > 0)) {
+    return { verdict: { decision: 'DENY', code: 'BRANCH_OUT_OF_SCOPE', source: 'platform', detail: `an update push only moves a runner-owned ${CODING_LIMITS.branchPrefix} branch` }, pushes: [] };
   }
   for (const path of descriptor.paths ?? []) {
     if (escapesWorkspace(path)) return { verdict: { decision: 'DENY', code: 'PLATFORM_OUTSIDE_WORKSPACE', source: 'platform', detail: 'a path leaves the workspace' }, pushes: [] };

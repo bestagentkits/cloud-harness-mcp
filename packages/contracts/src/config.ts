@@ -620,6 +620,17 @@ export const RunnerConfigSchema = z.object({
   agentApprovalsEnabled: enabled,
   /** Longest time a coding workflow waits for a decision; the policy's approval TTL and the workspace lease can only shorten it. */
   agentApprovalTtlMinutes: positiveBoundedInteger(10_080, 60),
+  /**
+   * Lets a `ship-pr` or `full-autonomy` run's pull request be updated by remediation runs
+   * (`agent_spawn.remediate`), each a compare-and-swap push to the run's own branch. Off by default;
+   * turning it off is also the kill switch for remediation runs in flight.
+   */
+  agentRemediationEnabled: enabled,
+  /**
+   * Remediation runs one ship run's pull request may admit, counted durably when each is admitted. Each
+   * makes at most one update push, so this also bounds the update pushes the pull request receives.
+   */
+  agentRemediationMaxAttempts: positiveBoundedInteger(10, 3),
   /** Records the notification inbox and dispatches its channels. Off by default; the schema is created either way. */
   notificationsEnabled: enabled
 }).superRefine((config, context) => {
@@ -629,6 +640,9 @@ export const RunnerConfigSchema = z.object({
   }
   if (config.agentCodingPackageInstallEnabled && !config.agentCodingEnabled) {
     context.addIssue({ code: 'custom', path: ['agentCodingPackageInstallEnabled'], message: 'AGENT_CODING_PACKAGE_INSTALL_ENABLED requires AGENT_CODING_ENABLED' });
+  }
+  if (config.agentRemediationEnabled && !config.agentCodingEnabled) {
+    context.addIssue({ code: 'custom', path: ['agentRemediationEnabled'], message: 'AGENT_REMEDIATION_ENABLED requires AGENT_CODING_ENABLED' });
   }
   if (config.packagesMaxReleaseBytes > config.packagesMaxOwnerBytes) {
     context.addIssue({ code: 'custom', path: ['packagesMaxReleaseBytes'], message: 'PACKAGES_MAX_RELEASE_BYTES must not exceed PACKAGES_MAX_OWNER_BYTES' });

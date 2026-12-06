@@ -294,6 +294,8 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     agentCodingPackageInstallEnabled: process.env.AGENT_CODING_PACKAGE_INSTALL_ENABLED,
     agentApprovalsEnabled: process.env.AGENT_APPROVALS_ENABLED,
     agentApprovalTtlMinutes: process.env.AGENT_APPROVAL_TTL_MINUTES,
+    agentRemediationEnabled: process.env.AGENT_REMEDIATION_ENABLED,
+    agentRemediationMaxAttempts: process.env.AGENT_REMEDIATION_MAX_ATTEMPTS,
     notificationsEnabled: process.env.NOTIFICATIONS_ENABLED
   });
   if (packageApprovalUnavailable(config)) {

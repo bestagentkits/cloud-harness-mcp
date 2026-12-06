@@ -11,11 +11,12 @@ import { arr, rec } from '@/lib/format';
  * `packages/contracts/src/agent-policy-api.ts`.
  */
 
-export const POLICY_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install', 'merge'] as const;
+export const POLICY_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install', 'merge', 'update_branch'] as const;
 export type PolicyActionClass = (typeof POLICY_ACTION_CLASSES)[number];
 export const POLICY_ACTION_LABELS: Record<PolicyActionClass, string> = {
   read: 'Read', edit: 'Edit files', test: 'Run tests', vcs_local: 'Local git', publish_branch: 'Publish branch',
-  open_pr: 'Open pull request', network: 'Network', package_install: 'Install packages', merge: 'Merge pull request'
+  open_pr: 'Open pull request', network: 'Network', package_install: 'Install packages', merge: 'Merge pull request',
+  update_branch: 'Update own pull request branch'
 };
 export const actionLabel = (value: string) => POLICY_ACTION_LABELS[value as PolicyActionClass] ?? value;
 
@@ -32,12 +33,13 @@ export const POLICY_PRESET_LABELS: Record<PolicyPreset, string> = {
 export const POLICY_PRESET_DESCRIPTIONS: Record<PolicyPreset, string> = {
   research: 'Read the repository and run read-only commands such as grep or cat.',
   'safe-coding': 'Edit, build and test the checkout and inspect it with local git. CI definitions and secret files stay protected.',
-  'ship-pr': 'Safe coding, plus the runner-owned verify, commit, agent/ branch push and pull request.',
+  'ship-pr': 'Safe coding, plus the runner-owned verify, commit, agent/ branch push and pull request, and bounded compare-and-swap updates of that branch.',
   'full-autonomy': 'Ship pull requests, plus a fail-closed auto-merge that also needs the project auto-merge opt-in.'
 };
 const SHIP_CLASSES: readonly PolicyActionClass[] = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'];
 export const POLICY_PRESET_CLASSES: Record<PolicyPreset, readonly PolicyActionClass[]> = {
-  research: ['read', 'test'], 'safe-coding': ['read', 'edit', 'test', 'vcs_local'], 'ship-pr': SHIP_CLASSES, 'full-autonomy': [...SHIP_CLASSES, 'merge']
+  research: ['read', 'test'], 'safe-coding': ['read', 'edit', 'test', 'vcs_local'],
+  'ship-pr': [...SHIP_CLASSES, 'update_branch'], 'full-autonomy': [...SHIP_CLASSES, 'merge', 'update_branch']
 };
 const isPreset = (value: unknown): value is PolicyPreset => POLICY_PRESETS.includes(value as PolicyPreset);
 
