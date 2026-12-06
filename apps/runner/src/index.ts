@@ -38,6 +38,7 @@ import { NotificationStore } from './notifications/notification-store.js';
 import { OAuthClientRegistrar } from './oauth-client-registrar.js';
 import { isCloudflareAccess } from '@cloud-harness/contracts';
 import { ApprovalFeedService } from './approval-feed/feed-service.js';
+import { ApprovalRememberService } from './approval-feed/approval-remember.js';
 import { activationSource, agentActionSource, packagePlanSource, privilegeGrantSource, reauthorizationSource } from './approval-feed/feed-sources.js';
 import { activationSubjectState } from './approval-feed/activation-requests.js';
 
@@ -248,6 +249,16 @@ automations.approvals.onAgentDecision((record, expiry) => {
     logger.warn({ event: 'agent_park_settle_failed', error: error instanceof Error ? error.name : 'unknown' }, 'agent approvals');
   });
 });
+// Approve & Remember: the server computes the narrow rule from the stored approval and writes it together
+// with the approval's single-use decision.
+const approvalRemember = new ApprovalRememberService({
+  policies: agentPolicies,
+  approvals: {
+    get: (approvalId) => automations.approvals.store.get(approvalId),
+    approve: (principalId, approvalId, digest) => automations.approvals.decideFromFeed(principalId, approvalId, 'approve', digest)
+  },
+  runs: codingBroker
+});
 // One principal-scoped feed over every decision that waits on the owner. Each source keeps its own state and
 // compare-and-set decision; the feed reads them at request time, so nothing is mirrored.
 const approvalFeed = new ApprovalFeedService({
@@ -270,11 +281,12 @@ const approvalFeed = new ApprovalFeedService({
       list: (principalId, limit) => automations.approvals.store.list(principalId, { limit }),
       get: (approvalId) => automations.approvals.store.get(approvalId),
       decide: (principalId, approvalId, decision, digest) => automations.approvals.decideFromFeed(principalId, approvalId, decision, digest),
-      rememberable: () => false
+      rememberable: (record) => approvalRemember.rememberable(record)
     }),
     activationSource(store.database, (principalId, type, id) => activationSubjectState(store.database, principalId, type, id)),
     reauthorizationSource(metadata.database)
-  ]
+  ],
+  remember: approvalRemember
 });
 service.useApprovalFeed(approvalFeed);
 // Interactive runs admitted under a capability preset: watched while their agent works, and published

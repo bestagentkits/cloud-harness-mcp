@@ -22,7 +22,8 @@ import { ApprovalFeedError, type FeedSource } from './feed-sources.js';
  */
 export type ApprovalRememberPort = {
   preview(principalId: string, item: ApprovalItem): ApprovalRememberPreview;
-  decide(principalId: string, item: ApprovalItem, digest: string, confirmation: ApprovalRememberConfirmation): { item: ApprovalItem; revisionId: string };
+  /** Writes the remembered change and decides the approval in one savepoint; revisionId is null for a recipe pin. */
+  decide(principalId: string, item: ApprovalItem, digest: string, confirmation: ApprovalRememberConfirmation): { revisionId: string | null };
 };
 
 export type ApprovalFeedServiceOptions = {
@@ -166,7 +167,7 @@ export class ApprovalFeedService {
       if (decision !== 'approve') throw new ApprovalFeedError('REMEMBER_NOT_ALLOWED', 'only an approval can be remembered');
       if (!this.options.remember || !item.rememberable) throw new ApprovalFeedError('REMEMBER_NOT_ALLOWED', 'this approval cannot become a policy rule');
       const remembered = this.options.remember.decide(principalId, item, digest, remember);
-      return { item: remembered.item, rememberedRevisionId: remembered.revisionId };
+      return { item: this.require(principalId, approvalId), rememberedRevisionId: remembered.revisionId };
     }
     return { item: source.decide(principalId, approvalId, decision, digest, this.now()), rememberedRevisionId: null };
   }

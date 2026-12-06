@@ -477,6 +477,29 @@ export class CodingActionBroker implements ActionBroker {
     return Number(result.changes) === 1;
   }
 
+  /**
+   * Moves the pin of the interactive run an approved Approve & Remember came from to the project revision
+   * that remember wrote, so the rule the owner confirmed does not stop the run as a policy change would.
+   * It moves only a live or waiting run of that agent generation in that project whose pin is exactly the
+   * heads the remember was computed under; any other edit since admission still stops the run.
+   */
+  repinRemembered(
+    principalId: string,
+    target: { workspaceId: string; agentId: string; generation: number; projectId: string },
+    written: { globalRevisionId: string | null; previousProjectRevisionId: string | null; projectRevisionId: string }
+  ): boolean {
+    const row = this.database.prepare(`SELECT id, policy_revision_json FROM interactive_coding_runs
+      WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ? AND project_id = ? AND state IN ('RUNNING', 'WAITING_FOR_HUMAN')`)
+      .get(principalId, target.workspaceId, target.agentId, target.generation, target.projectId) as { id: string; policy_revision_json: string } | undefined;
+    if (!row) return false;
+    const pinned = JSON.parse(row.policy_revision_json) as { globalRevisionId?: string | null; projectRevisionId?: string | null };
+    if ((pinned.globalRevisionId ?? null) !== written.globalRevisionId || (pinned.projectRevisionId ?? null) !== written.previousProjectRevisionId) return false;
+    const next = JSON.stringify({ globalRevisionId: written.globalRevisionId, projectRevisionId: written.projectRevisionId });
+    const result = this.database.prepare('UPDATE interactive_coding_runs SET policy_revision_json = ?, updated_at = ? WHERE id = ? AND policy_revision_json = ?')
+      .run(next, this.now(), row.id, row.policy_revision_json);
+    return Number(result.changes) === 1;
+  }
+
   /** Fails the waiting interactive run of a parked agent whose approval was denied, expired or went stale. */
   failInteractiveRun(principalId: string, workspaceId: string, agentId: string, generation: number, code: string): boolean {
     const result = this.database.prepare(`UPDATE interactive_coding_runs SET state = 'FAILED', error_code = ?, waiting_since = NULL, updated_at = ?

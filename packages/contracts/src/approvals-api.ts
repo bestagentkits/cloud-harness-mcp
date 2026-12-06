@@ -171,7 +171,7 @@ export const ApprovalFeedRunnerDataSchemas = {
   approval_feed_get: z.object({ item: ApprovalItemSchema }).strict(),
   approval_feed_decide: z.object({
     item: ApprovalItemSchema,
-    /** The policy revision Approve & Remember wrote; null for a plain decision. */
+    /** The policy revision Approve & Remember wrote; null for a plain decision and for a remembered recipe pin. */
     rememberedRevisionId: z.string().regex(/^apr_[a-f0-9]{32}$/u).nullable()
   }).strict(),
   approval_remember_preview: ApprovalRememberPreviewSchema
