@@ -4,6 +4,7 @@ import type { CodingActionBroker } from './agent-governance/action-broker.js';
 import type { CodingGitPort } from './agent-governance/coding-git.js';
 import { CodingWorkflowEngine, type CodingPublishPort, type CodingWorkflowRow } from './automation-coding.js';
 import type { AutomationOperationResult } from './automation-service.js';
+import { InteractiveMergeStep } from './interactive-merge.js';
 
 const TICK_INTERVAL_MS = 2_000;
 /** Delay before an interactive run whose agent is still working is looked at again. */
@@ -18,13 +19,13 @@ const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
 const LIVE_AGENT = new Set(['SPAWNING', 'RUNNING', 'CANCELLING']);
 /** The run columns the coding engine and this driver may write; anything else is a programming error. */
 const WRITABLE = new Set([
-  'coding_phase', 'base_oid', 'branch', 'commit_sha', 'pr_number', 'pr_url', 'next_attempt_at', 'push_unverified_attempts', 'step_failures'
+  'coding_phase', 'base_oid', 'branch', 'commit_sha', 'pr_number', 'pr_url', 'merge_commit_sha', 'next_attempt_at', 'push_unverified_attempts', 'step_failures'
 ]);
 
 type RunRow = {
   id: string; owner_id: string; workspace_id: string; agent_id: string; agent_generation: number; resource_number: number;
   rule_snapshot_json: string; project_id: string | null; coding_phase: string; base_oid: string | null; branch: string | null;
-  commit_sha: string | null; push_unverified_attempts: number; approval_generation: number; step_failures: number;
+  commit_sha: string | null; pr_number: number | null; push_unverified_attempts: number; approval_generation: number; step_failures: number;
 };
 
 export type InteractiveCodingOptions = {
@@ -36,6 +37,8 @@ export type InteractiveCodingOptions = {
   git?: CodingGitPort | undefined;
   /** The verified `git_push`. Without it a run that ships never pushes (COMMIT_UNVERIFIED). */
   publish?: CodingPublishPort | undefined;
+  /** The runner-internal protection read of a base branch. Without it a `full-autonomy` run never merges (MERGE_STATE_UNKNOWN). */
+  branchProtection?: ((ownerId: string, workspaceId: string, branch: string) => Promise<AutomationOperationResult>) | undefined;
   now?: () => number;
   log?: ((record: Record<string, unknown>) => void) | undefined;
 };
@@ -52,7 +55,10 @@ function outputOf(result: AutomationOperationResult): string {
  * be exactly the remote base branch's commit, so the pull request carries nothing the runner did not
  * gate) and, once the agent succeeded, hands the run to the runner-owned steps of the coding engine:
  * verify, commit, create-only `agent/` push and pull request, each decided by the gate, recorded and
- * traced. Nothing here comes from the agent: the publish settings were the caller's explicit spawn
+ * traced. A `full-autonomy` run whose pull request opened then enters the merge step, which merges only
+ * under the Project's explicit auto-merge opt-in, a protected base branch, every required check green on
+ * the exact head commit and no requested changes; anything unknown leaves the pull request open.
+ * Nothing here comes from the agent: the publish settings were the caller's explicit spawn
  * arguments and the repository and project were resolved at admission. There is no approvals port, so a
  * step the gate holds for approval fails closed. Turning coding off (the kill switch) fails every run.
  */
@@ -60,6 +66,7 @@ export class InteractiveCodingDriver {
   private readonly database: DatabaseSync;
   private readonly broker: CodingActionBroker;
   private readonly engine: CodingWorkflowEngine;
+  private readonly merge: InteractiveMergeStep;
   private readonly execute: InteractiveCodingOptions['execute'];
   private readonly now: () => number;
   private readonly log: (record: Record<string, unknown>) => void;
@@ -77,10 +84,18 @@ export class InteractiveCodingDriver {
       call: async (ownerId, operation, input) => await this.call(ownerId, operation, input),
       update: (id, fields) => this.update(id, fields),
       fail: (id, code, fields) => { this.finish(id, 'FAILED', code, fields ?? {}); },
-      complete: (id, fields) => { this.finish(id, 'COMPLETED', null, fields); },
+      complete: (id, fields) => { this.completed(id, fields); },
       now: () => this.now(),
       ...(options.git ? { git: options.git } : {}),
       ...(options.publish ? { publish: options.publish } : {})
+    });
+    this.merge = new InteractiveMergeStep(options.broker, {
+      call: async (ownerId, operation, input) => await this.call(ownerId, operation, input),
+      branchProtection: options.branchProtection,
+      update: (id, fields) => this.update(id, fields),
+      fail: (id, code) => { this.finish(id, 'FAILED', code, {}); },
+      complete: (id, fields) => { this.finish(id, 'COMPLETED', null, fields); },
+      now: () => this.now()
     });
   }
 
@@ -119,7 +134,7 @@ export class InteractiveCodingDriver {
       return;
     }
     const due = this.database.prepare(`SELECT id, owner_id, workspace_id, agent_id, agent_generation, resource_number, rule_snapshot_json, project_id,
-      coding_phase, base_oid, branch, commit_sha, push_unverified_attempts, approval_generation, step_failures
+      coding_phase, base_oid, branch, commit_sha, pr_number, push_unverified_attempts, approval_generation, step_failures
       FROM interactive_coding_runs WHERE state = 'RUNNING' AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ${BATCH}`)
       .all(this.now()) as RunRow[];
     for (const row of due) {
@@ -134,6 +149,14 @@ export class InteractiveCodingDriver {
 
   private async step(row: RunRow): Promise<void> {
     const engineRow: CodingWorkflowRow = { ...row, run_kind: 'interactive' };
+    if (row.coding_phase === ('MERGE' satisfies CodingPhase)) {
+      const binding = this.broker.binding(row.owner_id, row.id);
+      if (!binding) {
+        this.finish(row.id, 'FAILED', 'CODING_RULE_INVALID', {});
+        return;
+      }
+      return await this.merge.advance(row, binding);
+    }
     if (row.coding_phase !== ('AGENT' satisfies CodingPhase)) return await this.engine.advance(engineRow);
     const binding = this.broker.binding(row.owner_id, row.id);
     if (!binding) {
@@ -188,6 +211,21 @@ export class InteractiveCodingDriver {
       return;
     }
     this.update(row.id, { base_oid: head, step_failures: 0, next_attempt_at: this.now() });
+  }
+
+  /**
+   * A run whose pull request is open ends here, except one admitted under `full-autonomy`: it goes on to
+   * the merge step, where the gate and the readiness checks decide whether it merges at all.
+   */
+  private completed(id: string, fields: Record<string, string | number | null>): void {
+    if (fields.coding_phase === ('DONE' satisfies CodingPhase) && typeof fields.pr_number === 'number') {
+      const run = this.database.prepare('SELECT preset FROM interactive_coding_runs WHERE id = ?').get(id) as { preset: string } | undefined;
+      if (run?.preset === 'full-autonomy') {
+        this.update(id, { ...fields, coding_phase: 'MERGE' satisfies CodingPhase, step_failures: 0, next_attempt_at: this.now() });
+        return;
+      }
+    }
+    this.finish(id, 'COMPLETED', null, fields);
   }
 
   /** The admitted agent generation's status; null when it no longer exists. */

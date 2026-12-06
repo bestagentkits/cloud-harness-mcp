@@ -465,11 +465,19 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   opens a pull request against `baseBranch`, each step decided by the policy
   gate and recorded as a receipt. A step the policy holds for approval, a
   failed verify, a moved HEAD or a failed agent ends the run without
-  publishing. The run never merges. `agent_status.governedRun` reports a
+  publishing. A `ship-pr` run never merges. A `full-autonomy` run then enters
+  the `MERGE` phase and merges its pull request only under the Project's
+  `autoMerge` opt-in, a protected base branch that requires checks, every
+  required check green on the exact head commit and no requested changes
+  ([ADR 0011](adr/0011-full-autonomy-auto-merge.md)); otherwise it ends
+  `FAILED` with a `MERGE_*` code or `ACTION_DENIED:AUTO_MERGE_NOT_ENABLED` and
+  the pull request stays open. `agent_status.governedRun` reports a
   preset agent's run: `state`, the publish `phase`, `branch`, `commitSha`,
-  `prNumber`, `prUrl` and the `errorCode` that ended it (`BASE_UNVERIFIED`,
-  `CODING_AGENT_FAILED:<status>`, `CODING_VERIFY_FAILED`, `HEAD_MOVED`,
-  `ACTION_DENIED:<reason>` and the other coding codes).
+  `prNumber`, `prUrl`, `mergeCommitSha` (null unless the run merged and GitHub
+  reported the merge commit) and the `errorCode` that ended it
+  (`BASE_UNVERIFIED`, `CODING_AGENT_FAILED:<status>`, `CODING_VERIFY_FAILED`,
+  `HEAD_MOVED`, `ACTION_DENIED:<reason>`, the `MERGE_*` codes and the other
+  coding codes).
   When the owner has set an aggregate model spend policy (daily or monthly,
   for the principal or for one model profile) or configured
   `AGENT_MAX_COST_MICROS_PER_LINEAGE`, the spawn also reserves its

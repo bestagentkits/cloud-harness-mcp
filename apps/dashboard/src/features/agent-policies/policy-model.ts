@@ -11,11 +11,11 @@ import { arr, rec } from '@/lib/format';
  * `packages/contracts/src/agent-policy-api.ts`.
  */
 
-export const POLICY_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install'] as const;
+export const POLICY_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install', 'merge'] as const;
 export type PolicyActionClass = (typeof POLICY_ACTION_CLASSES)[number];
 export const POLICY_ACTION_LABELS: Record<PolicyActionClass, string> = {
   read: 'Read', edit: 'Edit files', test: 'Run tests', vcs_local: 'Local git', publish_branch: 'Publish branch',
-  open_pr: 'Open pull request', network: 'Network', package_install: 'Install packages'
+  open_pr: 'Open pull request', network: 'Network', package_install: 'Install packages', merge: 'Merge pull request'
 };
 export const actionLabel = (value: string) => POLICY_ACTION_LABELS[value as PolicyActionClass] ?? value;
 
@@ -37,9 +37,15 @@ export const POLICY_PRESET_DESCRIPTIONS: Record<PolicyPreset, string> = {
 };
 const SHIP_CLASSES: readonly PolicyActionClass[] = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'];
 export const POLICY_PRESET_CLASSES: Record<PolicyPreset, readonly PolicyActionClass[]> = {
-  research: ['read', 'test'], 'safe-coding': ['read', 'edit', 'test', 'vcs_local'], 'ship-pr': SHIP_CLASSES, 'full-autonomy': SHIP_CLASSES
+  research: ['read', 'test'], 'safe-coding': ['read', 'edit', 'test', 'vcs_local'], 'ship-pr': SHIP_CLASSES, 'full-autonomy': [...SHIP_CLASSES, 'merge']
 };
 const isPreset = (value: unknown): value is PolicyPreset => POLICY_PRESETS.includes(value as PolicyPreset);
+
+/** The merge methods a Project's auto-merge opt-in may name. Only a Project can opt in. */
+export const POLICY_MERGE_METHODS = ['merge', 'squash', 'rebase'] as const;
+export type PolicyMergeMethod = (typeof POLICY_MERGE_METHODS)[number];
+export const POLICY_MERGE_METHOD_LABELS: Record<PolicyMergeMethod, string> = { merge: 'Merge commit', squash: 'Squash', rebase: 'Rebase' };
+const isMergeMethod = (value: unknown): value is PolicyMergeMethod => POLICY_MERGE_METHODS.includes(value as PolicyMergeMethod);
 
 export const POLICY_EFFECTS = ['allow', 'advisor_or_approval', 'require_approval'] as const;
 export type PolicyEffect = (typeof POLICY_EFFECTS)[number];
@@ -108,6 +114,8 @@ export type PolicyForm = {
   advisorFallback: string;
   /** The bound capability preset, or '' for none. */
   preset: PolicyPreset | '';
+  /** Project only: the auto-merge opt-in's merge method, or '' for no opt-in. */
+  autoMerge: PolicyMergeMethod | '';
 };
 
 const byClass = <T>(value: (actionClass: PolicyActionClass) => T) => Object.fromEntries(POLICY_ACTION_CLASSES.map((actionClass) => [actionClass, value(actionClass)])) as Record<PolicyActionClass, T>;
@@ -140,7 +148,8 @@ export function formFromDocument(scope: PolicyScopeName, document: PolicyDocumen
     riskThreshold: textOf(advisor.riskThreshold ?? (global ? POLICY_ADVISOR_DEFAULTS.riskThreshold : '')),
     minConfidence: textOf(advisor.minConfidence ?? (global ? POLICY_ADVISOR_DEFAULTS.minConfidence : '')),
     advisorFallback: global ? textOf(advisor.fallback ?? POLICY_ADVISOR_DEFAULTS.fallback) : (advisor.fallback === 'deny' ? 'deny' : ''),
-    preset: isPreset(doc.preset) ? doc.preset : ''
+    preset: isPreset(doc.preset) ? doc.preset : '',
+    autoMerge: !global && isMergeMethod(rec(doc.autoMerge).method) ? rec(doc.autoMerge).method as PolicyMergeMethod : ''
   };
 }
 
@@ -232,6 +241,7 @@ function projectDocument(form: PolicyForm): PolicyDocument {
   if (form.advisorFallback === 'deny') advisor.fallback = 'deny';
   if (Object.keys(advisor).length) document.advisor = advisor;
   if (form.preset) document.preset = form.preset;
+  if (form.autoMerge) document.autoMerge = { method: form.autoMerge };
   return document;
 }
 
@@ -301,6 +311,8 @@ export type EffectivePolicy = {
   ignoredProjectFields: string[];
   /** The preset the merge bound, or null when none is. */
   preset: PolicyPreset | null;
+  /** The Project's auto-merge opt-in, or null when the project has none. */
+  autoMerge: { method: PolicyMergeMethod } | null;
 };
 export type PolicyView = {
   head: PolicyHead | null;
@@ -340,7 +352,8 @@ export function readEffective(value: unknown): EffectivePolicy | null {
     })),
     scope: rec(effective.scope), budget: rec(effective.budget), approval: rec(effective.approval), advisor: rec(effective.advisor),
     ignoredProjectFields: strings(effective.ignoredProjectFields),
-    preset: isPreset(effective.preset) ? effective.preset : null
+    preset: isPreset(effective.preset) ? effective.preset : null,
+    autoMerge: isMergeMethod(rec(effective.autoMerge).method) ? { method: rec(effective.autoMerge).method as PolicyMergeMethod } : null
   };
 }
 
@@ -437,6 +450,13 @@ export function advisorSummary(advisor: Record<string, unknown> | undefined): st
 /** The bound preset as one line. */
 export function presetSummary(preset: PolicyPreset | null): string {
   return preset ? `${POLICY_PRESET_LABELS[preset]}: ${POLICY_PRESET_DESCRIPTIONS[preset]}` : 'None: interactive agents cannot ask for a preset';
+}
+
+/** The effective auto-merge opt-in as one line. */
+export function autoMergeSummary(autoMerge: EffectivePolicy['autoMerge']): string {
+  return autoMerge
+    ? `On (${POLICY_MERGE_METHOD_LABELS[autoMerge.method]}): a full-autonomy run merges its pull request only when every required check is green on its head commit and no review requests changes`
+    : 'Off: no agent merges a pull request';
 }
 
 /** What the advisor contributed to one gate decision, in words. The decision id is shown separately. */

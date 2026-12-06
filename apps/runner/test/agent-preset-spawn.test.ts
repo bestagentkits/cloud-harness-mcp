@@ -77,7 +77,7 @@ describe('agent_spawn with a capability preset', () => {
   it('reports the governed run of a preset agent in agent_status, and nothing for another agent', async () => {
     const run = {
       runId: `wfl_${'f'.repeat(32)}`, preset: 'ship-pr' as const, state: 'RUNNING' as const, phase: 'VERIFY' as const, ships: true,
-      branch: null, commitSha: null, prNumber: null, prUrl: null, errorCode: null
+      branch: null, commitSha: null, prNumber: null, prUrl: null, mergeCommitSha: null, errorCode: null
     };
     const spawned: { governed?: string } = {};
     const harness = createAgentHarness({

@@ -162,6 +162,12 @@ owner. No MCP tool sets or clears the default.
   the runner publishes, and a moved HEAD stops the run. Poll
   `agent_status.governedRun` for `phase`, `prUrl` and `errorCode`; the
   publish steps run after the agent itself has `SUCCEEDED`.
+- Under `full-autonomy` the run then enters phase `MERGE` and merges only when
+  the owner opted the Project in to auto-merge, the base branch requires
+  checks, every required check is green on the pushed commit and no review
+  requests changes; `mergeCommitSha` reports the merge. A `MERGE_*` code or
+  `ACTION_DENIED:AUTO_MERGE_NOT_ENABLED` means it left the pull request open:
+  report it, do not merge it yourself or retry around it.
 - The result is `{profile, replayed, activation: "dashboard_required"}` and the
   profile is always `DISABLED`. Tell the owner to review its limits, prices,
   and proxy operations and activate it: a create is not checked against a

@@ -8,7 +8,7 @@ import { NativeSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import {
   actionLabel, applyPreset, POLICY_ACTION_CLASSES, POLICY_PRESET_CLASSES, POLICY_PRESET_DESCRIPTIONS, POLICY_PRESET_LABELS, POLICY_PRESETS,
-  type PolicyDocument, type PolicyPreset, POLICY_ADVISOR_FALLBACK_LABELS, POLICY_BUDGET_FIELDS, POLICY_EFFECT_LABELS, POLICY_EFFECTS,
+  type PolicyDocument, type PolicyPreset, type PolicyMergeMethod, POLICY_MERGE_METHOD_LABELS, POLICY_MERGE_METHODS, POLICY_ADVISOR_FALLBACK_LABELS, POLICY_BUDGET_FIELDS, POLICY_EFFECT_LABELS, POLICY_EFFECTS,
   POLICY_SCOPE_FIELDS, type PolicyActionClass, type PolicyForm, type PolicyScopeName
 } from './policy-model';
 import { PolicyTable, Row } from './policy-views';
@@ -205,6 +205,19 @@ function PresetFields({ scope, form, onChange, globalDocument }: EditorProps & {
         <p className="text-xs text-muted-foreground" data-testid="policy-preset-description">
           {POLICY_PRESET_DESCRIPTIONS[selected]} Admits: {POLICY_PRESET_CLASSES[selected].map(actionLabel).join(', ')}.
         </p>
+      ) : null}
+      {project ? (
+        <div className="grid gap-1" data-testid="policy-auto-merge">
+          <Field label="Auto-merge">
+            <NativeSelect className="min-w-56" value={form.autoMerge} onChange={(event) => onChange({ ...form, autoMerge: event.target.value as PolicyMergeMethod | '' })}>
+              <option value="">Off</option>
+              {POLICY_MERGE_METHODS.map((method) => <option key={method} value={method}>{POLICY_MERGE_METHOD_LABELS[method]}</option>)}
+            </NativeSelect>
+          </Field>
+          <p className="text-xs text-muted-foreground">
+            Lets a full-autonomy run merge its own pull request. The runner still refuses unless the base branch is protected with required checks, every required check is green on the exact head commit and no review requests changes; anything it cannot confirm leaves the pull request open.
+          </p>
+        </div>
       ) : null}
     </fieldset>
   );

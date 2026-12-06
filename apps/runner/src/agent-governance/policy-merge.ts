@@ -204,7 +204,9 @@ export function resolveEffectivePolicy(global: GlobalExecutionPolicy, project: P
   }
   const advisor = resolveAdvisor(global.advisor ?? DEFAULT_POLICY_ADVISOR, project?.advisor, ignored);
   const preset = resolvePreset(global.preset, project?.preset, ignored);
-  return { hardDeny, mandatoryApproval, allowedActionClasses, effects, scope, budget, approval, advisor, preset, ignoredProjectFields: ignored };
+  // Only a Project policy can opt in, so the opt-in is always a choice made for one project.
+  const autoMerge = project?.autoMerge ? { method: project.autoMerge.method } : null;
+  return { hardDeny, mandatoryApproval, allowedActionClasses, effects, scope, budget, approval, advisor, preset, autoMerge, ignoredProjectFields: ignored };
 }
 
 /**
@@ -302,6 +304,7 @@ export function policyWeakenings(before: EffectivePolicy, after: EffectivePolicy
   if (after.approval.ttlSeconds > before.approval.ttlSeconds) changes.push(`approval.ttlSeconds: ${before.approval.ttlSeconds} becomes ${after.approval.ttlSeconds}`);
   changes.push(...advisorWeakenings(before.advisor, after.advisor));
   changes.push(...presetWeakenings(before.preset ?? null, after.preset ?? null));
+  if (after.autoMerge && !before.autoMerge) changes.push(`autoMerge: full-autonomy runs may now merge their pull requests (${after.autoMerge.method})`);
   return changes;
 }
 

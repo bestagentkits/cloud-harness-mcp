@@ -118,8 +118,8 @@ const PLATFORM_EFFECT_CODES: Record<AgentPlatformEffect, GateReasonCode> = {
   outside_workspace: 'PLATFORM_OUTSIDE_WORKSPACE',
   privilege_escalation: 'PLATFORM_PRIVILEGE_ESCALATION'
 };
-const BRANCH_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr']);
-const BRANCH_CHECKED_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'vcs_local']);
+const BRANCH_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'merge']);
+const BRANCH_CHECKED_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'vcs_local', 'merge']);
 
 function escapesWorkspace(path: string): boolean {
   return path.startsWith('/') || /^[A-Za-z]:/u.test(path) || path.includes('\\') || path.split('/').includes('..');
@@ -416,6 +416,11 @@ function evaluateAs(input: GateInput, actionClass: AgentActionClass, inspection:
   }
   if (!effective.allowedActionClasses.includes(actionClass)) {
     return finish({ decision: 'DENY', code: 'PROJECT_CLASS_REMOVED', source: 'project', detail: `the project policy does not allow ${actionClass}`, rule: 'project.allowedActionClasses' });
+  }
+  // Merging needs the project's own explicit opt-in on top of every rule: no global default, preset or
+  // approval can stand in for it.
+  if (actionClass === 'merge' && !effective.autoMerge) {
+    return finish({ decision: 'DENY', code: 'AUTO_MERGE_NOT_ENABLED', source: project ? 'project' : 'global', detail: 'merge needs the project auto-merge opt-in', rule: 'project.autoMerge' });
   }
   if (global.mandatoryApproval.includes(actionClass)) {
     return finish({ decision: 'REQUIRE_APPROVAL', code: 'MANDATORY_APPROVAL', source: 'global', detail: `the global policy always requires approval for ${actionClass}`, rule: `global.mandatoryApproval.${actionClass}` });

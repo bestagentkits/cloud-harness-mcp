@@ -39,7 +39,7 @@ const effective = {
   hardDeny: [], mandatoryApproval: [], allowedActionClasses: ['read'],
   effects: [{ actionClass: 'read', effect: 'allow', source: 'global', delegable: false, mandatoryApproval: false }],
   scope: DEFAULT_GLOBAL_EXECUTION_POLICY.scope, budget: DEFAULT_GLOBAL_EXECUTION_POLICY.budget,
-  approval: DEFAULT_GLOBAL_EXECUTION_POLICY.approval, advisor: DEFAULT_POLICY_ADVISOR, ignoredProjectFields: [], preset: null
+  approval: DEFAULT_GLOBAL_EXECUTION_POLICY.approval, advisor: DEFAULT_POLICY_ADVISOR, ignoredProjectFields: [], preset: null, autoMerge: null
 };
 const decision = {
   version: 1, decision: 'DENY', reasonCode: 'ACTION_CLASS_NOT_ALLOWED',

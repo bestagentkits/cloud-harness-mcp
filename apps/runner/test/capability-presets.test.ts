@@ -76,20 +76,48 @@ const PROJECT = `prj_${'p'.repeat(32)}`;
 const EXTRA: Record<AgentActionClass, Partial<AgentActionDescriptorInput>> = {
   read: {}, edit: { paths: ['src/a.ts'] }, test: { command: ['npm', 'test'] }, vcs_local: { command: ['git', 'commit', '-m', 'x'] },
   publish_branch: { branch: 'agent/x' }, open_pr: { branch: 'agent/x' }, network: { host: 'example.com' },
-  package_install: { package: { ecosystem: 'npm', name: 'left-pad', registry: 'registry.npmjs.org' } }
+  package_install: { package: { ecosystem: 'npm', name: 'left-pad', registry: 'registry.npmjs.org' } }, merge: { branch: 'agent/x' }
 };
+/** A merge needs the project's opt-in; the other classes are decided without a project. */
+const OPT_IN: ProjectExecutionPolicy = { version: 1, autoMerge: { method: 'squash' } };
 
 function gate(options: { global?: CapabilityPreset; project?: ProjectExecutionPolicy; context?: GateContext }, actionClass: AgentActionClass, extra: Partial<AgentActionDescriptorInput> = {}) {
   const document = GlobalExecutionPolicySchema.parse({ ...OPEN, ...(options.global ? { preset: options.global } : {}) });
+  const project = options.project ?? (actionClass === 'merge' ? OPT_IN : undefined);
   return evaluateGate({
     descriptor: AgentActionDescriptorSchema.parse({ version: 1, actionClass, repository: 'acme/widgets', ...EXTRA[actionClass], ...extra }),
     snapshot: {
       global: { revisionId: null, document, source: 'stored' },
-      project: options.project ? { projectId: PROJECT, state: 'active', revisionId: null, document: options.project, source: 'stored' } : null
+      project: project ? { projectId: PROJECT, state: 'active', revisionId: null, document: project, source: 'stored' } : null
     },
     ...(options.context ? { context: options.context } : {})
   });
 }
+
+describe('auto-merge opt-in', () => {
+  it('denies every merge without the project opt-in, however open the rules', () => {
+    expect(gate({ project: { version: 1 } }, 'merge')).toMatchObject({ decision: 'DENY', reasonCode: 'AUTO_MERGE_NOT_ENABLED' });
+    expect(gate({ global: 'full-autonomy', project: { version: 1 } }, 'merge')).toMatchObject({ decision: 'DENY', reasonCode: 'AUTO_MERGE_NOT_ENABLED' });
+    expect(gate({ global: 'full-autonomy', project: OPT_IN }, 'merge').decision).toBe('ALLOW');
+  });
+
+  it('keeps a merge inside the full-autonomy preset only, also with the opt-in', () => {
+    for (const preset of ['research', 'safe-coding', 'ship-pr'] as const) {
+      expect(gate({ global: preset, project: OPT_IN }, 'merge')).toMatchObject({ decision: 'DENY', reasonCode: 'PRESET_CLASS_EXCLUDED' });
+    }
+    // A caller narrowing to ship-pr cannot merge under a full-autonomy policy.
+    expect(gate({ global: 'full-autonomy', project: OPT_IN, context: { preset: 'ship-pr' } }, 'merge')).toMatchObject({ decision: 'DENY', reasonCode: 'PRESET_CLASS_EXCLUDED' });
+  });
+
+  it('accepts the opt-in only from a project, and counts adding it as a weakening', () => {
+    expect(GlobalExecutionPolicySchema.safeParse({ ...OPEN, autoMerge: { method: 'merge' } }).success).toBe(false);
+    expect(resolveEffectivePolicy(OPEN, null).autoMerge).toBeNull();
+    const on = resolveEffectivePolicy(OPEN, OPT_IN);
+    expect(on.autoMerge).toEqual({ method: 'squash' });
+    expect(policyWeakenings(resolveEffectivePolicy(OPEN, { version: 1 }), on)).toEqual(['autoMerge: full-autonomy runs may now merge their pull requests (squash)']);
+    expect(policyWeakenings(on, resolveEffectivePolicy(OPEN, { version: 1 }))).toEqual([]);
+  });
+});
 
 describe('preset ceiling in the gate', () => {
   it('leaves the policy alone when no preset is bound and none was asked for', () => {

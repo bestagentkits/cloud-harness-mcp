@@ -36,7 +36,7 @@ export const AGENT_POLICY_LIMITS = {
 } as const;
 
 /** Action classes a policy governs. Order is stable; new classes are appended in a later version. */
-export const AGENT_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install'] as const;
+export const AGENT_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install', 'merge'] as const;
 export const AgentActionClassSchema = z.enum(AGENT_ACTION_CLASSES);
 
 /**
@@ -179,8 +179,18 @@ export const PolicyDefaultRuleSchema = z.object({
 
 const perClass = <T extends z.ZodType>(value: T) => z.object({
   read: value.optional(), edit: value.optional(), test: value.optional(), vcs_local: value.optional(),
-  publish_branch: value.optional(), open_pr: value.optional(), network: value.optional(), package_install: value.optional()
+  publish_branch: value.optional(), open_pr: value.optional(), network: value.optional(), package_install: value.optional(),
+  merge: value.optional()
 }).strict();
+
+/** How an opted-in project merges the pull requests its `full-autonomy` runs open. */
+export const PolicyMergeMethodSchema = z.enum(['merge', 'squash', 'rebase']);
+/**
+ * The explicit Project opt-in to auto-merge. Without it the gate denies every `merge`, whatever the
+ * rules and the preset say. It exists only on a Project policy, so turning it on is always a choice
+ * made for one project, and saving it is a weakening the owner confirms.
+ */
+export const PolicyAutoMergeSchema = z.object({ method: PolicyMergeMethodSchema }).strict();
 
 const disjoint = (left: readonly string[], right: readonly string[]) => !left.some((value) => right.includes(value));
 
@@ -230,7 +240,9 @@ export const ProjectExecutionPolicySchema = z.object({
    */
   advisor: PolicyAdvisorSchema.partial().strict().optional(),
   /** May only be at or below the global preset when the global policy binds one. */
-  preset: CapabilityPresetSchema.optional()
+  preset: CapabilityPresetSchema.optional(),
+  /** The auto-merge opt-in for `full-autonomy` runs of this project. Absent means no run merges. */
+  autoMerge: PolicyAutoMergeSchema.optional()
 }).strict();
 
 /**
@@ -257,7 +269,7 @@ export const CAPABILITY_PRESET_CLASSES: Readonly<Record<CapabilityPreset, readon
   research: Object.freeze(['read', 'test'] as const),
   'safe-coding': Object.freeze(['read', 'edit', 'test', 'vcs_local'] as const),
   'ship-pr': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'] as const),
-  'full-autonomy': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'] as const)
+  'full-autonomy': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'merge'] as const)
 });
 
 /**
@@ -358,7 +370,8 @@ export const GATE_REASON_CODES = [
   'RULE_ALLOW', 'RULE_REQUIRE_APPROVAL', 'ADVISOR_REQUIRED', 'ADVISOR_UNAVAILABLE', 'ADVISOR_ESCALATED', 'ADVISOR_NO_CHANGE',
   'GLOBAL_POLICY_DEFAULT', 'PROJECT_POLICY_ABSENT', 'PROJECT_WIDENING_IGNORED',
   'ADVISOR_FALLBACK_DENY',
-  'PRESET_CLASS_EXCLUDED', 'PRESET_COMMAND_EXCLUDED', 'PRESET_PROTECTED_PATH'
+  'PRESET_CLASS_EXCLUDED', 'PRESET_COMMAND_EXCLUDED', 'PRESET_PROTECTED_PATH',
+  'AUTO_MERGE_NOT_ENABLED'
 ] as const;
 export const GateReasonCodeSchema = z.enum(GATE_REASON_CODES);
 
@@ -433,6 +446,8 @@ export const EffectivePolicySchema = z.object({
   advisor: PolicyAdvisorSchema,
   /** The bound capability preset: the project's when it is at or below the global one, else the global one. */
   preset: CapabilityPresetSchema.nullable().default(null),
+  /** The project's auto-merge opt-in, or null when the project has none (a global policy never has one). */
+  autoMerge: PolicyAutoMergeSchema.nullable().default(null),
   /** Project fields that would widen the global policy; the evaluator ignores them. */
   ignoredProjectFields: z.array(z.string().max(300)).max(AGENT_POLICY_LIMITS.maxDetails * 4)
 }).strict();
@@ -585,6 +600,8 @@ export type AdvisorEffect = z.infer<typeof AdvisorEffectSchema>;
 export type AdvisorFallbackReason = z.infer<typeof AdvisorFallbackReasonSchema>;
 export type AdvisorFallbackMode = z.infer<typeof AdvisorFallbackModeSchema>;
 export type PolicyAdvisor = z.infer<typeof PolicyAdvisorSchema>;
+export type PolicyAutoMerge = z.infer<typeof PolicyAutoMergeSchema>;
+export type PolicyMergeMethod = z.infer<typeof PolicyMergeMethodSchema>;
 export type PolicyScope = z.infer<typeof PolicyScopeSchema>;
 export type PolicyBudget = z.infer<typeof PolicyBudgetSchema>;
 export type GlobalExecutionPolicy = z.infer<typeof GlobalExecutionPolicySchema>;

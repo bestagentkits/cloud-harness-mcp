@@ -3,6 +3,7 @@ import type { ZodError } from 'zod';
 import {
   AGENT_POLICY_LIMITS,
   type CapabilityPreset,
+  type PolicyAutoMerge,
   AgentActionDescriptorSchema,
   AgentPoliciesRunnerDataSchemas,
   AgentPoliciesRunnerRequestSchema,
@@ -127,6 +128,18 @@ export class AgentPolicyService {
     const snapshot = this.resolver.resolve(principalId, projectId);
     if (snapshot.project?.state === 'unknown') return null;
     return resolveEffectivePolicy(snapshot.global.document, snapshot.project?.document ?? null).preset ?? null;
+  }
+
+  /**
+   * The auto-merge opt-in of the owner's live project policy head, or null without one (and for an
+   * unknown project or the global policy alone). It only names the merge method: whether a merge may
+   * happen at all is decided by the gate, which denies `merge` without this opt-in.
+   */
+  autoMerge(principalId: string, projectId: string | null): PolicyAutoMerge | null {
+    if (projectId === null) return null;
+    const snapshot = this.resolver.resolve(principalId, projectId);
+    if (snapshot.project?.state !== 'active') return null;
+    return resolveEffectivePolicy(snapshot.global.document, snapshot.project.document ?? null).autoMerge ?? null;
   }
 
   /**

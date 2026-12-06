@@ -43,4 +43,16 @@ describe('capability preset editor', () => {
     await user.click(screen.getByRole('button', { name: 'Apply preset rules' }));
     expect(documentFromForm('project', latest!)).toEqual({ version: 1, allowedActionClasses: ['read'], preset: 'research' });
   });
+
+  it('offers the auto-merge opt-in on a project only, off by default', async () => {
+    let latest: PolicyForm | null = null;
+    const { unmount } = render(<Harness scope="global" document={GLOBAL} onForm={(form) => { latest = form; }} />);
+    expect(screen.queryByTestId('policy-auto-merge')).toBeNull();
+    unmount();
+    render(<Harness scope="project" document={{ version: 1 }} onForm={(form) => { latest = form; }} />);
+    const select = screen.getByLabelText('Auto-merge');
+    expect(select).toHaveValue('');
+    await userEvent.setup().selectOptions(select, 'squash');
+    expect(documentFromForm('project', latest!)).toEqual({ version: 1, autoMerge: { method: 'squash' } });
+  });
 });

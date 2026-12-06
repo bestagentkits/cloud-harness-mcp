@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applyPreset, POLICY_PRESET_CLASSES, presetSummary, readEffective,
+  applyPreset, autoMergeSummary, POLICY_PRESET_CLASSES, presetSummary, readEffective,
   actionFromSimulation, advisorSummary, confirmation, decisionAdvisorSummary, documentFromForm, EMPTY_SIMULATION, expectedVersion,
   formFromDocument, linesToList, readHistory, readOverview, readPolicyView, readValidation, savedDocument, unconfirmable
 } from './policy-model';
@@ -141,7 +141,7 @@ describe('capability presets', () => {
       research: ['read', 'test'],
       'safe-coding': ['read', 'edit', 'test', 'vcs_local'],
       'ship-pr': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'],
-      'full-autonomy': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr']
+      'full-autonomy': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'merge']
     });
   });
 
@@ -169,5 +169,25 @@ describe('capability presets', () => {
     expect(readEffective({ preset: 'anything' })?.preset).toBeNull();
     expect(presetSummary('research')).toMatch(/^Research: /u);
     expect(presetSummary(null)).toMatch(/^None/u);
+  });
+});
+
+describe('project auto-merge opt-in', () => {
+  it('round-trips the opt-in on a project and never writes one on the global policy', () => {
+    expect(documentFromForm('project', formFromDocument('project', { version: 1, autoMerge: { method: 'squash' } }))).toEqual({ version: 1, autoMerge: { method: 'squash' } });
+    expect(documentFromForm('project', formFromDocument('project', { version: 1 }))).not.toHaveProperty('autoMerge');
+    // Only a project can opt in: a global document carrying one is not echoed back.
+    expect(formFromDocument('global', { ...GLOBAL, autoMerge: { method: 'merge' } }).autoMerge).toBe('');
+    expect(documentFromForm('global', formFromDocument('global', { ...GLOBAL, autoMerge: { method: 'merge' } }))).not.toHaveProperty('autoMerge');
+    // An unknown method is dropped rather than sent on.
+    expect(formFromDocument('project', { version: 1, autoMerge: { method: 'force' } }).autoMerge).toBe('');
+  });
+
+  it('reads the effective opt-in and describes it without claiming a merge is guaranteed', () => {
+    expect(readEffective({ autoMerge: { method: 'rebase' } })?.autoMerge).toEqual({ method: 'rebase' });
+    expect(readEffective({ autoMerge: { method: 'yolo' } })?.autoMerge).toBeNull();
+    expect(readEffective({})?.autoMerge).toBeNull();
+    expect(autoMergeSummary(null)).toMatch(/^Off/u);
+    expect(autoMergeSummary({ method: 'squash' })).toMatch(/^On \(Squash\): .*only when every required check is green/u);
   });
 });

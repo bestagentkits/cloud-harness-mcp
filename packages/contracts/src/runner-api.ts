@@ -544,12 +544,14 @@ export const AgentGovernedRunSchema = z.object({
   runId: z.string().regex(/^wfl_[a-f0-9]{32}$/u),
   preset: CapabilityPresetSchema,
   state: z.enum(['RUNNING', 'WAITING_FOR_HUMAN', 'COMPLETED', 'FAILED', 'CANCELLED']),
-  phase: z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'DONE', 'BLOCKED']),
+  phase: z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'MERGE', 'DONE', 'BLOCKED']),
   ships: z.boolean(),
   branch: z.string().max(255).nullable(),
   commitSha: z.string().max(64).nullable(),
   prNumber: z.number().int().positive().nullable(),
   prUrl: z.string().max(2_048).nullable(),
+  /** Set once a `full-autonomy` run merged its pull request: the merge commit GitHub reported. */
+  mergeCommitSha: z.string().max(64).nullable(),
   errorCode: z.string().max(100).nullable()
 }).strict();
 

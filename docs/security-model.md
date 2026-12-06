@@ -1939,6 +1939,20 @@ Project execution policy. It never grants anything by itself:
   at admission. There is no owner wait for an interactive run, so a step held
   for approval fails closed (`ACTION_DENIED:APPROVALS_DISABLED`). A run that
   does not ship ends with its agent.
+- **`full-autonomy` merges only under a fail-closed check.** The `merge`
+  action class is admitted by `full-autonomy` alone, and the gate denies it
+  without the Project's explicit `autoMerge` opt-in
+  (`AUTO_MERGE_NOT_ENABLED`; the global policy cannot opt in, and adding the
+  opt-in is a confirmed weakening). After the pull request opened, the merge
+  step ([`interactive-merge.ts`](../apps/runner/src/interactive-merge.ts))
+  reads the pull request, its reviews, the base branch's protection (through a
+  runner-internal helper action, not an MCP tool) and the head commit's checks
+  from GitHub, and merges pinned to the verified commit only when the base is
+  protected and requires checks, every required check is green on that exact
+  commit and no review requests changes. Anything unreadable or unrecognised
+  is `MERGE_STATE_UNKNOWN` and never merges; a refusal leaves the pull request
+  open. The threat model is in
+  [ADR 0011](adr/0011-full-autonomy-auto-merge.md).
 
 ## Agent execution policies
 

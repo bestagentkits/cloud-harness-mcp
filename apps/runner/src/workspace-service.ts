@@ -1025,6 +1025,22 @@ export class WorkspaceService {
    * move them. This is a defence in depth: what is published is decided on the transfer clone (see
    * `remotePush`). Output is capped and the cap is reported.
    */
+  /**
+   * The base-branch protection an auto-merge of a policy-governed run is checked against: whether the
+   * branch is protected and which status checks it requires, from classic protection and rulesets. It is
+   * runner-internal (no tool serves it) and read with the same brokered GitHub App credentials as
+   * github_read; nothing reaches the executor.
+   */
+  async readBranchProtection(ownerId: string, workspaceId: string, branch: string, signal?: AbortSignal): Promise<RunnerResponse> {
+    if (!/^[A-Za-z0-9._/-]{1,255}$/u.test(branch) || branch.startsWith('-') || branch.startsWith('/') || branch.endsWith('/') || branch.includes('..')) {
+      throw new HarnessError('INVALID_INPUT', 'branch must be a branch name', 400, false);
+    }
+    const record = this.store.byId(workspaceId);
+    if (!record || record.ownerId !== ownerId || record.status !== 'ACTIVE') throw new HarnessError('NOT_FOUND', 'workspace not found', 404, false);
+    const { result } = await this.runBrokeredGitHubAction(record, 'branch_protection_get', [branch], signal);
+    return result;
+  }
+
   async runCodingGit(ownerId: string, workspaceId: string, args: readonly string[], signal?: AbortSignal): Promise<{ exitCode: number; stdout: string; truncated: boolean }> {
     if (!CODING_GIT_SUBCOMMANDS.has(args[0] ?? '')) throw new HarnessError('FORBIDDEN', 'git subcommand is not inspectable', 403, false);
     const record = this.store.byId(workspaceId);

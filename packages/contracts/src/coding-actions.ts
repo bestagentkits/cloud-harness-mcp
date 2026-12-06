@@ -60,11 +60,11 @@ export const CodingActionOriginSchema = z.enum(['agent', 'runner']);
 export const CodingActionStepSchema = z.enum([
   'files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'exec_run', 'git_status', 'git_diff',
   'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr',
-  'files_write_batch', 'git_log', 'github_read'
+  'files_write_batch', 'git_log', 'github_read', 'merge'
 ]);
 
 /** Phases of the runner-owned part of a coding workflow, after the agent has finished editing. */
-export const CodingPhaseSchema = z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'DONE', 'BLOCKED']);
+export const CodingPhaseSchema = z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'MERGE', 'DONE', 'BLOCKED']);
 
 export const CODING_ERROR_CODES = [
   'CODING_DISABLED', 'ACTION_DENIED', 'ACTION_REQUIRES_APPROVAL', 'EFFECT_UNKNOWN', 'COMMAND_UNSUPPORTED',

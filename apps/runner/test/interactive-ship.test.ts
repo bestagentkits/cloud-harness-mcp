@@ -133,7 +133,7 @@ describe('interactive ship-pr runs', () => {
     // agent_status reports what the run published.
     expect(context.broker.governedRun(OWNER, WORKSPACE, AGENT, 1)).toEqual({
       runId: binding.workflowId, preset: 'ship-pr', state: 'COMPLETED', phase: 'DONE', ships: true,
-      branch, commitSha: COMMIT, prNumber: 31, prUrl: 'https://github.com/acme/widgets/pull/31', errorCode: null
+      branch, commitSha: COMMIT, prNumber: 31, prUrl: 'https://github.com/acme/widgets/pull/31', mergeCommitSha: null, errorCode: null
     });
     expect(context.broker.governedRun(OWNER, WORKSPACE, `agent_${'z'.repeat(24)}`, 1)).toBeUndefined();
   });

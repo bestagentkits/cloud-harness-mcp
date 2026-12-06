@@ -16,6 +16,8 @@ import {
   type AgentGovernedRun,
   type AgentProxyOperation,
   type CapabilityPreset,
+  type PolicyAutoMerge,
+  type PolicyMergeMethod,
   type CodingActionOrigin,
   type CodingActionOutcome,
   type CodingActionState,
@@ -110,6 +112,8 @@ export type CodingPresetPolicies = {
   /** `AGENT_POLICIES_ENABLED`. */
   readonly isEnabled: boolean;
   boundPreset(principalId: string, projectId: string | null): CapabilityPreset | null;
+  /** The project's auto-merge opt-in (its merge method). Without this lookup no run merges. */
+  autoMerge?(principalId: string, projectId: string | null): PolicyAutoMerge | null;
 };
 
 /** What an `agent_spawn` with a preset asks for; every other fact is resolved here, server-side. */
@@ -377,19 +381,28 @@ export class CodingActionBroker implements ActionBroker {
     return row ? this.interactiveBindingOf(row) : undefined;
   }
 
+  /**
+   * The merge method of the project an interactive run was admitted for, from its auto-merge opt-in;
+   * null without one. The gate still decides every merge, and denies it without the opt-in.
+   */
+  autoMergeMethod(binding: CodingBinding): PolicyMergeMethod | null {
+    return this.presets?.autoMerge?.(binding.principalId, binding.projectId)?.method ?? null;
+  }
+
   /** The status of the interactive run an agent generation was admitted under, if any. */
   governedRun(principalId: string, workspaceId: string, agentId: string, generation: number): AgentGovernedRun | undefined {
-    const row = this.database.prepare(`SELECT id, preset, state, coding_phase, rule_snapshot_json, branch, commit_sha, pr_number, pr_url, error_code
+    const row = this.database.prepare(`SELECT id, preset, state, coding_phase, rule_snapshot_json, branch, commit_sha, pr_number, pr_url, merge_commit_sha, error_code
       FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
       .get(principalId, workspaceId, agentId, generation) as {
         id: string; preset: string; state: string; coding_phase: string; rule_snapshot_json: string; branch: string | null;
-        commit_sha: string | null; pr_number: number | null; pr_url: string | null; error_code: string | null;
+        commit_sha: string | null; pr_number: number | null; pr_url: string | null; merge_commit_sha: string | null; error_code: string | null;
       } | undefined;
     if (!row) return undefined;
     const snapshot = JSON.parse(row.rule_snapshot_json) as { action?: { coding?: unknown } };
     const parsed = AgentGovernedRunSchema.safeParse({
       runId: row.id, preset: row.preset, state: row.state, phase: row.coding_phase, ships: snapshot.action?.coding !== undefined,
-      branch: row.branch, commitSha: row.commit_sha, prNumber: row.pr_number, prUrl: row.pr_url, errorCode: row.error_code
+      branch: row.branch, commitSha: row.commit_sha, prNumber: row.pr_number, prUrl: row.pr_url, mergeCommitSha: row.merge_commit_sha,
+      errorCode: row.error_code
     });
     return parsed.success ? parsed.data : undefined;
   }

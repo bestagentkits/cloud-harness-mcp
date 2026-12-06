@@ -85,6 +85,7 @@ export function initializeCodingActionSchema(database: DatabaseSync): void {
       commit_sha TEXT,
       pr_number INTEGER,
       pr_url TEXT,
+      merge_commit_sha TEXT,
       error_code TEXT,
       step_failures INTEGER NOT NULL DEFAULT 0,
       push_unverified_attempts INTEGER NOT NULL DEFAULT 0,

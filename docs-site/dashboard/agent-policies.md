@@ -93,7 +93,17 @@ runs the verify command, commits the change, pushes a new `agent/preset-…`
 branch and opens a pull request, each step decided by this policy and listed in
 the run's receipts. Keep the verify command in the policy's command scope,
 otherwise the spawn is refused. A step this policy holds for approval stops the
-run instead of waiting, and the runner never merges.
+run instead of waiting, and a **Ship pull requests** run never merges.
+
+Under **Full autonomy** the run can also merge its own pull request, but only
+in a project whose policy turns on **Auto-merge** (choose a merge method on the
+project's policy; the global policy has no such setting). Turning it on is a
+weakening you confirm like any other. Even then the runner merges only when
+the base branch is protected and requires at least one status check, every
+required check passed on the exact commit it pushed, no review requests
+changes, and the pull request has no conflict. If anything is missing or
+cannot be read, the run stops with a `MERGE_` code and the pull request stays
+open for you. The **Effective policy** view shows whether auto-merge is on.
 
 ## Execution-risk advisor
 

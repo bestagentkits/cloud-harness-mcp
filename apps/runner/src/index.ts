@@ -230,6 +230,8 @@ const interactiveCoding = new InteractiveCodingDriver({
   git: createCodingGitPort(async (ownerId, workspaceId, args, signal) => await service.runCodingGit(ownerId, workspaceId, args, signal)),
   publish: async (ownerId, input, verifier) =>
     await automationResult(async () => await service.execute(ownerId, 'git_push', input, undefined, { pushVerifier: verifier })),
+  branchProtection: async (ownerId, workspaceId, branch) =>
+    await automationResult(async () => await service.readBranchProtection(ownerId, workspaceId, branch)),
   log: (record) => logger.warn(record, 'interactive coding')
 });
 interactiveCoding.start();

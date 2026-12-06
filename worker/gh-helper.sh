@@ -110,7 +110,7 @@ case "$action" in
       echo "Pull request number required" >&2
       exit 1
     fi
-    exec gh pr view "$pr_number" --json number,title,body,state,author,reviews,comments,url,isDraft,reviewDecision,reviewRequests,mergeable,mergeStateStatus,headRefOid,autoMergeRequest
+    exec gh pr view "$pr_number" --json number,title,body,state,author,reviews,comments,url,isDraft,reviewDecision,reviewRequests,mergeable,mergeStateStatus,headRefOid,headRefName,baseRefName,autoMergeRequest
     ;;
   pr_review_threads)
     pr_number="${1:-}"
@@ -503,6 +503,34 @@ case "$action" in
     fi
     printf '%s\n' "$errors" >&2
     exit 1
+    ;;
+  branch_protection_get)
+    # Runner-internal: the auto-merge of a policy-governed run reads which checks the base branch
+    # requires. Classic branch protection and repository rulesets both count. Any read that fails
+    # exits non-zero, so the runner never mistakes an unreadable branch for an unprotected one.
+    branch="${1:-}"
+    require_revision "$branch"
+    if ! branch_json=$(gh api "repos/{owner}/{repo}/branches/${branch}" --jq '{
+        protected: (.protected == true),
+        contexts: (if (.protection.required_status_checks.enforcement_level // "") == "off" then [] else
+          ((.protection.required_status_checks.contexts // []) + [(.protection.required_status_checks.checks // [])[] | .context]) end)
+      }'); then
+      echo "Branch $branch could not be read" >&2
+      exit 1
+    fi
+    if ! rules_json=$(gh api --paginate --slurp "repos/{owner}/{repo}/rules/branches/${branch}?per_page=100" | jq '(add // []) | {
+        types: [.[] | .type] | unique,
+        contexts: [.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context]
+      }'); then
+      echo "Rules of branch $branch could not be read" >&2
+      exit 1
+    fi
+    jq -n --arg branch "$branch" --argjson classic "$branch_json" --argjson rules "$rules_json" '{
+      branch: $branch,
+      protected: ($classic.protected or ($rules.types | length > 0)),
+      ruleTypes: $rules.types,
+      requiredChecks: (($classic.contexts + $rules.contexts) | map(select(type == "string" and length > 0)) | unique)
+    }'
     ;;
   commit_status_get)
     sha="${1:-}"
