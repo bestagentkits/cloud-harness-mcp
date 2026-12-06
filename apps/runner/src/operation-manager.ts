@@ -43,6 +43,8 @@ type Managed = {
   generation?: number | undefined;
   startedAt?: number | undefined;
   finishedAt?: number | undefined;
+  /** The last open, io call or output of a shell or session; an older one no longer counts as live work. */
+  lastActivityAt?: number | undefined;
 };
 export type TrackedOperation = {
   id: string;
@@ -365,6 +367,8 @@ export class OperationManager {
     const append = (rawChunk: Buffer, stream?: { processChunk(chunk: Buffer): Buffer; flush(): Buffer }) => {
       const chunk = stream ? stream.processChunk(rawChunk) : rawChunk;
       if (chunk.length === 0) return;
+      // Output means a command is still producing work in the shell or session.
+      if (record.lastActivityAt !== undefined) record.lastActivityAt = Date.now();
       const currentBytes = record.outputBytes ?? 0;
       const allowedBytes = Math.max(0, maxBytes - currentBytes);
       if (allowedBytes > 0 && record.logPath) {
@@ -468,6 +472,7 @@ export class OperationManager {
       status: 'running',
       container,
       createdAt: Date.now(),
+      lastActivityAt: Date.now(),
       idempotencyKey: mapKey,
       cwd,
       ...(name ? { name } : {})
@@ -489,6 +494,7 @@ export class OperationManager {
   private interactiveIo(map: Map<string, Managed>, workspaceId: string, recordId: string, input?: string): Managed {
     const record = map.get(recordId);
     if (!record || record.workspaceId !== workspaceId) throw new HarnessError('NOT_FOUND', 'interactive session not found', 404, false);
+    record.lastActivityAt = Date.now();
     if (input && record.status === 'running') record.child?.stdin.write(input);
     return record;
   }
@@ -1146,15 +1152,21 @@ export class OperationManager {
   }
 
   /**
-   * Whether the workspace has live work that keeps its idle lease fresh: a running task or operation,
-   * or a running shell, session, or terminal. Queued and blocked tasks are not live until they start.
+   * Whether the workspace has live work that keeps its idle lease fresh: a running task or operation, a
+   * running terminal (which ends itself after its own idle timeout), or a running shell or session whose
+   * last open, io call or output is within `idleWindowMs`. A persistent shell stays running while idle,
+   * so an abandoned one stops counting and the workspace idles out. Queued and blocked tasks are not live
+   * until they start.
    */
-  hasLiveWork(workspaceId: string): boolean {
+  hasLiveWork(workspaceId: string, idleWindowMs: number, now = Date.now()): boolean {
     if (this.hasRunningOperations(workspaceId)) return true;
-    for (const map of [this.shells, this.sessions, this.terminals] as const) {
+    for (const map of [this.shells, this.sessions] as const) {
       for (const record of map.values()) {
-        if (record.workspaceId === workspaceId && record.status === 'running') return true;
+        if (record.workspaceId === workspaceId && record.status === 'running' && now - (record.lastActivityAt ?? record.createdAt) < idleWindowMs) return true;
       }
+    }
+    for (const record of this.terminals.values()) {
+      if (record.workspaceId === workspaceId && record.status === 'running') return true;
     }
     return false;
   }

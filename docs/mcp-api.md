@@ -2023,8 +2023,11 @@ and
     [`packages/contracts/src/workspace-lifecycle.ts`](../packages/contracts/src/workspace-lifecycle.ts).
   - **Lease heartbeat:** every reaper pass, and before a `workspace_open`
     counts the active-workspace quota, the runner refreshes the idle lease of
-    each `ACTIVE` workspace with live work: a running agent, a running task or
-    operation, or a running shell, session, or terminal. The refresh is the same
+    each `ACTIVE` workspace with live work: a running agent, a running task,
+    operation or terminal, or a shell or session used (opened, written to, read
+    from, or producing output) within the workspace idle TTL. A shell or session
+    left open but unused stops counting, so it never pins the workspace until the
+    wall TTL. The refresh is the same
     one a tool call makes: it moves only `expiresAt` and `lastActivityAt`, never
     passes `hardExpiresAt` and never changes the wall TTL, so a busy workspace
     still ends at its hard deadline. Once the work stops, the workspace idles out

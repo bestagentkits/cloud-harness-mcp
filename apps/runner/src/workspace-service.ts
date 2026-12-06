@@ -2791,8 +2791,8 @@ export class WorkspaceService {
   }
 
   /**
-   * Refreshes the idle lease of every active workspace with live work: a running agent, task, operation,
-   * shell, session, or terminal. It is the same activity refresh a tool call makes, so it only moves
+   * Refreshes the idle lease of every active workspace with live work: a running agent, task, operation or
+   * terminal, or a shell or session used within the idle TTL. It is the same activity refresh a tool call makes, so it only moves
    * `expiresAt` and `lastActivityAt`, keeps the generation, and never passes `hardExpiresAt`; the wall TTL
    * still ends the workspace. A workspace whose work has stopped idles out from its last refresh.
    */
@@ -2800,7 +2800,8 @@ export class WorkspaceService {
     const now = Date.now();
     for (const record of records) {
       if (record.status !== 'ACTIVE' || record.hardExpiresAt <= now) continue;
-      const live = this.agentManager?.hasActiveAgents(record.ownerId, record.id) === true || this.operations.hasLiveWork(record.id);
+      const idleWindowMs = (record.idleTtlSeconds ?? this.config.idleTtlSeconds) * 1_000;
+      const live = this.agentManager?.hasActiveAgents(record.ownerId, record.id) === true || this.operations.hasLiveWork(record.id, idleWindowMs, now);
       if (!live) continue;
       try {
         this.touch(record);

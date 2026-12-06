@@ -102,7 +102,7 @@ function seedActive({ store, ownerId, jobsRoot }: Fixture, suffix: string, expir
 type Internals = {
   reapExpired: () => Promise<void>;
   agentManager: { hasActiveAgents(ownerId: string, workspaceId: string): boolean } | undefined;
-  operations: { hasLiveWork(workspaceId: string): boolean };
+  operations: { hasLiveWork(workspaceId: string, idleWindowMs: number, now?: number): boolean };
 };
 
 function internals(service: WorkspaceService): Internals {
@@ -116,7 +116,41 @@ function withLiveWork(service: WorkspaceService, live: { agents?: ReadonlySet<st
 
 const reap = (service: WorkspaceService) => internals(service).reapExpired.call(service);
 
+type ShellHandle = { id: string; lastActivityAt?: number | undefined };
+type Shells = {
+  openShell(workspaceId: string, container: string, cwd: string, key: string, maxBytes: number): ShellHandle;
+  shellIo(workspaceId: string, shellId: string, input?: string): ShellHandle;
+};
+
 describe('workspace lease heartbeat', () => {
+  it('lets an open but idle shell idle out instead of pinning the workspace until the wall TTL', async () => {
+    const context = fixture();
+    const record = seedActive(context, 'p', -1_000, 3_600_000);
+    const shells = internals(context.service).operations as unknown as Shells;
+    const shell = shells.openShell(record.id, 'chm-exec', '.', 'idle-shell-key', 65_536);
+    // Opened and then abandoned: nothing has written to it or read from it for longer than the idle TTL.
+    shell.lastActivityAt = Date.now() - IDLE_MS - 1_000;
+    await reap(context.service);
+    expect(context.store.byId(record.id)!.status).toBe('EXPIRED_RECOVERABLE');
+  });
+
+  it('keeps a workspace alive while its shell is in use', async () => {
+    const context = fixture();
+    const record = seedActive(context, 'q', -1_000, 3_600_000);
+    const shells = internals(context.service).operations as unknown as Shells;
+    const shell = shells.openShell(record.id, 'chm-exec', '.', 'busy-shell-key', 65_536);
+    shell.lastActivityAt = Date.now() - IDLE_MS - 1_000;
+    // An io call marks the shell active again, as a client driving it does.
+    shells.shellIo(record.id, shell.id, 'make test\n');
+    expect(shell.lastActivityAt).toBeGreaterThan(Date.now() - 1_000);
+    const before = Date.now();
+    await reap(context.service);
+    const after = context.store.byId(record.id)!;
+    expect(after.status).toBe('ACTIVE');
+    expect(after.expiresAt).toBeGreaterThanOrEqual(before + IDLE_MS);
+    expect(after.expiresAt).toBeLessThanOrEqual(record.hardExpiresAt);
+  });
+
   it('keeps a workspace with a running agent alive past its idle TTL', async () => {
     const context = fixture();
     // The idle lease has just run out, as it would between two reaper passes during a long agent run.
