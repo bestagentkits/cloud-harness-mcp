@@ -87,6 +87,11 @@ test('a prepared mutation stays blocked until the owner confirms the exact reque
 
   const dialog = page.getByRole('alertdialog', { name: 'Create this project?' });
   await expect(dialog).toBeVisible();
+  // A readable card first; the exact request one click away.
+  await expect(dialog.getByTestId('prepared-request-card')).toContainText('Creates or starts something');
+  await expect(dialog.getByLabel('What this request sets')).toContainText('Assistant Alpha');
+  await expect(dialog.getByTestId('prepared-request')).toBeHidden();
+  await dialog.getByText('Inspect raw payload').click();
   await expect(dialog.getByTestId('prepared-request')).toContainText('POST /dashboard/api/v1/projects');
   await expect(dialog.getByLabel('Request body')).toContainText('"name": "Assistant Alpha"');
   await expectNoSeriousA11yViolations(page);
@@ -146,6 +151,58 @@ test('dismissing the confirmation denies the request and sends nothing', async (
   await expect(dialog).toBeHidden();
   await expect.poll(async () => (await gatewayMessages(page)).some((message) => message.includes('"status":"denied"'))).toBe(true);
   expect(recorded.filter((entry) => entry.method !== 'GET')).toEqual([]);
+  expect(problems).toEqual([]);
+});
+
+test('the docked pane keeps the chat beside the page, confirms through the card and stores nothing sensitive', async ({ page }) => {
+  const problems = watchConsole(page);
+  const recorded = await stubBff(page, {
+    reads: { '/projects': answer(200, projects) },
+    writes: { 'POST /projects': answer(200, { data: { id: NEW_PROJECT_ID, name: 'Assistant Alpha', generation: 1, token: SENTINEL } }) }
+  });
+  await page.addInitScript(() => localStorage.setItem('ch-dashboard-preferences', JSON.stringify({ assistantLayout: 'docked' })));
+  await page.goto('/dashboard/');
+  await expectPage(page, 'overview');
+
+  const trigger = page.getByTestId('assistant-trigger');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await trigger.click();
+  const pane = page.getByRole('complementary', { name: 'Assistant' });
+  await expect(pane).toBeVisible();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  await expect(pane.locator('dewee-chat')).toHaveAttribute('data-mode', 'inline');
+
+  // An agent-driven navigation keeps the pane and the conversation.
+  await ask(page, 'Please open projects');
+  await expectPage(page, 'projects');
+  await expect(pane.locator('dewee-chat').getByText('Done. Anything else?')).toBeVisible();
+  await ask(page, 'create project please');
+  const dialog = page.getByRole('alertdialog', { name: 'Create this project?' });
+  await expect(dialog.getByTestId('prepared-request-card')).toBeVisible();
+  await expectNoSeriousA11yViolations(page);
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toBeHidden();
+  expect(recorded.filter((entry) => entry.method !== 'GET')).toEqual([]);
+
+  // The step timeline names the actions and their outcomes, nothing they carried.
+  const steps = pane.getByRole('region', { name: 'Assistant steps' });
+  await expect(steps).toContainText('navigate');
+  await expect(steps).toContainText('prepare_project_create');
+  await expect(steps).toContainText('Declined');
+  await expect(steps).not.toContainText('Assistant Alpha');
+
+  // The layout preference is stored; the widget session token, page data and secrets are not.
+  const storage = await page.evaluate(() => Object.fromEntries(Object.keys(localStorage).map((key) => [key, localStorage.getItem(key) ?? ''])));
+  expect(storage[WIDGET_SESSION_KEY]).toBeUndefined();
+  expect(JSON.stringify(storage)).not.toContain(SENTINEL);
+  expect(JSON.stringify(storage)).not.toContain(PROJECT_ID);
+  expect(JSON.parse(storage['ch-dashboard-preferences'] ?? '{}')).toMatchObject({ assistantLayout: 'docked' });
+
+  // Undocking moves the same conversation into the floating popup.
+  await pane.getByRole('button', { name: 'Undock assistant' }).click();
+  await expect(pane).toBeHidden();
+  await expect(page.locator('dewee-chat')).toHaveAttribute('data-mode', 'floating');
+  await expect(page.locator('dewee-chat').getByText('Please open projects')).toBeVisible();
   expect(problems).toEqual([]);
 });
 
