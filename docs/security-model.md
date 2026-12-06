@@ -612,7 +612,12 @@ runner publishes":
   (`script-shell`, `shell`, `node-options`, `init-module`, `globalconfig`,
   `userconfig`, `prefix`, a workspace selection, `ignore-scripts` turned off
   and the others in `npmrcChangesExecution`), offers no `package.json` recipe,
-  and a pinned one stops running. `HEAD` is the workspace clone's commit, which
+  and a pinned one stops running. The check fails closed on any key it cannot
+  resolve to one setting: keys are unquoted as npm's ini parser does and
+  compared case-insensitively with `_` read as `-`, and a key with an
+  environment reference (npm substitutes `${VAR}` in keys, from the
+  environment the recipe runs with), a key outside plain config-name
+  characters, or a `[section]` header also offers no recipe. `HEAD` is the workspace clone's commit, which
   repository code an agent ran may have made, so the dialog labels it that way
   instead of presenting it as the repository's own. The approval dialog shows
   the commit and what runs: the named
@@ -2576,15 +2581,20 @@ model are in [ADR 0012](adr/0012-two-phase-dependency-bootstrap.md).
 - **Phase one installs without credentials.** Before any model lease or agent
   container exists, the checkout's `package-lock.json` is admitted (registry
   tarballs with sha512 integrity only) and `npm ci --ignore-scripts` runs once
-  in a one-shot helper on the attested `dependency-access` path. The helper
-  mounts only the checkout and gets no secret, token, env file, Docker socket,
-  user tools or cache. npm installs from a staged copy holding only
-  `package.json` and `package-lock.json`, with empty user and global npm
-  configs, so the checkout's `.npmrc` cannot redirect it; a checkout with an
+  in a one-shot helper on the attested `dependency-access` path. The egress
+  path is attested first, before the lockfile is read, so an unattested
+  workspace always fails with `DEPENDENCY_EGRESS_UNAVAILABLE`. A no-network
+  helper copies `package.json` and `package-lock.json` (no links, regular
+  files only) into a staging directory beside the checkout that no workspace
+  executor or agent sandbox mounts; the runner admits the staged lockfile
+  there, and the install helper runs `npm ci` on exactly those bytes, checked
+  against their SHA-256 before and after. The install helper mounts only the
+  checkout and that stage and gets no secret, token, env file, Docker socket,
+  user tools or cache. It uses empty user and global npm configs, so the
+  checkout's `.npmrc` cannot redirect npm; a checkout with an
   `npm-shrinkwrap.json` is refused, since npm would prefer it over the
-  admitted lockfile. An unattested path fails the agent with
-  `DEPENDENCY_EGRESS_UNAVAILABLE`, and a refused lockfile or failed install
-  fails it too. Only a checkout with no lockfile, or a multi-repository
+  admitted lockfile. A refused lockfile or failed install fails the agent
+  too. Only a checkout with no lockfile, or a multi-repository
   workspace, is skipped, and only in `auto` mode. While another agent of the
   workspace runs, a spawn reuses the install in place instead of rewriting
   `node_modules` under that agent, and concurrent spawns share one install.

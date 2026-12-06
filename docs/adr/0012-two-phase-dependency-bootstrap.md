@@ -23,13 +23,19 @@ access in either one:
    socket, user tools or download cache. This is the lockfile installer that
    coding automations already use
    ([`install-executor.ts`](../../apps/runner/src/agent-governance/install-executor.ts)).
-   npm runs on a staged copy that holds only `package.json` and
-   `package-lock.json`, with empty user and global npm configs, so the
-   checkout's `.npmrc` and other files are not read. A checkout with an
-   `npm-shrinkwrap.json` is refused, because npm would prefer it over the
-   admitted lockfile. The helper copies the lockfile from the shared mount
-   again, so the runner passes it the SHA-256 of the bytes it admitted, and
-   the install stops when the staged copy differs before or after `npm ci`.
+   The egress path is attested before anything else, so an unattested
+   workspace fails with `DEPENDENCY_EGRESS_UNAVAILABLE` before the lockfile
+   is read. A no-network helper, running as the executor user, copies
+   `package.json` and `package-lock.json` into a staging directory beside the
+   checkout; no workspace executor or agent sandbox mounts it, so the bytes
+   npm reads cannot be swapped after their admission, and the runner never
+   needs to read owner-only files the workspace tools wrote. The runner
+   admits the staged lockfile, and npm runs in the stage with empty user and
+   global npm configs, so the checkout's `.npmrc` and other files are not
+   read; the install helper still checks the staged lockfile against the
+   SHA-256 of the admitted bytes before and after `npm ci`. A checkout with
+   an `npm-shrinkwrap.json` is refused, because npm would prefer it over the
+   admitted lockfile.
 2. **Run (phase two).** The runner hands the checkout to a network-disabled
    tool sandbox, `cloud-harness-ag-<workspace>`, and every tool call of every
    agent on that workspace runs there instead of in the networked executor
