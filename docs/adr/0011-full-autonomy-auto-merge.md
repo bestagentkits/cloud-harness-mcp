@@ -15,8 +15,9 @@ the caller's explicit `ship` argument, may merge the pull request that the
 runner opened for it. It merges only when every one of these holds, and stops
 without merging otherwise:
 
-1. The run's Project carries an explicit `autoMerge: {method}` opt-in in its
-   execution policy. Only a Project can opt in. The global policy has no such
+1. The run's Project carries an explicit
+   `autoMerge: {method, requireApprovingReview}` opt-in in its execution
+   policy. Only a Project can opt in. The global policy has no such
    field, adding the opt-in is a weakening that needs the owner's confirmation
    and creates a normal revision, and the gate denies every `merge` action
    without it (`AUTO_MERGE_NOT_ENABLED`).
@@ -31,13 +32,24 @@ without merging otherwise:
 4. Every required check is green on the exact head commit the runner verified
    and pushed. Green means a completed check run whose conclusion is `success`
    or a commit status whose state is `success`. A neutral, skipped, cancelled,
-   failed or stale result refuses; a check that is still running waits.
+   failed or stale result refuses; a check that is still running waits. When
+   the protection binds a required check to a GitHub App (classic `app_id`,
+   ruleset `integration_id`), only check runs from that App count. Another
+   App's check run or a commit status under that name refuses
+   (`MERGE_CHECK_SOURCE_MISMATCH`). GitHub does not report which App posted a
+   commit status, so a status cannot satisfy an App-bound check.
 5. No review requests changes, either as the pull request's review decision or
    as any reviewer's latest review.
-6. The pull request is open, not a draft, still on the run's `agent/` branch and
+6. Unless the Project turned `requireApprovingReview` off (it defaults to on),
+   someone other than the identity that opened and merges the pull request has
+   approved its exact head commit, and that reviewer's latest verdict is still
+   an approval. A bot's approval does not count. The run waits for the review up
+   to its bound, then stops with `MERGE_REVIEW_REQUIRED`. Turning the setting
+   off is a weakening that needs the owner's confirmation, like the opt-in.
+7. The pull request is open, not a draft, still on the run's `agent/` branch and
    base branch, and its head is still the verified commit. It has no conflict
    and is not behind its base.
-7. The merge call pins that commit (`matchHeadCommit`), so GitHub refuses it if
+8. The merge call pins that commit (`matchHeadCommit`), so GitHub refuses it if
    the head moved between the read and the merge.
 
 Anything the runner cannot read or does not recognise is an unknown state, and
@@ -45,6 +57,9 @@ an unknown state never merges (`MERGE_STATE_UNKNOWN`). A run that waits (a
 required check still running, GitHub still computing mergeability) looks again
 on a fixed interval and stops once its bound is reached. A refused merge ends
 the run `FAILED` with its reason and leaves the pull request open for a human.
+When the base branch merges through a merge queue, GitHub queues the pull
+request instead of merging it: the run completes with the outcome code
+`MERGE_QUEUED` and no merge commit, because the queue may still drop it.
 
 The merge is the last runner-owned step of the run, after verify, commit,
 create-only push and pull request. It has its own coding action receipt and
@@ -70,8 +85,15 @@ releases, deployments, and other contributors' work. The relevant actors are:
   code inside the executor and reads untrusted input (issues, files, web pages).
   Treat it as potentially hostile. It has no repository credentials, cannot
   call the merge, and cannot change its own preset, Project or policy revision.
-  Its output decides nothing about the merge: the runner merges only the commit
-  it verified and pushed, and only after checks that the agent does not run.
+  The runner merges only the commit it verified and pushed, and the agent does
+  not run the checks. It does write the code they run, though. The pushed commit
+  is the agent's work, so it can change a test, a build script or anything
+  else a required check executes so that the check passes. The protected paths
+  stop it from editing CI definitions, but not the code and scripts those
+  definitions call. Green checks therefore do not prove the change is safe.
+  This is why the merge waits for an approving review from another identity by
+  default. An owner who turns `requireApprovingReview` off accepts that the
+  agent's own code decides the checks, and confirms that as a weakening.
 - **The MCP caller.** A caller can ask for `full-autonomy` and pass `ship`, but
   only at or below the bound preset. It cannot create the Project opt-in, which
   is a Dashboard/BFF owner action with a weakening confirmation.
@@ -81,6 +103,15 @@ releases, deployments, and other contributors' work. The relevant actors are:
   repository whose required checks prove nothing gives the merge no protection
   beyond what the owner configured; this is why an unprotected base, or one
   that requires no checks, refuses instead of trivially passing.
+- **Spoofed checks.** Anyone with `statuses:write` or `checks:write` can report a
+  green result under a required check's name. GitHub enforces a required
+  check's source at merge time, but it does not enforce it for an actor that
+  may bypass the protection. The runner therefore matches the source itself
+  when the protection names one. A required check that may come from any source
+  is only as strong as GitHub's own rule, so bind each required check to its
+  App. The GitHub App the harness merges with must not be a bypass actor of the
+  branch protection or rulesets. If it were, GitHub would skip every protection
+  for its merge, and the runner's own reading would be the only gate left.
 - **Races.** Someone may push to the agent branch, dismiss a review or re-run a
   check between the read and the merge. `matchHeadCommit` makes a moved head a
   GitHub refusal; a requested-changes review or a failed check that appears
@@ -94,8 +125,8 @@ releases, deployments, and other contributors' work. The relevant actors are:
 
 Out of scope: a compromised GitHub App or GitHub itself, an owner who
 deliberately configures meaningless required checks, and merge queues'
-own re-checks (a merge queue entry is recorded as the run's outcome and the
-queue decides the final merge).
+own re-checks. A merge queue entry is recorded as `MERGE_QUEUED`, and the queue
+decides the final merge.
 
 ## Alternatives considered
 
@@ -118,7 +149,10 @@ queue decides the final merge).
   owner both binds `full-autonomy` and opts a Project in.
 - The GitHub App needs contents and pull request write access to merge, and
   read access to the branch's protection and rules.
-- `agent_status.governedRun` reports the `MERGE` phase and the merge commit.
+- `agent_status.governedRun` reports the `MERGE` phase, the merge commit, and
+  `MERGE_QUEUED` for a queued pull request.
+- With the default review requirement, a full-autonomy run merges only after a
+  human approves. It saves the clicks of merging, not the review.
 - The runner reads branch protection through a runner-internal helper action
   that is not exposed as an MCP tool.
 

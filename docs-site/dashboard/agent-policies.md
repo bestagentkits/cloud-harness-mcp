@@ -80,9 +80,22 @@ policy**, and binding, raising or removing a preset is a weakening you confirm
 there.
 
 A bound preset is a ceiling, not a grant. Whatever the rules say, the runner
-denies a class the preset does not admit, a non-read-only command under
-**Research**, and any change to a CI definition (such as `.github/`) or a
-secret file (such as `.env` or a private key). A project preset can only be
+denies:
+
+- a class the preset does not admit;
+- a non-read-only command under **Research**, including a data-only program
+  told to write a file, such as `sort -o`;
+- a change to a dependency manifest of any ecosystem (such as
+  `requirements.txt`, `go.mod` or `Cargo.toml`), which counts as **Install
+  packages**;
+- any change to a CI definition (such as `.github/`) or a secret file (such as
+  `.env`, a private key, `kubeconfig` or Terraform state).
+
+The protected-path rule applies under every preset, **Full autonomy**
+included, even where your path scope would allow the file. That is deliberate:
+an agent running under a preset cannot change the checks that judge its work,
+or touch credentials. Make such changes yourself, or in a run without a
+preset. A project preset can only be
 at or below the global one. It is also the widest preset an interactive
 `agent_spawn` may ask for; a caller can ask for a narrower one, never a wider
 one. The **Effective policy** view shows the preset that applies.
@@ -99,11 +112,30 @@ Under **Full autonomy** the run can also merge its own pull request, but only
 in a project whose policy turns on **Auto-merge** (choose a merge method on the
 project's policy; the global policy has no such setting). Turning it on is a
 weakening you confirm like any other. Even then the runner merges only when
-the base branch is protected and requires at least one status check, every
-required check passed on the exact commit it pushed, no review requests
-changes, and the pull request has no conflict. If anything is missing or
-cannot be read, the run stops with a `MERGE_` code and the pull request stays
-open for you. The **Effective policy** view shows whether auto-merge is on.
+all of these hold:
+
+- the base branch is protected and requires at least one status check;
+- every required check passed on the exact commit it pushed;
+- no review requests changes;
+- the pull request has no conflict.
+
+A required check that your branch protection binds to a GitHub App counts only
+when that App reports it. Do not make the harness's GitHub App a bypass actor
+of the branch protection or rulesets.
+
+**Require an approving review** is on by default. The run then also waits for
+someone other than the harness to approve the exact commit it pushed. Without
+an approval it stops after about an hour with `MERGE_REVIEW_REQUIRED`.
+
+Turning it off lets the agent merge code no human has read. The required checks
+run code the agent wrote, so it can change a test or a build script to make
+them pass. Turning it off is a weakening you confirm.
+
+If anything is missing or cannot be read, the run stops with a `MERGE_` code
+and the pull request stays open for you. When the base branch uses a merge
+queue, the run ends with `MERGE_QUEUED` and the queue decides the merge. The
+**Effective policy** view shows whether auto-merge is on and whether it needs
+a review.
 
 ## Execution-risk advisor
 

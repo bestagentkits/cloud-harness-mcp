@@ -1906,9 +1906,17 @@ Project execution policy. It never grants anything by itself:
   step 2b) intersects the policy's bound preset with the preset a run was
   admitted under and denies, before any rule is read, an action class the
   preset does not admit (`PRESET_CLASS_EXCLUDED`), a `research` command whose
-  programs are not all data-only (`PRESET_COMMAND_EXCLUDED`), and any change
-  to a CI definition or a secret file such as `.env`, a private key or a
-  credential directory (`PRESET_PROTECTED_PATH`). The classes each preset
+  programs are not all data-only, or that tells a data-only program to write a
+  file (`sort -o`, `uniq IN OUT`; `PRESET_COMMAND_EXCLUDED`), a change to a
+  dependency manifest of any ecosystem, which counts as `package_install`
+  (`PRESET_CLASS_EXCLUDED`), and any change to a CI definition or a secret file
+  such as `.env`, a private key, `kubeconfig`, Terraform state or a credential
+  directory (`PRESET_PROTECTED_PATH`). The protected-path deny applies under
+  every preset, `full-autonomy` included, even where the policy's path scope
+  admits the file. This is deliberately stricter than the rules: a preset run
+  must not rewrite the checks that judge its own work or touch credentials, and
+  the deny also covers a file that `exec_run` wrote, because the commit and push
+  path checks see it. The classes each preset
   admits are `CAPABILITY_PRESET_CLASSES` in
   [`agent-policy-api.ts`](../packages/contracts/src/agent-policy-api.ts). The
   preset bounds every action under the policy, automations included; the
@@ -1947,11 +1955,25 @@ Project execution policy. It never grants anything by itself:
   step ([`interactive-merge.ts`](../apps/runner/src/interactive-merge.ts))
   reads the pull request, its reviews, the base branch's protection (through a
   runner-internal helper action, not an MCP tool) and the head commit's checks
-  from GitHub, and merges pinned to the verified commit only when the base is
-  protected and requires checks, every required check is green on that exact
-  commit and no review requests changes. Anything unreadable or unrecognised
-  is `MERGE_STATE_UNKNOWN` and never merges; a refusal leaves the pull request
-  open. The threat model is in
+  from GitHub. It merges, pinned to the verified commit, only when all of
+  these hold:
+  - The base is protected and requires checks.
+  - Every required check is green on that exact commit. A check the protection
+    binds to a GitHub App counts only that App's check runs; anything else
+    under its name is `MERGE_CHECK_SOURCE_MISMATCH`.
+  - No review requests changes.
+  - Unless the Project turned `requireApprovingReview` off, someone other than
+    the identity that opened the pull request (not a bot) approved that commit.
+    Otherwise the run ends with `MERGE_REVIEW_REQUIRED` after the wait bound.
+
+  The review default exists because the required checks run code the agent
+  wrote: without a human review, an agent can change a test or build script so
+  that its own checks pass. Turning the review off is a confirmed weakening.
+  The harness's GitHub App must not be a bypass actor of the branch protection,
+  or GitHub skips its own enforcement for the merge. Anything unreadable or
+  unrecognised is `MERGE_STATE_UNKNOWN` and never merges, and a refusal leaves
+  the pull request open. A merge-queue entry completes with `MERGE_QUEUED` and
+  no merge commit. The threat model is in
   [ADR 0011](adr/0011-full-autonomy-auto-merge.md).
 
 ## Agent execution policies
