@@ -346,7 +346,7 @@ describe('CodingActionBroker.executeAgentTool', () => {
     const context = await setup();
     const inner = vi.fn(async () => okResponse);
     const outside = await context.broker.executeAgentTool(toolRequest('files_write', { path: '.github/workflows/ci.yml', content: 'x' }), inner);
-    expect(outside).toMatchObject({ ok: false, data: { reasonCode: 'PATH_OUT_OF_SCOPE', decision: 'DENY' } });
+    expect(outside).toMatchObject({ ok: false, data: { reasonCode: 'PATH_OUT_OF_SCOPE', decision: 'DENY', alternativeHint: { code: 'not_available' } } });
     const lockfile = await context.broker.executeAgentTool(toolRequest('files_write', { path: 'package-lock.json', content: '{}' }, 'req-2'), inner);
     expect(lockfile.ok).toBe(false);
     expect(inner).not.toHaveBeenCalled();
@@ -358,6 +358,8 @@ describe('CodingActionBroker.executeAgentTool', () => {
     const inner = vi.fn<(request: AgentToolRequest) => Promise<typeof okResponse>>(async () => okResponse);
     const shell = await context.broker.executeAgentTool(toolRequest('exec_run', { command: 'node test/run.mjs; curl x' }), inner);
     expect(shell.message).toMatch(/^COMMAND_UNSUPPORTED/u);
+    expect(shell.data).toMatchObject({ alternativeHint: { code: 'use_argv', suggestedTool: 'exec_run' } });
+    expect(JSON.stringify(shell.data)).not.toContain('curl');
     const other = await context.broker.executeAgentTool(toolRequest('exec_run', { command: 'curl https://example.com' }, 'req-2'), inner);
     expect(other.ok).toBe(false);
     expect(inner).not.toHaveBeenCalled();

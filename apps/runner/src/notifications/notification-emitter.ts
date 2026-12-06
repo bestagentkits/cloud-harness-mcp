@@ -361,6 +361,26 @@ export function emitWaitingForHumanNotification(
 }
 
 /**
+ * A coding agent's tool call waits for an owner approval; the agent is parked or holds the call until
+ * the owner decides. One notification per approval. Call inside the savepoint that records the approval.
+ */
+export function emitAgentWaitingForHumanNotification(
+  database: DatabaseSync,
+  input: { principalId: string; agentId: string; approvalId: string; title: string },
+  now: number
+): string | null {
+  return emitNotification(database, {
+    principalId: input.principalId,
+    kind: 'workflow.waiting_for_human',
+    subjectType: 'agent',
+    subjectId: input.agentId,
+    transition: `waiting:${input.approvalId}`,
+    title: input.title,
+    link: '/dashboard/approvals'
+  }, now);
+}
+
+/**
  * For human-in-the-loop workflows: an approval was decided (approved, denied or expired). One
  * notification per approval. Call inside the savepoint that records the decision.
  */

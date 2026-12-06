@@ -49,6 +49,25 @@ export const CodingActionIdSchema = z.string().regex(/^act_[a-f0-9]{32}$/u);
 export const AgentApprovalIdSchema = z.string().regex(/^apv_[a-f0-9]{32}$/u);
 
 /**
+ * What an agent can do instead after the broker refuses a tool call. The code is chosen by the server from
+ * the refusal's reason code and the operation; the summary is fixed server text, never caller input.
+ * `wait_for_approval` names the approval the owner decides on the Dashboard; the agent stops and is continued
+ * after an approve, or is told to retry once the owner decided.
+ */
+export const ALTERNATIVE_HINT_CODES = [
+  'use_argv', 'use_recipe', 'use_package_plan', 'request_privilege', 'wait_for_approval', 'not_available'
+] as const;
+export const AlternativeHintCodeSchema = z.enum(ALTERNATIVE_HINT_CODES);
+export const AlternativeHintSchema = z.object({
+  code: AlternativeHintCodeSchema,
+  summary: z.string().min(1).max(300),
+  approvalId: z.string().regex(/^(apv|pvg)_[a-f0-9]{32}$|^pkp_[A-Za-z0-9_-]{20,80}$/u).optional(),
+  dashboardUrl: z.enum(['/dashboard/approvals']).optional(),
+  suggestedTool: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u).optional()
+}).strict();
+export type AlternativeHint = z.infer<typeof AlternativeHintSchema>;
+
+/**
  * INTENT: recorded, not yet attempted. DISPATCHED: handed to the executor. APPLIED / REJECTED: the
  * outcome is known. UNKNOWN: the executor did not answer and nothing proves the effect either way.
  * BLOCKED: an UNKNOWN effect that reconciliation could not resolve; the workflow stops.

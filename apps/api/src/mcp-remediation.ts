@@ -1,4 +1,6 @@
 import {
+  AgentIdSchema,
+  ApprovalItemIdSchema,
   OperationIdSchema,
   ToolRemediationSchema,
   WorkspaceIdSchema,
@@ -153,6 +155,26 @@ function conflictRemediation(tool: string | undefined, workspaceArgument: Record
 }
 
 function timeoutRemediation(tool: string | undefined, input: Record<string, unknown> | undefined, data: unknown): ToolRemediation | undefined {
+  if (tool === 'operation_wait') {
+    const approval = ApprovalItemIdSchema.safeParse(input?.approvalId);
+    if (approval.success) {
+      const waitable = ToolRemediationSchema.shape.waitApprovalId.safeParse(approval.data);
+      return {
+        kind: 'wait_for_approval',
+        summary: 'The approval is still waiting for an owner decision. Wait for it again instead of retrying the action.',
+        ...(waitable.success && waitable.data ? { waitApprovalId: waitable.data } : {}),
+        suggestedCall: { tool: 'operation_wait', arguments: { approvalId: approval.data } }
+      };
+    }
+    const agent = AgentIdSchema.safeParse(input?.agentId);
+    if (agent.success) {
+      return {
+        kind: 'wait_for_operation',
+        summary: 'The agent is still working. Wait for it again instead of starting another agent.',
+        suggestedCall: { tool: 'operation_wait', arguments: { agentId: agent.data } }
+      };
+    }
+  }
   const fromInput = tool === 'operation_wait' || tool === 'operation_status' ? input?.operationId : undefined;
   const fromData = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).operationId : undefined;
   const operation = OperationIdSchema.safeParse(fromInput ?? fromData);

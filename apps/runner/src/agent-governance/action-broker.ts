@@ -33,9 +33,14 @@ import {
   type RunnerResponse,
   type TaskRecipeCandidate
 } from '@cloud-harness/contracts';
+import { hintFor, type AlternativeHintInput } from './alternative-hint.js';
 import type { AgentActionTraceSink } from '../agent-trace-recorder.js';
 import { traceInputDigest } from '../agent-trace-recorder.js';
+import { effectPayloadHash } from '../agent-effect-reconciler.js';
 import { CodingActionStore, type CodingActionRecord } from './action-store.js';
+import type { AgentApprovalLift, AgentApprovalRequest } from './approval-service.js';
+import { agentActionDigest } from './approval-store.js';
+import { editDiffSummary } from './edit-diff-summary.js';
 import type { AgentPolicyService } from './policy-service.js';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type ActionBroker } from './ports.js';
 import { PACKAGE_MANIFESTS } from './sensitive-paths.js';
@@ -201,6 +206,17 @@ export type CodingActionBrokerOptions = {
   now?: () => number;
 };
 
+/**
+ * Owner approvals of agents' held tool calls. Without it (or while it is off) an agent call the gate
+ * holds for approval is refused, as before; with it the refusal names a PENDING approval and the
+ * identical call runs once after an approve.
+ */
+export type AgentApprovalPort = {
+  enabled(): boolean;
+  lift(principalId: string, agentRootId: string, stepKey: string, actionDigest: string): AgentApprovalLift;
+  request(input: AgentApprovalRequest): { approvalId: string } | null;
+};
+
 export type CodingRecipes = {
   pins: Pick<TaskRecipeStore, 'pin'>;
   /** Detects the recipe candidates of the workspace's checkout now, from its manifests. */
@@ -213,6 +229,8 @@ export type AgentToolRequest = {
   workspaceGeneration: number;
   agentId: string;
   agentGeneration: number;
+  /** The agent's lineage root; an approval granted to the lineage covers its continuation's identical call. */
+  rootAgentId?: string | undefined;
   requestId: string;
   operation: AgentProxyOperation;
   toolInput: Record<string, unknown>;
@@ -237,6 +255,11 @@ export type BrokeredStep = {
    * It lifts a REQUIRE_APPROVAL decision to a dispatchable one; it never lifts a DENY.
    */
   approvedFor?: ((inputFingerprint: string) => string | null) | undefined;
+  /**
+   * For an agent tool call only: the owner approval of exactly this call, looked up after the gate re-ran
+   * live. It lifts a REQUIRE_APPROVAL decision (consuming the approval); a stale one refuses the call.
+   */
+  agentApproval?: ((inputFingerprint: string) => AgentApprovalLift) | undefined;
 };
 
 export type BrokeredAdmission = {
@@ -249,6 +272,8 @@ export type BrokeredAdmission = {
   allowed: boolean;
   /** Why a replay was refused outside the gate (its input differs from the recorded one); null otherwise. */
   refusal: string | null;
+  /** The owner approval this call was granted for no longer matches its payload. */
+  staleApprovalId?: string | undefined;
 };
 
 function refusal(code: string, message: string, data?: Record<string, unknown>): RunnerResponse {
@@ -259,6 +284,11 @@ function refusal(code: string, message: string, data?: Record<string, unknown>):
     error: { code: 'FORBIDDEN', message: `${code}: ${message}`.slice(0, 2_000), retryable: false },
     truncated: false
   };
+}
+
+/** A refusal of an agent tool call, carrying the allowed alternative computed from the decision. */
+function agentRefusal(code: string, message: string, data: Record<string, unknown> | undefined, hint: Omit<AlternativeHintInput, 'refusalCode'>): RunnerResponse {
+  return refusal(code, message, { ...(data ?? {}), alternativeHint: hintFor({ refusalCode: code, ...hint }) });
 }
 
 export { plainArgv };
@@ -315,6 +345,7 @@ export class CodingActionBroker implements ActionBroker {
   private readonly traces: AgentActionTraceSink | undefined;
   private readonly recipes: CodingRecipes | undefined;
   private readonly now: () => number;
+  private agentApprovals: AgentApprovalPort | undefined;
 
   constructor(options: CodingActionBrokerOptions) {
     this.database = options.database;
@@ -331,6 +362,11 @@ export class CodingActionBroker implements ActionBroker {
 
   get isEnabled(): boolean {
     return this.enabled();
+  }
+
+  /** Wires owner approvals of agents' held tool calls; the approval service is built after the broker. */
+  useAgentApprovals(port: AgentApprovalPort): void {
+    this.agentApprovals = port;
   }
 
   /** Whether remediation runs may be admitted and may push: coding and AGENT_REMEDIATION_ENABLED both on. */
@@ -625,6 +661,65 @@ export class CodingActionBroker implements ActionBroker {
   }
 
   /**
+   * Holds the interactive run of a preset agent that parks on an owner approval: RUNNING to
+   * WAITING_FOR_HUMAN, recording the approval and when the wait started, so the run neither fails when its
+   * agent stops nor counts the wait against its time budget. False when the run is not running.
+   */
+  holdInteractiveRun(principalId: string, workspaceId: string, agentId: string, generation: number, approvalId: string): boolean {
+    const now = this.now();
+    const result = this.database.prepare(`UPDATE interactive_coding_runs SET state = 'WAITING_FOR_HUMAN', approval_id = ?,
+      approval_generation = approval_generation + 1, waiting_since = ?, updated_at = ?
+      WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ? AND state = 'RUNNING' AND coding_phase = 'AGENT'`)
+      .run(approvalId, now, now, principalId, workspaceId, agentId, generation);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Hands a waiting interactive run to the continuation of its parked agent: the run is rebound to the
+   * continuation (so its brokered tools stay governed by the same admission and pinned policy) and runs
+   * again, with the wait added to its paused time. Runs inside the continuation's spawn transaction.
+   */
+  resumeInteractiveRun(principalId: string, workspaceId: string, agentId: string, generation: number, successorId: string, successorGeneration: number): boolean {
+    const now = this.now();
+    const result = this.database.prepare(`UPDATE interactive_coding_runs SET state = 'RUNNING', agent_id = ?, agent_generation = ?,
+      paused_ms = paused_ms + MAX(0, ? - COALESCE(waiting_since, ?)), waiting_since = NULL, next_attempt_at = ?, updated_at = ?
+      WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ? AND state = 'WAITING_FOR_HUMAN'`)
+      .run(successorId, successorGeneration, now, now, now, now, principalId, workspaceId, agentId, generation);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Moves the pin of the interactive run an approved Approve & Remember came from to the project revision
+   * that remember wrote, so the rule the owner confirmed does not stop the run as a policy change would.
+   * It moves only a live or waiting run of that agent generation in that project whose pin is exactly the
+   * heads the remember was computed under; any other edit since admission still stops the run.
+   */
+  repinRemembered(
+    principalId: string,
+    target: { workspaceId: string; agentId: string; generation: number; projectId: string },
+    written: { globalRevisionId: string | null; previousProjectRevisionId: string | null; projectRevisionId: string }
+  ): boolean {
+    const row = this.database.prepare(`SELECT id, policy_revision_json FROM interactive_coding_runs
+      WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ? AND project_id = ? AND state IN ('RUNNING', 'WAITING_FOR_HUMAN')`)
+      .get(principalId, target.workspaceId, target.agentId, target.generation, target.projectId) as { id: string; policy_revision_json: string } | undefined;
+    if (!row) return false;
+    const pinned = JSON.parse(row.policy_revision_json) as { globalRevisionId?: string | null; projectRevisionId?: string | null };
+    if ((pinned.globalRevisionId ?? null) !== written.globalRevisionId || (pinned.projectRevisionId ?? null) !== written.previousProjectRevisionId) return false;
+    const next = JSON.stringify({ globalRevisionId: written.globalRevisionId, projectRevisionId: written.projectRevisionId });
+    const result = this.database.prepare('UPDATE interactive_coding_runs SET policy_revision_json = ?, updated_at = ? WHERE id = ? AND policy_revision_json = ?')
+      .run(next, this.now(), row.id, row.policy_revision_json);
+    return Number(result.changes) === 1;
+  }
+
+  /** Fails the waiting interactive run of a parked agent whose approval was denied, expired or went stale. */
+  failInteractiveRun(principalId: string, workspaceId: string, agentId: string, generation: number, code: string): boolean {
+    const result = this.database.prepare(`UPDATE interactive_coding_runs SET state = 'FAILED', error_code = ?, waiting_since = NULL, updated_at = ?
+      WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ? AND state = 'WAITING_FOR_HUMAN'`)
+      .run(code.slice(0, 100), this.now(), principalId, workspaceId, agentId, generation);
+    return Number(result.changes) === 1;
+  }
+
+  /**
    * Records a step the gate already refused with that decision, so the receipt names the gate's reason.
    * A step recorded earlier but not yet dispatched is moved to REJECTED.
    */
@@ -761,8 +856,14 @@ export class CodingActionBroker implements ActionBroker {
     const decision = await this.decide(step.binding, descriptor, step.usage ?? step.binding.usage, step.signal);
     // An owner approval lifts only REQUIRE_APPROVAL, only for a runner step, and only for the exact input
     // it was granted for; the receipt keeps the gate's decision and names the approval.
-    const approvalId = decision.decision === 'REQUIRE_APPROVAL' && step.origin === 'runner' && step.approvedFor
+    let approvalId = decision.decision === 'REQUIRE_APPROVAL' && step.origin === 'runner' && step.approvedFor
       ? step.approvedFor(decision.inputFingerprint) : null;
+    let staleApprovalId: string | undefined;
+    if (decision.decision === 'REQUIRE_APPROVAL' && step.origin === 'agent' && step.agentApproval) {
+      const lift = step.agentApproval(decision.inputFingerprint);
+      if (lift && 'approvalId' in lift) approvalId = lift.approvalId;
+      else if (lift) staleApprovalId = lift.staleApprovalId;
+    }
     const allowed = decision.decision === 'ALLOW' || approvalId !== null;
     const recorded = this.actions.record({
       ...base, decision, state: allowed ? 'INTENT' : 'REJECTED', ...(approvalId !== null ? { outcome: { approvalId } } : {})
@@ -775,7 +876,10 @@ export class CodingActionBroker implements ActionBroker {
     if (recorded.replayed && !allowed) {
       this.actions.transition(recorded.record.actionId, ['INTENT'], 'REJECTED', { errorCode: decision.reasonCode });
     }
-    return { record: this.actions.get(recorded.record.actionId) ?? recorded.record, replayed: recorded.replayed, decision, allowed, refusal: null };
+    return {
+      record: this.actions.get(recorded.record.actionId) ?? recorded.record, replayed: recorded.replayed, decision, allowed, refusal: null,
+      ...(staleApprovalId !== undefined ? { staleApprovalId } : {})
+    };
   }
 
   /**
@@ -824,17 +928,17 @@ export class CodingActionBroker implements ActionBroker {
     const binding = this.bindingForAgent(request.ownerId, request.workspaceId, request.agentId, request.agentGeneration)
       ?? this.bindingForWorkspace(request.ownerId, request.workspaceId);
     if (!binding) {
-      if (brokeredOnly) return refusal('ACTION_DENIED', `${request.operation} is available only to a coding workflow or preset agent`);
+      if (brokeredOnly) return agentRefusal('ACTION_DENIED', `${request.operation} is available only to a coding workflow or preset agent`, undefined, { reasonCode: null, step: null, actionClass: null });
       return await inner(request);
     }
     if (!EDIT_OPERATIONS.has(request.operation) && !brokeredOnly) return await inner(request);
     const mission = isMissionProxyOperation(request.operation);
     // A mission operation belongs to an agent admitted under a capability preset, never to an automation workflow.
     if (mission && binding.kind !== 'interactive') {
-      return refusal('ACTION_DENIED', `${request.operation} is available only to an agent admitted under a capability preset`);
+      return agentRefusal('ACTION_DENIED', `${request.operation} is available only to an agent admitted under a capability preset`, undefined, { reasonCode: null, step: null, actionClass: null });
     }
     if (!mission && !(CODING_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
-      return refusal('ACTION_DENIED', `${request.operation} is not part of the coding tool set`);
+      return agentRefusal('ACTION_DENIED', `${request.operation} is not part of the coding tool set`, undefined, { reasonCode: null, step: null, actionClass: null });
     }
     const agent = { agentId: request.agentId, generation: request.agentGeneration, requestId: request.requestId };
     const key = `agent:${request.agentId}:${request.agentGeneration}:${request.requestId}`;
@@ -860,7 +964,7 @@ export class CodingActionBroker implements ActionBroker {
           return { ok: false, message: 'invalid tool input', error: { code: 'INVALID_INPUT', message: plan.message, retryable: false }, truncated: false };
         }
         const record = this.refuse({ ...base, step, descriptor: plan.descriptor }, plan.code);
-        return refusal(plan.code, plan.message, { actionId: record.actionId });
+        return agentRefusal(plan.code, plan.message, { actionId: record.actionId }, { reasonCode: null, step, actionClass: plan.descriptor.actionClass });
       }
       descriptor = recipe ? { ...plan.descriptor, recipe } : plan.descriptor;
       const parsed = AgentActionDescriptorSchema.safeParse(descriptor);
@@ -885,30 +989,56 @@ export class CodingActionBroker implements ActionBroker {
     }
     if (this.workspaces.repositoryCount(request.workspaceId) > 1) {
       const record = this.refuse({ ...base, step, descriptor }, 'REPOSITORY_AMBIGUOUS');
-      return refusal('REPOSITORY_AMBIGUOUS', 'the coding workspace holds more than one repository', { actionId: record.actionId });
+      return agentRefusal('REPOSITORY_AMBIGUOUS', 'the coding workspace holds more than one repository', { actionId: record.actionId }, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     if (binding.kind === 'interactive' && (binding.workspaceId !== request.workspaceId || binding.agentGeneration !== request.agentGeneration)) {
-      return refusal('ACTION_DENIED', 'the tool request does not belong to the admitted agent');
+      return agentRefusal('ACTION_DENIED', 'the tool request does not belong to the admitted agent', undefined, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     const startedAt = this.now();
-    const admission = await this.begin({ ...base, step, descriptor, signal: request.signal });
+    // Approvals bind the lineage, the described action and the exact payload (the original tool input).
+    const approvals = this.agentApprovals?.enabled() === true && request.rootAgentId !== undefined ? this.agentApprovals : undefined;
+    const rootAgentId = request.rootAgentId ?? request.agentId;
+    const payloadHash = effectPayloadHash(request.operation, request.toolInput);
+    const agentApproval = approvals
+      ? (fingerprint: string) => approvals.lift(binding.principalId, rootAgentId, `agent:${fingerprint}`, agentActionDigest(fingerprint, payloadHash))
+      : undefined;
+    const admission = await this.begin({ ...base, step, descriptor, signal: request.signal, agentApproval });
     if (admission.refusal !== null) {
-      return refusal('ACTION_DENIED', admission.refusal, { actionId: admission.record.actionId });
+      return agentRefusal('ACTION_DENIED', admission.refusal, { actionId: admission.record.actionId }, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     if (!admission.allowed) {
       this.traceRefusal(binding, admission.record, request.requestId);
+      if (admission.staleApprovalId !== undefined) {
+        return agentRefusal('APPROVAL_STALE', 'the owner approved a different version of this action; nothing ran', {
+          actionId: admission.record.actionId, approvalId: admission.staleApprovalId
+        }, { reasonCode: admission.decision?.reasonCode ?? null, step, actionClass: descriptor.actionClass });
+      }
       const code = admission.decision === null ? 'CODING_DISABLED'
         : admission.decision.decision === 'REQUIRE_APPROVAL' ? 'ACTION_REQUIRES_APPROVAL' : 'ACTION_DENIED';
-      return refusal(code, admission.decision?.reasonCode ?? 'coding is disabled on this instance', {
-        actionId: admission.record.actionId, decision: admission.decision?.decision ?? 'DENY', reasonCode: admission.record.reasonCode
-      });
+      const decision = admission.decision;
+      // A held call asks the owner: the refusal names the PENDING approval, and the agent waits for it.
+      // A recipe or package plan is the owner's way to allow those actions, so they are hinted at, not asked for.
+      const askable = code === 'ACTION_REQUIRES_APPROVAL'
+        && hintFor({ refusalCode: code, reasonCode: decision?.reasonCode ?? null, step, actionClass: descriptor.actionClass }).code === 'not_available';
+      const pending = askable && approvals && decision
+        ? approvals.request({
+          principalId: binding.principalId, agentRootId: rootAgentId, agentId: request.agentId, agentGeneration: request.agentGeneration,
+          workspaceId: request.workspaceId, workspaceGeneration: request.workspaceGeneration, record: admission.record, decision,
+          stepKey: `agent:${decision.inputFingerprint}`, actionDigest: agentActionDigest(decision.inputFingerprint, payloadHash), payloadHash,
+          diff: editDiffSummary(request.operation, request.toolInput)
+        })
+        : null;
+      return agentRefusal(code, decision?.reasonCode ?? 'coding is disabled on this instance', {
+        actionId: admission.record.actionId, decision: decision?.decision ?? 'DENY', reasonCode: admission.record.reasonCode,
+        ...(pending ? { approvalId: pending.approvalId } : {})
+      }, { reasonCode: decision?.reasonCode ?? null, step, actionClass: descriptor.actionClass, ...(pending ? { approvalId: pending.approvalId } : {}) });
     }
     if (admission.replayed && admission.record.state !== 'INTENT') {
-      return refusal('ACTION_DENIED', 'this tool request was already brokered', { actionId: admission.record.actionId });
+      return agentRefusal('ACTION_DENIED', 'this tool request was already brokered', { actionId: admission.record.actionId }, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     if (!this.dispatched(admission.record)) {
       // Another writer settled this action first; dispatching it again could act twice.
-      return refusal('ACTION_DENIED', 'this tool request was already brokered', { actionId: admission.record.actionId });
+      return agentRefusal('ACTION_DENIED', 'this tool request was already brokered', { actionId: admission.record.actionId }, { reasonCode: null, step, actionClass: descriptor.actionClass });
     }
     try {
       const result = await inner({ ...request, toolInput });

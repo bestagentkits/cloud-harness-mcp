@@ -10,6 +10,7 @@ import {
   DEFAULT_GLOBAL_EXECUTION_POLICY,
   GlobalExecutionPolicySchema,
   ProjectExecutionPolicySchema,
+  type AgentActionClass,
   type AgentActionDescriptor,
   type AgentPoliciesRunnerErrorCode,
   type AgentPoliciesRunnerRequest,
@@ -21,8 +22,11 @@ import {
   type GateContext,
   type GateDecision,
   type GlobalExecutionPolicy,
+  type PolicyChange,
   type ProjectExecutionPolicy,
-  type RunnerPrincipalSelector
+  type RunnerPrincipalSelector,
+  type TaskRecipeArgv,
+  type TaskRecipeName
 } from '@cloud-harness/contracts';
 import { withEventSavepoint } from '../event-outbox.js';
 import { isAdvisorPending, PURE_GATE_EVALUATOR, type AdvisorAnswer, type GateInput, type PolicySnapshot } from './gate-evaluator.js';
@@ -64,6 +68,36 @@ export type AgentPolicyDecideOptions = {
   facts?: AdvisorFacts | undefined;
   signal?: AbortSignal | undefined;
 };
+
+/**
+ * The one narrow policy change Approve & Remember can make, computed by the server from a stored approval:
+ * allow one action class in one project, drop one class from a project's mandatory approvals, or pin one
+ * project recipe. A client never supplies it.
+ */
+export type RememberChange =
+  | { kind: 'project_rule_allow'; projectId: string; actionClass: AgentActionClass }
+  | { kind: 'project_mandatory_remove'; projectId: string; actionClass: AgentActionClass }
+  | { kind: 'recipe_pin'; repository: string; name: TaskRecipeName; argv: TaskRecipeArgv; manifestDigest: string };
+
+/**
+ * The policy revisions a remember moved between: the global head it was computed under and the project
+ * head before and after the write. A run pinned to exactly the previous heads may move to the new one.
+ */
+export type RememberWrite = { globalRevisionId: string | null; previousProjectRevisionId: string | null; projectRevisionId: string };
+
+export type RememberPreview = {
+  scope: AgentPolicyScope;
+  projectId: string | null;
+  changes: PolicyChange[];
+  weakenings: string[];
+  weakeningDigest: string;
+  /** The project policy head version the preview was computed against; 0 for a recipe pin or no head. */
+  expectedVersion: number;
+  scopeWarning: string;
+};
+
+/** The write Approve & Remember confirms; its digest never confirms a save, rollback or delete. */
+type WriteIntent = AgentPolicyIntent | 'remember';
 
 /** The overview lists at most this many project policies, most recently changed first. */
 export const OVERVIEW_PROJECT_LIMIT = 1_000;
@@ -361,7 +395,7 @@ export class AgentPolicyService {
     principalId: string,
     scope: AgentPolicyScope,
     projectId: string | null,
-    intent: AgentPolicyIntent,
+    intent: WriteIntent,
     snapshot: PolicySnapshot,
     weakenings: readonly string[]
   ): string {
@@ -393,7 +427,7 @@ export class AgentPolicyService {
     document: Document,
     expectedVersion: number,
     confirmation: { confirmWeakening: boolean; weakeningDigest?: string | undefined },
-    audit: { action: string; note: string | null; rollbackOf: string | null; intent: AgentPolicyIntent }
+    audit: { action: string; note: string | null; rollbackOf: string | null; intent: WriteIntent; rememberedFrom?: string }
   ): { head: AgentPolicyRevision; weakenings: string[] } {
     return withEventSavepoint(this.database, () => {
       if (projectId !== null) this.requireActiveProject(principalId, projectId);
@@ -409,7 +443,8 @@ export class AgentPolicyService {
         digest: head.digest,
         weakened: assessment.weakenings.length > 0,
         weakenings: assessment.weakenings.length,
-        ...(audit.rollbackOf ? { rollbackOf: audit.rollbackOf } : {})
+        ...(audit.rollbackOf ? { rollbackOf: audit.rollbackOf } : {}),
+        ...(audit.rememberedFrom ? { rememberedFrom: audit.rememberedFrom } : {})
       });
       return { head, weakenings: details(assessment.weakenings) };
     });
@@ -448,6 +483,126 @@ export class AgentPolicyService {
       });
       return { deleted: true as const };
     });
+  }
+
+  // ---------------------------------------------------------------- approve and remember
+
+  /**
+   * What remembering `change` would write, assessed exactly like a save: the document diff, the
+   * weakenings the owner confirms and the digest that binds that confirmation to this head. Throws
+   * AgentPolicyError when the change cannot make the action run without approval (a hard deny, a global
+   * mandatory approval, a non-delegable global default, a project that is gone), or TaskRecipeError
+   * when the recipe changed since it was detected.
+   */
+  previewRemember(principalId: string, change: RememberChange): RememberPreview {
+    if (change.kind === 'recipe_pin') return this.recipeRememberPreview(principalId, change);
+    const planned = this.rememberDocument(principalId, change);
+    return {
+      scope: 'project',
+      projectId: change.projectId,
+      changes: planned.assessment.changes,
+      weakenings: details(planned.assessment.weakenings),
+      weakeningDigest: this.weakeningDigest(principalId, 'project', change.projectId, 'remember', planned.assessment.snapshot, planned.assessment.weakenings),
+      expectedVersion: this.store.headSummary(principalId, 'project', change.projectId)?.version ?? 0,
+      scopeWarning: change.kind === 'project_rule_allow'
+        ? `Every ${change.actionClass} action in this project will run without approval, not only this one. Hard denies, scope lists and budgets still apply.`
+        : `This project will no longer require approval for every ${change.actionClass} action. The class rule, hard denies, scope lists and budgets still apply.`
+    };
+  }
+
+  /**
+   * Writes the remembered change and runs `decide` (the approval's own compare-and-set) in one savepoint,
+   * so either both land or neither does. The head must still be at `expectedVersion` (else CONFLICT) and
+   * the weakening digest must match the one previewed for this head (else CONFIRMATION_REQUIRED).
+   */
+  applyRemember<T>(
+    principalId: string,
+    change: RememberChange,
+    confirmation: { expectedVersion: number; weakeningDigest: string },
+    approvalId: string,
+    decide: (written: RememberWrite | null) => T
+  ): { revisionId: string | null; result: T } {
+    return withEventSavepoint(this.database, () => {
+      if (change.kind === 'recipe_pin') {
+        const preview = this.recipeRememberPreview(principalId, change);
+        if (confirmation.expectedVersion !== 0) throw new PolicyStoreError('CONFLICT', 'a recipe pin has no policy version; preview it again');
+        if (preview.weakeningDigest !== confirmation.weakeningDigest) {
+          throw new AgentPolicyError('CONFIRMATION_REQUIRED', 'the recipe or its approval changed since the preview; review it again', preview.weakenings);
+        }
+        this.recipes.approve(principalId, change.repository, change.name, change.argv, change.manifestDigest);
+        this.audit(this.database, principalId, 'task_recipe.approved', 'task_recipe', `${change.repository}:${change.name}`, 1, {
+          repository: change.repository, name: change.name, argv: change.argv.join(' '), manifestDigest: change.manifestDigest, rememberedFrom: approvalId
+        });
+        return { revisionId: null, result: decide(null) };
+      }
+      this.requireHeadVersion(principalId, 'project', change.projectId, confirmation.expectedVersion);
+      const before = this.resolver.resolve(principalId, change.projectId);
+      const planned = this.rememberDocument(principalId, change);
+      const digest = this.weakeningDigest(principalId, 'project', change.projectId, 'remember', planned.assessment.snapshot, planned.assessment.weakenings);
+      if (digest !== confirmation.weakeningDigest) {
+        throw new AgentPolicyError('CONFIRMATION_REQUIRED', 'the policy changed since the preview; review the weakenings again', details(planned.assessment.weakenings));
+      }
+      const { head } = this.write(principalId, 'project', change.projectId, planned.document, confirmation.expectedVersion,
+        { confirmWeakening: true, weakeningDigest: digest },
+        { action: 'agent_policy.updated', note: `remembered from ${approvalId}`, rollbackOf: null, intent: 'remember', rememberedFrom: approvalId });
+      return {
+        revisionId: head.revisionId,
+        result: decide({ globalRevisionId: before.global.revisionId, previousProjectRevisionId: before.project?.revisionId ?? null, projectRevisionId: head.revisionId })
+      };
+    });
+  }
+
+  /** The project document a policy remember writes, refused unless it makes the class run without approval. */
+  private rememberDocument(principalId: string, change: Exclude<RememberChange, { kind: 'recipe_pin' }>) {
+    this.requireActiveProject(principalId, change.projectId);
+    const snapshot = this.resolver.resolve(principalId, change.projectId);
+    if (snapshot.project?.state !== 'active') throw new AgentPolicyError('NOT_FOUND', 'project not found');
+    const base: ProjectExecutionPolicy = snapshot.project.document ?? { version: 1 };
+    const { actionClass } = change;
+    let document: ProjectExecutionPolicy;
+    if (change.kind === 'project_rule_allow') {
+      document = { ...base, rules: { ...(base.rules ?? {}), [actionClass]: 'allow' } };
+    } else {
+      if (!base.mandatoryApproval?.includes(actionClass)) throw new AgentPolicyError('INVALID_INPUT', `the project does not require approval for ${actionClass}`);
+      const mandatoryApproval = base.mandatoryApproval.filter((value) => value !== actionClass);
+      document = { ...base, mandatoryApproval };
+      if (mandatoryApproval.length === 0) delete document.mandatoryApproval;
+    }
+    if (canonicalJson(document) === canonicalJson(base)) throw new AgentPolicyError('INVALID_INPUT', 'the policy already allows this');
+    const assessment = this.assess(principalId, 'project', change.projectId, document);
+    if (assessment.widenings.length > 0) throw new AgentPolicyError('POLICY_WIDENS', 'remembering this would widen the global policy', assessment.widenings);
+    const effect = assessment.effective.effects.find((entry) => entry.actionClass === actionClass);
+    if (!effect) throw new AgentPolicyError('POLICY_WIDENS', `${actionClass} is not allowed by the policy`);
+    if (effect.mandatoryApproval) throw new AgentPolicyError('POLICY_WIDENS', `${actionClass} always needs approval under the global policy`);
+    if (change.kind === 'project_rule_allow' && effect.effect !== 'allow') {
+      throw new AgentPolicyError('POLICY_WIDENS', `the global policy does not delegate ${actionClass} to project rules`);
+    }
+    if (!reviewable(assessment.weakenings)) throw new AgentPolicyError('INVALID_INPUT', unreviewable(assessment.weakenings));
+    return { document, assessment };
+  }
+
+  private recipeRememberPreview(principalId: string, change: Extract<RememberChange, { kind: 'recipe_pin' }>): RememberPreview {
+    const view = this.recipes.get(principalId, change.repository, change.name);
+    const detected = view?.detected;
+    if (!detected) throw new TaskRecipeError('NOT_FOUND', 'the repository does not define this recipe; list the recipes again');
+    if (detected.manifestDigest !== change.manifestDigest || detected.argv.join('\0') !== change.argv.join('\0')) {
+      throw new TaskRecipeError('CONFLICT', 'the recipe changed since the approval was requested; the owner reviews the new candidate on the recipes page');
+    }
+    const current = this.recipes.pin(principalId, change.repository, change.name);
+    const after = `${change.argv.join(' ')} @ ${change.manifestDigest}`;
+    const weakenings = [`${change.repository}: the ${change.name} recipe runs without approval while its manifest stays ${change.manifestDigest.slice(0, 12)}`];
+    return {
+      scope: 'project',
+      projectId: null,
+      changes: [{ path: `recipes.${change.name}`, before: current ? `${current.argv.join(' ')} @ ${current.manifestDigest}` : null, after }],
+      weakenings,
+      weakeningDigest: sha256(canonicalJson({
+        intent: 'remember', kind: 'recipe_pin', repository: change.repository, name: change.name, argv: [...change.argv],
+        manifestDigest: change.manifestDigest, current: current ? { argv: [...current.argv], manifestDigest: current.manifestDigest } : null
+      })),
+      expectedVersion: 0,
+      scopeWarning: `Only the ${change.name} recipe of ${change.repository} is approved, for this exact command and manifest; a manifest change needs a new approval.`
+    };
   }
 
   // ---------------------------------------------------------------- recipes

@@ -68,10 +68,11 @@ A failed result may carry `error.remediation`:
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `owner_approval`, `refresh_and_retry`, `reduce_request`, `authorize`, `configure`, or `wait_for_operation` |
+| `kind` | `owner_approval`, `refresh_and_retry`, `reduce_request`, `authorize`, `configure`, `wait_for_operation`, or `wait_for_approval` |
 | `summary` | Fixed guidance for that error; it never repeats the error message |
 | `suggestedCall` | A tool, with arguments where known, to run next |
 | `waitOperationId` | The operation to wait on again instead of starting a new one |
+| `waitApprovalId` | The owner approval to wait on again instead of retrying the action |
 | `dashboardUrl` | A Dashboard path for the person, such as `/dashboard/approvals`, relative to the harness origin (never the API-key edge; API-key sessions get none) |
 
 Act on it in this order:
@@ -81,7 +82,10 @@ Act on it in this order:
 2. `refresh_and_retry`: run the suggested read, review what changed, then
    retry with current values. Reuse an `idempotencyKey` only for the same
    request.
-3. `wait_for_operation`: call `operation_wait` on `waitOperationId`.
+3. `wait_for_operation`: call `operation_wait` on `waitOperationId` (or the
+   suggested `agentId`). `wait_for_approval`: tell the person to decide on the
+   Dashboard, then call `operation_wait` on `waitApprovalId`; never retry or
+   try to approve it.
 4. `reduce_request` and `configure`: narrow the request or pass the missing
    input (for example `profileId`); otherwise ask the owner.
 

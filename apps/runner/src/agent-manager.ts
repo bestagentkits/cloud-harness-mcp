@@ -106,6 +106,7 @@ import { DurableSessionStore } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
 import type { StateStore, WorkspaceRecord } from './state-store.js';
 import { truncateUtf8, type AgentTraceHooks } from './agent-trace-recorder.js';
+import { AgentParkStore, type AgentParkErrorCode, type AgentParkRecord } from './agent-governance/agent-park.js';
 import { AgentMissionStore, type AgentMissionMember } from './agent-missions.js';
 import { remediationPrompt, runMissionVerification, type MissionGitPort, type MissionRecipeRunner } from './agent-mission-verifier.js';
 import { STUCK_LOOP_STEER_MESSAGE, STUCK_LOOP_TERMINAL_REASON, StuckLoopGuard } from './agent-stuck-loop.js';
@@ -168,6 +169,8 @@ export type AgentToolExecutor = (input: {
   workspaceGeneration: number;
   agentId: string;
   agentGeneration: number;
+  /** The agent's session lineage root, which an owner approval of a held call is bound to. */
+  rootAgentId?: string | undefined;
   requestId: string;
   operation: AgentProxyOperation;
   toolInput: Record<string, unknown>;
@@ -221,6 +224,8 @@ type RuntimeContext = {
   messageChain: Promise<void>;
   pendingMessages: number;
   pendingMessageBytes: number;
+  /** Set when a tool call was held for an owner approval and the agent parks once that call settles. */
+  parking?: { approvalId: string; requestId: string } | undefined;
   /** Bounded, deterministic supervision of repeated identical failing tool calls. */
   stuckLoop: StuckLoopGuard;
 };
@@ -254,6 +259,25 @@ export type AgentRepositoryGuidance = (input: {
   repositoryId?: string | undefined;
 }>;
 export type AgentRepositoryContext = GuidanceProfile | 'none';
+
+/**
+ * The owner-approval side of parking a preset agent whose tool call the gate held for approval: the
+ * interactive run it was admitted under and the approval it waits for. Absent, a held call is only refused.
+ */
+export type AgentApprovalParkPort = {
+  /** Whether the agent generation runs under an interactive run that can wait for a human. */
+  parkable(ownerId: string, workspaceId: string, agentId: string, generation: number): boolean;
+  /** Moves the interactive run to WAITING_FOR_HUMAN for the approval; false when it is not running. */
+  holdRun(ownerId: string, workspaceId: string, agentId: string, generation: number, approvalId: string): boolean;
+  /** Rebinds the waiting run to the continuation and runs it again; called inside the continuation's spawn transaction. */
+  resumeRun(ownerId: string, workspaceId: string, agentId: string, generation: number, successorId: string, successorGeneration: number): boolean;
+  /** Fails the waiting run of a parked agent whose approval will not resume it. */
+  failRun(ownerId: string, workspaceId: string, agentId: string, generation: number, code: string): void;
+  /** The approval's current state and deadline; undefined when it no longer exists. */
+  approval(approvalId: string): { state: string; expiresAt: number } | undefined;
+  /** Expires a still-pending approval whose parked agent can no longer be resumed. */
+  expireApproval(approvalId: string, code: 'APPROVAL_STALE' | 'AGENT_CANCELLED'): void;
+};
 
 /** What the first bootstrap phase did, recorded as the agent's `dependency_bootstrap` log event. */
 export type AgentDependencyBootstrapReport =
@@ -349,6 +373,8 @@ export type AgentManagerDependencies = {
    * provider request; absent or unknown means the window is derived from the profile and budget alone.
    */
   modelCapabilities?: ((provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined) | undefined;
+  /** Parks a preset agent on an owner approval of a held tool call and resumes it after an approve. */
+  approvalPark?: AgentApprovalParkPort | undefined;
   /**
    * The bounded, provenance-tagged Project and Repository knowledge block for an agent of a
    * project-bound workspace, within `maxBytes`; undefined when the workspace has no project, the
@@ -507,6 +533,10 @@ export class AgentManager {
   private stopping = false;
   private epoch = 0;
   private reaper?: NodeJS.Timeout;
+  private readonly parks: AgentParkStore;
+  /** Resumes of parked agents in flight, by parked agent id, so a decision and the reconciler never race. */
+  private readonly resuming = new Map<string, Promise<void>>();
+  private lastParkReconcileAt = 0;
   constructor(
     private readonly config: RunnerAgentsConfig,
     private readonly store: StateStore,
@@ -529,6 +559,7 @@ export class AgentManager {
     this.adapters = { 'pi-coding': piCodingAdapter, 'pi-durable': piDurableAdapter(this.durableSessions) };
     // Durable lineage databases count toward the same aggregate session byte budgets as persisted logs.
     this.repository.countDurableStorage(this.durableSessions);
+    this.parks = new AgentParkStore(store.database);
     this.epoch = this.repository.currentEpoch(store.instanceId());
     if (this.epoch === 0) {
       this.epoch = this.repository.bumpEpoch(store.instanceId(), this.now());
@@ -653,6 +684,41 @@ export class AgentManager {
     }
   }
 
+  /**
+   * What `operation_wait({agentId})` reports: the agent's public status, following `continuedBy` to the
+   * agent that carries the work on now. Principal-scoped: another principal's agent is NOT_FOUND.
+   * `settled` is true once the agent is terminal or parked on an owner approval.
+   */
+  waitView(ownerId: string, agentId: string): AgentWaitView {
+    let current = agentId;
+    const followed: string[] = [];
+    for (let hop = 0; hop <= AGENT_WAIT_MAX_HOPS; hop += 1) {
+      const record = this.repository.findAgentForPrincipal(ownerId, current);
+      if (!record) {
+        const tombstone = this.repository.findTombstoneForPrincipal(ownerId, current, this.now());
+        if (!tombstone) throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
+        return { agentId: tombstone.agentId, workspaceId: tombstone.workspaceId, status: tombstone.status, settled: true, followed };
+      }
+      const view = this.publicStatus(record);
+      if (view.status === 'CONTINUED' && view.continuedBy && hop < AGENT_WAIT_MAX_HOPS) {
+        followed.push(record.id);
+        current = view.continuedBy;
+        continue;
+      }
+      return {
+        agentId: record.id,
+        workspaceId: record.workspaceId,
+        status: view.status,
+        settled: view.status === 'WAITING_FOR_HUMAN' || terminalStatuses.has(view.status) || view.status === 'CONTINUED',
+        followed,
+        ...(view.pendingApprovalId ? { pendingApprovalId: view.pendingApprovalId } : {}),
+        ...(view.continuedBy ? { continuedBy: view.continuedBy } : {}),
+        terminalReasonCode: view.terminalReasonCode
+      };
+    }
+    throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
+  }
+
   /** Whether any agent of this workspace is still running, which keeps the reaper from auto-closing it. */
   hasActiveAgents(ownerId: string, workspaceId: string): boolean {
     // The agent reaper skips expired workspaces, so an agent past its TTL is never timed out there and
@@ -661,13 +727,24 @@ export class AgentManager {
     return this.repository.listActiveAgents(ownerId, workspaceId).some((agent) => agent.expiresAt > now);
   }
 
+  /**
+   * Whether an agent of this workspace is parked on an owner approval that has not passed its deadline.
+   * Its workspace is kept alive for it until then, so an approve can still continue it.
+   */
+  hasParkedAgents(ownerId: string, workspaceId: string): boolean {
+    return this.parks.hasOpen(ownerId, workspaceId, this.now());
+  }
+
   /** Stops every agent of a closing or expiring workspace, then deletes its persisted sessions. */
   async stopWorkspace(ownerId: string, workspaceId: string, reason: string, generation?: number): Promise<void> {
+    // A parked agent cannot be continued in a closed workspace: its approval goes stale with it.
+    for (const park of this.parks.openInWorkspace(ownerId, workspaceId)) this.abandonPark(park, 'APPROVAL_STALE');
     await this.cancelWorkspaceAgents(ownerId, workspaceId, reason, generation);
     // The session stores go first: the rows that name their lineages are deleted next, so a failed
     // file removal leaves them in place for the retried close.
     await this.durableSessions.deleteLineages(this.repository.durableLineageRoots(ownerId, workspaceId));
     this.repository.deleteWorkspaceSessions(ownerId, workspaceId);
+    this.parks.deleteSettledInWorkspace(ownerId, workspaceId);
   }
 
   private async cancelWorkspaceAgents(ownerId: string, workspaceId: string, reason: string, generation?: number): Promise<void> {
@@ -691,6 +768,9 @@ export class AgentManager {
   }
 
   /**
+   * Admits and launches one agent. `resume` is set only for the runner's own continuation of an agent
+   * parked on an owner approval: the continuation takes over the parked agent's interactive run (so its
+   * brokered tools stay under the same admission and pinned policy) instead of being admitted again.
    * `remediationOf` is set only by agent_verify: it lets a remediation child join a mission whose root has
    * already SUCCEEDED, which no caller-supplied spawn can do.
    */
@@ -698,7 +778,7 @@ export class AgentManager {
     ownerId: string,
     workspace: WorkspaceRecord,
     input: Record<string, unknown>,
-    options: { remediationOf?: string; worktreeBase?: string; projectRecipes?: ProjectRecipe[] } = {}
+    options: { remediationOf?: string; worktreeBase?: string; projectRecipes?: ProjectRecipe[]; resume?: { predecessor: AgentRecord } } = {}
   ): Promise<RunnerResponse> {
     if (!this.accepting || this.epoch !== this.repository.currentEpoch(this.store.instanceId())) {
       throw new HarnessError('UNAVAILABLE', 'agent mutation admission is closed', 503, true);
@@ -776,7 +856,7 @@ export class AgentManager {
     if (projectRecipes !== undefined && preset === undefined) {
       throw new HarnessError('INVALID_INPUT', 'project recipes apply to a preset agent', 400, false);
     }
-    if (preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
+    if (options.resume === undefined && preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
       throw new HarnessError('FORBIDDEN', `${BROKERED_ONLY_PROXY_OPERATIONS.join(', ')} are available only to a coding workflow agent`, 403, false);
     }
     const prompt = input.prompt as string;
@@ -838,6 +918,13 @@ export class AgentManager {
       // still enforces the cap itself; a policy only bounds how many caps may be outstanding.
       lookupSpendLineageRoot: (leaseId: string) => this.spendLedger.find(leaseId)?.lineageRootId ?? null,
       admit: ({ lineageRootId }) => {
+        const resume = options.resume;
+        if (resume !== undefined) {
+          const { predecessor } = resume;
+          if (this.dependencies.approvalPark?.resumeRun(ownerId, workspace.id, predecessor.id, predecessor.generation, agentId, 1) !== true) {
+            throw new HarnessError('CONFLICT', 'the parked agent\'s run no longer waits for this approval', 409, false);
+          }
+        }
         // The mission pool goes first: a spawn it refuses never reaches the policy or the spend ledger.
         const reservation = { costMicros: budget.maxCostMicros, inputTokens: budget.maxInputTokens, outputTokens: budget.maxOutputTokens };
         if (missionPlan?.kind === 'root') {
@@ -1936,6 +2023,16 @@ export class AgentManager {
 
   private async cancel(ownerId: string, workspaceId: string, agentId: string, reason: string): Promise<RunnerResponse> {
     const root = this.requireAgent(ownerId, workspaceId, agentId);
+    const park = terminalStatuses.has(root.status) ? this.parks.get(agentId) : undefined;
+    if (park && (park.state === 'PARKED' || park.state === 'RESUMING')) {
+      // A parked agent has no runtime left: cancelling it ends the wait, its approval and its run.
+      if (this.parks.cancel(agentId, this.now())) {
+        const port = this.dependencies.approvalPark;
+        port?.expireApproval(park.approvalId, 'AGENT_CANCELLED');
+        port?.failRun(ownerId, workspaceId, agentId, root.generation, 'CODING_AGENT_CANCELLED');
+      }
+      return success('Agent cancellation complete', { agentId: root.id, status: 'CANCELLED', affectedAgentIds: [root.id] });
+    }
     const descendants = this.repository.descendants(ownerId, workspaceId, agentId)
       .filter((record) => !terminalStatuses.has(record.status));
     const affected = [...descendants, root];
@@ -1955,14 +2052,19 @@ export class AgentManager {
   }
 
   private list(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
+    const wanted = input.status as AgentStatus | undefined;
+    // A parked agent is stored CANCELLED and projected from its park record, so those statuses are
+    // looked up among the cancelled agents and every page is filtered on the projected status.
+    const stored = wanted === 'WAITING_FOR_HUMAN' || wanted === 'CONTINUED' ? 'CANCELLED' : wanted;
     const page = this.repository.listAgentPage(ownerId, workspaceId, {
       limit: input.limit as number,
       ...(input.cursor === undefined ? {} : { cursor: input.cursor as string }),
       ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId as string }),
-      ...(input.status === undefined ? {} : { status: input.status as AgentStatus })
+      ...(stored === undefined ? {} : { status: stored })
     });
+    const agents = page.records.map((record) => this.publicStatus(record));
     return success('Agents listed', {
-      agents: page.records.map((record) => this.publicStatus(record)),
+      agents: wanted === undefined ? agents : agents.filter((agent) => agent.status === wanted),
       nextCursor: page.nextCursor
     });
   }
@@ -2040,6 +2142,10 @@ export class AgentManager {
 
   private async proxyTool(context: RuntimeContext, output: Extract<AgentOutputRecord, { type: 'tool_request' }>): Promise<void> {
     const record = this.requireRunnable(context.record);
+    if (context.parking) {
+      await context.channel.send(toolError(output.requestId, 'the agent is stopping to wait for an owner approval'));
+      return;
+    }
     if (!record.proxyOperations.includes(output.operation)) {
       await context.channel.send(toolError(output.requestId, 'proxy operation is not granted'));
       return;
@@ -2063,6 +2169,8 @@ export class AgentManager {
     } finally {
       context.proxy.delete(output.requestId);
       settle();
+      // Parking cleans the runtime up, and cleanup awaits every proxy call, so it starts once this one settled.
+      if (parksAfter(context, output.requestId)) void this.park(context).catch(() => undefined);
       this.repository.addUsage(record.ownerId, record.workspaceId, record.id, record.generation, {
         toolTimeMs: Math.max(0, this.now() - startedAt)
       }, { runnerEpoch: this.epoch });
@@ -2170,7 +2278,7 @@ export class AgentManager {
         ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
         agentId: record.id, agentGeneration: record.generation, requestId: output.requestId,
         operation: output.operation, toolInput, usage: this.executorUsage(record),
-        ...(worktree === undefined ? {} : { worktree }), signal: call.signal,
+        ...(worktree === undefined ? {} : { worktree }), signal: call.signal, rootAgentId: key.rootAgentId,
         ...(isMissionProxyOperation(output.operation) ? { runInRunner: async (request: AgentMissionToolRequest) => await this.runMissionOperation(request) } : {})
       });
     } catch (error) {
@@ -2195,6 +2303,7 @@ export class AgentManager {
       ...key, fence, expectedStates: ['DISPATCHED'], state: result.ok ? 'APPLIED' : 'REJECTED',
       receipt: { text: redactLease(text, context.lease) }, now: this.now()
     });
+    if (!result.ok) this.noteParking(context, record, output.requestId, result);
     if (!this.stillRunnable(record)) {
       await this.sendFenceLost(context, output.requestId);
       return false;
@@ -2680,7 +2789,7 @@ export class AgentManager {
   }
 
   private async finishTerminal(context: RuntimeContext, state: AgentStatus, reason: string | null): Promise<void> {
-    const reported: TerminalAgentStatus = state === 'SPAWNING' || state === 'RUNNING' || state === 'CANCELLING' ? 'FAILED' : state;
+    const reported: TerminalAgentStatus = state === 'SPAWNING' || state === 'RUNNING' || state === 'CANCELLING' || state === 'WAITING_FOR_HUMAN' || state === 'CONTINUED' ? 'FAILED' : state;
     await this.claimSettlement(context.record.id, reported, async (claim) => {
       const { decided } = claim();
       const current = this.repository.findAgent(context.record.ownerId, context.record.workspaceId, context.record.id);
@@ -2729,6 +2838,188 @@ export class AgentManager {
     await this.cleanup(current, undefined, 'runner restart interrupted agent execution', 'INTERRUPTED');
   }
 
+  /**
+   * Notes that a held tool call named a PENDING owner approval, so the agent parks once that call settled.
+   * Only a top-level preset agent whose session is recorded (so a continuation can take its work over),
+   * with no live sub-agents and enough time left for a continuation, parks; any other agent only gets
+   * the refusal and may retry the identical call after the owner decided.
+   */
+  private noteParking(context: RuntimeContext, record: AgentRecord, requestId: string, result: RunnerResponse): void {
+    const approvalId = heldApprovalId(result);
+    if (approvalId === null || context.parking || !this.parkEligible(record)) return;
+    context.parking = { approvalId, requestId };
+  }
+
+  private parkEligible(record: AgentRecord): boolean {
+    const port = this.dependencies.approvalPark;
+    if (!port || !this.config.approvalParkEnabled || record.parentAgentId) return false;
+    if (!this.repository.recordsSession(record.id)) return false;
+    if (record.expiresAt - this.now() < this.config.limits.minTtlSeconds * 1_000) return false;
+    if (this.repository.descendants(record.ownerId, record.workspaceId, record.id).some((child) => !terminalStatuses.has(child.status))) return false;
+    return port.parkable(record.ownerId, record.workspaceId, record.id, record.generation);
+  }
+
+  /**
+   * Parks an agent on the approval its held call named: its interactive run waits for a human, the park is
+   * recorded, and the agent is cleaned up like a cancel (model lease revoked, container removed, session
+   * sealed) while its workspace stays. The checks and the three writes run in one synchronous step, so no
+   * other settlement of the agent interleaves with them.
+   */
+  private async park(context: RuntimeContext): Promise<void> {
+    const parking = context.parking;
+    const port = this.dependencies.approvalPark;
+    if (!parking || !port) return;
+    const { ownerId, workspaceId, id, generation } = context.record;
+    const current = this.repository.findAgent(ownerId, workspaceId, id);
+    const approval = port.approval(parking.approvalId);
+    const now = this.now();
+    if (!current || current.status !== 'RUNNING' || current.generation !== generation || context.cleanup
+      || approval?.state !== 'PENDING' || approval.expiresAt <= now) {
+      context.parking = undefined;
+      return;
+    }
+    if (!port.holdRun(ownerId, workspaceId, id, generation, parking.approvalId)) {
+      context.parking = undefined;
+      return;
+    }
+    this.parks.park({
+      agentId: id, ownerId, workspaceId, workspaceGeneration: current.workspaceGeneration,
+      rootAgentId: this.repository.lineageRoot(id), approvalId: parking.approvalId,
+      remainingTtlMs: current.expiresAt - now, expiresAt: approval.expiresAt
+    }, now);
+    const cancelling = this.repository.transitionStatus({
+      ownerId, workspaceId, agentId: id, generation, expectedStatuses: ['RUNNING'], status: 'CANCELLING', now, cleanupReason: PARK_REASON
+    });
+    if (!cancelling) {
+      this.parks.cancel(id, now);
+      port.failRun(ownerId, workspaceId, id, generation, 'CODING_AGENT_FAILED:LOST');
+      context.parking = undefined;
+      return;
+    }
+    await this.claimSettlement(id, 'CANCELLED', async (claim) => {
+      const { decided, runtime } = claim();
+      return await this.cleanup(cancelling, runtime, PARK_REASON, decided);
+    });
+  }
+
+  /**
+   * Follows the owner's decision on an approval a parked agent waits for: an approve continues it, a deny
+   * fails it, and an expiry fails it as expired or, when the action no longer matched, as stale.
+   */
+  async onApprovalSettled(approvalId: string, state: string, expiry: string | null): Promise<void> {
+    const park = this.parks.byApproval(approvalId);
+    if (!park || (park.state !== 'PARKED' && park.state !== 'RESUMING')) return;
+    // CONSUMED here means Approve & Remember: the remembered rule lets the held call through, so the
+    // continuation retries it without the approval.
+    if (state === 'APPROVED' || state === 'CONSUMED') return await this.resumeParked(park);
+    if (state === 'DENIED') return this.failPark(park, 'APPROVAL_DENIED');
+    if (state === 'EXPIRED') this.failPark(park, expiry === 'APPROVAL_STALE' ? 'APPROVAL_STALE' : 'APPROVAL_EXPIRED');
+  }
+
+  private failPark(park: AgentParkRecord, code: AgentParkErrorCode): void {
+    if (!this.parks.fail(park.agentId, code, this.now())) return;
+    const generation = this.repository.findAgent(park.ownerId, park.workspaceId, park.agentId)?.generation ?? 1;
+    this.dependencies.approvalPark?.failRun(park.ownerId, park.workspaceId, park.agentId, generation, code);
+  }
+
+  /** Fails a park that can no longer be continued and expires its approval if the owner has not decided it yet. */
+  private abandonPark(park: AgentParkRecord, code: AgentParkErrorCode): void {
+    if (this.dependencies.approvalPark?.approval(park.approvalId)?.state === 'PENDING') {
+      this.dependencies.approvalPark.expireApproval(park.approvalId, 'APPROVAL_STALE');
+    }
+    this.failPark(park, code);
+  }
+
+  private resumeParked(park: AgentParkRecord): Promise<void> {
+    const inFlight = this.resuming.get(park.agentId);
+    if (inFlight) return inFlight;
+    const run = this.runResume(park).finally(() => this.resuming.delete(park.agentId));
+    this.resuming.set(park.agentId, run);
+    return run;
+  }
+
+  /**
+   * Spawns the continuation of an approved parked agent. The spawn is idempotent by approval, so a
+   * crash or a retryable refusal leaves the park RESUMING and the reconciler retries it with the same
+   * request. The continuation gets the parked agent's remaining budget and a fixed prompt to retry the
+   * held call, which the broker then lifts once, after the gate re-ran it live.
+   */
+  private async runResume(park: AgentParkRecord): Promise<void> {
+    if (park.state === 'PARKED' && !this.parks.claimResume(park.agentId, this.now())) return;
+    if (this.parks.get(park.agentId)?.state !== 'RESUMING') return;
+    const predecessor = this.repository.findAgent(park.ownerId, park.workspaceId, park.agentId);
+    // The parked agent's cleanup is still running; the reconciler retries once it ended.
+    if (predecessor && !terminalStatuses.has(predecessor.status)) return;
+    const workspace = this.store.byOwnerAndId(park.ownerId, park.workspaceId);
+    if (!predecessor || !workspace || workspace.status !== 'ACTIVE' || workspace.generation !== park.workspaceGeneration) {
+      return this.failPark(park, 'APPROVAL_STALE');
+    }
+    const budget = this.resumeBudget(predecessor, park);
+    if (!budget) return this.failPark(park, 'APPROVAL_STALE');
+    let successorId: string;
+    try {
+      const response = await this.spawn(park.ownerId, workspace, {
+        workspaceId: park.workspaceId,
+        idempotencyKey: `approval-resume:${park.approvalId}`,
+        continueFrom: predecessor.id,
+        proxyOperations: predecessor.proxyOperations,
+        prompt: resumePrompt(park.approvalId),
+        ...budget
+      }, { resume: { predecessor } });
+      successorId = (response.data as { agentId: string }).agentId;
+    } catch (error) {
+      if (error instanceof HarnessError && error.retryable) return;
+      return this.failPark(park, 'APPROVAL_STALE');
+    }
+    if (!this.parks.continued(park.agentId, successorId, this.now())) {
+      // The owner cancelled the parked agent while its continuation was being admitted.
+      const successor = this.repository.findAgent(park.ownerId, park.workspaceId, successorId);
+      if (successor) await this.cancelOne(successor, 'cancelled by owner', 'CANCELLED').catch(() => undefined);
+    }
+  }
+
+  /** What the parked agent had left: its time when it parked, and its token and cost budget minus its usage. */
+  private resumeBudget(predecessor: AgentRecord, park: AgentParkRecord): Record<string, number> | null {
+    const used = this.ledgerTotals(predecessor);
+    if (!used) return null;
+    const ttlSeconds = Math.min(this.config.limits.maxTtlSeconds, Math.floor(park.remainingTtlMs / 1_000));
+    const budget = {
+      ttlSeconds,
+      maxOutputBytes: predecessor.budget.maxOutputBytes,
+      maxInputTokens: predecessor.budget.maxInputTokens - used.inputTokens,
+      maxOutputTokens: predecessor.budget.maxOutputTokens - used.outputTokens,
+      maxCostMicros: predecessor.budget.maxCostMicros - used.costMicros
+    };
+    if (ttlSeconds < this.config.limits.minTtlSeconds || budget.maxInputTokens < 1 || budget.maxOutputTokens < 1 || budget.maxCostMicros < 1) return null;
+    return budget;
+  }
+
+  /**
+   * Settles parks whose decision or workspace changed while no listener saw it (a runner restart, a
+   * resume that was refused for a retryable reason, a workspace that went away). Throttled; bounded per pass.
+   */
+  private async reconcileParks(now: number): Promise<void> {
+    const port = this.dependencies.approvalPark;
+    if (!port || now - this.lastParkReconcileAt < PARK_RECONCILE_INTERVAL_MS) return;
+    this.lastParkReconcileAt = now;
+    for (const park of this.parks.open(PARK_RECONCILE_BATCH)) {
+      if (this.resuming.has(park.agentId)) continue;
+      const approval = port.approval(park.approvalId);
+      const workspace = this.store.byOwnerAndId(park.ownerId, park.workspaceId);
+      if (!approval) {
+        this.failPark(park, 'APPROVAL_STALE');
+      } else if (!workspace || workspace.status !== 'ACTIVE' || workspace.generation !== park.workspaceGeneration) {
+        this.abandonPark(park, 'APPROVAL_STALE');
+      } else if (park.state === 'RESUMING' || approval.state === 'APPROVED' || approval.state === 'CONSUMED') {
+        await this.resumeParked(park).catch(() => undefined);
+      } else if (approval.state === 'DENIED') {
+        this.failPark(park, 'APPROVAL_DENIED');
+      } else if (approval.state !== 'PENDING') {
+        this.failPark(park, 'APPROVAL_EXPIRED');
+      }
+    }
+  }
+
   private async reap(): Promise<void> {
     const now = this.now();
     // Missions first: a member past its mission deadline ends with that reason, not as a TTL expiry.
@@ -2757,6 +3048,7 @@ export class AgentManager {
         await cleanup.catch(() => undefined);
       }
     }
+    await this.reconcileParks(now);
     this.repository.maintainClosedWorkspaces(now);
     const purgedLineages: string[] = [];
     try {
@@ -3099,29 +3391,33 @@ export class AgentManager {
   }
 
   private publicStatus(record: AgentRecord) {
+    const park = record.status === 'CANCELLED' ? this.parks.get(record.id) : undefined;
+    const projection = park ? parkProjection(park) : undefined;
     return {
       agentId: record.id,
       workspaceId: record.workspaceId,
       parentAgentId: record.parentAgentId,
       profileId: record.profileId,
       proxyOperations: record.proxyOperations,
-      status: record.status,
+      status: projection?.status ?? record.status,
       generation: record.generation,
       createdAt: new Date(record.createdAt).toISOString(),
       startedAt: record.startedAt === null ? null : new Date(record.startedAt).toISOString(),
-      terminalAt: record.terminalAt === null ? null : new Date(record.terminalAt).toISOString(),
+      terminalAt: record.terminalAt === null || projection?.status === 'WAITING_FOR_HUMAN' ? null : new Date(record.terminalAt).toISOString(),
       expiresAt: new Date(record.expiresAt).toISOString(),
       budget: record.budget,
       usage: this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation),
       lease: this.leaseAccounting(record),
       lineageSpend: this.lineageSpend(record),
       terminalReason: record.terminalReason,
-      terminalReasonCode: classifyTerminalReason(record),
+      terminalReasonCode: projection ? projection.terminalReasonCode : classifyTerminalReason(record),
       outcomeUnknown: record.outcomeUnknown,
       ...this.sessionStatus(record),
       // Only a non-default engine is named, so the status of a coding-runtime agent is unchanged.
       ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime }),
       ...this.governedRun(record),
+      ...(projection?.status === 'WAITING_FOR_HUMAN' ? { pendingApprovalId: park!.approvalId } : {}),
+      ...(projection?.status === 'CONTINUED' ? { continuedBy: park!.continuedBy } : {}),
       ...this.missionStatus(record)
     };
   }
@@ -3301,6 +3597,54 @@ function success(message: string, data: unknown, truncated = false): RunnerRespo
 
 function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+const PARK_REASON = 'waiting for owner approval';
+const PARK_RECONCILE_INTERVAL_MS = 5_000;
+const PARK_RECONCILE_BATCH = 20;
+const APPROVAL_ID = /^apv_[a-f0-9]{32}$/u;
+
+/** Whether the agent parks once this proxy call settled (read through a call, so it is not narrowed away). */
+function parksAfter(context: RuntimeContext, requestId: string): boolean {
+  return context.parking?.requestId === requestId;
+}
+
+/** A continuation chain longer than this is reported at its last followed agent instead of followed further. */
+const AGENT_WAIT_MAX_HOPS = 16;
+
+export type AgentWaitView = {
+  agentId: string;
+  workspaceId: string;
+  status: AgentStatus;
+  settled: boolean;
+  /** The agents whose `continuedBy` was followed to reach this one, oldest first. */
+  followed: string[];
+  pendingApprovalId?: string;
+  continuedBy?: string;
+  terminalReasonCode?: AgentTerminalReasonCode | null;
+};
+
+/** The PENDING approval a held agent tool call names, read from the broker refusal's alternative hint. */
+function heldApprovalId(result: RunnerResponse): string | null {
+  const data = result.data as { alternativeHint?: { code?: unknown; approvalId?: unknown } } | undefined;
+  const hint = data?.alternativeHint;
+  return hint?.code === 'wait_for_approval' && typeof hint.approvalId === 'string' && APPROVAL_ID.test(hint.approvalId) ? hint.approvalId : null;
+}
+
+/** The status a parked agent shows instead of its stored CANCELLED; none for a park the owner cancelled. */
+function parkProjection(park: AgentParkRecord): { status: AgentStatus; terminalReasonCode: AgentTerminalReasonCode | null } | undefined {
+  switch (park.state) {
+    case 'PARKED':
+    case 'RESUMING': return { status: 'WAITING_FOR_HUMAN', terminalReasonCode: null };
+    case 'CONTINUED': return { status: 'CONTINUED', terminalReasonCode: null };
+    case 'FAILED': return { status: 'FAILED', terminalReasonCode: park.errorCode ?? 'APPROVAL_STALE' };
+    default: return undefined;
+  }
+}
+
+function resumePrompt(approvalId: string): string {
+  return `The owner approved your pending action (approval ${approvalId}). Retry exactly the same tool call now with the same input; `
+    + 'it runs once. Then continue the task.';
 }
 
 function spawnData(record: AgentRecord, replayed: boolean) {

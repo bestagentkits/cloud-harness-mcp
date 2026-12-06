@@ -237,13 +237,26 @@ Cancel an in-flight long-running operation.
 <!-- cloudharness-tool:operation_wait -->
 ### `operation_wait`
 
-Wait for an operation to reach a terminal state with a server timeout.
+Wait, with a server timeout, for one target to change. It only observes: it
+never approves, extends, or cancels anything.
 
-- Required: `operationId`. Optional: `timeoutMs` (100–300,000).
-- Returns terminal result or timed-out status with resumption hint.
+- Required: exactly one of `operationId` (an operation finishes), `approvalId`
+  (an owner approval leaves `PENDING`), or `agentId` (an agent ends or parks
+  on an approval). `missionId` is answered `NOT_SUPPORTED`. Optional:
+  `timeoutMs` (100–300,000).
+- An agent wait follows continuations (`followed`; the result's `agentId` is
+  the agent it ended on). `status: "WAITING_FOR_HUMAN"` with `terminal: false`
+  and an `approvalId` means the owner must decide on the Dashboard: tell the
+  person, wait on that `approvalId`, then wait on the agent again.
+- A timeout returns `TIMEOUT` with the latest view and a remediation to wait
+  again; never retry the action instead.
 
 <!-- cloudharness-example:operation_wait
 {"operationId":"op_aaaaaaaaaaaaaaaaaaaa","timeoutMs":30000}
+-->
+
+<!-- cloudharness-example:operation_wait
+{"approvalId":"apv_0123456789abcdef0123456789abcdef","timeoutMs":60000}
 -->
 
 ## Subagents

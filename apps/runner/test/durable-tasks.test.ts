@@ -628,7 +628,7 @@ describe('startup reconciliation of a workspace whose durable session files cann
     };
     // The first close fails as given; once the filesystem is repaired, a retried close succeeds.
     const stopWorkspace = vi.fn(async (): Promise<void> => undefined).mockRejectedValueOnce(stopError);
-    const service = new WorkspaceService(config, store, { manager: { stopWorkspace, hasActiveAgents: () => false } } as never);
+    const service = new WorkspaceService(config, store, { manager: { stopWorkspace, hasActiveAgents: () => false, hasParkedAgents: () => false } } as never);
     const ownerId = store.resolvePrincipal({ kind: 'external', issuer: 'https://issuer.com', subject: 'user-startup-durable' });
     const wsId = 'ws_dddddddddddddddddddddddddddddddd';
     const workspacePath = join(dir, 'jobs', wsId);
