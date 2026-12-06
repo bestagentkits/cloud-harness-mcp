@@ -509,6 +509,24 @@ describe('ModelCatalogService', () => {
     expect(lookup('openrouter', 'anthropic/claude-sonnet-4.5')).toEqual(catalog.cachedPrice('openrouter', 'anthropic/claude-sonnet-4.5'));
   });
 
+  it('reads cached model limits and capabilities without a network call, only for the routed model', async () => {
+    const { p1, http, service } = setup();
+    const catalog = service();
+    expect(catalog.cachedModelCapabilities()('openrouter', 'anthropic/claude-sonnet-4.5')).toBeUndefined();
+    expect(http.calls).toHaveLength(0);
+    await catalog.search(p1, search({ provider: 'openrouter' }));
+    const calls = http.calls.length;
+
+    const lookup = service().cachedModelCapabilities();
+    expect(lookup('openrouter', 'anthropic/claude-sonnet-4.5')).toEqual({ contextWindow: 1_000_000, maxOutputTokens: 64_000, reasoning: true, vision: true });
+    expect(lookup('openrouter', 'deepseek/deepseek-chat')).toEqual({ contextWindow: 163_840, maxOutputTokens: 16_384, reasoning: false, vision: false });
+    // A direct vendor matched through OpenRouter keeps the limits.
+    expect(lookup('anthropic', 'claude-sonnet-4-5-20250929')).toMatchObject({ contextWindow: 1_000_000, maxOutputTokens: 64_000 });
+    expect(lookup('openrouter', 'vendor/missing')).toBeUndefined();
+    expect(lookup('custom', 'anything')).toBeUndefined();
+    expect(http.calls).toHaveLength(calls);
+  });
+
   it('treats a persisted snapshot without tiers as absent', async () => {
     const { store, p1, service } = setup();
     await service().search(p1, search({ provider: 'openrouter' }));

@@ -21,6 +21,7 @@ import {
   type AgentStatus,
   type AgentTerminalReasonCode,
   type GuidanceProfile,
+  type ModelProviderKind,
   type RepositoryGuidanceSnapshot,
   type RunnerAgentsConfig,
   type RunnerOperation,
@@ -53,6 +54,8 @@ import {
 import { AgentEventStore } from './agent-event-store.js';
 import type { AgentCheckpointStore } from './agent-checkpoints.js';
 import type { ModelProfileStateRepository } from './model-profile-state-repository.js';
+import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
+import { agentModelWindow } from './agent-model-window.js';
 import {
   DockerAgentGatewayControl,
   isDefiniteIssueRefusal,
@@ -92,6 +95,8 @@ type PricedAgentModelProfile = AgentModelProfile & {
   /** The ledger key of the stable profile: a saved profile's id, or the static profile's id, namespaced. */
   spendProfileKey: string;
   revisionId: string | null;
+  /** The cached catalog's limits and capabilities of a saved profile's model, when it knows them. */
+  catalog?: CachedModelCapabilities | undefined;
 };
 
 const BROKERED_ONLY: ReadonlySet<AgentProxyOperation> = new Set(BROKERED_ONLY_PROXY_OPERATIONS);
@@ -216,6 +221,11 @@ export type AgentManagerDependencies = {
    * reads). Absent means never: only a coding workflow's broker can execute them.
    */
   permitsBrokeredOperations?: ((ownerId: string, workspaceId: string) => boolean) | undefined;
+  /**
+   * The cached model catalog's limits and capabilities of a saved profile's model. Never makes a
+   * provider request; absent or unknown means the window is derived from the profile and budget alone.
+   */
+  modelCapabilities?: ((provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined) | undefined;
 };
 
 /**
@@ -2022,7 +2032,8 @@ export class AgentManager {
           maxInputTokens: rev.limits.maxInputTokens,
           maxOutputTokens: rev.limits.maxOutputTokens,
           maxCostMicros: rev.limits.maxCostMicros,
-          maxProxyOperations: rev.maxProxyOperations
+          maxProxyOperations: rev.maxProxyOperations,
+          catalog: this.catalogCapabilities(provider, rev.model)
         };
       }
     }
@@ -2038,6 +2049,15 @@ export class AgentManager {
       spendProfileKey: staticProfileSpendKey(staticProfile.id),
       revisionId: null
     };
+  }
+
+  private catalogCapabilities(provider: ModelProviderKind, model: string): CachedModelCapabilities | undefined {
+    try {
+      return this.dependencies.modelCapabilities?.(provider, model);
+    } catch {
+      // The catalog only narrows the window; without it the profile and budget still bound it.
+      return undefined;
+    }
   }
 
   private publicStatus(record: AgentRecord) {
@@ -2153,13 +2173,19 @@ export class AgentManager {
     session: AgentRuntimeSession,
     toolOutcomes: readonly AgentToolOutcome[]
   ): AgentStartRecord {
-    const contextWindow = Math.min(2_000_000, profile.maxInputTokens + profile.maxOutputTokens);
+    const { contextWindow, maxTokens } = agentModelWindow({
+      profileMaxInputTokens: profile.maxInputTokens,
+      profileMaxOutputTokens: profile.maxOutputTokens,
+      budgetMaxInputTokens: record.budget.maxInputTokens,
+      budgetMaxOutputTokens: record.budget.maxOutputTokens,
+      catalog: profile.catalog
+    });
     const base: AgentStartRecord = {
       type: 'start', requestId: randomUUID(), agentId: record.id, prompt, tools: record.proxyOperations,
       gateway: { profile: profile.id, lease },
       model: {
         id: profile.model, name: profile.displayName, api: profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions', reasoning: false,
-        contextWindow, maxTokens: Math.min(record.budget.maxOutputTokens, profile.maxOutputTokens, contextWindow),
+        contextWindow, maxTokens,
         cost: {
           input: profile.inputMicrosPerMillionTokens / 1_000_000,
           output: profile.outputMicrosPerMillionTokens / 1_000_000,

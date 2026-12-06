@@ -17,7 +17,7 @@ import { AutomationService, type AutomationOperationResult } from './automation-
 import { AgentPolicyService } from './agent-governance/policy-service.js';
 import { CodingActionBroker } from './agent-governance/action-broker.js';
 import { DEFAULT_NPM_REGISTRY } from './package-builder.js';
-import { HarnessError, type RunnerResponse } from '@cloud-harness/contracts';
+import { HarnessError, type ModelProviderKind, type RunnerResponse } from '@cloud-harness/contracts';
 import { SecretKeyring } from './secret-keyring.js';
 import { createRunnerDecisionPlane } from './decision-plane/runner-decision-plane.js';
 import { ExecutionRiskAdvisor } from './decision-plane/execution-risk-advisor.js';
@@ -25,6 +25,7 @@ import { StateStore } from './state-store.js';
 import { WorkspaceService } from './workspace-service.js';
 import { DockerAgentGatewayControl } from './agent-gateway-control.js';
 import { ModelProfileStateRepository } from './model-profile-state-repository.js';
+import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { CloudflareAccessOAuthProvider } from './cloudflare-access-oauth-provider.js';
 import { OAuthGrantSettingsService } from './oauth-grant-settings-service.js';
 import { GithubNotificationAdapter, McpEventNotificationAdapter } from './notifications/notification-adapters.js';
@@ -112,7 +113,13 @@ const artifacts = new ArtifactStore(store.database, {
 });
 const gatewayControl = config.agents ? new DockerAgentGatewayControl(config.agentGatewayContainer) : undefined;
 const modelProfiles = keyring ? new ModelProfileStateRepository(store.database, keyring) : undefined;
-const service = new WorkspaceService(config, store, metadata, githubInstallations, githubBinding, artifacts, { modelProfiles, ...(gatewayControl !== undefined ? { gateway: gatewayControl } : {}) });
+// The catalog lives in the control service, which is built after the workspace service, so the lookup binds late.
+const catalogLookup: { capabilities?: (provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined } = {};
+const service = new WorkspaceService(config, store, metadata, githubInstallations, githubBinding, artifacts, {
+  modelProfiles,
+  modelCapabilities: (provider, model) => catalogLookup.capabilities?.(provider, model),
+  ...(gatewayControl !== undefined ? { gateway: gatewayControl } : {})
+});
 const decisionPlane = createRunnerDecisionPlane({
   purposes: config.decisionPlanePurposes,
   typesafeEgress: config.typesafeEgress,
@@ -124,6 +131,7 @@ const decisionPlane = createRunnerDecisionPlane({
 });
 service.useDecisionPlane(decisionPlane);
 const controls = new DashboardControlService(config, store, metadata, artifacts, service, githubInstallations, githubBinding, modelProfiles, gatewayControl, keyring, decisionPlane);
+catalogLookup.capabilities = (provider, model) => controls.cachedModelCapabilities(provider, model);
 controls.useDiagnosticLog((record) => logger.warn(record, 'skill library operation failed'));
 // A job row outlives the process that wrote it, so startup is where an import interrupted by a restart is
 // turned into a terminal state rather than left as a spinner that never ends.

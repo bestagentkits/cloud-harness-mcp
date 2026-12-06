@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  COMPACTION_THRESHOLD,
+  MAX_KEEP_RECENT_TOKENS,
+  MIN_COMPACTION_INPUT_TOKENS,
   PROVIDER_MAX_RETRIES,
   PROVIDER_MAX_RETRY_DELAY_MS,
   PROVIDER_RATE_LIMITED_REASON,
   PROVIDER_TRANSIENT_REASON,
+  compactionPolicy,
   providerFailureReason,
   providerRetryPolicy
 } from '../src/session-policy.js';
@@ -63,5 +67,36 @@ describe('provider failure reason', () => {
     'something odd'
   ])('leaves %s unchanged', (error) => {
     expect(providerFailureReason(error)).toBe(error);
+  });
+});
+
+describe('compaction policy', () => {
+  it('compacts at three quarters of the input room the window leaves beside the output cap', () => {
+    const policy = compactionPolicy(132_000, 32_000);
+    expect(policy.enabled).toBe(true);
+    // Pi compacts once the context exceeds contextWindow - reserveTokens.
+    expect(132_000 - policy.reserveTokens).toBe(Math.floor(100_000 * COMPACTION_THRESHOLD));
+    expect(policy.keepRecentTokens).toBe(MAX_KEEP_RECENT_TOKENS);
+  });
+
+  it('keeps the recent tail smaller than the conversation it compacts', () => {
+    const policy = compactionPolicy(20_000, 4_000);
+    const threshold = 20_000 - policy.reserveTokens;
+    expect(threshold).toBe(12_000);
+    expect(policy.keepRecentTokens).toBeLessThan(threshold);
+  });
+
+  it.each([[10_000, 8_000], [4_000, 1], [2, 1]])('stays off for a %i-token window with a %i-token output cap', (window, output) => {
+    expect(window - output).toBeLessThan(MIN_COMPACTION_INPUT_TOKENS);
+    expect(compactionPolicy(window, output).enabled).toBe(false);
+  });
+
+  it('never triggers above the input room, so the compacting request stays inside the window', () => {
+    for (const [window, output] of [[2_000_000, 64_000], [262_144, 16_384], [8_192, 2_048], [5_000, 4_999]] as const) {
+      const policy = compactionPolicy(window, output);
+      expect(window - policy.reserveTokens).toBeLessThanOrEqual(window - output);
+      expect(policy.reserveTokens).toBeGreaterThan(0);
+      expect(policy.keepRecentTokens).toBeGreaterThan(0);
+    }
   });
 });

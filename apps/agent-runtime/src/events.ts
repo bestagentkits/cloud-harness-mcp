@@ -105,6 +105,14 @@ export function projectAgentEvent(
       return { kind: 'queue', steering: event.steering.length, followUp: event.followUp.length };
     case 'auto_retry_start':
       return { kind: 'notice', message: redactor.text(event.errorMessage, maxEventBytes) };
+    case 'compaction_start':
+      return { kind: 'notice', message: `context compaction started (${event.reason})` };
+    case 'compaction_end':
+      if (event.aborted) return { kind: 'notice', message: `context compaction aborted (${event.reason})` };
+      if (event.errorMessage) {
+        return { kind: 'notice', message: redactor.text(`context compaction failed (${event.reason}): ${event.errorMessage}`, maxEventBytes) };
+      }
+      return { kind: 'notice', message: `context compaction finished (${event.reason})` };
     default:
       return undefined;
   }

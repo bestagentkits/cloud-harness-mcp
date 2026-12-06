@@ -35,4 +35,11 @@ describe('session policy alignment', () => {
   ])('names %s the same way on both runtimes', (error) => {
     expect(durable.providerFailureReason(error)).toBe(worker.providerFailureReason(error));
   });
+
+  it.each([[2_000_000, 64_000], [132_000, 32_000], [20_000, 4_000], [10_000, 8_000], [2, 1]])(
+    'derives the same compaction policy for a %i-token window with a %i-token output cap',
+    (window, output) => {
+      expect(durable.compactionPolicy(window, output)).toEqual(worker.compactionPolicy(window, output));
+    }
+  );
 });

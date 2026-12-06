@@ -437,6 +437,21 @@ Agent calls do not refresh the parent workspace idle TTL.
   throttling) or `PROVIDER_TRANSIENT` (provider unavailable, transport failure
   or request timeout), never `LIMIT_EXCEEDED`; the policy is owned by
   [`apps/agent-runtime/src/session-policy.ts`](../apps/agent-runtime/src/session-policy.ts).
+  The runner tells the agent a model window no larger than one request the
+  gateway accepts: the gateway counts one input token per request byte, so the
+  window's input share is the smaller of the profile's per-request input bound
+  and the agent's `maxInputTokens`, divided by four bytes per token, plus an
+  output cap no larger than `maxOutputTokens` or the profile's output bound. For
+  a saved profile whose model the cached model catalog knows, the catalog's
+  context window and output limit narrow it further, never widen it (owner:
+  [`apps/runner/src/agent-model-window.ts`](../apps/runner/src/agent-model-window.ts)).
+  When the conversation passes three quarters of the window's input room, the
+  agent summarises its older turns and keeps the recent ones (auto-compaction;
+  it stays off when the input room is under 4,096 tokens). The summarising call
+  is an ordinary gateway request on the same lease, reserved, charged and
+  refused like any other, and the agent's log shows `context compaction`
+  notices; a refused summary ends the run `LIMIT_EXCEEDED` as any other budget
+  refusal does.
   It also
   reports `lease`, the gateway lease accounting the runner enforces: its
   `state` (`reserved`, `issuing`, `settled`, `unreconciled` or `released`),

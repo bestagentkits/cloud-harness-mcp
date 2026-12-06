@@ -76,3 +76,33 @@ export function providerFailureReason(error: string): string {
       return error;
   }
 }
+
+/** Share of the conversation's input room at which the session compacts. */
+export const COMPACTION_THRESHOLD = 0.75;
+/** Below this much input room, compaction cannot free enough to help and stays off. */
+export const MIN_COMPACTION_INPUT_TOKENS = 4_096;
+/** Most recent conversation kept verbatim when compacting. */
+export const MAX_KEEP_RECENT_TOKENS = 20_000;
+
+export interface CompactionPolicy {
+  readonly enabled: boolean;
+  readonly reserveTokens: number;
+  readonly keepRecentTokens: number;
+}
+
+/**
+ * Auto-compaction against the model window the runner sized for this run. The runner already
+ * bounds `contextWindow` by what the gateway accepts for one request, so compacting at
+ * `COMPACTION_THRESHOLD` of the input room (the window less the output cap) keeps every request,
+ * including the summarizing one, inside the gateway bound. Compaction is an ordinary model request
+ * through the same gateway lease: it is reserved, charged and refused like any other.
+ */
+export function compactionPolicy(contextWindow: number, maxTokens: number): CompactionPolicy {
+  const inputRoom = Math.max(0, contextWindow - maxTokens);
+  const threshold = Math.floor(inputRoom * COMPACTION_THRESHOLD);
+  return {
+    enabled: inputRoom >= MIN_COMPACTION_INPUT_TOKENS,
+    reserveTokens: Math.max(1, contextWindow - threshold),
+    keepRecentTokens: Math.max(1, Math.min(MAX_KEEP_RECENT_TOKENS, Math.floor(threshold * 0.3)))
+  };
+}

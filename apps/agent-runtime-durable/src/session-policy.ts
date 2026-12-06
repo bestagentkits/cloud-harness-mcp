@@ -55,3 +55,24 @@ export function providerFailureReason(error: string): string {
   if (TRANSIENT.test(error)) return PROVIDER_TRANSIENT_REASON + error;
   return error;
 }
+
+export const COMPACTION_THRESHOLD = 0.75;
+export const MIN_COMPACTION_INPUT_TOKENS = 4_096;
+export const MAX_KEEP_RECENT_TOKENS = 20_000;
+
+export interface CompactionPolicy {
+  readonly enabled: boolean;
+  readonly reserveTokens: number;
+  readonly keepRecentTokens: number;
+}
+
+/** Compacts at `COMPACTION_THRESHOLD` of the input room of the window the runner sized for the run. */
+export function compactionPolicy(contextWindow: number, maxTokens: number): CompactionPolicy {
+  const inputRoom = Math.max(0, contextWindow - maxTokens);
+  const threshold = Math.floor(inputRoom * COMPACTION_THRESHOLD);
+  return {
+    enabled: inputRoom >= MIN_COMPACTION_INPUT_TOKENS,
+    reserveTokens: Math.max(1, contextWindow - threshold),
+    keepRecentTokens: Math.max(1, Math.min(MAX_KEEP_RECENT_TOKENS, Math.floor(threshold * 0.3)))
+  };
+}

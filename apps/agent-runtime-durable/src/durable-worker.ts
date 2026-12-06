@@ -26,7 +26,7 @@ import {
 } from './protocol.js';
 import { DurableToolBroker, ToolResultLimitError } from './proxy-tools.js';
 import { RemoteStorage, StorageRpcError, type RemoteStorageOptions } from './remote-storage.js';
-import { providerFailureReason, providerRetryPolicy } from './session-policy.js';
+import { compactionPolicy, providerFailureReason, providerRetryPolicy } from './session-policy.js';
 
 export const CONTROLLED_SYSTEM_PROMPT = [
   'You are a bounded coding agent.',
@@ -250,7 +250,8 @@ class DurableAgentWorker implements DurableWorker {
       settings: {
         stream: providerRetryPolicy(this.#start.limits.deadlineMs),
         retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 },
-        compaction: { enabled: false },
+        // Background compaction would race the run's own requests for the same lease, so it stays off.
+        compaction: { ...compactionPolicy(this.#start.model.contextWindow, this.#start.model.maxTokens), backgroundTokens: 0 },
         progress: { partialIntervalMs: this.#options.partialIntervalMs ?? PROGRESS_INTERVAL_MS, outputIntervalMs: PROGRESS_INTERVAL_MS }
       },
       onReport: () => undefined

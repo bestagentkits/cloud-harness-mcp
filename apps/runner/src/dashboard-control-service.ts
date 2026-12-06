@@ -8,7 +8,7 @@ import {
   type AgentModelPricing, type AgentModelProfileInput, type AgentModelProfileMetadata, type AgentModelProfileUpdateInput,
   type GitHubStatusResult,
   type MetadataRunnerRequest, type ModelCatalogPriceRef, type ModelConnectionVerifyInput, type ModelProfileCreateToolInput,
-  type ModelProfileEscalation, type ModelProfileUpdateToolInput, type ModelProfileValidateInput,
+  type ModelProfileEscalation, type ModelProfileUpdateToolInput, type ModelProviderKind, type ModelProfileValidateInput,
   type ModelProfileValidateResult, type ModelSpendSummaryToolResult, type ModelToolOperation, type RunnerConfig,
   type RunnerPrincipalSelector, type RunnerResponse
 } from '@cloud-harness/contracts';
@@ -94,7 +94,7 @@ import {
 } from './model-profile-guard.js';
 import { ModelToolIdempotencyStore, modelToolFingerprint } from './model-tool-idempotency.js';
 import { ProfileChangeRefusal, modelToolResult, ownerApprovalRequired } from './model-tool-operations.js';
-import { ModelCatalogService } from './model-catalog/model-catalog-service.js';
+import { ModelCatalogService, type CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { reviewPricing, savedPriceProvenance } from './model-catalog/pricing-review.js';
 import { createProviderHttpClient, type ProviderHttpClient } from './model-provider-http.js';
 import { ModelConnectionVerifier } from './model-verification/model-connection-verifier.js';
@@ -2009,6 +2009,19 @@ export class DashboardControlService {
         warnPercent: policy.warnPercent
       }
     );
+  }
+
+  /**
+   * The cached catalog limits and capabilities of a saved profile's model, for sizing an agent's
+   * model window. Never makes a provider request; unknown or unavailable means undefined.
+   */
+  cachedModelCapabilities(provider: ModelProviderKind, model: string): CachedModelCapabilities | undefined {
+    if (!this.modelProfiles) return undefined;
+    try {
+      return this.catalog().cachedModelCapabilities()(provider, model);
+    } catch {
+      return undefined;
+    }
   }
 
   private catalogService?: ModelCatalogService;

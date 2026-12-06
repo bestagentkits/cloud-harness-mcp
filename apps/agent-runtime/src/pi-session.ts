@@ -8,7 +8,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { ControlledResourceLoader } from './controlled-resources.js';
 import type { ProxyToolBroker } from './proxy-tools.js';
-import { providerRetryPolicy } from './session-policy.js';
+import { compactionPolicy, providerRetryPolicy } from './session-policy.js';
 import type { StartRecord, Usage } from './protocol-schemas.js';
 import type { SessionMessage } from './session-replay.js';
 
@@ -92,11 +92,12 @@ export function assertExactTools(session: AgentSessionLike, expectedNames: reado
 
 /**
  * Settings of every controlled Pi session: no extensions, skills, prompts or themes; provider
- * retries bounded by the agent deadline; the proxy tools only.
+ * retries bounded by the agent deadline; auto-compaction against the runner-sized window; the
+ * proxy tools only.
  */
 export function controlledSessionSettings(start: StartRecord) {
   return {
-    compaction: { enabled: false },
+    compaction: compactionPolicy(start.model.contextWindow, start.model.maxTokens),
     retry: {
       enabled: false,
       maxRetries: 0,

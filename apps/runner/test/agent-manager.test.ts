@@ -6,7 +6,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { ModelProfileIdSchema, RunnerAgentsConfigSchema, buildRepositoryGuidanceSnapshot, type RunnerOperation } from '@cloud-harness/contracts';
 import { createHash, randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentManager } from '../src/agent-manager.js';
+import { AgentManager, type AgentManagerDependencies } from '../src/agent-manager.js';
 import { DurableCleanupError, DurableSessionStore } from '../src/durable-session-store.js';
 import { DockerAgentGatewayControl, type AgentGatewayControl, type AgentLeaseGrant, type AgentLeaseRevocation, type AgentLeaseSettlement } from '../src/agent-gateway-control.js';
 import * as dockerEngine from '../src/docker-engine.js';
@@ -1298,6 +1298,68 @@ describe('agent repository guidance bootstrap', () => {
       // that missed the credential would resolve as custom and report twice that.
       expect(await startRecordCost(launcher)).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 });
       await manager.stop();
+    });
+  });
+
+  describe('start record model window', () => {
+    async function startRecordModel(launcher: FakeLauncher): Promise<{ contextWindow: number; maxTokens: number; reasoning: boolean }> {
+      await vi.waitFor(() => expect(launcher.inputs).toHaveLength(1));
+      let line: string | undefined;
+      await vi.waitFor(() => {
+        const buffered = launcher.inputs[0]!.read() as Buffer | null;
+        line = buffered?.toString('utf8').split('\n').find((candidate) => candidate.includes('"type":"start"'));
+        expect(line).toBeDefined();
+      });
+      return (JSON.parse(line!) as { model: { contextWindow: number; maxTokens: number; reasoning: boolean } }).model;
+    }
+
+    function savedProfileManager(modelCapabilities?: AgentManagerDependencies['modelCapabilities']) {
+      const directory = mkdtempSync(join(tmpdir(), 'agent-manager-window-'));
+      directories.push(directory);
+      const store = new StateStore(join(directory, 'state.db'));
+      openStores.push(store);
+      const ownerId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+      const record = workspace('network-none', ownerId);
+      store.create(record);
+      const launcher = new FakeLauncher();
+      const manager = new AgentManager(agentsConfig, store, {
+        repository: new AgentStateRepository(store.database, agentsConfig.limits),
+        launcher,
+        gateway: new FakeGateway(),
+        toolExecutor: vi.fn(async () => ({ ok: true as const, message: 'read', data: {}, truncated: false })),
+        modelProfiles: createCachedProfile(store, ownerId),
+        modelCapabilities
+      });
+      return { manager, record, launcher };
+    }
+
+    it('sizes the window by what the gateway accepts for one request when the catalog does not know the model', async () => {
+      const { manager, record, launcher } = savedProfileManager(() => undefined);
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
+      // The gateway counts one input token per request byte, about four bytes per real token.
+      expect(await startRecordModel(launcher)).toMatchObject({ contextWindow: 2_500 + 2_000, maxTokens: 2_000, reasoning: false });
+      await manager.stop();
+    });
+
+    it('narrows the window to the cached catalog limits of the routed model', async () => {
+      const lookup = vi.fn(() => ({ contextWindow: 3_000, maxOutputTokens: 1_000, reasoning: true, vision: true }));
+      const { manager, record, launcher } = savedProfileManager(lookup);
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
+      expect(await startRecordModel(launcher)).toMatchObject({ contextWindow: 3_000, maxTokens: 1_000 });
+      expect(lookup).toHaveBeenCalledWith('openai', 'openai/gpt-5');
+      await manager.stop();
+    });
+
+    it('never widens the window past the gateway bound, and falls back when the catalog lookup fails', async () => {
+      const wide = savedProfileManager(() => ({ contextWindow: 1_000_000, maxOutputTokens: 100_000, reasoning: false, vision: false }));
+      await wide.manager.dispatch(wide.record.ownerId, wide.record, 'agent_spawn', spawnInput(wide.record, { profileId: 'cached' }));
+      expect(await startRecordModel(wide.launcher)).toMatchObject({ contextWindow: 4_500, maxTokens: 2_000 });
+      await wide.manager.stop();
+
+      const failing = savedProfileManager(() => { throw new Error('catalog snapshot unreadable'); });
+      await failing.manager.dispatch(failing.record.ownerId, failing.record, 'agent_spawn', spawnInput(failing.record, { profileId: 'cached' }));
+      expect(await startRecordModel(failing.launcher)).toMatchObject({ contextWindow: 4_500, maxTokens: 2_000 });
+      await failing.manager.stop();
     });
   });
 });
