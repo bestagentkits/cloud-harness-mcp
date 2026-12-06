@@ -79,6 +79,11 @@ export type CodingWorkflowRow = {
    * so its branch, commit message and pull request name the run instead of an issue number.
    */
   run_kind?: 'interactive' | undefined;
+  /**
+   * For an interactive remediation run: the ship run whose leased branch it updates. Its commit goes on
+   * top of the leased commit (its base) on the existing branch, and its push is an update push.
+   */
+  remediates_run_id?: string | null | undefined;
 };
 
 /** What the automation engine lends the coding engine: owner-scoped operations and guarded workflow updates. */
@@ -234,6 +239,17 @@ export function interactiveCommitMessage(workflowId: string): string {
     'feat: apply an interactive agent change',
     '',
     'Automated change by a Cloud Harness agent under a capability preset, verified by the runner before it was committed.',
+    '',
+    workflowTrailer(workflowId)
+  ].join('\n');
+}
+
+/** The message a remediation run commits with: it updates the pull request of an earlier ship run. */
+export function remediationCommitMessage(workflowId: string): string {
+  return [
+    'fix: address pull request feedback',
+    '',
+    'Automated update by a Cloud Harness agent remediation run, verified by the runner before it was committed.',
     '',
     workflowTrailer(workflowId)
   ].join('\n');
@@ -454,7 +470,7 @@ export class CodingWorkflowEngine {
     switch (row.coding_phase) {
       case 'VERIFY': return await this.verify(row, binding);
       case 'COMMIT': return await this.commit(row, binding);
-      case 'PUSH': return await this.push(row, binding);
+      case 'PUSH': return row.remediates_run_id ? await this.updatePush(row, binding) : await this.push(row, binding);
       case 'PR': return await this.openPullRequest(row, binding);
       default: return;
     }
@@ -579,7 +595,10 @@ export class CodingWorkflowEngine {
     // attempt; on a first attempt either one was made by someone else and is never adopted.
     const replay = record.state !== 'INTENT';
     if (!this.broker.dispatched(record)) return;
-    const created = await this.host.call(row.owner_id, 'git_checkout', { workspaceId, ref: branch, create: true });
+    // A remediation run commits on the leased branch it is already on (HEAD is the leased commit, checked
+    // above); only a run that publishes a new branch creates it.
+    const created = row.remediates_run_id ? { ok: true } as AutomationOperationResult
+      : await this.host.call(row.owner_id, 'git_checkout', { workspaceId, ref: branch, create: true });
     if (!created.ok) {
       if (!replay) {
         if (retryable(created)) {
@@ -714,6 +733,117 @@ export class CodingWorkflowEngine {
     if (remote.oid !== null) return this.refused(row, binding, record, 'BRANCH_EXISTS', startedAt);
     // The branch is absent after a definite failure.
     this.stepFailed(row, binding, record, pushed, startedAt);
+  }
+
+  /**
+   * The update push of a remediation run: its own verified commit, whose only parent is the leased
+   * commit, moves the leased `agent/` branch from exactly that commit. It is decided by the gate as
+   * `update_branch` (which the run's preset and the owner's policy must admit, re-evaluated against the
+   * pinned revisions here, so a policy or preset narrowed mid-run refuses it), and it is a
+   * compare-and-swap (`expectedRemoteOid`), never a force push: whatever moved the branch since the
+   * runner last pushed it makes it fail as LEASE_STALE. The expected commit comes from the runner's lease,
+   * never from a fresh remote read, a caller or the agent. A replay after a lost answer is recognised by
+   * the push's idempotency key (or the branch already at this commit) and never pushes twice.
+   */
+  private async updatePush(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
+    const workspaceId = binding.workspaceId;
+    const branch = row.branch;
+    const commitSha = row.commit_sha;
+    const base = row.base_oid;
+    if (!workspaceId || !branch || !commitSha || !SHA.test(commitSha) || !base) {
+      this.host.fail(row.id, 'WORKSPACE_LOST');
+      return;
+    }
+    const publish = this.host.publish;
+    if (!publish) {
+      this.host.fail(row.id, 'COMMIT_UNVERIFIED');
+      return;
+    }
+    const key = `automation:${row.id}:update-push`;
+    const descriptor: AgentActionDescriptorInput = { version: 1, actionClass: 'update_branch', repository: binding.repository, branch };
+    const lease = this.broker.heldLease(row.owner_id, row.id);
+    const admission = await this.gate(row, binding, 'update_push', key, descriptor);
+    if (!admission) return;
+    const { record } = admission;
+    if (record.state === 'APPLIED') return this.updated(row, base, commitSha);
+    if (record.state !== 'INTENT' && record.state !== 'DISPATCHED' && record.state !== 'UNKNOWN') {
+      this.host.fail(row.id, 'CODING_PUBLISH_FAILED');
+      return;
+    }
+    // Checked before every attempt that may send: the kill switch, and the lease still held by this run
+    // on the branch and at the commit this run's commit was made on top of.
+    if (!this.broker.remediationEnabled) return this.refuseUpdate(row, binding, record, 'REMEDIATION_DISABLED');
+    if (!lease || lease.branch !== branch) return this.refuseUpdate(row, binding, record, 'LEASE_NOT_OWNED');
+    if (lease.headSha !== base && !(record.state !== 'INTENT' && lease.headSha === commitSha)) return this.refuseUpdate(row, binding, record, 'LEASE_STALE');
+    const startedAt = this.host.now();
+    if (!this.broker.dispatched(record)) return;
+    const decided: { inspected: boolean; stagingFailed: boolean; refusal: string | null } = { inspected: false, stagingFailed: false, refusal: null };
+    const pushed = await publish(row.owner_id, {
+      workspaceId, refspec: `${commitSha}:refs/heads/${branch}`, forceWithLease: true, expectedRemoteOid: base, idempotencyKey: record.idempotencyKey
+    }, {
+      sha: commitSha,
+      base,
+      // The commit must be this run's own with the leased commit as its only parent, so the update is a
+      // fast-forward of the branch; every path it changes is gated again.
+      verify: async (commit) => {
+        decided.inspected = true;
+        try {
+          decided.refusal = await this.verifyPublished(row, binding, key, branch, commitSha, commit);
+        } catch {
+          decided.refusal = 'COMMIT_UNVERIFIED';
+        }
+        return decided.refusal;
+      },
+      stagingFailed: () => { decided.stagingFailed = true; }
+    });
+    if (decided.inspected && (row.push_unverified_attempts ?? 0) > 0) this.host.update(row.id, { push_unverified_attempts: 0 });
+    if (decided.refusal !== null) return this.refused(row, binding, record, decided.refusal, startedAt);
+    if (pushed.ok) {
+      this.broker.settle(binding, record, 'APPLIED', { branch, commitSha }, startedAt);
+      return this.updated(row, base, commitSha);
+    }
+    // The remote is read only to reconcile this push's own outcome, never to choose what to move from.
+    const remote = await this.remoteBranch(row.owner_id, workspaceId, branch);
+    if (remote.readable && remote.oid === commitSha) {
+      this.broker.settle(binding, record, 'APPLIED', { branch, commitSha }, startedAt);
+      return this.updated(row, base, commitSha);
+    }
+    const ambiguous = retryable(pushed) || pushed.error?.code === 'CONFLICT';
+    if (!remote.readable) {
+      if (ambiguous) return this.blocked(row, binding, record, startedAt);
+      return this.stepFailed(row, binding, record, pushed, startedAt);
+    }
+    // Someone else moved or deleted the branch since the runner pushed it: never overwritten.
+    if (remote.oid !== base) return this.refused(row, binding, record, 'LEASE_STALE', startedAt);
+    if (ambiguous) {
+      if (decided.stagingFailed) {
+        const attempts = (row.push_unverified_attempts ?? 0) + 1;
+        if (attempts >= MAX_UNVERIFIED_PUSH_ATTEMPTS) return this.refused(row, binding, record, 'COMMIT_UNVERIFIED', startedAt);
+        this.host.update(row.id, { push_unverified_attempts: attempts });
+      }
+      // The branch provably still holds the leased commit: nothing was published, so try again.
+      this.broker.settle(binding, record, 'UNKNOWN', { errorCode: bounded(pushed.error?.code ?? 'UNKNOWN') }, startedAt);
+      this.retryLater(row);
+      return;
+    }
+    this.stepFailed(row, binding, record, pushed, startedAt);
+  }
+
+  /** The update push landed: the lease moves to the pushed commit and the run completes on its pull request. */
+  private updated(row: CodingWorkflowRow, base: string, commitSha: string): void {
+    const lease = this.broker.heldLease(row.owner_id, row.id);
+    if (!lease || !this.broker.advanceLease(row.owner_id, row.id, base, commitSha)) {
+      // The push is the run's own, but the lease no longer follows it; the next remediation must not trust it.
+      this.host.fail(row.id, 'LEASE_STALE');
+      return;
+    }
+    this.done(row, lease.prNumber, lease.prUrl);
+  }
+
+  /** An update push the runner refused before dispatch: recorded on its receipt, and the run fails with the code. */
+  private refuseUpdate(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, code: CodingErrorCode): void {
+    this.broker.settle(binding, record, 'REJECTED', { errorCode: code }, this.host.now());
+    this.host.fail(row.id, code);
   }
 
   private async openPullRequest(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
@@ -1058,6 +1188,7 @@ export class CodingWorkflowEngine {
   }
 
   private commitMessage(row: CodingWorkflowRow): string {
+    if (row.remediates_run_id) return remediationCommitMessage(row.id);
     if (row.run_kind === 'interactive') return interactiveCommitMessage(row.id);
     return codingCommitMessage(row.resource_number, this.snapshotOf(row).name, row.id);
   }

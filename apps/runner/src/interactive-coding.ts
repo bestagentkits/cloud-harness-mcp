@@ -26,6 +26,7 @@ type RunRow = {
   id: string; owner_id: string; workspace_id: string; agent_id: string; agent_generation: number; resource_number: number;
   rule_snapshot_json: string; project_id: string | null; coding_phase: string; base_oid: string | null; branch: string | null;
   commit_sha: string | null; pr_number: number | null; push_unverified_attempts: number; approval_generation: number; step_failures: number;
+  remediates_run_id: string | null;
 };
 
 export type InteractiveCodingOptions = {
@@ -42,6 +43,16 @@ export type InteractiveCodingOptions = {
   now?: () => number;
   log?: ((record: Record<string, unknown>) => void) | undefined;
 };
+
+/** A JSON object from a tool's output, or undefined when it is not one. */
+function jsonRecord(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function outputOf(result: AutomationOperationResult): string {
   const output = (result.data as { output?: unknown } | undefined)?.output;
@@ -94,7 +105,9 @@ export class InteractiveCodingDriver {
       branchProtection: options.branchProtection,
       update: (id, fields) => this.update(id, fields),
       fail: (id, code) => { this.finish(id, 'FAILED', code, {}); },
-      complete: (id, fields, outcome) => { this.finish(id, 'COMPLETED', outcome ?? null, fields); },
+      // Merged, or entered the merge queue: either way the lease closes, since an update push would
+      // drop a queued pull request from the queue. A queue that later ejects it needs a new ship run.
+      complete: (id, fields, outcome) => { this.finish(id, 'COMPLETED', outcome ?? null, fields, true); },
       now: () => this.now()
     });
   }
@@ -133,8 +146,14 @@ export class InteractiveCodingDriver {
       for (const { id } of running) this.finish(id, 'FAILED', 'CODING_DISABLED', {});
       return;
     }
+    if (!this.broker.remediationEnabled) {
+      // The remediation kill switch: running remediation runs stop before they can push again.
+      const running = this.database.prepare(`SELECT id FROM interactive_coding_runs WHERE remediates_run_id IS NOT NULL
+        AND state IN ('RUNNING', 'WAITING_FOR_HUMAN')`).all() as { id: string }[];
+      for (const { id } of running) this.finish(id, 'FAILED', 'REMEDIATION_DISABLED', {});
+    }
     const due = this.database.prepare(`SELECT id, owner_id, workspace_id, agent_id, agent_generation, resource_number, rule_snapshot_json, project_id,
-      coding_phase, base_oid, branch, commit_sha, pr_number, push_unverified_attempts, approval_generation, step_failures
+      coding_phase, base_oid, branch, commit_sha, pr_number, push_unverified_attempts, approval_generation, step_failures, remediates_run_id
       FROM interactive_coding_runs WHERE state = 'RUNNING' AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ${BATCH}`)
       .all(this.now()) as RunRow[];
     for (const row of due) {
@@ -164,7 +183,8 @@ export class InteractiveCodingDriver {
       return;
     }
     if (binding.coding !== null && row.base_oid === null) {
-      await this.recordBase(row, binding.coding.baseBranch);
+      if (row.remediates_run_id !== null) await this.recordLeaseBase(row);
+      else await this.recordBase(row, binding.coding.baseBranch);
       return;
     }
     const status = this.agentStatus(row);
@@ -214,12 +234,64 @@ export class InteractiveCodingDriver {
   }
 
   /**
+   * Records the base of a remediation run: the commit the runner last pushed to the leased branch, read
+   * from the lease (never from the remote or the caller). The checkout's HEAD must be exactly that commit,
+   * so the update carries nothing the runner did not gate; the remote branch must still hold it; and the
+   * leased pull request must still be open on this branch at that commit. A pull request merged or closed
+   * outside the runner closes the lease, so no later remediation can push onto it; anything else that does
+   * not match stops the run as LEASE_STALE before the agent's change is committed. A read that fails is
+   * asked again a bounded number of times.
+   */
+  private async recordLeaseBase(row: RunRow): Promise<void> {
+    const lease = this.broker.heldLease(row.owner_id, row.id);
+    if (!lease || lease.branch !== row.branch) {
+      this.finish(row.id, 'FAILED', 'LEASE_NOT_OWNED', {});
+      return;
+    }
+    const [log, remote, view] = await Promise.all([
+      this.call(row.owner_id, 'git_log', { workspaceId: row.workspace_id, limit: 1 }),
+      this.call(row.owner_id, 'github_read', { workspaceId: row.workspace_id, action: 'ref_get', ref: `refs/heads/${lease.branch}` }),
+      this.call(row.owner_id, 'github_read', { workspaceId: row.workspace_id, action: 'pr_view', prNumber: lease.prNumber })
+    ]);
+    const head = outputOf(log).split('\t')[0]?.trim() ?? '';
+    const parsed = remote.ok ? jsonRecord(outputOf(remote)) : undefined;
+    const pr = view.ok ? jsonRecord(outputOf(view)) : undefined;
+    const readable = log.ok && SHA.test(head)
+      && (parsed?.exists === false || (parsed?.exists === true && typeof parsed.oid === 'string'))
+      && typeof pr?.state === 'string' && typeof pr.headRefOid === 'string';
+    if (!readable) {
+      const attempts = row.step_failures + 1;
+      if (attempts >= MAX_BASE_ATTEMPTS) this.finish(row.id, 'FAILED', 'BASE_UNVERIFIED', {});
+      else this.update(row.id, { step_failures: attempts, next_attempt_at: this.now() + BASE_RETRY_MS });
+      return;
+    }
+    if (pr.state !== 'OPEN') {
+      // Merged or closed on GitHub: the branch is no longer this run's pull request to update.
+      this.broker.releaseLease(row.id, true);
+      this.finish(row.id, 'FAILED', 'LEASE_STALE', {});
+      return;
+    }
+    if (head !== lease.headSha || parsed?.exists !== true || parsed.oid !== lease.headSha
+      || pr.headRefOid !== lease.headSha || pr.headRefName !== lease.branch) {
+      this.finish(row.id, 'FAILED', 'LEASE_STALE', {});
+      return;
+    }
+    this.update(row.id, { base_oid: lease.headSha, step_failures: 0, next_attempt_at: this.now() });
+  }
+
+  /**
    * A run whose pull request is open ends here, except one admitted under `full-autonomy`: it goes on to
    * the merge step, where the gate and the readiness checks decide whether it merges at all.
    */
   private completed(id: string, fields: Record<string, string | number | null>): void {
     if (fields.coding_phase === ('DONE' satisfies CodingPhase) && typeof fields.pr_number === 'number') {
-      const run = this.database.prepare('SELECT preset FROM interactive_coding_runs WHERE id = ?').get(id) as { preset: string } | undefined;
+      const run = this.database.prepare('SELECT owner_id, preset, remediates_run_id FROM interactive_coding_runs WHERE id = ?')
+        .get(id) as { owner_id: string; preset: string; remediates_run_id: string | null } | undefined;
+      // A ship run's branch and pushed commit are leased once its pull request opened, so a later
+      // remediation run can prove the branch is this run's own; the merge step keeps holding it.
+      if (run && run.remediates_run_id === null && typeof fields.pr_url === 'string') {
+        this.broker.openBranchLease(run.owner_id, id, fields.pr_number, fields.pr_url, run.preset === 'full-autonomy');
+      }
       if (run?.preset === 'full-autonomy') {
         this.update(id, { ...fields, coding_phase: 'MERGE' satisfies CodingPhase, step_failures: 0, next_attempt_at: this.now() });
         return;
@@ -263,9 +335,11 @@ export class InteractiveCodingDriver {
     return Number(result.changes) === 1;
   }
 
-  private finish(id: string, state: 'FAILED' | 'COMPLETED', code: string | null, fields: Record<string, string | number | null>): void {
+  /** Ends a run and releases the branch lease it held; `close`: its pull request merged or entered the merge queue, which closes the lease. */
+  private finish(id: string, state: 'FAILED' | 'COMPLETED', code: string | null, fields: Record<string, string | number | null>, close = false): void {
     const { sql, values } = this.assignments(fields);
     this.database.prepare(`UPDATE interactive_coding_runs SET state = ?, error_code = ?, updated_at = ?${sql}
       WHERE id = ? AND state IN ('RUNNING', 'WAITING_FOR_HUMAN')`).run(state, code === null ? null : code.slice(0, 100), this.now(), ...values, id);
+    this.broker.releaseLease(id, close);
   }
 }

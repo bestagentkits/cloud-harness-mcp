@@ -89,7 +89,7 @@ type WaitingRow = {
 
 const STEP_LABELS: Record<string, string> = {
   verify: 'run the verify command', path_check: 'commit changed paths', commit: 'commit the change',
-  push: 'push the branch', open_pr: 'open the pull request'
+  push: 'push the branch', open_pr: 'open the pull request', update_push: 'update the pull request branch'
 };
 
 const EXPIRY_TITLES = {

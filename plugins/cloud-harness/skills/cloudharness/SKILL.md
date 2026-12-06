@@ -26,7 +26,7 @@ This skill grants no credentials, host access, Docker or deployment authority, o
 | List the repositories you can open (personal and organizations), or create a new organization repository and bootstrap it (only when the user explicitly asks) | [GitHub repository discovery and bootstrap](references/github-repository-bootstrap.md) |
 | Read/run repository skills, hooks, knowledge (notes, runbooks, journals), or deployments | [Repository automation](references/repository-automation.md) |
 | Snapshot, list, read, restore, or delete retained artifacts | [Retained artifacts](references/artifacts.md) |
-| Choose a subagent model, check a connection, save an agent model profile, or read estimated model spend | [Models and spend](references/models-and-spend.md) |
+| Choose a subagent model, check a connection, save an agent model profile, read estimated model spend, or spawn a preset agent that ships or remediates a pull request | [Models and spend](references/models-and-spend.md) |
 | Explain where a finished coding-agent run spent time, tokens, and cost; compare profiles; export a run trace | [Agent traces](references/agent-traces.md) |
 | Let the user browse a workspace's files, Git diff, and task states inline (MCP Apps hosts) | [Workspace explorer app](references/workspace-explorer-app.md) |
 | Find a tool missing under `?profile=core` (`tools_discover`), use MCP prompts or `cloudharness://` context resources, act on `error.remediation`, or omit an idempotency key or `profileId` | [Profiles, prompts, and remediation](references/profiles-prompts-and-remediation.md) |
