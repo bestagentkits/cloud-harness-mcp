@@ -73,7 +73,8 @@ import { EXECUTOR_HARDENING_ARGS, EXECUTOR_RESOURCE_CEILINGS, TOOLBOX_STALE_AFTE
 import { DEFAULT_NPM_REGISTRY, PackageBuilder } from './package-builder.js';
 import { PACKAGE_OPERATIONS, PackageService, databaseWorkspaceDirectory, type PackageOperation } from './package-service.js';
 import { PackageStore } from './package-store.js';
-import { readVerifiedWorkspaceFile } from './bounded-workspace-file-reader.js';
+import { isRunnerPermissionDenied, readVerifiedWorkspaceFile } from './bounded-workspace-file-reader.js';
+import { ExecutorFileReader, executorFileReadError } from './executor-file-reader.js';
 import { mintPrincipalRepositoryScopedToken, mintPrincipalRepositoryToken, mintRepositoryToken, requiredGitHubPermissions, type GitHubPermissionScope } from './github-app-broker.js';
 import {
   FILE_READ_MAX_BYTES,
@@ -699,10 +700,15 @@ function internalWorkspaceDetail(record: WorkspaceRecord) {
   return { ...publicRecord(record), generation: record.generation };
 }
 
+/** A recipe manifest the runner may not open on the host; it is then read as the workspace user. */
+const DENIED_TO_RUNNER = Symbol('denied-to-runner');
+
 export class WorkspaceService {
   private readonly operations: OperationManager;
   private readonly repoCacheManager: RepositoryCacheManager;
   private readonly instanceId: string;
+  /** Reads checkout files the runner may not open (owner-only files the workspace tools wrote). */
+  private executorFilesReader: ExecutorFileReader | undefined;
   /** The network-disabled tool sandboxes of dependency-access workspaces' agents (see agent-tool-sandbox.ts). */
   private readonly agentSandboxes: AgentToolSandboxes;
   /** The phase-one npm install running now per workspace, shared by concurrent agent spawns. */
@@ -1010,7 +1016,7 @@ export class WorkspaceService {
    */
   private async readTaskRecipeManifests(record: WorkspaceRecord, signal?: AbortSignal): Promise<TaskRecipeManifests> {
     const root = await this.verifiedCheckoutPath(record);
-    const read = async (name: string): Promise<Buffer | null | typeof UNREADABLE_MANIFEST> => {
+    const read = async (name: string): Promise<Buffer | null | typeof UNREADABLE_MANIFEST | typeof DENIED_TO_RUNNER> => {
       const present = await lstat(join(root, name)).then(() => true, (error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') return false;
         throw new HarnessError('UNAVAILABLE', `${name} could not be inspected`, 503, true);
@@ -1019,12 +1025,25 @@ export class WorkspaceService {
       try {
         return await readVerifiedWorkspaceFile(root, name, TASK_RECIPE_LIMITS.maxManifestBytes);
       } catch (error) {
+        if (isRunnerPermissionDenied(error)) return DENIED_TO_RUNNER;
         if (error instanceof HarnessError) return UNREADABLE_MANIFEST;
         throw error;
       }
     };
     const names = [TASK_RECIPE_MANIFEST_FILES.packageJson, TASK_RECIPE_MANIFEST_FILES.npmrc, TASK_RECIPE_MANIFEST_FILES.makefile];
-    const [packageJson, npmrc, makefile] = await Promise.all(names.map(read));
+    const hostReads = await Promise.all(names.map(read));
+    // A manifest the runner may not open (one the workspace tools wrote owner-only) is read as the
+    // workspace user, under the same checks; anything that helper refuses stays unreadable.
+    const denied = names.filter((_, index) => hostReads[index] === DENIED_TO_RUNNER);
+    const helperReads = denied.length > 0
+      ? await this.executorFiles().read({ workspaceId: record.id, workspacePath: record.workspacePath, checkoutPath: root, paths: denied, maxBytes: TASK_RECIPE_LIMITS.maxManifestBytes }, signal)
+      : [];
+    const [packageJson, npmrc, makefile] = hostReads.map((content, index) => {
+      if (content !== DENIED_TO_RUNNER) return content;
+      const read = helperReads.find((entry) => entry.path === names[index]);
+      if (read?.status === 'ok' && read.content) return read.content;
+      return read?.status === 'missing' ? null : UNREADABLE_MANIFEST;
+    });
     const entries = new Set(await readdir(root));
     const working = new Map<string, Buffer | null>();
     names.forEach((name, index) => {
@@ -7227,8 +7246,30 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     // A selected checkout is the read root, with the same confinement the file tools get from the worker.
     const view = this.resolveRepositoryView(record, { repositoryId: input.repositoryId }, 'optional', 'artifacts_snapshot').scoped;
     const repositoryRoot = await this.verifiedCheckoutPath(view);
-    const content = await readVerifiedWorkspaceFile(repositoryRoot, input.path, this.config.maxArtifactBytes);
+    const content = await this.readCheckoutFile(view, repositoryRoot, input.path, this.config.maxArtifactBytes);
     return { ownerId, content, ...(view.repositoryScope ? { repository: view.repositoryScope } : {}) };
+  }
+
+  /**
+   * Reads one checkout file on the host. A file the runner may not open (the workspace tools write
+   * owner-only files as the executor user) is read as that user by the no-network helper instead, under
+   * the same link, file-type, size and confinement checks. A file neither can read is FORBIDDEN.
+   */
+  private async readCheckoutFile(view: WorkspaceRecord, checkoutPath: string, path: string, maxBytes: number): Promise<Buffer> {
+    try {
+      return await readVerifiedWorkspaceFile(checkoutPath, path, maxBytes);
+    } catch (error) {
+      if (!isRunnerPermissionDenied(error)) throw error;
+    }
+    const relativePath = relative(checkoutPath, resolve(checkoutPath, path));
+    const [read] = await this.executorFiles().read({ workspaceId: view.id, workspacePath: view.workspacePath, checkoutPath, paths: [relativePath], maxBytes });
+    if (read?.status === 'ok' && read.content) return read.content;
+    throw executorFileReadError(read && read.status !== 'ok' ? read.status : 'missing');
+  }
+
+  private executorFiles(): ExecutorFileReader {
+    this.executorFilesReader ??= new ExecutorFileReader({ image: this.config.executorImage, instanceId: this.instanceId });
+    return this.executorFilesReader;
   }
 
   async snapshotArtifact(

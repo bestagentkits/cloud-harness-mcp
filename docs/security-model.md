@@ -787,6 +787,18 @@ runner publishes":
   receives no secrets, Docker socket, tools or caches
   ([`apps/runner/src/agent-governance/install-executor.ts`](../apps/runner/src/agent-governance/install-executor.ts)).
   The workspace and the agent stay on `network-none`.
+- **Owner-only workspace files are read as the workspace user.** The workspace
+  tools write files owner-only as the executor user (UID 10001), so a runner
+  that is neither root nor that user cannot open them. Recipe detection and
+  `artifacts_snapshot` then read such a file through a one-shot helper that
+  runs as UID 10001 with `--network none`, `--read-only`, `--cap-drop ALL` and
+  `no-new-privileges`, mounts only that checkout read-only and a private stage
+  beside it, and applies the runner's own checks: no link is followed, only a
+  regular file within the size cap, the resolved path stays inside the
+  checkout, and the opened inode is the one the path names. A file neither can
+  read is `FORBIDDEN`, never `NOT_FOUND`. The `files_write` mode is unchanged
+  ([`apps/runner/src/executor-file-reader.ts`](../apps/runner/src/executor-file-reader.ts),
+  [`test/integration/executor-file-reader.docker.test.ts`](../test/integration/executor-file-reader.docker.test.ts)).
 
 Residual risk: within what the policy allows, the agent can write any content
 to allowed paths, and the verify command runs that content inside the executor.
