@@ -20,8 +20,8 @@ import {
   narrowerPreset
 } from '@cloud-harness/contracts';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type GateEvaluator as GateEvaluatorPort } from './ports.js';
-import { analyzeCommand, DATA_ONLY_PROGRAMS, DOCKER_PROGRAMS, isValidBranchName, PRIVILEGE_PROGRAMS, programName, type GitPush } from './command-analysis.js';
-import { isCiConfiguration, isSecretPath, pathSegments } from './sensitive-paths.js';
+import { analyzeCommand, DATA_ONLY_PROGRAMS, dataOnlyWritesFiles, DOCKER_PROGRAMS, isValidBranchName, PRIVILEGE_PROGRAMS, programName, type GitPush } from './command-analysis.js';
+import { isCiConfiguration, isDependencyManifest, isSecretPath, pathSegments } from './sensitive-paths.js';
 import { actionFingerprint, commandAdmitted, listAdmits, normalizeWorkspacePath, resolveEffectivePolicy } from './policy-merge.js';
 
 /**
@@ -202,6 +202,11 @@ function presetViolation(input: GateInput, effective: EffectivePolicy, actionCla
     return { decision: 'DENY', code: 'PRESET_CLASS_EXCLUDED', source, detail: `the ${preset} preset does not admit ${actionClass}`, rule };
   }
   const { descriptor } = input;
+  // The broker classifies only npm-family manifests as package_install. Under a preset, a change to any
+  // ecosystem's dependency manifest, lockfile or registry configuration counts as one, which no preset admits.
+  if (actionClass !== 'read' && (descriptor.paths ?? []).some((path) => isDependencyManifest(pathSegments(normalizeWorkspacePath(path))))) {
+    return { decision: 'DENY', code: 'PRESET_CLASS_EXCLUDED', source, detail: `the ${preset} preset does not admit package_install (a dependency manifest)`, rule };
+  }
   if (actionClass !== 'read' && (descriptor.paths ?? []).some((path) => {
     const parts = pathSegments(normalizeWorkspacePath(path));
     return isCiConfiguration(parts) || isSecretPath(parts);
@@ -214,12 +219,16 @@ function presetViolation(input: GateInput, effective: EffectivePolicy, actionCla
   return undefined;
 }
 
-/** `research` runs only data-only programs, and only when the analysis read the whole command. */
+/**
+ * `research` runs only data-only programs that write no file (no `sort -o`, no `uniq IN OUT`), and
+ * only when the analysis read the whole command. A command descriptor names no paths, so a write
+ * here would also escape the protected-path check.
+ */
 function readOnlyCommandAllowed(preset: CapabilityPreset, inspection: Inspection): boolean {
   if (preset !== 'research') return true;
   const segments = inspection.segments;
   return segments !== undefined && segments.length > 0 && inspection.pushes.length === 0
-    && segments.every((segment) => DATA_ONLY_PROGRAMS.has(programName(segment[0] ?? '')));
+    && segments.every((segment) => DATA_ONLY_PROGRAMS.has(programName(segment[0] ?? '')) && !dataOnlyWritesFiles(segment));
 }
 
 /** Step 2. Facts that only exist at execution time. */

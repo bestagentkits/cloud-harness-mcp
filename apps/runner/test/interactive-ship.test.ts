@@ -186,6 +186,24 @@ describe('interactive ship-pr runs', () => {
     expect(context.count('git_commit') + context.count('git_push') + context.count('github_action')).toBe(0);
   });
 
+  it.each([
+    ['.github/workflows/x.yml', 'ACTION_DENIED:PRESET_PROTECTED_PATH'],
+    ['.env', 'ACTION_DENIED:PRESET_PROTECTED_PATH'],
+    ['config/.env.production', 'ACTION_DENIED:PRESET_PROTECTED_PATH'],
+    ['requirements.txt', 'ACTION_DENIED:PRESET_CLASS_EXCLUDED']
+  ])('refuses to commit %s when a command the agent ran wrote it, even with every path in scope', async (path, code) => {
+    // exec_run writes no receipt per file, so the path check before the commit is what catches it.
+    const policy: GlobalExecutionPolicy = { ...CODING_GLOBAL_POLICY, preset: 'ship-pr', scope: { ...CODING_GLOBAL_POLICY.scope, pathScopes: ['*'] } };
+    const context = setup({ policy });
+    const binding = context.admit('ship-pr', SHIP);
+    context.checkout.message = `${interactiveCommitMessage(binding.workflowId)}\n`;
+    context.checkout.paths.push(path);
+    context.agentEnds('SUCCEEDED');
+    await context.ticks(8);
+    expect(context.run(binding.workflowId)).toMatchObject({ state: 'FAILED', error_code: code });
+    expect(context.count('git_commit') + context.count('git_push') + context.count('github_action')).toBe(0);
+  });
+
   it('publishes nothing when the agent did not succeed', async () => {
     const context = setup();
     const binding = context.admit('ship-pr', SHIP);

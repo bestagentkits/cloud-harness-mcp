@@ -61,9 +61,12 @@ export function touchesSensitivePaths(paths: readonly string[] | undefined): boo
 const SECRET_DIRECTORIES: ReadonlySet<string> = new Set(['.ssh', '.aws', '.gnupg', '.docker', '.kube', '.azure', '.config/gcloud']);
 /** File names that hold credentials, lower-case. */
 const SECRET_FILES: ReadonlySet<string> = new Set([
-  '.netrc', '.pgpass', '.git-credentials', 'credentials', 'credentials.json', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', '.htpasswd'
+  '.netrc', '.pgpass', '.git-credentials', 'credentials', 'credentials.json', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', '.htpasswd', 'kubeconfig'
 ]);
-const SECRET_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.asc'];
+/** Private keys, certificate and password stores, encrypted secrets and Terraform state (which holds resource secrets in clear). */
+const SECRET_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.asc', '.tfstate', '.tfstate.backup', '.kdbx', '.ppk', '.gpg'];
+/** Cloud service-account key files (`service-account.json`, `service-account-prod.json`, `service_account_key.json`). */
+const SERVICE_ACCOUNT_KEY = /^service[-_]?account.*\.json$/u;
 /** Committed templates of an environment file carry no values. */
 const ENV_TEMPLATE_SUFFIXES = ['.example', '.sample', '.template', '.dist'];
 
@@ -75,7 +78,8 @@ const ENV_TEMPLATE_SUFFIXES = ['.example', '.sample', '.template', '.dist'];
 export function isSecretPath(parts: readonly string[]): boolean {
   const name = parts.at(-1) ?? '';
   if (parts.some((part, index) => SECRET_DIRECTORIES.has(part) || SECRET_DIRECTORIES.has(`${part}/${parts[index + 1] ?? ''}`))) return true;
-  if (SECRET_FILES.has(name) || SECRET_EXTENSIONS.some((extension) => name.endsWith(extension))) return true;
+  if (SECRET_FILES.has(name) || SECRET_EXTENSIONS.some((extension) => name.endsWith(extension)) || SERVICE_ACCOUNT_KEY.test(name)) return true;
+  if (name.startsWith('kubeconfig')) return !ENV_TEMPLATE_SUFFIXES.some((suffix) => name.endsWith(suffix));
   if (name === '.env' || name.startsWith('.env.')) return !ENV_TEMPLATE_SUFFIXES.some((suffix) => name.endsWith(suffix));
   return name.endsWith('.env');
 }

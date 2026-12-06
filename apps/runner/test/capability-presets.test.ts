@@ -160,11 +160,44 @@ describe('preset ceiling in the gate', () => {
     expect(gate({ global: 'safe-coding' }, 'test', { command: ['npm', 'test'] }).decision).toBe('ALLOW');
   });
 
+  it('refuses a data-only program told to write a file under research', () => {
+    for (const command of [
+      ['sort', '-o', 'src/x.ts', 'README.md'], ['sort', '-uo', '.github/workflows/ci.yml', 'README.md'], ['sort', '--output=.env', 'README.md'],
+      ['sort', '--outp', 'src/x.ts', 'README.md'], ['uniq', 'README.md', '.github/workflows/ci.yml'], ['uniq', '-c', 'README.md', 'src/x.ts'],
+      ['uniq', '-f', '1', 'README.md', 'out.txt'], ['uniq', '--', '-in', 'out'], ['tee', 'src/x.ts'], ['split', 'README.md', 'src/part'],
+      ['sort', '-r', '-o', 'x', 'README.md'], ['env', 'sort', '-o', 'x', 'README.md']
+    ]) {
+      expect(gate({ global: 'research' }, 'test', { command }).reasonCode, command.join(' ')).toBe('PRESET_COMMAND_EXCLUDED');
+    }
+    // Reading, filtering and printing stay allowed.
+    for (const command of [['sort', '-r', 'README.md'], ['sort', '-t', ',', '-k', '2', 'data.csv'], ['uniq', '-c', 'README.md'], ['uniq', '-f', '1', 'README.md'], ['uniq', '-']]) {
+      expect(gate({ global: 'research' }, 'test', { command }).decision, command.join(' ')).toBe('ALLOW');
+    }
+    // Outside research the policy alone decides, as before.
+    expect(gate({ global: 'safe-coding' }, 'test', { command: ['sort', '-o', 'src/x.ts', 'README.md'] }).decision).toBe('ALLOW');
+  });
+
   it('never lets a preset change CI definitions or secret files', () => {
     for (const path of ['.github/workflows/ci.yml', './.gitlab-ci.yml', '.env', 'config/.env.production', 'deploy/server.pem', 'home/.ssh/config', 'id_ed25519']) {
       expect(gate({ global: 'full-autonomy' }, 'edit', { paths: [path] }).reasonCode, path).toBe('PRESET_PROTECTED_PATH');
     }
     expect(gate({ global: 'full-autonomy' }, 'edit', { paths: ['.env.example'] }).decision).toBe('ALLOW');
+    // The deny holds under every preset, even where the policy itself would allow the change.
+    for (const preset of CAPABILITY_PRESETS.filter((value) => CAPABILITY_PRESET_CLASSES[value].includes('edit'))) {
+      expect(gate({ global: preset }, 'edit', { paths: ['.github/workflows/ci.yml'] }).reasonCode, preset).toBe('PRESET_PROTECTED_PATH');
+    }
+  });
+
+  it('treats every ecosystem\'s dependency manifest like package.json under a preset', () => {
+    for (const path of ['requirements.txt', 'svc/go.mod', 'crates/core/Cargo.toml', 'pyproject.toml', 'Gemfile.lock', 'pom.xml', '.pypirc', 'package.json']) {
+      for (const actionClass of ['edit', 'vcs_local', 'publish_branch', 'open_pr'] as const) {
+        expect(gate({ global: 'full-autonomy' }, actionClass, { paths: [path] }), `${actionClass} ${path}`).toMatchObject({ decision: 'DENY', reasonCode: 'PRESET_CLASS_EXCLUDED' });
+      }
+    }
+    expect(gate({ global: 'ship-pr' }, 'edit', { paths: ['src/requirements.ts'] }).decision).toBe('ALLOW');
+    // Reading one is still a read, and without a preset the policy alone decides, as before.
+    expect(gate({ global: 'safe-coding' }, 'read', { paths: ['go.mod'] }).decision).toBe('ALLOW');
+    expect(gate({}, 'edit', { paths: ['requirements.txt'] }).decision).toBe('ALLOW');
     // Reading them is a read, which the preset does not restrict further.
     expect(gate({ global: 'safe-coding' }, 'read', { paths: ['.github/workflows/ci.yml'] }).decision).toBe('ALLOW');
     // Without a preset the policy alone decides, exactly as before.
@@ -184,8 +217,11 @@ describe('preset ceiling in the gate', () => {
 describe('isSecretPath', () => {
   it('names credential files and leaves templates and code alone', () => {
     const secret = (path: string) => isSecretPath(pathSegments(path));
-    for (const path of ['.env', '.env.local', 'app/prod.env', '.netrc', '.git-credentials', 'certs/tls.key', 'a/.aws/credentials', '.config/gcloud/x.json', 'keys/id_rsa']) expect(secret(path), path).toBe(true);
-    for (const path of ['.env.example', '.env.sample', 'src/environment.ts', 'docs/keys.md', 'src/key.ts']) expect(secret(path), path).toBe(false);
+    for (const path of ['.env', '.env.local', 'app/prod.env', '.netrc', '.git-credentials', 'certs/tls.key', 'a/.aws/credentials', '.config/gcloud/x.json', 'keys/id_rsa',
+      'infra/terraform.tfstate', 'infra/terraform.tfstate.backup', 'kubeconfig', 'deploy/kubeconfig.yaml', 'vault/team.kdbx', 'keys/putty.ppk',
+      'secrets/db.gpg', 'service-account.json', 'gcp/service_account_key.json', 'serviceaccount-prod.json']) expect(secret(path), path).toBe(true);
+    for (const path of ['.env.example', '.env.sample', 'src/environment.ts', 'docs/keys.md', 'src/key.ts', 'src/tfstate.ts', 'kubeconfig.example',
+      'docs/service-account.md', 'src/accounts.json']) expect(secret(path), path).toBe(false);
   });
 });
 
