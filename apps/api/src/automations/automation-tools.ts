@@ -63,7 +63,7 @@ function runnerFailure(error: { code: AutomationsRunnerErrorCode; message: strin
 function channelInput(spec: AutomationToolSpec, input: Input): Input {
   switch (spec.name) {
     case 'automation_rules_list': return input.connectionId === undefined ? {} : { connectionId: input.connectionId };
-    case 'automation_rule_create': return { connectionId: input.connectionId, name: input.name, match: input.match, action: input.action, enabled: false };
+    case 'automation_rule_create': return { connectionId: input.connectionId, name: input.name, match: input.match, action: input.action, enabled: false, requestedVia: 'mcp' };
     case 'automation_rule_disable': return { id: input.ruleId, expectedGeneration: input.expectedGeneration, enabled: false };
     // One more than asked shows whether the list was cut.
     case 'automation_runs_list': return { ...pick(input, ['ruleId', 'state']), limit: Number(input.limit) + 1 };

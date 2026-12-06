@@ -13,7 +13,7 @@ const TONES: Record<StatusTone, string> = {
 const BY_STATUS: Record<string, StatusTone> = {
   READY: 'success', RUNNING: 'info', ACTIVE: 'success', SUCCEEDED: 'success', COMPLETED: 'success', CONNECTED: 'success', OK: 'success', ENABLED: 'success', SUCCESS: 'success', RECORDED: 'neutral',
   CREATING: 'info', SPAWNING: 'info', PENDING: 'info', QUEUED: 'info', STARTING: 'info', CANCELLING: 'warning', CLOSING: 'warning', IMPORTING: 'info',
-  EXPIRING: 'warning', WAITING: 'warning', ATTENTION: 'warning', DEGRADED: 'warning', STALE: 'warning', ARCHIVED: 'neutral', DISABLED: 'neutral',
+  EXPIRING: 'warning', WAITING: 'warning', WAITING_FOR_HUMAN: 'warning', CONTINUED: 'neutral', ATTENTION: 'warning', DEGRADED: 'warning', STALE: 'warning', ARCHIVED: 'neutral', DISABLED: 'neutral',
   FAILED: 'danger', ERROR: 'danger', EXPIRED: 'danger', CANCELLED: 'neutral', CLOSED: 'neutral', TIMED_OUT: 'danger', TIMEDOUT: 'danger', LIMIT_EXCEEDED: 'danger', REJECTED: 'danger'
 };
 

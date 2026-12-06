@@ -1,18 +1,79 @@
 ---
 title: Approvals
-description: The inbox for held coding agent actions, privilege grants and managed package plans.
+description: One inbox for everything waiting on you, held agent actions, privilege grants, package plans, activation and reconnect requests, with Approve & remember.
 ---
 
 # Approvals
 
-`/dashboard/approvals` is the inbox for three kinds of request that wait for your
-decision:
+`/dashboard/approvals` is the inbox for every request that waits for your decision:
 
-- **Agent actions**: a step of a [coding automation](/dashboard/automations) that the
-  [execution policy](/dashboard/agent-policies) holds for your approval.
+- **Agent actions**: a step of a [coding automation](/dashboard/automations), or a tool call
+  of a running agent, that the [execution policy](/dashboard/agent-policies) holds for your
+  approval.
 - **Privilege grants**: requests to run a command in a workspace that needs your explicit
   approval before the runner will execute it.
 - **Package plans**: requests to install or update a [managed toolbox package](/dashboard/packages).
+- **Activation requests**: a model profile, automation rule or task recipe an AI tool saved
+  disabled, waiting for you to turn it on.
+- **Reconnect requests**: a GitHub or MCP server authorization that broke and needs you to
+  connect it again.
+
+Only you decide, on this page. No AI tool and no agent can approve or deny anything here;
+an AI tool can only wait for your decision.
+
+## Waiting on you
+
+The **Waiting on you** section comes first. It lists every pending request from all
+sources in one place, grouped by kind (**Agent actions**, **Privilege requests**,
+**Package plans**, **Activation requests**, **Reconnect requests**), with the workspace,
+when it was requested and expires, and the shortened digest. The detailed sections for
+each kind follow below it. It shows the 50 newest pending requests; decide some to see
+older ones. The section tells *could not be loaded* (requests may still be waiting) apart
+from *nothing is waiting*.
+
+- **Approve** and **Deny** ask for confirmation, which repeats the digest the decision will
+  name. A request that changed since you saw it is refused as changed (`APPROVAL_STALE`)
+  and nothing runs.
+- **Activation** and **Reconnect** requests have no decision buttons: **Open settings**
+  takes you to the page where you turn the subject on or reconnect it, and the request
+  then reads **Resolved**.
+- **Details** on an agent action shows what it would do, for you only: the command with
+  secret flags, credentials in URLs and token-like values replaced by `[REDACTED]`
+  (at most 32 words), up to 50 paths, the payload hash the approval is bound to, and for
+  an edit how many files and lines it writes and removes. File contents are never shown.
+- Statuses are **Pending**, **Approved**, **Denied**, **Expired**, **Approved and used**,
+  and **Resolved**.
+
+### A running agent waiting for you
+
+When a running agent's tool call needs your approval, the agent stops and waits: its agent
+page reads **Waiting for approval** with a link here. While it waits it holds no container
+and no model budget; the workspace stays open until the request expires. **Approve** starts
+a continuation that retries exactly that call once (the agent page then reads **Continued**
+and links the agent that carries on). **Deny** or letting it expire ends the agent as
+failed. If the call changed in the meantime, the agent fails with `APPROVAL_STALE` and asks
+again for the new call. Operators can turn the waiting off with
+`AGENT_APPROVAL_PARK_ENABLED=false`; the agent then retries the call itself after you
+decided.
+
+### Approve & remember
+
+Some agent actions also offer **Approve & remember**: approve this request once and write
+the narrowest [policy](/dashboard/agent-policies) rule that would have allowed it, so later
+matching actions run without asking. It is offered only for a running agent's action, and only when the hold came from a
+project mandatory approval, a project rule that requires approval, or a missing
+task-recipe pin. A workflow step is always approved once (`REMEMBER_NOT_ALLOWED`).
+A hard deny, a mandatory approval set globally, a platform rule or the risk advisor's
+escalation can never be remembered.
+
+The button first prepares a preview from the runner: the scope (the project or the task
+recipe pin), each changed setting with its value before and after, and the **weakenings**
+you confirm. **Approve and write rule** approves and writes the rule in one audited change:
+either both happen or neither does. If the policy moved since the preview, or the list of
+weakenings changed, nothing is written and the request stays pending; open the preview
+again. The agent that asked keeps running under the new rule, and the request reads **Approved
+and used**: the rule, not the approval, allows its retried call. Hard denies, mandatory
+approvals set globally and budgets still apply.
 
 ## Agent actions
 
@@ -70,8 +131,10 @@ your [inbox](/dashboard/inbox).
 
 An undecided action expires at the earliest of `AGENT_APPROVAL_TTL_MINUTES` (60 by
 default), the policy's approval time limit, and the workspace lease, and the run fails with
-`APPROVAL_EXPIRED`. Only the runner's own steps wait here; an agent's own tool call that
-needs approval is refused at once.
+`APPROVAL_EXPIRED`. An approved action the agent did not use before that deadline expires
+too, and the agent asks again if it still needs it. A tool call of the coding run's own agent that needs approval is
+listed under [Waiting on you](#waiting-on-you); the agent retries it once you decided.
+
 ## What a request shows
 
 Each request lists its status, the requested command, the workspace it targets, the

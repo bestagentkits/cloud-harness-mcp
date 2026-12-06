@@ -187,7 +187,7 @@ describe('automation management tools over MCP', () => {
 
     await call(client, 'automation_rule_create', base);
     expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ operation: 'rule_create', principal: owner, input: { enabled: false } });
+    expect(requests[0]).toMatchObject({ operation: 'rule_create', principal: owner, input: { enabled: false, requestedVia: 'mcp' } });
   });
 
   it('checks the session scope per tool before reaching the runner', async () => {
