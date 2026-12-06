@@ -404,18 +404,8 @@ describe('mission verification', () => {
 
 describe('mission safety edges', () => {
   it('runs a mission child under its parent preset when it names none, and refuses a wider one', async () => {
-    const presets = new Map<string, CapabilityPreset>();
-    const admit = vi.fn((request: { agentId: string; preset: CapabilityPreset }) => { presets.set(request.agentId, request.preset); });
-    const run = (preset: CapabilityPreset): AgentGovernedRun => ({
-      runId: `wfl_${'f'.repeat(32)}`, preset, state: 'RUNNING', phase: 'VERIFY', ships: false,
-      branch: null, commitSha: null, prNumber: null, prUrl: null, mergeCommitSha: null, errorCode: null
-    });
-    const { harness } = setup({
-      dependencies: {
-        admitPresetSpawn: admit,
-        governedRunFor: (_owner, _workspace, agentId) => { const preset = presets.get(agentId); return preset ? run(preset) : undefined; }
-      }
-    });
+    const { admit, dependencies } = presetDependencies();
+    const { harness } = setup({ dependencies });
     const root = await harness.spawn(missionSpawn({ preset: 'safe-coding' }));
     await harness.waitForStatus(root, 'RUNNING');
     const inherited = await harness.spawn({ parentAgentId: root });
@@ -559,9 +549,11 @@ function presetDependencies() {
   });
   return {
     admit,
+    presets,
     dependencies: {
       admitPresetSpawn: admit,
-      governedRunFor: (_owner: string, _workspace: string, agentId: string) => { const preset = presets.get(agentId); return preset ? run(preset) : undefined; }
+      governedRunFor: (_owner: string, _workspace: string, agentId: string) => { const preset = presets.get(agentId); return preset ? run(preset) : undefined; },
+      presetAdmissionFor: (_owner: string, _workspace: string, agentId: string) => (presets.has(agentId) ? { state: 'admitted' as const, recipes: undefined } : { state: 'none' as const })
     } satisfies HarnessDependencies
   };
 }
@@ -584,7 +576,7 @@ function orchestratorSetup(limits?: Record<string, unknown>, extra: Pick<Paramet
     toolExecutor: brokerDouble, dependencies: { ...preset.dependencies, ...extra.dependencies }, ...(limits ? { limits } : {}),
     ...(extra.networkProfile ? { networkProfile: extra.networkProfile } : {})
   });
-  return { ...context, admit: preset.admit };
+  return { ...context, admit: preset.admit, presets: preset.presets };
 }
 
 const childRequest = (overrides: Record<string, unknown> = {}) => ({
@@ -775,9 +767,9 @@ describe('brokered mission operations', () => {
     const admissions = { calls: (): Array<{ agentId: string; parentRecipes?: AdmittedProjectRecipe[] }> => [] };
     const { harness, admit } = orchestratorSetup({ workspaceActive: 8, principalActive: 8 }, {
       dependencies: {
-        admittedRecipesFor: (_owner, _workspace, agentId) => readable
-          ? { recipes: admissions.calls().findLast((call) => call.agentId === agentId)?.parentRecipes ?? [] }
-          : undefined
+        presetAdmissionFor: (_owner, _workspace, agentId) => readable
+          ? { state: 'admitted', recipes: admissions.calls().findLast((call) => call.agentId === agentId)?.parentRecipes ?? [] }
+          : { state: 'unreadable' }
       }
     });
     admissions.calls = () => admit.mock.calls.map((call) => call[0]);
@@ -794,6 +786,49 @@ describe('brokered mission operations', () => {
     expect(refused.isError).toBe(true);
     expect(refusalCode(refused)).toBe('CONFLICT');
     expect((await result(harness, root)).mission).toMatchObject({ members: 3 });
+  });
+
+  it('refuses a child of a parent whose governed run cannot be read instead of spawning it ungoverned', async () => {
+    // The parent's admission is recorded, but its governed run no longer parses, so it reads as no preset.
+    const hidden = new Set<string>();
+    const preset = presetDependencies();
+    const profile = TEST_AGENTS_CONFIG.profiles[0]!;
+    const { harness } = setup({
+      config: { profiles: [{ ...profile, maxProxyOperations: [...MISSION_OPERATIONS] }] }, toolExecutor: brokerDouble,
+      dependencies: {
+        ...preset.dependencies,
+        governedRunFor: (owner, workspace, agentId) => (hidden.has(agentId) ? undefined : preset.dependencies.governedRunFor(owner, workspace, agentId))
+      }
+    });
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    await harness.waitForStatus(root, 'RUNNING');
+    hidden.add(root);
+    // An owner spawn of a child that names no preset would otherwise run with no gate on its edits.
+    await expect(harness.spawn({ parentAgentId: root, proxyOperations: ['files_read'], maxCostMicros: 100_000 }))
+      .rejects.toThrow(/the parent agent preset run could not be read/u);
+    // A brokered caller whose governed run cannot be read spawns nothing either.
+    const brokered = await proxyCall(harness, root, 'unreadable-caller', 'mission_spawn', childRequest());
+    expect(brokered.isError).toBe(true);
+    expect(refusalCode(brokered)).toBe('CONFLICT');
+    expect(preset.admit).toHaveBeenCalledTimes(1);
+    expect((await result(harness, root)).mission).toMatchObject({ members: 1 });
+  });
+
+  it('refuses a child of a preset parent when the instance cannot read preset admissions', async () => {
+    const preset = presetDependencies();
+    const withoutAdmission: HarnessDependencies = { ...preset.dependencies, presetAdmissionFor: undefined };
+    const profile = TEST_AGENTS_CONFIG.profiles[0]!;
+    const { harness } = setup({
+      config: { profiles: [{ ...profile, maxProxyOperations: [...MISSION_OPERATIONS] }] }, toolExecutor: brokerDouble, dependencies: withoutAdmission
+    });
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    await harness.waitForStatus(root, 'RUNNING');
+    const refused = await proxyCall(harness, root, 'unwired', 'mission_spawn', childRequest());
+    expect(refused.isError).toBe(true);
+    expect(refusalCode(refused)).toBe('CONFLICT');
+    await expect(harness.spawn({ parentAgentId: root, proxyOperations: ['files_read'], maxCostMicros: 100_000 }))
+      .rejects.toThrow(/the parent agent preset run could not be read/u);
+    expect((await result(harness, root)).mission).toMatchObject({ members: 1 });
   });
 
   it('never lets a brokered child install dependencies wider than its parent', async () => {

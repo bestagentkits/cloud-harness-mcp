@@ -135,6 +135,12 @@ export type CodingPresetPolicies = {
 };
 
 /** What an `agent_spawn` with a preset asks for; every other fact is resolved here, server-side. */
+/** Whether an agent generation runs under a preset admission, as `CodingActionBroker.presetAdmission` reads it. */
+export type PresetAdmission =
+  | { state: 'none' }
+  | { state: 'unreadable' }
+  | { state: 'admitted'; recipes: Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>> | undefined };
+
 export type InteractiveSpawnRequest = {
   ownerId: string;
   workspaceId: string;
@@ -617,12 +623,21 @@ export class CodingActionBroker implements ActionBroker {
   }
 
   /**
-   * The project recipes an agent generation's interactive run was admitted with (`recipes` undefined for a
-   * run without a project recipe restriction); undefined when it has no readable interactive run.
+   * Whether an agent generation was admitted under a preset, and with which project recipes (`recipes`
+   * undefined for a run without a project recipe restriction). A recorded run this release cannot read is
+   * `unreadable`, never `none`, so a caller can refuse rather than treat the agent as ungoverned.
    */
-  admittedRecipes(principalId: string, workspaceId: string, agentId: string, generation: number): { recipes: Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>> | undefined } | undefined {
-    const binding = this.bindingForAgent(principalId, workspaceId, agentId, generation);
-    return binding ? { recipes: binding.recipes } : undefined;
+  presetAdmission(principalId: string, workspaceId: string, agentId: string, generation: number): PresetAdmission {
+    const row = this.database.prepare(`SELECT 1 AS found FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
+      .get(principalId, workspaceId, agentId, generation);
+    if (!row) return { state: 'none' };
+    let binding: CodingBinding | undefined;
+    try {
+      binding = this.bindingForAgent(principalId, workspaceId, agentId, generation);
+    } catch {
+      binding = undefined;
+    }
+    return binding ? { state: 'admitted', recipes: binding.recipes } : { state: 'unreadable' };
   }
 
   /**

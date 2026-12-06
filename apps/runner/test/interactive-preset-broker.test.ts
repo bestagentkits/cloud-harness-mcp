@@ -352,7 +352,7 @@ describe('project recipes on an interactive run', () => {
     context.approve('test');
     context.approve('lint');
     const root = context.admit('safe-coding', undefined, []);
-    expect(context.broker.admittedRecipes(OWNER, WORKSPACE, root.agentId, 1)).toEqual({ recipes: [] });
+    expect(context.broker.presetAdmission(OWNER, WORKSPACE, root.agentId, 1)).toEqual({ state: 'admitted', recipes: [] });
     // A child of a root admitted with no recipe gets none, even though the owner approves both.
     const child = context.admit('safe-coding', undefined, undefined, []);
     expect(child.binding.recipes).toEqual([]);
@@ -367,9 +367,12 @@ describe('project recipes on an interactive run', () => {
     expect(stale.binding.recipes).toEqual([]);
     const inherited = context.admit('safe-coding', undefined, undefined, [{ name: 'lint', manifestDigest: DIGEST }]);
     expect(inherited.binding.recipes).toEqual([{ name: 'lint', manifestDigest: DIGEST }]);
-    // A run admitted without a restriction reports none; an agent without a run reports nothing.
-    expect(context.broker.admittedRecipes(OWNER, WORKSPACE, context.admit('safe-coding').agentId, 1)).toEqual({ recipes: undefined });
-    expect(context.broker.admittedRecipes(OWNER, WORKSPACE, `agent_${'q'.repeat(24)}`, 1)).toBeUndefined();
+    // A run admitted without a restriction reports no recipe list; an agent without a run reports none.
+    expect(context.broker.presetAdmission(OWNER, WORKSPACE, context.admit('safe-coding').agentId, 1)).toEqual({ state: 'admitted', recipes: undefined });
+    expect(context.broker.presetAdmission(OWNER, WORKSPACE, `agent_${'q'.repeat(24)}`, 1)).toEqual({ state: 'none' });
+    // A recorded run this release cannot read is unreadable, never none, so a child is refused rather than ungoverned.
+    context.database.prepare("UPDATE interactive_coding_runs SET preset = 'root-access' WHERE id = ?").run(inherited.binding.workflowId);
+    expect(context.broker.presetAdmission(OWNER, WORKSPACE, inherited.agentId, 1)).toEqual({ state: 'unreadable' });
   });
 });
 

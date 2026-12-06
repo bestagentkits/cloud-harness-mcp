@@ -192,6 +192,12 @@ export type AgentToolExecutor = (input: {
 /** A project recipe as a preset run records it at admission: its name and the manifest digest it is pinned to. */
 export type AdmittedProjectRecipe = Pick<ProjectRecipe, 'name' | 'manifestDigest'>;
 
+/** Whether an agent generation runs under a preset admission: none, recorded but unreadable, or admitted. */
+export type AgentPresetAdmission =
+  | { state: 'none' }
+  | { state: 'unreadable' }
+  | { state: 'admitted'; recipes: AdmittedProjectRecipe[] | undefined };
+
 /** The fields of a brokered tool request a mission operation reads. */
 export type AgentMissionToolRequest = {
   ownerId: string;
@@ -357,10 +363,11 @@ export type AgentManagerDependencies = {
     remediate?: CodingRemediateAction;
   }) => void) | undefined;
   /**
-   * The project recipes the preset run of an agent generation was admitted with: `{ recipes: undefined }`
-   * for a run admitted without a project recipe restriction, undefined when the agent has no preset run.
+   * Whether an agent generation was admitted under a preset and with which project recipes (`recipes`
+   * undefined for a run admitted without a project recipe restriction); `unreadable` for a recorded run
+   * that cannot be read. A mission child of a preset parent is refused while this is not wired.
    */
-  admittedRecipesFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => { recipes: AdmittedProjectRecipe[] | undefined } | undefined) | undefined;
+  presetAdmissionFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => AgentPresetAdmission) | undefined;
   /** The policy-governed run a preset agent generation was admitted under, for its status. */
   governedRunFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => AgentGovernedRun | undefined) | undefined;
   /**
@@ -1080,16 +1087,10 @@ export class AgentManager {
       throw new HarnessError('NOT_SUPPORTED', 'mission worktrees are not available on this instance', 400, false);
     }
     // A parent admitted with a project recipe restriction passes it on, so a child never runs a recipe
-    // without asking that its parent would have had to ask for. A preset parent whose admission cannot be
-    // read refuses the child rather than spawning it unrestricted.
-    let parentRecipes: AdmittedProjectRecipe[] | undefined;
-    if (parentPreset !== undefined) {
-      const admitted = this.dependencies.admittedRecipesFor?.(ownerId, workspaceId, parent.id, parent.generation);
-      if (this.dependencies.admittedRecipesFor && admitted === undefined) {
-        throw new HarnessError('CONFLICT', 'the parent agent preset run could not be read', 409, false);
-      }
-      parentRecipes = admitted?.recipes;
-    }
+    // without asking that its parent would have had to ask for. A parent whose preset admission cannot be
+    // read, or whose governed run and admission disagree, refuses the child: it would otherwise spawn
+    // ungoverned (no preset to inherit) or unrestricted (no recipes to inherit).
+    const parentRecipes = this.parentRecipesFor(ownerId, workspaceId, parent, parentPreset);
     return {
       kind: 'member', rootAgentId: root.rootAgentId, isolation: isolation ?? 'shared', deadlineAt: root.deadlineAt,
       // Without its own preset the child inherits its parent's, so its edits still pass the policy gate.
@@ -1839,6 +1840,11 @@ export class AgentManager {
     }
     if (request.operation !== 'mission_spawn') throw new HarnessError('INVALID_INPUT', 'unsupported mission operation', 400, false);
     const input = missionToolInput('mission_spawn', request.toolInput);
+    // A brokered caller always runs under a preset; one whose governed run cannot be read spawns nothing,
+    // because its child would have no preset to inherit and would run ungoverned.
+    if (this.dependencies.governedRunFor?.(caller.ownerId, caller.workspaceId, caller.id, caller.generation)?.preset === undefined) {
+      throw new HarnessError('CONFLICT', 'the calling agent preset run could not be read', 409, false);
+    }
     const depth = this.missionDepth(caller, member.rootAgentId) + 1;
     if (depth > AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth) {
       throw new HarnessError('LIMIT_EXCEEDED', `an agent may spawn mission members at most ${AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth} levels below the root`, 429, false);
@@ -1873,6 +1879,22 @@ export class AgentManager {
       agentId: data.agentId, parentAgentId: caller.id, rootAgentId: member.rootAgentId, depth,
       status: data.status, generation: data.generation, replayed: data.replayed
     }));
+  }
+
+  /**
+   * The project recipes a mission child inherits from its parent, after checking that the parent's preset
+   * admission is readable and matches its governed run; throws CONFLICT otherwise.
+   */
+  private parentRecipesFor(ownerId: string, workspaceId: string, parent: AgentRecord, parentPreset: CapabilityPreset | undefined): AdmittedProjectRecipe[] | undefined {
+    const unreadable = () => new HarnessError('CONFLICT', 'the parent agent preset run could not be read', 409, false);
+    const lookup = this.dependencies.presetAdmissionFor;
+    if (!lookup) {
+      if (parentPreset !== undefined) throw unreadable();
+      return undefined;
+    }
+    const admission = lookup(ownerId, workspaceId, parent.id, parent.generation);
+    if (admission.state === 'unreadable' || (admission.state === 'admitted') !== (parentPreset !== undefined)) throw unreadable();
+    return admission.state === 'admitted' ? admission.recipes : undefined;
   }
 
   /** How many parent links separate an agent from its mission root; bounded by the member limit. */
