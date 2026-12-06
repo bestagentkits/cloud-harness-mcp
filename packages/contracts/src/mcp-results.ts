@@ -80,7 +80,9 @@ export const RemediationKindSchema = z.enum([
   // An operation is still running: wait for it instead of starting another.
   'wait_for_operation',
   // A setting the call relies on is missing: an owner configures it on the Dashboard.
-  'configure'
+  'configure',
+  // An owner decision is pending: wait for it with operation_wait({approvalId}) instead of retrying.
+  'wait_for_approval'
 ]);
 export type RemediationKind = z.infer<typeof RemediationKindSchema>;
 
@@ -92,6 +94,7 @@ export const ToolRemediationSchema = z.object({
   summary: z.string().min(1).max(500),
   dashboardUrl: RemediationDashboardPathSchema.optional(),
   waitOperationId: z.string().regex(/^op_[A-Za-z0-9_-]{20,80}$/u).optional(),
+  waitApprovalId: z.string().regex(/^(apv|pvg)_[a-f0-9]{32}$|^pkp_[A-Za-z0-9_-]{20,80}$/u).optional(),
   suggestedCall: z.object({
     tool: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u),
     arguments: z.record(z.string().max(64), SuggestedCallArgumentSchema).optional()

@@ -36,7 +36,9 @@ export const MCP_EVENT_NAMES = [
   'cloudharness.agent.failed',
   'cloudharness.automation.completed',
   'cloudharness.automation.failed',
-  'cloudharness.notification.created'
+  'cloudharness.notification.created',
+  'cloudharness.approval.requested',
+  'cloudharness.approval.decided'
 ] as const;
 export const McpEventNameSchema = z.enum(MCP_EVENT_NAMES);
 
@@ -68,6 +70,32 @@ export const AutomationEventArgumentsSchema = z.object({
 
 export const NotificationEventArgumentsSchema = z.object({
   kind: NotificationKindSchema.optional().describe('Only notifications of this kind, for example automation.failed. Omit to receive every kind.')
+}).strict();
+
+const APPROVAL_EVENT_KINDS = ['privilege_grant', 'package_plan', 'agent_action', 'activation', 'reauthorization'] as const;
+
+export const ApprovalEventArgumentsSchema = z.object({
+  kind: z.enum(APPROVAL_EVENT_KINDS).optional().describe('Only approvals of this kind: privilege_grant, package_plan, agent_action, activation or reauthorization. Omit to watch every kind.'),
+  workspaceId: WorkspaceIdSchema.optional().describe('Only approvals that belong to this workspace (workspaceId from workspace_open). Omit to watch every approval you own.')
+}).strict();
+
+const approvalEventPayload = {
+  approvalId: z.string(),
+  kind: z.enum(APPROVAL_EVENT_KINDS),
+  subject: z.object({ type: z.string(), id: z.string() }).strict(),
+  workspaceId: z.string().nullable(),
+  dashboardUrl: z.string(),
+  occurredAt: z.string()
+};
+
+export const ApprovalRequestedPayloadSchema = z.object({
+  ...approvalEventPayload,
+  state: z.literal('PENDING')
+}).strict();
+
+export const ApprovalDecidedPayloadSchema = z.object({
+  ...approvalEventPayload,
+  state: z.enum(['APPROVED', 'DENIED', 'EXPIRED', 'CONSUMED', 'RESOLVED'])
 }).strict();
 
 export const TaskCompletedPayloadSchema = z.object({
@@ -128,7 +156,7 @@ export type McpEventName = z.infer<typeof McpEventNameSchema>;
 export type McpEventDefinition = {
   name: McpEventName;
   description: string;
-  arguments: typeof TaskEventArgumentsSchema | typeof AgentEventArgumentsSchema | typeof AutomationEventArgumentsSchema | typeof NotificationEventArgumentsSchema;
+  arguments: typeof TaskEventArgumentsSchema | typeof AgentEventArgumentsSchema | typeof AutomationEventArgumentsSchema | typeof NotificationEventArgumentsSchema | typeof ApprovalEventArgumentsSchema;
   payload: z.ZodType;
 };
 
@@ -174,6 +202,18 @@ export const MCP_EVENT_DEFINITIONS: readonly McpEventDefinition[] = [
     description: 'A notification entered your inbox: an automation or agent run finished, a workflow is waiting for a human, or an approval was decided. Carries ids, a short title, a Dashboard link and, for a finished automation, optional links to its source issue, trace and pull request; never prompts, output or credentials. Fires only while the operator has notifications enabled and your mcp_event preference for that kind is on.',
     arguments: NotificationEventArgumentsSchema,
     payload: NotificationCreatedPayloadSchema
+  },
+  {
+    name: 'cloudharness.approval.requested',
+    description: 'A decision started waiting on the owner: a privilege grant, a package plan, an agent action, an activation request or a broken authorization. Carries the approval id, kind, subject and a Dashboard link; never the command, diff or credentials. Wait on it with operation_wait({approvalId}).',
+    arguments: ApprovalEventArgumentsSchema,
+    payload: ApprovalRequestedPayloadSchema
+  },
+  {
+    name: 'cloudharness.approval.decided',
+    description: 'An approval left PENDING: APPROVED or DENIED by the owner, EXPIRED, CONSUMED by its single use, or RESOLVED when the owner enabled or reconnected its subject. Fires once per transition.',
+    arguments: ApprovalEventArgumentsSchema,
+    payload: ApprovalDecidedPayloadSchema
   }
 ];
 

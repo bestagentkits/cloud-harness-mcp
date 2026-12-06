@@ -462,6 +462,17 @@ older runner does not know the waiting state and would leave such a run and
 its workspace until the workspace expires. Pending approvals are listed on the
 Dashboard **Approvals** page; there is no MCP tool to decide them.
 
+Agent tool-call approvals and parking
+([ADR 0013](adr/0013-agent-approval-park-and-resume.md)) rebuild
+`agent_action_approvals` once on the first start to add the agent subject
+columns and allow rows without a workflow, keeping every row and index, and
+add the `agent_parks` and `owner_activation_requests` tables. All changes are
+additive. Before a code-only rollback to a release without them, set
+`AGENT_APPROVAL_PARK_ENABLED=false` and decide or let expire every pending
+agent approval on the **Approvals** page, so no agent is left parked: an older
+runner does not read the park records and reports a parked agent only as
+`CANCELLED`. Its workspace then expires on its own lease.
+
 ## Model catalog state schema rollback
 
 The model catalog adds runner state schema v14: one table of last-good catalog

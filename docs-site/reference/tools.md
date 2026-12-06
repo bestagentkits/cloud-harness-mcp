@@ -562,13 +562,16 @@ Cancel an in-flight long-running operation.
 
 **Wait for operation**
 
-Wait for a long-running operation to reach a terminal state with a timeout.
+Wait, up to timeoutMs, for one target to change: a long-running operation (operationId) to finish, an approval (approvalId) to be decided, or an agent (agentId) to settle or park for a human. Observes only; it never decides an approval.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
 | Parameter | Type | Required | Constraints & Notes |
 |---|---|---|---|
-| `operationId` | `string` | **Yes** | pattern: `^op_[A-Za-z0-9_-]{20,80}$` |
+| `operationId` | `string` | No | pattern: `^op_[A-Za-z0-9_-]{20,80}$` |
+| `approvalId` | string \| string \| string \| string \| string | No | — |
+| `agentId` | `string` | No | pattern: `^agent_[A-Za-z0-9_-]{20,80}$` |
+| `missionId` | `string` | No | pattern: `^msn_[A-Za-z0-9_-]{20,80}$` |
 | `timeoutMs` | `integer` | No | range: 100–300000, default: `60000` |
 
 ## Managed Packages
@@ -2200,7 +2203,7 @@ List coding agents in a workspace with bounded pagination.
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
 | `parentAgentId` | `string` | No | pattern: `^agent_[A-Za-z0-9_-]{20,80}$` |
-| `status` | `"SPAWNING"` \| `"RUNNING"` \| `"CANCELLING"` \| `"SUCCEEDED"` \| `"FAILED"` \| `"CANCELLED"` \| `"TIMED_OUT"` \| `"LIMIT_EXCEEDED"` \| `"INTERRUPTED"` | No | — |
+| `status` | `"SPAWNING"` \| `"RUNNING"` \| `"CANCELLING"` \| `"SUCCEEDED"` \| `"FAILED"` \| `"CANCELLED"` \| `"TIMED_OUT"` \| `"LIMIT_EXCEEDED"` \| `"INTERRUPTED"` \| `"WAITING_FOR_HUMAN"` \| `"CONTINUED"` | No | — |
 | `cursor` | `string` | No | pattern: `^[1-9]\d*$` |
 | `limit` | `integer` | No | range: 1–100, default: `50` |
 

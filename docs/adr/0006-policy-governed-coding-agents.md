@@ -263,3 +263,7 @@ Rollback: set `AGENT_APPROVALS_ENABLED=false`. The sweeper fails waiting runs
 with `APPROVALS_DISABLED` and expires their approvals; later held steps fail as
 `ACTION_DENIED:APPROVALS_DISABLED`. The schema change (the `WAITING_FOR_HUMAN`
 state and the approval columns) is additive, so re-enabling needs no migration.
+
+A preset agent's held tool call, parked while it waits and resumed after an
+approve, and the unified approval feed with Approve & Remember are recorded in
+[ADR 0013](0013-agent-approval-park-and-resume.md).

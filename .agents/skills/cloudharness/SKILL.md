@@ -79,24 +79,24 @@ The remote HTTP endpoint also advertises MCP Events (`events/list`,
 terminal-state notifications: `cloudharness.task.completed`,
 `cloudharness.task.failed`, `cloudharness.agent.settled`,
 `cloudharness.agent.failed`, and, for owner-configured webhook automations,
-`cloudharness.automation.completed` and `cloudharness.automation.failed`
-(filter by `ruleId` or `workflowId`; read the result with `automation_run_get`,
-see [Webhook automations](references/webhook-automations.md); a coding run whose
-policy holds a step for the owner waits in `WAITING_FOR_HUMAN` until the owner
-approves or denies it on the Dashboard, and no tool approves on the owner's
-behalf), plus
-`cloudharness.notification.created` when the operator enabled the notification
-inbox (filter by `kind`; the payload is a notification id, kind, subject id,
-short title, and Dashboard link; a finished automation adds optional `links` to
-its source issue, agent trace, and the pull request a coding run opened; no MCP
-tool reads the inbox). These are
-client-side protocol subscriptions, not
-tools: only the host client subscribes, with its own HTTPS callback and secret,
-so never try to create one through a tool call or a workspace command. An event
-carries ids, status, codes, and timestamps only, so after one arrives call
-`tasks_status` or `agent_status` for the result. Events are not replayed and may
-arrive more than once; when your client lacks events, or in local stdio mode,
-poll `tasks_status`, `operation_wait`, or `agent_status` instead.
+`cloudharness.automation.completed` and `cloudharness.automation.failed` (filter
+by `ruleId` or `workflowId`; read the result with `automation_run_get`, see
+[Webhook automations](references/webhook-automations.md)),
+`cloudharness.approval.requested` and `cloudharness.approval.decided` (filter by
+`kind` or `workspaceId`), plus `cloudharness.notification.created` when the
+operator enabled the notification inbox (filter by `kind`; the payload is a
+notification id, kind, subject id, short title, and Dashboard link; a finished
+automation adds optional `links` to its source issue, agent trace, and the pull
+request a coding run opened; no MCP tool reads the inbox). These are client-side
+protocol subscriptions, not tools: only the host client subscribes, with its own
+HTTPS callback and secret, so never create one through a tool or workspace
+command. Events carry only ids, status, codes, and timestamps; read results with
+`tasks_status` or `agent_status`. Events are not replayed and may repeat;
+without events (or in local stdio mode) use `tasks_status`, `operation_wait`, or
+`agent_status` instead. Only the owner decides approvals, on the Dashboard; on
+`WAITING_FOR_HUMAN`, tell the person and `operation_wait` on the `approvalId`,
+then the `agentId`, not retrying, and follow a refused agent call's
+`alternativeHint` ([Subagents](references/subagents.md)).
 
 ## Effective workflow
 

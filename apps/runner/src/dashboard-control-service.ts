@@ -106,6 +106,7 @@ import {
   PACKAGE_HISTORY_DEPTH, PackageStore, packageApplyView, packagePlanSummary,
   type PackageApplyRecord, type PackagePlanRecord, type PackageReleaseRecord
 } from './package-store.js';
+import { recordActivationRequest, resolveActivationRequests } from './approval-feed/activation-requests.js';
 
 export class DashboardControlService {
   private connectionVerifier?: ModelConnectionVerifier;
@@ -565,39 +566,15 @@ export class DashboardControlService {
           });
         }
         case 'privilege_grant_approve': {
-          let approvedGrant: PrivilegeGrantRecord | undefined;
-          const approved = this.principals.approvePrivilegeGrant(
-            principalId,
-            parsed.input.grantId,
-            (database, grant) => {
-              approvedGrant = grant;
-              this.metadata.recordAuditInTransaction(
-                database, principalId, 'privilege_grant.approved', 'privilege_grant',
-                grant.id, 1,
-                { workspaceId: grant.workspaceId, commandSha256: grant.commandSha256 }
-              );
-            }
-          );
-          if (!approved) {
+          const approvedGrant = this.decidePrivilegeGrant(principalId, parsed.input.grantId, 'approve');
+          if (!approvedGrant) {
             throw new HarnessError('NOT_FOUND', 'privilege grant not found, expired, or already approved/consumed', 404, false);
           }
           return ok('Privilege grant approved', { grant: approvedGrant });
         }
         case 'privilege_grant_reject': {
-          let rejectedGrant: PrivilegeGrantRecord | undefined;
-          const rejected = this.principals.rejectPrivilegeGrant(
-            principalId,
-            parsed.input.grantId,
-            (database, grant) => {
-              rejectedGrant = grant;
-              this.metadata.recordAuditInTransaction(
-                database, principalId, 'privilege_grant.rejected', 'privilege_grant',
-                grant.id, 1,
-                { workspaceId: grant.workspaceId, commandSha256: grant.commandSha256 }
-              );
-            }
-          );
-          if (!rejected) {
+          const rejectedGrant = this.decidePrivilegeGrant(principalId, parsed.input.grantId, 'deny');
+          if (!rejectedGrant) {
             throw new HarnessError('NOT_FOUND', 'privilege grant not found or not in pending state', 404, false);
           }
           return ok('Privilege grant rejected', { grant: rejectedGrant });
@@ -605,16 +582,11 @@ export class DashboardControlService {
         case 'package_overview': return ok('Managed packages listed', this.packageOverview(principalId, await this.currentPackageImageId()));
         case 'package_plan_list': return ok('Package plans listed', this.packagePlanList(principalId));
         case 'package_plan_approve': {
-          const plan = this.requirePackages().approvePlan({
-            ownerId: principalId, planId: parsed.input.planId, planDigest: parsed.input.planDigest,
-            decidedBy: principalId, now: Date.now()
-          });
+          const plan = this.decidePackagePlan(principalId, parsed.input.planId, 'approve', parsed.input.planDigest);
           return ok('Package plan approved', { plan: this.packagePlanView(principalId, plan, Date.now()) });
         }
         case 'package_plan_reject': {
-          const plan = this.requirePackages().rejectPlan({
-            ownerId: principalId, planId: parsed.input.planId, decidedBy: principalId, now: Date.now()
-          });
+          const plan = this.decidePackagePlan(principalId, parsed.input.planId, 'deny');
           return ok('Package plan rejected', { plan: this.packagePlanView(principalId, plan, Date.now()) });
         }
         case 'package_rollback': {
@@ -1828,7 +1800,13 @@ export class DashboardControlService {
     action: 'created' | 'updated' | 'activated' | 'disabled' | 'deleted',
     actor: ModelChangeActor
   ): ProfileChangeRecorder {
-    return (database, profile) => this.auditProfile(database, principalId, action, profile, actor);
+    return (database, profile) => {
+      this.auditProfile(database, principalId, action, profile, actor);
+      // Enabling or deleting a profile answers an MCP client's request to enable it, in the same transaction.
+      if (action === 'activated' || action === 'deleted') {
+        resolveActivationRequests(database, { principalId, subjectType: 'model_profile', subjectId: profile.id }, Date.now());
+      }
+    };
   }
 
   private auditProfile(
@@ -1946,6 +1924,8 @@ export class DashboardControlService {
         },
         record: (database, profile) => {
           this.auditProfile(database, principalId, 'created', profile, 'mcp');
+          // The owner sees the disabled profile as an open activation request until it is enabled or deleted.
+          recordActivationRequest(database, { principalId, subjectType: 'model_profile', subjectId: profile.id, subjectName: profile.displayName }, Date.now());
           idempotency.record(database, principalId, operation, idempotencyKey, fingerprint, { profile, activation: 'dashboard_required' });
         }
       });
@@ -2160,6 +2140,51 @@ export class DashboardControlService {
       )
     );
     return this.packageStoreInstance;
+  }
+
+  /**
+   * The audited owner decision of a privilege grant, shared by the Dashboard operation and the approval
+   * feed. Returns the decided grant, or undefined when it is not this owner's PENDING, unexpired grant.
+   */
+  decidePrivilegeGrant(principalId: string, grantId: string, decision: 'approve' | 'deny'): PrivilegeGrantRecord | undefined {
+    let decided: PrivilegeGrantRecord | undefined;
+    const action = decision === 'approve' ? 'privilege_grant.approved' : 'privilege_grant.rejected';
+    const onDecided = (database: DatabaseSync, grant: PrivilegeGrantRecord) => {
+      decided = grant;
+      this.metadata.recordAuditInTransaction(database, principalId, action, 'privilege_grant', grant.id, 1,
+        { workspaceId: grant.workspaceId, commandSha256: grant.commandSha256 });
+    };
+    const moved = decision === 'approve'
+      ? this.principals.approvePrivilegeGrant(principalId, grantId, onDecided)
+      : this.principals.rejectPrivilegeGrant(principalId, grantId, onDecided);
+    return moved ? decided : undefined;
+  }
+
+  /** Whether package plans can be decided on this instance (PACKAGES_ENABLED). */
+  get packagesEnabled(): boolean {
+    return this.config.packagesEnabled;
+  }
+
+  /** The principal's package plans, newest first, read from the shared state database. */
+  listPackagePlans(principalId: string, limit: number): PackagePlanRecord[] {
+    return this.packageStore().listPlans(principalId, undefined, limit);
+  }
+
+  getPackagePlan(principalId: string, planId: string): PackagePlanRecord | undefined {
+    return this.packageStore().getPlan(principalId, planId);
+  }
+
+  /**
+   * The digest-bound, audited owner decision of a package plan, shared by the Dashboard operation and the
+   * approval feed; it throws the package store's typed errors.
+   */
+  decidePackagePlan(principalId: string, planId: string, decision: 'approve' | 'deny', planDigest?: string): PackagePlanRecord {
+    const store = this.requirePackages();
+    if (decision === 'approve') {
+      if (planDigest === undefined) throw new HarnessError('INVALID_INPUT', 'a package plan approval names the reviewed digest', 400, false);
+      return store.approvePlan({ ownerId: principalId, planId, planDigest, decidedBy: principalId, now: Date.now() });
+    }
+    return store.rejectPlan({ ownerId: principalId, planId, decidedBy: principalId, now: Date.now() });
   }
 
   /** A decision or rollback while the feature is off is refused rather than silently recorded. */

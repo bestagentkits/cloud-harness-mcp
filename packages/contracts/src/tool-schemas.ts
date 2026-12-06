@@ -10,6 +10,7 @@ import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema } from './github-repository-schemas.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
 import { CodingRemediateActionSchema, CodingShipActionSchema } from './coding-actions.js';
+import { ApprovalItemIdSchema } from './approvals-api.js';
 import { AgentIsolationSchema, AgentMissionSpawnSchema } from './agent-missions-api.js';
 import {
   ModelConnectionVerifyToolInputSchema,
@@ -1247,7 +1248,16 @@ const schemas = {
   tasks_graph: z.object(workspace),
   operation_status: z.object({ operationId: OperationIdSchema, cursor: z.string().max(256).optional() }),
   operation_cancel: z.object({ operationId: OperationIdSchema }),
-  operation_wait: z.object({ operationId: OperationIdSchema, timeoutMs: z.number().int().min(100).max(300_000).default(60_000) }),
+  operation_wait: z.object({
+    operationId: OperationIdSchema.optional(),
+    approvalId: ApprovalItemIdSchema.optional(),
+    agentId: AgentIdSchema.optional(),
+    missionId: z.string().regex(/^msn_[A-Za-z0-9_-]{20,80}$/u).optional(),
+    timeoutMs: z.number().int().min(100).max(300_000).default(60_000)
+  }).superRefine((input, context) => {
+    const targets = [input.operationId, input.approvalId, input.agentId, input.missionId].filter((value) => value !== undefined);
+    if (targets.length !== 1) context.addIssue({ code: 'custom', path: ['operationId'], message: 'name exactly one of operationId, approvalId, agentId or missionId' });
+  }),
   git_status: z.object({ ...workspace, ...repository }),
   git_diff: z.object({ ...workspace, ...repository, staged: z.boolean().default(false), path: relativePath.optional(), cursor: z.string().max(256).optional(), limit: z.number().int().min(1).max(500_000).default(65_536), readAll: z.boolean().optional() }),
   git_log: z.object({ ...workspace, ...repository, limit: z.number().int().min(1).max(500).default(20), cursor: z.string().max(256).optional(), readAll: z.boolean().optional() }),
@@ -1731,7 +1741,7 @@ const descriptions: Record<RunnerOperation, string> = {
   tasks_graph: 'Read the current managed-task dependency graph for a workspace.',
   operation_status: 'Query the execution state, progress, and terminal result of a long-running operation.',
   operation_cancel: 'Cancel an in-flight long-running operation.',
-  operation_wait: 'Wait for a long-running operation to reach a terminal state with a timeout.',
+  operation_wait: 'Wait, up to timeoutMs, for one target to change: a long-running operation (operationId) to finish, an approval (approvalId) to be decided, or an agent (agentId) to settle or park for a human. Observes only; it never decides an approval.',
   git_status: 'Read branch, index, and working-tree status for the workspace repository.',
   git_diff: 'Read a bounded staged or unstaged Git diff with cursor pagination and readAll convenience.',
   git_log: 'Read bounded recent commit metadata from the workspace repository with cursor pagination.',

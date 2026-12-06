@@ -447,7 +447,12 @@ export const AgentStatusSchema = z.enum([
   'CANCELLED',
   'TIMED_OUT',
   'LIMIT_EXCEEDED',
-  'INTERRUPTED'
+  'INTERRUPTED',
+  // Parked: a tool call waits on an owner approval; the runtime and its model lease are released and the
+  // agent is continued by a new agent after an approve. Not terminal.
+  'WAITING_FOR_HUMAN',
+  // Terminal: the owner approved and a continuation (continuedBy) carries the work on.
+  'CONTINUED'
 ]);
 
 export const AgentMessageModeSchema = z.enum(['steer', 'followUp']);
@@ -487,6 +492,10 @@ export const AgentTerminalReasonCodeSchema = z.enum([
   'RUNTIME_EXITED',
   'RUNNER_STOPPING',
   'RUNNER_RESTART',
+  // A parked agent's approval was denied, expired, or no longer matched the action when it resumed.
+  'APPROVAL_DENIED',
+  'APPROVAL_EXPIRED',
+  'APPROVAL_STALE',
   // The runner ended a run that kept repeating the same failing tool call (the stuck-loop guard).
   'STUCK_LOOP',
   // The shared budget pool or wall-clock deadline of the agent's mission ended it.
@@ -631,6 +640,10 @@ export const AgentLiveStatusDataSchema = z.object({
   runtime: AgentRuntimeKindSchema.optional(),
   // Present only for an agent spawned with a capability preset.
   governedRun: AgentGovernedRunSchema.optional(),
+  // Present while the agent waits for an owner approval (status WAITING_FOR_HUMAN).
+  pendingApprovalId: z.string().regex(/^apv_[a-f0-9]{32}$/u).nullable().optional(),
+  // Present once an approved continuation took over (status CONTINUED).
+  continuedBy: AgentIdSchema.nullable().optional(),
   // Present only for an agent of a mission lineage (agent_spawn.mission on its root).
   mission: AgentMissionSummarySchema.optional(),
   // Present only for a mission child spawned with isolation "worktree".
