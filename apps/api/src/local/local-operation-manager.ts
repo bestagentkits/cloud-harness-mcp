@@ -188,7 +188,11 @@ export class LocalOperationManager {
     });
   }
 
-  /** `command` is a shell string, or an argv array that runs as one process with no shell. */
+  /**
+   * `command` is a shell string, or an argv array that runs as one process with no shell. On Windows an
+   * argv cannot start a `.cmd` or `.bat` shim (`npm`, `npx`): Node refuses to spawn a batch file without
+   * a shell, so those need the shell form (documented in docs/mcp-api.md).
+   */
   async execRun(
     workspaceId: string,
     command: string | readonly string[],

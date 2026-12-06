@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ProjectExecutionPolicySchema, DEFAULT_EXEC_ENV_KEYS, EXEC_ENV_LIMITS, ExecEnvSchema, PolicyEnvKeySchema, TOOL_SCHEMA_BY_NAME,
-  execEnvEntryAdmits, execEnvEntryCovers, execEnvKeyAllowed, forbiddenExecEnvKey, secretLookingEnvKey
+  execEnvEntryAdmits, execEnvEntryCovers, execEnvKeyAllowed, forbiddenExecEnvKey, forbiddenExecEnvValue, secretLookingEnvKey
 } from '../src/index.js';
 
 const schema = TOOL_SCHEMA_BY_NAME.exec_run;
@@ -39,6 +39,25 @@ describe('exec environment allowlist', () => {
     const result = ExecEnvSchema.safeParse({ [key]: SECRET_VALUE });
     expect(result.success).toBe(false);
     expect(issueText(result)).not.toContain(SECRET_VALUE);
+  });
+
+  it.each([
+    '-toolexec=/tmp/x', '--toolexec=/tmp/x', '-toolexec /tmp/x', '--toolexec /tmp/x', '-count=1 -toolexec=x',
+    '-vettool=x', '--vettool x', '-exec=x', '--exec x', '-overlay=o.json', '--overlay o.json', '-modfile=alt.mod',
+    '--modfile alt.mod', "'-toolexec=x'", '"-exec" x', '-mod=mod\t-exec=x'
+  ])('refuses GOFLAGS that run another program or swap inputs: %s', (value) => {
+    expect(forbiddenExecEnvValue('GOFLAGS', value)).toBe('GOFLAGS may not set -toolexec, -vettool, -exec, -overlay or -modfile');
+    const result = ExecEnvSchema.safeParse({ GOFLAGS: value });
+    expect(result.success).toBe(false);
+    expect(issueText(result)).toContain('GOFLAGS may not set');
+  });
+
+  it('admits ordinary GOFLAGS and the same words in other keys or inside other flags', () => {
+    for (const value of ['-count=1', '-count=1 -mod=mod', '-race -v', '-tags=exec', '-run=TestExec', '-trimpath', '-modcacherw', '-execution=1']) {
+      expect(forbiddenExecEnvValue('GOFLAGS', value)).toBeNull();
+      expect(ExecEnvSchema.safeParse({ GOFLAGS: value }).success).toBe(true);
+    }
+    expect(forbiddenExecEnvValue('PYTEST_ADDOPTS', '-exec=x')).toBeNull();
   });
 
   it('refuses a secret-looking key even when an allowlist prefix matches it', () => {

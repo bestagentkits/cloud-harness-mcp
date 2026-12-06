@@ -8,6 +8,7 @@ import {
   type GlobalExecutionPolicy,
   type ProjectExecutionPolicy
 } from '@cloud-harness/contracts';
+import { planBrokeredExec, brokeredExecInput } from '../src/agent-governance/brokered-exec.js';
 import { evaluateGate, type PolicySnapshot } from '../src/agent-governance/gate-evaluator.js';
 import { actionFingerprint, policyWeakenings, resolveEffectivePolicy } from '../src/agent-governance/policy-merge.js';
 import { CODING_GLOBAL_POLICY } from './support/coding-policy.js';
@@ -73,6 +74,55 @@ describe('environment keys at the gate', () => {
   it('binds the key names into the fingerprint so an approval cannot be spent with other keys', () => {
     expect(actionFingerprint(descriptor(['CI']))).not.toBe(actionFingerprint(descriptor(['NODE_ENV'])));
     expect(actionFingerprint(descriptor(['CI']))).not.toBe(actionFingerprint(descriptor([])));
+  });
+});
+
+describe('inline assignments in a plain command', () => {
+  const anyCommand = (envKeys?: string[]) => {
+    const document = global(envKeys);
+    return GlobalExecutionPolicySchema.parse({ ...document, scope: { ...document.scope, commands: ['*'] } });
+  };
+  const plan = (toolInput: Record<string, unknown>) => {
+    const planned = planBrokeredExec('acme/widgets', toolInput);
+    if (!planned.ok) throw new Error(planned.message);
+    return planned;
+  };
+  const gate = (command: string, globalDocument: GlobalExecutionPolicy, projectDocument: ProjectExecutionPolicy | null = null) =>
+    evaluateGate({ descriptor: AgentActionDescriptorSchema.parse(plan({ command }).descriptor), snapshot: snapshot(globalDocument, projectDocument), advisorAvailable: false });
+
+  it('records leading assignment names as environment keys', () => {
+    expect(plan({ command: 'TZ=UTC CI=1 npm test' }).descriptor.envKeys).toEqual(['CI', 'TZ']);
+    expect(plan({ command: 'npm test', env: { NODE_ENV: 'test' } }).descriptor.envKeys).toEqual(['NODE_ENV']);
+    expect(plan({ command: 'CI=1 npm test', env: { NODE_ENV: 'test' } }).descriptor.envKeys).toEqual(['CI', 'NODE_ENV']);
+    expect(planBrokeredExec('acme/widgets', { command: 'CI=1 npm test', env: { CI: 'true' } })).toMatchObject({ ok: false, code: 'INVALID_INPUT' });
+  });
+
+  it('keeps the command analysis safe list when no policy sets envKeys', () => {
+    expect(gate('TZ=UTC npm_config_loglevel=warn npm test', anyCommand()).decision).toBe('ALLOW');
+  });
+
+  it('applies a policy that narrows envKeys to inline assignments as to env', () => {
+    expect(gate('TZ=UTC npm test', anyCommand(['CI'])).reasons[0]?.code).toBe('ENV_NOT_ALLOWED');
+    expect(gate('CI=1 npm test', anyCommand(['CI'])).decision).toBe('ALLOW');
+    expect(gate('CI=1 npm test', anyCommand([])).reasons[0]?.code).toBe('ENV_NOT_ALLOWED');
+    expect(gate('TZ=UTC npm test', anyCommand(), project(['CI'])).reasons[0]?.code).toBe('ENV_NOT_ALLOWED');
+  });
+
+  it('refuses GOFLAGS that would run another program, given in env or inline', () => {
+    for (const value of ['-toolexec=/bin/sh', '--vettool x', '-exec=./run', '-overlay=o.json', '--modfile=alt.mod']) {
+      expect(planBrokeredExec('acme/widgets', { argv: ['go', 'test', './...'], env: { GOFLAGS: value } })).toMatchObject({ ok: false, code: 'INVALID_INPUT' });
+    }
+    expect(plan({ argv: ['go', 'test', './...'], env: { GOFLAGS: '-count=1 -mod=mod' } }).env).toEqual({ GOFLAGS: '-count=1 -mod=mod' });
+    // An inline GOFLAGS is not on the command analysis safe list at all.
+    expect(gate('GOFLAGS=-toolexec=/bin/sh go test ./...', anyCommand()).decision).not.toBe('ALLOW');
+  });
+
+  it('never passes an inline key on as an env entry', () => {
+    const planned = plan({ command: 'CI=1 npm test', env: { NODE_ENV: 'test' } });
+    const input = brokeredExecInput({ workspaceId: 'ws' }, planned.form, planned.cwd, planned.descriptor.command ?? [],
+      { keys: planned.descriptor.envKeys ?? [], values: planned.env });
+    expect(input.env).toEqual({ NODE_ENV: 'test' });
+    expect(input.command).toBe('CI=1 npm test');
   });
 });
 

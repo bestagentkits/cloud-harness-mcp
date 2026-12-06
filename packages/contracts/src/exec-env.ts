@@ -47,6 +47,24 @@ export function forbiddenExecEnvKey(key: string): string | null {
   return null;
 }
 
+/**
+ * `go` flags that make a build, vet or list run a program or read files the command does not name. A
+ * `GOFLAGS` value holding one would let an admitted `go build` run agent-chosen code, so it is refused
+ * in every spelling: `-flag`, `--flag`, with `=value` or followed by a separate value.
+ */
+const GOFLAGS_FORBIDDEN = /(?:^|[\s'"])--?(?:toolexec|vettool|exec|overlay|modfile)(?=$|[=\s'"])/u;
+
+/**
+ * Why a value can never be set for this key, or null when nothing forbids it. The reason names the rule,
+ * never the value.
+ */
+export function forbiddenExecEnvValue(key: string, value: string): string | null {
+  if (key === 'GOFLAGS' && GOFLAGS_FORBIDDEN.test(value)) {
+    return 'GOFLAGS may not set -toolexec, -vettool, -exec, -overlay or -modfile';
+  }
+  return null;
+}
+
 /** Does one allowlist entry admit this key? */
 export function execEnvEntryAdmits(entry: string, key: string): boolean {
   return entry.endsWith('_*') ? key.startsWith(entry.slice(0, -1)) && key.length > entry.length - 1 : entry === key;
@@ -93,7 +111,9 @@ export const ExecEnvSchema = z.record(z.string().max(EXEC_ENV_LIMITS.maxKeyLengt
   }
   for (const key of keys) {
     const forbidden = forbiddenExecEnvKey(key);
+    const forbiddenValue = forbidden ? null : forbiddenExecEnvValue(key, env[key] as string);
     if (forbidden) context.addIssue({ code: 'custom', path: [key], message: forbidden });
+    else if (forbiddenValue) context.addIssue({ code: 'custom', path: [key], message: forbiddenValue });
     else if (!DEFAULT_EXEC_ENV_KEYS.some((entry) => execEnvEntryAdmits(entry, key))) {
       context.addIssue({ code: 'custom', path: [key], message: `${key} is not on the environment allowlist (${DEFAULT_EXEC_ENV_KEYS.join(', ')})` });
     }

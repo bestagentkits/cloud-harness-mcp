@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import {
-  AGENT_POLICY_LIMITS, EXEC_ARGV_LIMITS, EXEC_ENV_LIMITS, ExecArgvSchema, TaskRecipeNameSchema, type AgentActionDescriptorInput, type TaskRecipeName
+  AGENT_POLICY_LIMITS, EXEC_ARGV_LIMITS, EXEC_ENV_LIMITS, ExecArgvSchema, forbiddenExecEnvValue, TaskRecipeNameSchema, type AgentActionDescriptorInput, type TaskRecipeName
 } from '@cloud-harness/contracts';
+import { leadingAssignmentNames } from './command-analysis.js';
 
 /** Token shape the policy command scope uses; anything else is shell syntax the gate cannot analyze. */
 const PLAIN_COMMAND = /^[A-Za-z0-9._:@/=+-]+(?: [A-Za-z0-9._:@/=+-]+)*$/u;
@@ -30,7 +31,14 @@ const BrokeredEnvShape = z.record(
   z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/u, 'environment keys must be identifiers'),
   z.string().max(EXEC_ENV_LIMITS.maxValueLength, `environment values may hold at most ${EXEC_ENV_LIMITS.maxValueLength} characters`)
     .refine((value) => !value.includes('\0'), 'environment values must not contain NUL bytes')
-).refine((env) => Object.keys(env).length <= EXEC_ENV_LIMITS.maxEntries, `at most ${EXEC_ENV_LIMITS.maxEntries} environment variables may be set`);
+).refine((env) => Object.keys(env).length <= EXEC_ENV_LIMITS.maxEntries, `at most ${EXEC_ENV_LIMITS.maxEntries} environment variables may be set`)
+  .superRefine((env, context) => {
+    // A value that makes an admitted program run another one is refused before the gate sees the key.
+    for (const [key, value] of Object.entries(env)) {
+      const forbidden = forbiddenExecEnvValue(key, value);
+      if (forbidden) context.addIssue({ code: 'custom', path: [key], message: forbidden });
+    }
+  });
 
 /**
  * Turns an agent's `exec_run` input into the policy descriptor the gate analyzes and the form the
@@ -68,7 +76,15 @@ export function planBrokeredExec(repository: string, toolInput: Record<string, u
   if (!argv) {
     return { ok: false, code: 'COMMAND_UNSUPPORTED', message: 'commands must be plain space-separated tokens without shell syntax; pass argv for arguments that need spaces or quotes', descriptor: bare };
   }
-  return { ok: true, descriptor: { ...scoped, command: argv }, form: { kind: 'command', command }, cwd, env };
+  // Inline assignments are gated as environment keys too; the command analysis still limits them to its
+  // safe list. A key set both ways would leave the gate unable to tell which rule governs it.
+  const inline = leadingAssignmentNames(argv);
+  if (inline.some((name) => envKeys.includes(name))) {
+    return { ok: false, code: 'INVALID_INPUT', message: 'set a variable either in env or inline in the command, not both', descriptor: bare };
+  }
+  const allKeys = [...new Set([...envKeys, ...inline])].sort();
+  const descriptor: AgentActionDescriptorInput = { ...scoped, ...(allKeys.length > 0 ? { envKeys: allKeys } : {}), command: argv };
+  return { ok: true, descriptor, form: { kind: 'command', command }, cwd, env };
 }
 
 /**
@@ -91,13 +107,19 @@ export function brokeredExecInput(
     ...passthrough,
     cwd,
     ...(form.kind === 'argv' ? { argv: [...admittedArgv] } : { command: form.command }),
-    // Exactly the admitted keys, so nothing the gate did not see reaches the process environment.
-    ...(admittedEnv.keys.length > 0 && admittedEnv.values
-      ? { env: Object.fromEntries(admittedEnv.keys.map((key) => [key, admittedEnv.values?.[key] ?? ''])) }
-      : {}),
+    // Only admitted keys the caller gave a value, so nothing the gate did not see reaches the process
+    // environment; an inline assignment's key stays in the command it came from.
+    ...envEntries(admittedEnv),
     privileged: false,
     async: false
   };
+}
+
+function envEntries(admitted: { keys: readonly string[]; values: Record<string, string> | undefined }): { env?: Record<string, string> } {
+  const values = admitted.values;
+  if (!values) return {};
+  const entries = admitted.keys.filter((key) => Object.hasOwn(values, key)).map((key): [string, string] => [key, values[key] as string]);
+  return entries.length > 0 ? { env: Object.fromEntries(entries) } : {};
 }
 
 /**
