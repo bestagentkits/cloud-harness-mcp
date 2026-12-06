@@ -103,7 +103,8 @@ export function controlledSessionSettings(start: StartRecord) {
       maxRetries: 0,
       provider: providerRetryPolicy(start.limits.deadlineMs)
     },
-    images: { autoResize: false, blockImages: true },
+    // Images reach the model only when the runner allowed them for this model; never resized here.
+    images: { autoResize: false, blockImages: start.model.input === undefined },
     enableSkillCommands: false,
     enableAnalytics: false,
     packages: [],
@@ -143,7 +144,7 @@ export function createPiSessionFactory(gatewayBaseUrl: string): AgentSessionFact
         id: start.model.id,
         name: start.model.name,
         reasoning: start.model.reasoning,
-        input: ['text'],
+        input: start.model.input ? [...start.model.input] : ['text'],
         cost: start.model.cost,
         contextWindow: start.model.contextWindow,
         maxTokens: start.model.maxTokens
@@ -161,7 +162,7 @@ export function createPiSessionFactory(gatewayBaseUrl: string): AgentSessionFact
       agentDir: RUNTIME_CWD,
       model,
       modelRuntime,
-      thinkingLevel: 'off',
+      thinkingLevel: start.model.thinkingLevel ?? 'off',
       noTools: 'all',
       tools: start.tools,
       customTools,

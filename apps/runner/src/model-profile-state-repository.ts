@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   AgentModelPriceProvenanceSchema,
   AgentProxyOperationSchema,
+  AgentThinkingLevelSchema,
   DEFAULT_USER_PRICE_PROVENANCE,
   HarnessError,
   MAX_MODEL_PRICE_TIERS,
@@ -23,6 +24,7 @@ import {
   type AgentModelProfileInput,
   type AgentModelProfileMetadata,
   type AgentModelProfileRevision,
+  type AgentThinkingLevel,
   type AgentModelProfileStatus,
   type AgentModelProfileUpdateInput,
   type ModelLastVerification,
@@ -119,6 +121,8 @@ interface RevisionRow {
   max_output_tokens: number;
   max_cost_micros: number;
   max_proxy_operations_json: string;
+  thinking_level: string | null;
+  image_input: number | null;
   digest: string;
   created_at: number;
 }
@@ -126,7 +130,7 @@ interface RevisionRow {
 const REVISION_COLUMNS = `id, profile_id, principal_id, credential_id, model, api_mode, downstream_path, upstream_url,
   input_micros_per_million, output_micros_per_million, cache_read_micros_per_million, cache_write_micros_per_million,
   price_tiers_json, price_source, price_source_model_id, price_retrieved_at, price_confidence, price_is_override,
-  max_input_tokens, max_output_tokens, max_cost_micros, max_proxy_operations_json, digest, created_at`;
+  max_input_tokens, max_output_tokens, max_cost_micros, max_proxy_operations_json, thinking_level, image_input, digest, created_at`;
 
 function pricingFromRow(row: RevisionRow): AgentModelPricing {
   const pricing: AgentModelPricing = {
@@ -170,8 +174,24 @@ function revisionFromRow(row: RevisionRow): AgentModelProfileRevision {
       maxCostMicros: row.max_cost_micros
     },
     maxProxyOperations: AgentProxyOperationSchema.array().parse(JSON.parse(row.max_proxy_operations_json)),
+    ...modelOptions(thinkingLevelFromRow(row), row.image_input === 1),
     digest: row.digest,
     createdAt: row.created_at
+  };
+}
+
+function thinkingLevelFromRow(row: RevisionRow): AgentThinkingLevel {
+  return row.thinking_level === null ? 'off' : AgentThinkingLevelSchema.parse(row.thinking_level);
+}
+
+/**
+ * The opt-in model options as revision fields: present only when opted in, so a revision
+ * without them keeps its earlier shape and digest.
+ */
+function modelOptions(thinkingLevel: AgentThinkingLevel, imageInput: boolean): Pick<AgentModelProfileRevision, 'thinkingLevel' | 'imageInput'> {
+  return {
+    ...(thinkingLevel === 'off' ? {} : { thinkingLevel }),
+    ...(imageInput ? { imageInput: true as const } : {})
   };
 }
 
@@ -286,7 +306,10 @@ const PRICING_COLUMNS: ReadonlyArray<readonly [name: string, definition: string]
   ['price_source_model_id', 'TEXT'],
   ['price_retrieved_at', 'INTEGER'],
   ['price_confidence', "TEXT NOT NULL DEFAULT 'unknown' CHECK(price_confidence IN ('exact', 'estimate', 'unknown'))"],
-  ['price_is_override', 'INTEGER NOT NULL DEFAULT 1 CHECK(price_is_override IN (0, 1))']
+  ['price_is_override', 'INTEGER NOT NULL DEFAULT 1 CHECK(price_is_override IN (0, 1))'],
+  // Opt-in model options; NULL is off.
+  ['thinking_level', "TEXT CHECK(thinking_level IS NULL OR thinking_level IN ('minimal', 'low', 'medium', 'high'))"],
+  ['image_input', 'INTEGER CHECK(image_input IS NULL OR image_input = 1)']
 ];
 
 /**
@@ -379,7 +402,7 @@ export class ModelProfileStateRepository {
     const { pricing, priceProvenance: provenance, limits } = revision;
     this.database.prepare(`
       INSERT INTO agent_model_profile_revisions (${REVISION_COLUMNS})
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       revision.id,
       revision.profileId,
@@ -403,6 +426,8 @@ export class ModelProfileStateRepository {
       limits.maxOutputTokens,
       limits.maxCostMicros,
       JSON.stringify(revision.maxProxyOperations),
+      revision.thinkingLevel ?? null,
+      revision.imageInput ? 1 : null,
       revision.digest,
       revision.createdAt
     );
@@ -748,6 +773,7 @@ export class ModelProfileStateRepository {
     assertResolvedPriceTiers(pricing, cred.provider);
     const priceProvenance = AgentModelPriceProvenanceSchema.parse(options.priceProvenance ?? DEFAULT_USER_PRICE_PROVENANCE);
 
+    const modelOptionFields = modelOptions(input.thinkingLevel ?? 'off', input.imageInput ?? false);
     const digest = computeRevisionDigest({
       profileId: input.profileId,
       credentialId: input.credentialId,
@@ -758,7 +784,8 @@ export class ModelProfileStateRepository {
       pricing,
       priceProvenance,
       limits: input.limits,
-      maxProxyOperations: input.maxProxyOperations
+      maxProxyOperations: input.maxProxyOperations,
+      ...modelOptionFields
     });
 
     const revision: AgentModelProfileRevision = {
@@ -774,6 +801,7 @@ export class ModelProfileStateRepository {
       priceProvenance,
       limits: input.limits,
       maxProxyOperations: input.maxProxyOperations,
+      ...modelOptionFields,
       digest,
       createdAt: now
     };
@@ -974,6 +1002,10 @@ export class ModelProfileStateRepository {
     const revId = ModelRevisionIdSchema.parse(`rev_${randomBytes(16).toString('hex')}`);
     const now = Date.now();
 
+    const modelOptionFields = modelOptions(
+      input.thinkingLevel ?? (currentRev ? thinkingLevelFromRow(currentRev) : 'off'),
+      input.imageInput ?? currentRev?.image_input === 1
+    );
     const digest = computeRevisionDigest({
       profileId,
       credentialId,
@@ -984,7 +1016,8 @@ export class ModelProfileStateRepository {
       pricing,
       priceProvenance,
       limits,
-      maxProxyOperations
+      maxProxyOperations,
+      ...modelOptionFields
     });
 
     const revision: AgentModelProfileRevision = {
@@ -1000,6 +1033,7 @@ export class ModelProfileStateRepository {
       priceProvenance,
       limits,
       maxProxyOperations,
+      ...modelOptionFields,
       digest,
       createdAt: now
     };

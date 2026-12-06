@@ -452,6 +452,15 @@ Agent calls do not refresh the parent workspace idle TTL.
   refused like any other, and the agent's log shows `context compaction`
   notices; a refused summary ends the run `LIMIT_EXCEEDED` as any other budget
   refusal does.
+  A saved profile may opt in to model thinking (`thinkingLevel`: `minimal`,
+  `low`, `medium` or `high`; absent means `off`) and to image input
+  (`imageInput: true`). The start record carries the thinking level, and
+  reasoning tokens are charged by the gateway as output against the same
+  `maxOutputTokens` and `maxCostMicros`. Image input reaches the agent only when
+  the cached model catalog reports vision for the model, and the gateway
+  reserves its fixed per-image input charge against the lease before the
+  request is sent; no agent tool returns images today, so the opt-in only
+  permits them.
   It also
   reports `lease`, the gateway lease accounting the runner enforces: its
   `state` (`reserved`, `issuing`, `settled`, `unreconciled` or `released`),
@@ -889,6 +898,10 @@ The Dashboard keeps the owner's decisions:
   upstream URL is refused the same way before any request is sent, and audited
   as `model_connection.refused`. `model_profile_validate` reports the same
   escalations without writing, and the Dashboard can save every one of them.
+- **Model options are not escalations.** Turning `thinkingLevel` or
+  `imageInput` on or off raises no limit or price: thinking and image input
+  are charged against the profile's unchanged token and cost limits, so an
+  update that changes only them is allowed.
 - **A create has no baseline.** The other rules compare a change with the
   profile's current revision, so only an unbound Custom upstream can refuse a
   create: its limits, override prices, and proxy operations are what the

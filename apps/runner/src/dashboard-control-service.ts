@@ -1705,7 +1705,9 @@ export class DashboardControlService {
         pricing: revision.pricing,
         priceProvenance: revision.priceProvenance,
         limits: revision.limits,
-        maxProxyOperations: revision.maxProxyOperations
+        maxProxyOperations: revision.maxProxyOperations,
+        ...(revision.thinkingLevel ? { thinkingLevel: revision.thinkingLevel } : {}),
+        ...(revision.imageInput ? { imageInput: revision.imageInput } : {})
       },
       pricingReview: reviewPricing(revision, this.catalog().cachedPrice(provider, revision.model)),
       verificationAttachable: this.verifier().draftVerificationAttachable(principalId, input.verificationRef, revision),

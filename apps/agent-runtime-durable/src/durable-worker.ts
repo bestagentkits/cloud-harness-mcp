@@ -192,7 +192,10 @@ class DurableAgentWorker implements DurableWorker {
       });
       if (this.#stopping) return;
       const root = await harness.root(context, {
-        agent: { model: this.#options.model ?? { provider: GATEWAY_PROVIDER_ID, modelId: this.#start.model.id } }
+        agent: {
+          model: this.#options.model ?? { provider: GATEWAY_PROVIDER_ID, modelId: this.#start.model.id },
+          thinkingLevel: this.#start.model.thinkingLevel ?? 'off'
+        }
       });
       this.#root = root;
       this.#baseline = usageFromState(await harness.usage(context));

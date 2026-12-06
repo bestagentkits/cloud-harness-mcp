@@ -195,7 +195,7 @@ async function waitForRunning(manager: AgentManager, record: WorkspaceRecord): P
 }
 
 /** Saves the profile `cached` for the store's owner, priced like an OpenAI model. */
-function createCachedProfile(store: StateStore, ownerId: string): ModelProfileStateRepository {
+function createCachedProfile(store: StateStore, ownerId: string, options: { thinkingLevel?: 'high'; imageInput?: boolean } = {}): ModelProfileStateRepository {
   const modelProfiles = new ModelProfileStateRepository(store.database, new SecretKeyring(1, [{ version: 1, key: randomBytes(32) }]));
   const credential = modelProfiles.createCredential(ownerId, { label: 'OpenAI', provider: 'openai', apiKey: 'sk-openai-test' });
   modelProfiles.createProfile(ownerId, {
@@ -206,7 +206,8 @@ function createCachedProfile(store: StateStore, ownerId: string): ModelProfileSt
     apiMode: 'chat-completions',
     pricing: { inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000, cacheReadMicrosPerMillionTokens: 300_000 },
     limits: { maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
-    maxProxyOperations: ['files_read']
+    maxProxyOperations: ['files_read'],
+    ...options
   });
   return modelProfiles;
 }
@@ -1302,7 +1303,8 @@ describe('agent repository guidance bootstrap', () => {
   });
 
   describe('start record model window', () => {
-    async function startRecordModel(launcher: FakeLauncher): Promise<{ contextWindow: number; maxTokens: number; reasoning: boolean }> {
+    type StartModel = { contextWindow: number; maxTokens: number; reasoning: boolean; thinkingLevel?: string; input?: string[] };
+    async function startRecordModel(launcher: FakeLauncher): Promise<StartModel> {
       await vi.waitFor(() => expect(launcher.inputs).toHaveLength(1));
       let line: string | undefined;
       await vi.waitFor(() => {
@@ -1310,10 +1312,13 @@ describe('agent repository guidance bootstrap', () => {
         line = buffered?.toString('utf8').split('\n').find((candidate) => candidate.includes('"type":"start"'));
         expect(line).toBeDefined();
       });
-      return (JSON.parse(line!) as { model: { contextWindow: number; maxTokens: number; reasoning: boolean } }).model;
+      return (JSON.parse(line!) as { model: StartModel }).model;
     }
 
-    function savedProfileManager(modelCapabilities?: AgentManagerDependencies['modelCapabilities']) {
+    function savedProfileManager(
+      modelCapabilities?: AgentManagerDependencies['modelCapabilities'],
+      options: { thinkingLevel?: 'high'; imageInput?: boolean } = {}
+    ) {
       const directory = mkdtempSync(join(tmpdir(), 'agent-manager-window-'));
       directories.push(directory);
       const store = new StateStore(join(directory, 'state.db'));
@@ -1327,7 +1332,7 @@ describe('agent repository guidance bootstrap', () => {
         launcher,
         gateway: new FakeGateway(),
         toolExecutor: vi.fn(async () => ({ ok: true as const, message: 'read', data: {}, truncated: false })),
-        modelProfiles: createCachedProfile(store, ownerId),
+        modelProfiles: createCachedProfile(store, ownerId, options),
         modelCapabilities
       });
       return { manager, record, launcher };
@@ -1347,6 +1352,40 @@ describe('agent repository guidance bootstrap', () => {
       await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
       expect(await startRecordModel(launcher)).toMatchObject({ contextWindow: 3_000, maxTokens: 1_000 });
       expect(lookup).toHaveBeenCalledWith('openai', 'openai/gpt-5');
+      await manager.stop();
+    });
+
+    it('sends no thinking level and text-only input unless the profile opts in', async () => {
+      const { manager, record, launcher } = savedProfileManager(() => ({ contextWindow: null, maxOutputTokens: null, reasoning: true, vision: true }));
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
+      const model = await startRecordModel(launcher);
+      expect(model.reasoning).toBe(false);
+      expect(model).not.toHaveProperty('thinkingLevel');
+      expect(model).not.toHaveProperty('input');
+      await manager.stop();
+    });
+
+    it('carries an opted-in thinking level and allows images only when the catalog reports vision', async () => {
+      const vision = savedProfileManager(() => ({ contextWindow: null, maxOutputTokens: null, reasoning: true, vision: true }), { thinkingLevel: 'high', imageInput: true });
+      await vision.manager.dispatch(vision.record.ownerId, vision.record, 'agent_spawn', spawnInput(vision.record, { profileId: 'cached' }));
+      expect(await startRecordModel(vision.launcher)).toMatchObject({ reasoning: true, thinkingLevel: 'high', input: ['text', 'image'] });
+      await vision.manager.stop();
+
+      for (const lookup of [() => ({ contextWindow: null, maxOutputTokens: null, reasoning: true, vision: false }), () => undefined]) {
+        const blind = savedProfileManager(lookup, { imageInput: true });
+        await blind.manager.dispatch(blind.record.ownerId, blind.record, 'agent_spawn', spawnInput(blind.record, { profileId: 'cached' }));
+        expect(await startRecordModel(blind.launcher)).not.toHaveProperty('input');
+        await blind.manager.stop();
+      }
+    });
+
+    it('carries a static profile\'s thinking level', async () => {
+      const config = RunnerAgentsConfigSchema.parse({ ...agentsConfig, profiles: [{ ...agentsConfig.profiles[0]!, thinkingLevel: 'low' }] });
+      const { manager, record, launcher } = setup('network-none', config);
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+      const model = await startRecordModel(launcher);
+      expect(model).toMatchObject({ reasoning: true, thinkingLevel: 'low' });
+      expect(model).not.toHaveProperty('input');
       await manager.stop();
     });
 

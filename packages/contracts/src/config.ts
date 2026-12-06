@@ -6,6 +6,7 @@ import { SecretNameSchema } from './secret-policy.js';
 import { ImplementedDecisionPurposeSchema } from './decision-plane.js';
 import { DEFAULT_RECOVERABLE_GRACE_SECONDS, WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { MODEL_SPEND_LIMIT_MAX_MICROS } from './model-spend-schemas.js';
+import { AgentThinkingLevelSchema } from './model-profile-schemas.js';
 const token = z.string().min(32).max(512).refine((value) => !value.startsWith('change-me'), 'placeholder secret is forbidden');
 
 const httpsUrl = z.url().refine((value) => {
@@ -143,7 +144,9 @@ export const AgentModelProfileSchema = z.object({
   maxProxyOperations: z.array(AgentProxyOperationSchema)
     .min(1)
     .max(AgentProxyOperationSchema.options.length)
-    .refine((operations) => new Set(operations).size === operations.length, 'profile proxy operations must be unique')
+    .refine((operations) => new Set(operations).size === operations.length, 'profile proxy operations must be unique'),
+  // Opt-in reasoning; absent is `off`. Reasoning tokens count against the output and cost limits.
+  thinkingLevel: AgentThinkingLevelSchema.optional()
 }).strict();
 
 export const RunnerAgentLimitsSchema = z.object({

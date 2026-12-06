@@ -7,7 +7,7 @@ import { StatusBadge } from '../shared/status-badge';
 import { CATALOG_PRICE_LABEL, CUSTOM_PRICE_LABEL, KEPT_PRICE_LABEL, availabilityLabel, formatPrice, microsFromDollars, priceProvenanceText } from './models-pricing';
 import {
   MUTATING_PROXY_OPERATIONS, PERMISSION_PRESETS, applyCustomModel, PROXY_OPERATIONS, type WizardState, normalizeOperations, permissionDiff, retainedOperations,
-  permissionPresetFor, pricingSaveKind, providerApiModes, setField
+  permissionPresetFor, pricingSaveKind, providerApiModes, setField, THINKING_LEVELS, thinkingLevelOf
 } from './models-wizard-state';
 import { ChoiceCard, type WizardStepProps } from './profile-wizard-steps';
 
@@ -161,6 +161,15 @@ export function ReviewStep(props: WizardStepProps & { advancedOpen: boolean; onA
             <Field label="Max output tokens" error={errors.maxOutputTokens}><Input inputMode="numeric" autoComplete="off" value={state.maxOutputTokens} onChange={set('maxOutputTokens')} /></Field>
             <Field label="Max cost per run ($)" error={errors.maxCost}><Input inputMode="decimal" autoComplete="off" value={state.maxCost} onChange={set('maxCost')} /></Field>
           </div>
+          <Field label="Thinking" description="Off by default. Reasoning tokens count as output tokens against the per-run limits.">
+            <NativeSelect data-testid="wizard-thinking" value={state.thinkingLevel} onChange={(event) => { const value = thinkingLevelOf(event.target.value); update((current) => ({ ...current, thinkingLevel: value })); }}>
+              {THINKING_LEVELS.map((level) => <option key={level} value={level}>{level === 'off' ? 'Off' : level[0]!.toUpperCase() + level.slice(1)}</option>)}
+            </NativeSelect>
+          </Field>
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" data-testid="wizard-image-input" checked={state.imageInput} onChange={(event) => { const on = event.target.checked; update((current) => ({ ...current, imageInput: on })); }} className="mt-0.5 size-4 accent-primary" />
+            <span>Allow image input<small className="block text-xs text-muted-foreground">Used only when the model catalog reports vision for this model; each image is reserved against the input limit.</small></span>
+          </label>
         </div>
       </details>
     </div>

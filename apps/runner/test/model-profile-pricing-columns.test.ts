@@ -17,7 +17,9 @@ const PRICING_COLUMNS = [
   'price_source_model_id',
   'price_retrieved_at',
   'price_confidence',
-  'price_is_override'
+  'price_is_override',
+  'thinking_level',
+  'image_input'
 ];
 
 const USER_OVERRIDE = { source: 'user', sourceModelId: null, retrievedAt: null, confidence: 'unknown', isOverride: true };
@@ -172,6 +174,24 @@ describe('model profile revision pricing columns', () => {
     expect(update("price_confidence = 'guess'")).toThrow();
     expect(update('price_is_override = 2')).toThrow();
     expect(update("price_source = 'openrouter', price_confidence = 'exact', price_is_override = 0")).not.toThrow();
+  });
+
+  it('reads legacy revisions without model options and refuses option values outside the stored forms', () => {
+    const { store } = open();
+    const principalId = store.resolvePrincipal({ kind: 'owner', ownerId: 'options-owner' });
+    const { revisionId } = seedLegacy(store.database, principalId);
+    const repo = new ModelProfileStateRepository(store.database, keyring());
+    const revision = repo.listProfiles(principalId)[0]?.activeRevision;
+    expect(revision).not.toHaveProperty('thinkingLevel');
+    expect(revision).not.toHaveProperty('imageInput');
+    expect(revision?.digest).toBe('sha256:legacy');
+    const update = (assignment: string) => () => store.database.prepare(`UPDATE agent_model_profile_revisions SET ${assignment} WHERE id = ?`).run(revisionId);
+    // Off and false are stored as NULL only.
+    expect(update("thinking_level = 'off'")).toThrow();
+    expect(update("thinking_level = 'turbo'")).toThrow();
+    expect(update('image_input = 0')).toThrow();
+    expect(update("thinking_level = 'medium', image_input = 1")).not.toThrow();
+    expect(repo.listProfiles(principalId)[0]?.activeRevision).toMatchObject({ thinkingLevel: 'medium', imageInput: true });
   });
 
   it('keeps the v13 downgrade and the later re-upgrade working with the columns present', () => {

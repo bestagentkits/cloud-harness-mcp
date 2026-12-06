@@ -97,6 +97,8 @@ type PricedAgentModelProfile = AgentModelProfile & {
   revisionId: string | null;
   /** The cached catalog's limits and capabilities of a saved profile's model, when it knows them. */
   catalog?: CachedModelCapabilities | undefined;
+  /** A saved profile's image input opt-in; static profiles have none. */
+  imageInput?: boolean | undefined;
 };
 
 const BROKERED_ONLY: ReadonlySet<AgentProxyOperation> = new Set(BROKERED_ONLY_PROXY_OPERATIONS);
@@ -2033,6 +2035,8 @@ export class AgentManager {
           maxOutputTokens: rev.limits.maxOutputTokens,
           maxCostMicros: rev.limits.maxCostMicros,
           maxProxyOperations: rev.maxProxyOperations,
+          ...(rev.thinkingLevel ? { thinkingLevel: rev.thinkingLevel } : {}),
+          imageInput: rev.imageInput === true,
           catalog: this.catalogCapabilities(provider, rev.model)
         };
       }
@@ -2180,11 +2184,19 @@ export class AgentManager {
       budgetMaxOutputTokens: record.budget.maxOutputTokens,
       catalog: profile.catalog
     });
+    const thinkingLevel = profile.thinkingLevel ?? 'off';
+    // Images only when the owner opted in and the catalog reports that the model accepts them.
+    const imageInput = profile.imageInput === true && profile.catalog?.vision === true;
     const base: AgentStartRecord = {
       type: 'start', requestId: randomUUID(), agentId: record.id, prompt, tools: record.proxyOperations,
       gateway: { profile: profile.id, lease },
       model: {
-        id: profile.model, name: profile.displayName, api: profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions', reasoning: false,
+        id: profile.model, name: profile.displayName, api: profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions',
+        // A model marked reasoning is sent an explicit effort even when thinking is off, which
+        // some providers refuse, so it is marked only when the profile opted in.
+        reasoning: thinkingLevel !== 'off',
+        ...(thinkingLevel === 'off' ? {} : { thinkingLevel }),
+        ...(imageInput ? { input: ['text', 'image'] as const } : {}),
         contextWindow, maxTokens,
         cost: {
           input: profile.inputMicrosPerMillionTokens / 1_000_000,
