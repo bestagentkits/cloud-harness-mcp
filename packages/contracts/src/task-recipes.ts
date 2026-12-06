@@ -3,7 +3,8 @@ import { z } from 'zod';
 /**
  * Project verified recipes: a named command (`test`, `lint`, `typecheck`, `build`) with a fixed argv,
  * pinned to a digest of the manifest content it runs. The runner detects candidates from a
- * repository's `package.json` scripts and `Makefile` targets; a candidate is only a suggestion until
+ * repository's committed `package.json` scripts and `Makefile` targets, and refuses while those files
+ * have uncommitted changes; a candidate is only a suggestion until
  * the owner approves that exact argv and digest on the Dashboard. When the manifest content changes,
  * the approval no longer matches and the recipe falls back to needing approval again.
  */
@@ -33,11 +34,34 @@ export type TaskRecipeArgv = z.infer<typeof TaskRecipeArgvSchema>;
 export const TaskRecipeSourceSchema = z.enum(['package.json', 'Makefile']);
 export type TaskRecipeSource = z.infer<typeof TaskRecipeSourceSchema>;
 
+export const TASK_RECIPE_REVIEW_LIMITS = Object.freeze({ maxTextLength: 4_096 });
+
+const reviewText = z.string().max(TASK_RECIPE_REVIEW_LIMITS.maxTextLength);
+
+/**
+ * What the owner reviews before approving a candidate, shown beside the digest: the named script with
+ * its `pre`/`post` hooks (and whether a `.npmrc` is pinned with them), or the Makefile rules of the
+ * target. Texts longer than the limit are cut and `truncated` is set; the digest still covers all of it.
+ */
+export const TaskRecipeReviewSchema = z.object({
+  scripts: z.array(z.object({ name: z.string().min(1).max(64), command: reviewText }).strict()).max(3).optional(),
+  npmrc: z.boolean().optional(),
+  makeRule: reviewText.optional(),
+  truncated: z.boolean()
+}).strict();
+export type TaskRecipeReview = z.infer<typeof TaskRecipeReviewSchema>;
+
+/** A full Git object ID (SHA-1 or SHA-256). */
+export const TaskRecipeCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u, 'commit must be a full Git object ID');
+
 export const TaskRecipeCandidateSchema = z.object({
   name: TaskRecipeNameSchema,
   argv: TaskRecipeArgvSchema,
   source: TaskRecipeSourceSchema,
-  manifestDigest: TaskRecipeDigestSchema
+  manifestDigest: TaskRecipeDigestSchema,
+  /** The commit the candidate was detected at; detection reads committed manifests only. */
+  commit: TaskRecipeCommitSchema.optional(),
+  review: TaskRecipeReviewSchema.optional()
 }).strict();
 export type TaskRecipeCandidate = z.infer<typeof TaskRecipeCandidateSchema>;
 

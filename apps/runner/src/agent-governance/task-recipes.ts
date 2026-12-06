@@ -1,31 +1,81 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   TASK_RECIPE_LIMITS,
   TASK_RECIPE_NAMES,
+  TASK_RECIPE_REVIEW_LIMITS,
   TaskRecipeCandidateSchema,
   TaskRecipeRepositorySchema,
   type TaskRecipeArgv,
   type TaskRecipeCandidate,
   type TaskRecipeName,
-  type TaskRecipeSource,
+  type TaskRecipeReview,
   type TaskRecipeState,
   type TaskRecipeView
 } from '@cloud-harness/contracts';
 import { withEventSavepoint } from '../event-outbox.js';
 import { canonicalJson, sha256 } from './policy-merge.js';
 
+/** A manifest that exists but cannot be pinned: a link, not a regular file, or over the size cap. */
+export const UNREADABLE_MANIFEST = Object.freeze({ unreadable: true as const });
+/** A manifest's text, `null` when the file is absent, or `UNREADABLE_MANIFEST`. */
+export type TaskRecipeManifestFile = string | null | typeof UNREADABLE_MANIFEST;
+
 /**
- * The manifests a recipe depends on, read from the checkout root. `null` means the file is absent;
- * `otherMakefile` is true when `GNUmakefile` or `makefile` exists, because `make` reads either of
- * those before `Makefile` and the digest would then describe a file make does not run.
+ * The manifests a recipe depends on, read from the checkout root at a commit. `otherMakefile` is true
+ * when `GNUmakefile` or `makefile` exists, because `make` reads either of those before `Makefile` and
+ * the digest would then describe a file make does not run.
  */
 export type TaskRecipeManifests = {
-  packageJson: string | null;
-  /** `.npmrc` changes how `npm run` starts scripts (`script-shell`, `node-options`), so it is pinned with them. */
-  npmrc: string | null;
-  makefile: string | null;
+  packageJson: TaskRecipeManifestFile;
+  /**
+   * `.npmrc` changes how `npm run` starts scripts (`script-shell`, `node-options`), so it is pinned with
+   * them. npm follows a link and reads a file of any size, so an unreadable one offers no npm recipe.
+   */
+  npmrc: TaskRecipeManifestFile;
+  makefile: TaskRecipeManifestFile;
   otherMakefile: boolean;
+  /** The commit the manifests match; recorded on each candidate for the owner's review. */
+  commit?: string | undefined;
 };
+
+/** A manifest's committed tree entry: its mode and blob object ID. */
+export type CommittedManifestEntry = { mode: string; oid: string };
+
+/** The Git blob object ID of a file's bytes (SHA-1, or SHA-256 for a 64-character repository format). */
+export function gitBlobId(content: Buffer, oidLength: number): string {
+  return createHash(oidLength === 64 ? 'sha256' : 'sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
+}
+
+/** Parses `git ls-tree -z <commit> -- <paths>` output into entries keyed by path. */
+export function parseCommittedManifests(output: string): Map<string, CommittedManifestEntry> {
+  const entries = new Map<string, CommittedManifestEntry>();
+  for (const record of output.split('\0')) {
+    const match = /^(\d{6}) (\w+) ([a-f0-9]{40}|[a-f0-9]{64})\t(.+)$/u.exec(record);
+    if (match?.[1] && match[3] && match[4]) entries.set(match[4], { mode: match[1], oid: match[3] });
+  }
+  return entries;
+}
+
+/**
+ * The manifests whose working-tree content differs from the commit: added, deleted or changed. Content
+ * is compared by blob ID, so index flags such as `--skip-worktree` cannot hide a change. A manifest that
+ * cannot be read is left out; it offers no recipe either way.
+ */
+export function uncommittedManifests(
+  working: ReadonlyMap<string, Buffer | null>, committed: ReadonlyMap<string, CommittedManifestEntry>
+): string[] {
+  const dirty: string[] = [];
+  for (const [path, content] of working) {
+    const entry = committed.get(path);
+    if (content === null) {
+      if (entry) dirty.push(path);
+      continue;
+    }
+    if (!entry || (entry.mode !== '100644' && entry.mode !== '100755') || gitBlobId(content, entry.oid.length) !== entry.oid) dirty.push(path);
+  }
+  return dirty;
+}
 
 /** The repository-root files detection reads. */
 export const TASK_RECIPE_MANIFEST_FILES = Object.freeze({
@@ -59,20 +109,40 @@ function packageScripts(packageJson: string): Record<string, string> | null {
   return result;
 }
 
-/** The recipe-named targets a Makefile defines, or none when it includes another file. */
-function makeTargets(makefile: string): Set<string> {
-  const targets = new Set<string>();
+/** The rule lines of a Makefile, each with the recipe-named targets it defines and its recipe lines. */
+function makeRules(makefile: string): Array<{ targets: Set<string>; text: string }> | null {
+  const rules: Array<{ targets: Set<string>; lines: string[] }> = [];
+  let current: { targets: Set<string>; lines: string[] } | undefined;
   for (const line of makefile.split(/\r?\n/u)) {
     // An included file can define or override any target, and its content is not part of the digest.
-    if (MAKE_INCLUDE.test(line)) return new Set();
-    if (line.startsWith('\t')) continue;
+    if (MAKE_INCLUDE.test(line)) return null;
+    if (line.startsWith('\t')) {
+      current?.lines.push(line);
+      continue;
+    }
+    current = undefined;
     const match = MAKE_RULE.exec(line);
     if (!match?.[1]) continue;
-    for (const target of match[1].trim().split(/\s+/u)) {
-      if (RECIPE_NAMES.has(target)) targets.add(target);
-    }
+    const targets = new Set(match[1].trim().split(/\s+/u).filter((target) => RECIPE_NAMES.has(target)));
+    if (targets.size === 0) continue;
+    current = { targets, lines: [line] };
+    rules.push(current);
   }
-  return targets;
+  return rules.map((rule) => ({ targets: rule.targets, text: rule.lines.join('\n') }));
+}
+
+const REVIEW_MAX = TASK_RECIPE_REVIEW_LIMITS.maxTextLength;
+const cut = (text: string) => (text.length > REVIEW_MAX ? text.slice(0, REVIEW_MAX) : text);
+
+/** The named script with its `pre`/`post` hooks, as npm runs them, for the owner to read. */
+function scriptReview(scripts: Record<string, string>, name: TaskRecipeName, npmrc: boolean): TaskRecipeReview {
+  const chain = [`pre${name}`, name, `post${name}`].filter((key) => Object.hasOwn(scripts, key));
+  const entries = chain.map((key) => ({ name: key, command: scripts[key] as string }));
+  return {
+    scripts: entries.map((entry) => ({ name: entry.name, command: cut(entry.command) })),
+    npmrc,
+    truncated: entries.some((entry) => entry.command.length > REVIEW_MAX)
+  };
 }
 
 /**
@@ -83,22 +153,31 @@ function makeTargets(makefile: string): Set<string> {
  */
 export function detectTaskRecipes(manifests: TaskRecipeManifests): TaskRecipeCandidate[] {
   const candidates = new Map<TaskRecipeName, TaskRecipeCandidate>();
-  const scripts = manifests.packageJson === null ? null : packageScripts(manifests.packageJson);
+  const commit = manifests.commit === undefined ? {} : { commit: manifests.commit };
+  const npmrc = manifests.npmrc;
+  const scripts = typeof manifests.packageJson === 'string' && (npmrc === null || typeof npmrc === 'string')
+    ? packageScripts(manifests.packageJson) : null;
   if (scripts) {
-    const manifestDigest = sha256(canonicalJson({ source: 'package.json', scripts, npmrc: manifests.npmrc }));
+    const manifestDigest = sha256(canonicalJson({ source: 'package.json', scripts, npmrc }));
     for (const name of TASK_RECIPE_NAMES) {
       if (Object.hasOwn(scripts, name)) {
-        candidates.set(name, TaskRecipeCandidateSchema.parse({ name, argv: ['npm', 'run', name], source: 'package.json', manifestDigest }));
+        candidates.set(name, TaskRecipeCandidateSchema.parse({
+          name, argv: ['npm', 'run', name], source: 'package.json', manifestDigest, ...commit, review: scriptReview(scripts, name, npmrc !== null)
+        }));
       }
     }
   }
-  if (manifests.makefile !== null && !manifests.otherMakefile) {
-    const targets = makeTargets(manifests.makefile);
+  const rules = typeof manifests.makefile === 'string' && !manifests.otherMakefile ? makeRules(manifests.makefile) : null;
+  if (rules && typeof manifests.makefile === 'string') {
     const manifestDigest = sha256(canonicalJson({ source: 'Makefile', makefile: manifests.makefile }));
     for (const name of TASK_RECIPE_NAMES) {
-      if (targets.has(name) && !candidates.has(name)) {
-        candidates.set(name, TaskRecipeCandidateSchema.parse({ name, argv: ['make', name], source: 'Makefile', manifestDigest }));
-      }
+      const defining = rules.filter((rule) => rule.targets.has(name));
+      if (defining.length === 0 || candidates.has(name)) continue;
+      const text = defining.map((rule) => rule.text).join('\n');
+      candidates.set(name, TaskRecipeCandidateSchema.parse({
+        name, argv: ['make', name], source: 'Makefile', manifestDigest, ...commit,
+        review: { makeRule: cut(text), truncated: text.length > REVIEW_MAX }
+      }));
     }
   }
   return TASK_RECIPE_NAMES.flatMap((name) => candidates.get(name) ?? []);
@@ -125,7 +204,7 @@ export class TaskRecipeError extends Error {
   }
 }
 
-type Pin = { argv: TaskRecipeArgv; source: TaskRecipeSource; manifestDigest: string };
+type Pin = Omit<TaskRecipeCandidate, 'name'>;
 type RecipeRow = {
   repository: string; name: TaskRecipeName; detected_json: string | null; detected_at: number | null;
   approved_json: string | null; approved_at: number | null;
@@ -184,7 +263,10 @@ export class TaskRecipeStore {
       const found = new Set<string>();
       for (const candidate of candidates) {
         found.add(candidate.name);
-        const detected = JSON.stringify({ argv: candidate.argv, source: candidate.source, manifestDigest: candidate.manifestDigest });
+        const detected = JSON.stringify({
+          argv: candidate.argv, source: candidate.source, manifestDigest: candidate.manifestDigest,
+          ...(candidate.commit ? { commit: candidate.commit } : {}), ...(candidate.review ? { review: candidate.review } : {})
+        });
         this.database.prepare(`INSERT INTO task_recipes (principal_id, repository, name, detected_json, detected_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(principal_id, repository, name) DO UPDATE SET

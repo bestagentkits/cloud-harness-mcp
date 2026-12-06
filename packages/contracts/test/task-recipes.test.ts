@@ -65,5 +65,12 @@ describe('recipe contracts', () => {
     };
     expect(TaskRecipeViewSchema.parse(view)).toEqual(view);
     expect(TaskRecipeViewSchema.safeParse({ ...view, script: 'vitest run' }).success).toBe(false);
+    const reviewed = {
+      ...view,
+      detected: { ...view.detected, commit: 'c'.repeat(40), review: { scripts: [{ name: 'pretest', command: 'node a.js' }, { name: 'test', command: 'vitest run' }], npmrc: true, truncated: false } }
+    };
+    expect(TaskRecipeViewSchema.parse(reviewed)).toEqual(reviewed);
+    expect(TaskRecipeViewSchema.safeParse({ ...reviewed, detected: { ...reviewed.detected, commit: 'HEAD' } }).success).toBe(false);
+    expect(TaskRecipeViewSchema.safeParse({ ...reviewed, detected: { ...reviewed.detected, review: { makeRule: 'x'.repeat(4_097), truncated: true } } }).success).toBe(false);
   });
 });

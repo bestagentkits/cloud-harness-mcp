@@ -5,6 +5,7 @@ import {
   BROKERED_ONLY_PROXY_OPERATIONS,
   CODING_PROXY_OPERATIONS,
   CodingRuleActionSchema,
+  HarnessError,
   TaskRecipeRepositorySchema,
   type AgentActionDescriptor,
   type AgentActionDescriptorInput,
@@ -506,8 +507,10 @@ export class CodingActionBroker implements ActionBroker {
     let candidates: TaskRecipeCandidate[];
     try {
       candidates = await this.recipes.detect(request.ownerId, request.workspaceId, request.signal);
-    } catch {
-      return { ok: false, message: 'the repository manifests could not be read' };
+    } catch (error) {
+      // Uncommitted manifest changes are the agent's to resolve, so that refusal says which files.
+      const conflict = error instanceof HarnessError && error.code === 'CONFLICT' ? error.message : undefined;
+      return { ok: false, message: conflict ?? 'the repository manifests could not be read' };
     }
     const candidate = candidates.find((entry) => entry.name === plan.name);
     if (!candidate) return { ok: false, message: `the repository does not define a ${plan.name} recipe` };

@@ -18,7 +18,7 @@ import {
   type ProjectExecutionPolicy
 } from '@cloud-harness/contracts';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type GateEvaluator as GateEvaluatorPort } from './ports.js';
-import { analyzeCommand, DATA_ONLY_PROGRAMS, DOCKER_PROGRAMS, isValidBranchName, PRIVILEGE_PROGRAMS, programName, type GitPush } from './command-analysis.js';
+import { analyzeCommand, DATA_ONLY_PROGRAMS, leadingAssignmentNames, DOCKER_PROGRAMS, isValidBranchName, PRIVILEGE_PROGRAMS, programName, type GitPush } from './command-analysis.js';
 import { actionFingerprint, commandAdmitted, listAdmits, normalizeWorkspacePath, resolveEffectivePolicy, scopeList } from './policy-merge.js';
 
 /**
@@ -154,9 +154,11 @@ function inspectUnchecked(descriptor: AgentActionDescriptor): Inspection {
       return { verdict: { decision: 'DENY', code: 'PLATFORM_PROTECTED_PATH', source: 'platform', detail: 'repository metadata (.git) is runner-owned' }, pushes: [] };
     }
   }
+  // Inline assignments are governed by the command analysis below, which allows only its safe list.
+  const inline = new Set(leadingAssignmentNames(descriptor.command ?? []));
   for (const key of descriptor.envKeys ?? []) {
     // The reason names the rule, never a value: the descriptor carries key names only.
-    if (forbiddenExecEnvKey(key) !== null) return { verdict: { decision: 'DENY', code: 'PLATFORM_ENV_FORBIDDEN', source: 'platform', detail: 'an environment key is one the platform never lets a command set' }, pushes: [] };
+    if (!inline.has(key) && forbiddenExecEnvKey(key) !== null) return { verdict: { decision: 'DENY', code: 'PLATFORM_ENV_FORBIDDEN', source: 'platform', detail: 'an environment key is one the platform never lets a command set' }, pushes: [] };
   }
   const argv = descriptor.command ?? [];
   if (argv.length === 0) return { pushes: [] };
@@ -225,7 +227,8 @@ function runtimeViolation(input: GateInput, effective: EffectivePolicy): Verdict
  * Step 8b. A project recipe runs without a further approval only when the owner approved exactly this
  * recipe: same name, same argv, and the manifest digest the runner computed when it built the command.
  * Anything else (no pin, a changed manifest, another argv, a class other than `test`) needs approval.
- * The step comes after every deny and mandatory approval, so a recipe never lowers those.
+ * The step comes after every deny and mandatory approval, so a recipe never lowers those, and a matching
+ * pin is only a stand-in for the command list: the class rule (approval or advisor) still applies after it.
  */
 function recipeVerdict(input: GateInput): Verdict {
   const { descriptor } = input;
@@ -274,7 +277,11 @@ function scopeViolation(
   // A recipe command is admitted by the owner's recipe approval (the recipe step), not by the command scope.
   if (descriptor.command && !descriptor.recipe && !commandAdmitted(scope.commands, descriptor.command)) return deny('COMMAND_NOT_ALLOWED', `${source} commands do not include this command`);
   const envKeys = scopeList(scope, 'envKeys');
+  // Without an explicit list, an inline assignment keeps the command analysis's safe list; a policy that
+  // sets `envKeys` narrows inline assignments exactly as it narrows `env`.
+  const inline = scope.envKeys === undefined ? new Set(leadingAssignmentNames(descriptor.command ?? [])) : new Set<string>();
   for (const key of descriptor.envKeys ?? []) {
+    if (inline.has(key)) continue;
     if (!listAdmits('envKeys', envKeys, key)) return deny('ENV_NOT_ALLOWED', `${source} environment keys do not include a requested key`);
   }
   if (actionClass === 'package_install') {
@@ -411,11 +418,15 @@ function evaluateAs(input: GateInput, actionClass: AgentActionClass, inspection:
   if (effective.mandatoryApproval.includes(actionClass)) {
     return finish({ decision: 'REQUIRE_APPROVAL', code: 'PROJECT_MANDATORY_APPROVAL', source: 'project', detail: `the project policy always requires approval for ${actionClass}`, rule: `project.mandatoryApproval.${actionClass}` });
   }
-  if (descriptor.recipe) return finish(recipeVerdict(input));
+  // A recipe pin stands in for the command list only: without a matching pin the recipe needs approval,
+  // and with one the class rule below still applies, so a rule that asks for approval or the advisor wins.
+  const recipe = descriptor.recipe ? recipeVerdict(input) : null;
+  if (recipe && recipe.decision !== 'ALLOW') return finish(recipe);
   const rule = effective.effects.find((entry) => entry.actionClass === actionClass);
   // The merge returns an effect for every allowed class; a missing one would be a merge defect, so fail closed.
   if (!rule) return finish({ decision: 'DENY', code: 'ACTION_CLASS_NOT_ALLOWED', source: 'global', detail: `no effect resolved for ${actionClass}` });
   const ruleName = `${rule.source}.${rule.source === 'project' ? 'rules' : 'defaults'}.${actionClass}`;
+  if (rule.effect === 'allow' && recipe) return finish(recipe);
   if (rule.effect === 'allow') return finish({ decision: 'ALLOW', code: 'RULE_ALLOW', source: rule.source, detail: `${actionClass} is allowed by the ${rule.source} policy`, rule: ruleName });
   if (rule.effect === 'require_approval') {
     return finish({ decision: 'REQUIRE_APPROVAL', code: 'RULE_REQUIRE_APPROVAL', source: rule.source, detail: `${actionClass} requires approval under the ${rule.source} policy`, rule: ruleName });

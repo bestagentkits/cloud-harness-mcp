@@ -14,7 +14,9 @@ import { PolicyTable, Row } from './policy-views';
 
 export const RECIPES_PATH = '/agent-policies/recipes';
 
-type Pin = { argv: string[]; source: string; manifestDigest: string; at: string };
+/** What the owner reviews before approving: the script with its hooks, or the Makefile rules, and the commit. */
+type Review = { scripts: Array<{ name: string; command: string }>; npmrc: boolean; makeRule: string; truncated: boolean };
+type Pin = { argv: string[]; source: string; manifestDigest: string; at: string; commit: string; review: Review | null };
 export type TaskRecipe = { repository: string; name: string; state: string; detected: Pin | null; approved: Pin | null };
 
 const STATE: Record<string, { label: string; tone: BadgeTone }> = {
@@ -24,10 +26,50 @@ const STATE: Record<string, { label: string; tone: BadgeTone }> = {
   missing: { label: 'No longer defined', tone: 'danger' }
 };
 
+function review(value: unknown): Review | null {
+  if (value === null || typeof value !== 'object') return null;
+  const entry = rec(value);
+  const scripts = arr<unknown>(entry.scripts).flatMap((script) => {
+    const item = rec(script);
+    return text(item.name) ? [{ name: text(item.name), command: text(item.command) }] : [];
+  });
+  return { scripts, npmrc: entry.npmrc === true, makeRule: text(entry.makeRule), truncated: entry.truncated === true };
+}
+
 function pin(value: unknown, at: 'detectedAt' | 'approvedAt'): Pin | null {
   if (value === null || typeof value !== 'object') return null;
   const entry = rec(value);
-  return { argv: arr<unknown>(entry.argv).map(String), source: text(entry.source), manifestDigest: text(entry.manifestDigest), at: text(entry[at]) };
+  return {
+    argv: arr<unknown>(entry.argv).map(String), source: text(entry.source), manifestDigest: text(entry.manifestDigest), at: text(entry[at]),
+    commit: text(entry.commit), review: review(entry.review)
+  };
+}
+
+/** The pinned material in the approval dialog, so the owner approves content rather than a digest. */
+function ReviewDetails({ value }: { value: Pin }) {
+  const material = value.review;
+  return (
+    <div className="grid gap-2 text-sm" data-testid="task-recipe-review">
+      <p className="text-muted-foreground">
+        {value.commit ? <>Detected at commit <code className="font-mono text-xs break-all">{value.commit}</code>.</> : 'The detection commit was not recorded.'}
+      </p>
+      {material?.scripts.length ? (
+        <dl className="grid gap-1">
+          {material.scripts.map((script) => (
+            <div key={script.name} className="grid gap-0.5">
+              <dt className="font-mono text-xs">{script.name}</dt>
+              <dd><pre className="max-h-40 overflow-auto rounded-md bg-muted px-2 py-1 font-mono text-xs whitespace-pre-wrap break-all">{script.command}</pre></dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+      {material?.makeRule ? <pre className="max-h-40 overflow-auto rounded-md bg-muted px-2 py-1 font-mono text-xs whitespace-pre-wrap break-all">{material.makeRule}</pre> : null}
+      {material?.npmrc ? <p className="text-muted-foreground">The repository's .npmrc is pinned with the scripts.</p> : null}
+      {material?.truncated ? <p className="text-muted-foreground">Long text is cut here; the approval still pins all of it.</p> : null}
+      {!material ? <p className="text-muted-foreground">No script text was recorded for this detection; list the recipes again to see it.</p> : null}
+      <p className="text-muted-foreground">The approval does not cover files these commands call, such as test scripts or configuration.</p>
+    </div>
+  );
 }
 
 /** The runner's recipe views; anything malformed is dropped rather than shown with guessed fields. */
@@ -130,11 +172,12 @@ export function TaskRecipesPanel() {
           onOpenChange={setOpen}
           title={pending.kind === 'approve' ? `Approve the ${pending.recipe.name} recipe?` : `Revoke the ${pending.recipe.name} approval?`}
           description={pending.kind === 'approve'
-            ? `Agents working on ${pending.recipe.repository} may then run this command without asking, until its manifest changes. It runs whatever the repository's scripts say, so review them first.`
+            ? `Agents working on ${pending.recipe.repository} may then run this command without asking, until its manifest changes. It runs the committed content below.`
             : 'The recipe then needs approval again before it runs.'}
           target={pending.kind === 'approve' && pending.recipe.detected
             ? `${pending.recipe.detected.argv.join(' ')} (${pending.recipe.detected.source}, manifest ${pending.recipe.detected.manifestDigest})`
             : `${pending.recipe.repository} ${pending.recipe.name}`}
+          details={pending.kind === 'approve' && pending.recipe.detected ? <ReviewDetails value={pending.recipe.detected} /> : undefined}
           confirmLabel={pending.kind === 'approve' ? 'Approve recipe' : 'Revoke approval'}
           pendingLabel={pending.kind === 'approve' ? 'Approving…' : 'Revoking…'}
           destructive={pending.kind === 'approve'}

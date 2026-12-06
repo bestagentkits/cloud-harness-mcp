@@ -16,7 +16,11 @@ const DIGEST_A = 'a'.repeat(64);
 const DIGEST_B = 'b'.repeat(64);
 const AT = '2026-12-01T10:00:00.000Z';
 
-const detected = (name: string, digest = DIGEST_A) => ({ argv: ['npm', 'run', name], source: 'package.json', manifestDigest: digest, detectedAt: AT });
+const COMMIT = 'c'.repeat(40);
+const detected = (name: string, digest = DIGEST_A) => ({
+  argv: ['npm', 'run', name], source: 'package.json', manifestDigest: digest, detectedAt: AT, commit: COMMIT,
+  review: { scripts: [{ name: `pre${name}`, command: 'node setup.js' }, { name, command: `run-${name}` }], npmrc: true, truncated: false }
+});
 const approved = (name: string, digest = DIGEST_A) => ({ argv: ['npm', 'run', name], source: 'package.json', manifestDigest: digest, approvedAt: AT });
 
 const RECIPES = [
@@ -44,7 +48,10 @@ describe('readTaskRecipes', () => {
     const body = { data: { recipes: [RECIPES[0], { name: 'test', state: 'suggested' }, { repository: 'a/b', state: 'approved' }, { repository: 'a/b', name: 'test', state: 'trusted' }, 'junk'], truncated: true } };
     const { recipes, truncated } = readTaskRecipes(body);
     expect(recipes.map((recipe) => recipe.name)).toEqual(['test']);
-    expect(recipes[0]?.detected).toEqual({ argv: ['npm', 'run', 'test'], source: 'package.json', manifestDigest: DIGEST_A, at: AT });
+    expect(recipes[0]?.detected).toEqual({
+      argv: ['npm', 'run', 'test'], source: 'package.json', manifestDigest: DIGEST_A, at: AT, commit: COMMIT,
+      review: { scripts: [{ name: 'pretest', command: 'node setup.js' }, { name: 'test', command: 'run-test' }], npmrc: true, makeRule: '', truncated: false }
+    });
     expect(truncated).toBe(true);
     expect(readTaskRecipes(undefined)).toEqual({ recipes: [], truncated: false });
   });
@@ -68,12 +75,28 @@ describe('task recipes panel', () => {
     await user.click(await screen.findByRole('button', { name: 'Approve lint' }));
     const dialog = await screen.findByRole('alertdialog');
     expect(within(dialog).getByText(new RegExp(DIGEST_B, 'u'))).toBeInTheDocument();
+    // The owner sees the pinned script text with its hook, the .npmrc note and the commit, not only a digest.
+    const review = within(dialog).getByTestId('task-recipe-review');
+    expect(within(review).getByText(COMMIT)).toBeInTheDocument();
+    expect(within(review).getByText('prelint')).toBeInTheDocument();
+    expect(within(review).getByText('node setup.js')).toBeInTheDocument();
+    expect(within(review).getByText('run-lint')).toBeInTheDocument();
+    expect(within(review).getByText(/\.npmrc is pinned/u)).toBeInTheDocument();
     expect(api.request).not.toHaveBeenCalled();
     await user.click(within(dialog).getByRole('button', { name: 'Approve recipe' }));
     await waitFor(() => expect(api.request).toHaveBeenCalledWith(`${RECIPES_PATH}/approve`, {
       method: 'POST', body: { repository: 'acme/widgets', name: 'lint', argv: ['npm', 'run', 'lint'], manifestDigest: DIGEST_B }
     }));
     expect(await screen.findByTestId('task-recipes-status')).toHaveTextContent('Approved lint for acme/widgets.');
+  });
+
+  it('shows the Makefile rule of a Makefile recipe', async () => {
+    const user = setup([{ repository: 'acme/widgets', name: 'build', state: 'suggested', approved: null,
+      detected: { argv: ['make', 'build'], source: 'Makefile', manifestDigest: DIGEST_A, detectedAt: AT, commit: COMMIT, review: { makeRule: 'build:\n\tgo build ./...', truncated: true } } }]);
+    await user.click(await screen.findByRole('button', { name: 'Approve build' }));
+    const review = within(await screen.findByRole('alertdialog')).getByTestId('task-recipe-review');
+    expect(within(review).getByText(/go build/u).textContent).toBe('build:\n\tgo build ./...');
+    expect(within(review).getByText(/Long text is cut here/u)).toBeInTheDocument();
   });
 
   it('revokes an approval by repository and name', async () => {

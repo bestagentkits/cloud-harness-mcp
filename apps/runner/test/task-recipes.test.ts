@@ -4,6 +4,7 @@ import {
   AgentActionDescriptorSchema,
   GateDecisionSchema,
   GlobalExecutionPolicySchema,
+  ProjectExecutionPolicySchema,
   TASK_RECIPE_LIMITS,
   TaskRecipeViewSchema,
   type GateContext,
@@ -13,7 +14,11 @@ import { evaluateGate, type PolicySnapshot } from '../src/agent-governance/gate-
 import { actionFingerprint } from '../src/agent-governance/policy-merge.js';
 import {
   detectTaskRecipes,
+  gitBlobId,
+  parseCommittedManifests,
   recipeState,
+  UNREADABLE_MANIFEST,
+  uncommittedManifests,
   TaskRecipeError,
   TaskRecipeStore,
   taskRecipeRepository,
@@ -74,6 +79,52 @@ describe('recipe detection', () => {
   it('prefers the package.json script over a Makefile target of the same name', () => {
     const candidates = detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest' }), makefile: 'test:\n\techo\nbuild:\n\techo\n' }));
     expect(candidates.map((entry) => [entry.name, entry.source])).toEqual([['test', 'package.json'], ['build', 'Makefile']]);
+  });
+});
+
+describe('recipe review material and committed manifests', () => {
+  it('offers no npm recipe while .npmrc exists but cannot be read, and no recipe from an unreadable manifest', () => {
+    expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest' }), npmrc: UNREADABLE_MANIFEST }))).toEqual([]);
+    expect(detectTaskRecipes(manifests({ packageJson: UNREADABLE_MANIFEST }))).toEqual([]);
+    expect(detectTaskRecipes(manifests({ makefile: UNREADABLE_MANIFEST }))).toEqual([]);
+    // A Makefile recipe does not depend on .npmrc.
+    expect(detectTaskRecipes(manifests({ npmrc: UNREADABLE_MANIFEST, makefile: 'test:\n\techo\n' })).map((entry) => entry.source)).toEqual(['Makefile']);
+  });
+
+  it('shows the named script with its pre and post hooks, whether .npmrc is pinned, and the commit', () => {
+    const commit = 'c'.repeat(40);
+    const [test] = detectTaskRecipes(manifests({ packageJson: pkg({ pretest: 'node setup.js', test: 'vitest run', posttest: 'node report.js', helper: 'x' }), npmrc: '', commit }));
+    expect(test).toMatchObject({
+      commit,
+      review: { scripts: [{ name: 'pretest', command: 'node setup.js' }, { name: 'test', command: 'vitest run' }, { name: 'posttest', command: 'node report.js' }], npmrc: true, truncated: false }
+    });
+    const [long] = detectTaskRecipes(manifests({ packageJson: pkg({ test: 'x'.repeat(5_000) }) }));
+    expect(long?.review).toMatchObject({ npmrc: false, truncated: true });
+    expect(long?.review?.scripts?.[0]?.command).toHaveLength(4_096);
+  });
+
+  it('shows every Makefile rule that defines the target, with its recipe lines', () => {
+    const [test] = detectTaskRecipes(manifests({ makefile: '.PHONY: test\ntest: deps\n\tnpm ci\n\tnpm test\nother:\n\techo\ntest::\n\techo again\n' }));
+    expect(test?.review).toEqual({ makeRule: 'test: deps\n\tnpm ci\n\tnpm test\ntest::\n\techo again', truncated: false });
+  });
+
+  it('computes Git blob IDs and parses committed tree entries', () => {
+    expect(gitBlobId(Buffer.from('hello\n'), 40)).toBe('ce013625030ba8dba906f756967f9e9ca394464a');
+    expect(gitBlobId(Buffer.from('hello\n'), 64)).toMatch(/^[a-f0-9]{64}$/u);
+    const oid = gitBlobId(Buffer.from('{}'), 40);
+    expect(parseCommittedManifests(`100644 blob ${oid}\tpackage.json\x00120000 blob ${'1'.repeat(40)}\t.npmrc\x00garbage\x00`)).toEqual(new Map([
+      ['package.json', { mode: '100644', oid }], ['.npmrc', { mode: '120000', oid: '1'.repeat(40) }]
+    ]));
+  });
+
+  it('reports added, deleted, changed and link-committed manifests as uncommitted, whatever the index says', () => {
+    const content = Buffer.from('{"scripts":{"test":"vitest"}}');
+    const committed = new Map([['package.json', { mode: '100644', oid: gitBlobId(content, 40) }]]);
+    expect(uncommittedManifests(new Map([['package.json', content], ['.npmrc', null]]), committed)).toEqual([]);
+    expect(uncommittedManifests(new Map([['package.json', Buffer.from('{}')]]), committed)).toEqual(['package.json']);
+    expect(uncommittedManifests(new Map([['package.json', null]]), committed)).toEqual(['package.json']);
+    expect(uncommittedManifests(new Map([['.npmrc', Buffer.from('x')]]), committed)).toEqual(['.npmrc']);
+    expect(uncommittedManifests(new Map([['package.json', content]]), new Map([['package.json', { mode: '120000', oid: gitBlobId(content, 40) }]]))).toEqual(['package.json']);
   });
 });
 
@@ -242,6 +293,35 @@ describe('recipes at the gate', () => {
     expect(gate(recipeAction(), pinFor(), policy({ scope: { ...CODING_GLOBAL_POLICY.scope, repositories: ['other/*'] } })).reasons[0]?.code).toBe('REPOSITORY_OUT_OF_SCOPE');
     const forbiddenEnv = AgentActionDescriptorSchema.parse({ ...recipeAction(), envKeys: ['NODE_OPTIONS'] });
     expect(gate(forbiddenEnv).reasons[0]?.code).toBe('PLATFORM_ENV_FORBIDDEN');
+  });
+
+  it('still applies a class rule that asks for approval or the advisor, so a pin skips only the command list', () => {
+    const withProject = (rule: 'allow' | 'require_approval' | 'advisor_or_approval', advisorAvailable = false, document = policy()) => {
+      const decision = evaluateGate({
+        descriptor: recipeAction(),
+        snapshot: {
+          ...snapshot(document),
+          project: {
+            projectId: 'prj_recipes_gate_00000000', state: 'active', revisionId: `apr_${'2'.repeat(32)}`, source: 'stored',
+            document: ProjectExecutionPolicySchema.parse({ version: 1, rules: { test: rule } })
+          }
+        },
+        context: { recipePin: pinFor() },
+        advisorAvailable
+      });
+      expect(GateDecisionSchema.parse(decision)).toEqual(decision);
+      return decision;
+    };
+    expect(withProject('allow')).toMatchObject({ decision: 'ALLOW', reasonCode: 'RECIPE_APPROVED' });
+    expect(withProject('require_approval')).toMatchObject({ decision: 'REQUIRE_APPROVAL', reasonCode: 'RULE_REQUIRE_APPROVAL' });
+    const advisorPolicy = policy({ advisor: { enabled: true, riskThreshold: 0.5, minConfidence: 0.7, fallback: 'require_approval' } });
+    expect(withProject('advisor_or_approval', true, advisorPolicy)).toMatchObject({ decision: 'REQUIRE_APPROVAL', reasonCode: 'ADVISOR_REQUIRED' });
+    expect(withProject('advisor_or_approval', false, advisorPolicy)).toMatchObject({ decision: 'REQUIRE_APPROVAL', reasonCode: 'ADVISOR_UNAVAILABLE' });
+    // A global default that asks for approval applies the same way.
+    const strictGlobal = policy({ defaults: { ...CODING_GLOBAL_POLICY.defaults, test: { effect: 'require_approval', delegable: true } } });
+    expect(gate(recipeAction(), pinFor(), strictGlobal)).toMatchObject({ decision: 'REQUIRE_APPROVAL', reasonCode: 'RULE_REQUIRE_APPROVAL' });
+    // Without a matching pin the recipe approval is what is asked for, whatever the rule says.
+    expect(gate(recipeAction(), null, strictGlobal)).toMatchObject({ decision: 'REQUIRE_APPROVAL', reasonCode: 'RECIPE_APPROVAL_REQUIRED' });
   });
 
   it('binds the recipe into the fingerprint so an approval for one digest is not spent on another', () => {
