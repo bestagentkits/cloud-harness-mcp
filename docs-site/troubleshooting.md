@@ -605,3 +605,19 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 3. For an install or sandbox failure, check `workspace_status`, then retry `agent_spawn` with a new idempotency key.
 
 The bootstrap never falls back to running agent tools with network access. Agent commands on a `dependency-access` workspace see no runtime secret, including `GH_TOKEN`, so use the brokered Git tools to publish.
+
+### 49. Startup fails with `CLOUD_HARNESS_PROFILE must be one of minimal, standard, autonomous`, or a profile does not turn a feature on
+**Cause:** The API and runner refuse an unknown profile name rather than starting a narrower or wider instance. A profile also never overrides a flag you set yourself, including an empty value, and it leaves a dependent flag off when you switched its prerequisite off (for example `AUTOMATIONS_ENABLED=false` keeps coding automations and approvals off under `autonomous`). Managed agents additionally need their image, gateway and model profiles, which no profile supplies.
+
+**Fix:**
+1. Use exactly `minimal`, `standard` or `autonomous`, or remove the variable for `minimal`.
+2. Run `cloudharness doctor`: its profile check lists the flags the profile defaulted and those set explicitly. Remove the explicit entry from the env file to let the profile decide, then recreate the API and runner.
+3. An explicit dependent flag without its prerequisites, such as `AGENT_CODING_ENABLED=true` with `AGENT_POLICIES_ENABLED=false`, still fails startup by design; turn the prerequisite on or the dependent off.
+
+### 50. `cloudharness connect` says `API_PUBLIC_HOSTS names no public host` or `needs the API-key gateway`
+**Cause:** `connect` builds the URL from `API_PUBLIC_HOSTS` (or `API_KEY_GATEWAY_PUBLIC_URL` for the API-key lane), ignoring loopback hosts. Cursor and Gemini can only send a static header, so on a Cloudflare Access instance they need the API-key gateway; ChatGPT supports only the OAuth lane.
+
+**Fix:**
+1. Pass the public origin with `--url https://your-host.example.com`.
+2. Enable the [API-key gateway](/dashboard/api-keys) for header-only clients, or choose another lane with `--lane`.
+

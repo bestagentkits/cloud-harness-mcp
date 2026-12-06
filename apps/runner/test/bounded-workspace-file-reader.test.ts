@@ -1,13 +1,16 @@
-import { mkdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  isRunnerPermissionDenied,
   openVerifiedWorkspaceFile,
   readBoundedWorkspaceFile,
   readVerifiedWorkspaceFile
 } from '../src/bounded-workspace-file-reader.js';
+import { isWindows } from './platform-support.js';
 
 const roots: string[] = [];
 
@@ -59,5 +62,24 @@ describe('bounded workspace file reader', () => {
     } finally {
       await handle.close();
     }
+  });
+
+  it.skipIf(isWindows)('refuses a FIFO without blocking on it, a directory, and a path outside the checkout', async () => {
+    const { repository } = await fixture();
+    expect(spawnSync('mkfifo', [join(repository, 'pipe')]).status).toBe(0);
+    await expect(readVerifiedWorkspaceFile(repository, 'pipe', 8)).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await mkdir(join(repository, 'folder'));
+    await expect(readVerifiedWorkspaceFile(repository, 'folder', 8)).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(readVerifiedWorkspaceFile(repository, '../secret.txt', 8)).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+  });
+
+  it.skipIf(isWindows || process.getuid?.() === 0)('reports a file the runner may not open as FORBIDDEN, not as missing', async () => {
+    const { repository } = await fixture();
+    await writeFile(join(repository, 'owner-only.txt'), 'private');
+    await chmod(join(repository, 'owner-only.txt'), 0o000);
+    const error = await readVerifiedWorkspaceFile(repository, 'owner-only.txt', 64).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: 'FORBIDDEN' });
+    expect(isRunnerPermissionDenied(error)).toBe(true);
+    await expect(readVerifiedWorkspaceFile(repository, 'absent.txt', 64)).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });

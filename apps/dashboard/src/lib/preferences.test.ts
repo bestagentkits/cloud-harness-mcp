@@ -104,7 +104,7 @@ describe('preference storage', () => {
     const polluted = { theme: 'dark', csrfToken: 'csrf-fixture', apiKey: 'sk-fixture', ownerId: 'owner-1', workspaceId: 'ws_aaaaaaaaaaaaaaaaaaaaaa' } as unknown as Partial<Preferences>;
     act(() => result.current[1](polluted));
     const stored = JSON.parse(localStorage.getItem(PREFERENCES_STORAGE_KEY) ?? '{}') as Record<string, unknown>;
-    expect(Object.keys(stored).sort()).toEqual(['contrast', 'density', 'fontScale', 'sidebar', 'theme']);
+    expect(Object.keys(stored).sort()).toEqual(['assistantLayout', 'contrast', 'density', 'fontScale', 'sidebar', 'theme']);
     expect(JSON.stringify(stored)).not.toMatch(SECRET_LIKE);
     for (let index = 0; index < localStorage.length; index += 1) {
       const key = localStorage.key(index) ?? '';
@@ -124,6 +124,18 @@ describe('preference storage', () => {
     stubColorScheme(false);
     new Function(bootScript)();
     expect(localStorage.getItem(PREFERENCES_STORAGE_KEY)).not.toContain('csrf-fixture');
+  });
+
+  it('keeps the assistant layout when either path mirrors the server theme', () => {
+    const stored = JSON.stringify({ theme: 'light', assistantLayout: 'docked' });
+    localStorage.setItem(PREFERENCES_STORAGE_KEY, stored);
+    document.documentElement.setAttribute('data-server-theme', 'dark');
+    stubColorScheme(false);
+    new Function(bootScript)();
+    expect(parsePreferences(localStorage.getItem(PREFERENCES_STORAGE_KEY))).toMatchObject({ theme: 'dark', assistantLayout: 'docked' });
+    localStorage.setItem(PREFERENCES_STORAGE_KEY, stored);
+    expect(readPreferences(localStorage, document.documentElement)).toMatchObject({ theme: 'dark', assistantLayout: 'docked' });
+    expect(parsePreferences(localStorage.getItem(PREFERENCES_STORAGE_KEY)).assistantLayout).toBe('docked');
   });
 });
 

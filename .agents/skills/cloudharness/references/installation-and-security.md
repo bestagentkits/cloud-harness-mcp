@@ -70,6 +70,17 @@ export CLOUD_HARNESS_MCP_TOKEN="<owner-provided-token>"
 Never put the token in a repository, prompt, skill, chat, URL, issue, command
 argument, or shared client configuration.
 
+On a self-hosted instance the operator can print the exact client configuration
+with `cloudharness connect <claude|codex|cursor|gemini|chatgpt>` (add `--lane`
+or `--url` to override the detected lane or host). It targets
+`/mcp?profile=core`, refers to the token only as `CLOUD_HARNESS_MCP_TOKEN`, and
+never prints a secret. `cloudharness doctor` diagnoses the instance (Docker
+access, egress attestation, GitHub authorization, OAuth redirects, model
+profiles and the effective `CLOUD_HARNESS_PROFILE`). When a tool answers
+`FEATURE_DISABLED`, the feature's flag is off on that instance; a capability
+profile or the flag itself is the operator's decision, so report it instead of
+working around it.
+
 ### Codex
 
 Add this to trusted user configuration:
