@@ -592,6 +592,7 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 - `DEPENDENCY_EGRESS_UNAVAILABLE`: the host firewall attestation failed, so nothing was installed.
 - `package-lock.json was refused: ...`: the lockfile has an entry that is not a registry tarball with a sha512 integrity (for example a Git, file or link dependency), is a symlink, or is too large.
 - `npm ci exited with N: ...`: the install itself failed; the reason ends with the redacted tail of its output.
+- `npm-shrinkwrap.json is not supported by the dependency bootstrap`: npm would prefer the shrinkwrap over the admitted lockfile, so the install refuses it. Remove the shrinkwrap, or spawn with `dependencyBootstrap: "none"`.
 - `needs package-lock.json at the checkout root` or `needs a workspace with a single checkout`: `dependencyBootstrap: "lockfile"` was requested where it cannot run.
 - `the agent tool sandbox ...`: the sandbox could not be created, or Docker did not report it as network-disabled.
 

@@ -473,7 +473,15 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   installs nothing. The install runs before any model lease: the lockfile must
   contain only registry tarballs with sha512 integrity, and `npm ci
   --ignore-scripts` runs in a one-shot helper that receives the checkout and no
-  secret. An unattested egress path fails the agent with
+  secret. The helper installs from a staged copy holding only `package.json`
+  and `package-lock.json`, with empty npm user and global configs, so the
+  checkout's `.npmrc` and any other file do not steer npm; a checkout with an
+  `npm-shrinkwrap.json` is refused with `CONFLICT` (pass `none` to skip the
+  install). While another agent of the workspace is running, a spawn reuses
+  the install already in place instead of re-running it under that agent's
+  tools, and a spawn that arrives during another spawn's install waits for it
+  and reuses its result (`skipped` with the reason in the event). The sandbox
+  is removed when the workspace's last active agent ends. An unattested egress path fails the agent with
   `DEPENDENCY_EGRESS_UNAVAILABLE`; a refused lockfile, a failed install, or a
   sandbox Docker does not report as network-disabled fails it too, with a
   terminal reason starting `dependency bootstrap failed`. Nothing falls back
@@ -1569,7 +1577,15 @@ idempotency rules above.
   shell or Git start (`PATH`, `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`, `LD_*`,
   `GIT_*` and the others listed there) and keys that look like credentials are
   refused whatever any list says; an error names the key and the rule, never
-  the value. `env` cannot be `privileged`. It is request-owned and bounded by timeout/output
+  the value. A `GOFLAGS` value that sets `-toolexec`, `-vettool`, `-exec`,
+  `-overlay` or `-modfile` (single or double dash, with `=` or a separate
+  value) is refused. For a coding agent's shell-form command, the names of
+  leading `NAME=value` assignments are recorded with the `env` keys, so a
+  policy `envKeys` list governs both; setting the same name both ways is
+  `INVALID_INPUT`. In local mode `argv` runs the program without a shell, so on
+  Windows a `.cmd` or `.bat` shim such as `npm` or `npx` cannot run through
+  `argv` (Node refuses to spawn a batch file without a shell); use `command`
+  for those. `env` cannot be `privileged`. It is request-owned and bounded by timeout/output
   settings. Standard execution runs as user `10001:10001` with `--read-only` rootfs
   and dropped capabilities. When `privileged: true` is requested in `cloudflare-access` mode,
   it requires a valid `approvalGrantToken`. An unapproved request returns `PRIVILEGE_APPROVAL_REQUIRED`
@@ -1589,16 +1605,26 @@ idempotency rules above.
   re-detects and runs the recipe at the checkout root through the `exec_run`
   engine only while the owner's approval pin matches the argv and digest
   detected now; otherwise it is `OWNER_APPROVAL_REQUIRED` with the recipe view
-  and runs nothing. The digest covers the whole `scripts` object plus `.npmrc`,
-  or the whole `Makefile`; a Makefile with an `include`, or a `GNUmakefile` or
-  `makefile` beside it, yields no candidate. Recipes are keyed by the
+  and runs nothing. Detection reads the manifests committed at `HEAD` and
+  refuses with `CONFLICT` while `package.json`, `.npmrc` or `Makefile` differs
+  from `HEAD` (commit or discard the change first); each candidate carries
+  that commit and review material: the named script with its `pre`/`post`
+  hooks and whether `.npmrc` is pinned, or the Makefile rules of the target.
+  The digest covers the whole `scripts` object plus `.npmrc`, or the whole
+  `Makefile`; a Makefile with an `include`, or a `GNUmakefile` or `makefile`
+  beside it, yields no candidate, and an `.npmrc` that is a link, too large or
+  unreadable yields no `package.json` candidate. The digest does not cover the
+  files those scripts call (source, configs, `node_modules`), so pair recipes
+  with a policy path scope that keeps agents out of the files you rely on. Recipes are keyed by the
   lower-case GitHub `owner/name`, so other hosts are `NOT_SUPPORTED`, and local
   mode is `NOT_SUPPORTED`. Approving happens only on the Dashboard (Agent
   policies, Task recipes, through the BFF `recipe_approve` operation, a
   compare-and-set against the latest detected candidate); no MCP tool can
   approve. A coding agent passes `recipe` to `exec_run` instead of `command` or
-  `argv`; the gate then allows it as `RECIPE_APPROVED` outside the policy's
-  command scope when the pin matches, and otherwise requires approval
+  `argv`; when the pin matches, the pin stands in for the policy's command
+  list and the class rule still applies: an `allow` rule gives
+  `RECIPE_APPROVED`, while a rule that requires approval or the advisor keeps
+  that verdict. Without a matching pin the call requires approval
   (`RECIPE_APPROVAL_REQUIRED`). Platform denies, hard denies, scope and
   mandatory approval still apply first.
 - `bash` is a convenience entry point, not a second engine. With

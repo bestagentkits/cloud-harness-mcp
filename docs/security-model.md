@@ -581,9 +581,15 @@ runner publishes":
   listed there) or looks like a credential as `PLATFORM_ENV_FORBIDDEN`, and a
   key outside the effective list as `ENV_NOT_ALLOWED`. Only key names enter the
   action descriptor, its fingerprint and the receipt; values go to the
-  executor alone and the runner's logs redact `env`. `GOFLAGS` and
-  `PYTEST_ADDOPTS` can change what a test run executes, which adds nothing to
-  the repository code the admitted test command already runs. Editing a lockfile or package
+  executor alone and the runner's logs redact `env`. For a shell-form
+  command the names of leading `NAME=value` assignments join those keys, so a
+  policy that narrows `envKeys` governs them too; without such a list the
+  command analysis keeps its own safe list for them. `PYTEST_ADDOPTS` and
+  `GOFLAGS` can change what a test run executes, which adds nothing to the
+  repository code the admitted test command already runs, but a `GOFLAGS`
+  value that names another program or swaps the inputs (`-toolexec`,
+  `-vettool`, `-exec`, `-overlay`, `-modfile`, in either dash form) is
+  refused, because it would run a program outside the repository. Editing a lockfile or package
   manifest is a `package_install` action, not an `edit`.
 - **Project recipes run only what the owner reviewed.** `task_recipe` and an
   agent's `exec_run` with `recipe` run one of four named recipes as a fixed
@@ -591,7 +597,13 @@ runner publishes":
   [`task-recipes.ts`](../packages/contracts/src/task-recipes.ts)). Detection
   ([`agent-governance/task-recipes.ts`](../apps/runner/src/agent-governance/task-recipes.ts))
   reads `package.json`, `.npmrc` and `Makefile` from the checkout root without
-  following links and records each candidate only as a suggestion. The owner's
+  following links and records each candidate only as a suggestion. It reads
+  only committed content: it compares each file with its blob at `HEAD` by
+  object ID (so index flags such as `--skip-worktree` cannot hide an edit) and
+  refuses with `CONFLICT` while one differs. An `.npmrc` that is a link, too
+  large or unreadable offers no `package.json` recipe, and a pinned one stops
+  running. The approval dialog shows the commit and what runs: the named
+  script with its `pre`/`post` hooks, or the target's Makefile rules. The owner's
   approval on the Dashboard pins the exact argv and a SHA-256 digest of
   everything detection read that steers the command: the whole `scripts`
   object (a script can call another, and npm runs `pre`/`post` scripts) with
@@ -606,9 +618,15 @@ runner publishes":
   only through the BFF session with its CSRF header, and keyed by principal and
   lower-case GitHub `owner/name`. At the gate the recipe step comes after
   platform inspection, hard denies, the repository scope and mandatory
-  approval, so an approved recipe skips only the command list. Approving a
-  recipe trusts the repository's scripts as they stand: the recipe still runs
+  approval, and an approved recipe skips only the command list: the class
+  rule still applies after it, so a project or global rule that makes `test`
+  need approval or the advisor keeps that verdict. Approving a recipe trusts
+  the repository's scripts as they stand: the recipe still runs
   repository-controlled code in the same constrained executor as any command.
+  The digest does not cover the files those scripts call (sources, test
+  configs, `node_modules`), so an agent that can edit them changes what an
+  approved recipe runs; pair recipes with a policy path scope that keeps
+  agents out of those files.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs
   the rule's verify command (argv only, no shell), and only if it passes does
@@ -2442,10 +2460,16 @@ model are in [ADR 0012](adr/0012-two-phase-dependency-bootstrap.md).
   tarballs with sha512 integrity only) and `npm ci --ignore-scripts` runs once
   in a one-shot helper on the attested `dependency-access` path. The helper
   mounts only the checkout and gets no secret, token, env file, Docker socket,
-  user tools or cache. An unattested path fails the agent with
+  user tools or cache. npm installs from a staged copy holding only
+  `package.json` and `package-lock.json`, with empty user and global npm
+  configs, so the checkout's `.npmrc` cannot redirect it; a checkout with an
+  `npm-shrinkwrap.json` is refused, since npm would prefer it over the
+  admitted lockfile. An unattested path fails the agent with
   `DEPENDENCY_EGRESS_UNAVAILABLE`, and a refused lockfile or failed install
   fails it too. Only a checkout with no lockfile, or a multi-repository
-  workspace, is skipped, and only in `auto` mode.
+  workspace, is skipped, and only in `auto` mode. While another agent of the
+  workspace runs, a spawn reuses the install in place instead of rewriting
+  `node_modules` under that agent, and concurrent spawns share one install.
 - **Phase two runs agent tools without network.** The sandbox
   (`cloud-harness-ag-<workspace>`) carries the executor hardening and
   resource bounds, `--network none` fixed in code, no env file (so no runtime
@@ -2459,9 +2483,10 @@ model are in [ADR 0012](adr/0012-two-phase-dependency-bootstrap.md).
   networked executor.
 - **Cleanup is label-scoped.** The sandbox is removed by exact name only after
   its labels show this instance and workspace; a same-named foreign container
-  is refused, never removed. Close, expiry and every pause of the tree (a
-  repository change or Git transfer) remove it, and a pause waits for a
-  creation in flight. The startup sweep removes it like any managed container
+  is refused, never removed, also when a create fails after Docker reserved
+  the name. Close, expiry, the end of the workspace's last active agent and
+  every pause of the tree (a repository change or Git transfer) remove it,
+  and a pause or release waits for a creation in flight. The startup sweep removes it like any managed container
   that is not an executor, and the next agent call recreates it for the
   current generation.
 

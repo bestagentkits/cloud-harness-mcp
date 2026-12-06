@@ -15,11 +15,14 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
   process with no shell; each element is one literal argument).
 - Use `argv` when an argument holds spaces or quotes, or when a coding policy
   matches the command: it is matched element by element. `argv[0]` cannot be
-  `NAME=value`, and `argv` cannot be `privileged`.
+  `NAME=value`, and `argv` cannot be `privileged`. In local mode on Windows,
+  `argv` cannot start a `.cmd`/`.bat` shim such as `npm`; use `command`.
 - Optional `env`: up to 16 variables from `NODE_ENV`, `CI`, `FORCE_COLOR`,
   `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*` (values up to 1,024 characters).
   `PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` and credential-like keys are always
-  refused; a coding policy may narrow the list further.
+  refused, and so is a `GOFLAGS` value with `-toolexec`, `-vettool`, `-exec`,
+  `-overlay` or `-modfile`. A coding policy may narrow the list further; for a
+  coding agent it also governs leading `NAME=value` assignments in `command`.
 - Optional: `cwd` defaults to `.`, `timeoutMs` defaults to 60,000 and permits
   100–300,000, `maxOutputBytes` defaults to 262,144 and permits
   1,024–1,048,576. The service may enforce a lower output ceiling.
@@ -49,9 +52,14 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
   the scripts, `.npmrc` or `Makefile`. Otherwise `run` returns
   `OWNER_APPROVAL_REQUIRED` and runs nothing; a changed script needs a new
   approval. This tool cannot approve. A Makefile with `include`, or a
-  `GNUmakefile`/`makefile` beside it, offers no recipe.
+  `GNUmakefile`/`makefile` beside it, offers no recipe, nor does a
+  `package.json` beside an unreadable or linked `.npmrc`.
+- Recipes come from the committed manifests: while `package.json`, `.npmrc`
+  or `Makefile` has uncommitted changes, `list` and `run` return `CONFLICT`.
+  Commit or discard the change first.
 - Coding agents pass `recipe` (instead of `command` or `argv`) to `exec_run`;
-  an approved recipe is allowed outside the policy's command list.
+  an approved recipe replaces only the policy's command list, so a rule that
+  requires approval or the advisor for `test` still applies.
 
 <!-- cloudharness-example:task_recipe
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","action":"run","name":"test","timeoutMs":300000}

@@ -58,9 +58,12 @@ command.
 **Environment keys** lists the variables an agent's command may set, such as
 `CI` or `VITEST_*`. It can only narrow the platform list (`NODE_ENV`, `CI`,
 `FORCE_COLOR`, `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*`); a global policy that
-never set it uses that list, and an empty list allows none. Keys such as
-`PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` or anything that looks like a
-credential are refused whatever the list says.
+never set it uses that list, and an empty list allows none. The list also
+covers assignments at the start of a shell command (`CI=1 npm test` sets
+`CI`). Keys such as `PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` or anything that
+looks like a credential are refused whatever the list says, and so is a
+`GOFLAGS` value that sets `-toolexec`, `-vettool`, `-exec`, `-overlay` or
+`-modfile`.
 
 Some actions are denied whatever the policy says: access to credentials or the
 Docker socket, network escalation, privilege escalation, and paths outside the
@@ -226,16 +229,28 @@ The global Agent policies page lists **Task recipes**: the `test`, `lint`,
 after an agent or the `task_recipe` tool lists or runs it, and starts as
 **Suggested**: nothing runs without your approval.
 
-**Approve** shows the exact command, where it came from and the manifest digest.
-Review the repository's scripts first: an approved recipe lets agents and
-`task_recipe` run that command without asking, even though the policy's command
-list does not include it. Hard denies, the repository scope and mandatory
-approval still apply.
+Recipes are read from the repository's last commit. While `package.json`,
+`.npmrc` or `Makefile` has uncommitted changes, listing or running recipes is
+refused until the change is committed or discarded.
+
+**Approve** shows the exact command, where it came from, the commit, the
+manifest digest and what runs: the named script with its `pre` and `post`
+scripts (and whether `.npmrc` is part of the approval), or the Makefile rules
+of the target. An approved recipe lets agents and `task_recipe` run that
+command even though the policy's command list does not include it. It replaces
+only the command list: hard denies, the repository scope, mandatory approval
+and a rule that makes tests need approval or the advisor still apply.
+
+The approval does not cover the files those scripts call, such as source
+files, test configs or `node_modules`. Pair recipes with a path scope that
+keeps agents out of the files you rely on.
 
 The approval covers the whole `scripts` object and `.npmrc`, or the whole
 `Makefile`. When any of them changes, the recipe shows **Changed since
 approval** and needs approval again; **No longer defined** means the repository
 dropped it. **Revoke** removes an approval at once. A Makefile that includes
-another file, or sits next to a `GNUmakefile` or `makefile`, offers no recipe.
+another file, or sits next to a `GNUmakefile` or `makefile`, offers no recipe,
+and an `.npmrc` that is a link, too large or unreadable offers no `package.json`
+recipe.
 Approving is possible only here, never through MCP. Approvals and revokes are
 recorded in the [audit log](/dashboard/audit).

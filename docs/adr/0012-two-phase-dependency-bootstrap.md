@@ -23,10 +23,24 @@ access in either one:
    socket, user tools or download cache. This is the lockfile installer that
    coding automations already use
    ([`install-executor.ts`](../../apps/runner/src/agent-governance/install-executor.ts)).
+   npm runs on a staged copy that holds only `package.json` and
+   `package-lock.json`, with empty user and global npm configs, so the
+   checkout's `.npmrc` and other files are not read. A checkout with an
+   `npm-shrinkwrap.json` is refused, because npm would prefer it over the
+   admitted lockfile.
 2. **Run (phase two).** The runner hands the checkout to a network-disabled
    tool sandbox, `cloud-harness-ag-<workspace>`, and every tool call of every
    agent on that workspace runs there instead of in the networked executor
    ([`agent-tool-sandbox.ts`](../../apps/runner/src/agent-tool-sandbox.ts)).
+   The sandbox is removed when the workspace's last active agent ends, and
+   the next spawn creates it again.
+
+Phase one runs at most once at a time per workspace. A spawn while another
+agent of the workspace is running reuses the install in place rather than
+rewriting `node_modules` under that agent's tool calls, and a spawn that
+arrives during another spawn's install waits for it and reuses its result;
+it installs itself only when that install failed. The reuse is recorded as
+`skipped` with its reason.
 
 `agent_spawn` gains `dependencyBootstrap`:
 
@@ -86,9 +100,9 @@ the owner keeps using.
 | An agent command reads a runtime secret | The sandbox gets no env file. Its environment is the executor's fixed, non-secret list. |
 | The install reaches a secret or runs repository code | Phase one gets only the checkout. `--ignore-scripts` keeps lifecycle scripts from running. Only registry tarballs with sha512 integrity are admitted. |
 | The agent plants a binary or cache entry that the networked executor later runs | The user tools directory is mounted read-only in the sandbox. The shared download cache is replaced by a private tmpfs that dies with the container. |
-| A silent fallback to the networked executor | No such path exists: any sandbox failure refuses the call (`UNAVAILABLE`). An unattested egress path refuses the spawn (`DEPENDENCY_EGRESS_UNAVAILABLE`). |
+| A silent fallback to the networked executor | No such path exists: any sandbox failure refuses the call (`UNAVAILABLE`). An unattested egress path fails the agent before any lease (`DEPENDENCY_EGRESS_UNAVAILABLE`). |
 | Cleanup touches a container the workspace does not own | The sandbox is removed by its exact name, and only after its labels show this instance and workspace. A same-named foreign container is refused, never removed. The startup sweep removes every managed container that is not a workspace's executor, so a sandbox left by a crash is removed and recreated on first use. |
-| A sandbox outlives a generation or a pause | Reuse requires the current generation label. Pausing the tree (a repository change or Git transfer) waits for an in-flight creation and removes the sandbox. Close and expiry remove it. |
+| A sandbox outlives a generation or a pause | Reuse requires the current generation label. Pausing the tree (a repository change or Git transfer) waits for an in-flight creation and removes the sandbox. Close and expiry remove it, and so does the end of the workspace's last active agent. |
 
 Residual risks:
 
@@ -101,6 +115,12 @@ Residual risks:
   tampering in transit, not a malicious published package. Scripts do not run
   at install time, but the installed code runs when a later command loads it,
   inside the network-disabled sandbox for agents.
+- Phase one consumes manifests the agent may have written, since an earlier
+  agent on the same workspace can edit `package.json` and the lockfile. The
+  admission, `--ignore-scripts`, the staged copy, the empty npm configs and the
+  shrinkwrap refusal bound what such edits can do to the install: they can
+  pick other registry packages, not run code or redirect npm. A later install
+  that the next spawn runs still fetches what those edited files pin.
 - Agent commands on a `dependency-access` workspace see no runtime secrets. A
   workflow that relied on `gh` inside an agent command does not work there;
   publishing stays with the brokered Git tools.
