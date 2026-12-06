@@ -1023,6 +1023,15 @@ describe('contracts', () => {
     expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
       workspaceId, prompt: 'p', idempotencyKey: 'spawn-key-1234', proxyOperations: ['files_read'], continueFrom: agentId
     })).not.toHaveProperty('profileId');
+    // dependencyBootstrap is optional with no default, so an omitted value keeps the idempotency payload unchanged.
+    const spawnBase = { workspaceId, prompt: 'p', idempotencyKey: 'spawn-key-1234', proxyOperations: ['files_read'] };
+    expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse(spawnBase)).not.toHaveProperty('dependencyBootstrap');
+    for (const mode of ['auto', 'lockfile', 'none']) {
+      expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse({ ...spawnBase, dependencyBootstrap: mode })).toMatchObject({ dependencyBootstrap: mode });
+    }
+    for (const mode of ['npm install', 'scripts', '', 'LOCKFILE']) {
+      expect(TOOL_SCHEMA_BY_NAME.agent_spawn.safeParse({ ...spawnBase, dependencyBootstrap: mode }).success, mode).toBe(false);
+    }
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, agentId })).not.toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, idempotencyKey: 'spawn-key-1234' })).not.toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, agentId, idempotencyKey: 'spawn-key-1234' })).toThrow();

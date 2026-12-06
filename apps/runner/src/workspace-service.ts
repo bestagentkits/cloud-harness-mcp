@@ -50,6 +50,7 @@ import {
   type GitHubUserAuthorizationStatus,
   type GuidanceProfile,
   type RepositoryGuidanceSnapshot,
+  type AgentDependencyBootstrap,
   type AgentProxyOperation,
   type RunnerConfig,
   type InternalRunnerOperation,
@@ -142,7 +143,7 @@ import {
   resolveGitHubFallbackCredential,
   resolveGitHubFallbackToken
 } from './github-credential-fallback.js';
-import { AgentManager, type AgentManagerDependencies } from './agent-manager.js';
+import { AgentManager, type AgentDependencyBootstrapReport, type AgentManagerDependencies } from './agent-manager.js';
 import { AgentCheckpointStore } from './agent-checkpoints.js';
 import { AgentStateRepository } from './agent-state-repository.js';
 import { ModelSpendLedger } from './model-spend-ledger.js';
@@ -152,7 +153,8 @@ import type { CodingActionBroker, CodingRecipes } from './agent-governance/actio
 import {
   TASK_RECIPE_MANIFEST_FILES, detectTaskRecipes, taskRecipeRepository, type TaskRecipeManifests, type TaskRecipeStore
 } from './agent-governance/task-recipes.js';
-import { LockfileInstallExecutor, type InstallResult } from './agent-governance/install-executor.js';
+import { admitNpmLockfile, LockfileInstallExecutor, MAX_LOCKFILE_BYTES, NPM_LOCKFILE, type InstallResult } from './agent-governance/install-executor.js';
+import { AgentToolSandboxes, type AgentSandboxSpec } from './agent-tool-sandbox.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
 import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
 import { computeFullTreeDigest, computeFullTreeDigestAsync } from './adapters/mattpocock-adapter.js';
@@ -700,6 +702,8 @@ export class WorkspaceService {
   private readonly operations: OperationManager;
   private readonly repoCacheManager: RepositoryCacheManager;
   private readonly instanceId: string;
+  /** The network-disabled tool sandboxes of dependency-access workspaces' agents (see agent-tool-sandbox.ts). */
+  private readonly agentSandboxes: AgentToolSandboxes;
   private readonly bootId: string = randomBytes(16).toString('hex');
   private readonly redactorCache = new Map<string, SecretSnapshotRedactor>();
   /** Workspaces whose emergency checkpoint ran or is running, so each gets one. */
@@ -787,6 +791,7 @@ export class WorkspaceService {
     }
     this.metadata = metadata;
     this.instanceId = store.instanceId();
+    this.agentSandboxes = new AgentToolSandboxes(this.instanceId);
     const { manager, ...managerDependencies } = agentDeps ?? {};
     const traceConfig = config.agentTraces;
     this.traceStore = traceConfig?.enabled === true
@@ -802,7 +807,9 @@ export class WorkspaceService {
       : undefined);
     this.actionTraces = traceRecorder instanceof AgentTraceRecorder ? traceRecorder : undefined;
     const agentRepository = managerDependencies.repository ?? (config.agents
-      ? new AgentStateRepository(store.database, config.agents.limits, store.instanceId())
+      ? new AgentStateRepository(store.database, config.agents.limits, store.instanceId(), {
+        agentNetworkProfiles: ['network-none', 'dependency-access']
+      })
       : undefined);
     const agentSpendLedger = managerDependencies.spendLedger ?? (config.agents
       ? new ModelSpendLedger(store.database)
@@ -817,6 +824,7 @@ export class WorkspaceService {
       ? new AgentManager(config.agents, store, {
           workflowFor: (ownerId, workspaceId) => this.codingBroker?.workflowFor(ownerId, workspaceId) ?? null,
           permitsBrokeredOperations: (ownerId, workspaceId) => this.codingBroker?.permitsBrokeredSpawn(ownerId, workspaceId) === true,
+          dependencyBootstrap: { prepare: async (request) => await this.prepareAgentDependencies(request) },
           ...managerDependencies,
           repository: agentRepository,
           spendLedger: agentSpendLedger,
@@ -1067,13 +1075,137 @@ export class WorkspaceService {
     if (record.repositoryScope || this.store.workspaceRepositories(workspaceId).length > 1) {
       return { ok: false, code: 'CODING_INSTALL_FAILED', exitCode: null, output: 'installs need a single, unscoped checkout' };
     }
-    const executor = new LockfileInstallExecutor({
+    return await this.lockfileInstaller().install({ workspaceId: record.id, workspacePath: record.workspacePath }, signal);
+  }
+
+  private lockfileInstaller(): LockfileInstallExecutor {
+    return new LockfileInstallExecutor({
       image: this.config.executorImage,
       instanceId: this.instanceId,
       network: this.networkProfileManager,
       registry: DEFAULT_NPM_REGISTRY
     });
-    return await executor.install({ workspaceId: record.id, workspacePath: record.workspacePath }, signal);
+  }
+
+  /**
+   * Both phases of an agent's dependency bootstrap on a dependency-access workspace (docs/adr/0011).
+   *
+   * Phase one installs the checkout's npm lockfile, admitted first (registry tarballs with sha512 integrity
+   * only), with `npm ci --ignore-scripts` in a one-shot helper on the attested dependency-access path. The
+   * helper gets the checkout and nothing else: no secret, token or env file. An unattested egress path
+   * fails with DEPENDENCY_EGRESS_UNAVAILABLE; a refused lockfile or a failed install fails the agent, also
+   * in `auto` mode, which skips only a checkout with no lockfile at all.
+   *
+   * Phase two hands the checkout to the network-disabled tool sandbox and starts it now, so an agent never
+   * begins without one.
+   */
+  private async prepareAgentDependencies(request: {
+    ownerId: string; workspaceId: string; workspaceGeneration: number; mode: AgentDependencyBootstrap; signal: AbortSignal;
+  }): Promise<AgentDependencyBootstrapReport> {
+    const record = this.requireAgentBootstrapFence(request);
+    if (record.networkProfile !== 'dependency-access') {
+      throw new HarnessError('CONFLICT', 'the dependency bootstrap runs only on a dependency-access workspace', 409, false);
+    }
+    const report = await this.installAgentLockfile(record, request.mode, request.signal);
+    const current = this.requireAgentBootstrapFence(request);
+    await this.ensureAgentSandbox(current);
+    return report;
+  }
+
+  private requireAgentBootstrapFence(request: { ownerId: string; workspaceId: string; workspaceGeneration: number }): WorkspaceRecord {
+    const record = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
+    if (record.generation !== request.workspaceGeneration) {
+      throw new HarnessError('EXPIRED', 'agent bootstrap lost its workspace fence', 410, false);
+    }
+    return record;
+  }
+
+  private async installAgentLockfile(record: WorkspaceRecord, mode: AgentDependencyBootstrap, signal: AbortSignal): Promise<AgentDependencyBootstrapReport> {
+    if (mode === 'none') return { outcome: 'skipped', reason: 'not requested' };
+    if (record.repositoryScope || this.store.workspaceRepositories(record.id).length > 1) {
+      if (mode === 'lockfile') throw new HarnessError('CONFLICT', 'the lockfile bootstrap needs a workspace with a single checkout', 409, false);
+      return { outcome: 'skipped', reason: 'multi-repository workspace' };
+    }
+    const root = await this.verifiedCheckoutPath(record);
+    const present = await lstat(join(root, NPM_LOCKFILE)).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return false;
+      throw new HarnessError('UNAVAILABLE', `${NPM_LOCKFILE} could not be inspected`, 503, true);
+    });
+    if (!present) {
+      if (mode === 'lockfile') throw new HarnessError('CONFLICT', `dependencyBootstrap "lockfile" needs ${NPM_LOCKFILE} at the checkout root`, 409, false);
+      return { outcome: 'skipped', reason: `no ${NPM_LOCKFILE}` };
+    }
+    let text: string;
+    try {
+      text = (await readVerifiedWorkspaceFile(root, NPM_LOCKFILE, MAX_LOCKFILE_BYTES)).toString('utf8');
+    } catch (error) {
+      throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${error instanceof HarnessError ? error.message : 'it could not be read'}`, 409, false);
+    }
+    const admission = admitNpmLockfile(text, [DEFAULT_NPM_REGISTRY]);
+    if (!admission.ok) throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${admission.reason}`, 409, false);
+    // The helper mounts the tree read-write, so a repository change may neither run nor start meanwhile.
+    const releaseTreeWriter = this.claimTreeWriter(record);
+    let result: InstallResult;
+    try {
+      result = await this.lockfileInstaller().install({ workspaceId: record.id, workspacePath: record.workspacePath }, signal);
+    } finally {
+      releaseTreeWriter();
+    }
+    if (!result.ok) {
+      const output = this.getRedactor(record.id).sanitizeString(result.output).slice(-1_000);
+      throw new HarnessError('UNAVAILABLE', `npm ci exited with ${result.exitCode ?? 'no status'}${output ? `: ${output}` : ''}`, 502, false);
+    }
+    return { outcome: 'installed', packages: admission.packages.length };
+  }
+
+  /**
+   * The running network-disabled tool sandbox of a dependency-access workspace, created on first use and
+   * whenever the generation changed. Refused while the workspace tree is paused or frozen for a change.
+   */
+  private async ensureAgentSandbox(record: WorkspaceRecord): Promise<string> {
+    if (this.pausedExecutors.has(record.id) || this.frozenTrees.has(record.id)) {
+      throw new HarnessError('CONFLICT', 'the workspace tree is paused for a repository change or Git transfer; retry shortly', 409, true);
+    }
+    return await this.agentSandboxes.ensure(record.id, record.generation, async () => await this.agentSandboxSpec(record));
+  }
+
+  private async agentSandboxSpec(record: WorkspaceRecord): Promise<AgentSandboxSpec> {
+    const repositoryPath = join(record.workspacePath, 'repo');
+    if (!(await stat(repositoryPath).then((entry) => entry.isDirectory(), () => false))) {
+      throw new HarnessError('EXPIRED', 'workspace repository data is no longer retained on disk', 410, false);
+    }
+    const { toolsPath, ownerSkillsPath } = await this.provisionMountDirectories(record);
+    const packageProfile = this.config.packagesEnabled === true
+      ? this.packages.profileFor(record.ownerId, record.id)
+      : { mounts: [], binDirs: [] };
+    return {
+      workspaceId: record.id,
+      generation: record.generation,
+      image: this.config.executorImage,
+      repositoryPath,
+      toolsPath,
+      ownerSkillsPath,
+      readOnlyMounts: [
+        ...(this.config.builtinSkillsRoot ? [{ source: this.config.builtinSkillsRoot, target: '/opt/cloud-harness/skills' }] : []),
+        ...packageProfile.mounts
+      ],
+      // The executor's fixed environment, without its env file: no runtime secret reaches an agent command.
+      env: [
+        'HOME=/tmp/cloud-harness-home',
+        'GIT_CONFIG_NOSYSTEM=1',
+        'XDG_CONFIG_HOME=/tmp/cloud-harness-home/.config',
+        'XDG_CACHE_HOME=/var/cache/harness',
+        'XDG_DATA_HOME=/opt/user-tools/data',
+        'NPM_CONFIG_PREFIX=/opt/user-tools',
+        'NPM_CONFIG_CACHE=/var/cache/harness/npm',
+        'UV_CACHE_DIR=/var/cache/harness/uv',
+        'BUN_INSTALL=/opt/user-tools/bun',
+        'PNPM_HOME=/opt/user-tools/pnpm',
+        'UV_TOOL_BIN_DIR=/opt/user-tools/bin',
+        `PATH=${withManagedBins(EXECUTOR_PATH, packageProfile.binDirs)}`,
+        ...(packageProfile.binDirs.length > 0 ? [`CLOUD_HARNESS_MANAGED_PATH=${packageProfile.binDirs.join(':')}`] : [])
+      ]
+    };
   }
 
   /**
@@ -1502,6 +1634,9 @@ export class WorkspaceService {
    * and the recoverable window opens from the expiry itself rather than from the last tool activity.
    */
   private markExpiredRecoverable(claimed: WorkspaceRecord, now: number, error?: string): WorkspaceRecord | undefined {
+    // An expired workspace hosts no agent; its tool sandbox goes with the executor (startup reconciliation
+    // removes one this misses).
+    void this.agentSandboxes.remove(claimed.id).catch(() => undefined);
     return this.store.updateFenced(claimed.id, claimed.generation, ['REAPING'], {
       status: 'EXPIRED_RECOVERABLE',
       containerName: null,
@@ -3376,12 +3511,23 @@ export class WorkspaceService {
     if (this.repairingExecutors.has(record.id)) {
       throw new HarnessError('UNAVAILABLE', `executor could not be paused for ${purpose}: it is being recovered; retry shortly`, 503, true);
     }
+    if (this.agentSandboxes.creating(record.id)) {
+      throw new HarnessError('UNAVAILABLE', `executor could not be paused for ${purpose}: the agent tool sandbox is starting; retry shortly`, 503, true);
+    }
     this.pausedExecutors.add(record.id);
     try {
       const paused = await runDocker(['pause', containerName], { timeoutMs: 30_000, maxBytes: 8_192 }).catch(() => undefined);
       if (paused?.exitCode !== 0) {
         await this.resumeExecutor(containerName);
         throw new HarnessError('UNAVAILABLE', `executor could not be paused for ${purpose}`, 503, true);
+      }
+      // The agent tool sandbox mounts the same tree, so it is removed rather than paused: nothing an agent
+      // started there can write meanwhile, and the next agent tool call recreates it.
+      try {
+        await this.agentSandboxes.remove(record.id);
+      } catch {
+        await this.resumeExecutor(containerName);
+        throw new HarnessError('UNAVAILABLE', `the agent tool sandbox could not be stopped for ${purpose}`, 503, true);
       }
       let value: T | undefined;
       let actionError: unknown;
@@ -7381,6 +7527,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
     }
     if (claimed.containerName) await removeContainer(claimed.containerName);
+    await this.agentSandboxes.remove(claimed.id);
     await this.safeRemovePath(claimed.workspacePath);
     this.store.deleteSecretSnapshot(claimed.id);
     this.store.reapWorkspaceMemories(claimed.ownerId, claimed.id);
@@ -7857,16 +8004,21 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       validated.maxOutputBytes = Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes);
     }
     const before = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
-    if (before.generation !== request.workspaceGeneration || before.networkProfile !== 'network-none') {
+    if (before.generation !== request.workspaceGeneration) {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);
     }
+    // Agent tools never run in a networked container: a dependency-access workspace's agents use its
+    // network-disabled tool sandbox, which holds no runtime secret, instead of the executor.
+    const target = before.networkProfile === 'network-none'
+      ? before
+      : { ...before, containerName: await this.ensureAgentSandbox(before) };
     // An agent's repositoryId confines its call to that checkout, exactly as the direct tool does.
-    const scoped = this.scopeRecordForOperation(before, operation, validated);
+    const scoped = this.scopeRecordForOperation(target, operation, validated);
     const result = prepareSearchInput(operation, validated)
       ? await this.searchAllRepositories(scoped, operation as SearchOperation, validated, request.signal)
       : await this.runWorker(scoped, operation, validated, request.signal);
     const after = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
-    if (after.generation !== request.workspaceGeneration || after.networkProfile !== 'network-none') {
+    if (after.generation !== request.workspaceGeneration || after.networkProfile !== before.networkProfile) {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);
     }
     const violation = await this.resourceViolation(after);

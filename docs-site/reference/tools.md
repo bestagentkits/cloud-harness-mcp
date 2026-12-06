@@ -2069,6 +2069,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 | `repositoryId` | `string` | No | Repository of a multi-repository workspace whose guidance is placed before the task; omitted uses the primary repository. Guidance is never merged across repositories. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
 | `continueFrom` | `string` | No | A terminal agent of this workspace whose session the new agent continues; a pi-coding agent needs session persistence on the instance, a pi-durable agent needs the durable runtime enabled. The new agent gets a new id, container, lease, and budget. (pattern: `^agent_[A-Za-z0-9_-]{20,80}$`) |
 | `runtime` | `"pi-coding"` \| `"pi-durable"` | No | Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it. |
+| `dependencyBootstrap` | `"auto"` \| `"lockfile"` \| `"none"` | No | Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there. |
 
 ### `agent_status`
 

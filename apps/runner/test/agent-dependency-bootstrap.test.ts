@@ -1,0 +1,252 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { type RunnerConfig, type RunnerResponse } from '@cloud-harness/contracts';
+import { StateStore } from '../src/state-store.js';
+
+type Container = { labels: Record<string, string>; network: string; running: boolean };
+
+/** A Docker double that remembers what `create` made, so the sandbox inspection sees real labels and network. */
+const docker = vi.hoisted(() => {
+  const containers = new Map<string, Container>();
+  const ok = (stdout = '') => ({ stdout, stderr: '', exitCode: 0, truncated: false });
+  const state = { installExit: 0, sandboxNetwork: undefined as string | undefined };
+  return {
+    containers,
+    state,
+    runDocker: vi.fn(async (args: string[]) => {
+      if (args.includes('/opt/harness/clone-helper.sh')) {
+        const volume = args[args.indexOf('--volume') + 1]!;
+        const jobMount = volume.slice(0, volume.lastIndexOf(':/job'));
+        const destination = args[args.indexOf('/opt/harness/clone-helper.sh') + 3]!;
+        mkdirSync(join(jobMount, destination.replace(/^\/job\//, '')), { recursive: true });
+        return ok();
+      }
+      if (args.includes('/usr/bin/du')) return ok('0\t/workspace\n');
+      if (args.includes('branch') && args.includes('--show-current')) return ok('main\n');
+      if (args.includes('/opt/harness/worker-runner.sh')) {
+        return ok(JSON.stringify({ ok: true, message: 'done', data: { exitCode: 0 }, truncated: false }));
+      }
+      if (args.includes('cloud-harness.role=coding-install')) return { ...ok(), exitCode: state.installExit, stderr: state.installExit ? 'npm ERR! 404' : '' };
+      if (args[0] === 'create') {
+        const name = args[args.indexOf('--name') + 1]!;
+        const labels: Record<string, string> = {};
+        args.forEach((value, index) => {
+          if (args[index - 1] !== '--label') return;
+          const [key, ...rest] = value.split('=');
+          labels[key!] = rest.join('=');
+        });
+        const network = args[args.indexOf('--network') + 1]!;
+        const isSandbox = labels['cloud-harness.role'] === 'agent-tool-sandbox';
+        containers.set(name, { labels, network: isSandbox ? (state.sandboxNetwork ?? network) : network, running: false });
+        return ok('created\n');
+      }
+      if (args[0] === 'start') {
+        const container = containers.get(args[1]!);
+        if (container) container.running = true;
+        return ok();
+      }
+      return ok();
+    }),
+    removeContainer: vi.fn(async (name: string) => { containers.delete(name); }),
+    inspectContainer: vi.fn(async (name: string) => {
+      const container = containers.get(name);
+      if (!container) return undefined;
+      return { Config: { Labels: container.labels }, HostConfig: { NetworkMode: container.network }, State: { Running: container.running, Paused: false } };
+    }),
+    terminateContainerProcessGroup: vi.fn(async () => undefined),
+    spawnDocker: vi.fn()
+  };
+});
+
+vi.mock('../src/docker-engine.js', () => docker);
+vi.mock('../src/repository-policy.js', () => ({ validateRepositoryUrl: vi.fn(async (value: string) => new URL(value)) }));
+
+import { WorkspaceService } from '../src/workspace-service.js';
+
+const principal = { kind: 'owner' as const, ownerId: 'bootstrap-owner' };
+const temporaryDirectories: string[] = [];
+const stores: StateStore[] = [];
+const INTEGRITY = `sha512-${'A'.repeat(86)}==`;
+
+afterEach(() => {
+  vi.clearAllMocks();
+  docker.containers.clear();
+  docker.state.installExit = 0;
+  docker.state.sandboxNetwork = undefined;
+  for (const store of stores.splice(0)) store.close();
+  for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+type Internals = {
+  prepareAgentDependencies(request: Record<string, unknown>): Promise<{ outcome: string; packages?: number; reason?: string }>;
+  executeAgentProxy(request: Record<string, unknown>): Promise<RunnerResponse>;
+  withPausedExecutor<T>(record: unknown, action: () => Promise<T>): Promise<T>;
+  networkProfileManager: { attestor: { verify(): Promise<{ ok: boolean; reason?: string }> } };
+};
+
+async function fixture(options: { attested?: boolean; profile?: 'dependency-access' | 'network-none' } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'ch-bootstrap-'));
+  temporaryDirectories.push(directory);
+  const jobsRoot = join(directory, 'jobs');
+  mkdirSync(jobsRoot, { recursive: true });
+  const config = {
+    jobsRoot, stateDb: join(directory, 'state.db'), idleTtlSeconds: 3600, wallTtlSeconds: 14400, maxOutputBytes: 262144,
+    maxWorkspaceBytes: 104857600, minFreeBytes: 0, maxActiveWorkspacesPerOwner: 3, networkProfile: 'network-none',
+    allowedGitHosts: ['github.com'], executorImage: 'cloud-harness-executor:test'
+  } as RunnerConfig;
+  const store = new StateStore(config.stateDb);
+  stores.push(store);
+  const service = new WorkspaceService(config, store);
+  const internals = service as unknown as Internals;
+  internals.networkProfileManager.attestor = {
+    verify: async () => options.attested === false ? { ok: false, reason: 'firewall drift' } : { ok: true }
+  };
+  const opened = await service.execute(principal, 'workspace_open', { idempotencyKey: `open-${Math.random()}`, repositoryUrl: 'https://github.com/acme/widgets.git' });
+  expect(opened.ok).toBe(true);
+  const workspaceId = (opened.data as { workspaceId: string }).workspaceId;
+  // The executor itself is not under test; the record's profile decides where agent tools run.
+  if ((options.profile ?? 'dependency-access') === 'dependency-access') {
+    store.database.prepare("UPDATE workspaces SET network_profile='dependency-access' WHERE id=?").run(workspaceId);
+  }
+  const record = store.byId(workspaceId)!;
+  const request = (mode: string) => ({ ownerId: record.ownerId, workspaceId, workspaceGeneration: record.generation, mode, signal: new AbortController().signal });
+  return { service, store, internals, record, workspaceId, checkout: join(jobsRoot, workspaceId, 'repo'), request };
+}
+
+const createCalls = () => docker.runDocker.mock.calls.map((call) => call[0]).filter((args) => args[0] === 'create');
+const sandboxCreates = () => createCalls().filter((args) => args.includes('cloud-harness.role=agent-tool-sandbox'));
+const installRuns = () => docker.runDocker.mock.calls.map((call) => call[0]).filter((args) => args.includes('cloud-harness.role=coding-install'));
+const workerTargets = () => docker.runDocker.mock.calls.map((call) => call[0])
+  .filter((args) => args.includes('/opt/harness/worker-runner.sh'))
+  .map((args) => args[args.indexOf('/usr/bin/setsid') - 1]);
+
+function lockfile(packages: Record<string, unknown>): string {
+  return JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'widgets' }, ...packages } });
+}
+
+describe('two-phase dependency bootstrap', () => {
+  it('fails closed with DEPENDENCY_EGRESS_UNAVAILABLE and starts nothing when the egress path is unattested', async () => {
+    const context = await fixture({ attested: false });
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({ 'node_modules/left-pad': { version: '1.3.0', resolved: 'https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz', integrity: INTEGRITY } }));
+    await expect(context.internals.prepareAgentDependencies(context.request('auto'))).rejects.toMatchObject({ code: 'DEPENDENCY_EGRESS_UNAVAILABLE' });
+    expect(installRuns()).toHaveLength(0);
+    expect(sandboxCreates()).toHaveLength(0);
+  });
+
+  it('installs an admitted lockfile in a credential-free helper on the attested path, then starts a network-disabled sandbox', async () => {
+    const context = await fixture();
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({ 'node_modules/left-pad': { version: '1.3.0', resolved: 'https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz', integrity: INTEGRITY } }));
+    await expect(context.internals.prepareAgentDependencies(context.request('auto'))).resolves.toEqual({ outcome: 'installed', packages: 1 });
+    const [install] = installRuns();
+    expect(install).toBeDefined();
+    expect(install![install!.indexOf('--network') + 1]).toBe('cloud-harness-dependency-access');
+    expect(install).toContain('npm_config_ignore_scripts=true');
+    expect(install!.some((arg) => arg.startsWith('--env-file') || arg.includes('.env.injected'))).toBe(false);
+    expect(install!.filter((arg) => arg.startsWith('type=bind'))).toEqual([`type=bind,source=${join(context.checkout)},target=/workspace`]);
+
+    const [sandbox] = sandboxCreates();
+    expect(sandbox).toBeDefined();
+    expect(sandbox![sandbox!.indexOf('--network') + 1]).toBe('none');
+    expect(sandbox!.filter((arg) => arg === '--network')).toHaveLength(1);
+    expect(sandbox).not.toContain('--env-file');
+    expect(sandbox).toContain(`cloud-harness.workspace=${context.workspaceId}`);
+    expect(sandbox).toContain(`cloud-harness.generation=${context.record.generation}`);
+    expect(sandbox!.some((arg) => arg.endsWith(':/opt/user-tools:ro'))).toBe(true);
+    expect(sandbox!.some((arg) => arg.endsWith(':/var/cache/harness:rw'))).toBe(false);
+  });
+
+  it('skips the install in auto mode without a lockfile, and in none mode, but always readies the sandbox', async () => {
+    const context = await fixture();
+    await expect(context.internals.prepareAgentDependencies(context.request('auto'))).resolves.toEqual({ outcome: 'skipped', reason: 'no package-lock.json' });
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
+    await expect(context.internals.prepareAgentDependencies(context.request('none'))).resolves.toEqual({ outcome: 'skipped', reason: 'not requested' });
+    expect(installRuns()).toHaveLength(0);
+    // The second preparation reuses the running sandbox of the same generation.
+    expect(sandboxCreates()).toHaveLength(1);
+  });
+
+  it('refuses a lockfile mode without a lockfile, a lockfile that pins no registry tarball, and a symlinked lockfile', async () => {
+    const context = await fixture();
+    await expect(context.internals.prepareAgentDependencies(context.request('lockfile'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({ 'node_modules/evil': { version: '1.0.0', resolved: 'git+ssh://git@github.com/evil/evil.git', integrity: INTEGRITY } }));
+    await expect(context.internals.prepareAgentDependencies(context.request('auto'))).rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringContaining('not from an allowed registry') });
+    rmSync(join(context.checkout, 'package-lock.json'));
+    writeFileSync(join(context.checkout, 'real.json'), lockfile({}));
+    const { symlinkSync } = await import('node:fs');
+    symlinkSync(join(context.checkout, 'real.json'), join(context.checkout, 'package-lock.json'));
+    await expect(context.internals.prepareAgentDependencies(context.request('auto'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(installRuns()).toHaveLength(0);
+    expect(sandboxCreates()).toHaveLength(0);
+  });
+
+  it('fails the bootstrap when the install fails, and never starts the sandbox', async () => {
+    const context = await fixture();
+    docker.state.installExit = 1;
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
+    await expect(context.internals.prepareAgentDependencies(context.request('auto'))).rejects.toMatchObject({ code: 'UNAVAILABLE', message: expect.stringContaining('npm ci exited with 1') });
+    expect(sandboxCreates()).toHaveLength(0);
+  });
+
+  it('refuses a stale workspace generation and a network-none workspace', async () => {
+    const context = await fixture();
+    await expect(context.internals.prepareAgentDependencies({ ...context.request('auto'), workspaceGeneration: context.record.generation + 1 }))
+      .rejects.toMatchObject({ code: 'EXPIRED' });
+    const isolated = await fixture({ profile: 'network-none' });
+    await expect(isolated.internals.prepareAgentDependencies(isolated.request('auto'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(sandboxCreates()).toHaveLength(0);
+  });
+
+  it('runs every agent tool call of a dependency-access workspace in the sandbox, never in the networked executor', async () => {
+    const context = await fixture();
+    vi.clearAllMocks();
+    const proxy = context.internals.executeAgentProxy.bind(context.service);
+    const call = { ownerId: context.record.ownerId, workspaceId: context.workspaceId, workspaceGeneration: context.record.generation };
+    await proxy({ ...call, operation: 'files_read', toolInput: { workspaceId: context.workspaceId, path: 'README.md' } });
+    await proxy({ ...call, operation: 'exec_run', toolInput: { workspaceId: context.workspaceId, argv: ['npm', 'test'] } });
+    const sandboxName = `cloud-harness-ag-${context.workspaceId.slice(3, 19).toLowerCase()}`;
+    expect(workerTargets()).toEqual([sandboxName, sandboxName]);
+    expect(workerTargets()).not.toContain(context.record.containerName);
+    expect(sandboxCreates()).toHaveLength(1);
+
+    const isolated = await fixture({ profile: 'network-none' });
+    vi.clearAllMocks();
+    await isolated.internals.executeAgentProxy.bind(isolated.service)({
+      ownerId: isolated.record.ownerId, workspaceId: isolated.workspaceId, workspaceGeneration: isolated.record.generation,
+      operation: 'files_read', toolInput: { workspaceId: isolated.workspaceId, path: 'README.md' }
+    });
+    expect(workerTargets()).toEqual([isolated.record.containerName]);
+    expect(sandboxCreates()).toHaveLength(0);
+  });
+
+  it('refuses the tool call when the sandbox does not report network none, and removes it', async () => {
+    const context = await fixture();
+    vi.clearAllMocks();
+    docker.state.sandboxNetwork = 'cloud-harness-dependency-access';
+    await expect(context.internals.executeAgentProxy.bind(context.service)({
+      ownerId: context.record.ownerId, workspaceId: context.workspaceId, workspaceGeneration: context.record.generation,
+      operation: 'files_read', toolInput: { workspaceId: context.workspaceId, path: 'README.md' }
+    })).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    expect(workerTargets()).toHaveLength(0);
+    expect(docker.containers.has(`cloud-harness-ag-${context.workspaceId.slice(3, 19).toLowerCase()}`)).toBe(false);
+  });
+
+  it('removes the sandbox before a paused-executor change and when the workspace closes', async () => {
+    const context = await fixture();
+    await context.internals.prepareAgentDependencies(context.request('none'));
+    const sandboxName = `cloud-harness-ag-${context.workspaceId.slice(3, 19).toLowerCase()}`;
+    expect(docker.containers.has(sandboxName)).toBe(true);
+    let presentDuringChange = true;
+    await context.internals.withPausedExecutor.bind(context.service)(context.store.byId(context.workspaceId), async () => {
+      presentDuringChange = docker.containers.has(sandboxName);
+    });
+    expect(presentDuringChange).toBe(false);
+
+    await context.internals.prepareAgentDependencies(context.request('none'));
+    expect(docker.containers.has(sandboxName)).toBe(true);
+    await context.service.execute(principal, 'workspace_close', { workspaceId: context.workspaceId });
+    expect(docker.removeContainer).toHaveBeenCalledWith(sandboxName);
+    expect(docker.containers.has(sandboxName)).toBe(false);
+  });
+});

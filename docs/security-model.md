@@ -2429,6 +2429,54 @@ behaviour the model sees):
 - Modifying the hook script or manifest invalidates activation and blocks execution before process spawn.
 - All hooks execute in the workspace's own unprivileged executor container, so they inherit its `networkProfile` (`dependency-access` is the shipped default, `network-none` the isolation opt-out), with no broker credentials and no Docker socket.
 
+### Agents on dependency-access workspaces
+
+An agent never runs a tool with network access. On a `network-none` workspace
+its tools run in the executor. On a `dependency-access` workspace the runner
+first runs a two-phase bootstrap, and every agent tool call then runs in a
+separate network-disabled sandbox on the same checkout. The design and threat
+model are in [ADR 0011](adr/0011-two-phase-dependency-bootstrap.md).
+
+- **Phase one installs without credentials.** Before any model lease or agent
+  container exists, the checkout's `package-lock.json` is admitted (registry
+  tarballs with sha512 integrity only) and `npm ci --ignore-scripts` runs once
+  in a one-shot helper on the attested `dependency-access` path. The helper
+  mounts only the checkout and gets no secret, token, env file, Docker socket,
+  user tools or cache. An unattested path fails the agent with
+  `DEPENDENCY_EGRESS_UNAVAILABLE`, and a refused lockfile or failed install
+  fails it too. Only a checkout with no lockfile, or a multi-repository
+  workspace, is skipped, and only in `auto` mode.
+- **Phase two runs agent tools without network.** The sandbox
+  (`cloud-harness-ag-<workspace>`) carries the executor hardening and
+  resource bounds, `--network none` fixed in code, no env file (so no runtime
+  secret, `GH_TOKEN` included, reaches an agent command), the user tools
+  directory read-only, and a private tmpfs instead of the shared download
+  cache. That way an agent cannot plant a binary or a cache entry that the
+  networked executor would later run. After start the runner inspects it and
+  removes it unless Docker reports network mode `none`, this instance's
+  managed, workspace, role and generation labels, and a running, unpaused
+  state. Any sandbox failure refuses the call; nothing falls back to the
+  networked executor.
+- **Cleanup is label-scoped.** The sandbox is removed by exact name only after
+  its labels show this instance and workspace; a same-named foreign container
+  is refused, never removed. Close, expiry and every pause of the tree (a
+  repository change or Git transfer) remove it, and a pause waits for a
+  creation in flight. The startup sweep removes it like any managed container
+  that is not an executor, and the next agent call recreates it for the
+  current generation.
+
+Residual risk: the sandbox shares the checkout with the networked executor, so
+a file an agent writes can later run with network access when the owner runs
+it there. Review agent changes before running them in the executor. Owners:
+[`apps/runner/src/agent-tool-sandbox.ts`](../apps/runner/src/agent-tool-sandbox.ts)
+and `prepareAgentDependencies` and `executeAgentProxy` in
+[`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts);
+evidence:
+[`apps/runner/test/agent-dependency-bootstrap.test.ts`](../apps/runner/test/agent-dependency-bootstrap.test.ts),
+[`apps/runner/test/agent-tool-sandbox.test.ts`](../apps/runner/test/agent-tool-sandbox.test.ts)
+and
+[`apps/runner/test/agent-manager-dependency-bootstrap.test.ts`](../apps/runner/test/agent-manager-dependency-bootstrap.test.ts).
+
 ### Third-Party Agent Toolkits & Provisioning Network Firewall
 
 - **Network-isolated helpers:** Ephemeral helper containers run on a dedicated `cloud-harness-provisioning` network (`internal: true`) with no default gateway. Direct raw TCP sockets fail with `ENETUNREACH`.

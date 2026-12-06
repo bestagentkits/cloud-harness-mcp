@@ -422,7 +422,11 @@ The design record is
 ## Coding-agent operations
 
 The six `agent_*` tools run a bounded Pi coding session against an existing
-workspace opened with `networkProfile: "network-none"`. Their exact input limits and result shapes
+workspace. An agent never gets network access: on a `network-none` workspace
+its tools run in the executor, and on a `dependency-access` workspace they run
+in a network-disabled sibling sandbox after a lockfile-only install (see
+`dependencyBootstrap` below and
+[ADR 0011](adr/0011-two-phase-dependency-bootstrap.md)). Their exact input limits and result shapes
 are the executable `TOOL_SCHEMA_BY_NAME` and `Agent*DataSchema` definitions in
 [`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts)
 and
@@ -461,6 +465,23 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   spend in each window; no MCP tool changes them. The owner manages them
   through the dashboard routes described in
   [Models & Budgets](../docs-site/dashboard/models.md#spend-policies).
+- `dependencyBootstrap` (optional, no default in the schema, so an omitted
+  value keeps the idempotency payload unchanged) controls the first phase on a
+  `dependency-access` workspace. The runner treats an omitted value as `auto`,
+  which installs the checkout's `package-lock.json` when there is one and
+  skips the install otherwise; `lockfile` requires the lockfile; `none`
+  installs nothing. The install runs before any model lease: the lockfile must
+  contain only registry tarballs with sha512 integrity, and `npm ci
+  --ignore-scripts` runs in a one-shot helper that receives the checkout and no
+  secret. An unattested egress path fails the agent with
+  `DEPENDENCY_EGRESS_UNAVAILABLE`; a refused lockfile, a failed install, or a
+  sandbox Docker does not report as network-disabled fails it too, with a
+  terminal reason starting `dependency bootstrap failed`. Nothing falls back
+  to the networked executor. A `dependency_bootstrap` event in `agent_logs`
+  records the mode and whether the install ran (`installed` with a package
+  count, or `skipped` with a reason). Agent commands on such a workspace see no
+  runtime secret, including `GH_TOKEN`. `lockfile` on a `network-none`
+  workspace is `INVALID_INPUT`.
 - `agent_status` accepts exactly one of the agent ID or spawn idempotency key.
   While full state is retained, it reports lineage, configured policy and
   budgets, usage, timestamps, terminal reason, `terminalReasonCode`, and

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { AgentIdSchema, ExecutorNetworkProfileSchema, IdempotencyKeySchema, OperationIdSchema, RepositorySelectorSchema, SessionIdSchema, ShellIdSchema, SkillRevisionIdSchema, SkillSetIdSchema, TaskIdSchema, WorkspaceIdSchema } from './identifiers.js';
-import { AgentProxyOperationSchema, AgentRuntimeKindSchema, AgentStatusSchema, HookEventSchema, MemoryScopeSchema, ProvenanceSourceSchema, type RunnerOperation } from './runner-api.js';
+import { AgentDependencyBootstrapSchema, AgentProxyOperationSchema, AgentRuntimeKindSchema, AgentStatusSchema, HookEventSchema, MemoryScopeSchema, ProvenanceSourceSchema, type RunnerOperation } from './runner-api.js';
 import { SkillSuggestInputSchema } from './typesafe-schemas.js';
 import { ExecEnvSchema } from './exec-env.js';
 import { TaskRecipeNameSchema } from './task-recipes.js';
@@ -1530,7 +1530,10 @@ const schemas = {
       .describe('A terminal agent of this workspace whose session the new agent continues; a pi-coding agent needs session persistence on the instance, a pi-durable agent needs the durable runtime enabled. The new agent gets a new id, container, lease, and budget.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     runtime: AgentRuntimeKindSchema.optional()
-      .describe('Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it.')
+      .describe('Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    dependencyBootstrap: AgentDependencyBootstrapSchema.optional()
+      .describe('Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there.')
   }).strict(),
   agent_status: agentLookup,
   agent_result: agentLookup,

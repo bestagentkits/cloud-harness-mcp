@@ -520,6 +520,14 @@ export const AgentRuntimeKindSchema = z.enum(['pi-coding', 'pi-durable']);
 export type AgentRuntimeKind = z.infer<typeof AgentRuntimeKindSchema>;
 
 /**
+ * How `agent_spawn` prepares dependencies on a `dependency-access` workspace before the agent starts in its
+ * network-disabled tool sandbox: `auto` installs the npm lockfile when the checkout has one, `lockfile`
+ * requires one, and `none` installs nothing.
+ */
+export const AgentDependencyBootstrapSchema = z.enum(['auto', 'lockfile', 'none']);
+export type AgentDependencyBootstrap = z.infer<typeof AgentDependencyBootstrapSchema>;
+
+/**
  * Whether a continuation would resume unfinished work. Always false for the pi-coding runtime; for
  * pi-durable it is true when the agent ended, other than by cancellation, with unfinished tasks in
  * its session store. Nothing resumes on its own: the owner continues the agent explicitly.

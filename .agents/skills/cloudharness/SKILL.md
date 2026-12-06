@@ -104,8 +104,8 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    instance default already grants GitHub-capable egress (public DNS and TCP
    80/443 through an attested host firewall), so omit it for normal work. Pass
    `networkProfile: 'network-none'` to block all executor egress only when the
-   owner asks for isolation. Subagents require a network-disabled workspace, so
-   open a separate `network-none` workspace for `agent_spawn`. A spawn the
+   owner asks for isolation. `agent_spawn` works on either profile; its tools
+   never get network (see `dependencyBootstrap` in subagents). A spawn the
    owner's estimated model spend policy cannot fit fails with non-retryable
    `LIMIT_EXCEEDED`; lower `maxCostMicros` or wait for running agents to
    finish rather than retrying unchanged. To follow up on an ended agent, spawn
