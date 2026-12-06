@@ -1,4 +1,4 @@
-import { AgentResultDataSchema, AgentStatusDataSchema, AgentVerifyDataSchema, RunnerAgentsConfigSchema, TOOL_SCHEMA_BY_NAME, type RunnerAgentsConfig, type RunnerResponse } from '@cloud-harness/contracts';
+import { AgentResultDataSchema, AgentStatusDataSchema, AgentVerifyDataSchema, RunnerAgentsConfigSchema, TOOL_SCHEMA_BY_NAME, type AgentGovernedRun, type CapabilityPreset, type RunnerAgentsConfig, type RunnerResponse } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MISSION_DEADLINE_TERMINAL_REASON } from '../src/agent-manager.js';
 import type { MissionGitPort, MissionRecipeRunner } from '../src/agent-mission-verifier.js';
@@ -14,24 +14,39 @@ afterEach(async () => {
 });
 
 const BASE = 'b'.repeat(40);
+const ROOT_COMMIT = 'd'.repeat(40);
 const MERGED = 'c'.repeat(40);
 
-/** A Git port double that records every step in order; a branch listed in `conflicts` fails to merge. */
+/**
+ * A Git port double that records every step in order; a branch listed in `conflicts` fails to merge.
+ * `bases` records the start commit each worktree was asked for, and `removals` each close sweep.
+ */
 function fakeGit() {
   const calls: string[] = [];
+  const bases: Array<string | undefined> = [];
+  const removals: string[][] = [];
   const conflicts = new Set<string>();
+  let head = BASE;
   const git: MissionGitPort = {
-    async prepareWorktree(_target, name) { calls.push(`prepare:${name}`); return { baseSha: BASE }; },
-    async commit(_target, worktree) { calls.push(`commit:${worktree ?? 'root'}`); return { committed: true, sha: BASE }; },
+    async prepareWorktree(_target, name, baseSha) { calls.push(`prepare:${name}`); bases.push(baseSha); return { baseSha: baseSha ?? BASE }; },
+    async commit(_target, worktree) {
+      calls.push(`commit:${worktree ?? 'root'}`);
+      if (worktree === null) head = ROOT_COMMIT;
+      return { committed: true, sha: worktree === null ? ROOT_COMMIT : BASE };
+    },
     async merge(_target, branch) {
       calls.push(`merge:${branch}`);
-      return conflicts.has(branch) ? { merged: false, sha: BASE, conflicts: ['README.md'] } : { merged: true, sha: MERGED, conflicts: [] };
+      if (conflicts.has(branch)) return { merged: false, sha: head, conflicts: ['README.md'] };
+      head = MERGED;
+      return { merged: true, sha: MERGED, conflicts: [] };
     },
-    async reset(_target, sha) { calls.push(`reset:${sha}`); },
-    async head() { return BASE; },
-    async changedPaths() { return { paths: ['src/a.ts'], truncated: false }; }
+    async reset(_target, sha, mode) { calls.push(`reset-${mode}:${sha}`); head = sha; },
+    async head() { return head; },
+    async changedPaths() { return { paths: ['src/a.ts'], truncated: false }; },
+    async pendingPaths() { return { paths: ['src/a.ts'], truncated: false }; },
+    async removeWorktrees(_target, names) { removals.push([...names]); return { removed: [...names], kept: [] }; }
   };
-  return { git, calls, conflicts };
+  return { git, calls, bases, removals, conflicts };
 }
 
 function fakeRecipes() {
@@ -49,7 +64,12 @@ function fakeRecipes() {
   return { recipes, state };
 }
 
-function setup(options: { config?: Partial<RunnerAgentsConfig>; limits?: Record<string, unknown>; now?: () => number; toolExecutor?: Parameters<typeof createAgentHarness>[0]['toolExecutor'] } = {}) {
+type HarnessDependencies = NonNullable<Parameters<typeof createAgentHarness>[0]>['dependencies'];
+
+function setup(options: {
+  config?: Partial<RunnerAgentsConfig>; limits?: Record<string, unknown>; now?: () => number;
+  toolExecutor?: Parameters<typeof createAgentHarness>[0]['toolExecutor']; dependencies?: HarnessDependencies;
+} = {}) {
   const config = RunnerAgentsConfigSchema.parse({
     ...TEST_AGENTS_CONFIG, autonomyEnabled: true, ...options.config,
     limits: { ...TEST_AGENTS_CONFIG.limits, ...options.limits }
@@ -57,7 +77,7 @@ function setup(options: { config?: Partial<RunnerAgentsConfig>; limits?: Record<
   const git = fakeGit();
   const recipes = fakeRecipes();
   const harness = createAgentHarness({
-    config, dependencies: { missionGit: git.git, missionRecipes: recipes.recipes },
+    config, dependencies: { missionGit: git.git, missionRecipes: recipes.recipes, ...options.dependencies },
     ...(options.now ? { now: options.now } : {}),
     ...(options.toolExecutor ? { toolExecutor: options.toolExecutor } : {})
   });
@@ -144,7 +164,7 @@ describe('mission fan-out', () => {
     const verified = await result(harness, root);
     expect(verified).toMatchObject({ outcome: 'VERIFIED', nextAction: 'NONE', verification: { state: 'PASSED', code: null } });
     expect(verified.verification?.recipes).toHaveLength(1);
-    // Children merge in creation order, each after its own branch commit.
+    // Children merge in creation order, each after its own branch commit; a PASSED verification keeps them.
     expect(git.calls.filter((call) => !call.startsWith('prepare:'))).toEqual([
       'commit:root', `commit:${nameOf(one)}`, `merge:${nameOf(one)}`, `commit:${nameOf(two)}`, `merge:${nameOf(two)}`
     ]);
@@ -314,12 +334,13 @@ describe('mission verification', () => {
     await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_verify', verifyInput(harness, root));
     await harness.manager.settledVerifications();
     expect(await result(harness, root)).toMatchObject({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS', verification: { state: 'CONFLICT', code: 'MERGE_CONFLICT' } });
-    expect(git.calls.at(-1)).toBe(`reset:${BASE}`);
+    // Every runner commit is undone and the working tree kept.
+    expect(git.calls.slice(-2)).toEqual([`reset-hard:${ROOT_COMMIT}`, `reset-mixed:${BASE}`]);
     expect(recipes.state.runs).toBe(0);
   });
 
   it('spawns a bounded remediation child on a failed Definition of Done, and verifies after it', async () => {
-    const { harness, recipes } = setup();
+    const { harness, recipes, git } = setup();
     const root = await harness.spawn(missionSpawn());
     await harness.waitForStatus(root, 'RUNNING');
     await succeed(harness, root);
@@ -333,7 +354,11 @@ describe('mission verification', () => {
     const remediation = harness.repository.findAgent(harness.ownerId, harness.workspace.id, remediationId);
     expect(remediation).toMatchObject({ parentAgentId: root, profileId: 'default' });
     expect(remediation?.budget.maxCostMicros).toBeLessThanOrEqual(1_000_000);
+    expect(failed.mission).toMatchObject({ members: 2 });
     await harness.waitForStatus(remediationId, 'RUNNING');
+    // The failed verification took its commits off the branch, so the remediation worktree starts from
+    // the reconciled commit the recipes ran on.
+    expect(git.bases.at(-1)).toBe(ROOT_COMMIT);
     // The remediation prompt carries the bounded evidence as data.
     const stdin: Buffer[] = [];
     harness.launcher.processFor(remediationId).stdin.on('data', (chunk: Buffer) => stdin.push(chunk));
@@ -367,6 +392,108 @@ describe('mission verification', () => {
         expect(current).toMatchObject({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });
       }
     }
+  });
+});
+
+describe('mission safety edges', () => {
+  it('runs a mission child under its parent preset when it names none, and refuses a wider one', async () => {
+    const presets = new Map<string, CapabilityPreset>();
+    const admit = vi.fn((request: { agentId: string; preset: CapabilityPreset }) => { presets.set(request.agentId, request.preset); });
+    const run = (preset: CapabilityPreset): AgentGovernedRun => ({
+      runId: `wfl_${'f'.repeat(32)}`, preset, state: 'RUNNING', phase: 'VERIFY', ships: false,
+      branch: null, commitSha: null, prNumber: null, prUrl: null, mergeCommitSha: null, errorCode: null
+    });
+    const { harness } = setup({
+      dependencies: {
+        admitPresetSpawn: admit,
+        governedRunFor: (_owner, _workspace, agentId) => { const preset = presets.get(agentId); return preset ? run(preset) : undefined; }
+      }
+    });
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding' }));
+    await harness.waitForStatus(root, 'RUNNING');
+    const inherited = await harness.spawn({ parentAgentId: root });
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: inherited, preset: 'safe-coding' }));
+    await expect(harness.spawn({ parentAgentId: root, preset: 'full-autonomy' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const narrower = await harness.spawn({ parentAgentId: root, preset: 'research' });
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: narrower, preset: 'research' }));
+    // A grandchild of the inheriting child inherits the same preset in turn.
+    await harness.waitForStatus(inherited, 'RUNNING');
+    const grandchild = await harness.spawn({ parentAgentId: inherited });
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: grandchild, preset: 'safe-coding' }));
+  });
+
+  it('blocks verification when a member that did not succeed changed a reconciled tree', async () => {
+    const { harness, git, recipes } = setup();
+    const root = await harness.spawn(missionSpawn());
+    await harness.waitForStatus(root, 'RUNNING');
+    const shared = await harness.spawn({ parentAgentId: root });
+    await harness.waitForStatus(shared, 'RUNNING');
+    await writeFrom(harness, shared, 'leftover');
+    harness.send(shared, new RecordScript().terminal('FAILED', 'gave up'));
+    await harness.waitForStatus(shared, 'FAILED');
+    await succeed(harness, root);
+    await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_verify', verifyInput(harness, root));
+    expect(await result(harness, root)).toMatchObject({
+      outcome: 'UNVERIFIED', nextAction: 'INSPECT_LOGS', verification: { state: 'BLOCKED', code: 'FAILED_MEMBER_CHANGES' }
+    });
+    expect(git.calls.some((call) => call.startsWith('commit:'))).toBe(false);
+    expect(recipes.state.runs).toBe(0);
+  });
+
+  it('still verifies when the failed member worked in its own worktree, which is never merged', async () => {
+    const { harness, git } = setup();
+    const root = await harness.spawn(missionSpawn());
+    await harness.waitForStatus(root, 'RUNNING');
+    const isolated = await harness.spawn({ parentAgentId: root, isolation: 'worktree' });
+    await harness.waitForStatus(isolated, 'RUNNING');
+    await writeFrom(harness, isolated, 'isolated');
+    harness.send(isolated, new RecordScript().terminal('FAILED', 'gave up'));
+    await harness.waitForStatus(isolated, 'FAILED');
+    await succeed(harness, root);
+    await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_verify', verifyInput(harness, root));
+    await harness.manager.settledVerifications();
+    expect(await result(harness, root)).toMatchObject({ outcome: 'VERIFIED', verification: { state: 'PASSED' } });
+    expect(git.calls.some((call) => call.startsWith('merge:'))).toBe(false);
+  });
+
+  it('offers no remediation once a priced mission has no cost left', async () => {
+    const { harness, recipes } = setup();
+    harness.gateway.defaultSettlement = { costMicros: 1_000_000 };
+    const root = await harness.spawn(missionSpawn({ mission: { budget: { ...POOL, maxCostMicros: 1_000_000 }, definitionOfDone: { recipes: ['test'] } } }));
+    await harness.waitForStatus(root, 'RUNNING');
+    await succeed(harness, root);
+    await vi.waitFor(async () => expect((await result(harness, root)).mission).toMatchObject({ reserved: { costMicros: 0 } }), { timeout: 5_000, interval: 5 });
+    recipes.state.outcome = 'failed';
+    await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_verify', verifyInput(harness, root, 'priced', true));
+    await harness.manager.settledVerifications();
+    const failed = await result(harness, root);
+    expect(failed).toMatchObject({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS', verification: { state: 'FAILED', remediationAgentId: null } });
+    expect(failed.mission).toMatchObject({ members: 1 });
+  });
+
+  it('sweeps the worktrees of a closed mission once its members settled', async () => {
+    let now = Date.now();
+    const { harness, git } = setup({ now: () => now });
+    const root = await harness.spawn(missionSpawn({ mission: { budget: { ...POOL, maxDurationSeconds: 60 }, definitionOfDone: { recipes: ['test'] } } }));
+    await harness.waitForStatus(root, 'RUNNING');
+    const child = await harness.spawn({ parentAgentId: root, isolation: 'worktree' });
+    await harness.waitForStatus(child, 'RUNNING');
+    await succeed(harness, child);
+    await succeed(harness, root);
+    await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_verify', verifyInput(harness, root));
+    await harness.manager.settledVerifications();
+    const name = git.calls.find((call) => call.startsWith('prepare:'))?.slice('prepare:'.length);
+    const reap = async () => await (harness.manager as unknown as { reap(): Promise<void> }).reap();
+    await reap();
+    expect(git.removals).toEqual([]);
+    now += 61_000;
+    await reap();
+    expect(git.removals).toEqual([[name]]);
+    await reap();
+    expect(git.removals).toHaveLength(1);
+    // With its merged worktree gone the mission cannot be reconciled again.
+    const again = await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_verify', verifyInput(harness, root, 'after-close'));
+    expect(again.data).toMatchObject({ verification: { state: 'BLOCKED', code: 'WORKTREE_UNAVAILABLE' } });
   });
 });
 

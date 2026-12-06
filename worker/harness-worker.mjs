@@ -281,6 +281,11 @@ function execEnvironment(env) {
 /** The fixed author of runner-made mission commits and merges. */
 const MISSION_GIT_AUTHOR = Object.freeze({ name: 'Cloud Harness Mission', email: 'mission@cloud-harness.invalid' });
 
+/** Paths of `git status --porcelain -z --no-renames` output: one `XY path` entry per NUL. */
+function statusPaths(output) {
+  return output.split('\0').filter((entry) => entry.length > 3).map((entry) => entry.slice(3));
+}
+
 const gitArgs = (args) => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', ...args];
 async function git(args, options = {}) {
   return await command('git', gitArgs(args), { ...options, env: { ...gitEnvironment, ...options.env } });
@@ -2219,11 +2224,16 @@ const handlers = {
       if (worktree !== null && !validName(worktree)) return fail('INVALID_INPUT', 'invalid mission worktree name');
       if (typeof input.message !== 'string' || input.message.length === 0 || input.message.length > 2_000) return fail('INVALID_INPUT', 'invalid commit message');
       const run = worktree === null ? main : (args, options) => inWorktree(worktree, args, options);
-      const status = await run(['status', '--porcelain', '-z', '--untracked-files=all'], { includeStderr: false });
-      if (status.exitCode !== 0) return fail('CONFLICT', 'git status failed');
+      const status = await run(['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], { includeStderr: false, maxBytes: 1_048_576 });
+      if (status.exitCode !== 0 || status.truncated) return fail('CONFLICT', 'git status failed');
       if (status.output.length === 0) {
         const sha = await head(run);
         return sha ? ok('Nothing to commit', { committed: false, sha }) : fail('CONFLICT', 'no commit');
+      }
+      // The runner checks every pending path before it asks for a commit; worktree metadata is refused
+      // here as well, so no mission commit can ever carry another worktree's files.
+      if (statusPaths(status.output).some((path) => path === '.worktrees' || path.startsWith('.worktrees/'))) {
+        return fail('CONFLICT', 'refusing to commit worktree metadata');
       }
       const added = await run(['add', '--all']);
       if (added.exitCode !== 0) return fail('CONFLICT', added.output || 'git add failed');
@@ -2251,8 +2261,61 @@ const handlers = {
     }
     if (action === 'reset') {
       if (!validSha(input.sha)) return fail('INVALID_INPUT', 'invalid commit');
-      const reset = await main(['reset', '--hard', '--quiet', input.sha], { cwd: root });
-      return reset.exitCode === 0 ? ok('Checkout reset', { sha: input.sha }) : fail('CONFLICT', 'reset failed');
+      // `mixed` moves the branch and index back but keeps every file in the working tree.
+      const mode = input.mode ?? 'hard';
+      if (mode !== 'hard' && mode !== 'mixed') return fail('INVALID_INPUT', 'invalid reset mode');
+      const reset = await main(['reset', `--${mode}`, '--quiet', input.sha], { cwd: root });
+      return reset.exitCode === 0 ? ok('Checkout reset', { sha: input.sha, mode }) : fail('CONFLICT', 'reset failed');
+    }
+    if (action === 'pending_paths') {
+      // What a commit and merge of this tree would bring in: its pending changes and, for a worktree,
+      // what its branch already holds beyond the checkout's head.
+      const worktree = input.worktree ?? null;
+      if (worktree !== null && !validName(worktree)) return fail('INVALID_INPUT', 'invalid mission worktree name');
+      const run = worktree === null ? main : (args, options) => inWorktree(worktree, args, options);
+      const status = await run(['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], { includeStderr: false, maxBytes: 1_048_576 });
+      if (status.exitCode !== 0) return fail('CONFLICT', 'git status failed');
+      const paths = statusPaths(status.output);
+      let truncated = status.truncated;
+      if (worktree !== null) {
+        const base = await head(main);
+        if (!base) return fail('CONFLICT', 'the checkout has no commit');
+        const diff = await main(['diff', '--name-only', '-z', '--no-renames', `${base}...refs/heads/${worktree}`], { includeStderr: false, maxBytes: 1_048_576 });
+        if (diff.exitCode !== 0) return fail('CONFLICT', 'git diff failed');
+        paths.push(...diff.output.split('\0').filter(Boolean));
+        truncated ||= diff.truncated;
+      }
+      const unique = [...new Set(paths)];
+      return ok('Pending paths', { paths: unique.slice(0, 5_000), truncated: truncated || unique.length > 5_000 });
+    }
+    if (action === 'remove_worktrees') {
+      // Removes finished mission worktrees whose work is already on the checkout's branch. A worktree
+      // with uncommitted files, or a branch the checkout does not contain, is kept for inspection.
+      const names = Array.isArray(input.names) ? input.names : null;
+      if (!names || names.length > 64 || !names.every(validName)) return fail('INVALID_INPUT', 'invalid mission worktree names');
+      const removed = [];
+      const kept = [];
+      for (const worktree of new Set(names)) {
+        const branchRef = `refs/heads/${worktree}`;
+        const branch = await main(['rev-parse', '--verify', '--quiet', `${branchRef}^{commit}`], { includeStderr: false });
+        if (branch.exitCode !== 0) {
+          if (!existsSync(resolve(common, 'worktrees', worktree))) continue;
+          kept.push(worktree);
+          continue;
+        }
+        const merged = await main(['merge-base', '--is-ancestor', branchRef, 'HEAD'], { includeStderr: false });
+        if (merged.exitCode !== 0) { kept.push(worktree); continue; }
+        if (existsSync(resolve(common, 'worktrees', worktree))) {
+          // Without --force Git refuses a worktree with modified or untracked files.
+          const removedTree = await main(['worktree', 'remove', `.worktrees/${worktree}`], { cwd: root });
+          if (removedTree.exitCode !== 0) { kept.push(worktree); continue; }
+        }
+        // `-d` refuses a branch that is not merged, so no commit is lost.
+        const deleted = await main(['branch', '--quiet', '-d', worktree], { cwd: root });
+        if (deleted.exitCode !== 0) { kept.push(worktree); continue; }
+        removed.push(worktree);
+      }
+      return ok('Mission worktrees removed', { removed, kept });
     }
     if (action === 'changed_paths') {
       if (!validSha(input.base)) return fail('INVALID_INPUT', 'invalid base commit');

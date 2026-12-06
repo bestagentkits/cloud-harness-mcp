@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { AgentDefinitionOfDoneSchema, AgentMissionSpawnSchema } from '@cloud-harness/contracts';
+import { AGENT_MISSION_LIMITS, AgentDefinitionOfDoneSchema, AgentMissionSpawnSchema } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AgentMissionStore, missionWorktreeName } from '../src/agent-missions.js';
 
@@ -143,13 +143,60 @@ describe('AgentMissionStore', () => {
     expect(missions.latestVerification(ROOT)).toMatchObject({ state: 'BLOCKED', code: 'RUNNER_RESTART' });
   });
 
-  it('counts each recorded remediation against the mission once', () => {
+  it('counts each remediation once, only on a failed verification, and never past the attempt limit', () => {
     const missions = store();
     openMission(missions);
-    const verificationId = `ver_${'d'.repeat(32)}`;
-    missions.beginVerification({ verificationId, rootAgentId: ROOT, ownerId: 'owner', workspaceId: 'ws', idempotencyKey: 'k', payloadHash: 'p', now: NOW });
-    missions.recordRemediation(verificationId, ROOT, child(9));
-    expect(missions.mission(ROOT)?.remediationAttempts).toBe(1);
-    expect(missions.verification(verificationId)?.remediationAgentId).toBe(child(9));
+    const evidence = { baseSha: null, headSha: null, reconciled: [], conflicts: [], recipes: [], pathFindings: [] };
+    const failedVerification = (char: string, state: 'FAILED' | 'PASSED' = 'FAILED') => {
+      const verificationId = `ver_${char.repeat(32)}`;
+      missions.beginVerification({ verificationId, rootAgentId: ROOT, ownerId: 'owner', workspaceId: 'ws', idempotencyKey: `k-${char}`, payloadHash: 'p', now: NOW });
+      missions.finishVerification({ verificationId, state, code: state === 'FAILED' ? 'RECIPE_FAILED' : null, evidence, now: NOW + 1 });
+      return verificationId;
+    };
+    const passed = failedVerification('a', 'PASSED');
+    expect(() => missions.recordRemediation(passed, ROOT, child(8))).toThrowError(expect.objectContaining({ code: 'CONFLICT' }));
+    const first = failedVerification('d');
+    missions.recordRemediation(first, ROOT, child(9));
+    expect(missions.verification(first)?.remediationAgentId).toBe(child(9));
+    expect(() => missions.recordRemediation(first, ROOT, child(10))).toThrowError(expect.objectContaining({ code: 'CONFLICT' }));
+    const second = failedVerification('e');
+    missions.recordRemediation(second, ROOT, child(11));
+    expect(missions.mission(ROOT)?.remediationAttempts).toBe(AGENT_MISSION_LIMITS.maxRemediationAttempts);
+    const third = failedVerification('f');
+    expect(() => missions.recordRemediation(third, ROOT, child(12))).toThrowError(expect.objectContaining({ code: 'LIMIT_EXCEEDED' }));
+    expect(missions.verification(third)?.remediationAgentId).toBeNull();
+  });
+
+  it('caps a mission at the number of members the verifier reconciles', () => {
+    const missions = store();
+    openMission(missions, { maxConcurrentChildren: 32, maxCostMicros: 10_000_000, maxInputTokens: 1_000_000, maxOutputTokens: 100_000 });
+    for (let index = 1; index < AGENT_MISSION_LIMITS.maxReconciledMembers; index += 1) {
+      join_(missions, child(index), 'shared');
+      missions.settleMember(child(index), { costMicros: 0, inputTokens: 0, outputTokens: 0 }, NOW + 2);
+    }
+    expect(missions.summary(ROOT)?.members).toBe(AGENT_MISSION_LIMITS.maxReconciledMembers);
+    expect(() => join_(missions, child(99), 'shared')).toThrowError(expect.objectContaining({ code: 'LIMIT_EXCEEDED', message: expect.stringMatching(/at most/u) }));
+  });
+
+  it('records the start commit of a worktree member reserved with one', () => {
+    const missions = store();
+    openMission(missions);
+    missions.reserveMember({ rootAgentId: ROOT, agentId: child(1), ownerId: 'owner', workspaceId: 'ws', isRoot: false, isolation: 'worktree', reservation: caps, now: NOW + 1, worktreeBase: 'f'.repeat(40) });
+    expect(missions.member(child(1))?.worktree).toMatchObject({ state: 'PENDING', baseSha: 'f'.repeat(40) });
+  });
+
+  it('offers a closed mission for its worktree sweep once every member settled, and only once', () => {
+    const missions = store();
+    openMission(missions);
+    join_(missions, child(1));
+    expect(missions.missionsToSweep()).toEqual([]);
+    missions.closeMission(ROOT, 'CLOSED', NOW + 2);
+    // A member still holding its reservation may still be using its worktree.
+    expect(missions.missionsToSweep()).toEqual([]);
+    for (const agentId of [ROOT, child(1)]) missions.settleMember(agentId, { costMicros: 0, inputTokens: 0, outputTokens: 0 }, NOW + 3);
+    expect(missions.missionsToSweep().map((mission) => mission.rootAgentId)).toEqual([ROOT]);
+    missions.markWorktreesSwept(ROOT, 1, NOW + 4);
+    expect(missions.missionsToSweep()).toEqual([]);
+    expect(missions.mission(ROOT)?.worktreesRemoved).toBe(1);
   });
 });

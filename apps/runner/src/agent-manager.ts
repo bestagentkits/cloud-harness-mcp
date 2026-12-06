@@ -638,7 +638,7 @@ export class AgentManager {
     ownerId: string,
     workspace: WorkspaceRecord,
     input: Record<string, unknown>,
-    options: { remediationOf?: string } = {}
+    options: { remediationOf?: string; worktreeBase?: string } = {}
   ): Promise<RunnerResponse> {
     if (!this.accepting || this.epoch !== this.repository.currentEpoch(this.store.instanceId())) {
       throw new HarnessError('UNAVAILABLE', 'agent mutation admission is closed', 503, true);
@@ -678,17 +678,14 @@ export class AgentManager {
     }
     // A preset spawn is admitted against the owner's policy in the reservation transaction below, and its
     // brokered tools are then decided action by action; without a preset nothing changes.
-    const preset = input.preset as CapabilityPreset | undefined;
+    const requestedPreset = input.preset as CapabilityPreset | undefined;
     const admitPreset = this.dependencies.admitPresetSpawn;
-    if (preset !== undefined && !admitPreset) {
+    if (requestedPreset !== undefined && !admitPreset) {
       throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
     }
     const ship = input.ship as CodingShipAction | undefined;
-    if (ship !== undefined && (preset === undefined || !presetWithin('ship-pr', preset))) {
+    if (ship !== undefined && (requestedPreset === undefined || !presetWithin('ship-pr', requestedPreset))) {
       throw new HarnessError('FORBIDDEN', 'ship needs preset ship-pr or full-autonomy', 403, false);
-    }
-    if (preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
-      throw new HarnessError('FORBIDDEN', 'exec_run, git_status and git_diff are available only to a coding workflow agent', 403, false);
     }
     const budget: AgentBudget = {
       ttlSeconds: input.ttlSeconds as number,
@@ -702,7 +699,15 @@ export class AgentManager {
       || budget.maxCostMicros > profile.maxCostMicros) {
       throw new HarnessError('INVALID_INPUT', 'requested budget exceeds the selected profile');
     }
-    const missionPlan = this.planMissionSpawn(ownerId, workspace.id, input, tools, budget, preset, ship, continueFrom);
+    const missionPlan = this.planMissionSpawn(ownerId, workspace.id, input, tools, budget, requestedPreset, ship, continueFrom);
+    // A mission child that names no preset runs under its parent's, so it is never governed less.
+    const preset = missionPlan?.kind === 'member' ? missionPlan.preset : requestedPreset;
+    if (preset !== undefined && !admitPreset) {
+      throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
+    }
+    if (preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
+      throw new HarnessError('FORBIDDEN', 'exec_run, git_status and git_diff are available only to a coding workflow agent', 403, false);
+    }
     const prompt = input.prompt as string;
     if (Buffer.byteLength(prompt, 'utf8') > this.config.limits.maxPromptBytes) {
       throw new HarnessError('LIMIT_EXCEEDED', 'agent prompt exceeds the configured byte limit', 413, false);
@@ -772,8 +777,11 @@ export class AgentManager {
         } else if (missionPlan?.kind === 'member') {
           this.missions.reserveMember({
             rootAgentId: missionPlan.rootAgentId, agentId, ownerId, workspaceId: workspace.id, isRoot: false,
-            isolation: missionPlan.isolation, reservation, now
+            isolation: missionPlan.isolation, reservation, now,
+            ...(options.worktreeBase !== undefined ? { worktreeBase: options.worktreeBase } : {})
           });
+          // The attempt is counted in the same transaction as the child, so a restart cannot lose it.
+          if (options.remediationOf !== undefined) this.missions.recordRemediation(options.remediationOf, missionPlan.rootAgentId, agentId);
         }
         if (preset !== undefined && admitPreset) {
           admitPreset({ ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset, ...(ship ? { ship } : {}) });
@@ -846,7 +854,9 @@ export class AgentManager {
     preset: CapabilityPreset | undefined,
     ship: CodingShipAction | undefined,
     continueFrom: string | undefined
-  ): { kind: 'root'; mission: AgentMissionSpawn } | { kind: 'member'; rootAgentId: string; isolation: AgentIsolation; deadlineAt: number } | undefined {
+  ): { kind: 'root'; mission: AgentMissionSpawn }
+    | { kind: 'member'; rootAgentId: string; isolation: AgentIsolation; deadlineAt: number; preset: CapabilityPreset | undefined }
+    | undefined {
     const mission = input.mission as AgentMissionSpawn | undefined;
     const isolation = input.isolation as AgentIsolation | undefined;
     const parentAgentId = input.parentAgentId as string | undefined;
@@ -901,7 +911,11 @@ export class AgentManager {
     if (isolation === 'worktree' && !this.dependencies.missionGit) {
       throw new HarnessError('NOT_SUPPORTED', 'mission worktrees are not available on this instance', 400, false);
     }
-    return { kind: 'member', rootAgentId: root.rootAgentId, isolation: isolation ?? 'shared', deadlineAt: root.deadlineAt };
+    return {
+      kind: 'member', rootAgentId: root.rootAgentId, isolation: isolation ?? 'shared', deadlineAt: root.deadlineAt,
+      // Without its own preset the child inherits its parent's, so its edits still pass the policy gate.
+      preset: preset ?? parentPreset
+    };
   }
 
   /**
@@ -1343,6 +1357,10 @@ export class AgentManager {
         return { outcome: 'FAILED', nextAction: mission && this.canRemediate(mission) ? 'REMEDIATE' : 'INSPECT_LOGS' };
       }
       if (verification.state === 'CONFLICT') return { outcome: 'FAILED', nextAction: 'INSPECT_LOGS' };
+      // Verifying again cannot clear these; the owner has to look at the mission's agents.
+      if (verification.state === 'BLOCKED' && (verification.code === 'FAILED_MEMBER_CHANGES' || verification.code === 'TOO_MANY_MEMBERS')) {
+        return { outcome: 'UNVERIFIED', nextAction: 'INSPECT_LOGS' };
+      }
     }
     return { outcome: 'UNVERIFIED', nextAction: mission?.definitionOfDone ? 'VERIFY' : 'NONE' };
   }
@@ -1363,13 +1381,53 @@ export class AgentManager {
     return { active, unknownEffects, members };
   }
 
-  /** Whether a failed mission may get another remediation child: attempts, deadline, and pool left. */
+  /**
+   * Whether a failed mission may get another remediation child: attempts, deadline, and pool left. A
+   * priced profile also needs cost left in both the pool and the root's cap, since the child gets the
+   * smaller of the two and could spend nothing with zero.
+   */
   private canRemediate(mission: NonNullable<ReturnType<AgentMissionStore['mission']>>): boolean {
     const summary = this.missions.summary(mission.rootAgentId);
-    return mission.state === 'OPEN'
-      && mission.remediationAttempts < AGENT_MISSION_LIMITS.maxRemediationAttempts
-      && mission.deadlineAt - this.now() >= Math.max(30, this.config.limits.minTtlSeconds) * 1_000
-      && summary !== undefined && summary.remaining.inputTokens >= 1 && summary.remaining.outputTokens >= 1;
+    if (mission.state !== 'OPEN'
+      || mission.remediationAttempts >= AGENT_MISSION_LIMITS.maxRemediationAttempts
+      || mission.deadlineAt - this.now() < Math.max(30, this.config.limits.minTtlSeconds) * 1_000
+      || summary === undefined || summary.remaining.inputTokens < 1 || summary.remaining.outputTokens < 1) return false;
+    const root = this.repository.findAgent(mission.ownerId, mission.workspaceId, mission.rootAgentId);
+    if (!root) return false;
+    if (Math.min(root.budget.maxCostMicros, summary.remaining.costMicros) >= 1) return true;
+    try {
+      const profile = this.profile(root.profileId, mission.ownerId);
+      return profile.inputMicrosPerMillionTokens === 0 && profile.outputMicrosPerMillionTokens === 0;
+    } catch {
+      // A profile that is no longer enabled cannot run a remediation child either.
+      return false;
+    }
+  }
+
+  /**
+   * Members that did not succeed but applied a mutation to a tree the verifier would reconcile: the
+   * checkout, or the worktree of a member that succeeded. The ledger cannot tell which files such a
+   * mutation (an exec_run included) changed, so any one of them blocks verification.
+   */
+  private failedMembersWithChanges(root: AgentRecord, members: readonly AgentRecord[]): string[] {
+    const byId = new Map(members.map((record) => [record.id, record]));
+    const reconciledTree = (record: AgentRecord): boolean => {
+      let current: AgentRecord | undefined = record;
+      for (let depth = 0; current && depth < MAX_WORKTREE_ANCESTRY; depth += 1) {
+        const member = this.missions.member(current.id);
+        if (!member) return true;
+        if (member.isRoot) return true;
+        // The first worktree up the lineage holds the work; it is merged only when its owner succeeded.
+        if (member.worktree) return current.id === record.id ? false : current.status === 'SUCCEEDED';
+        current = current.parentAgentId ? byId.get(current.parentAgentId) ?? this.repository.findAgent(root.ownerId, root.workspaceId, current.parentAgentId) : undefined;
+      }
+      return true;
+    };
+    return members.filter((record) => {
+      if (record.id === root.id || record.status === 'SUCCEEDED') return false;
+      const { mutations } = this.repository.effectCounts(record.ownerId, record.workspaceId, record.id, record.generation);
+      return mutations.APPLIED > 0 && reconciledTree(record);
+    }).map((record) => record.id);
   }
 
   /**
@@ -1423,7 +1481,11 @@ export class AgentManager {
     if (lineage.active > 0) return 'MEMBERS_ACTIVE';
     if (lineage.unknownEffects) return 'UNKNOWN_EFFECTS';
     if (!mission.definitionOfDone) return 'NO_DEFINITION_OF_DONE';
-    if (!this.dependencies.missionGit || !this.dependencies.missionRecipes || root.workspaceGeneration !== workspace.generation) {
+    if (lineage.members.length - 1 > AGENT_MISSION_LIMITS.maxReconciledMembers - 1) return 'TOO_MANY_MEMBERS';
+    if (this.failedMembersWithChanges(root, lineage.members).length > 0) return 'FAILED_MEMBER_CHANGES';
+    // The close sweep removed merged worktrees, so the mission can no longer be reconciled.
+    if (!this.dependencies.missionGit || !this.dependencies.missionRecipes || root.workspaceGeneration !== workspace.generation
+      || mission.worktreesRemoved > 0) {
       return 'WORKTREE_UNAVAILABLE';
     }
     return null;
@@ -1459,8 +1521,8 @@ export class AgentManager {
     const current = this.missions.mission(root.id);
     if (!current || !this.canRemediate(current)) return;
     try {
-      const agentId = await this.spawnRemediation(ownerId, workspace, root, verificationId, remediationPrompt(outcome.evidence, outcome.code));
-      if (agentId) this.missions.recordRemediation(verificationId, root.id, agentId);
+      // The spawn's own transaction counts the attempt and records the child on this verification.
+      await this.spawnRemediation(ownerId, workspace, root, verificationId, remediationPrompt(outcome.evidence, outcome.code), outcome.evidence.headSha);
     } catch {
       // A remediation that cannot be admitted leaves the FAILED verification as the answer.
     }
@@ -1471,7 +1533,16 @@ export class AgentManager {
    * and proxy operations and a budget no larger than the root's or what remains in the pool. Its prompt
    * is fixed text plus bounded, redacted runner evidence.
    */
-  private async spawnRemediation(ownerId: string, workspace: WorkspaceRecord, root: AgentRecord, verificationId: string, prompt: string): Promise<string | undefined> {
+  private async spawnRemediation(
+    ownerId: string,
+    workspace: WorkspaceRecord,
+    root: AgentRecord,
+    verificationId: string,
+    prompt: string,
+    // The reconciled commit that failed: a failed verification takes it off the branch again, so the
+    // remediation worktree starts from it to see the state the recipes saw.
+    worktreeBase: string | null
+  ): Promise<string | undefined> {
     const summary = this.missions.summary(root.id);
     const mission = this.missions.mission(root.id);
     if (!summary || !mission) return undefined;
@@ -1493,7 +1564,7 @@ export class AgentManager {
       // The root's preset, so brokered tools stay governed exactly as they were for the root.
       ...(preset ? { preset } : {})
     }) as Record<string, unknown>;
-    const response = await this.spawn(ownerId, workspace, input, { remediationOf: verificationId });
+    const response = await this.spawn(ownerId, workspace, input, { remediationOf: verificationId, ...(worktreeBase ? { worktreeBase } : {}) });
     const data = response.data as { agentId?: unknown } | undefined;
     return typeof data?.agentId === 'string' ? data.agentId : undefined;
   }
@@ -2072,7 +2143,9 @@ export class AgentManager {
       if (!git) throw new Error('mission worktrees are not available on this instance');
       const prepared = await git.prepareWorktree(
         { ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration },
-        worktree.name
+        worktree.name,
+        // A member reserved with a start commit (a remediation child) branches from it; others from the head.
+        worktree.state === 'PENDING' ? worktree.baseSha ?? undefined : undefined
       );
       this.missions.setWorktree(record.id, 'READY', prepared.baseSha);
     } catch (error) {
@@ -2458,9 +2531,36 @@ export class AgentManager {
         // A member whose agent row is gone is charged its whole reservation.
         else this.missions.settleMember(pending.agentId, { costMicros: Number.MAX_SAFE_INTEGER, inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: Number.MAX_SAFE_INTEGER }, now);
       }
+      for (const mission of this.missions.missionsToSweep()) await this.sweepMissionWorktrees(mission, now);
     } catch {
       // A busy store only delays the mission sweep to the next tick.
     }
+  }
+
+  /**
+   * Removes a closed mission's worktrees once all its members have settled, scoped to that mission's
+   * own worktree names. The worker removes only a clean worktree whose branch the checkout already
+   * contains; any other (a failed member's work, an unverified one) stays until the workspace closes.
+   * One attempt per mission: whatever it cannot remove is kept, never forced.
+   */
+  private async sweepMissionWorktrees(mission: NonNullable<ReturnType<AgentMissionStore['mission']>>, now: number): Promise<void> {
+    const names = this.missions.members(mission.rootAgentId)
+      .flatMap((member) => member.worktree && member.worktree.state !== 'FAILED' ? [member.worktree.name] : []);
+    const git = this.dependencies.missionGit;
+    const root = this.repository.findAgent(mission.ownerId, mission.workspaceId, mission.rootAgentId);
+    let removed = 0;
+    if (names.length > 0 && git && root) {
+      try {
+        const result = await git.removeWorktrees(
+          { ownerId: mission.ownerId, workspaceId: mission.workspaceId, workspaceGeneration: root.workspaceGeneration },
+          names
+        );
+        removed = result.removed.length;
+      } catch {
+        // A closed workspace or a failed Git step keeps the worktrees; the workspace close removes them.
+      }
+    }
+    this.missions.markWorktreesSwept(mission.rootAgentId, removed, now);
   }
 
   /**

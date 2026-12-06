@@ -102,10 +102,12 @@ const VERIFICATION_CODE_LABELS: Record<string, string> = {
   RECIPE_NOT_APPROVED: 'A Definition of Done recipe is not owner-approved',
   RECIPE_FAILED: 'A Definition of Done recipe failed',
   PATH_CHECK_FAILED: 'The change touches a refused path',
-  MERGE_CONFLICT: 'A worktree branch conflicted; the checkout was reset',
+  MERGE_CONFLICT: 'A worktree branch conflicted; the runner commits were undone',
   WORKTREE_UNAVAILABLE: 'A worktree could not be prepared',
   GIT_FAILED: 'A Git step failed',
-  RUNNER_RESTART: 'The runner restarted during verification'
+  RUNNER_RESTART: 'The runner restarted during verification',
+  FAILED_MEMBER_CHANGES: 'A mission agent that did not succeed left changes in a reconciled tree',
+  TOO_MANY_MEMBERS: 'The mission has more agents than the verifier reconciles'
 };
 
 export function verificationCodeLabel(code: unknown): string | undefined {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  AGENT_MISSION_LIMITS,
   AgentDefinitionOfDoneSchema,
   AgentIdSchema,
   AgentVerificationSchema,
@@ -41,7 +42,9 @@ export function initializeAgentMissionSchema(database: DatabaseSync): void {
       definition_of_done_json TEXT,
       remediation_attempts INTEGER NOT NULL DEFAULT 0 CHECK(remediation_attempts >= 0),
       created_at INTEGER NOT NULL,
-      closed_at INTEGER
+      closed_at INTEGER,
+      worktrees_swept_at INTEGER,
+      worktrees_removed INTEGER NOT NULL DEFAULT 0 CHECK(worktrees_removed >= 0)
     );
     CREATE INDEX IF NOT EXISTS agent_missions_open_deadline ON agent_missions(state, deadline_at);
     CREATE TABLE IF NOT EXISTS agent_mission_members (
@@ -92,6 +95,7 @@ type MissionRow = {
   max_cost_micros: number; max_input_tokens: number; max_output_tokens: number; max_duration_seconds: number;
   max_concurrent_children: number; deadline_at: number; definition_of_done_json: string | null;
   remediation_attempts: number; created_at: number; closed_at: number | null;
+  worktrees_swept_at: number | null; worktrees_removed: number;
 };
 type MemberRow = {
   agent_id: string; root_agent_id: string; owner_id: string; workspace_id: string; is_root: number; state: 'RESERVED' | 'SETTLED';
@@ -115,6 +119,8 @@ export type AgentMission = {
   deadlineAt: number;
   definitionOfDone: AgentDefinitionOfDone | null;
   remediationAttempts: number;
+  /** How many member worktrees the close sweep removed; a mission with any removed cannot be verified again. */
+  worktreesRemoved: number;
 };
 
 export type AgentMissionMember = {
@@ -177,6 +183,8 @@ export class AgentMissionStore {
   reserveMember(input: {
     rootAgentId: string; agentId: string; ownerId: string; workspaceId: string; isRoot: boolean;
     isolation: AgentIsolation; reservation: AgentMissionReservation; now: number;
+    /** The commit a worktree member's branch starts from; the checkout head when omitted. */
+    worktreeBase?: string;
   }): void {
     const mission = this.missionRow(input.rootAgentId);
     if (!mission || mission.owner_id !== input.ownerId || mission.workspace_id !== input.workspaceId) {
@@ -185,6 +193,10 @@ export class AgentMissionStore {
     if (mission.state !== 'OPEN') throw new HarnessError('CONFLICT', 'the mission is closed; no further agent may join it', 409, false);
     if (mission.deadline_at <= input.now) throw new HarnessError('LIMIT_EXCEEDED', 'the mission deadline has passed', 429, false);
     const totals = this.totals(input.rootAgentId);
+    // The verifier reconciles at most this many members, so no mission may grow past it.
+    if (totals.members >= AGENT_MISSION_LIMITS.maxReconciledMembers) {
+      throw new HarnessError('LIMIT_EXCEEDED', `a mission holds at most ${AGENT_MISSION_LIMITS.maxReconciledMembers} agents`, 429, false);
+    }
     if (!input.isRoot && totals.activeChildren >= mission.max_concurrent_children) {
       throw new HarnessError('LIMIT_EXCEEDED', 'the mission concurrent child limit is reached', 429, true);
     }
@@ -200,13 +212,14 @@ export class AgentMissionStore {
     }
     this.database.prepare(`INSERT INTO agent_mission_members
       (agent_id, root_agent_id, owner_id, workspace_id, is_root, state, reserved_cost_micros, reserved_input_tokens,
-       reserved_output_tokens, isolation, worktree_name, worktree_state, created_at)
-      VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?, ?, ?)`)
+       reserved_output_tokens, isolation, worktree_name, worktree_state, worktree_base, created_at)
+      VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         input.agentId, input.rootAgentId, input.ownerId, input.workspaceId, input.isRoot ? 1 : 0,
         input.reservation.costMicros, input.reservation.inputTokens, input.reservation.outputTokens, input.isolation,
         input.isolation === 'worktree' ? missionWorktreeName(input.rootAgentId, input.agentId) : null,
-        input.isolation === 'worktree' ? 'PENDING' : null, input.now
+        input.isolation === 'worktree' ? 'PENDING' : null,
+        input.isolation === 'worktree' ? input.worktreeBase ?? null : null, input.now
       );
     // A verification that started before this member joined no longer covers the mission.
     if (!input.isRoot) {
@@ -257,7 +270,8 @@ export class AgentMissionStore {
       budget: budgetOf(row),
       deadlineAt: row.deadline_at,
       definitionOfDone: row.definition_of_done_json === null ? null : AgentDefinitionOfDoneSchema.parse(JSON.parse(row.definition_of_done_json)),
-      remediationAttempts: row.remediation_attempts
+      remediationAttempts: row.remediation_attempts,
+      worktreesRemoved: row.worktrees_removed
     };
   }
 
@@ -343,11 +357,36 @@ export class AgentMissionStore {
     return this.verification(input.verificationId) as AgentVerification;
   }
 
-  /** Records the remediation child a failed verification spawned, counting it against the mission's attempts. */
+  /**
+   * Counts a remediation child against the mission's attempts and records it on the failed verification.
+   * Must run inside the child's spawn transaction, so the attempt and the child commit together; throws
+   * to refuse the spawn once the attempts are used up or the verification already has a remediation.
+   */
   recordRemediation(verificationId: string, rootAgentId: string, agentId: string): void {
-    this.database.prepare('UPDATE agent_verifications SET remediation_agent_id=? WHERE verification_id=? AND remediation_agent_id IS NULL')
-      .run(agentId, verificationId);
-    this.database.prepare('UPDATE agent_missions SET remediation_attempts=remediation_attempts+1 WHERE root_agent_id=?').run(rootAgentId);
+    const mission = this.missionRow(rootAgentId);
+    if (!mission || mission.remediation_attempts >= AGENT_MISSION_LIMITS.maxRemediationAttempts) {
+      throw new HarnessError('LIMIT_EXCEEDED', 'the mission has used its remediation attempts', 429, false);
+    }
+    const recorded = this.database.prepare(`UPDATE agent_verifications SET remediation_agent_id=?
+      WHERE verification_id=? AND root_agent_id=? AND state='FAILED' AND remediation_agent_id IS NULL`).run(agentId, verificationId, rootAgentId);
+    if (Number(recorded.changes) !== 1) throw new HarnessError('CONFLICT', 'the verification is not failed or already has a remediation agent', 409, false);
+    this.database.prepare(`UPDATE agent_missions SET remediation_attempts=remediation_attempts+1
+      WHERE root_agent_id=? AND remediation_attempts<?`).run(rootAgentId, AGENT_MISSION_LIMITS.maxRemediationAttempts);
+  }
+
+  /** Closed missions whose members have all settled and whose worktrees were not yet swept. */
+  missionsToSweep(limit = 20): AgentMission[] {
+    return (this.database.prepare(`SELECT root_agent_id FROM agent_missions m WHERE m.state<>'OPEN' AND m.worktrees_swept_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM agent_mission_members r WHERE r.root_agent_id=m.root_agent_id AND r.state='RESERVED')
+      ORDER BY m.closed_at, m.root_agent_id LIMIT ?`).all(limit) as { root_agent_id: string }[])
+      .map((row) => this.mission(row.root_agent_id))
+      .filter((mission): mission is AgentMission => mission !== undefined);
+  }
+
+  /** Records that a closed mission's worktrees were swept, once; `removed` counts the ones taken away. */
+  markWorktreesSwept(rootAgentId: string, removed: number, now: number): void {
+    this.database.prepare(`UPDATE agent_missions SET worktrees_swept_at=?, worktrees_removed=?
+      WHERE root_agent_id=? AND worktrees_swept_at IS NULL`).run(now, Math.max(0, removed), rootAgentId);
   }
 
   verification(verificationId: string): AgentVerification | undefined {

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -91,6 +91,68 @@ describe.skipIf(isWindows)('mission git worker steps', () => {
     expect(committed.ok).toBe(true);
     expect(git(root, 'log', '-1', '--format=%s', ONE).trim()).toBe('one');
     expect(() => git(decoy, 'rev-parse', 'HEAD')).toThrow();
+  });
+
+  it('lists pending paths of the checkout and of a worktree, including its branch commits', async () => {
+    const root = checkout();
+    await missionGit({ action: 'prepare', name: ONE });
+    writeFileSync(join(root, 'a.txt'), 'root edit\n');
+    writeFileSync(join(root, '.env'), 'TOKEN=synthetic\n');
+    const rootPending = await missionGit({ action: 'pending_paths', worktree: null });
+    expect((rootPending.data?.paths as string[]).sort()).toEqual(['.env', 'a.txt']);
+    writeFileSync(join(root, '.worktrees', ONE, 'committed.txt'), 'x\n');
+    git(join(root, '.worktrees', ONE), 'add', 'committed.txt');
+    git(join(root, '.worktrees', ONE), 'commit', '--quiet', '-m', 'agent commit');
+    writeFileSync(join(root, '.worktrees', ONE, 'id_rsa'), 'synthetic\n');
+    const treePending = await missionGit({ action: 'pending_paths', worktree: ONE });
+    expect((treePending.data?.paths as string[]).sort()).toEqual(['committed.txt', 'id_rsa']);
+    expect(treePending.data?.truncated).toBe(false);
+  });
+
+  it('resets mixed, keeping every file of the working tree', async () => {
+    const root = checkout();
+    const base = git(root, 'rev-parse', 'HEAD').trim();
+    writeFileSync(join(root, 'a.txt'), 'kept\n');
+    writeFileSync(join(root, 'new.txt'), 'new\n');
+    const committed = await missionGit({ action: 'commit', worktree: null, message: 'root' });
+    expect(committed.data).toMatchObject({ committed: true });
+    const reset = await missionGit({ action: 'reset', sha: base, mode: 'mixed' });
+    expect(reset.ok).toBe(true);
+    expect(git(root, 'rev-parse', 'HEAD').trim()).toBe(base);
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('kept\n');
+    expect(readFileSync(join(root, 'new.txt'), 'utf8')).toBe('new\n');
+    expect((await missionGit({ action: 'reset', sha: base, mode: 'soft' })).error?.code).toBe('INVALID_INPUT');
+  });
+
+  it('refuses to commit worktree metadata even when it was force-added', async () => {
+    const root = checkout();
+    mkdirSync(join(root, '.worktrees'), { recursive: true });
+    writeFileSync(join(root, '.worktrees', 'stray.txt'), 'x\n');
+    git(root, 'add', '-f', '.worktrees/stray.txt');
+    const before = git(root, 'rev-parse', 'HEAD').trim();
+    const committed = await missionGit({ action: 'commit', worktree: null, message: 'root' });
+    expect(committed.ok).toBe(false);
+    expect(git(root, 'rev-parse', 'HEAD').trim()).toBe(before);
+  });
+
+  it('removes only clean worktrees whose branch the checkout contains', async () => {
+    const root = checkout();
+    const THREE = 'mission-aaaaaaaa-33333333';
+    for (const name of [ONE, TWO, THREE]) await missionGit({ action: 'prepare', name });
+    writeFileSync(join(root, '.worktrees', ONE, 'a.txt'), 'merged\n');
+    await missionGit({ action: 'commit', worktree: ONE, message: 'one' });
+    await missionGit({ action: 'merge', branch: ONE, message: 'merge one' });
+    // TWO has a commit the checkout lacks; THREE has uncommitted work.
+    writeFileSync(join(root, '.worktrees', TWO, 'b.txt'), 'unmerged\n');
+    await missionGit({ action: 'commit', worktree: TWO, message: 'two' });
+    writeFileSync(join(root, '.worktrees', THREE, 'c.txt'), 'dirty\n');
+    const result = await missionGit({ action: 'remove_worktrees', names: [ONE, TWO, THREE] });
+    expect(result.data).toEqual({ removed: [ONE], kept: [TWO, THREE] });
+    expect(existsSync(join(root, '.worktrees', ONE))).toBe(false);
+    expect(() => git(root, 'rev-parse', '--verify', `refs/heads/${ONE}`)).toThrow();
+    expect(existsSync(join(root, '.worktrees', TWO, 'b.txt'))).toBe(true);
+    expect(readFileSync(join(root, '.worktrees', THREE, 'c.txt'), 'utf8')).toBe('dirty\n');
+    expect((await missionGit({ action: 'remove_worktrees', names: ['main'] })).error?.code).toBe('INVALID_INPUT');
   });
 
   it('refuses names, branches, and commits outside the mission grammar', async () => {

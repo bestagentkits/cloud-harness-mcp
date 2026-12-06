@@ -625,10 +625,15 @@ The bootstrap never falls back to running agent tools with network access. Agent
 - `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE` or `UNKNOWN_EFFECTS`: the root did not succeed, an agent of the mission is still running, or a change has an unknown outcome.
 - `NO_DEFINITION_OF_DONE`: the mission has no recipes.
 - `RECIPE_NOT_APPROVED`: a recipe is not owner-pinned, or it changed since the owner pinned it.
-- `WORKTREE_UNAVAILABLE`: the workspace is not a single repository, or it moved to a new generation.
+- `WORKTREE_UNAVAILABLE`: the workspace is not a single repository, it moved to a new generation, or the runner already removed the mission's merged worktrees after the mission closed.
+- `FAILED_MEMBER_CHANGES`: an agent of the mission that did not succeed made changes (any mutation, `exec_run` included) in the checkout, or in the worktree of a child that succeeded. The runner cannot separate them from the work of the agents that succeeded.
+- `TOO_MANY_MEMBERS`: the mission has more agents than the verifier reconciles.
+- `GIT_FAILED`: a Git step failed, or there were too many changed paths to check.
 - `RUNNER_RESTART`: the runner restarted while the verification ran.
 
-`FAILED` means a recipe exited non-zero (`RECIPE_FAILED`) or a changed path was refused (`PATH_CHECK_FAILED`: credential-like files and worktree metadata always fail; CI configuration fails unless `allowCiChanges` is set). `CONFLICT` means a child's worktree branch did not merge cleanly. The checkout was reset to its pre-reconcile head, and nothing was overwritten.
+`FAILED` means a recipe exited non-zero (`RECIPE_FAILED`) or a changed path was refused (`PATH_CHECK_FAILED`: credential-like files and worktree metadata always fail; CI configuration fails unless `allowCiChanges` is set). A path refused before reconciling means nothing was committed. `CONFLICT` means a child's worktree branch did not merge cleanly, and nothing was overwritten.
+
+Verification commits on the checkout's current branch, and only `PASSED` keeps those commits. After any other result the branch is back at the commit it held when verification started (`baseSha`), and the working tree still holds every change, uncommitted.
 
 A mission spawn fails for one of these reasons:
 - `LIMIT_EXCEEDED`: the shared pool, the concurrent-child limit (retryable) or the deadline cannot cover the agent.
@@ -642,5 +647,6 @@ An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated
 2. For `FAILED` with `nextAction` `REMEDIATE`, call `agent_verify` again with a new `idempotencyKey` and `remediate: true`, or spawn a fixing child yourself. Then verify again once it finishes; a member that joins after a verification makes that verification stale.
 3. For `RECIPE_NOT_APPROVED`, ask the owner to pin the recipe under **Agent policies** before you verify again.
 4. For `CONFLICT`, give the overlapping files to one child, or resolve them in the root checkout, then verify again.
-5. For a refused spawn, lower the child's caps, wait for running children to settle, or start a mission with a larger pool.
-6. For `STUCK_LOOP`, read the agent's logs for the repeated error and change the instructions or the environment before you spawn again.
+5. For `FAILED_MEMBER_CHANGES`, review the checkout's changes yourself. Verifying again cannot clear it, so start a new mission for the work, and give children that may fail `isolation: "worktree"`.
+6. For a refused spawn, lower the child's caps, wait for running children to settle, or start a mission with a larger pool.
+7. For `STUCK_LOOP`, read the agent's logs for the repeated error and change the instructions or the environment before you spawn again.

@@ -2583,11 +2583,15 @@ It does not change what an agent may touch:
   runner-side verifier. It runs owner-pinned Project Verified Recipes through
   the same digest approval as `task_recipe`, plus changed-path checks.
   Credential-like files and worktree metadata always fail, and CI
-  configuration fails unless the Definition of Done allows it. Agent text,
+  configuration fails unless the Definition of Done allows it. The verifier
+  checks every path it would commit before it commits anything, so a refused
+  file never enters a runner commit. Agent text,
   tool results and logs never feed it, and `agent_verify` is not a proxy
   operation, so an agent cannot verify itself.
 - **Children only narrow.** A mission child cannot exceed its parent's proxy
-  operations, budget or capability preset. Every member reserves its full
+  operations, budget or capability preset, and one that names no preset runs
+  under its parent's, so its edits still pass the policy gate. Every member
+  reserves its full
   caps from one pool in the spawn transaction, so a fan-out cannot overdraw
   the pool, whatever its concurrency.
 - **A worktree is not a sandbox.** Mission children with
@@ -2595,9 +2599,22 @@ It does not change what an agent may touch:
   the workspace executor and its authority. Worktrees prevent overlapping
   edits and allow deterministic merges; they do not contain a hostile agent.
   The threat model stays single-owner.
-- **Reconciliation never overwrites.** A merge conflict resets the checkout
-  to its pre-reconcile head and is reported. A member that did not succeed is
-  never merged.
+- **Reconciliation never overwrites, and only a pass keeps commits.**
+  Verification commits on the checkout's current branch. A merge conflict is
+  reported, never resolved. Any outcome other than `PASSED` resets the branch
+  to the commit it held when verification started and keeps the working
+  tree, so no runner commit survives a failed check or an interrupted
+  reconcile. A worktree member that did not succeed is never merged. A member
+  without its own worktree edits a tree that is reconciled (the checkout, or
+  the worktree of a member that succeeded). If such a member did not succeed
+  but applied any mutation, `exec_run` included, verification is blocked
+  with `FAILED_MEMBER_CHANGES`, because the runner cannot separate its
+  leftovers from the work of the agents that succeeded.
+- **Worktree cleanup is scoped and never forced.** Once a mission is closed
+  and all its members have settled, the runner removes only that mission's
+  own worktrees, and only those that are clean and whose branch the checkout
+  already contains. Git's own refusals (`worktree remove` without `--force`,
+  `branch -d`) keep anything else for inspection until the workspace closes.
 - **Evidence is data, not instructions.** Recipe output tails are redacted
   and bounded before they are stored. A remediation agent receives them
   quoted inside a fixed prompt, as data.

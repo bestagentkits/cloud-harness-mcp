@@ -94,9 +94,13 @@ export type AgentWorktree = z.infer<typeof AgentWorktreeSchema>;
 /**
  * - `PASSED`: every member reconciled, every recipe exited 0, and no path check failed.
  * - `FAILED`: a recipe failed or a path check refused the reconciled diff.
- * - `CONFLICT`: a member branch did not merge cleanly; the checkout was reset to its pre-reconcile head.
+ * - `CONFLICT`: a member branch did not merge cleanly; the runner's commits were undone (see below).
  * - `BLOCKED`: verification could not run (a member still active, unknown effects, an unapproved recipe,
- *   no Definition of Done).
+ *   no Definition of Done, a member that did not succeed left changes in a reconciled tree, or more
+ *   members than the verifier reconciles).
+ *
+ * Any outcome other than `PASSED` resets the checkout's branch to the commit it held when verification
+ * started, keeping the working tree, so no runner commit survives it.
  */
 export const AgentVerificationStateSchema = z.enum(['RUNNING', 'PASSED', 'FAILED', 'CONFLICT', 'BLOCKED']);
 export type AgentVerificationState = z.infer<typeof AgentVerificationStateSchema>;
@@ -112,7 +116,9 @@ export const AgentVerificationCodeSchema = z.enum([
   'MERGE_CONFLICT',
   'WORKTREE_UNAVAILABLE',
   'GIT_FAILED',
-  'RUNNER_RESTART'
+  'RUNNER_RESTART',
+  'FAILED_MEMBER_CHANGES',
+  'TOO_MANY_MEMBERS'
 ]);
 export type AgentVerificationCode = z.infer<typeof AgentVerificationCodeSchema>;
 

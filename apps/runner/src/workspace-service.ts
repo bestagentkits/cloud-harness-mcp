@@ -8272,6 +8272,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       if (typeof value !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value)) throw new HarnessError('INTERNAL_ERROR', 'mission Git step returned no commit', 500, false);
       return value;
     };
+    const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
     return {
       prepareWorktree: async (target, name, baseSha) => ({ baseSha: sha((await call(target, { action: 'prepare', name, ...(baseSha ? { base: baseSha } : {}) })).baseSha) }),
       commit: async (target, worktree, message) => {
@@ -8283,11 +8284,19 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         const conflicts = Array.isArray(data.conflicts) ? data.conflicts.filter((path): path is string => typeof path === 'string') : [];
         return { merged: data.merged === true, sha: sha(data.sha), conflicts };
       },
-      reset: async (target, commit) => { await call(target, { action: 'reset', sha: sha(commit) }); },
+      reset: async (target, commit, mode) => { await call(target, { action: 'reset', sha: sha(commit), mode }); },
       head: async (target) => sha((await call(target, { action: 'head' })).sha),
       changedPaths: async (target, base) => {
         const data = await call(target, { action: 'changed_paths', base: sha(base) });
-        return { paths: Array.isArray(data.paths) ? data.paths.filter((path): path is string => typeof path === 'string') : [], truncated: data.truncated === true };
+        return { paths: strings(data.paths), truncated: data.truncated === true };
+      },
+      pendingPaths: async (target, worktree) => {
+        const data = await call(target, { action: 'pending_paths', worktree });
+        return { paths: strings(data.paths), truncated: data.truncated === true };
+      },
+      removeWorktrees: async (target, names) => {
+        const data = await call(target, { action: 'remove_worktrees', names });
+        return { removed: strings(data.removed), kept: strings(data.kept) };
       }
     };
   }

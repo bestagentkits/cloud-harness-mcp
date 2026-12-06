@@ -25,7 +25,10 @@
    expired missions first: it cancels members in post-order with
    `MISSION_DEADLINE` and closes the mission.
 3. **Children only narrow.** A mission child can never hold a proxy operation,
-   a budget or a capability preset beyond its parent's. `ship` and
+   a budget or a capability preset beyond its parent's. A child that names no
+   preset runs under its parent's, so its edits still pass the policy gate. A
+   mission holds at most `AGENT_MISSION_LIMITS.maxReconciledMembers` agents,
+   the number the verifier reconciles. `ship` and
    `continueFrom` are refused inside a mission, because publishing and session
    continuation would bypass the verifier and the pool.
 4. **Per-child worktrees are a coordination boundary, not a security
@@ -36,11 +39,20 @@
    for a single owner. Worktrees exist so that parallel edits do not trample
    each other and can be merged deterministically, not to contain a hostile
    agent.
-5. **Reconciliation is deterministic and never overwrites.** The verifier
-   commits the root checkout, then merges each succeeded child's branch in
-   creation order (agent id breaks ties). A conflict resets the checkout to its
-   pre-reconcile head and is reported with its paths as `CONFLICT`. A child
-   that did not succeed is never merged.
+5. **Reconciliation is deterministic and never overwrites.** Before it commits
+   anything, the verifier path-checks the checkout's pending changes and each
+   succeeded worktree child's pending changes and branch commits, and stops
+   with `PATH_CHECK_FAILED` on a refused path. It then commits the root
+   checkout on its current branch and merges each succeeded child's branch in
+   creation order (agent id breaks ties). A conflict is reported with its paths
+   as `CONFLICT`. A worktree child that did not succeed is never merged. A
+   child without its own worktree edits a tree that is reconciled, so if it
+   did not succeed but applied any mutation (an `exec_run` included, since the
+   ledger cannot tell which files a command changed), verification is
+   `BLOCKED` with `FAILED_MEMBER_CHANGES` and commits nothing. Only `PASSED`
+   keeps the runner's commits. Every other outcome resets the branch to the
+   commit it held when verification started, keeping the working tree, so no
+   runner commit survives a failed check.
 6. **Only the runner reports `VERIFIED`.** `agent_verify` runs the owner-pinned
    Project Verified Recipes named by the Definition of Done, through the same
    approval check as `task_recipe`, plus changed-path checks. A credential-like
@@ -55,7 +67,9 @@
    as data, and it inherits the root's profile, operations and preset, capped by
    the pool. A mission gets at most `AGENT_MISSION_LIMITS.maxRemediationAttempts`
    remediations. A member that joins after a verification marks it stale, so a
-   new verification is needed.
+   new verification is needed. The attempt is counted in the child's spawn
+   transaction, and a priced profile needs cost left in the pool. The
+   remediation worktree starts from the reconciled commit that failed.
 8. **A deterministic stuck-loop guard.** The runner counts identical failing
    tool calls: the same operation, input digest, error code, exit code, and
    output head with timestamps, durations, hex ids and line numbers
@@ -85,6 +99,12 @@
 - Reserving full caps is pessimistic: a pool admits fewer concurrent children
   than average spend would allow. A child's unused reservation returns to the
   pool when it settles.
+- Mission worktrees are removed by the runner sweep once the mission is closed
+  and all its members have settled, and only a clean worktree whose branch the
+  checkout already contains. Any other worktree, such as a failed child's
+  unmerged work, stays for inspection until the workspace closes. After the
+  sweep removes one, the mission can no longer be verified again
+  (`WORKTREE_UNAVAILABLE`).
 - The stuck-loop guard applies to every agent, not only missions. Owners can
   turn either step off with `0` ([configuration](../configuration.md)).
 

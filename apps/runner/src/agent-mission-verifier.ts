@@ -23,9 +23,14 @@ export type MissionGitPort = {
   prepareWorktree(target: MissionTarget, name: string, baseSha?: string): Promise<{ baseSha: string }>;
   commit(target: MissionTarget, worktree: string | null, message: string): Promise<{ committed: boolean; sha: string }>;
   merge(target: MissionTarget, branch: string, message: string): Promise<{ merged: boolean; sha: string; conflicts: string[] }>;
-  reset(target: MissionTarget, sha: string): Promise<void>;
+  /** `hard` resets the working tree too; `mixed` moves the branch and index and keeps every file. */
+  reset(target: MissionTarget, sha: string, mode: 'hard' | 'mixed'): Promise<void>;
   head(target: MissionTarget): Promise<string>;
   changedPaths(target: MissionTarget, base: string): Promise<{ paths: string[]; truncated: boolean }>;
+  /** What committing a tree would take in: its pending changes, plus a worktree branch's commits beyond the checkout head. */
+  pendingPaths(target: MissionTarget, worktree: string | null): Promise<{ paths: string[]; truncated: boolean }>;
+  /** Removes finished worktrees whose branch the checkout already contains; any other is kept. */
+  removeWorktrees(target: MissionTarget, names: readonly string[]): Promise<{ removed: string[]; kept: string[] }>;
 };
 
 /**
@@ -87,13 +92,20 @@ export function boundedOutputTail(output: string, maxBytes: number = AGENT_MISSI
 
 /**
  * Reconciles a finished mission and checks its Definition of Done. The caller has already checked that
- * the root succeeded, every member is terminal, and no effect is unknown.
+ * the root succeeded, every member is terminal, no effect is unknown, and no member that did not succeed
+ * left changes in a tree that would be reconciled.
  *
- * 1. Commits the root's changes in the checkout (linked worktrees are excluded from its status).
- * 2. Commits each succeeded worktree member onto its branch and merges it with `--no-ff`, in
- *    `reconciliationOrder`. A conflict aborts the merge and resets the checkout to its head before the
- *    first member merge: the verification is CONFLICT, and no member's work overwrites another's.
- * 3. Path checks on everything the mission changed, then every Definition of Done recipe.
+ * 1. Path checks on everything that would be committed: the checkout's pending changes and each
+ *    succeeded worktree member's pending changes and branch commits. A refused path stops here, before
+ *    anything is committed.
+ * 2. Commits the root's changes on the checkout's current branch (linked worktrees are excluded from its
+ *    status), then commits each succeeded worktree member onto its branch and merges it with `--no-ff`,
+ *    in `reconciliationOrder`. A conflict aborts the merge: no member's work overwrites another's.
+ * 3. Path checks on the reconciled diff, then every Definition of Done recipe.
+ *
+ * Only `PASSED` keeps the runner's commits. Any other outcome, including a Git step that throws midway,
+ * resets the branch to the commit it held at the start, keeping the working tree as it was; member
+ * branches keep their commits. `evidence.headSha` is the reconciled commit the recipes ran on.
  */
 export async function runMissionVerification(input: {
   target: MissionTarget;
@@ -106,15 +118,45 @@ export async function runMissionVerification(input: {
 }): Promise<MissionVerificationOutcome> {
   const { target, git } = input;
   const evidence: AgentVerificationEvidence = { baseSha: null, headSha: null, reconciled: [], conflicts: [], recipes: [], pathFindings: [] };
-  const gitFailed = (): MissionVerificationOutcome => ({ state: 'BLOCKED', code: 'GIT_FAILED', evidence });
+  // The root takes one reconciled entry, so at most this many other members fit in the evidence.
+  if (input.members.length > AGENT_MISSION_LIMITS.maxReconciledMembers - 1) return { state: 'BLOCKED', code: 'TOO_MANY_MEMBERS', evidence };
+  const allowCi = input.definitionOfDone.allowCiChanges === true;
+  const ordered = reconciliationOrder(input.members);
+  const mergeable = (member: MissionVerificationMember): member is MissionVerificationMember & { worktree: { name: string; state: 'READY' } } =>
+    member.worktree !== null && member.status === 'SUCCEEDED' && member.worktree.state === 'READY';
+  let baseSha: string | null = null;
+  let rootSha: string | null = null;
+  // Undoes every runner commit and merge, best effort: back to the root commit drops merged member files
+  // (they stay on their branches), then a mixed reset to the start keeps the root's changes uncommitted.
+  const restore = async (): Promise<void> => {
+    if (baseSha === null) return;
+    try {
+      if (rootSha !== null && rootSha !== baseSha) await git.reset(target, rootSha, 'hard');
+      await git.reset(target, baseSha, 'mixed');
+    } catch {
+      // The evidence still names the start commit, so the owner can reset by hand.
+    }
+  };
+  const gitFailed = async (): Promise<MissionVerificationOutcome> => {
+    await restore();
+    evidence.headSha = null;
+    return { state: 'BLOCKED', code: 'GIT_FAILED', evidence };
+  };
   try {
-    evidence.baseSha = await git.head(target);
+    baseSha = await git.head(target);
+    evidence.baseSha = baseSha;
+    const pending = [await git.pendingPaths(target, null)];
+    for (const member of ordered) if (mergeable(member)) pending.push(await git.pendingPaths(target, member.worktree.name));
+    // A list cut short could hide a refused path, so nothing is committed from it.
+    if (pending.some((entry) => entry.truncated)) return await gitFailed();
+    evidence.pathFindings = missionPathFindings([...new Set(pending.flatMap((entry) => entry.paths))], allowCi);
+    if (evidence.pathFindings.length > 0) return { state: 'FAILED', code: 'PATH_CHECK_FAILED', evidence };
     const root = await git.commit(target, null, `mission ${input.rootAgentId}: root agent changes`);
+    rootSha = root.sha;
     evidence.reconciled.push({ agentId: AgentIdSchema.parse(input.rootAgentId), branch: null, commitSha: root.committed ? root.sha : null, merged: true });
-    const preMerge = root.sha;
-    for (const member of reconciliationOrder(input.members).slice(0, AGENT_MISSION_LIMITS.maxReconciledMembers - 1)) {
+    for (const member of ordered) {
       if (!member.worktree) continue;
-      if (member.status !== 'SUCCEEDED' || member.worktree.state !== 'READY') {
+      if (!mergeable(member)) {
         // Work of a member that did not succeed is never merged; its branch stays for inspection.
         evidence.reconciled.push({ agentId: AgentIdSchema.parse(member.agentId), branch: member.worktree.state === 'READY' ? member.worktree.name : null, commitSha: null, merged: false });
         continue;
@@ -123,19 +165,20 @@ export async function runMissionVerification(input: {
       const merged = await git.merge(target, member.worktree.name, `mission ${input.rootAgentId}: merge agent ${member.agentId}`);
       evidence.reconciled.push({ agentId: AgentIdSchema.parse(member.agentId), branch: member.worktree.name, commitSha: committed.sha, merged: merged.merged });
       if (!merged.merged) {
-        await git.reset(target, preMerge);
+        await restore();
         evidence.conflicts = [{ agentId: AgentIdSchema.parse(member.agentId), paths: merged.conflicts.slice(0, AGENT_MISSION_LIMITS.maxConflictPaths).map((path) => path.slice(0, 1_024)) }];
-        evidence.headSha = preMerge;
         return { state: 'CONFLICT', code: 'MERGE_CONFLICT', evidence };
       }
     }
     evidence.headSha = await git.head(target);
-    const changed = await git.changedPaths(target, evidence.baseSha);
-    evidence.pathFindings = missionPathFindings(changed.paths, input.definitionOfDone.allowCiChanges === true);
+    const changed = await git.changedPaths(target, baseSha);
+    if (changed.truncated) return await gitFailed();
+    evidence.pathFindings = missionPathFindings(changed.paths, allowCi);
   } catch {
-    return gitFailed();
+    return await gitFailed();
   }
   const timeoutMs = input.definitionOfDone.timeoutMs ?? AGENT_MISSION_LIMITS.defaultRecipeTimeoutMs;
+  let outcome: MissionVerificationOutcome | undefined;
   for (const name of input.definitionOfDone.recipes) {
     const started = Date.now();
     let run: Awaited<ReturnType<MissionRecipeRunner>>;
@@ -153,11 +196,16 @@ export async function runMissionVerification(input: {
       outputTail: boundedOutputTail(run.output)
     };
     evidence.recipes.push(entry);
-    if (run.outcome === 'not-approved') return { state: 'BLOCKED', code: 'RECIPE_NOT_APPROVED', evidence };
+    if (run.outcome === 'not-approved') {
+      outcome = { state: 'BLOCKED', code: 'RECIPE_NOT_APPROVED', evidence };
+      break;
+    }
   }
-  if (evidence.recipes.some((recipe) => !recipe.ok)) return { state: 'FAILED', code: 'RECIPE_FAILED', evidence };
-  if (evidence.pathFindings.length > 0) return { state: 'FAILED', code: 'PATH_CHECK_FAILED', evidence };
-  return { state: 'PASSED', code: null, evidence };
+  outcome ??= evidence.recipes.some((recipe) => !recipe.ok) ? { state: 'FAILED', code: 'RECIPE_FAILED', evidence }
+    : evidence.pathFindings.length > 0 ? { state: 'FAILED', code: 'PATH_CHECK_FAILED', evidence }
+      : { state: 'PASSED', code: null, evidence };
+  if (outcome.state !== 'PASSED') await restore();
+  return outcome;
 }
 
 /**

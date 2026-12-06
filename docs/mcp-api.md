@@ -622,7 +622,10 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   pool, the concurrency limit or the deadline cannot cover is `LIMIT_EXCEEDED`
   before any agent exists (a full concurrency slot is retryable). A child of
   a mission can never be granted a proxy operation, budget or capability
-  preset beyond its parent's (`FORBIDDEN`), and `ship` and `continueFrom` are
+  preset beyond its parent's (`FORBIDDEN`); a child that names no `preset`
+  runs under its parent's. A mission holds at most
+  `AGENT_MISSION_LIMITS.maxReconciledMembers` agents, root included
+  (`LIMIT_EXCEEDED`). `ship` and `continueFrom` are
   refused inside a mission (`INVALID_INPUT`); `agent_verify` decides its
   outcome. `mission.definitionOfDone` names the owner-pinned Project Verified
   Recipes the verifier runs (unique, at most
@@ -635,11 +638,17 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   [`packages/contracts/src/agent-missions-api.ts`](../packages/contracts/src/agent-missions-api.ts)).
 - `agent_spawn.isolation: "worktree"` (optional, mission children only)
   confines the child to its own linked worktree and branch, created from the
-  checkout `HEAD` before launch; its proxied tools resolve inside that
+  checkout `HEAD` before launch (a remediation child's from the reconciled
+  commit that failed); its proxied tools resolve inside that
   worktree, and its own children share it. `agent_status.worktree` reports the
   name, branch, base commit and state. It needs a single-repository workspace
   (`NOT_SUPPORTED` otherwise). A worktree is a coordination boundary, not a
   security boundary: every agent of the workspace runs in the same executor.
+  Once a mission is closed and all its agents have settled, the runner
+  removes each clean mission worktree whose branch the checkout already
+  contains, with its branch. Any other worktree stays until the workspace
+  closes, and a mission that lost one this way can no longer be verified
+  (`WORKTREE_UNAVAILABLE`).
 - `agent_verify` (needs `AGENT_AUTONOMY_ENABLED`; `INVALID_INPUT` for an agent
   that is not a mission root) runs the runner-side verifier and returns the
   verification at once as `RUNNING`; poll `agent_result` (or replay the same
@@ -647,20 +656,35 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   value is `CONFLICT`, and so is a second verification while one runs. A
   precondition that fails records `BLOCKED` at once with a `code`:
   `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE`, `UNKNOWN_EFFECTS`,
-  `NO_DEFINITION_OF_DONE` or `WORKTREE_UNAVAILABLE`. Otherwise the runner
-  commits the root checkout, then commits and merges each succeeded worktree
-  child's branch in creation order (agent id breaks a tie). A child that did
-  not succeed is never merged. A merge conflict resets the checkout to its
-  pre-reconcile head and ends `CONFLICT` with the paths; it never overwrites.
-  The changed paths are then checked (credential-like files and worktree
-  metadata always fail; CI configuration fails unless `allowCiChanges`), and
-  the recipes run in order. An unapproved or changed recipe is `BLOCKED`
+  `NO_DEFINITION_OF_DONE`, `TOO_MANY_MEMBERS`, `FAILED_MEMBER_CHANGES` or
+  `WORKTREE_UNAVAILABLE`. `FAILED_MEMBER_CHANGES` means an agent that did not
+  succeed applied a mutation (any, `exec_run` included) in a tree that would
+  be reconciled: the checkout, or the worktree of a child that succeeded.
+  Verifying again cannot clear it or `TOO_MANY_MEMBERS`, so `agent_result`
+  then answers `INSPECT_LOGS`; give children that may fail their own
+  worktree. Otherwise the runner first checks every path it would commit:
+  the checkout's pending changes and each succeeded worktree child's pending
+  changes and branch commits (credential-like files and worktree metadata
+  always fail; CI configuration fails unless `allowCiChanges`). A refused
+  path ends `FAILED` with `PATH_CHECK_FAILED` before anything is committed.
+  The runner then commits the root checkout on its current branch, and
+  commits and merges each succeeded worktree child's branch in creation order
+  (agent id breaks a tie). A worktree child that did not succeed is never
+  merged. A merge conflict ends `CONFLICT` with the paths; it never
+  overwrites. The reconciled diff is checked again, and the recipes run in
+  order. An unapproved or changed recipe is `BLOCKED`
   with `RECIPE_NOT_APPROVED`, and the rest do not run. A failing recipe or
-  path is `FAILED`, and only a full pass is `PASSED`. The evidence (reconciled
+  path is `FAILED`, and only a full pass is `PASSED`. Only `PASSED` keeps the
+  runner's commits on the branch. Every other outcome, a Git step that fails
+  midway included, resets the branch to the commit it held when verification
+  started (`baseSha`) and keeps the working tree, so no runner commit
+  survives it; member branches keep their own commits. `headSha` is the
+  reconciled commit the recipes ran on. The evidence (reconciled
   branches, conflicts, recipe exit codes with a bounded, redacted output
   tail, path findings) is bounded by `AGENT_MISSION_LIMITS`. With
   `remediate: true`, a `FAILED` verification with budget and deadline left
-  spawns one worktree remediation child under the root. That child gets a
+  (for a priced profile, cost too) spawns one worktree remediation child
+  under the root; the attempt is counted in that child's spawn transaction. That child gets a
   fixed prompt that quotes the evidence as data, plus the root's profile,
   operations and preset, capped by the pool. A mission gets at most
   `AGENT_MISSION_LIMITS.maxRemediationAttempts` remediations. A member that
