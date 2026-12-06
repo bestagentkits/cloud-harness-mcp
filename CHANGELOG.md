@@ -1,3 +1,10 @@
+# [2.7.0-beta.21](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.20...v2.7.0-beta.21) (2026-12-06)
+
+
+### Features
+
+* **projects:** one-call launch from Project defaults with project knowledge and suggestions ([#796](https://github.com/bestagentkits/cloud-harness-mcp/issues/796)) ([8d98096](https://github.com/bestagentkits/cloud-harness-mcp/commit/8d98096577c32f7354eca23e1d9b3f4c9009cfc7))
+
 # [2.7.0-beta.20](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.19...v2.7.0-beta.20) (2026-12-06)
 
 
