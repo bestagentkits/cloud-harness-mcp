@@ -443,6 +443,7 @@ Run one bounded command in the workspace and return captured output. Pass comman
 | `repositoryId` | `string` | No | Repository of a multi-repository workspace, by repo_ id or alias. Required for Git, worktree, finalize, recovery export, GitHub, skill-run, and hook run/activate tools when the workspace holds more than one repository; read-only discovery without it uses the primary repository. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
 | `command` | `string` | No | Shell command run by bash -lc. Provide exactly one of command or argv. (length: 1–32768) |
 | `argv` | string[] | No | Program and arguments run directly with no shell; each element is one literal argument. Provide exactly one of command or argv. |
+| `env` | `object` | No | Extra environment variables from a closed allowlist (NODE_ENV, CI, FORCE_COLOR, GOFLAGS, PYTEST_ADDOPTS, VITEST_*); at most 16, values up to 1,024 characters. Loader, interpreter, shell, Git and credential-like keys are always refused. |
 | `cwd` | `string` | No | length: 1–1024, default: `"."` |
 | `timeoutMs` | `integer` | No | range: 100–300000, default: `60000` |
 | `maxOutputBytes` | `integer` | No | range: 1024–1048576, default: `262144` |

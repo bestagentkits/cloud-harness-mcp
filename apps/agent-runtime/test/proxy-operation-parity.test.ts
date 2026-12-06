@@ -27,4 +27,14 @@ describe('agent proxy operation parity', () => {
     expect(parameters.properties.argv).toMatchObject({ minItems: 1, maxItems: 64 });
     expect(parameters.required ?? []).not.toContain('command');
   });
+
+  it('offers exec_run an env bounded like the platform allowlist', async () => {
+    const { EXEC_ENV_KEY_PATTERN, EXEC_ENV_LIMITS } = await import('../../../packages/contracts/src/exec-env.js');
+    const broker = new ProxyToolBroker(() => undefined, createRedactor([]), 1_048_576);
+    const [execRun] = broker.createDefinitions(['exec_run']);
+    const env = (execRun?.parameters as { properties: Record<string, { maxProperties?: number; patternProperties?: Record<string, { maxLength?: number }> }> }).properties.env;
+    expect(env?.maxProperties).toBe(EXEC_ENV_LIMITS.maxEntries);
+    expect(Object.keys(env?.patternProperties ?? {})).toEqual([EXEC_ENV_KEY_PATTERN.source]);
+    expect(Object.values(env?.patternProperties ?? {})[0]?.maxLength).toBe(EXEC_ENV_LIMITS.maxValueLength);
+  });
 });

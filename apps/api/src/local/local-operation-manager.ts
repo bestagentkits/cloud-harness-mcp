@@ -195,12 +195,15 @@ export class LocalOperationManager {
     cwdInput?: string,
     timeoutMs = 60_000,
     maxBytes = 1_048_576,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    extraEnv: Readonly<Record<string, string>> = {}
   ): Promise<{ output: string; exitCode: number; signal?: string; truncated: boolean }> {
     const cwd = await this.pathPolicy.safeCwd(cwdInput);
     const shell = resolveShell();
+    // `extraEnv` holds only keys the caller validated against the exec environment allowlist.
     const env = {
       ...buildLocalEnvironment(this.forwardedEnvNames),
+      ...extraEnv,
       HARNESS_WORKSPACE_ROOT: this.pathPolicy.canonicalRoot
     };
 

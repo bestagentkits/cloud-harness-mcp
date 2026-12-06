@@ -1,7 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { rec } from '@/lib/format';
 import {
   actionFromSimulation, advisorSummary, confirmation, decisionAdvisorSummary, documentFromForm, EMPTY_SIMULATION, expectedVersion,
-  formFromDocument, linesToList, readHistory, readOverview, readPolicyView, readValidation, savedDocument, unconfirmable
+  formFromDocument, linesToList, PLATFORM_EXEC_ENV_KEYS, readHistory, readOverview, readPolicyView, readValidation, savedDocument, unconfirmable
 } from './policy-model';
 
 const GLOBAL = {
@@ -10,7 +14,7 @@ const GLOBAL = {
   mandatoryApproval: ['open_pr'],
   allowedActionClasses: ['read', 'edit', 'test', 'open_pr'],
   defaults: { read: { effect: 'allow', delegable: false }, edit: { effect: 'advisor_or_approval', delegable: true } },
-  scope: { repositories: ['owner/*'], branchPrefixes: ['agent/'], pathScopes: ['*'], commands: ['npm test'], packages: [], registries: [], networkHosts: [] },
+  scope: { repositories: ['owner/*'], branchPrefixes: ['agent/'], pathScopes: ['*'], commands: ['npm test'], packages: [], registries: [], networkHosts: [], envKeys: ['CI', 'VITEST_*'] },
   budget: { maxCostMicrosPerRun: 5000000, maxInputTokensPerRun: 100, maxOutputTokensPerRun: 50, maxRunSeconds: 600, maxConcurrentRuns: 2 },
   approval: { ttlSeconds: 900, approverRoles: ['owner'] },
   advisor: { enabled: true, riskThreshold: 0.4, minConfidence: 0.8, fallback: 'deny' }
@@ -19,6 +23,33 @@ const GLOBAL = {
 describe('policy form', () => {
   it('round-trips a global policy through the form', () => {
     expect(documentFromForm('global', formFromDocument('global', GLOBAL))).toEqual(GLOBAL);
+  });
+
+  it('pins the platform environment list to the contracts package', () => {
+    // Read as source: the contracts package cannot load here without being built.
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../../../../packages/contracts/src/exec-env.ts'), 'utf8');
+    const list = /DEFAULT_EXEC_ENV_KEYS: readonly string\[\] = Object\.freeze\(\[([^\]]*)\]\)/u.exec(source)?.[1] ?? '';
+    expect([...list.matchAll(/'([^']*)'/gu)].map((match) => match[1])).toEqual([...PLATFORM_EXEC_ENV_KEYS]);
+  });
+
+  it('shows the platform environment list for a global policy that never set envKeys, so saving keeps its meaning', () => {
+    const scope: Record<string, unknown> = { ...GLOBAL.scope };
+    delete scope.envKeys;
+    const form = formFromDocument('global', { ...GLOBAL, scope });
+    expect(linesToList(form.scope.envKeys)).toEqual([...PLATFORM_EXEC_ENV_KEYS]);
+    expect(rec(documentFromForm('global', form).scope).envKeys).toEqual([...PLATFORM_EXEC_ENV_KEYS]);
+  });
+
+  it('keeps an emptied global envKeys list as none and leaves an untouched project envKeys inherited', () => {
+    const form = formFromDocument('global', GLOBAL);
+    form.scope.envKeys = '';
+    expect(rec(documentFromForm('global', form).scope).envKeys).toEqual([]);
+    const project = formFromDocument('project', { version: 1 });
+    expect(project.scope.envKeys).toBe('');
+    expect(rec(documentFromForm('project', project).scope).envKeys).toBeUndefined();
+    project.scopeOverride.envKeys = true;
+    project.scope.envKeys = 'CI';
+    expect(rec(documentFromForm('project', project).scope).envKeys).toEqual(['CI']);
   });
 
   it('keeps a delegation on a class without a default as an explicit Require approval default', () => {

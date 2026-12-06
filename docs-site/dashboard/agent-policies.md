@@ -45,7 +45,8 @@ Every agent action has a class: **Read**, **Edit files**, **Run tests**,
   which projects may then change.
 
 The policy also sets the scope agents work in (repositories, branch prefixes
-for publishing, paths, commands, packages, registries and network hosts), per
+for publishing, paths, commands, packages, registries, network hosts and the
+environment keys a command may set), per
 run budgets, and how long an approval request stays open. Until you save a
 global policy, a read-only default applies that allows only **Read**.
 
@@ -53,6 +54,13 @@ A command scope entry is a prefix match on the command's arguments, word by
 word. `npm test` admits `npm test` and `npm test -- --watch`, but a bare
 program name such as `git` admits every git subcommand, and `*` admits any
 command.
+
+**Environment keys** lists the variables an agent's command may set, such as
+`CI` or `VITEST_*`. It can only narrow the platform list (`NODE_ENV`, `CI`,
+`FORCE_COLOR`, `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*`); a global policy that
+never set it uses that list, and an empty list allows none. Keys such as
+`PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` or anything that looks like a
+credential are refused whatever the list says.
 
 Some actions are denied whatever the policy says: access to credentials or the
 Docker socket, network escalation, privilege escalation, and paths outside the

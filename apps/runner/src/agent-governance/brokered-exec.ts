@@ -1,4 +1,5 @@
-import { AGENT_POLICY_LIMITS, EXEC_ARGV_LIMITS, ExecArgvSchema, type AgentActionDescriptorInput } from '@cloud-harness/contracts';
+import { z } from 'zod';
+import { AGENT_POLICY_LIMITS, EXEC_ARGV_LIMITS, EXEC_ENV_LIMITS, ExecArgvSchema, type AgentActionDescriptorInput } from '@cloud-harness/contracts';
 
 /** Token shape the policy command scope uses; anything else is shell syntax the gate cannot analyze. */
 const PLAIN_COMMAND = /^[A-Za-z0-9._:@/=+-]+(?: [A-Za-z0-9._:@/=+-]+)*$/u;
@@ -15,8 +16,19 @@ export function plainArgv(command: string): string[] | null {
 export type BrokeredExecForm = { kind: 'command'; command: string } | { kind: 'argv'; argv: string[] };
 
 export type BrokeredExecPlan =
-  | { ok: true; descriptor: AgentActionDescriptorInput; form: BrokeredExecForm; cwd: string }
+  | { ok: true; descriptor: AgentActionDescriptorInput; form: BrokeredExecForm; cwd: string; env: Record<string, string> | undefined }
   | { ok: false; code: 'COMMAND_UNSUPPORTED' | 'INVALID_INPUT'; message: string; descriptor: AgentActionDescriptorInput };
+
+/**
+ * The shape an agent's `env` must have before its keys are gated: bounded identifiers and values. Which
+ * keys are allowed is the gate's decision (a forbidden key is a recorded platform DENY), and the
+ * executor validates the same input against the public schema again.
+ */
+const BrokeredEnvShape = z.record(
+  z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/u, 'environment keys must be identifiers'),
+  z.string().max(EXEC_ENV_LIMITS.maxValueLength, `environment values may hold at most ${EXEC_ENV_LIMITS.maxValueLength} characters`)
+    .refine((value) => !value.includes('\0'), 'environment values must not contain NUL bytes')
+).refine((env) => Object.keys(env).length <= EXEC_ENV_LIMITS.maxEntries, `at most ${EXEC_ENV_LIMITS.maxEntries} environment variables may be set`);
 
 /**
  * Turns an agent's `exec_run` input into the policy descriptor the gate analyzes and the form the
@@ -27,7 +39,15 @@ export type BrokeredExecPlan =
 export function planBrokeredExec(repository: string, toolInput: Record<string, unknown>): BrokeredExecPlan {
   const cwd = typeof toolInput.cwd === 'string' ? toolInput.cwd : '.';
   const bare: AgentActionDescriptorInput = { version: 1, actionClass: 'test', repository };
-  const scoped: AgentActionDescriptorInput = { ...bare, ...(cwd !== '.' ? { paths: [cwd] } : {}) };
+  let env: Record<string, string> | undefined;
+  if (toolInput.env !== undefined) {
+    const parsed = BrokeredEnvShape.safeParse(toolInput.env);
+    if (!parsed.success) return { ok: false, code: 'INVALID_INPUT', message: parsed.error.issues[0]?.message ?? 'env is invalid', descriptor: bare };
+    env = parsed.data;
+  }
+  // Only the key names reach the gate and the receipt; values go to the executor alone.
+  const envKeys = env === undefined ? [] : Object.keys(env).sort();
+  const scoped: AgentActionDescriptorInput = { ...bare, ...(cwd !== '.' ? { paths: [cwd] } : {}), ...(envKeys.length > 0 ? { envKeys } : {}) };
   const hasArgv = toolInput.argv !== undefined;
   const hasCommand = toolInput.command !== undefined;
   if (hasArgv === hasCommand) {
@@ -39,14 +59,14 @@ export function planBrokeredExec(repository: string, toolInput: Record<string, u
       return { ok: false, code: 'INVALID_INPUT', message: parsed.error.issues[0]?.message ?? 'argv is invalid', descriptor: bare };
     }
     const argv = [...parsed.data];
-    return { ok: true, descriptor: { ...scoped, command: argv }, form: { kind: 'argv', argv }, cwd };
+    return { ok: true, descriptor: { ...scoped, command: argv }, form: { kind: 'argv', argv }, cwd, env };
   }
   const command = typeof toolInput.command === 'string' ? toolInput.command : '';
   const argv = plainArgv(command);
   if (!argv) {
     return { ok: false, code: 'COMMAND_UNSUPPORTED', message: 'commands must be plain space-separated tokens without shell syntax; pass argv for arguments that need spaces or quotes', descriptor: bare };
   }
-  return { ok: true, descriptor: { ...scoped, command: argv }, form: { kind: 'command', command }, cwd };
+  return { ok: true, descriptor: { ...scoped, command: argv }, form: { kind: 'command', command }, cwd, env };
 }
 
 /**
@@ -54,7 +74,13 @@ export function planBrokeredExec(repository: string, toolInput: Record<string, u
  * an agent cannot smuggle a field the broker did not analyze. The broker owns these fields: an agent
  * command never runs privileged, detached or with an approval grant.
  */
-export function brokeredExecInput(toolInput: Record<string, unknown>, form: BrokeredExecForm, cwd: string, admittedArgv: readonly string[]): Record<string, unknown> {
+export function brokeredExecInput(
+  toolInput: Record<string, unknown>,
+  form: BrokeredExecForm,
+  cwd: string,
+  admittedArgv: readonly string[],
+  admittedEnv: { keys: readonly string[]; values: Record<string, string> | undefined }
+): Record<string, unknown> {
   const passthrough: Record<string, unknown> = {};
   for (const key of ['workspaceId', 'repositoryId', 'timeoutMs', 'maxOutputBytes'] as const) {
     if (toolInput[key] !== undefined) passthrough[key] = toolInput[key];
@@ -63,6 +89,10 @@ export function brokeredExecInput(toolInput: Record<string, unknown>, form: Brok
     ...passthrough,
     cwd,
     ...(form.kind === 'argv' ? { argv: [...admittedArgv] } : { command: form.command }),
+    // Exactly the admitted keys, so nothing the gate did not see reaches the process environment.
+    ...(admittedEnv.keys.length > 0 && admittedEnv.values
+      ? { env: Object.fromEntries(admittedEnv.keys.map((key) => [key, admittedEnv.values?.[key] ?? ''])) }
+      : {}),
     privileged: false,
     async: false
   };

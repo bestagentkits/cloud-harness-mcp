@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AgentIdSchema, ExecutorNetworkProfileSchema, IdempotencyKeySchema, OperationIdSchema, RepositorySelectorSchema, SessionIdSchema, ShellIdSchema, SkillRevisionIdSchema, SkillSetIdSchema, TaskIdSchema, WorkspaceIdSchema } from './identifiers.js';
 import { AgentProxyOperationSchema, AgentRuntimeKindSchema, AgentStatusSchema, HookEventSchema, MemoryScopeSchema, ProvenanceSourceSchema, type RunnerOperation } from './runner-api.js';
 import { SkillSuggestInputSchema } from './typesafe-schemas.js';
+import { ExecEnvSchema } from './exec-env.js';
 import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
@@ -903,7 +904,7 @@ const argvToken = z.string().min(1).max(EXEC_ARGV_LIMITS.maxTokenLength)
 export const ExecArgvSchema = z.array(argvToken).min(1).max(EXEC_ARGV_LIMITS.maxTokens)
   .refine((argv) => !ARGV_ASSIGNMENT.test(argv[0] ?? ''), 'argv[0] must be a program, not a NAME=value assignment; pass environment variables in env');
 
-type ExecCommandShape = { command?: string | undefined; argv?: string[] | undefined; privileged?: boolean | undefined };
+type ExecCommandShape = { command?: string | undefined; argv?: string[] | undefined; env?: Record<string, string> | undefined; privileged?: boolean | undefined };
 function refineExecCommand(input: ExecCommandShape, context: z.RefinementCtx): void {
   const hasCommand = input.command !== undefined;
   const hasArgv = input.argv !== undefined;
@@ -912,6 +913,9 @@ function refineExecCommand(input: ExecCommandShape, context: z.RefinementCtx): v
   }
   if (hasArgv && input.privileged === true) {
     context.addIssue({ code: 'custom', path: ['privileged'], message: 'privileged commands take a shell command, not argv' });
+  }
+  if (input.env !== undefined && input.privileged === true) {
+    context.addIssue({ code: 'custom', path: ['env'], message: 'privileged commands cannot set environment variables' });
   }
 }
 
@@ -1155,6 +1159,7 @@ const schemas = {
     ...repository,
     command: shellCommand.optional().describe('Shell command run by bash -lc. Provide exactly one of command or argv.'),
     argv: ExecArgvSchema.optional().describe('Program and arguments run directly with no shell; each element is one literal argument. Provide exactly one of command or argv.'),
+    env: ExecEnvSchema.optional().describe('Extra environment variables from a closed allowlist (NODE_ENV, CI, FORCE_COLOR, GOFLAGS, PYTEST_ADDOPTS, VITEST_*); at most 16, values up to 1,024 characters. Loader, interpreter, shell, Git and credential-like keys are always refused.'),
     cwd: relativePath.default('.'),
     timeoutMs: z.number().int().min(100).max(COMMAND_MAX_TIMEOUT_MS).default(60_000),
     maxOutputBytes: z.number().int().min(1_024).max(1_048_576).default(262_144),

@@ -393,6 +393,50 @@ describe('CodingActionBroker.executeAgentTool', () => {
     expect(inner).not.toHaveBeenCalled();
   });
 
+  it('passes only admitted environment keys to the executor and keeps every value out of the receipt', async () => {
+    const context = await setup();
+    const inner = vi.fn<(request: AgentToolRequest) => Promise<typeof okResponse>>(async () => okResponse);
+    const env = { CI: 'value-ci-31d7', VITEST_MAX_THREADS: '2' };
+    const allowed = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env }), inner);
+    expect(allowed.ok).toBe(true);
+    expect(inner.mock.calls[0]?.[0].toolInput).toEqual({ workspaceId: WORKSPACE, cwd: '.', argv: ['node', 'test/run.mjs'], env, privileged: false, async: false });
+    const receipts = JSON.stringify(context.broker.actions.receipts(OWNER, WORKFLOW));
+    expect(receipts).not.toContain('value-ci-31d7');
+  });
+
+  it.each(['LD_PRELOAD', 'NODE_OPTIONS', 'PYTHONPATH', 'PATH', 'BASH_ENV', 'GIT_DIR', 'API_TOKEN', 'VITEST_SECRET_KEY'])(
+    'denies %s as a recorded platform decision without running anything or echoing its value',
+    async (key) => {
+      const context = await setup();
+      const inner = vi.fn(async () => okResponse);
+      const denied = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env: { [key]: 'value-forbidden-9c2e' } }), inner);
+      expect(denied).toMatchObject({ ok: false, data: { decision: 'DENY', reasonCode: 'PLATFORM_ENV_FORBIDDEN' } });
+      expect(JSON.stringify(denied)).not.toContain('value-forbidden-9c2e');
+      expect(JSON.stringify(context.broker.actions.receipts(OWNER, WORKFLOW))).not.toContain('value-forbidden-9c2e');
+      expect(inner).not.toHaveBeenCalled();
+    }
+  );
+
+  it('denies a key the policy does not list and refuses malformed env before dispatch', async () => {
+    const policy: GlobalExecutionPolicy = { ...CODING_GLOBAL_POLICY, scope: { ...CODING_GLOBAL_POLICY.scope, envKeys: ['CI'] } };
+    const context = await setup({ policy });
+    const inner = vi.fn(async () => okResponse);
+    const narrowed = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env: { NODE_ENV: 'test' } }, 'req-a'), inner);
+    expect(narrowed).toMatchObject({ ok: false, data: { decision: 'DENY', reasonCode: 'ENV_NOT_ALLOWED' } });
+    const unlisted = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env: { HTTP_PROXY: 'x' } }, 'req-b'), inner);
+    expect(unlisted).toMatchObject({ ok: false, data: { decision: 'DENY', reasonCode: 'ENV_NOT_ALLOWED' } });
+    const long = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env: { CI: 'x'.repeat(1_025) } }, 'req-c'), inner);
+    expect(long).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    const many = Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`VITEST_X${index}`, '1']));
+    const tooMany = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env: many }, 'req-d'), inner);
+    expect(tooMany).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    const notObject = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env: ['CI=1'] }, 'req-e'), inner);
+    expect(notObject).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    expect(inner).not.toHaveBeenCalled();
+    const ok = await context.broker.executeAgentTool(toolRequest('exec_run', { argv: ['node', 'test/run.mjs'], env: { CI: '1' } }, 'req-f'), inner);
+    expect(ok.ok).toBe(true);
+  });
+
   it('refuses a workspace with several repositories', async () => {
     const context = await setup({ repositories: 2 });
     const inner = vi.fn(async () => okResponse);

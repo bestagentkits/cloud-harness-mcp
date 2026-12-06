@@ -409,7 +409,9 @@ export class CodingActionBroker implements ActionBroker {
       descriptor = plan.descriptor;
       const parsed = AgentActionDescriptorSchema.safeParse(descriptor);
       // The executor receives the argv the gate analyzes, never the agent's original array.
-      toolInput = brokeredExecInput(toolInput, plan.form, plan.cwd, parsed.success ? parsed.data.command ?? [] : []);
+      toolInput = brokeredExecInput(toolInput, plan.form, plan.cwd, parsed.success ? parsed.data.command ?? [] : [], {
+        keys: parsed.success ? parsed.data.envKeys ?? [] : [], values: plan.env
+      });
     } else if (request.operation === 'git_status' || request.operation === 'git_diff') {
       step = request.operation;
       descriptor = { version: 1, actionClass: 'read', repository: binding.repository };

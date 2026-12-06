@@ -16,6 +16,10 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
 - Use `argv` when an argument holds spaces or quotes, or when a coding policy
   matches the command: it is matched element by element. `argv[0]` cannot be
   `NAME=value`, and `argv` cannot be `privileged`.
+- Optional `env`: up to 16 variables from `NODE_ENV`, `CI`, `FORCE_COLOR`,
+  `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*` (values up to 1,024 characters).
+  `PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` and credential-like keys are always
+  refused; a coding policy may narrow the list further.
 - Optional: `cwd` defaults to `.`, `timeoutMs` defaults to 60,000 and permits
   100–300,000, `maxOutputBytes` defaults to 262,144 and permits
   1,024–1,048,576. The service may enforce a lower output ceiling.
@@ -29,7 +33,7 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
 -->
 
 <!-- cloudharness-example:exec_run
-{"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","argv":["npx","vitest","run","-t","handles spaces"],"timeoutMs":300000}
+{"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","argv":["npx","vitest","run","-t","handles spaces"],"env":{"CI":"1"},"timeoutMs":300000}
 -->
 
 <!-- cloudharness-tool:bash -->

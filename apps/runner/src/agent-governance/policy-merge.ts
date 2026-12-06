@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
   AGENT_ACTION_CLASSES,
+  DEFAULT_EXEC_ENV_KEYS,
   DEFAULT_POLICY_ADVISOR,
+  execEnvEntryAdmits,
+  execEnvEntryCovers,
   POLICY_RULE_EFFECT_RANK,
   type AgentActionClass,
   type AgentActionDescriptor,
@@ -109,8 +112,17 @@ export const LIST_RULES: Record<keyof PolicyScope, ListRule> = {
       if (outer.startsWith('*.')) return lower(inner.startsWith('*.') ? inner.slice(1) : inner).endsWith(lower(outer.slice(1)));
       return !inner.startsWith('*.') && lower(outer) === lower(inner);
     }
-  }
+  },
+  envKeys: { matches: execEnvEntryAdmits, covers: execEnvEntryCovers }
 };
+
+/**
+ * A scope list. Only `envKeys` may be absent, and an absent `envKeys` is the platform allowlist, so
+ * every comparison treats "not set" and "the platform list" alike.
+ */
+export function scopeList(scope: Partial<PolicyScope>, key: keyof PolicyScope): readonly string[] {
+  return scope[key] ?? (key === 'envKeys' ? DEFAULT_EXEC_ENV_KEYS : []);
+}
 
 export const SCOPE_KEYS = Object.keys(LIST_RULES) as (keyof PolicyScope)[];
 const BUDGET_KEYS: (keyof PolicyBudget)[] = ['maxCostMicrosPerRun', 'maxInputTokensPerRun', 'maxOutputTokensPerRun', 'maxRunSeconds', 'maxConcurrentRuns'];
@@ -174,8 +186,10 @@ export function resolveEffectivePolicy(global: GlobalExecutionPolicy, project: P
   });
   const scope = {} as PolicyScope;
   for (const key of SCOPE_KEYS) {
-    const outer = global.scope[key];
     const inner = project?.scope?.[key];
+    // An optional list stays absent in the effective policy until a document sets it.
+    if (inner === undefined && global.scope[key] === undefined) continue;
+    const outer = scopeList(global.scope, key);
     if (inner === undefined) {
       scope[key] = [...outer];
       continue;
@@ -264,8 +278,9 @@ export function policyWeakenings(before: EffectivePolicy, after: EffectivePolicy
     if (entry.delegable && !previous.delegable) changes.push(`${entry.actionClass}: projects may now choose its effect`);
   }
   for (const key of SCOPE_KEYS) {
-    for (const entry of after.scope[key]) {
-      if (!before.scope[key].some((candidate) => LIST_RULES[key].covers(candidate, entry))) changes.push(`scope.${key}: adds ${entry}`);
+    const previous = scopeList(before.scope, key);
+    for (const entry of scopeList(after.scope, key)) {
+      if (!previous.some((candidate) => LIST_RULES[key].covers(candidate, entry))) changes.push(`scope.${key}: adds ${entry}`);
     }
   }
   for (const key of BUDGET_KEYS) {

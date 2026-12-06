@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { readdir, readFile } from 'node:fs/promises';
-import { applyGuidanceActivity, generateIdempotencyKey, isModelToolOperation, sanitizeAndAttributeProvenance, type GitHubRepositoryCreateCapability, type GuidanceProfile, type RunnerOperation, type RunnerResponse } from '@cloud-harness/contracts';
+import { applyGuidanceActivity, ExecEnvSchema, generateIdempotencyKey, isModelToolOperation, sanitizeAndAttributeProvenance, type GitHubRepositoryCreateCapability, type GuidanceProfile, type RunnerOperation, type RunnerResponse } from '@cloud-harness/contracts';
 import type { OperationBackend } from '../operation-backend.js';
 import type { CliOptions } from '../cli-options.js';
 import { LocalPathPolicy } from './local-path-policy.js';
@@ -618,6 +618,11 @@ export class LocalWorkspaceBackend implements OperationBackend {
           truncated: false
         };
       }
+      const env = input.env === undefined ? undefined : ExecEnvSchema.safeParse(input.env);
+      if (env && !env.success) {
+        const message = env.error.issues[0]?.message ?? 'env is invalid';
+        return { ok: false, message, error: { code: 'INVALID_INPUT', message, retryable: false }, truncated: false };
+      }
       try {
         const result = await this.operationManager.execRun(
           this.workspaceId,
@@ -625,7 +630,8 @@ export class LocalWorkspaceBackend implements OperationBackend {
           typeof input.cwd === 'string' ? input.cwd : undefined,
           typeof input.timeoutMs === 'number' ? input.timeoutMs : 60_000,
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576,
-          signal
+          signal,
+          env?.data
         );
         if (result.exitCode !== 0) {
           const msg = `Command exited with ${result.exitCode}`;

@@ -1540,7 +1540,15 @@ idempotency rules above.
   shell syntax inside it are never parsed. The program resolves against the
   executor's login-shell `PATH`. `argv[0]` may not be a `NAME=value`
   assignment, `argv` cannot be `privileged`, and its bounds are the policy
-  descriptor's command bounds (`EXEC_ARGV_LIMITS`). It is request-owned and bounded by timeout/output
+  descriptor's command bounds (`EXEC_ARGV_LIMITS`). Optional `env` sets at
+  most 16 variables whose keys are on the platform allowlist
+  (`DEFAULT_EXEC_ENV_KEYS` in `packages/contracts/src/exec-env.ts`: `NODE_ENV`,
+  `CI`, `FORCE_COLOR`, `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*`), with values
+  of at most 1,024 characters. Keys that change how a program, its loader, the
+  shell or Git start (`PATH`, `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`, `LD_*`,
+  `GIT_*` and the others listed there) and keys that look like credentials are
+  refused whatever any list says; an error names the key and the rule, never
+  the value. `env` cannot be `privileged`. It is request-owned and bounded by timeout/output
   settings. Standard execution runs as user `10001:10001` with `--read-only` rootfs
   and dropped capabilities. When `privileged: true` is requested in `cloudflare-access` mode,
   it requires a valid `approvalGrantToken`. An unapproved request returns `PRIVILEGE_APPROVAL_REQUIRED`

@@ -573,7 +573,17 @@ runner publishes":
   several tokens, and the executor receives the analyzed array itself and
   runs it with no shell ([`brokered-exec.ts`](../apps/runner/src/agent-governance/brokered-exec.ts)).
   Any other shell string is refused as `COMMAND_UNSUPPORTED`; the broker never
-  wraps a command in `sh -c`. Editing a lockfile or package
+  wraps a command in `sh -c`. An agent may set environment variables only from
+  a closed allowlist ([`exec-env.ts`](../packages/contracts/src/exec-env.ts)),
+  which a policy's `envKeys` scope can narrow but never widen. The gate denies
+  a key that changes program, loader, shell or Git start-up (`PATH`,
+  `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`, `LD_*`, `GIT_*` and the others
+  listed there) or looks like a credential as `PLATFORM_ENV_FORBIDDEN`, and a
+  key outside the effective list as `ENV_NOT_ALLOWED`. Only key names enter the
+  action descriptor, its fingerprint and the receipt; values go to the
+  executor alone and the runner's logs redact `env`. `GOFLAGS` and
+  `PYTEST_ADDOPTS` can change what a test run executes, which adds nothing to
+  the repository code the admitted test command already runs. Editing a lockfile or package
   manifest is a `package_install` action, not an `edit`.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs

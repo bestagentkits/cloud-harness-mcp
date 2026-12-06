@@ -1,6 +1,7 @@
 import {
   AdvisorEffectSchema,
   AdvisorFallbackReasonSchema,
+  forbiddenExecEnvKey,
   type AdvisorEffect,
   type AdvisorFallbackReason,
   type AgentActionClass,
@@ -18,7 +19,7 @@ import {
 } from '@cloud-harness/contracts';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type GateEvaluator as GateEvaluatorPort } from './ports.js';
 import { analyzeCommand, DATA_ONLY_PROGRAMS, DOCKER_PROGRAMS, isValidBranchName, PRIVILEGE_PROGRAMS, programName, type GitPush } from './command-analysis.js';
-import { actionFingerprint, commandAdmitted, listAdmits, normalizeWorkspacePath, resolveEffectivePolicy } from './policy-merge.js';
+import { actionFingerprint, commandAdmitted, listAdmits, normalizeWorkspacePath, resolveEffectivePolicy, scopeList } from './policy-merge.js';
 
 /**
  * The single gate every agent action passes. `evaluateGate` is a pure function of the descriptor,
@@ -26,11 +27,12 @@ import { actionFingerprint, commandAdmitted, listAdmits, normalizeWorkspacePath,
  * preview and the execution broker all call it, so a preview cannot drift from enforcement.
  *
  * Precedence, evaluated in order (the first terminal outcome wins):
- *  1. Platform invariants (credentials, Docker, network escalation, paths outside the workspace, and a
- *     container runtime or privilege tool in program position after unwrapping launchers) -> DENY
+ *  1. Platform invariants (credentials, Docker, network escalation, paths outside the workspace, a
+ *     container runtime or privilege tool in program position after unwrapping launchers, and an
+ *     environment key that changes how programs start or names a credential) -> DENY
  *  2. Runtime facts: orphaned/unknown project, revoked grant, stale generation, stale policy, budget -> DENY
  *  3. Global hard-deny -> DENY
- *  4. Repository, branch, path, command, package and host scope (deny on a miss) -> DENY
+ *  4. Repository, branch, path, command, environment key, package and host scope (deny on a miss) -> DENY
  *  5. Class not in the global allowed classes -> DENY
  *  6. Project narrowing (project hard-deny, class removed) -> DENY
  *  7. Global or project mandatory approval -> REQUIRE_APPROVAL
@@ -152,6 +154,10 @@ function inspectUnchecked(descriptor: AgentActionDescriptor): Inspection {
       return { verdict: { decision: 'DENY', code: 'PLATFORM_PROTECTED_PATH', source: 'platform', detail: 'repository metadata (.git) is runner-owned' }, pushes: [] };
     }
   }
+  for (const key of descriptor.envKeys ?? []) {
+    // The reason names the rule, never a value: the descriptor carries key names only.
+    if (forbiddenExecEnvKey(key) !== null) return { verdict: { decision: 'DENY', code: 'PLATFORM_ENV_FORBIDDEN', source: 'platform', detail: 'an environment key is one the platform never lets a command set' }, pushes: [] };
+  }
   const argv = descriptor.command ?? [];
   if (argv.length === 0) return { pushes: [] };
   // Every program the argv runs, looking through launchers; a shell string is never read. The segments
@@ -246,6 +252,10 @@ function scopeViolation(
   }
   if (actionClass === 'test' && !descriptor.command) return deny('COMMAND_REQUIRED', 'test must name its command');
   if (descriptor.command && !commandAdmitted(scope.commands, descriptor.command)) return deny('COMMAND_NOT_ALLOWED', `${source} commands do not include this command`);
+  const envKeys = scopeList(scope, 'envKeys');
+  for (const key of descriptor.envKeys ?? []) {
+    if (!listAdmits('envKeys', envKeys, key)) return deny('ENV_NOT_ALLOWED', `${source} environment keys do not include a requested key`);
+  }
   if (actionClass === 'package_install') {
     const requested = descriptor.package;
     if (!requested) return deny('PACKAGE_REQUIRED', 'package_install must name its package');

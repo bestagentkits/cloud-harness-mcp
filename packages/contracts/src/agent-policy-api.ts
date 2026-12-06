@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { EXEC_ENV_LIMITS, PolicyEnvKeySchema } from './exec-env.js';
 import { RunnerPrincipalSelectorSchema } from './runner-api.js';
 
 /**
@@ -152,7 +153,12 @@ export const PolicyScopeSchema = z.object({
   commands: uniqueList(PolicyCommandSchema),
   packages: uniqueList(PolicyPackageSchema, undefined, true),
   registries: uniqueList(PolicyRegistrySchema, undefined, true),
-  networkHosts: uniqueList(PolicyNetworkHostSchema, undefined, true)
+  networkHosts: uniqueList(PolicyNetworkHostSchema, undefined, true),
+  /**
+   * Environment keys a command may set. Absent means the platform allowlist (`DEFAULT_EXEC_ENV_KEYS`);
+   * each entry must be covered by that list, so a policy can only narrow it.
+   */
+  envKeys: uniqueList(PolicyEnvKeySchema, EXEC_ENV_LIMITS.maxPolicyEntries).optional()
 }).strict();
 
 export const PolicyBudgetSchema = z.object({
@@ -254,6 +260,11 @@ export const AgentActionDescriptorSchema = z.object({
   paths: z.array(z.string().min(1).max(1_024).refine((value) => !value.includes('\0'), 'path cannot contain null bytes')).max(AGENT_POLICY_LIMITS.maxPathsPerAction).optional(),
   /** Program and arguments, as argv. */
   command: z.array(z.string().min(1).max(512).refine((value) => !value.includes('\0'), 'argument cannot contain null bytes')).min(1).max(AGENT_POLICY_LIMITS.maxCommandTokens).optional(),
+  /**
+   * Names of the environment variables the command sets, never their values. Any identifier is accepted
+   * here; the platform rule denies a forbidden key and the scope denies one the policy does not list.
+   */
+  envKeys: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/u, 'environment key must be an identifier')).max(EXEC_ENV_LIMITS.maxEntries).optional(),
   package: z.object({
     ecosystem: z.string().regex(/^[a-z0-9]{1,20}$/u),
     name: z.string().regex(/^[@A-Za-z0-9._/-]{1,200}$/u),
@@ -293,6 +304,7 @@ export const GATE_REASON_CODES = [
   'POLICY_STALE', 'GENERATION_STALE', 'GRANT_REVOKED', 'BUDGET_EXHAUSTED', 'PROJECT_POLICY_ORPHANED', 'PROJECT_UNKNOWN',
   'GLOBAL_HARD_DENY',
   'REPOSITORY_OUT_OF_SCOPE', 'BRANCH_REQUIRED', 'BRANCH_INVALID', 'BRANCH_OUT_OF_SCOPE', 'PATH_REQUIRED', 'PATH_OUT_OF_SCOPE',
+  'PLATFORM_ENV_FORBIDDEN', 'ENV_NOT_ALLOWED',
   'COMMAND_REQUIRED', 'COMMAND_NOT_ALLOWED', 'PACKAGE_REQUIRED', 'PACKAGE_NOT_ALLOWED', 'REGISTRY_NOT_ALLOWED',
   'HOST_REQUIRED', 'HOST_NOT_ALLOWED',
   'ACTION_CLASS_NOT_ALLOWED', 'PROJECT_HARD_DENY', 'PROJECT_CLASS_REMOVED',
