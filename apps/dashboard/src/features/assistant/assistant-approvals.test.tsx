@@ -9,7 +9,9 @@ import { DASHBOARD_PAGES } from '@/app/page-registry';
 import type { CurrentPage } from '@/app/route-identity';
 import { approvalFeedErrorText, shortDigest } from '@/features/approvals/approvals-model';
 import { registeredPageActions } from '@/lib/page-actions';
-import { AssistantApprovals } from './assistant-approvals';
+import { POLL_INTERVALS } from '@/lib/query-client';
+import { isSessionEnded, resetSessionStateForTests } from '@/lib/session-state';
+import { ASSISTANT_APPROVALS_LABEL, AssistantApprovals } from './assistant-approvals';
 import { createAssistantController } from './assistant-controller';
 
 const toasts = vi.hoisted(() => vi.fn());
@@ -45,7 +47,7 @@ const json = (status: number, body: unknown) => new Response(JSON.stringify(body
  * session bootstrap, the CSRF header and the same-origin credentials.
  */
 function fakeBff(options: { items?: unknown[]; feedStatus?: number; decision?: Response; preview?: Response } = {}) {
-  const calls: Call[] = [];
+  const calls: Call[] & { setItems?: (next: unknown[]) => void } = [];
   let items = options.items ?? [agentItem, activation];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
@@ -61,26 +63,29 @@ function fakeBff(options: { items?: unknown[]; feedStatus?: number; decision?: R
     }
     return json(404, { error: 'not_found', message: 'missing' });
   }));
+  calls.setItems = (next) => { items = next; };
   return calls;
 }
 
-function setup() {
+function setup(active = true) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(<QueryClientProvider client={queryClient}><AssistantApprovals /></QueryClientProvider>);
+  render(<QueryClientProvider client={queryClient}><AssistantApprovals active={active} /></QueryClientProvider>);
   return userEvent.setup();
 }
 
 const feedReads = (calls: Call[]) => calls.filter((call) => call.method === 'GET' && call.url.includes('/approvals?')).length;
 const decisions = (calls: Call[]) => calls.filter((call) => call.url.endsWith('/decision'));
 
-beforeEach(() => { toasts.mockReset(); });
-afterEach(() => { vi.unstubAllGlobals(); });
+beforeEach(() => { toasts.mockReset(); resetSessionStateForTests(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); resetSessionStateForTests(); });
 
 describe('assistant approval cards', () => {
   it('shows each pending item with its kind, workspace, short digest and expiry, and links activation and reconnect items to settings only', async () => {
     fakeBff({ items: [agentItem, activation, reconnect] });
     setup();
     const pane = await screen.findByTestId('assistant-approvals');
+    // A distinct name, so the Approvals page's own "Waiting on you" region is never ambiguous.
+    expect(screen.getByRole('region', { name: ASSISTANT_APPROVALS_LABEL })).toBe(pane);
     expect(within(pane).getByRole('heading', { name: 'Waiting on you (3)' })).toBeInTheDocument();
     const [agent, activationCard, reconnectCard] = within(pane).getAllByTestId('approval-item');
     expect(within(agent!).getByTestId('approval-item-kind')).toHaveTextContent('Agent action');
@@ -100,7 +105,7 @@ describe('assistant approval cards', () => {
 
   it('renders nothing while nothing is waiting', async () => {
     const calls = fakeBff({ items: [] });
-    const { container } = render(<QueryClientProvider client={new QueryClient()}><AssistantApprovals /></QueryClientProvider>);
+    const { container } = render(<QueryClientProvider client={new QueryClient()}><AssistantApprovals active /></QueryClientProvider>);
     await waitFor(() => expect(feedReads(calls)).toBe(1));
     expect(screen.queryByTestId('assistant-approvals')).toBeNull();
     expect(container).toBeEmptyDOMElement();
@@ -178,6 +183,52 @@ describe('assistant approval cards', () => {
     const card = await screen.findByTestId('approval-item');
     expect(card).toHaveTextContent('Expired');
     expect(within(card).queryByRole('button', { name: /Approve|Deny/u })).toBeNull();
+  });
+
+  it('polls the feed while the pane is open, so a request raised meanwhile appears', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const calls = fakeBff({ items: [] });
+    setup();
+    await waitFor(() => expect(feedReads(calls)).toBe(1));
+    calls.setItems!([agentItem]);
+    await vi.advanceTimersByTimeAsync(POLL_INTERVALS.standard);
+    expect(await screen.findByRole('button', { name: 'Approve: Run tests' })).toBeInTheDocument();
+    expect(feedReads(calls)).toBe(2);
+  });
+
+  it('does not poll while the pane is hidden', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const calls = fakeBff({ items: [] });
+    setup(false);
+    await waitFor(() => expect(feedReads(calls)).toBe(1));
+    await vi.advanceTimersByTimeAsync(POLL_INTERVALS.standard * 4);
+    expect(feedReads(calls)).toBe(1);
+  });
+
+  it('moves focus to a "nothing is waiting" line after the last card is decided', async () => {
+    fakeBff({ items: [agentItem] });
+    const user = setup();
+    await user.click(await screen.findByRole('button', { name: 'Deny: Run tests' }));
+    await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Deny' }));
+    const cleared = await screen.findByText('Nothing is waiting on you.');
+    await waitFor(() => expect(cleared).toHaveFocus());
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('moves focus to the list heading when the decided card is gone but others remain', async () => {
+    fakeBff({ items: [agentItem, activation] });
+    const user = setup();
+    await user.click(await screen.findByRole('button', { name: 'Approve: Run tests' }));
+    await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Approve' }));
+    const heading = await screen.findByRole('heading', { name: 'Waiting on you (1)' });
+    await waitFor(() => expect(heading).toHaveFocus());
+  });
+
+  it('ends the session on a 401 from the feed and still says requests may be waiting', async () => {
+    fakeBff({ feedStatus: 401 });
+    setup();
+    expect(await screen.findByTestId('assistant-approvals-unavailable')).toBeInTheDocument();
+    expect(isSessionEnded()).toBe(true);
   });
 
   it('says the inbox could not be loaded instead of hiding it, and retries on request', async () => {

@@ -15,7 +15,7 @@ Below the chat, the docked pane also shows what is [waiting on you](#approvals-i
 
 ## Approvals in the docked pane
 
-While requests wait for your decision, the docked pane shows them as cards under **Waiting on you**, the same pending list as the **Waiting on you** section of [Approvals](/dashboard/approvals#waiting-on-you). Each card names the kind of request, its workspace, when it expires and its shortened digest, and an agent action's **Details** shows the same redacted, bounded summary as on the Approvals page. **Hide** folds the list away; it disappears when nothing is waiting.
+While requests wait for your decision, the docked pane shows them as cards under **Waiting on you**, the same pending list as the **Waiting on you** section of [Approvals](/dashboard/approvals#waiting-on-you). Each card names the kind of request, its workspace, when it expires and its shortened digest, and an agent action's **Details** shows the same redacted, bounded summary as on the Approvals page. While the pane is open the list refreshes every 15 seconds (paused while the browser tab is in the background), so a request raised meanwhile appears without a reload. **Hide** folds the list away. When nothing is waiting the list is not shown; right after you decide the last card, a short *Nothing is waiting on you.* line takes its place.
 
 - **Approve** and **Deny** open the same confirmation as on the Approvals page, repeating the full digest the decision names. **Approve & remember** shows the runner's preview of the policy rule and the weakenings you confirm first.
 - **Activation** and **Reconnect** requests only offer **Open settings**, which opens the page where you resolve them.

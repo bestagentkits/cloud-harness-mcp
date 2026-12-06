@@ -182,6 +182,8 @@ export function useApprovalDecisions(onDecided: () => Promise<unknown>): {
   request: (pending: ApprovalDecisionRequest) => void;
   remember: (item: ApprovalFeedItem) => void;
   previewing: string | undefined;
+  /** Whether the confirmation is open; focus can move only once it closed. */
+  open: boolean;
   dialog: ReactNode;
 } {
   const [pending, setPending] = useState<ApprovalDecisionRequest | undefined>();
@@ -229,5 +231,5 @@ export function useApprovalDecisions(onDecided: () => Promise<unknown>): {
     />
   );
 
-  return { request: setPending, remember: (item) => void remember(item), previewing, dialog };
+  return { request: setPending, remember: (item) => void remember(item), previewing, open: pending !== undefined, dialog };
 }

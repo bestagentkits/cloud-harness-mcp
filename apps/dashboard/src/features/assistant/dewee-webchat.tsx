@@ -49,6 +49,8 @@ export type DeweeAssistantProps = {
   layout: AssistantLayout;
   /** The shell's docked pane; `null` until it renders. */
   paneHost: HTMLElement | null;
+  /** Whether the docked pane is shown; it stays mounted while hidden. */
+  paneOpen: boolean;
 };
 
 /**
@@ -64,7 +66,7 @@ export type DeweeAssistantProps = {
  * pane also lists pending approvals (`assistant-approvals.tsx`) as host-rendered cards the owner
  * decides; no page action reaches them.
  */
-export default function DeweeAssistant({ openSignal, layout, paneHost }: DeweeAssistantProps) {
+export default function DeweeAssistant({ openSignal, layout, paneHost, paneOpen }: DeweeAssistantProps) {
   const router = useRouter();
   const queryClient = useQueryClient();
   const current = useCurrentPage();
@@ -161,7 +163,7 @@ export default function DeweeAssistant({ openSignal, layout, paneHost }: DeweeAs
         <div className="flex min-h-0 flex-1 flex-col">
           <div ref={setSlot} className="min-h-0 flex-1" data-testid="dewee-assistant-pane-slot" />
           {/* Rendered by the host, outside the widget: the owner decides here, the model cannot. */}
-          <AssistantApprovals />
+          <AssistantApprovals active={paneOpen} />
           <ActionTimeline entries={timeline} />
         </div>,
         paneHost
