@@ -206,7 +206,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </aside>
       ) : null}
       {assistantSignal > 0 ? (
-        <Suspense fallback={null}><DeweeAssistant openSignal={assistantSignal} layout={preferences.assistantLayout} paneHost={docked ? paneHost : null} /></Suspense>
+        <Suspense fallback={null}><DeweeAssistant openSignal={assistantSignal} layout={preferences.assistantLayout} paneHost={docked ? paneHost : null} paneOpen={docked && paneOpen} /></Suspense>
       ) : null}
     </div>
   );
