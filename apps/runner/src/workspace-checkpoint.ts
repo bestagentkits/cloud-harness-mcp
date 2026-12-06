@@ -1,0 +1,83 @@
+import { z } from 'zod';
+
+/**
+ * The emergency checkpoint a workspace gets shortly before its hard wall TTL ends, or at expiry when
+ * that notice was missed. The worker builds the patch inside the executor (or a read-only, offline
+ * helper), so no repository-controlled Git runs in the runner; this module only checks what came back
+ * and renders the artifact.
+ */
+
+/** How long before `hardExpiresAt` the checkpoint is taken, at the latest reaper pass that is still this early. */
+export const EMERGENCY_CHECKPOINT_LEAD_MS = 60_000;
+/** Patch budget per checkpoint; the artifact quota can lower it further. */
+export const CHECKPOINT_MAX_PATCH_BYTES = 4_194_304;
+export const CHECKPOINT_MAX_FILE_BYTES = 262_144;
+/** Room kept for the header, which lists at most 200 skipped files with bounded names. */
+export const CHECKPOINT_HEADER_RESERVE_BYTES = 131_072;
+const MAX_LISTED_PATH_CHARS = 300;
+
+export type CheckpointTrigger = 'pre-expiry' | 'expiry';
+
+export const WorkerCheckpointSchema = z.object({
+  patch: z.string(),
+  files: z.number().int().min(0),
+  patchBytes: z.number().int().min(0),
+  skipped: z.array(z.object({ path: z.string(), reason: z.string().max(32) })).max(200),
+  skippedCount: z.number().int().min(0)
+});
+export type WorkerCheckpoint = z.infer<typeof WorkerCheckpointSchema>;
+
+/**
+ * Whether the reaper pass at `now` is the one to checkpoint: the hard deadline is still ahead but no
+ * later pass would come at least `EMERGENCY_CHECKPOINT_LEAD_MS` before it.
+ */
+export function emergencyCheckpointDue(hardExpiresAt: number, now: number, reaperIntervalMs: number): boolean {
+  return hardExpiresAt > now && hardExpiresAt - now <= EMERGENCY_CHECKPOINT_LEAD_MS + Math.max(0, reaperIntervalMs);
+}
+
+/** The patch budget that keeps the whole artifact within the per-artifact quota. */
+export function checkpointPatchBudget(maxArtifactBytes: number): number {
+  return Math.max(4_096, Math.min(CHECKPOINT_MAX_PATCH_BYTES, maxArtifactBytes - CHECKPOINT_HEADER_RESERVE_BYTES));
+}
+
+const safeNamePart = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 40);
+
+/** A path quoted as JSON, so a name with a newline cannot start a line of its own in the header. */
+const listedPath = (path: string) => JSON.stringify(path.length > MAX_LISTED_PATH_CHARS ? `${path.slice(0, MAX_LISTED_PATH_CHARS)}…` : path);
+
+export interface CheckpointArtifactInput {
+  readonly workspaceId: string;
+  readonly repositoryAlias?: string | undefined;
+  readonly trigger: CheckpointTrigger;
+  readonly capturedAt: number;
+  readonly hardExpiresAt: number;
+  readonly checkpoint: WorkerCheckpoint;
+}
+
+/**
+ * A patch file `git apply` accepts as is: the header lines come before the first `diff --git`, which
+ * Git skips. The header records what was captured and every skipped file with its reason.
+ */
+export function checkpointArtifact(input: CheckpointArtifactInput): { logicalName: string; content: Buffer } {
+  const stamp = new Date(input.capturedAt).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const logicalName = ['checkpoint', input.workspaceId, ...(input.repositoryAlias ? [safeNamePart(input.repositoryAlias)] : []), input.trigger, stamp]
+    .join('-').slice(0, 122) + '.patch';
+  const { checkpoint } = input;
+  const unlisted = checkpoint.skippedCount - checkpoint.skipped.length;
+  const lines = [
+    '# Cloud Harness emergency checkpoint',
+    `# workspace: ${input.workspaceId}`,
+    ...(input.repositoryAlias ? [`# repository: ${listedPath(input.repositoryAlias)}`] : []),
+    `# trigger: ${input.trigger}`,
+    `# captured: ${new Date(input.capturedAt).toISOString()}`,
+    `# hard deadline: ${new Date(input.hardExpiresAt).toISOString()}`,
+    `# files: ${checkpoint.files}, patch bytes: ${checkpoint.patchBytes}`,
+    '# contents: tracked changes and untracked files Git does not ignore, against HEAD; never .git/ or the environment',
+    `# skipped: ${checkpoint.skippedCount}`,
+    ...checkpoint.skipped.map((entry) => `#   ${listedPath(entry.path)} (${entry.reason})`),
+    ...(unlisted > 0 ? [`#   and ${unlisted} more`] : []),
+    '# restore: git apply <this file>',
+    ''
+  ];
+  return { logicalName, content: Buffer.from(`${lines.join('\n')}${checkpoint.patch}`, 'utf8') };
+}

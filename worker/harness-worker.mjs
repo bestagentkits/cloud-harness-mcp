@@ -264,6 +264,89 @@ async function git(args, options = {}) {
   return await command('git', gitArgs(args), { ...options, env: { ...gitEnvironment, ...options.env } });
 }
 
+/**
+ * The emergency checkpoint keeps only changed, non-ignored files that are neither Git metadata nor
+ * named like a credential store. The names below are skipped and listed, never read into the patch.
+ */
+const CHECKPOINT_CREDENTIAL_NAME = /^(?:\.env(?:\..*)?|\.envrc|\.netrc|_netrc|\.git-credentials|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.pgpass|\.htpasswd|\.dockercfg|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|asc|gpg))$/i;
+const CHECKPOINT_MAX_FILES = 1_000;
+const CHECKPOINT_MAX_SKIPPED_LISTED = 200;
+
+function checkpointSkipReason(path) {
+  const segments = path.split('/');
+  if (segments.some((segment) => segment === '.git')) return 'git-metadata';
+  if (CHECKPOINT_CREDENTIAL_NAME.test(segments.at(-1) ?? '')) return 'credential-like';
+  return undefined;
+}
+
+const boundedInteger = (value, fallback, min, max) => (Number.isSafeInteger(value) ? Math.min(max, Math.max(min, value)) : fallback);
+
+/**
+ * A unified diff of the tracked changes and the untracked files Git does not ignore, against HEAD (or
+ * the empty tree before the first commit), built on a throwaway index so the checkout and its index are
+ * never changed. External diff drivers and text conversion are off, so no repository-controlled program
+ * runs. Binary files, files over `maxFileBytes`, Git metadata, credential-shaped names and anything past
+ * the file or total byte budget are left out and returned in `skipped`.
+ */
+async function workspaceCheckpoint(input) {
+  const maxFileBytes = boundedInteger(input.maxFileBytes, 262_144, 1_024, 1_048_576);
+  const maxTotalBytes = boundedInteger(input.maxTotalBytes, 4_194_304, 4_096, 16_777_216);
+  const tempIndex = resolve(tmpdir(), `cloud-harness-checkpoint-index-${process.pid}-${randomBytes(6).toString('hex')}`);
+  const env = { ...gitEnvironment, GIT_INDEX_FILE: tempIndex, GIT_LITERAL_PATHSPECS: '1' };
+  const root = getWorkspaceRoot();
+  try {
+    const inside = await git(['rev-parse', '--is-inside-work-tree']);
+    if (inside.exitCode !== 0 || inside.output.trim() !== 'true') return fail('INVALID_INPUT', 'checkpoint needs a Git checkout');
+    try {
+      await writeFile(tempIndex, await readFile(resolve(root, '.git/index')));
+    } catch { /* no index yet: the throwaway index starts empty */ }
+    const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+    const base = head.exitCode === 0
+      ? 'HEAD'
+      : (await git(['hash-object', '-t', 'tree', '/dev/null'])).output.trim();
+    const added = await command('git', gitArgs(['add', '--intent-to-add', '--all']), { env, maxBytes: 65_536 });
+    if (added.exitCode !== 0) return fail('INTERNAL_ERROR', 'checkpoint could not list untracked files');
+    const listing = await command('git', gitArgs(['diff', base, '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv']), { env, maxBytes: 4_194_304, includeStderr: false });
+    if (listing.exitCode !== 0 && !listing.truncated) return fail('INTERNAL_ERROR', 'checkpoint could not list changed files');
+    const entries = listing.output.split('\0').filter(Boolean);
+    // A truncated listing may end inside an entry, so its last one is dropped and counted as skipped.
+    let unlisted = 0;
+    if (listing.truncated) { entries.pop(); unlisted = 1; }
+    const skipped = [];
+    const parts = [];
+    let totalBytes = 0;
+    let fileCount = 0;
+    for (const entry of entries) {
+      const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(entry);
+      if (!match) continue;
+      const path = match[3];
+      if (fileCount >= CHECKPOINT_MAX_FILES) { skipped.push({ path, reason: 'file-limit' }); continue; }
+      const denied = checkpointSkipReason(path);
+      if (denied) { skipped.push({ path, reason: denied }); continue; }
+      if (match[1] === '-' || match[2] === '-') { skipped.push({ path, reason: 'binary' }); continue; }
+      const info = await lstat(resolve(root, path)).catch(() => undefined);
+      if (info?.isFile() && info.size > maxFileBytes) { skipped.push({ path, reason: 'oversized' }); continue; }
+      const diff = await command('git', gitArgs(['diff', base, '--no-ext-diff', '--no-textconv', '--no-renames', '--', path]), { env, maxBytes: maxFileBytes * 2 + 4_096, includeStderr: false });
+      if (diff.truncated) { skipped.push({ path, reason: 'oversized' }); continue; }
+      if (diff.exitCode !== 0) { skipped.push({ path, reason: 'unreadable' }); continue; }
+      const bytes = Buffer.byteLength(diff.output);
+      if (totalBytes + bytes > maxTotalBytes) { skipped.push({ path, reason: 'total-limit' }); continue; }
+      parts.push(diff.output);
+      totalBytes += bytes;
+      fileCount += 1;
+    }
+    return ok('Workspace checkpoint', {
+      patch: parts.join(''),
+      files: fileCount,
+      patchBytes: totalBytes,
+      skipped: skipped.slice(0, CHECKPOINT_MAX_SKIPPED_LISTED),
+      skippedCount: skipped.length + unlisted
+    });
+  } finally {
+    try { await rm(tempIndex, { force: true }); } catch { /* cleanup temp index */ }
+  }
+}
+
 const DEFAULT_GIT_NAME = 'Cloud Harness Agent';
 const DEFAULT_GIT_EMAIL = 'agent@cloud-harness.local';
 
@@ -1890,6 +1973,7 @@ const handlers = {
         try { await rm(tempIndex, { force: true }); } catch { /* cleanup temp index */ }
       }
     }
+    if (mode === 'checkpoint') return await workspaceCheckpoint(input);
     if (mode === 'snapshot_commit') {
       const statusRes = await git(['status', '--short', '--untracked-files=all']);
       if (statusRes.exitCode !== 0) return fail('INTERNAL_ERROR', statusRes.output || 'git status failed');

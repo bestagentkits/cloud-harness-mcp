@@ -87,6 +87,9 @@ import {
 } from './github-pull-request-diff-and-file-pages.js';
 import type { GitHubBindingService } from './github-binding-service.js';
 import { ArtifactStoreError, type ArtifactMetadata, type ArtifactStore } from './artifact-store.js';
+import {
+  CHECKPOINT_MAX_FILE_BYTES, WorkerCheckpointSchema, checkpointArtifact, checkpointPatchBudget, emergencyCheckpointDue, type CheckpointTrigger
+} from './workspace-checkpoint.js';
 import { CONTENTS_PERMISSION_MISSING_REASON, type GitHubInstallationRecord, type GitHubInstallationStore } from './github-installation-store.js';
 import type { MetadataStore } from './metadata-store.js';
 import { OperationManager, type TrackedOperation } from './operation-manager.js';
@@ -692,6 +695,9 @@ export class WorkspaceService {
   private readonly instanceId: string;
   private readonly bootId: string = randomBytes(16).toString('hex');
   private readonly redactorCache = new Map<string, SecretSnapshotRedactor>();
+  /** Workspaces whose emergency checkpoint ran or is running, so each gets one. */
+  private readonly checkpointed = new Set<string>();
+  private readonly checkpointTasks = new Set<Promise<void>>();
   /**
    * Repository-guidance snapshots by workspace. A snapshot is reused only for the same workspace
    * generation and only while the worker reports an unchanged candidate fingerprint; a runner
@@ -1273,6 +1279,7 @@ export class WorkspaceService {
   async stop(): Promise<void> {
     this.beginShutdown();
     clearInterval(this.reaper);
+    await this.settleCheckpoints();
     await this.agentManager?.stop();
     await this.packageService?.shutdown();
   }
@@ -1451,6 +1458,7 @@ export class WorkspaceService {
             await removeContainer(claimed.containerName).catch(() => undefined);
           }
           this.markExpiredRecoverable(claimed, now);
+          if (claimed.hardExpiresAt <= now) this.startCheckpoint({ ...claimed, containerName: null }, 'expiry');
         }
       }
     }
@@ -2697,6 +2705,89 @@ export class WorkspaceService {
       return this.store.byId(record.id) ?? record;
     }
     return record;
+  }
+
+  /**
+   * Starts the workspace's emergency checkpoint unless it already has one. It runs beside the reaper, so
+   * a slow capture never delays enforcing another workspace's wall TTL. A pre-expiry capture that fails
+   * (the executor may be removed under it at the deadline) frees the slot, so the expiry trigger retries
+   * it from the retained checkout. Only the hard wall TTL triggers it: an idle expiry and an explicit
+   * close keep or discard the checkout as before.
+   */
+  private startCheckpoint(record: WorkspaceRecord, trigger: CheckpointTrigger): void {
+    if (!this.artifacts || this.checkpointed.has(record.id)) return;
+    this.checkpointed.add(record.id);
+    const retryAfterExpiry = () => {
+      if (trigger !== 'pre-expiry') return;
+      this.checkpointed.delete(record.id);
+      // The deadline may have passed while this capture ran; the expiry trigger then already saw the slot taken.
+      const current = this.store.byId(record.id);
+      if (current?.status === 'EXPIRED_RECOVERABLE' && current.hardExpiresAt <= Date.now()) this.startCheckpoint({ ...current, containerName: null }, 'expiry');
+    };
+    const task: Promise<void> = this.emergencyCheckpoint(record, trigger)
+      .then((captured) => { if (!captured) retryAfterExpiry(); }, () => { retryAfterExpiry(); })
+      .finally(() => { this.checkpointTasks.delete(task); });
+    this.checkpointTasks.add(task);
+  }
+
+  /** Waits for running checkpoints; shutdown and tests use it so no capture helper outlives its caller. */
+  private async settleCheckpoints(): Promise<void> {
+    while (this.checkpointTasks.size > 0) await Promise.allSettled([...this.checkpointTasks]);
+  }
+
+  /**
+   * Captures every checkout of the workspace into a retained artifact: tracked changes and untracked
+   * files Git does not ignore, as a patch built by the worker in the executor or an offline read-only
+   * helper. Git metadata, credential-shaped files, binary and oversized files are skipped and listed,
+   * the environment is never read, and the patch passes the workspace secret redactor before it is
+   * stored. Returns whether every checkout was captured (an empty change set counts as captured).
+   */
+  private async emergencyCheckpoint(record: WorkspaceRecord, trigger: CheckpointTrigger): Promise<boolean> {
+    const artifacts = this.requireArtifacts();
+    const repositories = this.store.workspaceRepositories(record.id);
+    const views = repositories.length === 0 ? [record] : repositories.map((entry) => scopedRecordView(record, entry));
+    let complete = true;
+    for (const view of views) {
+      try {
+        const response = await this.runRecoveryWorker(view, 'workspace_recover', {
+          mode: 'checkpoint',
+          maxFileBytes: CHECKPOINT_MAX_FILE_BYTES,
+          maxTotalBytes: checkpointPatchBudget(this.config.maxArtifactBytes)
+        });
+        if (!response.ok) throw new Error(response.error?.message ?? response.message);
+        const redactor = this.getRedactor(record.id);
+        const parsed = WorkerCheckpointSchema.parse(response.data);
+        const checkpoint = {
+          ...parsed,
+          patch: redactor.sanitizeString(parsed.patch),
+          skipped: parsed.skipped.map((entry) => ({ path: redactor.sanitizeString(entry.path), reason: entry.reason }))
+        };
+        if (!checkpoint.patch && checkpoint.skippedCount === 0) continue;
+        const capturedAt = Date.now();
+        const rendered = checkpointArtifact({
+          workspaceId: record.id, repositoryAlias: view.repositoryScope?.alias, trigger, capturedAt, hardExpiresAt: record.hardExpiresAt, checkpoint
+        });
+        const artifact = artifacts.create(record.ownerId, {
+          logicalName: rendered.logicalName,
+          content: rendered.content,
+          workspaceId: record.id,
+          ...(view.repositoryScope ? { repositoryId: view.repositoryScope.id, repositoryAlias: view.repositoryScope.alias } : {})
+        }, (database, _owner, created) => {
+          this.metadata?.recordAuditInTransaction(
+            database, record.ownerId, 'artifact.created', 'artifact', created.artifactId,
+            created.generation, { sizeBytes: created.sizeBytes, ...(created.repositoryId ? { repositoryId: created.repositoryId } : {}) }
+          );
+        });
+        this.auditWorkspaceOutcome(record.ownerId, 'workspace.checkpoint_created', view, {
+          trigger, artifactId: artifact.artifactId, files: checkpoint.files, skippedFiles: checkpoint.skippedCount
+        });
+      } catch (error) {
+        complete = false;
+        const reason = this.getRedactor(record.id).sanitizeString(error instanceof Error ? error.message : String(error)).slice(0, 500);
+        this.auditWorkspaceOutcome(record.ownerId, 'workspace.checkpoint_failed', view, { trigger, reason });
+      }
+    }
+    return complete;
   }
 
   /**
@@ -7125,6 +7216,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     this.store.deleteSecretSnapshot(claimed.id);
     this.store.reapWorkspaceMemories(claimed.ownerId, claimed.id);
     this.redactorCache.delete(claimed.id);
+    this.checkpointed.delete(claimed.id);
     this.guidanceCache.delete(claimed.id);
     for (const key of this.guidanceCache.keys()) {
       if (key.startsWith(`${claimed.id}:`)) this.guidanceCache.delete(key);
@@ -7470,6 +7562,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
     this.heartbeatLiveWork(this.store.active());
     for (const record of this.store.active()) {
+      if (record.status === 'ACTIVE' && emergencyCheckpointDue(record.hardExpiresAt, now, this.config.reaperIntervalSeconds * 1_000)) {
+        this.startCheckpoint(record, 'pre-expiry');
+      }
+    }
+    for (const record of this.store.active()) {
       if (record.status === 'ACTIVE' && (record.expiresAt <= now || record.hardExpiresAt <= now)) {
         const claimed = this.store.claimForExpiry(record.id, record.generation);
         if (claimed) {
@@ -7478,6 +7575,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
             await removeContainer(claimed.containerName).catch(() => undefined);
           }
           this.markExpiredRecoverable(claimed, now);
+          if (claimed.hardExpiresAt <= now) this.startCheckpoint({ ...claimed, containerName: null }, 'expiry');
         }
       } else if (record.status === 'ACTIVE') {
         const violation = await this.resourceViolation(record).catch(() => undefined);

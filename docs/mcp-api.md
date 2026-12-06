@@ -2031,6 +2031,33 @@ and
     one idle TTL after the last refresh. Queued or blocked tasks do not count
     until they start. Owner: `heartbeatLiveWork` in
     [`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts).
+  - **Emergency checkpoint:** on the last reaper pass that still comes at least
+    60 seconds before `hardExpiresAt`, the runner captures each checkout's
+    uncommitted work into a retained artifact named
+    `checkpoint-<workspaceId>[-<alias>]-pre-expiry-<UTC stamp>.patch`, which
+    `artifacts_list`, `artifacts_read` and `artifacts_restore` handle like any
+    other artifact (default artifact retention). It is a `git apply`-able patch
+    of the tracked changes and the untracked files Git does not ignore, against
+    `HEAD`; its header lists every file left out with the reason (`git-metadata`,
+    `credential-like`, `binary`, `oversized`, `total-limit`, `file-limit`,
+    `unreadable`). Nothing under `.git/` and no environment value is ever read
+    into it, credential-shaped names (`.env*`, `.git-credentials`, `.netrc`,
+    `*.pem`, `*.key`, `credentials*` and similar) are skipped, files over 256 KiB
+    are skipped, the patch is capped at 4 MiB (or less under the artifact
+    quota), and the workspace secret redactor runs over it before it is stored.
+    The worker builds it in the executor, or in an offline read-only helper when
+    the executor is not running, on a throwaway index with external diff drivers
+    and text conversion off. A workspace whose deadline arrives with less notice
+    (a lifetime shorter than the lead, a runner restart, or a failed earlier
+    capture) is captured once from its retained checkout right after expiry,
+    with `expiry` in the name. A workspace with no changes gets no artifact.
+    Each capture is audited as `workspace.checkpoint_created` or
+    `workspace.checkpoint_failed`. Only the hard wall TTL triggers it: an idle
+    expiry keeps the checkout for `workspace_recover`, and `workspace_close` is
+    the owner's decision to discard it. Owners:
+    [`apps/runner/src/workspace-checkpoint.ts`](../apps/runner/src/workspace-checkpoint.ts)
+    and `workspaceCheckpoint` in
+    [`worker/harness-worker.mjs`](../worker/harness-worker.mjs).
   - **Long routines:** renewal extends only the idle lease and never passes
     `hardExpiresAt`. A routine that holds one workspace for about an hour opens
     it with `ttlSeconds: 3600` on an instance whose ceiling allows it, and checks
