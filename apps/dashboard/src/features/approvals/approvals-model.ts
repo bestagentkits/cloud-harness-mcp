@@ -356,19 +356,18 @@ export type ApprovalRememberPreview = {
   scopeWarning: string;
 };
 
-export const APPROVAL_FEED_KIND_LABELS: Record<ApprovalFeedKind, string> = {
-  agent_action: 'Agent actions', privilege_grant: 'Privilege requests', package_plan: 'Package plans',
-  activation: 'Activation requests', reauthorization: 'Reconnect requests'
+/** Each kind's names: `group` heads a list grouped by kind, `item` names the kind on a single card. */
+export const APPROVAL_FEED_KIND_NAMES: Record<ApprovalFeedKind, { group: string; item: string }> = {
+  agent_action: { group: 'Agent actions', item: 'Agent action' },
+  privilege_grant: { group: 'Privilege requests', item: 'Privilege request' },
+  package_plan: { group: 'Package plans', item: 'Package plan' },
+  activation: { group: 'Activation requests', item: 'Activation request' },
+  reauthorization: { group: 'Reconnect requests', item: 'Reconnect request' }
 };
+export const approvalItemKindLabel = (item: ApprovalFeedItem): string => APPROVAL_FEED_KIND_NAMES[item.kind as ApprovalFeedKind]?.item ?? 'Other request';
 export const APPROVAL_FEED_STATE_LABELS: Record<string, string> = {
   PENDING: 'Pending', APPROVED: 'Approved', DENIED: 'Denied', EXPIRED: 'Expired', CONSUMED: 'Approved and used', RESOLVED: 'Resolved'
 };
-/** One item's kind, as a card that is not grouped by kind names it. */
-export const APPROVAL_FEED_KIND_LABEL: Record<ApprovalFeedKind, string> = {
-  agent_action: 'Agent action', privilege_grant: 'Privilege request', package_plan: 'Package plan',
-  activation: 'Activation request', reauthorization: 'Reconnect request'
-};
-export const approvalItemKindLabel = (item: ApprovalFeedItem): string => APPROVAL_FEED_KIND_LABEL[item.kind as ApprovalFeedKind] ?? 'Other request';
 /** Item ids by kind, the same prefixes the runner issues; anything else is never sent back to the BFF. */
 export const APPROVAL_FEED_ITEM_ID = /^(?:apv|pvg|pkp|oar|rea)_[a-f0-9]{32}$/u;
 /** The Dashboard pages an item may link to; the server picks one, and the page still checks it. */
@@ -422,7 +421,7 @@ export function approvalItemHref(item: ApprovalFeedItem): string | undefined {
 /** Pending items grouped by kind, in a fixed order, with empty groups left out. */
 export function groupApprovalItems(items: readonly ApprovalFeedItem[]): Array<{ kind: string; label: string; items: ApprovalFeedItem[] }> {
   const known = APPROVAL_FEED_KINDS as readonly string[];
-  const groups = APPROVAL_FEED_KINDS.map((kind) => ({ kind, label: APPROVAL_FEED_KIND_LABELS[kind], items: items.filter((item) => item.kind === kind) }));
+  const groups = APPROVAL_FEED_KINDS.map((kind) => ({ kind, label: APPROVAL_FEED_KIND_NAMES[kind].group, items: items.filter((item) => item.kind === kind) }));
   const other = items.filter((item) => !known.includes(item.kind));
   return [...groups, { kind: 'other', label: 'Other requests', items: other }].filter((group) => group.items.length > 0);
 }
