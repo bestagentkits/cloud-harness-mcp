@@ -303,4 +303,17 @@ describe('static agent model profiles', () => {
     expect(priced.cacheWriteMicrosPerMillionTokens).toBe(1_250);
     expect(() => AgentModelProfileSchema.parse({ ...profile, cacheWriteMicrosPerMillionTokens: -1 })).toThrow();
   });
+
+  it('accept an optional thinking level, absent by default', () => {
+    const profile = {
+      id: 'static-1', displayName: 'Static', provider: 'openai', model: 'gpt-5',
+      inputMicrosPerMillionTokens: 1_000, outputMicrosPerMillionTokens: 2_000,
+      maxInputTokens: 1_000, maxOutputTokens: 100, maxCostMicros: 1_000, maxProxyOperations: ['files_read']
+    };
+    expect(AgentModelProfileSchema.parse(profile).thinkingLevel).toBeUndefined();
+    expect(AgentModelProfileSchema.parse({ ...profile, thinkingLevel: 'low' }).thinkingLevel).toBe('low');
+    expect(() => AgentModelProfileSchema.parse({ ...profile, thinkingLevel: 'max' })).toThrow();
+    // Image input needs the catalog, which a static profile has not got.
+    expect(() => AgentModelProfileSchema.parse({ ...profile, imageInput: true })).toThrow();
+  });
 });

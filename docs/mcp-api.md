@@ -427,7 +427,8 @@ are the executable `TOOL_SCHEMA_BY_NAME` and `Agent*DataSchema` definitions in
 [`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts)
 and
 [`packages/contracts/src/runner-api.ts`](../packages/contracts/src/runner-api.ts).
-Agent calls do not refresh the parent workspace idle TTL.
+Agent calls themselves do not refresh the parent workspace idle TTL, but a
+running agent keeps it alive (see the lease heartbeat under workspace lifecycle).
 
 - `agent_spawn` durably reserves the prompt, budgets, profile, parent, and
   requested proxy-tool subset before launch. Its result is an acknowledgement
@@ -470,7 +471,46 @@ Agent calls do not refresh the parent workspace idle TTL.
   [`apps/runner/src/agent-manager.ts`](../apps/runner/src/agent-manager.ts)):
   `null` while non-terminal, on `SUCCEEDED`, or when no reason is recorded, and
   `UNCLASSIFIED` for runtime/provider errors or custom cancel text that the
-  runner cannot classify honestly at read time. It also
+  runner cannot classify honestly at read time. A model request that fails
+  before any response arrives (a transport error, or a provider 429, 502 or 503
+  that the model gateway marks `x-should-retry: true`) is retried a bounded
+  number of times with jittered backoff, honouring `Retry-After`; the retry
+  waits of each request stay within half of the agent's deadline (a bound per
+  request, not for the whole run), and a longer `Retry-After` fails the
+  request at once. Each attempt is a separate
+  gateway request that reserves and settles against the same lease, so retries
+  never escape the hard budget; a failed attempt keeps its whole reservation. A gateway budget refusal or bound is marked
+  `x-should-retry: false` and is never retried. When retries are spent, the run
+  ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` (provider
+  throttling) or `PROVIDER_TRANSIENT` (provider unavailable, transport failure
+  or request timeout), never `LIMIT_EXCEEDED`; the policy is owned by
+  [`apps/agent-runtime/src/session-policy.ts`](../apps/agent-runtime/src/session-policy.ts).
+  The runner tells the agent a model window no larger than one request the
+  gateway accepts: the gateway counts one input token per request byte, so the
+  window's input share is the smaller of the profile's per-request input bound
+  and the agent's `maxInputTokens`, divided by four bytes per token, plus an
+  output cap no larger than `maxOutputTokens` or the profile's output bound. For
+  a saved profile whose model the cached model catalog knows, the catalog's
+  context window and output limit narrow it further, never widen it (owner:
+  [`apps/runner/src/agent-model-window.ts`](../apps/runner/src/agent-model-window.ts)).
+  When the conversation passes three quarters of the window's input room, the
+  agent summarises its older turns and keeps the recent ones (auto-compaction;
+  it stays off when the input room is under 4,096 tokens). The summarising call
+  is an ordinary gateway request on the same lease, reserved, charged and
+  refused like any other, and the agent's log shows `context compaction`
+  notices; a refused summary ends the run `LIMIT_EXCEEDED` as any other budget
+  refusal does.
+  A saved profile may opt in to model thinking (`thinkingLevel`: `minimal`,
+  `low`, `medium` or `high`; absent means `off`) and to image input
+  (`imageInput: true`). The start record carries the thinking level, and
+  reasoning tokens are charged by the gateway as output against the same
+  `maxOutputTokens` and `maxCostMicros`. Image input reaches the agent only when
+  the cached model catalog reports vision for the model, and the gateway
+  reserves its fixed per-image input charge against the lease before the
+  request is sent. No agent tool returns images today and an agent has no
+  other image source, so the opt-in has no effect yet; it only permits images
+  once a source exists.
+  It also
   reports `lease`, the gateway lease accounting the runner enforces: its
   `state` (`reserved`, `issuing`, `settled`, `unreconciled` or `released`),
   `reservedMicros`, `chargedMicros`, the settlement's token dimensions
@@ -513,8 +553,9 @@ Agent calls do not refresh the parent workspace idle TTL.
   replay class counts as a mutation. `RAISE_BUDGET` is advised for a TTL
   timeout and for a `LIMIT_EXCEEDED` run whose `terminalReasonCode` is
   `OUTPUT_BYTES_EXHAUSTED`, `USAGE_RECORDS_EXHAUSTED`, or
-  `GATEWAY_BUDGET_REFUSED`; provider throttling, a per-request bound or any
-  other limit gets `INSPECT_LOGS`. Live results include the same `lease` and
+  `GATEWAY_BUDGET_REFUSED`; provider throttling (`PROVIDER_RATE_LIMITED`,
+  `PROVIDER_TRANSIENT`), a per-request bound or any other limit gets
+  `INSPECT_LOGS`. Live results include the same `lease` and
   `lineageSpend` projections as `agent_status`. When the owner also set
   `AGENT_MISSIONS_ENABLED`, `agent_result` includes `latestCheckpoint`
   (`AgentCheckpointSummarySchema` in
@@ -907,6 +948,10 @@ The Dashboard keeps the owner's decisions:
   upstream URL is refused the same way before any request is sent, and audited
   as `model_connection.refused`. `model_profile_validate` reports the same
   escalations without writing, and the Dashboard can save every one of them.
+- **Model options are not escalations.** Turning `thinkingLevel` or
+  `imageInput` on or off raises no limit or price: thinking and image input
+  are charged against the profile's unchanged token and cost limits, so an
+  update that changes only them is allowed.
 - **A create has no baseline.** The other rules compare a change with the
   profile's current revision, so only an unbound Custom upstream can refuse a
   create: its limits, override prices, and proxy operations are what the
@@ -2100,6 +2145,61 @@ idempotency rules above.
     [`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts)
     and the bounds in
     [`packages/contracts/src/workspace-lifecycle.ts`](../packages/contracts/src/workspace-lifecycle.ts).
+  - **Lease heartbeat:** every reaper pass, and before a `workspace_open`
+    counts the active-workspace quota, the runner refreshes the idle lease of
+    each `ACTIVE` workspace with live work: a running agent, a running task,
+    operation or terminal, or a shell or session used (opened, written to, read
+    from, or producing output) within the workspace idle TTL. A shell or session
+    left open but unused stops counting, so it never pins the workspace until the
+    wall TTL. The refresh is the same
+    one a tool call makes: it moves only `expiresAt` and `lastActivityAt`, never
+    passes `hardExpiresAt` and never changes the wall TTL, so a busy workspace
+    still ends at its hard deadline. Once the work stops, the workspace idles out
+    one idle TTL after the last refresh. Queued or blocked tasks do not count
+    until they start. Owner: `heartbeatLiveWork` in
+    [`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts).
+  - **Emergency checkpoint:** on the last reaper pass that still comes at least
+    60 seconds before `hardExpiresAt`, the runner captures each checkout's
+    uncommitted work into a retained artifact named
+    `checkpoint-<workspaceId>[-<alias>]-<trigger>-<UTC stamp>.patch` (trigger
+    `pre-expiry`, `expiry` or `drain`), which `artifacts_list`, `artifacts_read`
+    and `artifacts_restore` handle like any other artifact (default artifact
+    retention). It is a `git apply`-able patch of the tracked changes and the
+    untracked files Git does not ignore, against `HEAD`; its header lists every
+    file left out with the reason (`git-metadata`, `credential-like`, `binary`,
+    `oversized`, `total-limit`, `file-limit`, `time-limit`, `unreadable`).
+    Nothing under `.git/` and no environment value is ever read into it,
+    credential-shaped names (`.env*`, `.git-credentials`, `.netrc`, `*.pem`,
+    `*.key`, `credentials*`, kubeconfig files, `*.tfstate`, `.terraformrc`,
+    `.docker/config.json`, `service-account*.json` and similar) are skipped,
+    binary and non-UTF-8 files and files over 256 KiB are skipped, and the patch
+    is capped at 4 MiB, or less when the artifact quota or the worker response
+    cap (derived from `MAX_OUTPUT_BYTES`) is smaller: files past the cap are
+    skipped as `total-limit` rather than losing the capture. The worker stops
+    diffing after its time budget and skips the files it did not reach as
+    `time-limit`. The workspace secret redactor runs over the patch before it
+    is stored. The worker builds it in the executor, or in an offline read-only
+    helper when the executor is not running, on a throwaway index with no
+    repository-controlled program: hooks, fsmonitor, external diff drivers,
+    text conversion and every configured filter driver are off. A workspace
+    whose deadline arrives with less notice (a lifetime shorter than the lead,
+    a runner restart, or a failed earlier capture) is captured once from its
+    retained checkout right after expiry, with `expiry` in the name. On a
+    graceful runner stop, each workspace with a running executor gets a
+    best-effort `drain` capture: at most two at once, within five seconds in
+    total, never holding the stop past that; the workspace itself stays open.
+    A wall-TTL capture still running at the stop shares that bound and is
+    aborted with the drain captures when it runs out. A workspace with no
+    changes gets no artifact, and a `drain` capture whose patch matches the
+    workspace's latest stored checkpoint stores nothing new
+    (`workspace.checkpoint_unchanged`). Each capture is otherwise audited as
+    `workspace.checkpoint_created` or `workspace.checkpoint_failed` with its
+    trigger. An idle expiry keeps the checkout for `workspace_recover`, and
+    `workspace_close` is the owner's decision to discard it, so neither takes a
+    checkpoint. Owners:
+    [`apps/runner/src/workspace-checkpoint.ts`](../apps/runner/src/workspace-checkpoint.ts)
+    and `workspaceCheckpoint` in
+    [`worker/harness-worker.mjs`](../worker/harness-worker.mjs).
   - **Long routines:** renewal extends only the idle lease and never passes
     `hardExpiresAt`. A routine that holds one workspace for about an hour opens
     it with `ttlSeconds: 3600` on an instance whose ceiling allows it, and checks

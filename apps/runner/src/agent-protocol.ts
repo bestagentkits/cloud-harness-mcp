@@ -1,6 +1,6 @@
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
-import { AgentProxyOperationSchema, HarnessError } from '@cloud-harness/contracts';
+import { AgentProxyOperationSchema, HarnessError, type AgentThinkingLevel } from '@cloud-harness/contracts';
 
 // Wire limits must remain aligned with apps/agent-runtime/src/protocol-schemas.ts.
 export const MAX_PROTOCOL_RECORD_BYTES = 8 * 1024 * 1024;
@@ -103,7 +103,12 @@ export type AgentStartRecord = {
     id: string;
     name: string;
     api: 'openai-completions' | 'openai-responses';
-    reasoning: false;
+    /** True exactly when the profile opted in to a thinking level. */
+    reasoning: boolean;
+    /** The profile's thinking level; absent is off. */
+    thinkingLevel?: Exclude<AgentThinkingLevel, 'off'>;
+    /** Present only when the model may receive images; absent is text only. */
+    input?: readonly ['text', 'image'];
     contextWindow: number;
     maxTokens: number;
     cost: { input: number; output: number; cacheRead: number; cacheWrite: number };

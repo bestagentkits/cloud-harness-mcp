@@ -179,6 +179,8 @@ Explicitly renew the active workspace idle lease or reactivate a recoverable exp
   `ok: true` but sets `leaseCapped: true`, `requestedExpiresAt`, and a
   `leaseWarnings` entry; check `leaseCapped` before a long step and plan to
   push, finalize, or open a fresh workspace before `hardExpiresAt`.
+- Live agents, tasks, terminals and recently used shells or sessions refresh
+  the idle lease up to `hardExpiresAt`; see [checkpoints](artifacts.md#emergency-checkpoints).
 
 <!-- cloudharness-example:workspace_lease_renew
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","extensionSeconds":3600}

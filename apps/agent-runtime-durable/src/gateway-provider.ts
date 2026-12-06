@@ -33,7 +33,7 @@ export function createGatewayProvider(gatewayBaseUrl: string, start: DurableStar
     provider: GATEWAY_PROVIDER_ID,
     baseUrl,
     reasoning: start.model.reasoning,
-    input: ['text'],
+    input: start.model.input ? [...start.model.input] : ['text'],
     cost: start.model.cost,
     contextWindow: start.model.contextWindow,
     maxTokens: start.model.maxTokens

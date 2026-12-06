@@ -1106,6 +1106,10 @@ describe('contracts', () => {
     };
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'GATEWAY_BUDGET_REFUSED' })).not.toThrow();
+    // Provider throttling and transient failures have their own codes, apart from a budget refusal.
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'PROVIDER_RATE_LIMITED' })).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'PROVIDER_TRANSIENT' })).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'PROVIDER_THROTTLED' })).toThrow();
     // The ledger can hold no row for a lease, which the projection reports rather than inventing.
     expect(() => AgentStatusDataSchema.parse({ ...data, lease: null, lineageSpend: null })).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, lineageSpend: { ...data.lineageSpend, limitMicros: null, remainingMicros: null } })).not.toThrow();

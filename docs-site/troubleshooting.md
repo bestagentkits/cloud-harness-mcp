@@ -578,3 +578,11 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 **Fix:**
 1. Close the duplicate (`workspace_close`, `shell_close`, `sessions_close`, `tasks_cancel`).
 2. When a lost response may be retried, pass your own `idempotencyKey` and reuse it on the retry; the same key and input return the original result.
+
+### 47. An agent ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` or `PROVIDER_TRANSIENT`
+**Cause:** The model provider kept throttling the agent (`PROVIDER_RATE_LIMITED`, reason `model provider rate limited: ...`) or kept failing before it answered (`PROVIDER_TRANSIENT`, reason `model provider unavailable: ...`: a 502 or 503, a dropped connection or a request timeout). The agent already retried each request a few times with backoff, honouring the provider's `Retry-After`; the waits for one request stay within half of the agent's deadline, a bound per request rather than for the whole run. A `Retry-After` longer than the retry limit fails the request at once rather than waiting out the deadline. Every attempt was charged to the agent's lease like any other request, and a failed attempt keeps its whole reservation, so retries use up budget even though they never pass the hard limit. This is not an exhausted budget: a lease refusal ends the run `LIMIT_EXCEEDED` with `GATEWAY_BUDGET_REFUSED` and is never retried.
+
+**Fix:**
+1. Raising the agent's budget does not help. Wait for the provider's limit to reset, or pick another model profile.
+2. Continue the work with `continueFrom` when `agent_status` reports `session.continuable: true`, or spawn a new agent.
+3. If it happens on every run, check the provider account's rate limits and status page with the operator.

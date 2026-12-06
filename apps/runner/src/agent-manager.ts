@@ -21,6 +21,7 @@ import {
   type AgentStatus,
   type AgentTerminalReasonCode,
   type GuidanceProfile,
+  type ModelProviderKind,
   type RepositoryGuidanceSnapshot,
   type RunnerAgentsConfig,
   type RunnerOperation,
@@ -53,6 +54,8 @@ import {
 import { AgentEventStore } from './agent-event-store.js';
 import type { AgentCheckpointStore } from './agent-checkpoints.js';
 import type { ModelProfileStateRepository } from './model-profile-state-repository.js';
+import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
+import { agentModelWindow } from './agent-model-window.js';
 import {
   DockerAgentGatewayControl,
   isDefiniteIssueRefusal,
@@ -92,6 +95,10 @@ type PricedAgentModelProfile = AgentModelProfile & {
   /** The ledger key of the stable profile: a saved profile's id, or the static profile's id, namespaced. */
   spendProfileKey: string;
   revisionId: string | null;
+  /** The cached catalog's limits and capabilities of a saved profile's model, when it knows them. */
+  catalog?: CachedModelCapabilities | undefined;
+  /** A saved profile's image input opt-in; static profiles have none. */
+  imageInput?: boolean | undefined;
 };
 
 const BROKERED_ONLY: ReadonlySet<AgentProxyOperation> = new Set(BROKERED_ONLY_PROXY_OPERATIONS);
@@ -216,6 +223,11 @@ export type AgentManagerDependencies = {
    * reads). Absent means never: only a coding workflow's broker can execute them.
    */
   permitsBrokeredOperations?: ((ownerId: string, workspaceId: string) => boolean) | undefined;
+  /**
+   * The cached model catalog's limits and capabilities of a saved profile's model. Never makes a
+   * provider request; absent or unknown means the window is derived from the profile and budget alone.
+   */
+  modelCapabilities?: ((provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined) | undefined;
 };
 
 /**
@@ -270,6 +282,9 @@ export function classifyTerminalReason(record: Pick<AgentRecord, 'status' | 'ter
   if ((record.status === 'LIMIT_EXCEEDED' || record.status === 'FAILED') && GATEWAY_BUDGET_REFUSAL.test(reason)) {
     return 'GATEWAY_BUDGET_REFUSED';
   }
+  // Fixed prefixes the agent runtimes put on a provider failure once its bounded retries are spent.
+  if (record.status === 'FAILED' && reason.startsWith('model provider rate limited: ')) return 'PROVIDER_RATE_LIMITED';
+  if (record.status === 'FAILED' && reason.startsWith('model provider unavailable: ')) return 'PROVIDER_TRANSIENT';
   if (
     record.status === 'INTERRUPTED'
     && (reason.startsWith('agent runtime exited before terminal record') || reason === 'agent runtime failed')
@@ -2039,7 +2054,10 @@ export class AgentManager {
           maxInputTokens: rev.limits.maxInputTokens,
           maxOutputTokens: rev.limits.maxOutputTokens,
           maxCostMicros: rev.limits.maxCostMicros,
-          maxProxyOperations: rev.maxProxyOperations
+          maxProxyOperations: rev.maxProxyOperations,
+          ...(rev.thinkingLevel ? { thinkingLevel: rev.thinkingLevel } : {}),
+          imageInput: rev.imageInput === true,
+          catalog: this.catalogCapabilities(provider, rev.model)
         };
       }
     }
@@ -2055,6 +2073,15 @@ export class AgentManager {
       spendProfileKey: staticProfileSpendKey(staticProfile.id),
       revisionId: null
     };
+  }
+
+  private catalogCapabilities(provider: ModelProviderKind, model: string): CachedModelCapabilities | undefined {
+    try {
+      return this.dependencies.modelCapabilities?.(provider, model);
+    } catch {
+      // The catalog only narrows the window; without it the profile and budget still bound it.
+      return undefined;
+    }
   }
 
   private publicStatus(record: AgentRecord) {
@@ -2170,13 +2197,27 @@ export class AgentManager {
     session: AgentRuntimeSession,
     toolOutcomes: readonly AgentToolOutcome[]
   ): AgentStartRecord {
-    const contextWindow = Math.min(2_000_000, profile.maxInputTokens + profile.maxOutputTokens);
+    const { contextWindow, maxTokens } = agentModelWindow({
+      profileMaxInputTokens: profile.maxInputTokens,
+      profileMaxOutputTokens: profile.maxOutputTokens,
+      budgetMaxInputTokens: record.budget.maxInputTokens,
+      budgetMaxOutputTokens: record.budget.maxOutputTokens,
+      catalog: profile.catalog
+    });
+    const thinkingLevel = profile.thinkingLevel ?? 'off';
+    // Images only when the owner opted in and the catalog reports that the model accepts them.
+    const imageInput = profile.imageInput === true && profile.catalog?.vision === true;
     const base: AgentStartRecord = {
       type: 'start', requestId: randomUUID(), agentId: record.id, prompt, tools: record.proxyOperations,
       gateway: { profile: profile.id, lease },
       model: {
-        id: profile.model, name: profile.displayName, api: profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions', reasoning: false,
-        contextWindow, maxTokens: Math.min(record.budget.maxOutputTokens, profile.maxOutputTokens, contextWindow),
+        id: profile.model, name: profile.displayName, api: profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions',
+        // A model marked reasoning is sent an explicit effort even when thinking is off, which
+        // some providers refuse, so it is marked only when the profile opted in.
+        reasoning: thinkingLevel !== 'off',
+        ...(thinkingLevel === 'off' ? {} : { thinkingLevel }),
+        ...(imageInput ? { input: ['text', 'image'] as const } : {}),
+        contextWindow, maxTokens,
         cost: {
           input: profile.inputMicrosPerMillionTokens / 1_000_000,
           output: profile.outputMicrosPerMillionTokens / 1_000_000,

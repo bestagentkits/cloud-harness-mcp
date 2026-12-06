@@ -101,6 +101,12 @@ export const AgentModelPricingSchema = z.object({
 });
 export type AgentModelPricing = z.infer<typeof AgentModelPricingSchema>;
 
+// How much the model reasons before it answers. Reasoning tokens are output tokens: the
+// gateway counts them against the request's reserved output cap and the lease's output and
+// cost budgets, so a level never raises a spend limit. Absent means `off`.
+export const AgentThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high']);
+export type AgentThinkingLevel = z.infer<typeof AgentThinkingLevelSchema>;
+
 export const AgentModelLimitsSchema = z.object({
   maxInputTokens: z.number().int().positive(),
   maxOutputTokens: z.number().int().positive(),
@@ -127,6 +133,11 @@ export const AgentModelProfileInputSchema = z.object({
   pricing: AgentModelPricingSchema,
   limits: AgentModelLimitsSchema,
   maxProxyOperations: z.array(AgentProxyOperationSchema).min(1).max(AgentProxyOperationSchema.options.length),
+  // Opt-in reasoning; absent is `off`.
+  thinkingLevel: AgentThinkingLevelSchema.optional(),
+  // Opt-in image input. It takes effect only while the cached model catalog reports that
+  // the model accepts images; each image part is reserved at a fixed token floor.
+  imageInput: z.boolean().optional(),
   // A draft connection check of this exact route; the runner attaches its stored
   // result to the new revision on a full match and otherwise ignores it.
   verificationRef: ModelVerificationRefSchema.optional(),
@@ -143,6 +154,9 @@ export const AgentModelProfileUpdateInputSchema = z.object({
   pricing: AgentModelPricingSchema.optional(),
   limits: AgentModelLimitsSchema.optional(),
   maxProxyOperations: z.array(AgentProxyOperationSchema).min(1).max(AgentProxyOperationSchema.options.length).optional(),
+  // Absent keeps the current revision's choice.
+  thinkingLevel: AgentThinkingLevelSchema.optional(),
+  imageInput: z.boolean().optional(),
   expectedGeneration: z.number().int().positive(),
   verificationRef: ModelVerificationRefSchema.optional(),
   catalogPriceRef: ModelCatalogPriceRefSchema.optional()
@@ -162,6 +176,9 @@ export const AgentModelProfileRevisionSchema = z.object({
   priceProvenance: AgentModelPriceProvenanceSchema,
   limits: AgentModelLimitsSchema,
   maxProxyOperations: z.array(AgentProxyOperationSchema),
+  // Present only when opted in, so a revision without them keeps its earlier shape and digest.
+  thinkingLevel: AgentThinkingLevelSchema.exclude(['off']).optional(),
+  imageInput: z.literal(true).optional(),
   digest: z.string(),
   createdAt: z.number().int()
 }).strict();
@@ -277,7 +294,9 @@ export const ModelProfileValidatedRevisionSchema = z.object({
   pricing: AgentModelPricingSchema,
   priceProvenance: AgentModelPriceProvenanceSchema,
   limits: AgentModelLimitsSchema,
-  maxProxyOperations: z.array(AgentProxyOperationSchema)
+  maxProxyOperations: z.array(AgentProxyOperationSchema),
+  thinkingLevel: AgentThinkingLevelSchema.exclude(['off']).optional(),
+  imageInput: z.literal(true).optional()
 }).strict();
 export type ModelProfileValidatedRevision = z.infer<typeof ModelProfileValidatedRevisionSchema>;
 

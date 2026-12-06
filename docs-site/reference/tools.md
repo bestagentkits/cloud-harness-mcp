@@ -1439,6 +1439,8 @@ Dry-run a profile create (action "create" with the model_profile_create fields) 
 | `pricing` | `object` | No | — |
 | `limits` | `object` | No | — |
 | `maxProxyOperations` | string[] | No | — |
+| `thinkingLevel` | `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` | No | — |
+| `imageInput` | `boolean` | No | — |
 | `verificationRef` | `string` | No | pattern: `^vref_[A-Za-z0-9_-]{20,80}$` |
 | `catalogPriceRef` | `object` | No | — |
 | `action` | `"create"` \| `"update"` | **Yes** | — |
@@ -1463,6 +1465,8 @@ Create an agent model profile on one of your stored credentials. Profiles create
 | `pricing` | `object` | **Yes** | — |
 | `limits` | `object` | **Yes** | — |
 | `maxProxyOperations` | string[] | **Yes** | — |
+| `thinkingLevel` | `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` | No | — |
+| `imageInput` | `boolean` | No | — |
 | `verificationRef` | `string` | No | pattern: `^vref_[A-Za-z0-9_-]{20,80}$` |
 | `catalogPriceRef` | `object` | No | — |
 | `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
@@ -1485,6 +1489,8 @@ Create a new revision of one of your profiles, guarded by expectedGeneration (a 
 | `pricing` | `object` | No | — |
 | `limits` | `object` | No | — |
 | `maxProxyOperations` | string[] | No | — |
+| `thinkingLevel` | `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` | No | — |
+| `imageInput` | `boolean` | No | — |
 | `expectedGeneration` | `integer` | **Yes** | range: 0–9007199254740991 |
 | `verificationRef` | `string` | No | pattern: `^vref_[A-Za-z0-9_-]{20,80}$` |
 | `catalogPriceRef` | `object` | No | — |

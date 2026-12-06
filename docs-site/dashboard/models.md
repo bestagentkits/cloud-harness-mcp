@@ -199,6 +199,7 @@ Model profiles define how subagents interact with LLMs:
 - **Custom upstream URL:** Required for a Custom credential. Editing the profile keeps its current URL unless you enter a new one; changing the API mode or switching to a different Custom credential requires entering the URL again.
 - **Token Pricing:** Input and output token pricing in USD per 1M tokens, plus optional cache prices and long-prompt tiers (see [Revision pricing and provenance](#revision-pricing-and-provenance)).
 - **Budget Limits:** Hard limits for maximum input tokens, output tokens, and cost per agent execution.
+- **Thinking and image input (Advanced settings):** Thinking is off unless you choose a level (minimal, low, medium or high); reasoning tokens are charged as output tokens against the per-run limits. **Allow image input** has no effect today: no agent tool returns images yet, so an agent has nothing to send. Once one does, images reach the model only when the model catalog reports vision for that model, and each image is reserved against the input limit before the request. Changing either is not an escalation, because neither raises a limit.
 - **Allowed Proxy Operations:** Hard ceiling on permitted file and search operations from the exact 10 safe tools (`files_list`, `files_read`, `files_write`, `files_apply_patch`, `files_delete`, `files_move`, `files_mkdir`, `grep_search`, `symbols_search`, `symbols_references`).
 
 ### Revision pricing and provenance
