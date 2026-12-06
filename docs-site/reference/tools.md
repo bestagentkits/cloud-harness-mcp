@@ -455,7 +455,7 @@ Run one bounded command in the workspace and return captured output. Pass comman
 
 **Project recipe**
 
-List or run the project recipes (test, lint, typecheck, build) detected from the repository root: npm run <name> from package.json scripts, or make <name> from the Makefile. list returns each recipe with its state (approved, changed, suggested, missing), the detected argv and manifest digest, and the approval pin. run executes the detected argv with no shell, only when the owner approved that argv for the current manifest digest on the Dashboard (Settings, Agent policies); otherwise it returns OWNER_APPROVAL_REQUIRED with the recipe and runs nothing. A changed script needs approval again. This tool cannot approve.
+List or run the project recipes (test, lint, typecheck, build) detected from the repository root: `npm run <name>` from package.json scripts, or `make <name>` from the Makefile. list returns each recipe with its state (approved, changed, suggested, missing), the detected argv and manifest digest, and the approval pin. run executes the detected argv with no shell, only when the owner approved that argv for the current manifest digest on the Dashboard (Settings, Agent policies); otherwise it returns OWNER_APPROVAL_REQUIRED with the recipe and runs nothing. A changed script needs approval again. This tool cannot approve.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · <span class="badge-openworld">openWorld</span>
 
