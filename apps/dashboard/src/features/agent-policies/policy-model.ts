@@ -176,11 +176,22 @@ function globalDocument(form: PolicyForm): PolicyDocument {
     mandatoryApproval: ordered(form.mandatoryApproval),
     allowedActionClasses: ordered(form.allowedActionClasses),
     defaults,
-    scope: byScope((key) => linesToList(form.scope[key])),
+    scope: globalScope(form),
     budget: byBudget((key) => numberField(form.budget[key])),
     approval: { ttlSeconds: numberField(form.ttlSeconds), approverRoles: ['owner'] },
     ...(untouched ? {} : { advisor })
   };
+}
+
+/**
+ * The global scope lists. An `envKeys` list equal to the platform list is left out, so a policy that never set it
+ * keeps using the platform list and saving it unchanged writes nothing new.
+ */
+function globalScope(form: PolicyForm): Record<string, string[]> {
+  const scope: Record<string, string[]> = byScope((key) => linesToList(form.scope[key]));
+  const envKeys = scope.envKeys ?? [];
+  if (envKeys.length === PLATFORM_EXEC_ENV_KEYS.length && envKeys.every((key, index) => key === PLATFORM_EXEC_ENV_KEYS[index])) delete scope.envKeys;
+  return scope;
 }
 
 function projectDocument(form: PolicyForm): PolicyDocument {

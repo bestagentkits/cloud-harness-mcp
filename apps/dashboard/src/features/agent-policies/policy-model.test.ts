@@ -32,12 +32,14 @@ describe('policy form', () => {
     expect([...list.matchAll(/'([^']*)'/gu)].map((match) => match[1])).toEqual([...PLATFORM_EXEC_ENV_KEYS]);
   });
 
-  it('shows the platform environment list for a global policy that never set envKeys, so saving keeps its meaning', () => {
+  it('shows the platform environment list for a global policy that never set envKeys, and saves it unchanged by leaving envKeys out', () => {
     const scope: Record<string, unknown> = { ...GLOBAL.scope };
     delete scope.envKeys;
     const form = formFromDocument('global', { ...GLOBAL, scope });
     expect(linesToList(form.scope.envKeys)).toEqual([...PLATFORM_EXEC_ENV_KEYS]);
-    expect(rec(documentFromForm('global', form).scope).envKeys).toEqual([...PLATFORM_EXEC_ENV_KEYS]);
+    expect(rec(documentFromForm('global', form).scope).envKeys).toBeUndefined();
+    form.scope.envKeys = 'CI';
+    expect(rec(documentFromForm('global', form).scope).envKeys).toEqual(['CI']);
   });
 
   it('keeps an emptied global envKeys list as none and leaves an untouched project envKeys inherited', () => {
