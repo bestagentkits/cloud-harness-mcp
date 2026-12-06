@@ -127,8 +127,9 @@ To change a profile: `model_profile_list` → `model_profile_validate` with
   `customUpstreamUrl` (Custom only), `catalogPriceRef`, `verificationRef`,
   `thinkingLevel` (`off` by default, or `minimal`/`low`/`medium`/`high`) and
   `imageInput` (`false` by default). Reasoning tokens count as output against
-  the same limits, so raise `maxOutputTokens` for a thinking profile. Image
-  input applies only when the catalog reports vision for the model.
+  the same limits, so raise `maxOutputTokens` for a thinking profile. No agent
+  tool returns images yet, so `imageInput` has no effect today; once one does,
+  it applies only when the catalog reports vision for the model.
 - `maxProxyOperations` is the ceiling an agent on this profile may request.
   Include `exec_run`, `git_status` or `git_diff` only for a profile the owner
   uses in a coding automation: an `agent_spawn` that requests them is refused

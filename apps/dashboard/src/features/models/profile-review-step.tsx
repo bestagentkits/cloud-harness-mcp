@@ -166,13 +166,23 @@ export function ReviewStep(props: WizardStepProps & { advancedOpen: boolean; onA
               {THINKING_LEVELS.map((level) => <option key={level} value={level}>{level === 'off' ? 'Off' : level[0]!.toUpperCase() + level.slice(1)}</option>)}
             </NativeSelect>
           </Field>
-          <label className="flex items-start gap-2 text-sm">
-            <input type="checkbox" data-testid="wizard-image-input" checked={state.imageInput} onChange={(event) => { const on = event.target.checked; update((current) => ({ ...current, imageInput: on })); }} className="mt-0.5 size-4 accent-primary" />
-            <span>Allow image input<small className="block text-xs text-muted-foreground">Used only when the model catalog reports vision for this model; each image is reserved against the input limit.</small></span>
-          </label>
+          <ImageInputOption checked={state.imageInput} onChange={(on) => update((current) => ({ ...current, imageInput: on }))} />
         </div>
       </details>
     </div>
+  );
+}
+
+/**
+ * The image input opt-in. No agent tool returns images yet, so the hint says the option has no
+ * effect today instead of implying that an agent can already see images.
+ */
+export function ImageInputOption({ checked, onChange }: { checked: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <label className="flex items-start gap-2 text-sm">
+      <input type="checkbox" data-testid="wizard-image-input" checked={checked} onChange={(event) => onChange(event.target.checked)} className="mt-0.5 size-4 accent-primary" />
+      <span>Allow image input<small data-testid="wizard-image-input-hint" className="block text-xs text-muted-foreground">No effect today: no agent tool returns images yet. Once one does, images are used only when the model catalog reports vision for this model, and each is reserved against the input limit.</small></span>
+    </label>
   );
 }
 

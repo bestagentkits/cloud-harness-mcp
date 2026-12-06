@@ -461,8 +461,9 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   `maxOutputTokens` and `maxCostMicros`. Image input reaches the agent only when
   the cached model catalog reports vision for the model, and the gateway
   reserves its fixed per-image input charge against the lease before the
-  request is sent; no agent tool returns images today, so the opt-in only
-  permits them.
+  request is sent. No agent tool returns images today and an agent has no
+  other image source, so the opt-in has no effect yet; it only permits images
+  once a source exists.
   It also
   reports `lease`, the gateway lease accounting the runner enforces: its
   `state` (`reserved`, `issuing`, `settled`, `unreconciled` or `released`),
