@@ -1,4 +1,4 @@
-import { type UseQueryResult } from '@tanstack/react-query';
+import { type UseQueryResult, useQuery } from '@tanstack/react-query';
 import { InboxIcon } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { EmptyState } from '@/components/feedback/empty-state';
@@ -8,13 +8,14 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Skeleton } from '@/components/ui/skeleton';
 import { toast } from '@/components/ui/toast-store';
 import { ApiError } from '@/lib/api-client';
+import { bffPath, bffQuery } from '@/lib/bff-query';
 import { formatTime } from '../shared/format';
 import { reportActionError } from '../shared/report-error';
 import { Section } from '../shared/section';
 import { type BadgeTone, StatusBadge } from '../shared/status-badge';
 import {
-  APPROVAL_FEED_LIST_LIMIT, approvalFeedApi, approvalFeedErrorText, approvalFeedFrom, type ApprovalFeedItem, approvalItemHref, approvalItemIsDecidable,
-  approvalItemIsRememberable, approvalItemStateLabel, type ApprovalRememberPreview, groupApprovalItems, shortDigest
+  APPROVAL_FEED_LIST_LIMIT, approvalAgentDetailFrom, approvalEditText, approvalFeedApi, approvalFeedErrorText, approvalFeedFrom, type ApprovalFeedItem, approvalItemHref, approvalItemIsDecidable,
+  approvalItemIsRememberable, approvalItemStateLabel, agentCommandText, type ApprovalRememberPreview, groupApprovalItems, shortDigest
 } from './approvals-model';
 
 const TONES: Record<string, BadgeTone> = { Pending: 'warning', Approved: 'info', Denied: 'danger', Expired: 'neutral', 'Approved and used': 'success', Resolved: 'success' };
@@ -22,6 +23,59 @@ const TONES: Record<string, BadgeTone> = { Pending: 'warning', Approved: 'info',
 type Pending =
   | { mode: 'approve' | 'deny'; item: ApprovalFeedItem }
   | { mode: 'remember'; item: ApprovalFeedItem; preview: ApprovalRememberPreview };
+
+/**
+ * What a held agent call would do, read from the owner-only `GET /approvals/:id` only while it is open:
+ * the redacted argv, the paths, the payload hash the decision binds and the edit's line counts.
+ */
+function AgentActionDetails({ item }: { item: ApprovalFeedItem }) {
+  const query = useQuery({ ...bffQuery<unknown>(bffPath('approvals', item.approvalId)), retry: false });
+  if (query.isPending) return <div role="status" aria-label="Loading details"><Skeleton className="h-12 w-full" /></div>;
+  const detail = query.data === undefined ? undefined : approvalAgentDetailFrom(query.data);
+  if (!detail) return <p className="text-sm text-muted-foreground" data-testid="approval-detail-unavailable">The details of this request could not be loaded.</p>;
+  const edit = approvalEditText(detail.diff);
+  const hiddenTokens = detail.commandTokenCount - detail.command.length;
+  const hiddenPaths = detail.pathCount - detail.paths.length;
+  return (
+    <dl className="grid gap-2 rounded-md border p-2 text-sm" data-testid="approval-detail">
+      <div className="grid gap-0.5">
+        <dt className="text-xs text-muted-foreground">Action</dt>
+        <dd>{detail.actionClass} in <code className="font-mono">{detail.repository}</code>{detail.branch ? <> on <code className="font-mono">{detail.branch}</code></> : null}</dd>
+      </div>
+      {detail.command.length > 0 ? (
+        <div className="grid gap-0.5">
+          <dt className="text-xs text-muted-foreground">Command (credentials redacted)</dt>
+          <dd className="font-mono text-xs break-all" data-testid="approval-detail-command">
+            {agentCommandText(detail.command)}{hiddenTokens > 0 ? ` … ${hiddenTokens} more ${hiddenTokens === 1 ? 'argument' : 'arguments'}` : ''}
+          </dd>
+        </div>
+      ) : null}
+      {detail.paths.length > 0 ? (
+        <div className="grid gap-0.5">
+          <dt className="text-xs text-muted-foreground">Paths ({detail.pathCount})</dt>
+          <dd>
+            <ul className="grid gap-0.5 font-mono text-xs" data-testid="approval-detail-paths">
+              {detail.paths.map((path, index) => <li key={`${index}:${path}`} className="break-all">{path}</li>)}
+            </ul>
+            {hiddenPaths > 0 ? <p className="text-xs text-muted-foreground">and {hiddenPaths} more</p> : null}
+          </dd>
+        </div>
+      ) : null}
+      {edit ? (
+        <div className="grid gap-0.5">
+          <dt className="text-xs text-muted-foreground">Change</dt>
+          <dd data-testid="approval-detail-edit">{edit}</dd>
+        </div>
+      ) : null}
+      {detail.payloadHash ? (
+        <div className="grid gap-0.5">
+          <dt className="text-xs text-muted-foreground">Payload hash</dt>
+          <dd><code className="font-mono text-xs break-all">{detail.payloadHash}</code></dd>
+        </div>
+      ) : null}
+    </dl>
+  );
+}
 
 function ItemCard({ item, busy, onDecide, onRemember }: {
   item: ApprovalFeedItem;
@@ -31,6 +85,8 @@ function ItemCard({ item, busy, onDecide, onRemember }: {
 }) {
   const label = approvalItemStateLabel(item);
   const href = approvalItemHref(item);
+  const [open, setOpen] = useState(false);
+  const detailId = `approval-detail-${item.approvalId}`;
   return (
     <li className="grid gap-2 rounded-lg border bg-card p-4" data-testid="approval-item" data-approval-id={item.approvalId} data-kind={item.kind}>
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -55,12 +111,18 @@ function ItemCard({ item, busy, onDecide, onRemember }: {
             </Button>
           ) : null}
           <Button size="sm" variant="outline" className="text-destructive" aria-haspopup="dialog" aria-label={`Deny: ${item.title}`} onClick={() => onDecide({ mode: 'deny', item })}>Deny</Button>
+          {item.kind === 'agent_action' ? (
+            <Button size="sm" variant="ghost" aria-expanded={open} aria-controls={detailId} aria-label={`${open ? 'Hide' : 'Show'} details: ${item.title}`} onClick={() => setOpen((value) => !value)}>
+              {open ? 'Hide details' : 'Details'}
+            </Button>
+          ) : null}
         </div>
       ) : href && item.state === 'PENDING' ? (
         // Activation and reauthorization items are acted on from their settings page; a document link,
         // because some of those pages are still served by the classic shell.
         <div><a className="text-sm font-medium underline underline-offset-2" href={href}>Open settings</a></div>
       ) : null}
+      {open ? <div id={detailId}><AgentActionDetails item={item} /></div> : null}
     </li>
   );
 }

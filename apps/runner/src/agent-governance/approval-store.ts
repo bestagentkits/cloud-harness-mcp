@@ -189,6 +189,16 @@ export class AgentApprovalStore {
     return Number(result.changes) === 1;
   }
 
+  /**
+   * Uses an approved agent approval once, only before its deadline: an agent approval never lifts a held
+   * call after it expired, even when the owner approved it in time.
+   */
+  consumeLive(approvalId: string, now: number): boolean {
+    const result = this.database.prepare(`UPDATE agent_action_approvals SET state = 'CONSUMED', consumed_at = ?
+      WHERE approval_id = ? AND state = 'APPROVED' AND expires_at > ?`).run(now, approvalId, now);
+    return Number(result.changes) === 1;
+  }
+
   /** The newest approved (or already used) approval of this workflow for the step key, if any. */
   approvedForStep(principalId: string, workflowId: string, stepKey: string): AgentApprovalRecord | undefined {
     const row = this.database.prepare(`SELECT * FROM agent_action_approvals WHERE principal_id = ? AND workflow_id = ? AND step_key = ?
@@ -238,10 +248,11 @@ export class AgentApprovalStore {
   }
 
   /** The agent lineage's approvals of one step key in the given states, newest first. */
-  forAgentStep(principalId: string, agentRootId: string, stepKey: string, states: readonly AgentApprovalState[]): AgentApprovalRecord[] {
+  forAgentStep(principalId: string, agentRootId: string, stepKey: string, states: readonly AgentApprovalState[], liveAt?: number): AgentApprovalRecord[] {
+    const live = liveAt === undefined ? '' : ' AND expires_at > ?';
     const rows = this.database.prepare(`SELECT * FROM agent_action_approvals WHERE principal_id = ? AND subject_kind = 'agent' AND agent_root_id = ?
-      AND step_key = ? AND state IN (${states.map(() => '?').join(', ')}) ORDER BY created_at DESC, approval_id LIMIT 20`)
-      .all(principalId, agentRootId, stepKey, ...states) as ApprovalRow[];
+      AND step_key = ? AND state IN (${states.map(() => '?').join(', ')})${live} ORDER BY created_at DESC, approval_id LIMIT 20`)
+      .all(principalId, agentRootId, stepKey, ...states, ...(liveAt === undefined ? [] : [liveAt])) as ApprovalRow[];
     return rows.map(recordOf);
   }
 

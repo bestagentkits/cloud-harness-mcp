@@ -37,6 +37,7 @@ import { effectPayloadHash } from '../agent-effect-reconciler.js';
 import { CodingActionStore, type CodingActionRecord } from './action-store.js';
 import type { AgentApprovalLift, AgentApprovalRequest } from './approval-service.js';
 import { agentActionDigest } from './approval-store.js';
+import { editDiffSummary } from './edit-diff-summary.js';
 import type { AgentPolicyService } from './policy-service.js';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type ActionBroker } from './ports.js';
 import { PACKAGE_MANIFESTS } from './sensitive-paths.js';
@@ -962,7 +963,8 @@ export class CodingActionBroker implements ActionBroker {
         ? approvals.request({
           principalId: binding.principalId, agentRootId: rootAgentId, agentId: request.agentId, agentGeneration: request.agentGeneration,
           workspaceId: request.workspaceId, workspaceGeneration: request.workspaceGeneration, record: admission.record, decision,
-          stepKey: `agent:${decision.inputFingerprint}`, actionDigest: agentActionDigest(decision.inputFingerprint, payloadHash), payloadHash
+          stepKey: `agent:${decision.inputFingerprint}`, actionDigest: agentActionDigest(decision.inputFingerprint, payloadHash), payloadHash,
+          diff: editDiffSummary(request.operation, request.toolInput)
         })
         : null;
       return agentRefusal(code, decision?.reasonCode ?? 'coding is disabled on this instance', {

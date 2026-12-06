@@ -37,6 +37,10 @@ from *nothing is waiting*.
 - **Activation** and **Reconnect** requests have no decision buttons: **Open settings**
   takes you to the page where you turn the subject on or reconnect it, and the request
   then reads **Resolved**.
+- **Details** on an agent action shows what it would do, for you only: the command with
+  secret flags, credentials in URLs and token-like values replaced by `[REDACTED]`
+  (at most 32 words), up to 50 paths, the payload hash the approval is bound to, and for
+  an edit how many files and lines it writes and removes. File contents are never shown.
 - Statuses are **Pending**, **Approved**, **Denied**, **Expired**, **Approved and used**,
   and **Resolved**.
 
@@ -56,8 +60,9 @@ decided.
 
 Some agent actions also offer **Approve & remember**: approve this request once and write
 the narrowest [policy](/dashboard/agent-policies) rule that would have allowed it, so later
-matching actions run without asking. It is offered only when the hold came from a project
-mandatory approval, a project rule that requires approval, or a missing task-recipe pin.
+matching actions run without asking. It is offered only for a running agent's action, and only when the hold came from a
+project mandatory approval, a project rule that requires approval, or a missing
+task-recipe pin. A workflow step is always approved once (`REMEMBER_NOT_ALLOWED`).
 A hard deny, a mandatory approval set globally, a platform rule or the risk advisor's
 escalation can never be remembered.
 
@@ -66,7 +71,8 @@ recipe pin), each changed setting with its value before and after, and the **wea
 you confirm. **Approve and write rule** approves and writes the rule in one audited change:
 either both happen or neither does. If the policy moved since the preview, or the list of
 weakenings changed, nothing is written and the request stays pending; open the preview
-again. The agent that asked keeps running under the new rule. Hard denies, mandatory
+again. The agent that asked keeps running under the new rule, and the request reads **Approved
+and used**: the rule, not the approval, allows its retried call. Hard denies, mandatory
 approvals set globally and budgets still apply.
 
 ## Agent actions

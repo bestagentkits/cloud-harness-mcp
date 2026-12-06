@@ -260,7 +260,8 @@ const approvalRemember = new ApprovalRememberService({
   policies: agentPolicies,
   approvals: {
     get: (approvalId) => automations.approvals.store.get(approvalId),
-    approve: (principalId, approvalId, digest) => automations.approvals.decideFromFeed(principalId, approvalId, 'approve', digest)
+    approve: (principalId, approvalId, digest) => automations.approvals.decideFromFeed(principalId, approvalId, 'approve', digest),
+    consume: (approvalId) => automations.approvals.consumeAgentApproval(approvalId)
   },
   runs: codingBroker
 });

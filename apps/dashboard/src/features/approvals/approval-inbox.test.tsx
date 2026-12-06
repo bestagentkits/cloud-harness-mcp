@@ -97,6 +97,36 @@ describe('approval inbox', () => {
     await waitFor(() => expect(api.request).toHaveBeenCalledWith(`/approvals/${ID}/decision`, { method: 'POST', body: { decision: 'deny', digest: DIGEST } }));
   });
 
+  it('reads the owner-only detail of an agent action only when opened, and shows how much was cut', async () => {
+    const { user } = setup();
+    const detail = {
+      kind: 'agent_action', actionClass: 'test', repository: 'acme/widgets', branch: 'agent/fix', command: ['curl', '-H', 'Authorization: Bearer [REDACTED]'],
+      commandTokenCount: 40, paths: ['src/a.ts', 'src/b.ts'], pathCount: 75, payloadHash: 'b'.repeat(64), diff: { files: 2, additions: 12, deletions: null }
+    };
+    const list = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, options: unknown) => (path === `/approvals/${ID}` ? Promise.resolve({ data: { item: agentItem, detail } }) : list(path, options)));
+    const toggle = await screen.findByRole('button', { name: 'Show details: Run tests' });
+    expect(api.get).not.toHaveBeenCalledWith(`/approvals/${ID}`, expect.anything());
+    await user.click(toggle);
+    const shown = await screen.findByTestId('approval-detail');
+    expect(api.get).toHaveBeenCalledWith(`/approvals/${ID}`, expect.anything());
+    expect(within(shown).getByTestId('approval-detail-command')).toHaveTextContent('curl -H "Authorization: Bearer [REDACTED]" … 37 more arguments');
+    expect(within(shown).getByTestId('approval-detail-paths')).toHaveTextContent('src/a.ts');
+    expect(shown).toHaveTextContent('Paths (75)');
+    expect(shown).toHaveTextContent('and 73 more');
+    expect(within(shown).getByTestId('approval-detail-edit')).toHaveTextContent('2 files, +12 lines (lines replaced not known)');
+    expect(shown).toHaveTextContent('b'.repeat(64));
+    expect(screen.getByRole('button', { name: 'Hide details: Run tests' })).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('says the detail is unavailable when the read carries none', async () => {
+    const { user } = setup();
+    const list = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, options: unknown) => (path === `/approvals/${ID}` ? Promise.resolve({ data: { item: agentItem } }) : list(path, options)));
+    await user.click(await screen.findByRole('button', { name: 'Show details: Run tests' }));
+    expect(await screen.findByTestId('approval-detail-unavailable')).toBeInTheDocument();
+  });
+
   it('says the inbox is unavailable instead of empty when the read fails', async () => {
     setup(new Error('down'));
     expect(await screen.findByTestId('approval-inbox-unavailable')).toBeInTheDocument();

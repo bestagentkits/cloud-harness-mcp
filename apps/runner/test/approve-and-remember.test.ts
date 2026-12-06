@@ -1,6 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  APPROVAL_DETAIL_LIMITS,
+  ApprovalAgentActionDetailSchema,
   ApprovalFeedRunnerRequestSchema,
   type GlobalExecutionPolicy,
   type RunnerPrincipalSelector,
@@ -12,7 +14,8 @@ import type { AgentApprovalRecord } from '../src/agent-governance/approval-store
 import { AgentPolicyService } from '../src/agent-governance/policy-service.js';
 import { ApprovalRememberService, rememberChangeFor } from '../src/approval-feed/approval-remember.js';
 import { ApprovalFeedService } from '../src/approval-feed/feed-service.js';
-import { agentActionSource } from '../src/approval-feed/feed-sources.js';
+import { agentActionDetail, agentActionSource } from '../src/approval-feed/feed-sources.js';
+import { editDiffSummary, lineCount } from '../src/agent-governance/edit-diff-summary.js';
 import { initializeAutomationSchema } from '../src/automation-schema.js';
 import { initializeNotificationSchema } from '../src/notifications/notification-schema.js';
 import { CODING_GLOBAL_POLICY, CODING_PROJECT, VERIFY_COMMAND } from './support/coding-policy.js';
@@ -104,7 +107,8 @@ function setup(global: GlobalExecutionPolicy, project?: Record<string, unknown>)
     policies,
     approvals: {
       get: (approvalId) => approvals.store.get(approvalId),
-      approve: (principalId, approvalId, digest) => approvals.decideFromFeed(principalId, approvalId, 'approve', digest)
+      approve: (principalId, approvalId, digest) => approvals.decideFromFeed(principalId, approvalId, 'approve', digest),
+      consume: (approvalId) => approvals.consumeAgentApproval(approvalId)
     },
     runs: broker
   });
@@ -167,17 +171,18 @@ describe('Approve & Remember', () => {
     expect(shown.scopeWarning).toMatch(/Every test action/u);
 
     const decided = rememberDecide(context, record, { expectedVersion: shown.expectedVersion, weakeningDigest: shown.weakeningDigest });
-    expect(decided).toMatchObject({ ok: true, data: { item: { approvalId: record.approvalId, state: 'APPROVED' }, rememberedRevisionId: expect.stringMatching(/^apr_[a-f0-9]{32}$/u) } });
+    expect(decided).toMatchObject({ ok: true, data: { item: { approvalId: record.approvalId, state: 'CONSUMED' }, rememberedRevisionId: expect.stringMatching(/^apr_[a-f0-9]{32}$/u) } });
     expect(context.projectHead()).toMatchObject({ version: 1, document: { rules: { test: 'allow' } } });
     const audit = context.audits.find((entry) => entry.action === 'agent_policy.updated' && entry.details.rememberedFrom === record.approvalId);
     expect(audit).toMatchObject({ subjectId: CODING_PROJECT, details: { scope: 'project', weakened: true } });
     expect(context.audits.map((entry) => entry.action)).toContain('agent.approval.approved');
 
+    // The approval was used up by the remember itself: the rule replaces it, so it can never lift a call.
+    expect(context.approvals.store.get(record.approvalId)?.state).toBe('CONSUMED');
     // The run was moved to the remembered revision, so the rule does not stop it as a policy edit would:
-    // the retried call and later identical calls run under the rule, without lifting the approval.
+    // the retried call and later identical calls run under the rule.
     const retried = await context.broker.executeAgentTool(context.tool({ command: VERIFY_COMMAND }), context.ok);
     expect(retried.ok).toBe(true);
-    expect(context.approvals.store.get(record.approvalId)?.state).toBe('APPROVED');
     expect((await context.broker.executeAgentTool(context.tool({ command: VERIFY_COMMAND }), context.ok)).ok).toBe(true);
     expect(context.ok).toHaveBeenCalledTimes(2);
   });
@@ -200,7 +205,7 @@ describe('Approve & Remember', () => {
     const shown = preview(context, record.approvalId);
     expect(shown.expectedVersion).toBe(1);
     expect(shown.scopeWarning).toMatch(/no longer require approval for every test action/u);
-    expect(rememberDecide(context, record, { expectedVersion: shown.expectedVersion, weakeningDigest: shown.weakeningDigest })).toMatchObject({ ok: true, data: { item: { state: 'APPROVED' } } });
+    expect(rememberDecide(context, record, { expectedVersion: shown.expectedVersion, weakeningDigest: shown.weakeningDigest })).toMatchObject({ ok: true, data: { item: { state: 'CONSUMED' } } });
     expect(context.projectHead()?.document).toMatchObject({ hardDeny: ['package_install'], mandatoryApproval: ['publish_branch'] });
   });
 
@@ -316,5 +321,123 @@ describe('Approve & Remember', () => {
     // A recipe whose manifest changed since the approval was requested is not pinned from it.
     expect(() => context.policies.previewRemember(OWNER, { ...change!, manifestDigest: 'd'.repeat(64) } as NonNullable<typeof change>))
       .toThrow(expect.objectContaining({ code: 'CONFLICT' }));
+  });
+  it('never remembers a coding workflow approval', async () => {
+    const context = setup(DELEGATED);
+    const agentRecord = await context.hold();
+    const workflowRecord: AgentApprovalRecord = { ...agentRecord, subjectKind: 'workflow', workflowId: `wf_${'f'.repeat(32)}` };
+    expect(context.remember.rememberable(workflowRecord)).toBe(false);
+    const workflowRemember = new ApprovalRememberService({
+      policies: context.policies,
+      approvals: { get: () => workflowRecord, approve: vi.fn(), consume: vi.fn(() => true) }
+    });
+    const item = { approvalId: workflowRecord.approvalId } as Parameters<typeof workflowRemember.preview>[1];
+    expect(() => workflowRemember.preview(OWNER, item)).toThrow(expect.objectContaining({ code: 'REMEMBER_NOT_ALLOWED', message: expect.stringMatching(/workflow approvals cannot be remembered/u) }));
+    expect(() => workflowRemember.decide(OWNER, item, workflowRecord.descriptorDigest, { expectedVersion: 0, weakeningDigest: 'a'.repeat(64) }))
+      .toThrow(expect.objectContaining({ code: 'REMEMBER_NOT_ALLOWED' }));
+    expect(context.projectHead()).toBeNull();
+  });
+
+  it('delivers a decision made inside a transaction only after it committed, and drops one that was rolled back', async () => {
+    const context = setup(DELEGATED);
+    const delivered: string[] = [];
+    context.approvals.onAgentDecision((record) => delivered.push(`${record.approvalId}:${record.state}`));
+    const rolledBack = await context.hold();
+    context.database.exec('BEGIN');
+    context.approvals.decideFromFeed(OWNER, rolledBack.approvalId, 'approve', rolledBack.descriptorDigest);
+    context.database.exec('ROLLBACK');
+    context.approvals.flushDeferredNotifications();
+    expect(delivered).toEqual([]);
+    expect(context.approvals.store.get(rolledBack.approvalId)?.state).toBe('PENDING');
+
+    context.database.exec('BEGIN');
+    context.approvals.decideFromFeed(OWNER, rolledBack.approvalId, 'deny', rolledBack.descriptorDigest);
+    context.approvals.flushDeferredNotifications();
+    expect(delivered).toEqual([]);
+    context.database.exec('COMMIT');
+    context.approvals.flushDeferredNotifications();
+    expect(delivered).toEqual([`${rolledBack.approvalId}:DENIED`]);
+  });
+});
+
+describe('agent approval deadlines', () => {
+  it('never lifts a held call with an approval after its deadline, even one approved in time', async () => {
+    const context = setup(NOT_DELEGATED);
+    const record = await context.hold();
+    expect(context.run({ operation: 'approval_feed_decide', input: { approvalId: record.approvalId, decision: 'approve', digest: record.descriptorDigest } })).toMatchObject({ ok: true });
+    context.clock.now = record.expiresAt;
+    const late = await context.broker.executeAgentTool(context.tool({ command: VERIFY_COMMAND }), context.ok);
+    expect(late.ok).toBe(false);
+    expect(context.ok).not.toHaveBeenCalled();
+    expect(context.approvals.store.get(record.approvalId)?.state).toBe('APPROVED');
+    expect(context.approvals.store.consumeLive(record.approvalId, context.clock.now)).toBe(false);
+
+    // Within the deadline the same approval lifts the identical call once.
+    context.clock.now = record.expiresAt - 1;
+    expect((await context.broker.executeAgentTool(context.tool({ command: VERIFY_COMMAND }), context.ok)).ok).toBe(true);
+    expect(context.approvals.store.get(record.approvalId)?.state).toBe('CONSUMED');
+  });
+});
+
+describe('owner-only detail of an agent approval', () => {
+  it('adds the redacted argv, paths, payload hash and edit counts to the owner\'s get only', async () => {
+    const context = setup(NOT_DELEGATED);
+    const record = await context.hold();
+    const got = context.run({ operation: 'approval_feed_get', input: { approvalId: record.approvalId } });
+    expect(got).toMatchObject({
+      ok: true,
+      data: {
+        item: { approvalId: record.approvalId },
+        detail: { kind: 'agent_action', actionClass: 'test', repository: 'acme/widgets', command: VERIFY_COMMAND.split(' '), commandTokenCount: 2, payloadHash: record.contentDigest, diff: null }
+      }
+    });
+    expect(record.contentDigest).toMatch(/^[a-f0-9]{64}$/u);
+    // Lists never carry it, and neither does a principal other than the owner.
+    const listed = context.run({ operation: 'approval_feed_list', input: {} });
+    expect(JSON.stringify(listed)).not.toContain('"detail"');
+    expect(JSON.stringify(listed)).not.toContain('test/run.mjs');
+    const external = context.feed.execute({ version: 1, principal: { kind: 'external', issuer: 'https://issuer.example', subject: 'someone' }, operation: 'approval_feed_get', input: { approvalId: record.approvalId } });
+    expect(JSON.stringify(external)).not.toContain('"detail"');
+  });
+
+  it('redacts credential-shaped argv tokens and bounds every list and string', () => {
+    const base = { descriptor: { version: 1, actionClass: 'test', repository: 'acme/widgets', platformEffects: [] } } as unknown as AgentApprovalRecord;
+    const many = Array.from({ length: 40 }, (_, index) => `arg${index}`);
+    const record = {
+      ...base,
+      subjectKind: 'agent',
+      contentDigest: 'b'.repeat(64),
+      diff: { artifactId: null, files: 2, additions: 12, deletions: 3 },
+      descriptor: {
+        ...base.descriptor,
+        command: ['curl', '-H', 'Authorization: Bearer abcdefghijklmnop', '--api-token', 'plain-secret-value', 'https://user:hunter2@example.com/x',
+          'API_KEY=supersecretvalue', 'ghp_abcdefghijklmnopqrstuvwxyz0123', 'x'.repeat(500), ...many],
+        paths: Array.from({ length: 60 }, (_, index) => `src/${'d'.repeat(400)}/${index}.ts`)
+      }
+    } as unknown as AgentApprovalRecord;
+    const detail = agentActionDetail(record);
+    expect(() => ApprovalAgentActionDetailSchema.parse(detail)).not.toThrow();
+    const shown = JSON.stringify(detail);
+    for (const secret of ['abcdefghijklmnop', 'plain-secret-value', 'hunter2', 'supersecretvalue', 'ghp_abcdefghijklmnopqrstuvwxyz0123']) expect(shown).not.toContain(secret);
+    expect(detail.command.slice(0, 5)).toEqual(['curl', '-H', 'Authorization: Bearer [REDACTED]', '--api-token', '[REDACTED]']);
+    expect(detail.command[5]).toBe('https://[REDACTED]@example.com/x');
+    expect(detail.command).toHaveLength(APPROVAL_DETAIL_LIMITS.maxCommandTokens);
+    expect(detail.commandTokenCount).toBe(49);
+    expect(detail.command.every((token) => token.length <= APPROVAL_DETAIL_LIMITS.maxTokenChars)).toBe(true);
+    expect(detail.paths).toHaveLength(APPROVAL_DETAIL_LIMITS.maxPaths);
+    expect(detail.pathCount).toBe(60);
+    expect(detail.paths.every((path) => path.length <= APPROVAL_DETAIL_LIMITS.maxPathChars)).toBe(true);
+    expect(detail.diff).toEqual({ files: 2, additions: 12, deletions: 3 });
+    expect(detail.payloadHash).toBe('b'.repeat(64));
+  });
+
+  it('counts the lines of a held edit without keeping its content', () => {
+    expect(lineCount('')).toBe(0);
+    expect(lineCount('a')).toBe(1);
+    expect(lineCount('a\nb\n')).toBe(2);
+    expect(editDiffSummary('files_write', { path: 'src/a.ts', content: 'one\ntwo\nthree' })).toEqual({ artifactId: null, files: 1, additions: 3, deletions: null });
+    expect(editDiffSummary('files_apply_patch', { path: 'src/a.ts', oldText: 'a\nb\n', newText: 'c\n' })).toEqual({ artifactId: null, files: 1, additions: 1, deletions: 2 });
+    expect(editDiffSummary('files_write_batch', { files: [{ path: 'a', content: 'x\ny' }, { path: 'b', content: 'z' }] })).toEqual({ artifactId: null, files: 2, additions: 3, deletions: null });
+    expect(editDiffSummary('exec_run', { command: 'ls' })).toEqual({ artifactId: null, files: null, additions: null, deletions: null });
   });
 });

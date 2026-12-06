@@ -1,7 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  APPROVAL_DETAIL_LIMITS,
   APPROVAL_LIMITS,
   type AgentApprovalState,
+  type ApprovalAgentActionDetail,
   type ApprovalDecision,
   type ApprovalItem,
   type ApprovalItemState,
@@ -9,6 +11,7 @@ import {
   type PackagePlanStatus
 } from '@cloud-harness/contracts';
 import type { AgentApprovalRecord } from '../agent-governance/approval-store.js';
+import { redactTraceText } from '../agent-trace-recorder.js';
 import type { PackagePlanRecord } from '../package-store.js';
 import type { PrivilegeGrantRecord, PrivilegeGrantStatus } from '../state-store.js';
 import {
@@ -24,7 +27,8 @@ import { reauthorizationItemId } from './reauthorization.js';
  * The adapters of the approval feed, one per source. Each one reads only the given principal's rows and
  * projects them into an `ApprovalItem` with server-written text: a privilege item names its workspace and a
  * short prefix of the command's SHA-256, never the command; an agent item names the action class and how
- * many paths it touches, never the paths, the diff or the command.
+ * many paths it touches, never the paths, the diff or the command. Only the owner's `get` of one agent item
+ * adds a bounded, redacted detail (`agentActionDetail`); lists, decisions and events never carry it.
  */
 
 export class ApprovalFeedError extends Error {
@@ -40,6 +44,8 @@ export type FeedSource = {
   list(principalId: string, now: number): ApprovalItem[];
   /** One item of the principal, or null when the id does not exist or belongs to another principal. */
   get(principalId: string, id: string, now: number): ApprovalItem | null;
+  /** The owner-only detail of one item, read by `approval_feed_get`; absent for kinds that have none. */
+  detail?(principalId: string, id: string): ApprovalAgentActionDetail | null;
   /** The source's own compare-and-set decision; absent for link-only kinds. */
   decide?(principalId: string, id: string, decision: ApprovalDecision, digest: string, now: number): ApprovalItem;
 };
@@ -221,6 +227,47 @@ function agentItem(record: AgentApprovalRecord, port: AgentActionPort, now: numb
   });
 }
 
+const REDACTED = '[REDACTED]';
+/** A flag whose next argv token is a credential (`--token abc`, `-H "Authorization: …"` is caught by the text patterns). */
+const SECRET_FLAG = /^-{1,2}[A-Za-z0-9_-]{0,64}(?:key|token|secret|password|passwd|credential|auth)[A-Za-z0-9_-]{0,64}$/iu;
+const URL_USERINFO = /\b([a-z][a-z0-9+.-]{0,30}:\/\/)[^\s/@]{1,512}@/giu;
+
+/**
+ * The argv an owner sees for a held call: a token after a credential flag is dropped, URL user info and
+ * credential-shaped text are redacted, and each token and the list are cut to the detail bounds.
+ */
+export function redactArgv(argv: readonly string[]): string[] {
+  const shown: string[] = [];
+  for (let index = 0; index < argv.length && shown.length < APPROVAL_DETAIL_LIMITS.maxCommandTokens; index += 1) {
+    const token = argv[index]!;
+    const afterSecretFlag = index > 0 && SECRET_FLAG.test(argv[index - 1]!.slice(0, 130));
+    const redacted = afterSecretFlag ? REDACTED : redactTraceText(token.replace(URL_USERINFO, `$1${REDACTED}@`));
+    shown.push(bounded(redacted, APPROVAL_DETAIL_LIMITS.maxTokenChars));
+  }
+  return shown;
+}
+
+/** The owner-only detail of an agent approval; bounded and redacted, never content. */
+export function agentActionDetail(record: AgentApprovalRecord): ApprovalAgentActionDetail {
+  const descriptor = record.descriptor;
+  const command = descriptor.command ?? [];
+  const paths = descriptor.paths ?? [];
+  const diff = record.diff;
+  const hasDiff = diff.files !== null || diff.additions !== null || diff.deletions !== null;
+  return {
+    kind: 'agent_action',
+    actionClass: descriptor.actionClass,
+    repository: bounded(descriptor.repository, 200),
+    branch: descriptor.branch === undefined ? null : bounded(redactTraceText(descriptor.branch), 255),
+    command: redactArgv(command),
+    commandTokenCount: command.length,
+    paths: paths.slice(0, APPROVAL_DETAIL_LIMITS.maxPaths).map((path) => bounded(redactTraceText(path), APPROVAL_DETAIL_LIMITS.maxPathChars)),
+    pathCount: paths.length,
+    payloadHash: record.subjectKind === 'agent' && record.contentDigest !== null && /^[a-f0-9]{64}$/u.test(record.contentDigest) ? record.contentDigest : null,
+    diff: hasDiff ? { files: diff.files, additions: diff.additions, deletions: diff.deletions } : null
+  };
+}
+
 export function agentActionSource(port: AgentActionPort): FeedSource {
   const owned = (principalId: string, id: string) => {
     const record = port.get(id);
@@ -232,6 +279,10 @@ export function agentActionSource(port: AgentActionPort): FeedSource {
     get: (principalId, id, now) => {
       const record = owned(principalId, id);
       return record ? agentItem(record, port, now) : null;
+    },
+    detail: (principalId, id) => {
+      const record = owned(principalId, id);
+      return record ? agentActionDetail(record) : null;
     },
     decide: (principalId, id, decision, digest, now) => {
       if (!owned(principalId, id)) throw new ApprovalFeedError('APPROVAL_NOT_FOUND', 'approval not found');

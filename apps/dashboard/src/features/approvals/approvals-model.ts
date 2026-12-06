@@ -427,6 +427,57 @@ export function approvalFeedErrorText(code: string | undefined): string | undefi
   }
 }
 
+/**
+ * The owner-only detail of an agent action approval (`GET /approvals/:id`): the redacted, bounded argv,
+ * the paths, the payload hash the decision binds and line counts of an edit. The runner bounds every
+ * list; the counts say how much was cut.
+ */
+export type ApprovalAgentDetail = {
+  actionClass: string;
+  repository: string;
+  branch: string | null;
+  command: string[];
+  commandTokenCount: number;
+  paths: string[];
+  pathCount: number;
+  payloadHash: string | null;
+  diff: { files: number | null; additions: number | null; deletions: number | null } | null;
+};
+
+const count = (value: unknown, fallback: number): number => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback);
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []);
+const nullableCount = (value: unknown): number | null => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null);
+
+/** The detail of a `GET /approvals/:id` body; undefined when the item has none (every kind but agent actions). */
+export function approvalAgentDetailFrom(body: unknown): ApprovalAgentDetail | undefined {
+  const data = body && typeof body === 'object' ? (body as { data?: unknown }).data : undefined;
+  const detail = data && typeof data === 'object' ? (data as { detail?: unknown }).detail : undefined;
+  if (!detail || typeof detail !== 'object' || (detail as { kind?: unknown }).kind !== 'agent_action') return undefined;
+  const raw = detail as Record<string, unknown>;
+  const command = strings(raw.command);
+  const paths = strings(raw.paths);
+  const diff = raw.diff && typeof raw.diff === 'object' ? raw.diff as Record<string, unknown> : null;
+  return {
+    actionClass: String(raw.actionClass ?? ''),
+    repository: String(raw.repository ?? ''),
+    branch: typeof raw.branch === 'string' ? raw.branch : null,
+    command, commandTokenCount: Math.max(count(raw.commandTokenCount, command.length), command.length),
+    paths, pathCount: Math.max(count(raw.pathCount, paths.length), paths.length),
+    payloadHash: typeof raw.payloadHash === 'string' && AGENT_APPROVAL_DIGEST.test(raw.payloadHash) ? raw.payloadHash : null,
+    diff: diff ? { files: nullableCount(diff.files), additions: nullableCount(diff.additions), deletions: nullableCount(diff.deletions) } : null
+  };
+}
+
+/** Line counts of a held edit in words; an overwrite reports the lines it writes, not those it replaces. */
+export function approvalEditText(diff: ApprovalAgentDetail['diff']): string | undefined {
+  if (!diff || diff.files === null) return undefined;
+  let text = `${diff.files} ${diff.files === 1 ? 'file' : 'files'}`;
+  if (diff.additions !== null) text += `, +${diff.additions} ${diff.additions === 1 ? 'line' : 'lines'}`;
+  if (diff.deletions !== null) text += `, −${diff.deletions} ${diff.deletions === 1 ? 'line' : 'lines'}`;
+  else if (diff.additions !== null) text += ' (lines replaced not known)';
+  return text;
+}
+
 export const approvalFeedApi = {
   /**
    * The exact BFF body `{ decision, digest }`, plus the preview's `{ expectedVersion, weakeningDigest }`

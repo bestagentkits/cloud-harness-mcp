@@ -14,7 +14,8 @@ import { RunnerPrincipalSelectorSchema } from './runner-api.js';
  * (privilege grants, package plans, agent action approvals, owner-activation requests and broken
  * authorizations) at request time and projects it into one item shape; no item is mirrored into a second
  * table. An item carries ids, kinds, states, digests and bounded server-written text only: never command
- * text, diff bodies, environment values or tokens.
+ * text, diff bodies, environment values or tokens. The owner's `approval_feed_get` of an agent action adds
+ * one bounded, redacted detail (`ApprovalAgentActionDetailSchema`) that lists and events never carry.
  *
  * Only the Dashboard decides an item, through its session-bound BFF. No MCP tool and no agent can decide
  * one; `operation_wait` only observes.
@@ -114,6 +115,38 @@ export const ApprovalItemSchema = z.object({
   risk: ApprovalRiskSchema.nullable()
 }).strict();
 
+/** Bounds of the owner-only detail of an agent action approval. */
+export const APPROVAL_DETAIL_LIMITS = {
+  maxCommandTokens: 32,
+  maxTokenChars: 200,
+  maxPaths: 50,
+  maxPathChars: 300
+} as const;
+
+const boundedCount = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
+/**
+ * What an agent's held tool call would do, for the owner deciding it: the argv with credential-shaped
+ * tokens redacted, the paths it touches, the payload hash the decision binds, and line and file counts of
+ * an edit. Every list and string is bounded (the counts give the full sizes) and nothing carries file
+ * content, diff bodies or environment values. Returned only by `approval_feed_get` to the owner; never
+ * part of a list item or an event.
+ */
+export const ApprovalAgentActionDetailSchema = z.object({
+  kind: z.literal('agent_action'),
+  actionClass: z.string().min(1).max(64),
+  repository: z.string().max(200),
+  branch: z.string().max(255).nullable(),
+  command: z.array(z.string().max(APPROVAL_DETAIL_LIMITS.maxTokenChars)).max(APPROVAL_DETAIL_LIMITS.maxCommandTokens),
+  commandTokenCount: boundedCount,
+  paths: z.array(z.string().max(APPROVAL_DETAIL_LIMITS.maxPathChars)).max(APPROVAL_DETAIL_LIMITS.maxPaths),
+  pathCount: boundedCount,
+  /** The effect payload hash of the exact tool input; the decision digest binds it. */
+  payloadHash: sha256.nullable(),
+  /** Counts of a held edit; null when the call is not an edit. */
+  diff: z.object({ files: boundedCount.nullable(), additions: boundedCount.nullable(), deletions: boundedCount.nullable() }).strict().nullable()
+}).strict();
+
 export const ApprovalDecisionSchema = z.enum(['approve', 'deny']);
 
 /** Confirms the policy change the owner previewed; both values come from `approval_remember_preview`. */
@@ -168,7 +201,7 @@ export const ApprovalFeedRunnerDataSchemas = {
     items: z.array(ApprovalItemSchema).max(APPROVAL_LIMITS.maxListLimit),
     nextCursor: ApprovalFeedCursorSchema.nullable()
   }).strict(),
-  approval_feed_get: z.object({ item: ApprovalItemSchema }).strict(),
+  approval_feed_get: z.object({ item: ApprovalItemSchema, detail: ApprovalAgentActionDetailSchema.optional() }).strict(),
   approval_feed_decide: z.object({
     item: ApprovalItemSchema,
     /** The policy revision Approve & Remember wrote; null for a plain decision and for a remembered recipe pin. */
@@ -205,6 +238,7 @@ export type ApprovalItemState = z.infer<typeof ApprovalItemStateSchema>;
 export type ApprovalSubject = z.infer<typeof ApprovalSubjectSchema>;
 export type ApprovalSubjectType = z.infer<typeof ApprovalSubjectTypeSchema>;
 export type ApprovalItem = z.infer<typeof ApprovalItemSchema>;
+export type ApprovalAgentActionDetail = z.infer<typeof ApprovalAgentActionDetailSchema>;
 export type ApprovalDashboardPath = z.infer<typeof ApprovalDashboardPathSchema>;
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 export type ApprovalRememberConfirmation = z.infer<typeof ApprovalRememberConfirmationSchema>;

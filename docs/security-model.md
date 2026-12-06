@@ -798,7 +798,11 @@ runner publishes":
   MCP-created rules, recipes and model profiles, and broken authorizations into
   one principal-scoped list read at request time; items carry ids, kinds,
   states, digests and bounded server-written text, never command text, diffs,
-  environment values or tokens. A decision goes only through the BFF's
+  environment values or tokens. Only the owner's read of one agent action adds
+  a detail: the command's argv with secret flags, URL credentials and
+  token-shaped values redacted (at most 32 tokens of 200 characters), at most
+  50 paths, the payload hash and line counts of a held edit, never its
+  content. Lists and events never carry it. A decision goes only through the BFF's
   session-, Origin- and CSRF-checked `/api/v1/approvals` routes to the runner's
   internal channel, and must name the digest the owner was shown. No MCP tool
   or agent can decide; `operation_wait` and the
@@ -818,7 +822,11 @@ runner publishes":
   run's pinned policy revision then moves to the remembered revision by a
   compare-and-set that applies only when the run still pins exactly the heads
   the change was computed from, for that agent generation, workspace and
-  project; any other policy edit still stops a pinned run as `POLICY_STALE`
+  project; any other policy edit still stops a pinned run as `POLICY_STALE`.
+  The same savepoint marks the approval `CONSUMED`, so it never lifts a later
+  call, and approval listeners run only after the outermost commit. A workflow
+  approval is never rememberable (`REMEMBER_NOT_ALLOWED`), and an `APPROVED`
+  agent approval lifts a call only before its `expires_at`
   ([`apps/runner/src/approval-feed/approval-remember.ts`](../apps/runner/src/approval-feed/approval-remember.ts),
   [`apps/runner/test/approve-and-remember.test.ts`](../apps/runner/test/approve-and-remember.test.ts)).
 - **Installs are lockfile-only and separate.** With

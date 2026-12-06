@@ -104,6 +104,8 @@ export type AgentApprovalRequest = {
   /** `agentActionDigest` of the fingerprint and the tool call's payload hash; the owner decides exactly this. */
   actionDigest: string;
   payloadHash: string;
+  /** Line and file counts of a held edit (`editDiffSummary`); never its content. */
+  diff?: AgentApprovalDiff | undefined;
 };
 
 /** The approval an agent's held tool call may run under now, one granted for a different payload, or none. */
@@ -146,6 +148,8 @@ export class AgentApprovalService {
   private readonly audit: AgentApprovalAudit;
   private readonly log: (record: Record<string, unknown>) => void;
   private readonly agentListeners: AgentApprovalListener[] = [];
+  private readonly deferredNotifications: { approvalId: string; expiry: AgentApprovalExpiry | null }[] = [];
+  private flushScheduled = false;
 
   constructor(options: AgentApprovalServiceOptions) {
     this.options = options;
@@ -277,7 +281,7 @@ export class AgentApprovalService {
           workspaceId: input.workspaceId, workspaceGeneration: input.workspaceGeneration
         },
         actionId: input.record.actionId, step: input.record.step, stepKey: input.stepKey, descriptor: input.record.descriptor,
-        gate: input.decision, generation: 1, diff: { artifactId: null, files: null, additions: null, deletions: null },
+        gate: input.decision, generation: 1, diff: input.diff ?? { artifactId: null, files: null, additions: null, deletions: null },
         contentDigest: input.payloadHash, descriptorDigest: input.actionDigest, expiresAt: now + this.ttlSeconds() * 1_000
       }, now);
       emitAgentWaitingForHumanNotification(this.database, {
@@ -297,16 +301,17 @@ export class AgentApprovalService {
 
   /**
    * Whether an agent's held tool call may run now under an owner approval. Only an APPROVED approval of
-   * the same lineage, the same described action (step key) and exactly this action digest lifts it, and
-   * the lift consumes it, so it is single-use. An approved one granted for a different payload is
+   * the same lineage, the same described action (step key) and exactly this action digest lifts it, only
+   * before its deadline, and the lift consumes it, so it is single-use. An approved one granted for a different payload is
    * revoked and reported stale: the owner never approved what would run now.
    */
   liftForAgent(principalId: string, agentRootId: string, stepKey: string, actionDigest: string): AgentApprovalLift {
     if (!this.enabled) return null;
-    const approved = this.store.forAgentStep(principalId, agentRootId, stepKey, ['APPROVED']);
+    const now = this.now();
+    const approved = this.store.forAgentStep(principalId, agentRootId, stepKey, ['APPROVED'], now);
     if (approved.length === 0) return null;
     const match = approved.find((record) => record.descriptorDigest === actionDigest);
-    if (match) return this.store.consume(match.approvalId, this.now()) ? { approvalId: match.approvalId } : null;
+    if (match) return this.store.consumeLive(match.approvalId, now) ? { approvalId: match.approvalId } : null;
     for (const record of approved) {
       withEventSavepoint(this.database, () => {
         const revoked = this.store.revoke(record.approvalId);
@@ -353,7 +358,62 @@ export class AgentApprovalService {
     return expired;
   }
 
+  /**
+   * Marks an agent approval CONSUMED without a lift, inside the caller's transaction: Approve & Remember
+   * writes a rule that lets the held call through, so the approval itself must never be usable again.
+   */
+  consumeAgentApproval(approvalId: string): boolean {
+    const record = this.store.get(approvalId);
+    return record?.subjectKind === 'agent' && this.store.consume(approvalId, this.now());
+  }
+
+  /**
+   * Listeners resume or fail parked agents, which opens transactions of its own, so they never run inside
+   * an open transaction: a decision made inside one (Approve & Remember's savepoint) is queued and
+   * delivered once the outermost transaction ended, with the approval as it was committed. A decision that
+   * was rolled back is still PENDING then and is not delivered.
+   */
   private notifyAgent(record: AgentApprovalRecord, expiry: AgentApprovalExpiry | null): void {
+    if (this.database.isTransaction) {
+      this.deferredNotifications.push({ approvalId: record.approvalId, expiry });
+      this.scheduleDeferredFlush(false);
+      return;
+    }
+    this.deliverAgent(record, expiry);
+  }
+
+  private scheduleDeferredFlush(retry: boolean): void {
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    const flush = (): void => {
+      this.flushScheduled = false;
+      try {
+        this.flushDeferredNotifications();
+      } catch (error) {
+        // The database closed (shutdown); the park reconciler resumes or fails the agents on the next start.
+        this.deferredNotifications.length = 0;
+        this.log({ event: 'agent_approval_listener_failed', error: error instanceof Error ? error.name : 'unknown' });
+      }
+    };
+    if (retry) setTimeout(flush, 10);
+    else setImmediate(flush);
+  }
+
+  /** Delivers queued decisions once no transaction is open; exposed so callers and tests can drain the queue deterministically. */
+  flushDeferredNotifications(): void {
+    if (this.deferredNotifications.length === 0) return;
+    if (this.database.isTransaction) {
+      this.scheduleDeferredFlush(true);
+      return;
+    }
+    for (const { approvalId, expiry } of this.deferredNotifications.splice(0)) {
+      const current = this.store.get(approvalId);
+      if (!current || current.state === 'PENDING') continue;
+      this.deliverAgent(current, expiry);
+    }
+  }
+
+  private deliverAgent(record: AgentApprovalRecord, expiry: AgentApprovalExpiry | null): void {
     for (const listener of this.agentListeners) {
       try {
         listener(record, expiry);

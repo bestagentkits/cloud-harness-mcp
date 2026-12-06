@@ -22,6 +22,7 @@ import { AgentManager, type AgentApprovalParkPort, type AgentToolExecutor } from
 import type { AgentGatewayControl, AgentLeaseGrant, AgentLeaseRevocation } from '../src/agent-gateway-control.js';
 import type { AgentLaunchSpec, AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
 import { AgentStateRepository } from '../src/agent-state-repository.js';
+import { ApprovalRememberService } from '../src/approval-feed/approval-remember.js';
 import { initializeAutomationSchema } from '../src/automation-schema.js';
 import { ModelSpendLedger } from '../src/model-spend-ledger.js';
 import { initializeNotificationSchema } from '../src/notifications/notification-schema.js';
@@ -310,7 +311,9 @@ class FakeLauncher implements AgentLauncher {
 
 const APPROVAL = `apv_${'7'.repeat(32)}`;
 
-function managerSetup(options: { approvalParkEnabled?: boolean; parkable?: boolean } = {}) {
+type ManagerWiring = { executor: AgentToolExecutor; port: AgentApprovalParkPort };
+
+function managerSetup(options: { approvalParkEnabled?: boolean; parkable?: boolean; wire?: (store: StateStore) => ManagerWiring } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-approval-park-'));
   directories.push(directory);
   const store = new StateStore(join(directory, 'state.db'));
@@ -345,11 +348,12 @@ function managerSetup(options: { approvalParkEnabled?: boolean; parkable?: boole
     approval: (approvalId: string) => (approvalId === APPROVAL ? approval : undefined),
     expireApproval: (approvalId: string, code: string) => { port.expired.push(`${approvalId}:${code}`); approval.state = 'EXPIRED'; }
   } satisfies AgentApprovalParkPort & Record<string, unknown>;
+  const wired = options.wire?.(store);
   const repository = new AgentStateRepository(store.database, agentsConfig().limits, store.instanceId());
   const launcher = new FakeLauncher();
   const gateway = new FakeGateway();
   const manager = new AgentManager(agentsConfig(options.approvalParkEnabled ?? true), store, {
-    repository, launcher, gateway, toolExecutor: executor, approvalPark: port,
+    repository, launcher, gateway, toolExecutor: wired?.executor ?? executor, approvalPark: wired?.port ?? port,
     spendLedger: new ModelSpendLedger(store.database, { log: vi.fn() })
   });
   cleanups.push(async () => { store.close(); });
@@ -491,6 +495,120 @@ describe('parking an agent on an owner approval', () => {
       expect(context.port.held).toEqual([]);
       expect(context.manager.hasParkedAgents(context.ownerId, WORKSPACE)).toBe(false);
     }
+  });
+});
+
+/** Tests need approval by default, and the owner delegated that default to project rules. */
+const TESTS_NEED_DELEGABLE_APPROVAL: GlobalExecutionPolicy = {
+  ...CODING_GLOBAL_POLICY,
+  preset: 'safe-coding',
+  defaults: { ...CODING_GLOBAL_POLICY.defaults, test: { effect: 'require_approval', delegable: true } }
+};
+
+/**
+ * The runner's own wiring on one state database: the broker gates the agent's tool calls, the approval
+ * service records and decides them, its listener drives the manager's park and resume (as the runner's
+ * entry point does), and Approve & Remember writes the rule and decides the approval in one savepoint.
+ * The agent's held write is brokered as the verify command so the real gate holds it.
+ */
+function rememberWiring(store: StateStore) {
+  initializeAutomationSchema(store.database);
+  initializeNotificationSchema(store.database);
+  const resolvePrincipal = (selector: RunnerPrincipalSelector) => store.resolvePrincipal(selector);
+  const principal = store.resolvePrincipal(owner);
+  const policies = createPolicyService(store.database, resolvePrincipal, owner);
+  policies.saveGlobal(TESTS_NEED_DELEGABLE_APPROVAL);
+  const broker = new CodingActionBroker({
+    database: store.database,
+    enabled: () => true,
+    policies: policies.service,
+    presets: { isEnabled: true, boundPreset: (principalId, projectId) => policies.service.boundPreset(principalId, projectId) },
+    workspaces: { generation: () => 1, repositoryCount: () => 1, repository: () => 'acme/widgets', project: () => ({ state: 'active', projectId: CODING_PROJECT }) }
+  });
+  const approvals = new AgentApprovalService({
+    database: store.database, enabled: () => true, ttlSeconds: () => 3_600, resolvePrincipal,
+    workflows: { wait: () => false, resume: () => false, fail: () => false },
+    workspaceGeneration: () => 1
+  });
+  broker.useAgentApprovals({
+    enabled: () => approvals.enabled,
+    lift: (principalId, rootAgentId, stepKey, digest) => approvals.liftForAgent(principalId, rootAgentId, stepKey, digest),
+    request: (input) => {
+      const record = approvals.requestForAgent(input);
+      return record ? { approvalId: record.approvalId } : null;
+    }
+  });
+  const remember = new ApprovalRememberService({
+    policies: policies.service,
+    approvals: {
+      get: (approvalId) => approvals.store.get(approvalId),
+      approve: (principalId, approvalId, digest) => approvals.decideFromFeed(principalId, approvalId, 'approve', digest),
+      consume: (approvalId) => approvals.consumeAgentApproval(approvalId)
+    },
+    runs: broker
+  });
+  const ran: string[] = [];
+  const admitted = new Set<string>();
+  const executor: AgentToolExecutor = async (request) => {
+    if (request.toolInput.path !== 'held.txt') return { ok: true, message: 'done', data: { written: true }, truncated: false };
+    if (!admitted.has(request.agentId) && request.rootAgentId === request.agentId) {
+      admitted.add(request.agentId);
+      broker.admitInteractive({ ownerId: request.ownerId, workspaceId: request.workspaceId, workspaceGeneration: 1, agentId: request.agentId, agentGeneration: 1, preset: 'safe-coding' });
+    }
+    return await broker.executeAgentTool({ ...request, operation: 'exec_run', toolInput: { command: VERIFY_COMMAND } }, async () => {
+      ran.push(request.agentId);
+      return { ok: true, message: 'done', data: { exitCode: 0 }, truncated: false };
+    });
+  };
+  const port: AgentApprovalParkPort = {
+    parkable: () => true,
+    holdRun: (ownerId, workspaceId, agentId, generation, approvalId) => broker.holdInteractiveRun(ownerId, workspaceId, agentId, generation, approvalId),
+    resumeRun: (ownerId, workspaceId, agentId, generation, successorId, successorGeneration) =>
+      broker.resumeInteractiveRun(ownerId, workspaceId, agentId, generation, successorId, successorGeneration),
+    failRun: (ownerId, workspaceId, agentId, generation, code) => { broker.failInteractiveRun(ownerId, workspaceId, agentId, generation, code); },
+    approval: (approvalId) => {
+      const record = approvals.store.get(approvalId);
+      return record ? { state: record.state, expiresAt: record.expiresAt } : undefined;
+    },
+    expireApproval: (approvalId, code) => approvals.expireAgentApproval(approvalId, code)
+  };
+  return { wiring: { executor, port }, approvals, remember, policies, principal, ran };
+}
+
+describe('Approve & Remember on a parked agent', () => {
+  it('continues the parked agent after the remembered decision commits, and its retried call runs under the rule', async () => {
+    let wired: ReturnType<typeof rememberWiring> | undefined;
+    const context = managerSetup({ wire: (store) => (wired = rememberWiring(store)).wiring });
+    const { approvals, remember, principal, ran } = wired!;
+    const settled: Array<{ state: string; inTransaction: boolean }> = [];
+    approvals.onAgentDecision((record, expiry) => {
+      settled.push({ state: record.state, inTransaction: context.store.database.isTransaction });
+      void context.manager.onApprovalSettled(record.approvalId, record.state, expiry);
+    });
+    const agentId = await spawnHeld(context);
+    await vi.waitFor(() => expect(context.manager.hasParkedAgents(context.ownerId, WORKSPACE)).toBe(true));
+    await vi.waitFor(() => expect(context.repository.findAgent(context.ownerId, WORKSPACE, agentId)?.status).toBe('CANCELLED'));
+    const [pending] = approvals.store.list(principal, { state: 'PENDING', limit: 10 });
+    expect(pending?.gate.reasonCode).toBe('RULE_REQUIRE_APPROVAL');
+    expect(remember.rememberable(pending!)).toBe(true);
+
+    const shown = remember.preview(principal, { approvalId: pending!.approvalId } as Parameters<typeof remember.preview>[1]);
+    remember.decide(principal, { approvalId: pending!.approvalId } as Parameters<typeof remember.decide>[1], pending!.descriptorDigest,
+      { expectedVersion: shown.expectedVersion, weakeningDigest: shown.weakeningDigest });
+    // The rule replaces the approval, which is used up in the same write and can never lift a call again.
+    expect(approvals.store.get(pending!.approvalId)?.state).toBe('CONSUMED');
+    // The decision reaches the manager only after the savepoint committed, never inside it.
+    expect(settled).toEqual([]);
+    await vi.waitFor(() => expect(settled).toEqual([{ state: 'CONSUMED', inTransaction: false }]));
+    await vi.waitFor(() => expect(context.launcher.launches).toHaveLength(2));
+    const status = await context.status(agentId);
+    expect(status).toMatchObject({ status: 'CONTINUED' });
+    const successorId = status.continuedBy as string;
+
+    // The continuation retries the held call: the remembered rule lets it through without an approval.
+    context.launcher.emit(1, { type: 'tool_request', requestId: 'toolu_retry', toolCallId: 'toolu_retry', operation: 'files_write', input: { path: 'held.txt', content: 'x' } });
+    await vi.waitFor(() => expect(ran).toEqual([successorId]));
+    expect(approvals.store.list(principal, { state: 'PENDING', limit: 10 })).toEqual([]);
   });
 });
 

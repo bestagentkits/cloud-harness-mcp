@@ -125,6 +125,21 @@ describe('dashboard unified approvals BFF', () => {
     }
   });
 
+  it('passes the owner-only agent action detail through and refuses an unbounded one', async () => {
+    const detail = {
+      kind: 'agent_action', actionClass: 'test', repository: 'acme/widgets', branch: null, command: ['npm', 'test'], commandTokenCount: 2,
+      paths: ['src/a.ts'], pathCount: 1, payloadHash: digest, diff: { files: 1, additions: 3, deletions: 1 }
+    };
+    nextReply = () => ({ ok: true, data: { item, detail } });
+    const shown = await send(`/api/v1/approvals/${approvalId}`);
+    expect(shown.status).toBe(200);
+    expect(shown.json.data).toEqual({ item, detail });
+    nextReply = () => ({ ok: true, data: { item, detail: { ...detail, command: Array.from({ length: 33 }, () => 'x') } } });
+    expect((await send(`/api/v1/approvals/${approvalId}`)).status).toBe(503);
+    nextReply = () => ({ ok: true, data: { item, detail: { ...detail, content: 'file body' } } });
+    expect((await send(`/api/v1/approvals/${approvalId}`)).status).toBe(503);
+  });
+
   it('forwards a decision behind CSRF with the reviewed digest and the session principal', async () => {
     const headers = await mutationHeaders();
     const response = await decide(headers);

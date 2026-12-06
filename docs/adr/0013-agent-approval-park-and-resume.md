@@ -70,7 +70,8 @@ interactive agents could not.
    decision carries the preview's `expectedVersion` and `weakeningDigest`. The
    rule and the approve are written in one savepoint. A hard deny, a global
    mandatory approval, a platform rule and an advisor escalation are never
-   rememberable.
+   rememberable. Only an agent approval is rememberable; a workflow approval
+   is refused with `REMEMBER_NOT_ALLOWED` and is approved once instead.
 9. **Remembering does not stop the requesting run.** A governed run pins its
    policy revisions and is stopped as `POLICY_STALE` by any change. The
    remember therefore moves that run's pin to the remembered revision by a
@@ -78,8 +79,12 @@ interactive agents could not.
    was computed from, for that agent generation, workspace and project. A
    parked agent's continuation takes over the same run and inherits the pin.
    Every other policy edit still stops pinned runs. Under the new rule the
-   retried call is allowed without the approval, so it stays `APPROVED` until
-   it expires instead of becoming `CONSUMED`.
+   retried call is allowed without the approval, so the remember marks the
+   approval `CONSUMED` in the same savepoint and it can never lift a later
+   call. Approval listeners (the park's continuation, the decided event) run
+   only after the outermost transaction commits, so a rolled-back remember
+   wakes nothing. Independently, an `APPROVED` agent approval lifts and is
+   consumed only while `expires_at` is in the future.
 
 ## Consequences
 

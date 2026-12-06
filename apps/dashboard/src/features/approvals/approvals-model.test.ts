@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '@/lib/api-client';
 import type * as ApiClientModule from '@/lib/api-client';
 import {
+  approvalAgentDetailFrom,
+  approvalEditText,
   type AgentApproval,
   agentAdvisorText,
   agentApprovalIsActionable,
@@ -362,5 +364,22 @@ describe('unified approval feed', () => {
       expect(approvalFeedErrorText(code), code).toBeDefined();
     }
     expect(approvalFeedErrorText('internal')).toBeUndefined();
+  });
+});
+
+describe('agent action detail', () => {
+  it('reads only an agent action detail and never trusts its counts below what it shows', () => {
+    expect(approvalAgentDetailFrom({ data: { item: {} } })).toBeUndefined();
+    expect(approvalAgentDetailFrom({ data: { detail: { kind: 'package_plan' } } })).toBeUndefined();
+    const detail = approvalAgentDetailFrom({ data: { detail: {
+      kind: 'agent_action', actionClass: 'edit', repository: 'acme/widgets', command: ['a', 7, 'b'], commandTokenCount: 1,
+      paths: ['src/x.ts'], pathCount: -1, payloadHash: 'not-a-hash', diff: { files: 1, additions: 2, deletions: 'x' }
+    } } });
+    expect(detail).toEqual({
+      actionClass: 'edit', repository: 'acme/widgets', branch: null, command: ['a', 'b'], commandTokenCount: 2, paths: ['src/x.ts'], pathCount: 1,
+      payloadHash: null, diff: { files: 1, additions: 2, deletions: null }
+    });
+    expect(approvalEditText(null)).toBeUndefined();
+    expect(approvalEditText({ files: 1, additions: 1, deletions: 2 })).toBe('1 file, +1 line, −2 lines');
   });
 });

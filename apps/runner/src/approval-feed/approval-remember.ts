@@ -40,6 +40,8 @@ export type ApprovalRememberDependencies = {
     get(approvalId: string): AgentApprovalRecord | undefined;
     /** The approval's own single-use decision; throws its typed errors. */
     approve(principalId: string, approvalId: string, digest: string): unknown;
+    /** Marks the just-approved approval used: the remembered rule replaces it, so it never lifts a call later. */
+    consume(approvalId: string): boolean;
   };
   /** Moves the requesting agent's run to the remembered revision; absent when no broker is wired. */
   runs?: {
@@ -62,7 +64,7 @@ export class ApprovalRememberService implements ApprovalRememberPort {
 
   /** Whether the approval could become a rule now; the inbox offers Approve & Remember only then. */
   rememberable(record: AgentApprovalRecord): boolean {
-    if (record.state !== 'PENDING' || !this.deps.policies.isEnabled) return false;
+    if (record.subjectKind !== 'agent' || record.state !== 'PENDING' || !this.deps.policies.isEnabled) return false;
     const change = rememberChangeFor(record);
     if (!change) return false;
     try {
@@ -81,13 +83,17 @@ export class ApprovalRememberService implements ApprovalRememberPort {
   }
 
   /**
-   * Writes the change and approves in one savepoint. The run the approval came from is then moved to the
-   * remembered revision, so the rule does not stop it (or the continuation of its parked agent).
+   * Writes the change, approves and marks the approval CONSUMED in one savepoint: the rule replaces the
+   * approval, which can therefore never lift a call later. The run the approval came from is then moved to
+   * the remembered revision, so the rule does not stop it (or the continuation of its parked agent).
    */
   decide(principalId: string, item: ApprovalItem, digest: string, confirmation: ApprovalRememberConfirmation): { revisionId: string | null } {
     const { record, change } = this.change(principalId, item.approvalId);
     const applied = this.policy(() => this.deps.policies.applyRemember(principalId, change, confirmation, item.approvalId, (written) => {
       const decided = this.deps.approvals.approve(principalId, item.approvalId, digest);
+      if (!this.deps.approvals.consume(item.approvalId)) {
+        throw new ApprovalFeedError('CONFLICT', 'the approval changed while it was remembered');
+      }
       if (written && change.kind !== 'recipe_pin' && record.workspaceId && record.agentId && record.agentGeneration !== null) {
         this.deps.runs?.repinRemembered(principalId,
           { workspaceId: record.workspaceId, agentId: record.agentId, generation: record.agentGeneration, projectId: change.projectId }, written);
@@ -100,6 +106,11 @@ export class ApprovalRememberService implements ApprovalRememberPort {
   private change(principalId: string, approvalId: string): { record: AgentApprovalRecord; change: RememberChange } {
     const record = this.deps.approvals.get(approvalId);
     if (!record || record.principalId !== principalId) throw new ApprovalFeedError('APPROVAL_NOT_FOUND', 'approval not found');
+    // A coding workflow step is decided once by its workflow; a standing rule would silently pre-approve
+    // the steps of every later workflow, so only an agent's held tool call can be remembered.
+    if (record.subjectKind !== 'agent') {
+      throw new ApprovalFeedError('REMEMBER_NOT_ALLOWED', 'workflow approvals cannot be remembered; approve this step once instead');
+    }
     if (!this.deps.policies.isEnabled) throw new ApprovalFeedError('REMEMBER_NOT_ALLOWED', 'agent policies are disabled on this instance');
     const change = rememberChangeFor(record);
     if (!change) throw new ApprovalFeedError('REMEMBER_NOT_ALLOWED', 'this approval cannot become a policy rule');

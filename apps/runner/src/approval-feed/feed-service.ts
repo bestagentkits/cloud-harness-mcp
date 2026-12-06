@@ -120,8 +120,12 @@ export class ApprovalFeedService {
     switch (request.operation) {
       case 'approval_feed_list':
         return this.list(principalId, request.input);
-      case 'approval_feed_get':
-        return { item: this.require(principalId, request.input.approvalId) };
+      case 'approval_feed_get': {
+        const item = this.require(principalId, request.input.approvalId);
+        // The detail names argv tokens and paths, so only the owner's own Dashboard session reads it.
+        const detail = request.principal.kind === 'owner' ? this.sourceOf(item.approvalId)?.detail?.(principalId, item.approvalId) : null;
+        return detail ? { item, detail } : { item };
+      }
       case 'approval_feed_decide':
         return this.decide(principalId, request.input.approvalId, request.input.decision, request.input.digest, request.input.remember);
       case 'approval_remember_preview':

@@ -2724,7 +2724,9 @@ export class AgentManager {
   async onApprovalSettled(approvalId: string, state: string, expiry: string | null): Promise<void> {
     const park = this.parks.byApproval(approvalId);
     if (!park || (park.state !== 'PARKED' && park.state !== 'RESUMING')) return;
-    if (state === 'APPROVED') return await this.resumeParked(park);
+    // CONSUMED here means Approve & Remember: the remembered rule lets the held call through, so the
+    // continuation retries it without the approval.
+    if (state === 'APPROVED' || state === 'CONSUMED') return await this.resumeParked(park);
     if (state === 'DENIED') return this.failPark(park, 'APPROVAL_DENIED');
     if (state === 'EXPIRED') this.failPark(park, expiry === 'APPROVAL_STALE' ? 'APPROVAL_STALE' : 'APPROVAL_EXPIRED');
   }
