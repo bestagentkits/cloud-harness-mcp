@@ -593,8 +593,10 @@ export class DeferredBundleService {
    * (or its advisor answer): every brokered step is admitted on a live decision, so a revocation or a policy
    * change since the owner was asked still wins.
    * Every file must still be the base it was staged on (or already hold the staged bytes, after a restart).
-   * Only then is the approval spent and the entries written in one atomic batch fenced by each base hash.
-   * Any drift spends nothing more, writes nothing and ends as APPROVAL_STALE. A write that throws has an
+   * Only then is the approval spent and the entries written in one atomic batch fenced by each base hash;
+   * a created entry is written create-only, so a file that appeared at its path since it was observed
+   * refuses the batch rather than being replaced. Any drift spends nothing more, writes nothing and ends
+   * as APPROVAL_STALE. A write that throws has an
    * unknown outcome and is reported as BundleWriteUnknownError; the caller decides whether to try again.
    */
   async apply(run: BundleRun, record: AgentApprovalRecord, signal?: AbortSignal): Promise<BundleApplyResult> {
@@ -647,7 +649,7 @@ export class DeferredBundleService {
       try {
         result = await this.options.execute(run.owner_id, 'files_write_batch', {
           workspaceId: run.workspace_id, atomic: true, createParents: true,
-          files: pending.map((entry) => ({ path: entry.path, content: entry.content, ...(entry.baseSha256 === null ? {} : { expectedSha256: entry.baseSha256 }) }))
+          files: pending.map((entry) => ({ path: entry.path, content: entry.content, ...(entry.baseSha256 === null ? { createOnly: true } : { expectedSha256: entry.baseSha256 }) }))
         });
       } catch (error) {
         for (const admission of admissions) this.options.broker.settle(binding, admission.record, 'UNKNOWN', { errorCode: 'UNKNOWN' }, startedAt);

@@ -61,9 +61,14 @@ function checkout(initial: Record<string, string>) {
   };
   const writeBatch = (input: Record<string, unknown>): RunnerResponse => {
     writes.push({ operation: 'files_write_batch', input });
-    const batch = input.files as Array<{ path: string; content: string; expectedSha256?: string }>;
+    const batch = input.files as Array<{ path: string; content: string; expectedSha256?: string; createOnly?: boolean }>;
     for (const file of batch) {
       const current = files.get(file.path);
+      // As the worker does: a create-only entry whose path exists refuses the whole batch.
+      if (file.createOnly === true && current !== undefined) {
+        const message = `file ${file.path} already exists and createOnly refuses to replace it`;
+        return { ok: false, message, error: { code: 'CONFLICT', message, retryable: false }, truncated: false };
+      }
       if (file.expectedSha256 !== undefined && (current === undefined || sha(current) !== file.expectedSha256)) {
         return { ok: false, message: 'file changed since it was read', error: { code: 'CONFLICT', message: 'file changed since it was read', retryable: false }, truncated: false };
       }
@@ -396,6 +401,30 @@ describe('review bundles: the owner decides once at finalize', () => {
     expect(context.disk.files.get('src/app.ts')).toBe('changed by someone else');
     expect(context.approvals.store.get(record.approvalId)!.state).toBe('EXPIRED');
     expect(context.audits).toContain('agent.approval.stale');
+  });
+
+  it('writes a created entry create-only, so a file that appears after the drift check stays and nothing is written', async () => {
+    const context = setup();
+    await context.call('files_write', { path: 'src/app.ts', content: 'edited' });
+    await context.call('files_write', { path: 'src/new.ts', content: 'created by the agent' });
+    const record = await context.finish();
+    context.approve(record.approvalId);
+    // Another writer creates the new path after apply observed it absent and before the batch lands.
+    const original = context.disk.execute;
+    context.disk.execute = async (operation, input) => {
+      if (operation === 'files_write_batch') context.disk.files.set('src/new.ts', 'created by the owner');
+      return await original(operation, input);
+    };
+    await context.driver.tick();
+    await context.driver.tick();
+    expect(context.disk.writes).toHaveLength(1);
+    expect(context.disk.writes[0]!.input.files).toEqual([
+      { path: 'src/app.ts', content: 'edited', expectedSha256: sha('export const a = 1;\n') },
+      { path: 'src/new.ts', content: 'created by the agent', createOnly: true }
+    ]);
+    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'APPROVAL_STALE' });
+    expect(context.disk.files.get('src/new.ts')).toBe('created by the owner');
+    expect(context.disk.files.get('src/app.ts')).toBe('export const a = 1;\n');
   });
 
   it('applies nothing when the staged bytes no longer match the approved digest', async () => {
