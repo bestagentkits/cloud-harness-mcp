@@ -274,10 +274,11 @@ export const CAPABILITY_PRESET_CLASSES: Readonly<Record<CapabilityPreset, readon
 
 /**
  * The Global policy that activates `preset`: it binds the preset and writes an explicit `allow` default
- * for each class the preset admits, adding the class to the allowed classes and lifting it from the
- * hard denies. Everything else (scope, budget, approvals, the advisor, other classes) is kept, so the
- * owner still decides which repositories, paths and commands the preset reaches. The result is an
- * ordinary document: saving it goes through the usual check, weakening diff and confirmation.
+ * for each class the preset admits (keeping that class's delegation), adding the class to the allowed
+ * classes and lifting it from the hard denies. Everything else (scope, budget, approvals, the advisor,
+ * other classes) is kept, so the owner still decides which repositories, paths and commands the preset
+ * reaches. The result is an ordinary document: saving it goes through the usual check, weakening diff
+ * and confirmation. The Dashboard's `applyPreset` builds the same document (see its parity test).
  */
 export function presetGlobalPolicy(policy: GlobalExecutionPolicy, preset: CapabilityPreset): GlobalExecutionPolicy {
   const admitted = CAPABILITY_PRESET_CLASSES[preset];
@@ -289,7 +290,7 @@ export function presetGlobalPolicy(policy: GlobalExecutionPolicy, preset: Capabi
   for (const actionClass of admitted) defaults[actionClass] = { effect: 'allow', delegable: policy.defaults[actionClass]?.delegable ?? false };
   return {
     ...policy,
-    hardDeny: policy.hardDeny.filter((actionClass) => !admitted.includes(actionClass)),
+    hardDeny: ordered(policy.hardDeny.filter((actionClass) => !admitted.includes(actionClass))),
     allowedActionClasses: ordered([...policy.allowedActionClasses, ...admitted]),
     defaults,
     preset
@@ -298,8 +299,11 @@ export function presetGlobalPolicy(policy: GlobalExecutionPolicy, preset: Capabi
 
 /**
  * The Project policy that activates `preset`: it binds the preset and restricts the project to the
- * classes both the preset and the Global policy admit. It only narrows, so it never needs a weakening
- * confirmation of its own.
+ * classes both the preset and the Global policy admit. The class restriction only narrows, but binding
+ * a preset where none was bound, or a broader one, lets interactive agents spawn under it: the runner
+ * reports that as a weakening (see `presetWeakenings` in the runner's policy merge), and saving it needs
+ * the usual confirmation. The Dashboard's `applyPreset` builds the same documents; a parity test there
+ * holds the two together.
  */
 export function presetProjectPolicy(policy: ProjectExecutionPolicy | null, preset: CapabilityPreset, global: GlobalExecutionPolicy): ProjectExecutionPolicy {
   const base = policy ?? { version: 1 as const };

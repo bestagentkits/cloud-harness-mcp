@@ -251,6 +251,7 @@ function projectDocument(form: PolicyForm): PolicyDocument {
  * admits, adding the class to the allowed classes and lifting it from the hard denies. Project: binds
  * the preset and restricts the project to the classes both the preset and the global policy admit.
  * Nothing is saved here: the owner reviews the draft, and "Save" shows the runner's weakening diff.
+ * `preset-parity.test.ts` checks that both build the same documents.
  */
 export function applyPreset(scope: PolicyScopeName, form: PolicyForm, preset: PolicyPreset, globalDocument: PolicyDocument | null): PolicyForm {
   const admitted = POLICY_PRESET_CLASSES[preset];
