@@ -422,7 +422,7 @@ Above the list, **Default for subagent spawns** picks the profile a subagent run
 (profileId required)** to clear it, then **Save default**. Without a default, such a spawn is
 refused, with a next step that points back here; it is never sent to another profile. If the saved
 default is later disabled, a warning badge says so and spawns without `profileId` are refused until
-you pick another one. Deleting the default profile clears the setting. Each change is recorded in
+you pick another one. Deleting the default profile clears the setting. Each change, including that one, is recorded in
 the [Audit log](/dashboard/audit) as `model_default_profile.set` or `model_default_profile.cleared`.
 Agents can read the current default (`defaultProfileId` in `model_profile_list`) but cannot change
 it.

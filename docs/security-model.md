@@ -1348,8 +1348,12 @@ what it may do:
 - **Remediation is server text.** `error.remediation` is built from the error
   code, the tool name, schema-checked identifiers in the input, and fixed
   summaries; it never repeats the error message. `dashboardUrl` is a relative
-  path from a fixed allowlist the schema enforces, emitted only where the
-  instance serves the Dashboard, so it can carry no ID, token, or host.
+  path on the harness origin from a fixed allowlist the schema enforces,
+  emitted only where the instance serves the Dashboard and never to a managed
+  API-key session (decided from the server-set key id, not caller input), so
+  it can carry no ID, token, or host.
+- **Prompts are remote only.** Local stdio and local HTTP servers advertise
+  neither prompts nor context resources.
 
 ### Privileged execution and operator approval grants
 

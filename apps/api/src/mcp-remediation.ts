@@ -6,6 +6,7 @@ import {
   type ToolRemediation,
   type ToolResult
 } from '@cloud-harness/contracts';
+import type { AuthInfo } from '@modelcontextprotocol/server';
 import type { z } from 'zod';
 
 type DashboardPath = z.infer<typeof RemediationDashboardPathSchema>;
@@ -21,6 +22,16 @@ export type RemediationContext = {
 };
 
 const AGENT_SPEND_TOOL = /^(?:agent_|model_)/u;
+
+/**
+ * A `dashboardUrl` is a path on the harness origin, so it is useful only to a session that reached
+ * the harness there. A managed API-key session comes through the edge host, which serves no
+ * Dashboard, so it gets no link. `apiKeyId` is set by the server after it verifies the key; a
+ * caller cannot supply it.
+ */
+export function dashboardLinksFor(instanceServesDashboard: boolean | undefined, authInfo: AuthInfo | undefined): boolean {
+  return instanceServesDashboard === true && authInfo?.extra?.apiKeyId === undefined;
+}
 
 /**
  * Derives structured recovery guidance for a failed tool result. Every field comes from the error

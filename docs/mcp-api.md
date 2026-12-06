@@ -40,9 +40,16 @@ The lifecycle contract is owned by
 ### Tool profiles
 
 `/mcp` (and the workspace-bound endpoint) accepts `?profile=core` or
-`?profile=full`. `full`, the default when the parameter is absent, lists every
-tool exactly as before; its `tools/list` payload is pinned byte-for-byte by
+`?profile=full`. `full`, the default when the parameter is absent, lists the
+same tool set as before, and no parameter and `?profile=full` give identical
+`tools/list` payloads, pinned going forward by
 [`apps/api/test/mcp-tool-profiles.test.ts`](../apps/api/test/mcp-tool-profiles.test.ts).
+The release that added profiles also changed that payload additively: on
+`workspace_open`, `shell_open`, `sessions_open`, and `tasks_run` the
+`idempotencyKey` became optional with a new description, `agent_spawn`'s
+`profileId` became optional with a new description, and remote endpoints now
+advertise the workflow prompts and three context resource templates
+([below](#prompts-and-workspace-context-resources)).
 `core` lists the curated `CORE_PROFILE_TOOL_NAMES` from
 [`packages/contracts/src/tool-profiles.ts`](../packages/contracts/src/tool-profiles.ts)
 (workspace, file, shell, finalize, operation, and agent essentials) plus
@@ -154,16 +161,18 @@ duplicating work:
 
 - Creation ops (`workspace_open`, `shell_open`, `sessions_open`, `tasks_run`,
   `agent_spawn`, `agent_message`) return the existing handle or reservation.
-  On these interactive creates the key is optional: when it is omitted the
-  runner generates one after validation (the `GENERATED_IDEMPOTENCY_KEY_OPERATIONS`
-  list in
+  On `workspace_open`, `shell_open`, `sessions_open`, and `tasks_run` the key
+  is optional: when it is omitted the server (the runner, or the local
+  backend) generates one after validation (the
+  `GENERATED_IDEMPOTENCY_KEY_OPERATIONS` list in
   [`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts)),
   so a retry without a key is a new operation that opens a second handle.
   Pass a key whenever a lost response could be retried. A caller key keeps
-  its strict format, and multi-step, external, or owner-configuration
-  operations (for example `workspace_repos_finalize`,
-  `github_repository_create`, `workspace_repo_add`, `model_profile_create`)
-  still require one.
+  its strict format. `agent_spawn` and `agent_message` still require a key,
+  because they spend model budget and a retry after a lost response must not
+  start a second agent or deliver a message twice; so do multi-step, external,
+  and owner-configuration operations (for example `workspace_repos_finalize`,
+  `github_repository_create`, `workspace_repo_add`, `model_profile_create`).
   For `workspace_open`, an omitted `networkProfile` resolves through the
   instance default and is a different parameter from an explicit
   `network-none`; reusing a key across the two returns `CONFLICT` instead of
@@ -919,7 +928,8 @@ The Dashboard keeps the owner's decisions:
   omit `profileId`. It is set only on the Dashboard Models page (BFF
   `GET`/`PUT /api/v1/agent-model-default-profile`, generation-guarded, audited
   as `model_default_profile.set` or `model_default_profile.cleared` with the
-  actor `dashboard`) and cleared when its profile is deleted;
+  actor `dashboard`) and cleared when its profile is deleted, which is audited
+  as `model_default_profile.cleared` in the same transaction;
   `model_profile_list` reports it read-only as `defaultProfileId`. With no
   default, or a default that is no longer active, such a spawn fails closed
   with `INVALID_INPUT` and `resumeAction: "dashboard:models"`, whose
@@ -1169,8 +1179,9 @@ schemas in
 (`repositories`, two to ten HTTPS URLs, and `change`). A prompt returns fixed
 workflow text around its validated arguments; it calls no tool, and malformed
 arguments (a credential-bearing or non-HTTPS URL, a non-numeric issue, an
-unknown argument) are refused. Prompts are listed under both tool profiles and
-in local stdio mode.
+unknown argument) are refused. Prompts are listed under both tool profiles on
+the remote endpoints. Local stdio and local HTTP servers do not advertise them,
+because every prompt starts with `workspace_open`, which local mode refuses.
 
 Three read-only resource templates expose workspace context without a tool
 call:
@@ -1431,7 +1442,10 @@ as `Next step [kind]: …`, `Suggested call: …`, and `Dashboard: …` lines.
 Remediation is additive and advisory. It never repeats the error message, so
 nothing a repository or runner wrote reaches it; `dashboardUrl` appears only
 where the instance serves the operator Dashboard and never carries an ID,
-token, query string, or host. An existing remediation from the runner is kept
+token, query string, or host. It is a path on the harness origin (the host that
+serves `/mcp` and `/dashboard`), so resolve it there. A managed API-key session
+reaches the harness through the edge host, which serves no Dashboard, so its
+results carry no `dashboardUrl`. An existing remediation from the runner is kept
 as is. Retrying is still the caller's decision: follow `retryable` and the
 idempotency rules above.
 

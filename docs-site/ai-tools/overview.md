@@ -53,6 +53,7 @@ Clients that show MCP prompts offer four workflow starters: **fix-issue** (repos
 number), **review-pr** (repository URL and pull request number), **ship-feature** (repository URL and
 a feature description), and **multi-repo-change** (two to ten repository URLs and the change). A
 prompt only fills in instructions for the model; every step still runs through the normal tools.
+Prompts are offered on the hosted endpoints only, not by a local stdio server.
 
 Clients that read MCP resources can attach live workspace context without a tool call:
 `cloudharness://workspaces/<workspaceId>/summary`, `.../git-status` (branch, change counts, changed
@@ -67,7 +68,8 @@ When a call fails for a reason you can fix, such as an approval waiting on the D
 that moved, a limit, or a missing default model, the result names the next step: a short summary,
 often a tool call to make next, and, where your instance serves the Dashboard, the page to open
 (for example `/dashboard/approvals`). The link is a fixed Dashboard path and never contains IDs or
-tokens.
+tokens. It is relative to your harness address (the host that serves `/mcp` and `/dashboard`), not
+the API-key edge; sessions that connect with a managed API key get no link.
 
 ---
 

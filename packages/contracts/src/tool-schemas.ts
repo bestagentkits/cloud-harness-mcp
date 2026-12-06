@@ -916,13 +916,32 @@ function refineSearchScope(input: { repositoryId?: string | undefined; scope?: '
 }
 
 /**
- * Interactive creates take an optional key. Omitted, the runner generates one, so the call is still
+ * Interactive creates take an optional key. Omitted, the backend generates one, so the call is still
  * recorded once; a retry without a key is a new operation. A caller-supplied key keeps strict replay
- * semantics. Creates whose duplicate is costly or irreversible keep the key required.
+ * semantics. Creates whose duplicate is costly or irreversible keep the key required, and so do
+ * agent spawns and messages: they spend model budget, so a retry after a lost response must not
+ * start a second agent or deliver a message twice.
  */
 export const GENERATED_IDEMPOTENCY_KEY_OPERATIONS = [
-  'workspace_open', 'shell_open', 'sessions_open', 'tasks_run', 'agent_spawn', 'agent_message'
+  'workspace_open', 'shell_open', 'sessions_open', 'tasks_run'
 ] as const satisfies readonly RunnerOperation[];
+
+const GENERATED_KEY_OPERATIONS: ReadonlySet<string> = new Set(GENERATED_IDEMPOTENCY_KEY_OPERATIONS);
+
+/** A fresh key for a create the caller sent without one; it matches IdempotencyKeySchema. */
+export function generateIdempotencyKey(): string {
+  return `gen.${globalThis.crypto.randomUUID()}`;
+}
+
+/**
+ * Gives an interactive create a generated key when the caller omitted it, so every later step
+ * records the call exactly as a keyed one. Every backend that serves these tools applies it after
+ * validation. A caller-supplied key is kept unchanged; other operations are returned as validated.
+ */
+export function withGeneratedIdempotencyKey(operation: string, validated: Record<string, unknown>): Record<string, unknown> {
+  if (!GENERATED_KEY_OPERATIONS.has(operation) || typeof validated.idempotencyKey === 'string') return validated;
+  return { ...validated, idempotencyKey: generateIdempotencyKey() };
+}
 
 const optionalCreateKey = IdempotencyKeySchema.optional()
   .describe('Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation.');
@@ -1442,7 +1461,7 @@ const schemas = {
   agent_spawn: z.object({
     ...workspace,
     prompt: boundedUtf8Text(131_072),
-    idempotencyKey: optionalCreateKey,
+    idempotencyKey: IdempotencyKeySchema,
     // Omitted means the owner's default model profile; a continuation runs on its predecessor's profile.
     profileId: profileId.optional()
       .describe('Model profile to run on. Omitted uses the default model profile the owner set on the Dashboard Models page, and fails with a configure remediation when none is set; a continuation inherits the profile of the agent it continues and refuses a different one.'),
@@ -1489,7 +1508,7 @@ const schemas = {
   agent_message: z.object({
     ...workspace,
     agentId: AgentIdSchema,
-    idempotencyKey: optionalCreateKey,
+    idempotencyKey: IdempotencyKeySchema,
     mode: z.enum(['steer', 'followUp']),
     message: boundedUtf8Text(65_536)
   }).strict(),

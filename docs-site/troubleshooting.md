@@ -572,9 +572,9 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 1. Use exactly `?profile=core` or `?profile=full`, or drop the parameter for the full list.
 2. Under `core`, ask the model to call `tools_discover` (for example with `domain: "git"`), then call the tool by name; it works with the same permissions as under `full`. See [Tool profiles](/ai-tools/overview#tool-profiles).
 
-### 46. A retried `workspace_open` (or `agent_spawn`, `tasks_run`, ...) created a second one
-**Cause:** On interactive creates the `idempotencyKey` is optional, and when it is omitted the server generates a fresh one, so a retry without a key is a new operation.
+### 46. A retried `workspace_open` (or `shell_open`, `sessions_open`, `tasks_run`) created a second one
+**Cause:** On these four creates the `idempotencyKey` is optional, and when it is omitted the server generates a fresh one, so a retry without a key is a new operation. `agent_spawn` and `agent_message` always require a key, because they spend model budget.
 
 **Fix:**
-1. Close the duplicate (`workspace_close`, `agent_cancel`, `tasks_cancel`, ...).
+1. Close the duplicate (`workspace_close`, `shell_close`, `sessions_close`, `tasks_cancel`).
 2. When a lost response may be retried, pass your own `idempotencyKey` and reuse it on the retry; the same key and input return the original result.

@@ -22,7 +22,7 @@ import { principalFromAuthInfo } from './auth.js';
 import { RunnerClient } from './runner-client.js';
 import type { OperationBackend, SkillsExtensionOperation } from './operation-backend.js';
 import { formatToolResultText } from './mcp-response-text.js';
-import { withRemediation, type RemediationContext } from './mcp-remediation.js';
+import { dashboardLinksFor, withRemediation, type RemediationContext } from './mcp-remediation.js';
 import { registerSkillsExtension, supportsSkillsExtension } from './skills-extension.js';
 import { registerEventsExtension, type EventsBackend } from './events/events-extension.js';
 import type { WebhookSender } from './events/webhook-sender.js';
@@ -195,13 +195,16 @@ export function createCloudHarnessServer(
     }));
     presentToolSubset(server, registered, CORE_PROFILE_TOOL_NAMES);
   }
-  // Context resources ride on the servers that already serve resources (the runner-backed ones), so a
-  // backend without them, such as the local stdio one, still advertises none. Both they and the
-  // prompts read and suggest only through the session's own tool path.
-  const context = contextResources(backend);
-  if (supportsSkillsExtension(backend)) registerSkillsExtension(server, backend, backend.apps ? appResources : undefined, context);
-  else if (backend.apps) registerAppResources(server, context);
-  registerPrompts(server);
+  // Context resources and prompts ride on the servers that already serve resources (the runner-backed
+  // ones). The local backends advertise neither: they serve no resources, and every prompt starts with
+  // workspace_open, which local mode refuses. Both read and suggest only through the session's own
+  // tool path.
+  if (supportsSkillsExtension(backend) || backend.apps) {
+    const context = contextResources(backend);
+    if (supportsSkillsExtension(backend)) registerSkillsExtension(server, backend, backend.apps ? appResources : undefined, context);
+    else registerAppResources(server, context);
+    registerPrompts(server);
+  }
   if (backend.events) registerEventsExtension(server, backend.events);
   return server;
 }
@@ -252,7 +255,7 @@ export function createCloudHarnessServerFactory(
 ): (context: McpRequestContext) => McpServer {
   return (context) => createCloudHarnessServer(new RunnerOperationBackend(
     client, principalFromAuthInfo(context.authInfo), undefined, eventsFor(context.authInfo, events), automationsFor(context.authInfo, automations),
-    { ...surface, toolProfile: toolProfileFrom(context.authInfo) }
+    { ...surface, dashboard: dashboardLinksFor(surface.dashboard, context.authInfo), toolProfile: toolProfileFrom(context.authInfo) }
   ));
 }
 
@@ -280,7 +283,7 @@ export function createWorkspaceBoundServerFactory(
     if (!workspaceId.success) throw new Error('Workspace binding unavailable');
     return createCloudHarnessServer(new RunnerOperationBackend(
       client, principalFromAuthInfo(context.authInfo), workspaceId.data, eventsFor(context.authInfo, events), automationsFor(context.authInfo, automations),
-      { ...surface, toolProfile: toolProfileFrom(context.authInfo) }
+      { ...surface, dashboard: dashboardLinksFor(surface.dashboard, context.authInfo), toolProfile: toolProfileFrom(context.authInfo) }
     ));
   };
 }

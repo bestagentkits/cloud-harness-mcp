@@ -24,15 +24,16 @@ Call `tools_discover` to find it, then call it by name:
   `domains` describe everything that matches.
 
 Each entry has `name`, `title`, `domain`, and a one-line `summary`. Discovery
-omits automation tools your scopes or the instance switch rule out; a tool
-behind a runner feature switch is listed and answers `FEATURE_DISABLED` when
-called. A tool you are not granted is refused at call time exactly as under
+omits only automation tools your scopes or the instance switch rule out; a
+tool behind a runner feature switch is listed and answers `FEATURE_DISABLED`
+when called. A tool you are not granted is refused at call time exactly as under
 `full`. `tools_discover` exists only on `core` sessions.
 
 ## Prompts
 
-Clients that show MCP prompts offer four workflow starters. Arguments are
-strings and are validated strictly:
+Clients that show MCP prompts on the remote endpoints offer four workflow
+starters; local stdio and local HTTP servers offer none. Arguments are strings
+and are validated strictly:
 
 | Prompt | Arguments |
 | --- | --- |
@@ -71,7 +72,7 @@ A failed result may carry `error.remediation`:
 | `summary` | Fixed guidance for that error; it never repeats the error message |
 | `suggestedCall` | A tool, with arguments where known, to run next |
 | `waitOperationId` | The operation to wait on again instead of starting a new one |
-| `dashboardUrl` | A relative Dashboard path for the person, such as `/dashboard/approvals` |
+| `dashboardUrl` | A Dashboard path for the person, such as `/dashboard/approvals`, relative to the harness origin (never the API-key edge; API-key sessions get none) |
 
 Act on it in this order:
 
@@ -88,14 +89,15 @@ Act on it in this order:
 
 ## Optional idempotency keys on interactive creates
 
-`workspace_open`, `shell_open`, `sessions_open`, `tasks_run`, `agent_spawn`,
-and `agent_message` accept an omitted `idempotencyKey`: the server generates
-one, so a retry without a key creates a second workspace, shell, session,
-task, agent, or message. Pass your own key whenever you may retry after a lost
-response, and reuse it for that retry. Multi-step, external, and owner
-configuration operations, such as `workspace_repos_finalize`,
-`github_repository_create`, `workspace_repo_add`, `workspace_repo_remove`,
-`model_profile_create`, and `model_profile_update`, still require a key.
+`workspace_open`, `shell_open`, `sessions_open`, and `tasks_run` accept an
+omitted `idempotencyKey`: the server generates one, so a retry without a key
+creates a second workspace, shell, session, or task. Pass your own key
+whenever you may retry after a lost response, and reuse it for that retry.
+`agent_spawn` and `agent_message` always require a key, because they spend
+model budget. Multi-step, external, and owner configuration operations, such
+as `workspace_repos_finalize`, `github_repository_create`,
+`workspace_repo_add`, `workspace_repo_remove`, `model_profile_create`, and
+`model_profile_update`, require one too.
 
 ## Default model profile
 

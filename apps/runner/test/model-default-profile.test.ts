@@ -107,4 +107,25 @@ describe('default model profile', () => {
     repo.deleteProfile(principal, profile.id, profile.generation);
     expect(repo.getDefaultProfile(principal)).toMatchObject({ profileId: null, generation: 2 });
   });
+
+  it('audits the cleared default when the Dashboard deletes its profile, and only then', async () => {
+    const { call, createProfile } = setup();
+    const chosen = await createProfile('default-to-delete');
+    const bystander = await createProfile('not-the-default');
+    await call('model_default_profile_set', { profileId: chosen.id, expectedGeneration: 0 });
+    const defaultEvents = async () => ((await call('audit_list', {})).data as {
+      events: Array<{ action: string; subjectType: string; subjectId: string; details: Record<string, unknown> }>;
+    }).events.filter((event) => event.subjectType === 'model_default_profile');
+
+    await call('model_profile_delete', { profileId: bystander.id, expectedGeneration: bystander.generation });
+    expect((await defaultEvents()).map((event) => event.action)).toEqual(['model_default_profile.set']);
+
+    await call('model_profile_delete', { profileId: chosen.id, expectedGeneration: chosen.generation });
+    const cleared = (await defaultEvents()).filter((event) => event.action === 'model_default_profile.cleared');
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0]).toMatchObject({ subjectId: 'default-to-delete', details: { previousProfileId: 'default-to-delete' } });
+    expect(cleared[0]!.details).not.toHaveProperty('profileId');
+    expect(((await call('model_default_profile_get', {})).data as { profileId: string | null; generation: number })).toMatchObject({ profileId: null, generation: 2 });
+    expect(JSON.stringify(cleared)).not.toContain('operator-a');
+  });
 });

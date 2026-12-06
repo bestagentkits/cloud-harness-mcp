@@ -82,7 +82,7 @@ after a failed default-profile open needs its own key.
 
 Clone an approved repository and start its bounded executor.
 
-- Required: `repositoryUrl` (credential-free HTTPS URL), `idempotencyKey`.
+- Required: `repositoryUrl` (credential-free HTTPS URL). Pass an `idempotencyKey` you can reuse on a retry; omitted, a retry opens a second workspace.
   To open several repositories in one workspace, pass `repositories` instead;
   see [multi-repository workspaces](multi-repository-workspaces.md).
 - Optional: `ref` (1–255 characters, cannot start with `-`), `fetchDepth`

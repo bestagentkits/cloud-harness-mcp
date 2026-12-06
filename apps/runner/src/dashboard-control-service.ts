@@ -630,7 +630,8 @@ export class DashboardControlService {
         }
         case 'model_profile_delete': {
           this.models().deleteProfile(
-            principalId, parsed.input.profileId, parsed.input.expectedGeneration, this.profileRecorder(principalId, 'deleted', 'dashboard')
+            principalId, parsed.input.profileId, parsed.input.expectedGeneration, this.profileRecorder(principalId, 'deleted', 'dashboard'),
+            this.recordDefaultProfileChange(principalId)
           );
           await this.syncGateway();
           return ok('Agent model profile deleted', { deleted: true });
@@ -2006,7 +2007,6 @@ export class DashboardControlService {
     return this.spendLedger;
   }
 
-  /** Audits a policy change in the same transaction as the change, with ids, the period, and the limit only. */
   /** Audits a default model profile change in the transaction that makes it; it names profile ids only. */
   private recordDefaultProfileChange(principalId: string): DefaultProfileChangeRecorder {
     return (database, change, previousProfileId) => this.metadata.recordAuditInTransaction(
@@ -2016,6 +2016,7 @@ export class DashboardControlService {
     );
   }
 
+  /** Audits a policy change in the same transaction as the change, with ids, the period, and the limit only. */
   private recordSpendPolicyChange(principalId: string): NonNullable<ModelSpendPolicyHooks['record']> {
     return (action, policy) => this.metadata.recordAuditInTransaction(
       this.principals.database, principalId, `model_spend_policy.${action}`, 'model_spend_policy', policy.id, policy.generation,

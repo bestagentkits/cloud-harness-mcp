@@ -184,7 +184,7 @@ describe('MCP context resources', () => {
     expect(calls).toEqual([]);
   });
 
-  it('serves context resources on an MCP Apps server without the Skills extension, and none without resources', async () => {
+  it('serves context resources and prompts on an MCP Apps server without the Skills extension, and neither without resources', async () => {
     const calls: Call[] = [];
     const stub = runnerStub(calls);
     const backend: OperationBackend = { apps: true, call: async (operation, input, signal) => await stub.call(operation, input, owner, signal) };
@@ -194,7 +194,8 @@ describe('MCP context resources', () => {
     await expect(client.readResource({ uri: contextResourceUri(FOREIGN, 'summary') })).rejects.toThrow('Resource not found');
     const bare = await connect(createCloudHarnessServer({ call: backend.call }));
     expect(bare.getServerCapabilities()?.resources).toBeUndefined();
-    expect((await bare.listPrompts()).prompts).toHaveLength(MCP_PROMPT_SPECS.length);
+    expect(bare.getServerCapabilities()?.prompts).toBeUndefined();
+    expect((await client.listPrompts()).prompts).toHaveLength(MCP_PROMPT_SPECS.length);
   });
 });
 

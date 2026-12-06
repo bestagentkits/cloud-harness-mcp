@@ -16,7 +16,7 @@ describe('server-generated idempotency keys', () => {
   });
 
   it('never adds a key to an operation outside the allowlist', () => {
-    for (const operation of ['github_repository_create', 'workspace_repos_finalize', 'model_profile_create', 'files_write'] as const) {
+    for (const operation of ['agent_spawn', 'agent_message', 'github_repository_create', 'workspace_repos_finalize', 'model_profile_create', 'files_write'] as const) {
       expect(withGeneratedIdempotencyKey(operation, {})).not.toHaveProperty('idempotencyKey');
     }
   });

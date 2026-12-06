@@ -1159,7 +1159,13 @@ export class ModelProfileStateRepository {
     });
   }
 
-  deleteProfile(principalId: string, profileId: string, expectedGeneration: number, record?: ProfileChangeRecorder): void {
+  deleteProfile(
+    principalId: string,
+    profileId: string,
+    expectedGeneration: number,
+    record?: ProfileChangeRecorder,
+    recordDefault?: DefaultProfileChangeRecorder
+  ): void {
     const profile = this.database.prepare(`
       SELECT id, generation FROM agent_model_profiles WHERE id = ? AND principal_id = ?
     `).get(profileId, principalId) as { id: string; generation: number } | undefined;
@@ -1189,12 +1195,14 @@ export class ModelProfileStateRepository {
       const deleted = record ? this.listProfiles(principalId).find((p) => p.id === profileId) : undefined;
       this.database.prepare('DELETE FROM agent_model_profiles WHERE id = ? AND principal_id = ?').run(profileId, principalId);
       // A deleted profile stops being the default; a spawn without profileId then fails closed.
-      this.database.prepare(`
+      const cleared = this.database.prepare(`
         UPDATE agent_model_default_profiles SET profile_id = NULL, generation = generation + 1, updated_at = ?
         WHERE principal_id = ? AND profile_id = ?
       `).run(Date.now(), principalId, profileId);
       this.deleteVerification(principalId, 'profile', profileId);
       if (deleted) record?.(this.database, deleted);
+      // The cleared default is audited as its own change, in the same transaction as the delete.
+      if (Number(cleared.changes) > 0) recordDefault?.(this.database, this.getDefaultProfile(principalId), profileId);
     });
   }
 

@@ -2031,7 +2031,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
 | `prompt` | `string` | **Yes** | min length: 1 |
-| `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
+| `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
 | `profileId` | `string` | No | Model profile to run on. Omitted uses the default model profile the owner set on the Dashboard Models page, and fails with a configure remediation when none is set; a continuation inherits the profile of the agent it continues and refuses a different one. (pattern: `^[A-Za-z0-9._-]{1,80}$`) |
 | `parentAgentId` | `string` | No | pattern: `^agent_[A-Za-z0-9_-]{20,80}$` |
 | `proxyOperations` | string[] | **Yes** | — |
@@ -2117,7 +2117,7 @@ Send an idempotent steering or follow-up message to a running coding agent.
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
 | `agentId` | `string` | **Yes** | pattern: `^agent_[A-Za-z0-9_-]{20,80}$` |
-| `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
+| `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
 | `mode` | `"steer"` \| `"followUp"` | **Yes** | — |
 | `message` | `string` | **Yes** | min length: 1 |
 

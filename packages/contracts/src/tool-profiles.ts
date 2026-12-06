@@ -63,8 +63,9 @@ export const TOOLS_DISCOVER_SPEC = {
   name: TOOLS_DISCOVER_TOOL_NAME,
   title: 'Discover tools',
   description: 'List the tools this session does not list up front: name, title, domain, and a one-line summary, filtered by '
-    + 'words or domain and paged with a cursor. Listed tools are callable by name with the same authorization as any other '
-    + 'call. Tools this session is not granted, and automation tools while automations are off, are not listed.',
+    + 'words or domain and paged with a cursor. Call a listed tool by name; it is authorized like any other call. Automation '
+    + 'tools that the session\'s scopes or the automation switch rule out are not listed; other tools may still answer '
+    + 'FEATURE_DISABLED or be refused when called.',
   inputSchema: ToolsDiscoverInputSchema,
   readOnly: true,
   destructive: false,

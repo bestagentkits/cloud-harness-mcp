@@ -10,7 +10,7 @@ import {
   type RunnerPrincipalSelector,
   type ToolResult
 } from '@cloud-harness/contracts';
-import { remediationFor, withRemediation } from '../src/mcp-remediation.js';
+import { dashboardLinksFor, remediationFor, withRemediation } from '../src/mcp-remediation.js';
 import { formatToolResultText } from '../src/mcp-response-text.js';
 import { createCloudHarnessServerFactory } from '../src/mcp-server.js';
 import type { RunnerClient } from '../src/runner-client.js';
@@ -151,5 +151,37 @@ describe('remediation over MCP', () => {
     expect(JSON.stringify(structured.error?.remediation)).not.toContain(OWNER_ID);
     const text = (result.content as Array<{ type: string; text: string }>)[0]!.text;
     expect(text).toContain('Dashboard: /dashboard/approvals');
+  });
+
+  it('gives a managed API-key session no dashboard link, since its edge host serves no Dashboard', async () => {
+    const runner = {
+      async call() {
+        return { ok: false, message: 'approval needed', truncated: false, error: { code: 'PRIVILEGE_APPROVAL_REQUIRED', message: 'x', retryable: true } };
+      }
+    } as unknown as RunnerClient;
+    const owner: RunnerPrincipalSelector = { kind: 'external', issuer: 'https://team.cloudflareaccess.com', subject: 'owner-subject' };
+    const authInfo: AuthInfo = { token: 'opaque', clientId: 'client', scopes: [], extra: { principal: owner, apiKeyId: `apk_${'c'.repeat(24)}` } };
+    const server = createCloudHarnessServerFactory(runner, undefined, undefined, { dashboard: true })({ era: 'modern', authInfo } as never);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'remediation-api-key-test', version: '1.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    closers.push(async () => { await client.close(); await server.close(); });
+
+    const result = await client.callTool({ name: 'exec_run', arguments: { workspaceId: WORKSPACE_ID, command: 'sudo true' } });
+    const structured = ToolResultSchema.parse(result.structuredContent);
+    expect(structured.error?.remediation?.kind).toBe('owner_approval');
+    expect(structured.error?.remediation).not.toHaveProperty('dashboardUrl');
+    expect((result.content as Array<{ type: string; text: string }>)[0]!.text).not.toContain('Dashboard:');
+  });
+});
+
+describe('dashboard links per session', () => {
+  it('links only where the instance serves a Dashboard and the session did not come through the API-key edge', () => {
+    const base: AuthInfo = { token: 'opaque', clientId: 'client', scopes: [], extra: {} };
+    expect(dashboardLinksFor(true, base)).toBe(true);
+    expect(dashboardLinksFor(true, undefined)).toBe(true);
+    expect(dashboardLinksFor(false, base)).toBe(false);
+    expect(dashboardLinksFor(undefined, base)).toBe(false);
+    expect(dashboardLinksFor(true, { ...base, extra: { apiKeyId: `apk_${'c'.repeat(24)}` } })).toBe(false);
   });
 });
