@@ -257,6 +257,17 @@ describe('interactive full-autonomy runs', () => {
     expect(context.broker.governedRun(OWNER, WORKSPACE, AGENT, 1)).toMatchObject({ preset: 'full-autonomy', state: 'COMPLETED', phase: 'DONE', mergeCommitSha: MERGE_SHA });
   });
 
+  it('tells the reviewer in the pull request body whether the run may merge it itself', async () => {
+    const body = (context: ReturnType<typeof setup>) => String(context.calls.find((call) => call.input.action === 'pr_create')?.input.body);
+    const autonomous = setup();
+    await autonomous.ship();
+    expect(body(autonomous)).toContain('This run may merge it itself once the merge gate passes');
+    const shipOnly = setup();
+    await shipOnly.ship('ship-pr');
+    expect(body(shipOnly)).toContain('this run never merges');
+    expect(body(shipOnly)).not.toContain('may merge it itself');
+  });
+
   it('never merges without the project auto-merge opt-in, which the gate refuses', async () => {
     const context = setup({ project: null });
     const binding = await context.ship();

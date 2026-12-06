@@ -1059,13 +1059,20 @@ export class CodingWorkflowEngine {
     return codingCommitMessage(row.resource_number, this.snapshotOf(row).name, row.id);
   }
 
-  /** The pull request's title and body; an interactive run resolves no issue, so it closes none. */
+  /**
+   * The pull request's title and body; an interactive run resolves no issue, so it closes none. A
+   * full-autonomy run says it may merge itself, so a reviewer knows the pull request will not wait for them.
+   */
   private pullRequestText(row: CodingWorkflowRow, binding: PublishableBinding): { title: string; body: string } {
     const verified = `The change was verified with \`${binding.coding.verifyCommand}\` before it was committed.`;
     if (row.run_kind === 'interactive') {
       return {
         title: `Agent change from preset run ${row.id.slice(4, 16)}`,
-        body: `Opened by a Cloud Harness agent run under the \`${binding.preset ?? 'unknown'}\` capability preset (\`${row.id}\`). ${verified} Review it before merging.`
+        body: `Opened by a Cloud Harness agent run under the \`${binding.preset ?? 'unknown'}\` capability preset (\`${row.id}\`). ${verified} ${
+          binding.preset === 'full-autonomy'
+            ? 'This run may merge it itself once the merge gate passes: the project\'s auto-merge opt-in, base-branch protection, its required checks and reviews. Request changes or close it to stop that.'
+            : 'Review it before merging; this run never merges.'
+        }`
       };
     }
     return {
