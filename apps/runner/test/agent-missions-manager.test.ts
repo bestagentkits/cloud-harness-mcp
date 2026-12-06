@@ -422,6 +422,14 @@ describe('mission safety edges', () => {
     expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: grandchild, preset: 'safe-coding' }));
   });
 
+  it('refuses remediate on a mission agent before admitting it', async () => {
+    const admit = vi.fn();
+    const { harness } = setup({ dependencies: { admitPresetSpawn: admit } });
+    await expect(harness.spawn(missionSpawn({ preset: 'ship-pr', remediate: { runId: `wfl_${'a'.repeat(32)}` } } as never)))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(admit).not.toHaveBeenCalled();
+  });
+
   it('blocks verification when a member that did not succeed changed a reconciled tree', async () => {
     const { harness, git, recipes } = setup();
     const root = await harness.spawn(missionSpawn());

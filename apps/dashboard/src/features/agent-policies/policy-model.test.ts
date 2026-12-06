@@ -173,8 +173,8 @@ describe('capability presets', () => {
     expect(POLICY_PRESET_CLASSES).toEqual({
       research: ['read', 'test'],
       'safe-coding': ['read', 'edit', 'test', 'vcs_local'],
-      'ship-pr': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'],
-      'full-autonomy': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'merge']
+      'ship-pr': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'update_branch'],
+      'full-autonomy': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'merge', 'update_branch']
     });
   });
 

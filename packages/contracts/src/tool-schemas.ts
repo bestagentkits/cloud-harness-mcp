@@ -9,7 +9,7 @@ import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema } from './github-repository-schemas.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
-import { CodingShipActionSchema } from './coding-actions.js';
+import { CodingRemediateActionSchema, CodingShipActionSchema } from './coding-actions.js';
 import { AgentIsolationSchema, AgentMissionSpawnSchema } from './agent-missions-api.js';
 import {
   ModelConnectionVerifyToolInputSchema,
@@ -1565,7 +1565,10 @@ const schemas = {
       .describe('Make this root agent a mission: one shared budget pool (cost, input and output tokens, wall time, concurrent children) every agent of its lineage reserves from, and an optional Definition of Done of owner-pinned project recipes that agent_verify checks. Root agents only; needs AGENT_AUTONOMY_ENABLED.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     isolation: AgentIsolationSchema.optional()
-      .describe('worktree confines a mission child to its own linked worktree and branch, which agent_verify later merges in a fixed order; shared (the default) works in the parent checkout. A worktree child\'s own children share its worktree.')
+      .describe('worktree confines a mission child to its own linked worktree and branch, which agent_verify later merges in a fixed order; shared (the default) works in the parent checkout. A worktree child\'s own children share its worktree.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    remediate: CodingRemediateActionSchema.optional()
+      .describe('Update the pull request an earlier ship run (runId) of this workspace opened, to address its failed checks or requested changes: once the agent finishes, the runner re-runs that run\'s verify command, commits on top of the branch head it recorded and moves the run\'s own agent/ branch from that commit with a compare-and-swap push, never a force push. The branch, commit, verify command and pull request come from the runner\'s record, not from this call. Needs preset ship-pr or full-autonomy and the update_branch class; excludes ship; attempts per pull request are bounded.')
   }).strict(),
   agent_status: agentLookup,
   agent_result: agentLookup,

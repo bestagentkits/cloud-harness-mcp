@@ -27,6 +27,7 @@ import {
   type AgentStatus,
   type AgentTerminalReasonCode,
   type CapabilityPreset,
+  type CodingRemediateAction,
   type CodingShipAction,
   type AgentGovernedRun,
   type GuidanceProfile,
@@ -293,6 +294,8 @@ export type AgentManagerDependencies = {
     ownerId: string; workspaceId: string; workspaceGeneration: number; agentId: string; agentGeneration: number; preset: CapabilityPreset;
     /** The runner-owned publish steps to run once the agent finishes; only with a preset that ships. */
     ship?: CodingShipAction;
+    /** The ship run whose pull request this run updates; only with a preset that ships, never with `ship`. */
+    remediate?: CodingRemediateAction;
   }) => void) | undefined;
   /** The policy-governed run a preset agent generation was admitted under, for its status. */
   governedRunFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => AgentGovernedRun | undefined) | undefined;
@@ -702,6 +705,13 @@ export class AgentManager {
     if (ship !== undefined && (requestedPreset === undefined || !presetWithin('ship-pr', requestedPreset))) {
       throw new HarnessError('FORBIDDEN', 'ship needs preset ship-pr or full-autonomy', 403, false);
     }
+    const remediate = input.remediate as CodingRemediateAction | undefined;
+    if (remediate !== undefined && ship !== undefined) {
+      throw new HarnessError('INVALID_INPUT', 'ship and remediate are mutually exclusive: a remediation run updates the pull request of an earlier ship run');
+    }
+    if (remediate !== undefined && (requestedPreset === undefined || !presetWithin('ship-pr', requestedPreset))) {
+      throw new HarnessError('FORBIDDEN', 'remediate needs preset ship-pr or full-autonomy', 403, false);
+    }
     const budget: AgentBudget = {
       ttlSeconds: input.ttlSeconds as number,
       maxOutputBytes: input.maxOutputBytes as number,
@@ -799,7 +809,7 @@ export class AgentManager {
           if (options.remediationOf !== undefined) this.missions.recordRemediation(options.remediationOf, missionPlan.rootAgentId, agentId);
         }
         if (preset !== undefined && admitPreset) {
-          admitPreset({ ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset, ...(ship ? { ship } : {}) });
+          admitPreset({ ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset, ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}) });
         }
         crossings = this.spendLedger.admit({
           leaseId: gatewayLeaseId,
@@ -890,6 +900,9 @@ export class AgentManager {
     }
     if (ship !== undefined) {
       throw new HarnessError('INVALID_INPUT', 'ship is not available to a mission agent; agent_verify decides the mission outcome', 400, false);
+    }
+    if (input.remediate !== undefined) {
+      throw new HarnessError('INVALID_INPUT', 'remediate is not available to a mission agent; agent_verify decides the mission outcome', 400, false);
     }
     if (mission !== undefined) {
       if (parentAgentId !== undefined) {

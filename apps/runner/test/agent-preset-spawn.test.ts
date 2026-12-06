@@ -74,6 +74,19 @@ describe('agent_spawn with a capability preset', () => {
     expect(admit).toHaveBeenLastCalledWith(expect.not.objectContaining({ ship: expect.anything() }));
   });
 
+  it('passes a remediation run id to the admission only under a preset that publishes, never with ship', async () => {
+    const admit = vi.fn();
+    const harness = harnessWith(admit);
+    const remediate = { runId: `wfl_${'e'.repeat(32)}` };
+    await harness.spawn({ preset: 'ship-pr', remediate, proxyOperations: ['exec_run'] });
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ preset: 'ship-pr', remediate }));
+    expect(admit).toHaveBeenLastCalledWith(expect.not.objectContaining({ ship: expect.anything() }));
+    await expect(harness.spawn({ preset: 'safe-coding', remediate })).rejects.toThrow(/remediate needs preset ship-pr or full-autonomy/u);
+    await expect(harness.spawn({ remediate })).rejects.toThrow(/remediate needs preset ship-pr or full-autonomy/u);
+    await expect(harness.spawn({ preset: 'ship-pr', remediate, ship: { verifyCommand: 'npm test', baseBranch: 'main' } })).rejects.toThrow(/mutually exclusive/u);
+    expect(admit).toHaveBeenCalledTimes(1);
+  });
+
   it('reports the governed run of a preset agent in agent_status, and nothing for another agent', async () => {
     const run = {
       runId: `wfl_${'f'.repeat(32)}`, preset: 'ship-pr' as const, state: 'RUNNING' as const, phase: 'VERIFY' as const, ships: true,
