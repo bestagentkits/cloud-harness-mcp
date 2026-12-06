@@ -168,7 +168,7 @@ describe('LockfileInstallExecutor', () => {
   it('admits the staged lockfile, installs exactly its digest on the dependency-access profile, and removes both helpers and the stage', async () => {
     const lock = lockfile({});
     const { target, run } = setup(lock, 1);
-    const remove = vi.fn(async (_name: string) => undefined);
+    const remove = vi.fn(async () => undefined);
     const profiles: string[] = [];
     const executor = new LockfileInstallExecutor({
       image: 'executor:test', instanceId: 'i', registry: REGISTRY, run, remove,
