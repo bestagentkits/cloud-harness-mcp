@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
+  AGENT_MISSION_LIMITS,
   AGENT_PROXY_REPLAY_CLASS,
   AgentIdSchema,
   AgentProxyOperationSchema,
@@ -11,6 +12,9 @@ import {
   TOOL_SCHEMA_BY_NAME,
   type AgentBudget,
   type AgentDependencyBootstrap,
+  type AgentIsolation,
+  type AgentMissionSpawn,
+  type AgentVerification,
   type AgentEventType,
   type AgentLeaseAccounting,
   type AgentLineageSpend,
@@ -96,6 +100,9 @@ import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type Age
 import type { StateStore, WorkspaceRecord } from './state-store.js';
 import { truncateUtf8, type AgentTraceHooks } from './agent-trace-recorder.js';
 import { AgentParkStore, type AgentParkErrorCode, type AgentParkRecord } from './agent-governance/agent-park.js';
+import { AgentMissionStore, type AgentMissionMember } from './agent-missions.js';
+import { remediationPrompt, runMissionVerification, type MissionGitPort, type MissionRecipeRunner } from './agent-mission-verifier.js';
+import { STUCK_LOOP_STEER_MESSAGE, STUCK_LOOP_TERMINAL_REASON, StuckLoopGuard } from './agent-stuck-loop.js';
 
 /** A profile whose cache prices are resolved to the concrete prices the agent reports. */
 type PricedAgentModelProfile = AgentModelProfile & {
@@ -124,8 +131,13 @@ const AGENT_OPERATIONS: Readonly<Partial<Record<RunnerOperation, true>>> = {
   agent_events: true,
   agent_message: true,
   agent_cancel: true,
-  agent_list: true
+  agent_list: true,
+  agent_verify: true
 };
+/** The fixed reason a mission's deadline ends its agents with; classified as MISSION_DEADLINE. */
+export const MISSION_DEADLINE_TERMINAL_REASON = 'mission deadline exceeded';
+/** How far up the parent chain a member's worktree is looked for; deeper than any admitted lineage. */
+const MAX_WORKTREE_ANCESTRY = 32;
 const terminalStatuses = new Set<AgentStatus>(AGENT_TERMINAL_STATUSES);
 /** Mutations whose target is read before dispatch so a continuation can settle a lost outcome. */
 const OBSERVES_TARGET_BEFORE_DISPATCH: ReadonlySet<string> = new Set(['files_apply_patch', 'files_delete', 'files_mkdir', 'files_move']);
@@ -157,6 +169,11 @@ export type AgentToolExecutor = (input: {
   toolInput: Record<string, unknown>;
   /** The run's ledger usage when the request arrived, for budget re-checks at execution. */
   usage: { inputTokens: number; outputTokens: number; costMicros: number };
+  /**
+   * The mission worktree the call is confined to (a READY worktree of the agent or its nearest worktree
+   * ancestor), resolved by the runner; absent means the workspace checkout.
+   */
+  worktree?: string | undefined;
   signal: AbortSignal;
 }) => Promise<RunnerResponse>;
 type RuntimeContext = {
@@ -182,6 +199,8 @@ type RuntimeContext = {
   pendingMessageBytes: number;
   /** Set when a tool call was held for an owner approval and the agent parks once that call settles. */
   parking?: { approvalId: string; requestId: string } | undefined;
+  /** Bounded, deterministic supervision of repeated identical failing tool calls. */
+  stuckLoop: StuckLoopGuard;
 };
 
 /** One proxied tool call, as the effect ledger and its reconciliation see it. */
@@ -334,6 +353,13 @@ export type AgentManagerDependencies = {
    * workspace cannot host agents and a spawn there is refused with CONFLICT.
    */
   dependencyBootstrap?: AgentDependencyBootstrapControl | undefined;
+  /**
+   * Runner-internal Git steps of mission worktrees and reconciliation. Absent means no mission child may
+   * use isolation "worktree" and agent_verify is BLOCKED with WORKTREE_UNAVAILABLE.
+   */
+  missionGit?: MissionGitPort | undefined;
+  /** Runs one owner-pinned Project Verified Recipe for agent_verify; absent blocks verification the same way. */
+  missionRecipes?: MissionRecipeRunner | undefined;
 };
 
 /**
@@ -396,6 +422,8 @@ export function classifyTerminalReason(record: Pick<AgentRecord, 'status' | 'ter
     && (reason.startsWith('agent runtime exited before terminal record') || reason === 'agent runtime failed')
   ) return 'RUNTIME_EXITED';
   if (record.status === 'CANCELLED' && reason === 'runner stopping') return 'RUNNER_STOPPING';
+  if (record.status === 'LIMIT_EXCEEDED' && reason === STUCK_LOOP_TERMINAL_REASON) return 'STUCK_LOOP';
+  if (record.status === 'CANCELLED' && reason === MISSION_DEADLINE_TERMINAL_REASON) return 'MISSION_DEADLINE';
   if (record.status === 'INTERRUPTED' && reason.startsWith('runner restart')) return 'RUNNER_RESTART';
   return 'UNCLASSIFIED';
 }
@@ -446,6 +474,9 @@ export class AgentManager {
   private readonly eventStore: AgentEventStore;
   private readonly checkpoints?: AgentCheckpointStore | undefined;
   private readonly durableSessions: DurableSessionStore;
+  private readonly missions: AgentMissionStore;
+  /** Verifications running in this process, awaited by tests and stop(). */
+  private readonly verifications = new Map<string, Promise<void>>();
   private readonly adapters: Readonly<Record<AgentRuntimeKind, AgentRuntimeAdapter>>;
   private lastSpendSweepAt = 0;
   /** Durable lineages whose sessions are all purged but whose store removal has not succeeded yet. */
@@ -483,6 +514,8 @@ export class AgentManager {
     this.eventStore = dependencies.eventStore ?? new AgentEventStore(this.repository);
     this.checkpoints = dependencies.checkpoints;
     this.durableSessions = dependencies.durableSessions ?? new DurableSessionStore({ stateDir: undefined, enabled: false });
+    // The pool shares the state database so that a member's reservation commits atomically with its spawn.
+    this.missions = new AgentMissionStore(store.database);
     this.adapters = { 'pi-coding': piCodingAdapter, 'pi-durable': piDurableAdapter(this.durableSessions) };
     // Durable lineage databases count toward the same aggregate session byte budgets as persisted logs.
     this.repository.countDurableStorage(this.durableSessions);
@@ -550,6 +583,8 @@ export class AgentManager {
       this.repository.openWorkspaceAdmission(workspace.ownerId, workspace.id, workspace.generation, this.now());
     }
     this.repository.maintainClosedWorkspaces(this.now());
+    // A verification the previous runner was running never finished; it is recorded as blocked.
+    this.missions.failInterruptedVerifications(this.now());
     this.accepting = true;
     // Every agent of the previous runner has been reconciled, so any row still open is an orphan.
     // The sweep may wait on the gateway for each row, so it runs in the background, never
@@ -586,7 +621,7 @@ export class AgentManager {
     if (!AgentManager.isPublicOperation(operation)) {
       throw new HarnessError('INVALID_INPUT', 'operation is not an agent operation');
     }
-    if (!this.accepting && (operation === 'agent_spawn' || operation === 'agent_message' || operation === 'agent_cancel')) {
+    if (!this.accepting && (operation === 'agent_spawn' || operation === 'agent_message' || operation === 'agent_cancel' || operation === 'agent_verify')) {
       throw new HarnessError('UNAVAILABLE', 'agent mutation admission is closed', 503, true);
     }
     const validated = TOOL_SCHEMA_BY_NAME[operation].parse(input) as Record<string, unknown>;
@@ -602,6 +637,7 @@ export class AgentManager {
       case 'agent_message': return await this.message(ownerId, workspace.id, validated);
       case 'agent_cancel': return await this.cancel(ownerId, workspace.id, validated.agentId as string, (validated.reason as string | undefined) ?? 'cancelled by owner');
       case 'agent_list': return this.list(ownerId, workspace.id, validated);
+      case 'agent_verify': return await this.verify(ownerId, workspace, validated);
       default: throw new HarnessError('INVALID_INPUT', 'unsupported agent operation');
     }
   }
@@ -693,12 +729,14 @@ export class AgentManager {
    * Admits and launches one agent. `resume` is set only for the runner's own continuation of an agent
    * parked on an owner approval: the continuation takes over the parked agent's interactive run (so its
    * brokered tools stay under the same admission and pinned policy) instead of being admitted again.
+   * `remediationOf` is set only by agent_verify: it lets a remediation child join a mission whose root has
+   * already SUCCEEDED, which no caller-supplied spawn can do.
    */
   private async spawn(
     ownerId: string,
     workspace: WorkspaceRecord,
     input: Record<string, unknown>,
-    resume?: { predecessor: AgentRecord }
+    options: { remediationOf?: string; worktreeBase?: string; resume?: { predecessor: AgentRecord } } = {}
   ): Promise<RunnerResponse> {
     if (!this.accepting || this.epoch !== this.repository.currentEpoch(this.store.instanceId())) {
       throw new HarnessError('UNAVAILABLE', 'agent mutation admission is closed', 503, true);
@@ -738,25 +776,21 @@ export class AgentManager {
     }
     // A preset spawn is admitted against the owner's policy in the reservation transaction below, and its
     // brokered tools are then decided action by action; without a preset nothing changes.
-    const preset = input.preset as CapabilityPreset | undefined;
+    const requestedPreset = input.preset as CapabilityPreset | undefined;
     const admitPreset = this.dependencies.admitPresetSpawn;
-    if (preset !== undefined && !admitPreset) {
+    if (requestedPreset !== undefined && !admitPreset) {
       throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
     }
     const ship = input.ship as CodingShipAction | undefined;
-    if (ship !== undefined && (preset === undefined || !presetWithin('ship-pr', preset))) {
+    if (ship !== undefined && (requestedPreset === undefined || !presetWithin('ship-pr', requestedPreset))) {
       throw new HarnessError('FORBIDDEN', 'ship needs preset ship-pr or full-autonomy', 403, false);
     }
     const remediate = input.remediate as CodingRemediateAction | undefined;
     if (remediate !== undefined && ship !== undefined) {
       throw new HarnessError('INVALID_INPUT', 'ship and remediate are mutually exclusive: a remediation run updates the pull request of an earlier ship run');
     }
-    if (remediate !== undefined && (preset === undefined || !presetWithin('ship-pr', preset))) {
+    if (remediate !== undefined && (requestedPreset === undefined || !presetWithin('ship-pr', requestedPreset))) {
       throw new HarnessError('FORBIDDEN', 'remediate needs preset ship-pr or full-autonomy', 403, false);
-    }
-    if (resume === undefined && preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation))
-      && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
-      throw new HarnessError('FORBIDDEN', 'exec_run, git_status and git_diff are available only to a coding workflow agent', 403, false);
     }
     const budget: AgentBudget = {
       ttlSeconds: input.ttlSeconds as number,
@@ -769,6 +803,15 @@ export class AgentManager {
       || budget.maxOutputTokens > profile.maxOutputTokens
       || budget.maxCostMicros > profile.maxCostMicros) {
       throw new HarnessError('INVALID_INPUT', 'requested budget exceeds the selected profile');
+    }
+    const missionPlan = this.planMissionSpawn(ownerId, workspace.id, input, tools, budget, requestedPreset, ship, continueFrom);
+    // A mission child that names no preset runs under its parent's, so it is never governed less.
+    const preset = missionPlan?.kind === 'member' ? missionPlan.preset : requestedPreset;
+    if (preset !== undefined && !admitPreset) {
+      throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
+    }
+    if (options.resume === undefined && preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
+      throw new HarnessError('FORBIDDEN', 'exec_run, git_status and git_diff are available only to a coding workflow agent', 403, false);
     }
     const prompt = input.prompt as string;
     if (Buffer.byteLength(prompt, 'utf8') > this.config.limits.maxPromptBytes) {
@@ -798,7 +841,10 @@ export class AgentManager {
       runtimeEpoch: this.epoch,
       runtime,
       now,
-      expiresAt: Math.min(workspace.expiresAt, now + budget.ttlSeconds * 1_000),
+      // A mission member never outlives its mission's deadline.
+      expiresAt: Math.min(workspace.expiresAt, now + budget.ttlSeconds * 1_000,
+        missionPlan?.kind === 'member' ? missionPlan.deadlineAt : missionPlan?.kind === 'root' ? now + missionPlan.mission.budget.maxDurationSeconds * 1_000 : Infinity),
+      ...(missionPlan?.kind === 'member' && options.remediationOf !== undefined ? { admitSucceededParent: true } : {}),
       // A durable agent always records its lineage, which names its runner-side session store.
       ...(this.config.sessionPersistenceEnabled || runtime === 'pi-durable' ? {
         session: continueFrom === undefined ? {} : {
@@ -826,11 +872,28 @@ export class AgentManager {
       // still enforces the cap itself; a policy only bounds how many caps may be outstanding.
       lookupSpendLineageRoot: (leaseId: string) => this.spendLedger.find(leaseId)?.lineageRootId ?? null,
       admit: ({ lineageRootId }) => {
+        const resume = options.resume;
         if (resume !== undefined) {
           const { predecessor } = resume;
           if (this.dependencies.approvalPark?.resumeRun(ownerId, workspace.id, predecessor.id, predecessor.generation, agentId, 1) !== true) {
             throw new HarnessError('CONFLICT', 'the parked agent\'s run no longer waits for this approval', 409, false);
           }
+        }
+        // The mission pool goes first: a spawn it refuses never reaches the policy or the spend ledger.
+        const reservation = { costMicros: budget.maxCostMicros, inputTokens: budget.maxInputTokens, outputTokens: budget.maxOutputTokens };
+        if (missionPlan?.kind === 'root') {
+          this.missions.openMission({
+            rootAgentId: agentId, ownerId, workspaceId: workspace.id, budget: missionPlan.mission.budget,
+            definitionOfDone: missionPlan.mission.definitionOfDone, reservation, now
+          });
+        } else if (missionPlan?.kind === 'member') {
+          this.missions.reserveMember({
+            rootAgentId: missionPlan.rootAgentId, agentId, ownerId, workspaceId: workspace.id, isRoot: false,
+            isolation: missionPlan.isolation, reservation, now,
+            ...(options.worktreeBase !== undefined ? { worktreeBase: options.worktreeBase } : {})
+          });
+          // The attempt is counted in the same transaction as the child, so a restart cannot lose it.
+          if (options.remediationOf !== undefined) this.missions.recordRemediation(options.remediationOf, missionPlan.rootAgentId, agentId);
         }
         if (preset !== undefined && admitPreset) {
           admitPreset({ ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset, ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}) });
@@ -885,6 +948,89 @@ export class AgentManager {
     this.launches.set(reservation.record.id, launch);
     void launch.catch(() => undefined);
     return success('Agent spawn accepted', spawnData(reservation.record, false));
+  }
+
+  /**
+   * Decides how a spawn joins a mission, before the reservation transaction (which rechecks the pool).
+   * A mission is opened only on a root; a child of any mission member joins that mission and is
+   * narrowed to its parent: no proxy operation, budget, TTL, or preset beyond the parent's. A mission
+   * agent never continues another session and never ships on its own, since agent_verify alone decides
+   * the mission's outcome.
+   */
+  private planMissionSpawn(
+    ownerId: string,
+    workspaceId: string,
+    input: Record<string, unknown>,
+    tools: readonly AgentProxyOperation[],
+    budget: AgentBudget,
+    preset: CapabilityPreset | undefined,
+    ship: CodingShipAction | undefined,
+    continueFrom: string | undefined
+  ): { kind: 'root'; mission: AgentMissionSpawn }
+    | { kind: 'member'; rootAgentId: string; isolation: AgentIsolation; deadlineAt: number; preset: CapabilityPreset | undefined }
+    | undefined {
+    const mission = input.mission as AgentMissionSpawn | undefined;
+    const isolation = input.isolation as AgentIsolation | undefined;
+    const parentAgentId = input.parentAgentId as string | undefined;
+    const parentMember = parentAgentId === undefined ? undefined : this.missions.member(parentAgentId);
+    if (mission === undefined && parentMember === undefined) {
+      if (isolation === 'worktree') {
+        throw new HarnessError('INVALID_INPUT', 'isolation "worktree" needs a parentAgentId that belongs to a mission', 400, false);
+      }
+      return undefined;
+    }
+    if (!this.config.autonomyEnabled) {
+      throw new HarnessError('NOT_SUPPORTED', 'missions need AGENT_AUTONOMY_ENABLED, which is off on this instance', 400, false);
+    }
+    if (continueFrom !== undefined) {
+      throw new HarnessError('INVALID_INPUT', 'a mission agent cannot continue another session; spawn a fresh mission member', 400, false);
+    }
+    if (ship !== undefined) {
+      throw new HarnessError('INVALID_INPUT', 'ship is not available to a mission agent; agent_verify decides the mission outcome', 400, false);
+    }
+    if (input.remediate !== undefined) {
+      throw new HarnessError('INVALID_INPUT', 'remediate is not available to a mission agent; agent_verify decides the mission outcome', 400, false);
+    }
+    if (mission !== undefined) {
+      if (parentAgentId !== undefined) {
+        throw new HarnessError('INVALID_INPUT', 'mission is accepted only on a root agent, without parentAgentId', 400, false);
+      }
+      if (isolation === 'worktree') {
+        throw new HarnessError('INVALID_INPUT', 'a mission root works in the workspace checkout; isolation "worktree" is for its children', 400, false);
+      }
+      return { kind: 'root', mission };
+    }
+    const member = parentMember as AgentMissionMember;
+    const root = this.missions.mission(member.rootAgentId);
+    if (!root || root.ownerId !== ownerId || root.workspaceId !== workspaceId) {
+      throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
+    }
+    if (root.state !== 'OPEN') throw new HarnessError('CONFLICT', 'the mission is closed; no further agent may join it', 409, false);
+    if (root.deadlineAt <= this.now()) throw new HarnessError('LIMIT_EXCEEDED', 'the mission deadline has passed', 429, false);
+    const parent = this.repository.findAgent(ownerId, workspaceId, parentAgentId as string);
+    if (!parent) throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
+    if (tools.some((operation) => !parent.proxyOperations.includes(operation))) {
+      throw new HarnessError('FORBIDDEN', 'a mission child cannot be granted a proxy operation its parent lacks', 403, false);
+    }
+    if (budget.maxInputTokens > parent.budget.maxInputTokens
+      || budget.maxOutputTokens > parent.budget.maxOutputTokens
+      || budget.maxCostMicros > parent.budget.maxCostMicros
+      || budget.maxOutputBytes > parent.budget.maxOutputBytes
+      || budget.ttlSeconds > parent.budget.ttlSeconds) {
+      throw new HarnessError('FORBIDDEN', 'a mission child budget cannot exceed its parent agent budget', 403, false);
+    }
+    const parentPreset = this.dependencies.governedRunFor?.(ownerId, workspaceId, parent.id, parent.generation)?.preset;
+    if (preset !== undefined && (parentPreset === undefined || !presetWithin(preset, parentPreset))) {
+      throw new HarnessError('FORBIDDEN', 'a mission child capability preset cannot exceed its parent agent preset', 403, false);
+    }
+    if (isolation === 'worktree' && !this.dependencies.missionGit) {
+      throw new HarnessError('NOT_SUPPORTED', 'mission worktrees are not available on this instance', 400, false);
+    }
+    return {
+      kind: 'member', rootAgentId: root.rootAgentId, isolation: isolation ?? 'shared', deadlineAt: root.deadlineAt,
+      // Without its own preset the child inherits its parent's, so its edits still pass the policy gate.
+      preset: preset ?? parentPreset
+    };
   }
 
   /**
@@ -1025,6 +1171,13 @@ export class AgentManager {
         await this.prepareDependencies(record, bootstrap);
         if (!this.stillSpawning(record)) return;
       }
+      // A worktree member's linked worktree exists before any lease or container, so its first tool
+      // call is already confined and a failed checkout costs nothing.
+      // Only a worktree member awaits here, so every other spawn keeps its launch timing.
+      if (this.missions.member(record.id)?.worktree) {
+        await this.prepareMissionWorktree(record);
+        if (!this.stillSpawning(record)) return;
+      }
       // The engine session is opened before any lease exists: for the durable engine this claims
       // the lineage's session store, so a run that cannot own it costs nothing.
       runSession = await this.adapters[record.runtime].open({
@@ -1096,7 +1249,8 @@ export class AgentManager {
         usageRecordsExceeded: false,
         messageChain: Promise.resolve(),
         pendingMessages: 0,
-        pendingMessageBytes: 0
+        pendingMessageBytes: 0,
+        stuckLoop: new StuckLoopGuard(this.config.limits.stuckLoopSteerAfter, this.config.limits.stuckLoopStopAfter)
       };
       contextRef.current = context;
       this.runtimes.set(record.id, context);
@@ -1308,7 +1462,13 @@ export class AgentManager {
     const terminal = terminalStatuses.has(record.status);
     const { mutations, reads } = this.repository.effectCounts(record.ownerId, record.workspaceId, record.id, record.generation);
     const session = this.sessionStatus(record);
-    const verdict = terminal ? agentVerdict(record, mutations, session.session?.continuable === true) : { outcome: null, nextAction: 'WAIT' as const };
+    const member = this.missions.member(record.id);
+    const verification = member?.isRoot ? this.missions.latestVerification(record.id) : undefined;
+    const baseVerdict = terminal ? agentVerdict(record, mutations, session.session?.continuable === true) : { outcome: null, nextAction: 'WAIT' as const };
+    const verdict = terminal && member?.isRoot && baseVerdict.outcome !== null
+      ? this.missionVerdict(record, { outcome: baseVerdict.outcome, nextAction: baseVerdict.nextAction }, verification ?? null)
+      : baseVerdict;
+    const missionSummary = member ? this.missions.summary(member.rootAgentId) : undefined;
     return success('Agent result', {
       agentId: record.id,
       workspaceId: record.workspaceId,
@@ -1339,8 +1499,248 @@ export class AgentManager {
       ...(this.config.missionsEnabled ? {
         latestCheckpoint: this.checkpoints?.latestForAgent(record.ownerId, record.workspaceId, record.id, this.now()) ?? null
       } : {}),
+      ...(missionSummary ? { mission: missionSummary } : {}),
+      ...(member?.isRoot ? { verification: verification ?? null } : {}),
       ...this.knowledgeSuggestionField(record)
     });
+  }
+
+  /**
+   * The verdict on a finished mission root. VERIFIED needs the latest verification to have PASSED and
+   * still cover the mission (no member joined after it started); nothing the agents report can set it.
+   * Any member whose mutation outcome is unknown makes the whole mission UNKNOWN_EFFECTS.
+   */
+  private missionVerdict(
+    root: AgentRecord,
+    base: { outcome: AgentOutcome; nextAction: AgentNextAction },
+    verification: AgentVerification | null
+  ): { outcome: AgentOutcome; nextAction: AgentNextAction } {
+    if (base.outcome === 'UNKNOWN_EFFECTS' || root.status !== 'SUCCEEDED') return base;
+    const lineage = this.missionLineage(root);
+    if (lineage.unknownEffects) return { outcome: 'UNKNOWN_EFFECTS', nextAction: 'RECONCILE_EFFECTS' };
+    if (lineage.active > 0 || verification?.state === 'RUNNING') return { outcome: 'UNVERIFIED', nextAction: 'WAIT' };
+    const mission = this.missions.mission(root.id);
+    if (verification && !verification.stale) {
+      if (verification.state === 'PASSED') return { outcome: 'VERIFIED', nextAction: 'NONE' };
+      if (verification.state === 'FAILED') {
+        return { outcome: 'FAILED', nextAction: mission && this.canRemediate(mission) ? 'REMEDIATE' : 'INSPECT_LOGS' };
+      }
+      if (verification.state === 'CONFLICT') return { outcome: 'FAILED', nextAction: 'INSPECT_LOGS' };
+      // Verifying again cannot clear these; the owner has to look at the mission's agents.
+      if (verification.state === 'BLOCKED' && (verification.code === 'FAILED_MEMBER_CHANGES' || verification.code === 'TOO_MANY_MEMBERS')) {
+        return { outcome: 'UNVERIFIED', nextAction: 'INSPECT_LOGS' };
+      }
+    }
+    return { outcome: 'UNVERIFIED', nextAction: mission?.definitionOfDone ? 'VERIFY' : 'NONE' };
+  }
+
+  /** How many members of a root's mission are still active, and whether any left a mutation unknown. */
+  private missionLineage(root: AgentRecord): { active: number; unknownEffects: boolean; members: AgentRecord[] } {
+    const members: AgentRecord[] = [];
+    let active = 0;
+    let unknownEffects = false;
+    for (const member of this.missions.members(root.id)) {
+      const record = this.repository.findAgent(root.ownerId, root.workspaceId, member.agentId);
+      if (!record) continue;
+      members.push(record);
+      if (!terminalStatuses.has(record.status)) active += 1;
+      const { mutations } = this.repository.effectCounts(record.ownerId, record.workspaceId, record.id, record.generation);
+      if (record.outcomeUnknown || mutations.UNKNOWN > 0 || mutations.DISPATCHED > 0) unknownEffects = true;
+    }
+    return { active, unknownEffects, members };
+  }
+
+  /**
+   * Whether a failed mission may get another remediation child: attempts, deadline, and pool left. A
+   * priced profile also needs cost left in both the pool and the root's cap, since the child gets the
+   * smaller of the two and could spend nothing with zero.
+   */
+  private canRemediate(mission: NonNullable<ReturnType<AgentMissionStore['mission']>>): boolean {
+    const summary = this.missions.summary(mission.rootAgentId);
+    if (mission.state !== 'OPEN'
+      || mission.remediationAttempts >= AGENT_MISSION_LIMITS.maxRemediationAttempts
+      || mission.deadlineAt - this.now() < Math.max(30, this.config.limits.minTtlSeconds) * 1_000
+      || summary === undefined || summary.remaining.inputTokens < 1 || summary.remaining.outputTokens < 1) return false;
+    const root = this.repository.findAgent(mission.ownerId, mission.workspaceId, mission.rootAgentId);
+    if (!root) return false;
+    if (Math.min(root.budget.maxCostMicros, summary.remaining.costMicros) >= 1) return true;
+    try {
+      const profile = this.profile(root.profileId, mission.ownerId);
+      return profile.inputMicrosPerMillionTokens === 0 && profile.outputMicrosPerMillionTokens === 0;
+    } catch {
+      // A profile that is no longer enabled cannot run a remediation child either.
+      return false;
+    }
+  }
+
+  /**
+   * Members that did not succeed but applied a mutation to a tree the verifier would reconcile: the
+   * checkout, or the worktree of a member that succeeded. The ledger cannot tell which files such a
+   * mutation (an exec_run included) changed, so any one of them blocks verification.
+   */
+  private failedMembersWithChanges(root: AgentRecord, members: readonly AgentRecord[]): string[] {
+    const byId = new Map(members.map((record) => [record.id, record]));
+    const reconciledTree = (record: AgentRecord): boolean => {
+      let current: AgentRecord | undefined = record;
+      for (let depth = 0; current && depth < MAX_WORKTREE_ANCESTRY; depth += 1) {
+        const member = this.missions.member(current.id);
+        if (!member) return true;
+        if (member.isRoot) return true;
+        // The first worktree up the lineage holds the work; it is merged only when its owner succeeded.
+        if (member.worktree) return current.id === record.id ? false : current.status === 'SUCCEEDED';
+        current = current.parentAgentId ? byId.get(current.parentAgentId) ?? this.repository.findAgent(root.ownerId, root.workspaceId, current.parentAgentId) : undefined;
+      }
+      return true;
+    };
+    return members.filter((record) => {
+      if (record.id === root.id || record.status === 'SUCCEEDED') return false;
+      const { mutations } = this.repository.effectCounts(record.ownerId, record.workspaceId, record.id, record.generation);
+      return mutations.APPLIED > 0 && reconciledTree(record);
+    }).map((record) => record.id);
+  }
+
+  /**
+   * Starts the runner-side verification of a finished mission root (agent_verify). The verification
+   * runs in the background, since recipes can outlast one request; the call returns it RUNNING, and a
+   * replay of the same key or agent_result reports its progress. A precondition that fails records a
+   * BLOCKED verification at once.
+   */
+  private async verify(ownerId: string, workspace: WorkspaceRecord, input: Record<string, unknown>): Promise<RunnerResponse> {
+    if (!this.config.autonomyEnabled) {
+      throw new HarnessError('NOT_SUPPORTED', 'agent_verify needs AGENT_AUTONOMY_ENABLED, which is off on this instance', 400, false);
+    }
+    const root = this.requireAgent(ownerId, workspace.id, input.agentId as string);
+    const mission = this.missions.mission(root.id);
+    if (!mission || !this.missions.member(root.id)?.isRoot) {
+      throw new HarnessError('INVALID_INPUT', 'agent_verify needs the root agent of a mission (spawned with mission)', 400, false);
+    }
+    const remediate = input.remediate === true;
+    const begun = this.missions.beginVerification({
+      verificationId: `ver_${randomBytes(16).toString('hex')}`,
+      rootAgentId: root.id, ownerId, workspaceId: workspace.id,
+      idempotencyKey: input.idempotencyKey as string,
+      payloadHash: digest({ remediate }),
+      now: this.now()
+    });
+    if (begun.replayed) return success('Agent verification replayed', { verification: begun.verification, replayed: true });
+    const verificationId = begun.verification.verificationId;
+    const blocked = this.verificationBlocker(root, mission, workspace);
+    if (blocked) {
+      const verification = this.missions.finishVerification({
+        verificationId, state: 'BLOCKED', code: blocked,
+        evidence: { baseSha: null, headSha: null, reconciled: [], conflicts: [], recipes: [], pathFindings: [] }, now: this.now()
+      });
+      return success('Agent verification blocked', { verification, replayed: false });
+    }
+    const run = this.runVerification(ownerId, workspace, root, verificationId, remediate)
+      .finally(() => { this.verifications.delete(verificationId); });
+    this.verifications.set(verificationId, run);
+    void run.catch(() => undefined);
+    return success('Agent verification started', { verification: begun.verification, replayed: false });
+  }
+
+  /** Why a mission cannot be verified now, or null when it can. */
+  private verificationBlocker(
+    root: AgentRecord,
+    mission: NonNullable<ReturnType<AgentMissionStore['mission']>>,
+    workspace: WorkspaceRecord
+  ): AgentVerification['code'] {
+    if (root.status !== 'SUCCEEDED') return 'ROOT_NOT_SUCCEEDED';
+    const lineage = this.missionLineage(root);
+    if (lineage.active > 0) return 'MEMBERS_ACTIVE';
+    if (lineage.unknownEffects) return 'UNKNOWN_EFFECTS';
+    if (!mission.definitionOfDone) return 'NO_DEFINITION_OF_DONE';
+    if (lineage.members.length - 1 > AGENT_MISSION_LIMITS.maxReconciledMembers - 1) return 'TOO_MANY_MEMBERS';
+    if (this.failedMembersWithChanges(root, lineage.members).length > 0) return 'FAILED_MEMBER_CHANGES';
+    // The close sweep removed merged worktrees, so the mission can no longer be reconciled.
+    if (!this.dependencies.missionGit || !this.dependencies.missionRecipes || root.workspaceGeneration !== workspace.generation
+      || mission.worktreesRemoved > 0) {
+      return 'WORKTREE_UNAVAILABLE';
+    }
+    return null;
+  }
+
+  private async runVerification(ownerId: string, workspace: WorkspaceRecord, root: AgentRecord, verificationId: string, remediate: boolean): Promise<void> {
+    const mission = this.missions.mission(root.id);
+    const git = this.dependencies.missionGit;
+    const recipes = this.dependencies.missionRecipes;
+    if (!mission?.definitionOfDone || !git || !recipes) return;
+    let outcome: Awaited<ReturnType<typeof runMissionVerification>>;
+    try {
+      const members = this.missionLineage(root).members.filter((member) => member.id !== root.id).map((record) => {
+        const worktree = this.missions.member(record.id)?.worktree ?? null;
+        return {
+          agentId: record.id, status: record.status, createdAt: record.createdAt,
+          worktree: worktree ? { name: worktree.name, state: worktree.state } : null
+        };
+      });
+      outcome = await runMissionVerification({
+        target: { ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation },
+        rootAgentId: root.id,
+        members,
+        definitionOfDone: mission.definitionOfDone,
+        git,
+        recipes
+      });
+    } catch {
+      outcome = { state: 'BLOCKED', code: 'GIT_FAILED', evidence: { baseSha: null, headSha: null, reconciled: [], conflicts: [], recipes: [], pathFindings: [] } };
+    }
+    this.missions.finishVerification({ verificationId, ...outcome, now: this.now() });
+    if (!remediate || outcome.state !== 'FAILED') return;
+    const current = this.missions.mission(root.id);
+    if (!current || !this.canRemediate(current)) return;
+    try {
+      // The spawn's own transaction counts the attempt and records the child on this verification.
+      await this.spawnRemediation(ownerId, workspace, root, verificationId, remediationPrompt(outcome.evidence, outcome.code), outcome.evidence.headSha);
+    } catch {
+      // A remediation that cannot be admitted leaves the FAILED verification as the answer.
+    }
+  }
+
+  /**
+   * Spawns one remediation child under the mission root, in its own worktree, with the root's profile
+   * and proxy operations and a budget no larger than the root's or what remains in the pool. Its prompt
+   * is fixed text plus bounded, redacted runner evidence.
+   */
+  private async spawnRemediation(
+    ownerId: string,
+    workspace: WorkspaceRecord,
+    root: AgentRecord,
+    verificationId: string,
+    prompt: string,
+    // The reconciled commit that failed: a failed verification takes it off the branch again, so the
+    // remediation worktree starts from it to see the state the recipes saw.
+    worktreeBase: string | null
+  ): Promise<string | undefined> {
+    const summary = this.missions.summary(root.id);
+    const mission = this.missions.mission(root.id);
+    if (!summary || !mission) return undefined;
+    const ttlSeconds = Math.min(root.budget.ttlSeconds, Math.floor((mission.deadlineAt - this.now()) / 1_000));
+    const preset = this.dependencies.governedRunFor?.(ownerId, workspace.id, root.id, root.generation)?.preset;
+    const input = TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
+      workspaceId: workspace.id,
+      prompt,
+      idempotencyKey: `remediate:${verificationId}`,
+      profileId: root.profileId,
+      parentAgentId: root.id,
+      proxyOperations: root.proxyOperations,
+      ttlSeconds,
+      maxOutputBytes: root.budget.maxOutputBytes,
+      maxInputTokens: Math.min(root.budget.maxInputTokens, summary.remaining.inputTokens),
+      maxOutputTokens: Math.min(root.budget.maxOutputTokens, summary.remaining.outputTokens),
+      maxCostMicros: Math.min(root.budget.maxCostMicros, summary.remaining.costMicros),
+      isolation: 'worktree',
+      // The root's preset, so brokered tools stay governed exactly as they were for the root.
+      ...(preset ? { preset } : {})
+    }) as Record<string, unknown>;
+    const response = await this.spawn(ownerId, workspace, input, { remediationOf: verificationId, ...(worktreeBase ? { worktreeBase } : {}) });
+    const data = response.data as { agentId?: unknown } | undefined;
+    return typeof data?.agentId === 'string' ? data.agentId : undefined;
+  }
+
+  /** Waits for the verifications running in this process; used by tests. */
+  async settledVerifications(): Promise<void> {
+    await Promise.allSettled([...this.verifications.values()]);
   }
 
   private logs(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
@@ -1455,6 +1855,12 @@ export class AgentManager {
     const descendants = this.repository.descendants(ownerId, workspaceId, agentId)
       .filter((record) => !terminalStatuses.has(record.status));
     const affected = [...descendants, root];
+    if (this.missions.member(root.id)?.isRoot) {
+      // A mission root that already succeeded still owns its running members: cancelling it ends the
+      // mission and cancels them, children before parents.
+      this.missions.closeMission(root.id, 'CANCELLED', this.now());
+      if (terminalStatuses.has(root.status)) await this.cancelDescendants(root, reason);
+    }
     await this.cancelOne(root, reason, 'CANCELLED');
     const current = this.requireAgent(ownerId, workspaceId, agentId);
     return success('Agent cancellation complete', {
@@ -1660,8 +2066,10 @@ export class AgentManager {
   private async executeEffect(call: ProxyCall, expectedStates: AgentEffectState[], reExecuted: boolean): Promise<boolean> {
     const { context, record, output, fence, key } = call;
     let toolInput: Record<string, unknown>;
+    let worktree: string | undefined;
     try {
       toolInput = this.parseToolInput(call);
+      worktree = this.confinedWorktree(record);
     } catch (error) {
       const text = toolErrorText(error instanceof Error ? error.message : 'invalid tool input');
       this.repository.completeEffect({
@@ -1688,11 +2096,13 @@ export class AgentManager {
       result = await this.dependencies.toolExecutor({
         ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
         agentId: record.id, agentGeneration: record.generation, requestId: output.requestId,
-        operation: output.operation, toolInput, usage: this.executorUsage(record), signal: call.signal, rootAgentId: key.rootAgentId
+        operation: output.operation, toolInput, usage: this.executorUsage(record),
+        ...(worktree === undefined ? {} : { worktree }), signal: call.signal, rootAgentId: key.rootAgentId
       });
     } catch (error) {
       // The executor may have applied the effect before failing, so its outcome is unknown.
       this.repository.completeEffect({ ...key, fence, expectedStates: ['DISPATCHED'], state: 'UNKNOWN', now: this.now() });
+      this.superviseToolCall(context, output.operation, toolInput, undefined);
       if (!context.channel.isClosed) {
         const message = error instanceof Error ? error.message : 'proxy tool execution failed';
         // A plain failure would read as "not applied" and invite a retry of a mutation that may have landed.
@@ -1717,6 +2127,7 @@ export class AgentManager {
       return false;
     }
     await this.sendToolText(context, output.requestId, text, !result.ok);
+    this.superviseToolCall(context, output.operation, toolInput, result);
     return result.ok;
   }
 
@@ -1879,13 +2290,94 @@ export class AgentManager {
 
   /** Reads workspace state for reconciliation through the same fenced executor path as the agent's own reads. */
   private stateReader(record: AgentRecord, requestId: string, signal: AbortSignal): EffectStateReader {
-    return async (operation, input) => await this.dependencies.toolExecutor({
-      ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
-      agentId: record.id, agentGeneration: record.generation, requestId,
-      operation, toolInput: TOOL_SCHEMA_BY_NAME[operation].parse({ ...input, workspaceId: record.workspaceId }) as Record<string, unknown>,
-      usage: this.executorUsage(record),
-      signal
+    return async (operation, input) => {
+      const worktree = this.confinedWorktree(record);
+      return await this.dependencies.toolExecutor({
+        ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
+        agentId: record.id, agentGeneration: record.generation, requestId,
+        operation, toolInput: TOOL_SCHEMA_BY_NAME[operation].parse({ ...input, workspaceId: record.workspaceId }) as Record<string, unknown>,
+        usage: this.executorUsage(record),
+        ...(worktree === undefined ? {} : { worktree }),
+        signal
+      });
+    };
+  }
+
+  /**
+   * The mission worktree an agent's tool calls are confined to: its own, or its nearest worktree
+   * ancestor's. A worktree that is not READY fails the call closed instead of falling back to the
+   * shared checkout.
+   */
+  private confinedWorktree(record: AgentRecord): string | undefined {
+    let agentId: string | null = record.id;
+    for (let depth = 0; agentId !== null && depth < MAX_WORKTREE_ANCESTRY; depth += 1) {
+      const member = this.missions.member(agentId);
+      if (!member) return undefined;
+      if (member.worktree) {
+        if (member.worktree.state !== 'READY') {
+          throw new HarnessError('CONFLICT', 'the agent mission worktree is not ready; the tool call was not run', 409, false);
+        }
+        return member.worktree.name;
+      }
+      if (member.isRoot) return undefined;
+      agentId = this.repository.findAgent(record.ownerId, record.workspaceId, agentId)?.parentAgentId ?? null;
+    }
+    if (agentId !== null) throw new HarnessError('CONFLICT', 'the agent mission worktree could not be resolved', 409, false);
+    return undefined;
+  }
+
+  private async prepareMissionWorktree(record: AgentRecord): Promise<void> {
+    const worktree = this.missions.member(record.id)?.worktree;
+    if (!worktree) return;
+    const git = this.dependencies.missionGit;
+    try {
+      if (!git) throw new Error('mission worktrees are not available on this instance');
+      const prepared = await git.prepareWorktree(
+        { ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration },
+        worktree.name,
+        // A member reserved with a start commit (a remediation child) branches from it; others from the head.
+        worktree.state === 'PENDING' ? worktree.baseSha ?? undefined : undefined
+      );
+      this.missions.setWorktree(record.id, 'READY', prepared.baseSha);
+    } catch (error) {
+      this.missions.setWorktree(record.id, 'FAILED', null);
+      throw new HarnessError('UNAVAILABLE', `mission worktree could not be prepared: ${safeError(error)}`, 503, false);
+    }
+  }
+
+  /**
+   * Feeds one finished tool call to the stuck-loop guard. A steer is one fixed message on the run's
+   * message chain; a stop ends the run LIMIT_EXCEEDED. Neither is awaited here, so the tool path
+   * never waits on its own cancellation.
+   */
+  private superviseToolCall(context: RuntimeContext, operation: AgentProxyOperation, toolInput: Record<string, unknown>, result: RunnerResponse | undefined): void {
+    const guard = context.stuckLoop;
+    if (!guard.enabled) return;
+    const data = result?.ok === true && result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined;
+    const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : null;
+    const failed = result === undefined || !result.ok || (exitCode !== null && exitCode !== 0);
+    // The workspace id is the same for every call of one agent, so it is left out of the fingerprint.
+    const callInput = Object.fromEntries(Object.entries(toolInput).filter(([key]) => key !== 'workspaceId'));
+    const output = result === undefined ? 'executor failed'
+      : !result.ok ? `${result.error?.message ?? result.message}`
+        : typeof data?.output === 'string' ? data.output : '';
+    const decision = guard.observe({
+      operation,
+      inputDigest: digest(callInput),
+      ok: !failed,
+      errorCode: result?.ok === false ? result.error?.code ?? null : null,
+      exitCode,
+      output,
+      mutation: AGENT_PROXY_REPLAY_CLASS[operation] !== 'read-safe'
     });
+    if (decision === 'steer' && !context.channel.isClosed) {
+      context.messageChain = context.messageChain.then(async () => {
+        await context.channel.send({ type: 'message', requestId: randomUUID(), behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE });
+      }).catch(() => undefined);
+      this.appendLogOrLimit(context.record, 'event', JSON.stringify({ type: 'supervision', action: 'steer', repeatedFailures: guard.state().repeatedFailures }));
+    } else if (decision === 'stop') {
+      void this.cancelOne(context.record, STUCK_LOOP_TERMINAL_REASON, 'LIMIT_EXCEEDED').catch(() => undefined);
+    }
   }
 
   /** The run's ledger usage handed to the executor, for budget re-checks at execution. */
@@ -1971,6 +2463,8 @@ export class AgentManager {
       now: this.now(), cleanupReason: reason.slice(0, 2_000)
     });
     if (!cancelling) return;
+    // Cancelling a mission root ends its mission first, so no member can join while the cascade runs.
+    if (cascade && this.missions.member(current.id)?.isRoot) this.missions.closeMission(current.id, 'CANCELLED', this.now());
     this.launchAborts.get(current.id)?.abort();
     await this.claimSettlement(current.id, terminal, async (claim) => {
       await this.launches.get(current.id);
@@ -2053,7 +2547,10 @@ export class AgentManager {
           // A knowledge suggestion is advisory; failing to record one never affects the agent.
         }
         this.releaseIdleSandbox(record);
+        // A mission whose root did not succeed admits no further member.
+        if (terminal !== 'SUCCEEDED' && this.missions.member(record.id)?.isRoot) this.missions.closeMission(record.id, 'CLOSED', this.now());
       }
+      this.settleMissionMember(record);
       this.cleanupTargets.delete(record.id);
     } catch (error) {
       const existing = this.repository.cleanupRetry(record.ownerId, record.workspaceId, record.id, record.generation);
@@ -2120,7 +2617,11 @@ export class AgentManager {
         if (!cancelling) return;
         context.record = cancelling;
       } else context.record = current;
-      await this.cancelDescendants(context.record, reason ?? `parent agent ${state.toLowerCase()}`);
+      // A mission root that succeeds leaves its members running: the mission ends when they do, and
+      // agent_verify reconciles their work. Any other ending still cascades.
+      if (!(decided === 'SUCCEEDED' && this.missions.member(context.record.id)?.isRoot)) {
+        await this.cancelDescendants(context.record, reason ?? `parent agent ${state.toLowerCase()}`);
+      }
       return await this.cleanup(context.record, context, reason ?? `agent ${decided.toLowerCase()}`, decided);
     });
   }
@@ -2277,7 +2778,7 @@ export class AgentManager {
         proxyOperations: predecessor.proxyOperations,
         prompt: resumePrompt(park.approvalId),
         ...budget
-      }, { predecessor });
+      }, { resume: { predecessor } });
       successorId = (response.data as { agentId: string }).agentId;
     } catch (error) {
       if (error instanceof HarnessError && error.retryable) return;
@@ -2334,6 +2835,8 @@ export class AgentManager {
 
   private async reap(): Promise<void> {
     const now = this.now();
+    // Missions first: a member past its mission deadline ends with that reason, not as a TTL expiry.
+    await this.reapMissions(now);
     for (const workspace of this.store.active()) {
       const generation = workspace.status === 'REAPING'
         ? Math.max(1, workspace.generation - 1)
@@ -2379,6 +2882,85 @@ export class AgentManager {
       }
     }
     if (now - this.lastSpendSweepAt >= SPEND_SWEEP_INTERVAL_MS) void this.sweepSpend(SPEND_SWEEP_MIN_AGE_MS);
+  }
+
+  /**
+   * Ends missions past their deadline, cancelling their active members deepest first, and settles
+   * pool reservations whose cleanup could not settle them. Never rejects.
+   */
+  private async reapMissions(now: number): Promise<void> {
+    try {
+      for (const mission of this.missions.expiredMissions(now)) {
+        const active = this.missions.members(mission.rootAgentId)
+          .map((member) => this.repository.findAgent(mission.ownerId, mission.workspaceId, member.agentId))
+          .filter((record): record is AgentRecord => record !== undefined && !terminalStatuses.has(record.status));
+        this.missions.closeMission(mission.rootAgentId, active.length === 0 ? 'CLOSED' : 'CANCELLED', now);
+        if (active.length === 0) continue;
+        // Deepest members first (the descendant cascade's post-order), then the root itself.
+        const root = this.repository.findAgent(mission.ownerId, mission.workspaceId, mission.rootAgentId);
+        if (!root) continue;
+        await this.cancelDescendants(root, MISSION_DEADLINE_TERMINAL_REASON).catch(() => undefined);
+        await this.cancelOne(root, MISSION_DEADLINE_TERMINAL_REASON, 'CANCELLED', false).catch(() => undefined);
+      }
+      for (const pending of this.missions.unsettledFinishedMembers(100)) {
+        const record = this.repository.findAgent(pending.ownerId, pending.workspaceId, pending.agentId);
+        if (record) this.settleMissionMember(record);
+        // A member whose agent row is gone is charged its whole reservation.
+        else this.missions.settleMember(pending.agentId, { costMicros: Number.MAX_SAFE_INTEGER, inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: Number.MAX_SAFE_INTEGER }, now);
+      }
+      for (const mission of this.missions.missionsToSweep()) await this.sweepMissionWorktrees(mission, now);
+    } catch {
+      // A busy store only delays the mission sweep to the next tick.
+    }
+  }
+
+  /**
+   * Removes a closed mission's worktrees once all its members have settled, scoped to that mission's
+   * own worktree names. The worker removes only a clean worktree whose branch the checkout already
+   * contains; any other (a failed member's work, an unverified one) stays until the workspace closes.
+   * One attempt per mission: whatever it cannot remove is kept, never forced.
+   */
+  private async sweepMissionWorktrees(mission: NonNullable<ReturnType<AgentMissionStore['mission']>>, now: number): Promise<void> {
+    const names = this.missions.members(mission.rootAgentId)
+      .flatMap((member) => member.worktree && member.worktree.state !== 'FAILED' ? [member.worktree.name] : []);
+    const git = this.dependencies.missionGit;
+    const root = this.repository.findAgent(mission.ownerId, mission.workspaceId, mission.rootAgentId);
+    let removed = 0;
+    if (names.length > 0 && git && root) {
+      try {
+        const result = await git.removeWorktrees(
+          { ownerId: mission.ownerId, workspaceId: mission.workspaceId, workspaceGeneration: root.workspaceGeneration },
+          names
+        );
+        removed = result.removed.length;
+      } catch {
+        // A closed workspace or a failed Git step keeps the worktrees; the workspace close removes them.
+      }
+    }
+    this.missions.markWorktreesSwept(mission.rootAgentId, removed, now);
+  }
+
+  /**
+   * Releases a finished member's pool reservation and charges what it used: the gateway's settled
+   * charge (never less than the usage the run reported), or its whole cost cap while the lease
+   * settlement is unreconciled. A lease that is still open waits for the next sweep.
+   */
+  private settleMissionMember(record: AgentRecord): void {
+    try {
+      const member = this.missions.member(record.id);
+      if (member?.state !== 'RESERVED') return;
+      const current = this.repository.findAgent(record.ownerId, record.workspaceId, record.id);
+      if (current && !terminalStatuses.has(current.status)) return;
+      const entry = this.spendLedger.find(record.gatewayLeaseId);
+      if (entry && (entry.state === 'reserved' || entry.state === 'issuing')) return;
+      const usage = this.repository.usage(record.ownerId, record.workspaceId, record.id, record.generation);
+      const costMicros = entry && (entry.state === 'settled' || entry.state === 'released')
+        ? Math.max(entry.chargedMicros ?? 0, usage.costMicros)
+        : record.budget.maxCostMicros;
+      this.missions.settleMember(record.id, { costMicros, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens }, this.now());
+    } catch {
+      // The reaper retries an unsettled member.
+    }
   }
 
   /**
@@ -2648,7 +3230,20 @@ export class AgentManager {
       ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime }),
       ...this.governedRun(record),
       ...(projection?.status === 'WAITING_FOR_HUMAN' ? { pendingApprovalId: park!.approvalId } : {}),
-      ...(projection?.status === 'CONTINUED' ? { continuedBy: park!.continuedBy } : {})
+      ...(projection?.status === 'CONTINUED' ? { continuedBy: park!.continuedBy } : {}),
+      ...this.missionStatus(record)
+    };
+  }
+
+  /** Mission fields appear only for a mission member; supervision only once the guard saw a failure. */
+  private missionStatus(record: AgentRecord) {
+    const member = this.missions.member(record.id);
+    const summary = member ? this.missions.summary(member.rootAgentId) : undefined;
+    const supervision = this.runtimes.get(record.id)?.stuckLoop.state();
+    return {
+      ...(summary ? { mission: summary } : {}),
+      ...(member?.worktree ? { worktree: member.worktree } : {}),
+      ...(supervision && (supervision.repeatedFailures > 0 || supervision.steered) ? { supervision } : {})
     };
   }
 

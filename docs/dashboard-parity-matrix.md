@@ -285,6 +285,8 @@ claim "nothing here" as an absolute.
 | GET | `/agents/:agentId`, `/agents/:agentId/logs` | router | cursor | — | agent detail | `agents` | P3 |
 | POST | `/agents/:agentId/messages` | router | **idem** (R5), bounded message | yes | agent detail | `agents` | P3 |
 | POST | `/agents/:agentId/cancel` | router | bounded reason, confirm | yes | agent detail | `agents` | P3 |
+| GET | `/agents/:agentId/result` | router | — | — | React only: agent detail Mission section (`features/agents/agent-mission.tsx`) | `agents` | React-first |
+| POST | `/agents/:agentId/verify` | router | **idem** (R5), new key when the remediation choice changes | yes | React only: Verify mission on a mission root whose runner verdict asks for VERIFY or REMEDIATE | `agents` | React-first |
 
 Idempotency (R5): React creates the key **once per intent** (when the form
 opens or on first input), keeps it across retries after a network failure,

@@ -152,6 +152,7 @@ import {
   resolveGitHubFallbackToken
 } from './github-credential-fallback.js';
 import { AgentManager, type AgentDependencyBootstrapReport, type AgentManagerDependencies } from './agent-manager.js';
+import type { MissionGitPort, MissionRecipeRunner, MissionTarget } from './agent-mission-verifier.js';
 import { AgentCheckpointStore } from './agent-checkpoints.js';
 import { AgentStateRepository, type AgentRecord } from './agent-state-repository.js';
 import { ModelSpendLedger } from './model-spend-ledger.js';
@@ -885,6 +886,8 @@ export class WorkspaceService {
             release: async (request) => await this.releaseAgentSandbox(request)
           },
           governedRunFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.governedRun(ownerId, workspaceId, agentId, generation),
+          missionGit: this.missionGitPort(),
+          missionRecipes: async (target, name, timeoutMs, signal) => await this.runMissionRecipe(target, name, timeoutMs, signal),
           admitPresetSpawn: (request) => {
             if (!this.codingBroker) throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
             this.codingBroker.admitInteractive(request);
@@ -3791,7 +3794,7 @@ export class WorkspaceService {
      * `skills_roster` is executed by the worker but is not a public operation: it feeds the suggestion
      * engine rather than a caller, so it stays out of the shared operation enum and is named here.
      */
-    operation: RunnerOperation | 'skills_roster' | 'workspace_bootstrap_context',
+    operation: RunnerOperation | 'skills_roster' | 'workspace_bootstrap_context' | 'mission_git',
     input: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<RunnerResponse> {
@@ -8578,8 +8581,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     const target = before.networkProfile === 'network-none'
       ? before
       : { ...before, containerName: await this.ensureAgentSandbox(before) };
-    // An agent's repositoryId confines its call to that checkout, exactly as the direct tool does.
-    const scoped = this.scopeRecordForOperation(target, operation, validated);
+    // A mission worktree member's calls are rooted at its linked worktree, exactly as a repository scope
+    // roots a call at its checkout; an agent's repositoryId otherwise confines its call to that checkout.
+    const scoped = request.worktree === undefined
+      ? this.scopeRecordForOperation(target, operation, validated)
+      : this.missionWorktreeView(target, request.worktree, validated);
     // GitHub reads run in the runner with its own brokered credential; nothing reaches the executor.
     const result = operation === 'github_read'
       ? await this.execute({ kind: 'owner', ownerId: request.ownerId }, 'github_read', { ...validated, workspaceId: request.workspaceId }, request.signal)
@@ -8597,6 +8603,106 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
     return result;
   }
+
+  /**
+   * The record view a mission worktree member's tool call runs against: the worker is rooted at
+   * `.worktrees/<name>`, so paths and symlinks resolve inside that worktree. Repository selection and
+   * an all-repository search are refused or narrowed, since either would leave the worktree.
+   */
+  private missionWorktreeView(record: WorkspaceRecord, worktree: string, validated: Record<string, unknown>): WorkspaceRecord {
+    if (!/^mission-[a-z0-9]{8,40}-[a-z0-9]{8,40}$/u.test(worktree)) {
+      throw new HarnessError('INVALID_INPUT', 'invalid mission worktree', 400, false);
+    }
+    if (validated.repositoryId !== undefined) {
+      throw new HarnessError('INVALID_INPUT', 'a mission worktree agent works in its worktree; repositoryId is not accepted', 400, false);
+    }
+    if (validated.scope === 'all') delete validated.scope;
+    return { ...record, repositoryScope: { id: worktree, alias: worktree, access: 'read-write', subpath: `.worktrees/${worktree}` } };
+  }
+
+  /** The record mission Git and recipe steps run against, fenced by generation; single-repository only. */
+  private async missionRecord(target: MissionTarget): Promise<WorkspaceRecord> {
+    const record = this.requireWorkspaceForAgent(target.ownerId, target.workspaceId);
+    if (record.generation !== target.workspaceGeneration) {
+      throw new HarnessError('EXPIRED', 'mission step lost its workspace fence', 410, false);
+    }
+    if (this.store.workspaceRepositories(record.id).length > 1) {
+      throw new HarnessError('NOT_SUPPORTED', 'mission worktrees and verification need a single-repository workspace', 400, false);
+    }
+    // Like agent tools, mission steps of a dependency-access workspace run in its network-disabled tool
+    // sandbox: they run over agent-written files, so they never run where the network is reachable.
+    return record.networkProfile === 'network-none' ? record : { ...record, containerName: await this.ensureAgentSandbox(record) };
+  }
+
+  private missionGitPort(): MissionGitPort {
+    const call = async (target: MissionTarget, input: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const record = await this.missionRecord(target);
+      const result = await this.runWorker(record, 'mission_git', { ...input, timeoutMs: 120_000 });
+      if (!result.ok) throw new HarnessError(result.error?.code ?? 'INTERNAL_ERROR', result.error?.message ?? result.message, 409, false);
+      return (result.data ?? {}) as Record<string, unknown>;
+    };
+    const sha = (value: unknown): string => {
+      if (typeof value !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value)) throw new HarnessError('INTERNAL_ERROR', 'mission Git step returned no commit', 500, false);
+      return value;
+    };
+    const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+    return {
+      prepareWorktree: async (target, name, baseSha) => ({ baseSha: sha((await call(target, { action: 'prepare', name, ...(baseSha ? { base: baseSha } : {}) })).baseSha) }),
+      commit: async (target, worktree, message) => {
+        const data = await call(target, { action: 'commit', worktree, message });
+        return { committed: data.committed === true, sha: sha(data.sha) };
+      },
+      merge: async (target, branch, message) => {
+        const data = await call(target, { action: 'merge', branch, message });
+        const conflicts = Array.isArray(data.conflicts) ? data.conflicts.filter((path): path is string => typeof path === 'string') : [];
+        return { merged: data.merged === true, sha: sha(data.sha), conflicts };
+      },
+      reset: async (target, commit, mode) => { await call(target, { action: 'reset', sha: sha(commit), mode }); },
+      head: async (target) => sha((await call(target, { action: 'head' })).sha),
+      changedPaths: async (target, base) => {
+        const data = await call(target, { action: 'changed_paths', base: sha(base) });
+        return { paths: strings(data.paths), truncated: data.truncated === true };
+      },
+      pendingPaths: async (target, worktree) => {
+        const data = await call(target, { action: 'pending_paths', worktree });
+        return { paths: strings(data.paths), truncated: data.truncated === true };
+      },
+      removeWorktrees: async (target, names) => {
+        const data = await call(target, { action: 'remove_worktrees', names });
+        return { removed: strings(data.removed), kept: strings(data.kept) };
+      }
+    };
+  }
+
+  /**
+   * Runs one Definition of Done recipe exactly as task_recipe does: only an owner pin that still matches
+   * the committed manifests runs; anything else is not approved and nothing runs.
+   */
+  private readonly runMissionRecipe: MissionRecipeRunner = async (target, name, timeoutMs, signal) => {
+    const started = Date.now();
+    let result: RunnerResponse;
+    try {
+      const record = await this.missionRecord(target);
+      result = await this.handleTaskRecipe(record, { action: 'run', name, timeoutMs: Math.min(timeoutMs, COMMAND_MAX_TIMEOUT_MS), maxOutputBytes: this.config.maxOutputBytes }, signal);
+    } catch (error) {
+      if (error instanceof HarnessError && (error.code === 'NOT_FOUND' || error.code === 'NOT_SUPPORTED' || error.code === 'UNAVAILABLE')) {
+        return { outcome: 'not-approved', exitCode: null, errorCode: error.code, output: error.message, durationMs: Date.now() - started };
+      }
+      throw error;
+    }
+    if (!result.ok) {
+      return {
+        outcome: result.error?.code === 'OWNER_APPROVAL_REQUIRED' ? 'not-approved' : 'failed',
+        exitCode: null, errorCode: result.error?.code ?? null, output: result.message, durationMs: Date.now() - started
+      };
+    }
+    const data = (result.data ?? {}) as Record<string, unknown>;
+    const exitCode = typeof data.exitCode === 'number' ? data.exitCode : null;
+    return {
+      outcome: exitCode === 0 ? 'passed' : 'failed',
+      exitCode, errorCode: null, output: typeof data.output === 'string' ? data.output : '', durationMs: Date.now() - started
+    };
+  };
 
   private requireWorkspaceForAgent(ownerId: string, workspaceId: string): WorkspaceRecord {
     const record = this.store.byId(workspaceId);

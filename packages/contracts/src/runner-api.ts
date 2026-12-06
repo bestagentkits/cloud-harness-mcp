@@ -4,6 +4,7 @@ import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
 import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
+import { AgentMissionSummarySchema, AgentSupervisionSchema, AgentVerificationSchema, AgentWorktreeSchema } from './agent-missions-api.js';
 
 /**
  * The API tells the runner how long it waits for one request (its `requestTimeoutMs`), so work that answers with
@@ -34,7 +35,7 @@ export const RunnerOperationSchema = z.enum([
   'github_action', 'github_read', 'github_repository_create', 'github_repositories_list',
   'secrets_list',
   'packages_plan', 'packages_apply', 'packages_list', 'packages_status', 'packages_rollback', 'packages_remove',
-  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list',
+  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list', 'agent_verify',
   'model_provider_list', 'model_catalog_search', 'model_connection_verify',
   'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
   'model_spend_summary',
@@ -492,6 +493,10 @@ export const AgentTerminalReasonCodeSchema = z.enum([
   'APPROVAL_DENIED',
   'APPROVAL_EXPIRED',
   'APPROVAL_STALE',
+  // The runner ended a run that kept repeating the same failing tool call (the stuck-loop guard).
+  'STUCK_LOOP',
+  // The shared budget pool or wall-clock deadline of the agent's mission ended it.
+  'MISSION_DEADLINE',
   'UNCLASSIFIED'
 ]);
 
@@ -635,7 +640,13 @@ export const AgentLiveStatusDataSchema = z.object({
   // Present while the agent waits for an owner approval (status WAITING_FOR_HUMAN).
   pendingApprovalId: z.string().regex(/^apv_[a-f0-9]{32}$/u).nullable().optional(),
   // Present once an approved continuation took over (status CONTINUED).
-  continuedBy: AgentIdSchema.nullable().optional()
+  continuedBy: AgentIdSchema.nullable().optional(),
+  // Present only for an agent of a mission lineage (agent_spawn.mission on its root).
+  mission: AgentMissionSummarySchema.optional(),
+  // Present only for a mission child spawned with isolation "worktree".
+  worktree: AgentWorktreeSchema.optional(),
+  // Present only while the stuck-loop guard is on and has seen a failing tool call.
+  supervision: AgentSupervisionSchema.optional()
 }).strict();
 
 export const AgentCompactedStatusDataSchema = z.object({
@@ -697,14 +708,21 @@ export const AgentListDataSchema = z.object({
 }).strict();
 
 /**
- * The runner's verdict on a finished agent. `VERIFIED` is reserved for a runner-side verifier of
- * the Definition of Done and `BLOCKED` for a mission waiting on an external decision; neither is
- * produced yet. A successful run is `UNVERIFIED`: it is never `VERIFIED` on the model's word.
+ * The runner's verdict on a finished agent. `VERIFIED` comes only from the runner-side verifier
+ * (`agent_verify`) of a mission root whose latest, still current verification PASSED: every member
+ * reconciled, every owner-pinned Definition of Done recipe exited 0, and no path check failed. A
+ * successful run without that is `UNVERIFIED`; it is never `VERIFIED` on the model's word. `BLOCKED`
+ * is reserved for a mission waiting on an external decision and is not produced yet.
  */
 export const AgentOutcomeSchema = z.enum(['VERIFIED', 'UNVERIFIED', 'PARTIAL', 'BLOCKED', 'FAILED', 'UNKNOWN_EFFECTS']);
 
-/** What the caller should do next with a finished, or still running, agent. */
-export const AgentNextActionSchema = z.enum(['WAIT', 'NONE', 'RECONCILE_EFFECTS', 'RAISE_BUDGET', 'CONTINUE', 'INSPECT_LOGS']);
+/**
+ * What the caller should do next with a finished, or still running, agent.
+ * `VERIFY`: a mission root succeeded and its Definition of Done has not been verified (call agent_verify).
+ * `REMEDIATE`: the latest verification failed and the mission pool still has budget (agent_verify with
+ * remediate true, or spawn a fixing child).
+ */
+export const AgentNextActionSchema = z.enum(['WAIT', 'NONE', 'RECONCILE_EFFECTS', 'RAISE_BUDGET', 'CONTINUE', 'INSPECT_LOGS', 'VERIFY', 'REMEDIATE']);
 
 /**
  * How many of the agent's workspace mutations ended in each effect-ledger state. Read-safe calls
@@ -760,6 +778,10 @@ export const AgentResultDataSchema = z.object({
   runtime: AgentRuntimeKindSchema.optional(),
   // Present only when AGENT_MISSIONS_ENABLED is on; null when no active checkpoint exists or after compaction.
   latestCheckpoint: AgentCheckpointSummarySchema.nullable().optional(),
+  // Present only for an agent of a mission lineage.
+  mission: AgentMissionSummarySchema.optional(),
+  // Present only on a mission root: its latest runner-side verification, or null before the first one.
+  verification: AgentVerificationSchema.nullable().optional(),
   // Present only when this generation of a project-bound workspace produced a knowledge suggestion.
   knowledgeSuggestion: ProjectKnowledgeSuggestionCardSchema.optional(),
   compacted: z.literal(true).optional()

@@ -39,7 +39,84 @@ export type Agent = {
   continuedBy?: string | null;
   budget?: AgentBudget;
   usage?: AgentUsage;
+  mission?: AgentMission;
+  worktree?: AgentWorktree;
+  supervision?: AgentSupervision;
 };
+
+/** Pool amounts the runner reports for a mission (`missionProjection` in the BFF). */
+export type MissionAmounts = { costMicros?: number; inputTokens?: number; outputTokens?: number };
+export type AgentMission = {
+  rootAgentId?: string;
+  state?: string;
+  activeChildren?: number;
+  members?: number;
+  deadlineAt?: string;
+  budget?: { maxCostMicros?: number; maxInputTokens?: number; maxOutputTokens?: number; maxDurationSeconds?: number; maxConcurrentChildren?: number };
+  reserved?: MissionAmounts;
+  settled?: MissionAmounts;
+  remaining?: MissionAmounts;
+  definitionOfDone?: { recipes?: string[]; allowCiChanges?: boolean; timeoutMs?: number } | null;
+};
+export type AgentWorktree = { name?: string; branch?: string; baseSha?: string | null; state?: string };
+export type AgentSupervision = { repeatedFailures?: number; steered?: boolean };
+
+export type AgentRecipeEvidence = { name?: string; ok?: boolean; exitCode?: number | null; errorCode?: string | null; durationMs?: number; outputTail?: string };
+export type AgentVerification = {
+  verificationId?: string;
+  rootAgentId?: string;
+  state?: string;
+  code?: string | null;
+  attempt?: number;
+  baseSha?: string | null;
+  headSha?: string | null;
+  remediationAgentId?: string | null;
+  stale?: boolean;
+  startedAt?: string;
+  finishedAt?: string | null;
+  reconciled?: { agentId?: string; branch?: string | null; commitSha?: string | null; merged?: boolean }[];
+  conflicts?: { agentId?: string; paths?: string[] }[];
+  recipes?: AgentRecipeEvidence[];
+  pathFindings?: { path?: string; rule?: string }[];
+};
+
+/** The runner verdict (`agentResultProjection` in the BFF). VERIFIED comes only from the runner-side verifier. */
+export type AgentResult = {
+  agentId?: string;
+  status?: string;
+  ready?: boolean;
+  outcome?: string | null;
+  nextAction?: string;
+  terminalReasonCode?: string | null;
+  mission?: AgentMission;
+  verification?: AgentVerification | null;
+};
+
+/** A mission root the runner says is ready for the verifier, or for a remediating verification. */
+export function canVerifyMission(agent: Agent, result: AgentResult | undefined): boolean {
+  if (!agent.mission || agent.mission.rootAgentId !== agent.agentId) return false;
+  return result?.nextAction === 'VERIFY' || result?.nextAction === 'REMEDIATE';
+}
+
+const VERIFICATION_CODE_LABELS: Record<string, string> = {
+  MEMBERS_ACTIVE: 'A mission agent is still running',
+  ROOT_NOT_SUCCEEDED: 'The root agent did not succeed',
+  UNKNOWN_EFFECTS: 'A mission agent has workspace changes with unknown effects',
+  NO_DEFINITION_OF_DONE: 'The mission has no Definition of Done',
+  RECIPE_NOT_APPROVED: 'A Definition of Done recipe is not owner-approved',
+  RECIPE_FAILED: 'A Definition of Done recipe failed',
+  PATH_CHECK_FAILED: 'The change touches a refused path',
+  MERGE_CONFLICT: 'A worktree branch conflicted; the runner commits were undone',
+  WORKTREE_UNAVAILABLE: 'A worktree could not be prepared',
+  GIT_FAILED: 'A Git step failed',
+  RUNNER_RESTART: 'The runner restarted during verification',
+  FAILED_MEMBER_CHANGES: 'A mission agent that did not succeed left changes in a reconciled tree',
+  TOO_MANY_MEMBERS: 'The mission has more agents than the verifier reconciles'
+};
+
+export function verificationCodeLabel(code: unknown): string | undefined {
+  return typeof code === 'string' ? VERIFICATION_CODE_LABELS[code] ?? code : undefined;
+}
 
 export type AgentLogEvent = { cursor?: string; timestamp?: number | string; type?: string; content?: string };
 export type AgentLogPage = {

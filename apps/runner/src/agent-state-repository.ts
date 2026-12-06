@@ -229,6 +229,11 @@ export type AgentSpawnReservation = {
    */
   lookupSpendLineageRoot?: (leaseId: string) => string | null;
   admit?: (context: { lineageRootId: string }) => void;
+  /**
+   * Also admits a parent that has SUCCEEDED, for the runner's own remediation child of a verified
+   * mission root. Never set from caller input: a caller-supplied spawn still needs a RUNNING parent.
+   */
+  admitSucceededParent?: boolean;
 };
 export type AgentStatusTransition = {
   ownerId: string;
@@ -816,9 +821,10 @@ export class AgentStateRepository {
       let parentGeneration: number | null = null;
       if (input.parentAgentId) {
         const parent = this.database.prepare(`SELECT generation FROM agents
-          WHERE owner_id=? AND workspace_id=? AND id=? AND status='RUNNING'
-            AND spawn_admission_open=1 AND workspace_generation=?`)
-          .get(input.ownerId, input.workspaceId, input.parentAgentId, input.workspaceGeneration) as { generation: number } | undefined;
+          WHERE owner_id=? AND workspace_id=? AND id=?
+            AND ((status='RUNNING' AND spawn_admission_open=1) OR (?=1 AND status='SUCCEEDED'))
+            AND workspace_generation=?`)
+          .get(input.ownerId, input.workspaceId, input.parentAgentId, input.admitSucceededParent === true ? 1 : 0, input.workspaceGeneration) as { generation: number } | undefined;
         if (!parent) throw notFound();
         parentGeneration = parent.generation;
       }
