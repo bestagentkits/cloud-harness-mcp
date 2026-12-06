@@ -1,3 +1,10 @@
+# [2.7.0-beta.17](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.16...v2.7.0-beta.17) (2026-12-06)
+
+
+### Features
+
+* **agents:** Pi session resilience: provider retry, compaction, heartbeat, emergency checkpoint ([#784](https://github.com/bestagentkits/cloud-harness-mcp/issues/784)) ([fcc61ff](https://github.com/bestagentkits/cloud-harness-mcp/commit/fcc61ff61505dbe953d267355bb6feac5246cc8d))
+
 # [2.7.0-beta.16](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.15...v2.7.0-beta.16) (2026-12-06)
 
 
