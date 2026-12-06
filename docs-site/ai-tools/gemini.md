@@ -76,6 +76,8 @@ Add the server to Gemini CLI settings or pass it via command-line flags:
 
 ```bash
 gemini mcp add cloud-harness \
-  --url https://api.harness.zuey.me/mcp \
+  --url 'https://api.harness.zuey.me/mcp?profile=core' \
   --header "Authorization: Bearer $CLOUD_HARNESS_MCP_TOKEN"
 ```
+
+`?profile=core` lists a short core tool set plus `tools_discover`, which finds every other tool; drop it to list all tools. See [Tool profiles](/ai-tools/overview#tool-profiles).

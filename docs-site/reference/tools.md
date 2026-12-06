@@ -35,7 +35,7 @@ Clone an approved HTTPS repository and start an owner-bound, TTL-limited coding 
 |---|---|---|---|
 | `repositoryUrl` | `string` | No | format: `uri` |
 | `ref` | `string` | No | length: 1–255 |
-| `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
+| `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
 | `repositories` | object[] | No | Open a multi-repository workspace: one independent checkout per entry under `repos/<alias>/`. Mutually exclusive with repositoryUrl and ref. |
 | `primaryRepositoryAlias` | `string` | No | Alias of the repository workspace-level defaults (status, guidance) report first; defaults to the first entry. (pattern: `^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$`) |
 | `fetchDepth` | `integer` | No | Commits of history to clone; 0 clones full history. Omitted keeps the default single-commit clone. (range: 0–100000) |
@@ -481,7 +481,7 @@ Open an idempotent ephemeral interactive shell in the workspace.
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
 | `repositoryId` | `string` | No | Repository of a multi-repository workspace, by repo_ id or alias. Required for Git, worktree, finalize, recovery export, GitHub, skill-run, and hook run/activate tools when the workspace holds more than one repository; read-only discovery without it uses the primary repository. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
 | `cwd` | `string` | No | length: 1–1024, default: `"."` |
-| `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
+| `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
 
 ### `shell_io`
 
@@ -672,7 +672,7 @@ Open an idempotent named coding session in the workspace.
 | `repositoryId` | `string` | No | Repository of a multi-repository workspace, by repo_ id or alias. Required for Git, worktree, finalize, recovery export, GitHub, skill-run, and hook run/activate tools when the workspace holds more than one repository; read-only discovery without it uses the primary repository. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
 | `name` | `string` | **Yes** | pattern: `^[A-Za-z0-9._-]{1,80}$` |
 | `cwd` | `string` | No | length: 1–1024, default: `"."` |
-| `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
+| `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
 
 ### `sessions_io`
 
@@ -731,7 +731,7 @@ Start an idempotent managed command task with optional task dependencies.
 | `repositoryId` | `string` | No | Repository of a multi-repository workspace, by repo_ id or alias. Required for Git, worktree, finalize, recovery export, GitHub, skill-run, and hook run/activate tools when the workspace holds more than one repository; read-only discovery without it uses the primary repository. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
 | `command` | `string` | **Yes** | length: 1–32768 |
 | `cwd` | `string` | No | length: 1–1024, default: `"."` |
-| `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
+| `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
 | `timeoutMs` | `integer` | No | range: 100–86400000, default: `900000` |
 | `dependsOn` | string[] | No | default: `[]` |
 
@@ -2031,8 +2031,8 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
 | `prompt` | `string` | **Yes** | min length: 1 |
-| `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
-| `profileId` | `string` | No | Model profile to run on. Required unless continueFrom is set; a continuation inherits the profile of the agent it continues and refuses a different one. (pattern: `^[A-Za-z0-9._-]{1,80}$`) |
+| `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
+| `profileId` | `string` | No | Model profile to run on. Omitted uses the default model profile the owner set on the Dashboard Models page, and fails with a configure remediation when none is set; a continuation inherits the profile of the agent it continues and refuses a different one. (pattern: `^[A-Za-z0-9._-]{1,80}$`) |
 | `parentAgentId` | `string` | No | pattern: `^agent_[A-Za-z0-9_-]{20,80}$` |
 | `proxyOperations` | string[] | **Yes** | — |
 | `ttlSeconds` | `integer` | No | range: 30–86400, default: `900` |
@@ -2117,7 +2117,7 @@ Send an idempotent steering or follow-up message to a running coding agent.
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
 | `agentId` | `string` | **Yes** | pattern: `^agent_[A-Za-z0-9_-]{20,80}$` |
-| `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
+| `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
 | `mode` | `"steer"` \| `"followUp"` | **Yes** | — |
 | `message` | `string` | **Yes** | min length: 1 |
 

@@ -26,6 +26,13 @@ Flow: `model_provider_list` → `model_catalog_search` →
 To change a profile: `model_profile_list` → `model_profile_validate` with
 `action: "update"` → `model_profile_update`.
 
+**Default profile.** The owner may pick one active profile as the default on
+the Dashboard Models page; `model_profile_list` returns it as
+`defaultProfileId`. `agent_spawn` may then omit `profileId`. With no default,
+or a default that is not active, an omitted `profileId` fails closed with
+`INVALID_INPUT` and a `configure` remediation: pass `profileId` or ask the
+owner. No MCP tool sets or clears the default.
+
 <!-- cloudharness-tool:model_provider_list -->
 ### `model_provider_list`
 
@@ -101,6 +108,7 @@ To change a profile: `model_profile_list` → `model_profile_validate` with
   check, and a repricing review against the cached catalog.
 - Read `generation` here before every `model_profile_update`.
 - Optional `profileId` narrows the list to one profile.
+- `defaultProfileId` is the owner's default for `agent_spawn`, or `null`.
 
 <!-- cloudharness-tool:model_profile_validate -->
 ### `model_profile_validate`

@@ -1325,6 +1325,32 @@ view the host renders in its own sandboxed frame. It adds no authority:
   `script-src` would block; a build-time check keeps `</` and `<!--` out of the
   inline script so content cannot end the script element.
 
+### Tool profiles, prompts, context resources, and remediation
+
+These [MCP surfaces](mcp-api.md#tool-profiles) change what a client sees, never
+what it may do:
+
+- **Profiles are presentation.** `?profile=core` shortens `tools/list`; every
+  registered tool stays callable by name, and authentication, scopes, the
+  automation switch, and the runner's own checks run at `tools/call` exactly as
+  under `full`. The API sets the profile from the validated query after
+  authentication, so a client cannot change it mid-session, and an unknown or
+  repeated value is refused rather than widened.
+- **Prompts grant nothing.** A prompt returns fixed server text around
+  bounded, shape-checked string arguments and calls no tool.
+- **Context resources reuse the tool path.** A `cloudharness://` resource read
+  is a bounded, allowlisted projection of `workspace_status`, `git_status`,
+  `git_diff`, and `agent_list` issued through the session's principal-bound
+  runner call. Ownership is checked first, and a foreign workspace, an unknown
+  one, and an unauthenticated session all read as the same not found, with no
+  runner text echoed. Budgets, usage, free-form terminal reasons, owner IDs,
+  and capability details stay out of the projection.
+- **Remediation is server text.** `error.remediation` is built from the error
+  code, the tool name, schema-checked identifiers in the input, and fixed
+  summaries; it never repeats the error message. `dashboardUrl` is a relative
+  path from a fixed allowlist the schema enforces, emitted only where the
+  instance serves the Dashboard, so it can carry no ID, token, or host.
+
 ### Privileged execution and operator approval grants
 
 Standard executors strictly preserve `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, and user `10001:10001`. Sudo/root execution is treated as an explicit owner-approved threat model weakening (as unrestricted executor egress would be; no raw `bridge` profile is selectable).

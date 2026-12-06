@@ -25,6 +25,52 @@ To connect a static-key client to the [MCP Gateway](/mcp-gateway) instead, use t
 
 ---
 
+## Tool Profiles
+
+Add `?profile=core` to the endpoint, for example `https://api.harness.zuey.me/mcp?profile=core`, to
+list a short core tool set (open a workspace, read, search, edit, run commands, finalize, wait on
+operations, and run subagents) plus `tools_discover`. The model calls `tools_discover` to find the
+other tools by keyword or domain (`git`, `github`, `memories`, ...) and then calls any of them by name.
+The core list is about an eighth of the size of the full one, which leaves more of the model's
+context for your work.
+
+- **Nothing is taken away.** Every tool stays callable under either profile, with the same
+  permissions. A profile changes only what the client lists up front.
+- **`full` is the default.** Without `profile`, or with `profile=full`, the client lists every tool
+  exactly as before.
+- **Static-key clients** (Claude Code, Cursor, Codex, Gemini CLI, Antigravity, Grok): use the
+  `?profile=core` URL shown on their pages.
+- **Managed OAuth clients** (ChatGPT, Claude, Gemini web app): `?profile=core` works on
+  `https://harness.zuey.me/mcp` too. If a client will not keep the query through sign-in, connect
+  with the plain URL; you then get the full list.
+- An unknown or repeated value, such as `?profile=CORE`, is refused with HTTP 400 `invalid_profile`.
+
+---
+
+## Prompts and Workspace Context
+
+Clients that show MCP prompts offer four workflow starters: **fix-issue** (repository URL and issue
+number), **review-pr** (repository URL and pull request number), **ship-feature** (repository URL and
+a feature description), and **multi-repo-change** (two to ten repository URLs and the change). A
+prompt only fills in instructions for the model; every step still runs through the normal tools.
+
+Clients that read MCP resources can attach live workspace context without a tool call:
+`cloudharness://workspaces/<workspaceId>/summary`, `.../git-status` (branch, change counts, changed
+paths, diff sizes), and `.../agents` (subagent states). They are read-only and bounded, and a
+workspace you do not own reads as not found.
+
+---
+
+## Errors That Say What to Do Next
+
+When a call fails for a reason you can fix, such as an approval waiting on the Dashboard, a branch
+that moved, a limit, or a missing default model, the result names the next step: a short summary,
+often a tool call to make next, and, where your instance serves the Dashboard, the page to open
+(for example `/dashboard/approvals`). The link is a fixed Dashboard path and never contains IDs or
+tokens.
+
+---
+
 ## Staying Signed In (Managed OAuth)
 
 Managed OAuth clients sign in once in the browser and then refresh short-lived access tokens silently. They sign in again only when the OAuth grant expires. An operator sets that duration in **Dashboard → [Settings](/dashboard/settings#mcp-oauth-sessions) → MCP OAuth sessions**; **Stay signed in** uses the provider maximum. Static API key clients are unaffected: their key's own expiry applies. If a client keeps asking you to sign in, see [Troubleshooting](/troubleshooting#_6-frequent-mcp-sign-out-or-re-authentication-prompts-in-ai-tools).
