@@ -129,7 +129,17 @@ once the agent is done.
   is closed: a file created there (the agent has already finished; another
   writer such as a terminal or a background process in the workspace) makes
   the executor refuse the whole batch, nothing is written, and the run fails
-  as `APPROVAL_STALE`. Existing files are fenced by their base hash.
+  as `APPROVAL_STALE`. Existing files are fenced by their base hash. An
+  executor started before `createOnly` existed runs an older worker that
+  ignores the flag, so apply trusts a created entry only when the result
+  echoes `createOnly: true` for it. Without the echo the write has already
+  landed and may have replaced such a file: the run fails closed as
+  `APPROVAL_STALE` before anything is committed, the step is recorded as
+  applied with `CREATE_ONLY_UNVERIFIED`, and the approval is audited stale
+  with that reason. Recreating the workspace's executor restores the fence.
+- An agent's own `createOnly` is a staging fence too: a create-only entry for
+  a path that holds a file on disk or an entry the run already staged is
+  refused with `CONFLICT` when it is staged.
 - Ship and remediation runs get no bundles: their held edits park the agent
   per call, and a runner step the gate holds (path check, commit, push) still
   fails closed.

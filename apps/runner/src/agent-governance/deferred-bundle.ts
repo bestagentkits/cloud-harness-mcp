@@ -240,6 +240,21 @@ function plannedWrites(operation: AgentProxyOperation, input: Record<string, unk
   return null;
 }
 
+/**
+ * True when the executor confirmed every created entry as written create-only. The worker echoes
+ * `createOnly: true` on each such result entry; a worker older than the flag ignores it and omits the echo.
+ */
+function createOnlyConfirmed(pending: readonly DeferredEntry[], result: RunnerResponse): boolean {
+  const files = (result.data as { files?: unknown } | undefined)?.files;
+  const confirmed = new Set(Array.isArray(files)
+    ? files.flatMap((file) => {
+      const entry = file as { path?: unknown; createOnly?: unknown } | null;
+      return entry?.createOnly === true && typeof entry.path === 'string' ? [entry.path] : [];
+    })
+    : []);
+  return pending.every((entry) => entry.baseSha256 !== null || confirmed.has(entry.path));
+}
+
 /** The table of staged entries; every query is scoped by the runner-held run id. */
 export class DeferredBundleStore {
   constructor(private readonly database: DatabaseSync, private readonly now: () => number = Date.now) {
@@ -666,6 +681,15 @@ export class DeferredBundleService {
         }
         this.store.discard(run.id);
         return { ok: false, code: result.error?.code === 'CONFLICT' ? 'APPROVAL_STALE' : 'BUNDLE_APPLY_FAILED' };
+      }
+      if (!createOnlyConfirmed(pending, result)) {
+        // The batch landed, but the executor did not confirm the create-only fence: a worker older than
+        // createOnly ignores the flag and may have replaced a file that appeared at a created path. The
+        // run fails closed before anything is committed, and the drift is audited.
+        for (const admission of admissions) {
+          this.options.broker.settle(binding, admission.record, 'APPLIED', { errorCode: 'CREATE_ONLY_UNVERIFIED' }, startedAt);
+        }
+        return this.stale(run, record, 'CREATE_ONLY_UNVERIFIED');
       }
     }
     for (const admission of admissions) this.options.broker.settle(binding, admission.record, 'APPLIED', {}, startedAt);

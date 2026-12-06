@@ -74,7 +74,8 @@ function checkout(initial: Record<string, string>) {
       }
     }
     for (const file of batch) files.set(file.path, file.content);
-    return { ok: true, message: 'written', data: { files: batch.length }, truncated: false };
+    const results = batch.map((file) => ({ path: file.path, ...(file.createOnly === true ? { createOnly: true } : {}) }));
+    return { ok: true, message: 'written', data: { totalFiles: batch.length, files: results }, truncated: false };
   };
   const execute = async (operation: string, input: Record<string, unknown>): Promise<RunnerResponse> => {
     if (operation === 'files_read') return read(input);
@@ -449,6 +450,28 @@ describe('review bundles: the owner decides once at finalize', () => {
     expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'APPROVAL_STALE' });
     expect(context.disk.files.get('src/new.ts')).toBe('created by the owner');
     expect(context.disk.files.get('src/app.ts')).toBe('export const a = 1;\n');
+  });
+
+  it('fails closed as APPROVAL_STALE when the executor does not confirm a create-only write', async () => {
+    const context = setup();
+    await context.call('files_write', { path: 'src/new.ts', content: 'created by the agent' });
+    const record = await context.finish();
+    context.approve(record.approvalId);
+    // A worker older than createOnly ignores the flag, writes anyway and echoes nothing.
+    const original = context.disk.execute;
+    context.disk.execute = async (operation, input) => {
+      if (operation !== 'files_write_batch') return await original(operation, input);
+      context.disk.writes.push({ operation, input });
+      for (const file of input.files as Array<{ path: string; content: string }>) context.disk.files.set(file.path, file.content);
+      return { ok: true, message: 'written', data: { files: (input.files as Array<{ path: string }>).map((file) => ({ path: file.path, status: 'created' })) }, truncated: false };
+    };
+    await context.driver.tick();
+    await context.driver.tick();
+    expect(context.disk.writes).toHaveLength(1);
+    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'APPROVAL_STALE' });
+    expect(context.auditDetails).toContainEqual({ action: 'agent.approval.stale', details: expect.objectContaining({ reason: 'CONSUMED_CREATE_ONLY_UNVERIFIED' }) });
+    expect(context.database.prepare("SELECT state, outcome_json FROM coding_actions WHERE idempotency_key LIKE 'bundle:%'").all())
+      .toEqual([{ state: 'APPLIED', outcome_json: expect.stringContaining('CREATE_ONLY_UNVERIFIED') }]);
   });
 
   it('applies nothing when the staged bytes no longer match the approved digest', async () => {
