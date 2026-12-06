@@ -200,7 +200,9 @@ export class ExecutorFileReader {
       await chmod(stagePath, 0o777);
     } catch (error) {
       await rm(stagePath, { recursive: true, force: true }).catch(() => undefined);
-      throw new HarnessError('UNAVAILABLE', `read staging directory could not be created (${(error as Error).message})`.slice(0, 500), 503, true);
+      // The system message names the host job directory; return only the error code to the client.
+      const code = typeof (error as NodeJS.ErrnoException).code === 'string' ? (error as NodeJS.ErrnoException).code : 'unknown';
+      throw new HarnessError('UNAVAILABLE', `read staging directory could not be created (${code})`, 503, true);
     }
     try {
       let result: CommandResult;
