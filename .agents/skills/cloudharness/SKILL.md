@@ -95,8 +95,8 @@ command. Events carry only ids, status, codes, and timestamps; read results with
 without events (or in local stdio mode) use `tasks_status`, `operation_wait`, or
 `agent_status` instead. Only the owner decides approvals, on the Dashboard; on
 `WAITING_FOR_HUMAN`, tell the person and `operation_wait` on the `approvalId`,
-then the `agentId`, not retrying, and follow a refused agent call's
-`alternativeHint` ([Subagents](references/subagents.md)).
+then the `agentId`, not retrying; follow a refused call's `alternativeHint`. A
+held edit's `ACTION_DEFERRED` waits for a review bundle ([Subagents](references/subagents.md)).
 
 ## Effective workflow
 

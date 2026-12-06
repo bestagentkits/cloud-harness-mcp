@@ -806,6 +806,27 @@ runner publishes":
   the approval but never parks
   ([ADR 0013](adr/0013-agent-approval-park-and-resume.md),
   [`apps/runner/src/agent-governance/agent-park.ts`](../apps/runner/src/agent-governance/agent-park.ts)).
+- **Held file edits wait in a review bundle.** A file write or patch of a
+  preset agent's interactive run that does not ship and that the gate holds
+  for approval is staged in
+  the runner's state database instead of asked for per call, and the agent
+  continues. The staged bytes never reach the executor or the checkout before
+  the owner approves. A `DENY`, a command and every other operation are never
+  staged, and a ship or remediation run never stages. When the agent
+  succeeds, the run waits on one bundle approval whose digest binds every
+  entry's path, base hash, content hash, and the gate's input fingerprint and
+  reason code for that entry. The fingerprint covers the entry's descriptor
+  (action class, repository, path), not the policy revision. Only the Dashboard decides it, and no agent call
+  can lift it. Approve checks that approvals are on and the workspace
+  generation is unchanged, re-checks the digest, re-runs the live gate per
+  entry (an `ALLOW` permits it; a hold is lifted only for the bound
+  fingerprint and reason code) and checks each
+  file is still at its base, then spends the approval once and writes exactly
+  those bytes in one atomic batch; any drift writes nothing
+  (`APPROVAL_STALE`). Deny discards the entries. The owner sees paths and line
+  counts, never staged contents. `AGENT_APPROVAL_DEFER_ENABLED=false` returns to per-call approvals
+  ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md),
+  [`apps/runner/src/agent-governance/deferred-bundle.ts`](../apps/runner/src/agent-governance/deferred-bundle.ts)).
 - **Only the Dashboard decides.** The approval feed projects privilege grants,
   package plans, agent action approvals, owner-activation requests for
   MCP-created rules, recipes and model profiles, and broken authorizations into

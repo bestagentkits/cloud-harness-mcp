@@ -15,7 +15,8 @@ import type { ApprovalRememberPort } from './feed-service.js';
  */
 export function rememberChangeFor(record: AgentApprovalRecord): RememberChange | null {
   const gate = record.gate;
-  if (gate.decision !== 'REQUIRE_APPROVAL') return null;
+  // A review bundle approves exact bytes once; it never becomes a standing rule.
+  if (gate.decision !== 'REQUIRE_APPROVAL' || record.stepKey.startsWith('bundle:')) return null;
   const projectId = gate.policy.projectId;
   switch (gate.reasonCode) {
     case 'PROJECT_MANDATORY_APPROVAL':

@@ -192,7 +192,11 @@ export type AgentActionPort = {
   decide(principalId: string, approvalId: string, decision: ApprovalDecision, digest: string): AgentApprovalRecord;
   /** Whether Approve & Remember can cover this approval. */
   rememberable(record: AgentApprovalRecord): boolean;
+  /** The staged entries of a review bundle approval, while they are kept; undefined for any other approval. */
+  bundle?: ((record: AgentApprovalRecord) => ApprovalAgentActionDetail['bundle']) | undefined;
 };
+
+const isBundle = (record: AgentApprovalRecord): boolean => record.stepKey.startsWith('bundle:');
 
 const AGENT_STATES: Record<AgentApprovalState, ApprovalItemState> = {
   PENDING: 'PENDING', APPROVED: 'APPROVED', DENIED: 'DENIED', EXPIRED: 'EXPIRED', CONSUMED: 'CONSUMED'
@@ -213,16 +217,23 @@ function agentItem(record: AgentApprovalRecord, port: AgentActionPort, now: numb
   const subject = record.workflowId
     ? { type: 'workflow' as const, id: record.workflowId }
     : { type: 'agent' as const, id: record.agentId ?? record.agentRootId ?? 'unknown' };
+  const bundle = isBundle(record);
+  const counts = record.diff.additions === null ? '' : ` (+${record.diff.additions}${record.diff.deletions === null ? '' : ` -${record.diff.deletions}`})`;
   return item({
     approvalId: record.approvalId, kind: 'agent_action', state,
-    title: `Agent action: ${record.descriptor.actionClass}${record.step ? ` (${record.step})` : ''}`,
-    summary: `${record.workflowId ? 'An automation workflow' : 'A coding agent'} waits for approval of a ${record.descriptor.actionClass} action`
-      + `${paths > 0 ? ` touching ${paths} path${paths === 1 ? '' : 's'}` : ''} in ${record.descriptor.repository}. Gate reason: ${record.gate.reasonCode}.`,
+    title: bundle
+      ? `Review bundle: ${paths} deferred edit${paths === 1 ? '' : 's'}${counts}`
+      : `Agent action: ${record.descriptor.actionClass}${record.step ? ` (${record.step})` : ''}`,
+    summary: bundle
+      ? `A coding agent finished and staged ${paths} held edit${paths === 1 ? '' : 's'} outside the checkout in ${record.descriptor.repository}. `
+        + `Approve applies exactly these bytes once, after the gate re-checks each; deny discards them. Gate reason: ${record.gate.reasonCode}.`
+      : `${record.workflowId ? 'An automation workflow' : 'A coding agent'} waits for approval of a ${record.descriptor.actionClass} action`
+        + `${paths > 0 ? ` touching ${paths} path${paths === 1 ? '' : 's'}` : ''} in ${record.descriptor.repository}. Gate reason: ${record.gate.reasonCode}.`,
     subject, workspaceId: record.workspaceId,
     decidable: state === 'PENDING', digest: record.descriptorDigest, dashboardUrl: '/dashboard/approvals',
     createdAt: iso(record.createdAt), expiresAt: iso(record.expiresAt),
     decidedAt: record.decidedAt === null ? null : iso(record.decidedAt),
-    rememberable: state === 'PENDING' && port.rememberable(record),
+    rememberable: state === 'PENDING' && !bundle && port.rememberable(record),
     risk: riskOf(record.gate)
   });
 }
@@ -260,7 +271,7 @@ export function redactArgv(argv: readonly string[]): string[] {
 }
 
 /** The owner-only detail of an agent approval; bounded and redacted, never content. */
-export function agentActionDetail(record: AgentApprovalRecord): ApprovalAgentActionDetail {
+export function agentActionDetail(record: AgentApprovalRecord, bundle?: ApprovalAgentActionDetail['bundle']): ApprovalAgentActionDetail {
   const descriptor = record.descriptor;
   const command = descriptor.command ?? [];
   const paths = descriptor.paths ?? [];
@@ -276,7 +287,14 @@ export function agentActionDetail(record: AgentApprovalRecord): ApprovalAgentAct
     paths: paths.slice(0, APPROVAL_DETAIL_LIMITS.maxPaths).map((path) => bounded(redactTraceText(path), APPROVAL_DETAIL_LIMITS.maxPathChars)),
     pathCount: paths.length,
     payloadHash: record.subjectKind === 'agent' && record.contentDigest !== null && /^[a-f0-9]{64}$/u.test(record.contentDigest) ? record.contentDigest : null,
-    diff: hasDiff ? { files: diff.files, additions: diff.additions, deletions: diff.deletions } : null
+    diff: hasDiff ? { files: diff.files, additions: diff.additions, deletions: diff.deletions } : null,
+    ...(bundle ? {
+      bundle: {
+        entryCount: bundle.entryCount,
+        entries: bundle.entries.slice(0, APPROVAL_DETAIL_LIMITS.maxPaths)
+          .map((entry) => ({ ...entry, path: bounded(redactTraceText(entry.path), APPROVAL_DETAIL_LIMITS.maxPathChars) }))
+      }
+    } : {})
   };
 }
 
@@ -294,7 +312,7 @@ export function agentActionSource(port: AgentActionPort): FeedSource {
     },
     detail: (principalId, id) => {
       const record = owned(principalId, id);
-      return record ? agentActionDetail(record) : null;
+      return record ? agentActionDetail(record, isBundle(record) ? port.bundle?.(record) : undefined) : null;
     },
     decide: (principalId, id, decision, digest, now) => {
       if (!owned(principalId, id)) throw new ApprovalFeedError('APPROVAL_NOT_FOUND', 'approval not found');

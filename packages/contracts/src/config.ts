@@ -635,6 +635,13 @@ export const RunnerConfigSchema = z.object({
    * It has no effect while AGENT_CODING_ENABLED is off, so the coding kill switch never needs it changed.
    */
   agentApprovalsEnabled: enabled,
+  /**
+   * Kill switch for review bundles, on by default. While approvals are on, an edit (files_write,
+   * files_write_batch, files_apply_patch) a preset agent's policy holds for approval is staged in runner
+   * state instead of asking and parking per call, and the owner decides one bundle when the agent
+   * finishes. Off: such an edit asks and parks per call again; bundles already staged are still decided.
+   */
+  agentApprovalDeferEnabled: z.preprocess((value) => !(value === false || value === 'false'), z.boolean()).default(true),
   /** Longest time a coding workflow waits for a decision; the policy's approval TTL and the workspace lease can only shorten it. */
   agentApprovalTtlMinutes: positiveBoundedInteger(10_080, 60),
   /**
