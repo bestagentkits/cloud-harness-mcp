@@ -6,6 +6,10 @@ import {
   AgentProxyOperationSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   HarnessError,
+  isMissionProxyOperation,
+  MISSION_PROXY_INPUT_SCHEMAS,
+  MissionSpawnToolResultSchema,
+  MissionStatusToolResultSchema,
   presetWithin,
   composeAgentBootstrapPrompt,
   resolveEffectivePricing,
@@ -13,6 +17,7 @@ import {
   type AgentBudget,
   type AgentDependencyBootstrap,
   type AgentIsolation,
+  type MissionProxyOperation,
   type AgentMissionSpawn,
   type AgentVerification,
   type AgentEventType,
@@ -39,6 +44,7 @@ import {
   type RunnerResponse,
   type ProjectKnowledgeSuggestionCard
 } from '@cloud-harness/contracts';
+import type { z } from 'zod';
 import type { ProjectKnowledgeReport } from './project-knowledge.js';
 import {
   AGENT_TERMINAL_STATUSES,
@@ -177,7 +183,33 @@ export type AgentToolExecutor = (input: {
    */
   worktree?: string | undefined;
   signal: AbortSignal;
+  /**
+   * Set only by the agent manager on a mission operation, which runs in the runner instead of the
+   * executor. The coding broker decides and records the call first, then runs it through this.
+   */
+  runInRunner?: ((request: AgentMissionToolRequest) => Promise<RunnerResponse>) | undefined;
 }) => Promise<RunnerResponse>;
+
+/** A project recipe as a preset run records it at admission: its name and the manifest digest it is pinned to. */
+export type AdmittedProjectRecipe = Pick<ProjectRecipe, 'name' | 'manifestDigest'>;
+
+/** Whether an agent generation runs under a preset admission: none, recorded but unreadable, or admitted. */
+export type AgentPresetAdmission =
+  | { state: 'none' }
+  | { state: 'unreadable' }
+  | { state: 'admitted'; recipes: AdmittedProjectRecipe[] | undefined };
+
+/** The fields of a brokered tool request a mission operation reads. */
+export type AgentMissionToolRequest = {
+  ownerId: string;
+  workspaceId: string;
+  workspaceGeneration: number;
+  agentId: string;
+  agentGeneration: number;
+  requestId: string;
+  operation: AgentProxyOperation;
+  toolInput: Record<string, unknown>;
+};
 type RuntimeContext = {
   record: AgentRecord;
   process: AgentRuntimeProcess;
@@ -322,9 +354,21 @@ export type AgentManagerDependencies = {
     ship?: CodingShipAction;
     /** The digest-pinned project recipes a project launch admits; absent when no project recipe applies. */
     recipes?: ProjectRecipe[];
+    /**
+     * The recipes a mission child's parent run was admitted with. Present, the child runs at most these
+     * (its own project recipes narrowed to them, or exactly these), so it never runs a recipe its parent
+     * would have had to ask for.
+     */
+    parentRecipes?: AdmittedProjectRecipe[];
     /** The ship run whose pull request this run updates; only with a preset that ships, never with `ship`. */
     remediate?: CodingRemediateAction;
   }) => void) | undefined;
+  /**
+   * Whether an agent generation was admitted under a preset and with which project recipes (`recipes`
+   * undefined for a run admitted without a project recipe restriction); `unreadable` for a recorded run
+   * that cannot be read. A mission child of a preset parent is refused while this is not wired.
+   */
+  presetAdmissionFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => AgentPresetAdmission) | undefined;
   /** The policy-governed run a preset agent generation was admitted under, for its status. */
   governedRunFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => AgentGovernedRun | undefined) | undefined;
   /**
@@ -822,7 +866,7 @@ export class AgentManager {
       throw new HarnessError('INVALID_INPUT', 'project recipes apply to a preset agent', 400, false);
     }
     if (options.resume === undefined && preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
-      throw new HarnessError('FORBIDDEN', 'exec_run, git_status and git_diff are available only to a coding workflow agent', 403, false);
+      throw new HarnessError('FORBIDDEN', `${BROKERED_ONLY_PROXY_OPERATIONS.join(', ')} are available only to a coding workflow agent`, 403, false);
     }
     const prompt = input.prompt as string;
     if (Buffer.byteLength(prompt, 'utf8') > this.config.limits.maxPromptBytes) {
@@ -909,7 +953,8 @@ export class AgentManager {
         if (preset !== undefined && admitPreset) {
           admitPreset({
             ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset,
-            ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}), ...(projectRecipes ? { recipes: projectRecipes } : {})
+            ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}), ...(projectRecipes ? { recipes: projectRecipes } : {}),
+            ...(missionPlan?.kind === 'member' && missionPlan.parentRecipes !== undefined ? { parentRecipes: missionPlan.parentRecipes } : {})
           });
         }
         crossings = this.spendLedger.admit({
@@ -981,7 +1026,10 @@ export class AgentManager {
     ship: CodingShipAction | undefined,
     continueFrom: string | undefined
   ): { kind: 'root'; mission: AgentMissionSpawn }
-    | { kind: 'member'; rootAgentId: string; isolation: AgentIsolation; deadlineAt: number; preset: CapabilityPreset | undefined }
+    | {
+      kind: 'member'; rootAgentId: string; isolation: AgentIsolation; deadlineAt: number; preset: CapabilityPreset | undefined;
+      parentRecipes: AdmittedProjectRecipe[] | undefined;
+    }
     | undefined {
     const mission = input.mission as AgentMissionSpawn | undefined;
     const isolation = input.isolation as AgentIsolation | undefined;
@@ -1040,10 +1088,16 @@ export class AgentManager {
     if (isolation === 'worktree' && !this.dependencies.missionGit) {
       throw new HarnessError('NOT_SUPPORTED', 'mission worktrees are not available on this instance', 400, false);
     }
+    // A parent admitted with a project recipe restriction passes it on, so a child never runs a recipe
+    // without asking that its parent would have had to ask for. A parent whose preset admission cannot be
+    // read, or whose governed run and admission disagree, refuses the child: it would otherwise spawn
+    // ungoverned (no preset to inherit) or unrestricted (no recipes to inherit).
+    const parentRecipes = this.parentRecipesFor(ownerId, workspaceId, parent, parentPreset);
     return {
       kind: 'member', rootAgentId: root.rootAgentId, isolation: isolation ?? 'shared', deadlineAt: root.deadlineAt,
       // Without its own preset the child inherits its parent's, so its edits still pass the policy gate.
-      preset: preset ?? parentPreset
+      preset: preset ?? parentPreset,
+      parentRecipes
     };
   }
 
@@ -1752,6 +1806,143 @@ export class AgentManager {
     return typeof data?.agentId === 'string' ? data.agentId : undefined;
   }
 
+  /**
+   * Runs a mission operation for the agent that asked for it, after the coding broker decided and
+   * recorded it. The caller must be a running mission member of this principal and workspace; every
+   * answer is scoped to that member's mission. A child is spawned through the owner spawn path with
+   * the parent, profile, runtime and idempotency key forced here, so its narrowing to the parent, its
+   * reservation from the mission pool and its preset admission are exactly those of agent_spawn.
+   */
+  private async runMissionOperation(request: AgentMissionToolRequest): Promise<RunnerResponse> {
+    try {
+      return await this.missionOperation(request);
+    } catch (error) {
+      // Every refusal here is decided before the spawn reservation commits, so it is a rejection the
+      // agent may act on; any other failure propagates and the call's outcome stays unknown.
+      if (error instanceof HarnessError) {
+        return { ok: false, message: error.message, error: { code: error.code, message: error.message, retryable: error.retryable }, truncated: false };
+      }
+      throw error;
+    }
+  }
+
+  private async missionOperation(request: AgentMissionToolRequest): Promise<RunnerResponse> {
+    const caller = this.repository.findAgent(request.ownerId, request.workspaceId, request.agentId);
+    if (!caller || caller.generation !== request.agentGeneration || caller.status !== 'RUNNING') {
+      throw new HarnessError('EXPIRED', 'agent tool execution lost its lifecycle fence', 410, false);
+    }
+    const member = this.missions.member(caller.id);
+    const mission = member ? this.missions.mission(member.rootAgentId) : undefined;
+    if (!member || !mission || mission.ownerId !== request.ownerId || mission.workspaceId !== request.workspaceId) {
+      throw new HarnessError('FORBIDDEN', 'mission operations are available only to a member of a mission', 403, false);
+    }
+    if (request.operation === 'mission_status') {
+      const input = missionToolInput('mission_status', request.toolInput);
+      return this.missionStatusView(caller, member.rootAgentId, input.agentId);
+    }
+    if (request.operation !== 'mission_spawn') throw new HarnessError('INVALID_INPUT', 'unsupported mission operation', 400, false);
+    const input = missionToolInput('mission_spawn', request.toolInput);
+    // A brokered caller always runs under a preset; one whose governed run cannot be read spawns nothing,
+    // because its child would have no preset to inherit and would run ungoverned.
+    if (this.dependencies.governedRunFor?.(caller.ownerId, caller.workspaceId, caller.id, caller.generation)?.preset === undefined) {
+      throw new HarnessError('CONFLICT', 'the calling agent preset run could not be read', 409, false);
+    }
+    const depth = this.missionDepth(caller, member.rootAgentId) + 1;
+    if (depth > AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth) {
+      throw new HarnessError('LIMIT_EXCEEDED', `an agent may spawn mission members at most ${AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth} levels below the root`, 429, false);
+    }
+    const workspace = this.store.byId(request.workspaceId);
+    if (!workspace || workspace.ownerId !== request.ownerId || workspace.generation !== request.workspaceGeneration) {
+      throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);
+    }
+    const spawnInput = TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
+      workspaceId: workspace.id,
+      prompt: input.prompt,
+      // One child per proxied tool call: an identical retry of the same call replays it.
+      idempotencyKey: `mission-spawn:${createHash('sha256').update(`${caller.id}\0${caller.generation}\0${request.requestId}`).digest('hex').slice(0, 48)}`,
+      profileId: caller.profileId,
+      parentAgentId: caller.id,
+      proxyOperations: input.proxyOperations,
+      ttlSeconds: input.ttlSeconds,
+      maxOutputBytes: input.maxOutputBytes,
+      maxInputTokens: input.maxInputTokens,
+      maxOutputTokens: input.maxOutputTokens,
+      maxCostMicros: input.maxCostMicros,
+      ...(caller.runtime === 'pi-coding' ? {} : { runtime: caller.runtime }),
+      // A brokered child never installs dependencies itself: it shares the install of the running workspace
+      // agents, and its parent may have been spawned not to install at all.
+      dependencyBootstrap: 'none',
+      ...(input.isolation ? { isolation: input.isolation } : {}),
+      ...(input.preset ? { preset: input.preset } : {})
+    }) as Record<string, unknown>;
+    const response = await this.spawn(request.ownerId, workspace, spawnInput);
+    const data = response.data as { agentId: string; status: string; generation: number; replayed: boolean };
+    return success(response.message, MissionSpawnToolResultSchema.parse({
+      agentId: data.agentId, parentAgentId: caller.id, rootAgentId: member.rootAgentId, depth,
+      status: data.status, generation: data.generation, replayed: data.replayed
+    }));
+  }
+
+  /**
+   * The project recipes a mission child inherits from its parent, after checking that the parent's preset
+   * admission is readable and matches its governed run; throws CONFLICT otherwise.
+   */
+  private parentRecipesFor(ownerId: string, workspaceId: string, parent: AgentRecord, parentPreset: CapabilityPreset | undefined): AdmittedProjectRecipe[] | undefined {
+    const unreadable = () => new HarnessError('CONFLICT', 'the parent agent preset run could not be read', 409, false);
+    const lookup = this.dependencies.presetAdmissionFor;
+    if (!lookup) {
+      if (parentPreset !== undefined) throw unreadable();
+      return undefined;
+    }
+    const admission = lookup(ownerId, workspaceId, parent.id, parent.generation);
+    if (admission.state === 'unreadable' || (admission.state === 'admitted') !== (parentPreset !== undefined)) throw unreadable();
+    return admission.state === 'admitted' ? admission.recipes : undefined;
+  }
+
+  /** How many parent links separate an agent from its mission root; bounded by the member limit. */
+  private missionDepth(record: AgentRecord, rootAgentId: string): number {
+    let current: AgentRecord | undefined = record;
+    for (let depth = 0; current && depth <= AGENT_MISSION_LIMITS.maxReconciledMembers; depth += 1) {
+      if (current.id === rootAgentId) return depth;
+      current = current.parentAgentId === null ? undefined : this.repository.findAgent(record.ownerId, record.workspaceId, current.parentAgentId);
+    }
+    throw new HarnessError('CONFLICT', 'the agent mission lineage could not be resolved', 409, false);
+  }
+
+  /**
+   * The caller's mission and its members, or one named member of it. An agent of another mission,
+   * principal or workspace is reported exactly like one that does not exist.
+   */
+  private missionStatusView(caller: AgentRecord, rootAgentId: string, agentId: string | undefined): RunnerResponse {
+    const summary = this.missions.summary(rootAgentId);
+    if (!summary) throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
+    const members = this.missions.members(rootAgentId)
+      .filter((member) => agentId === undefined || member.agentId === agentId)
+      .slice(0, AGENT_MISSION_LIMITS.maxReconciledMembers);
+    const views = members.flatMap((member) => {
+      const record = this.repository.findAgent(caller.ownerId, caller.workspaceId, member.agentId);
+      if (!record) return [];
+      return [{
+        agentId: record.id,
+        parentAgentId: record.parentAgentId,
+        isRoot: member.isRoot,
+        status: record.status,
+        generation: record.generation,
+        isolation: member.isolation,
+        worktree: member.worktree ? { branch: member.worktree.branch, state: member.worktree.state } : null,
+        proxyOperations: record.proxyOperations,
+        budget: record.budget,
+        terminalReasonCode: classifyTerminalReason(record),
+        outcomeUnknown: record.outcomeUnknown,
+        createdAt: new Date(record.createdAt).toISOString(),
+        terminalAt: record.terminalAt === null ? null : new Date(record.terminalAt).toISOString()
+      }];
+    });
+    if (agentId !== undefined && views.length === 0) throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
+    // Parsed against the strict result schema, so a field it does not list fails the call instead of reaching the agent.
+    return success('Mission status', MissionStatusToolResultSchema.parse({ mission: summary, members: views }));
+  }
+
   /** Waits for the verifications running in this process; used by tests. */
   async settledVerifications(): Promise<void> {
     await Promise.allSettled([...this.verifications.values()]);
@@ -2111,7 +2302,8 @@ export class AgentManager {
         ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
         agentId: record.id, agentGeneration: record.generation, requestId: output.requestId,
         operation: output.operation, toolInput, usage: this.executorUsage(record),
-        ...(worktree === undefined ? {} : { worktree }), signal: call.signal, rootAgentId: key.rootAgentId
+        ...(worktree === undefined ? {} : { worktree }), signal: call.signal, rootAgentId: key.rootAgentId,
+        ...(isMissionProxyOperation(output.operation) ? { runInRunner: async (request: AgentMissionToolRequest) => await this.runMissionOperation(request) } : {})
       });
     } catch (error) {
       // The executor may have applied the effect before failing, so its outcome is unknown.
@@ -2299,7 +2491,10 @@ export class AgentManager {
   }
 
   private parseToolInput(call: ProxyCall): Record<string, unknown> {
-    return TOOL_SCHEMA_BY_NAME[call.output.operation].parse({ ...call.raw, workspaceId: call.record.workspaceId }) as Record<string, unknown>;
+    const operation = call.output.operation;
+    // A mission operation names no workspace: the runner scopes it to the calling agent.
+    if (isMissionProxyOperation(operation)) return MISSION_PROXY_INPUT_SCHEMAS[operation].parse(call.raw) as Record<string, unknown>;
+    return TOOL_SCHEMA_BY_NAME[operation].parse({ ...call.raw, workspaceId: call.record.workspaceId }) as Record<string, unknown>;
   }
 
   /** Reads workspace state for reconciliation through the same fenced executor path as the agent's own reads. */
@@ -3413,6 +3608,13 @@ function traceKey(record: { id: string; generation: number }): { agentId: string
   return { agentId: record.id, generation: record.generation };
 }
 
+/** Parses a mission tool input again at the runner boundary; the agent manager parsed it once already. */
+function missionToolInput<T extends MissionProxyOperation>(operation: T, toolInput: Record<string, unknown>): z.output<typeof MISSION_PROXY_INPUT_SCHEMAS[T]> {
+  const parsed = MISSION_PROXY_INPUT_SCHEMAS[operation].safeParse(toolInput);
+  if (!parsed.success) throw new HarnessError('INVALID_INPUT', `${operation} input is invalid`, 400, false);
+  return parsed.data as z.output<typeof MISSION_PROXY_INPUT_SCHEMAS[T]>;
+}
+
 function success(message: string, data: unknown, truncated = false): RunnerResponse {
   return { ok: true, message, data, truncated };
 }
@@ -3484,6 +3686,8 @@ function messageData(message: { agentId: string; idempotencyKey: string; state: 
  * dispatched input. Arguments still not accepted give undefined.
  */
 function observableToolInput(operation: AgentProxyOperation, raw: Record<string, unknown>, workspaceId: string): Record<string, unknown> | undefined {
+  // A spawned child is not workspace state, so a lost mission operation is never observed from it.
+  if (isMissionProxyOperation(operation)) return undefined;
   const schema = TOOL_SCHEMA_BY_NAME[operation];
   const input: Record<string, unknown> = Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== null));
   const first = schema.safeParse({ ...input, workspaceId });

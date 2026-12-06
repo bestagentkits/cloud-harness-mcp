@@ -13,6 +13,11 @@ export const AGENT_MISSION_LIMITS = Object.freeze({
   maxRecipes: 8,
   maxRemediationAttempts: 2,
   maxReconciledMembers: 64,
+  /**
+   * The deepest mission member an agent may spawn through mission_spawn, counted from the root (depth 0).
+   * An owner spawn through agent_spawn is bounded by the member count instead.
+   */
+  maxBrokeredSpawnDepth: 3,
   maxConflictPaths: 50,
   maxPathFindings: 50,
   maxRecipeOutputTailBytes: 4_096,

@@ -4,6 +4,7 @@ import {
   AgentActionDescriptorSchema,
   AgentGovernedRunSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
+  isMissionProxyOperation,
   CODING_PROXY_OPERATIONS,
   CodingRemediateActionSchema,
   CodingRuleActionSchema,
@@ -135,6 +136,12 @@ export type CodingPresetPolicies = {
 };
 
 /** What an `agent_spawn` with a preset asks for; every other fact is resolved here, server-side. */
+/** Whether an agent generation runs under a preset admission, as `CodingActionBroker.presetAdmission` reads it. */
+export type PresetAdmission =
+  | { state: 'none' }
+  | { state: 'unreadable' }
+  | { state: 'admitted'; recipes: Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>> | undefined };
+
 export type InteractiveSpawnRequest = {
   ownerId: string;
   workspaceId: string;
@@ -147,6 +154,11 @@ export type InteractiveSpawnRequest = {
   ship?: CodingShipAction | undefined;
   /** The digest-pinned recipes a project launch admits, resolved by the runner from the Project defaults. */
   recipes?: ProjectRecipe[] | undefined;
+  /**
+   * The recipes a mission child's parent run was admitted with. Present, the run admits at most these:
+   * its own recipes narrowed to them (same name and digest), or exactly these when it names none.
+   */
+  parentRecipes?: Array<Pick<ProjectRecipe, 'name' | 'manifestDigest'>> | undefined;
   /**
    * The ship run whose pull request this run updates. Everything else about the update (branch, commit
    * to move from, verify command, base branch, pull request) comes from the runner's lease of that run.
@@ -476,7 +488,10 @@ export class CodingActionBroker implements ActionBroker {
       });
       if (verify.decision === 'DENY') forbid('ACTION_DENIED', `the policy gate refused the verify command (${verify.reasonCode})`);
     }
-    const recipes = request.recipes === undefined ? undefined : this.admitProjectRecipes(request.ownerId, repository, request.recipes, forbid);
+    const own = request.recipes === undefined ? undefined : this.admitProjectRecipes(request.ownerId, repository, request.recipes, forbid);
+    const inherited = request.parentRecipes;
+    const recipes = inherited === undefined ? own
+      : (own ?? inherited).filter((recipe) => inherited.some((parent) => parent.name === recipe.name && parent.manifestDigest === recipe.manifestDigest));
     const workflowId = `wfl_${createHash('sha256').update(`${request.ownerId}\0${request.agentId}\0${request.agentGeneration}`).digest('hex').slice(0, 32)}`;
     const pinned = { globalRevisionId: decision.policy.globalRevisionId, projectRevisionId: decision.policy.projectRevisionId };
     // A remediation run starts on the leased branch and pull request; its base is recorded (and checked
@@ -620,6 +635,24 @@ export class CodingActionBroker implements ActionBroker {
     const row = this.database.prepare(`SELECT * FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
       .get(principalId, workspaceId, agentId, generation) as InteractiveRow | undefined;
     return row ? this.interactiveBindingOf(row) : undefined;
+  }
+
+  /**
+   * Whether an agent generation was admitted under a preset, and with which project recipes (`recipes`
+   * undefined for a run without a project recipe restriction). A recorded run this release cannot read is
+   * `unreadable`, never `none`, so a caller can refuse rather than treat the agent as ungoverned.
+   */
+  presetAdmission(principalId: string, workspaceId: string, agentId: string, generation: number): PresetAdmission {
+    const row = this.database.prepare(`SELECT 1 AS found FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
+      .get(principalId, workspaceId, agentId, generation);
+    if (!row) return { state: 'none' };
+    let binding: CodingBinding | undefined;
+    try {
+      binding = this.bindingForAgent(principalId, workspaceId, agentId, generation);
+    } catch {
+      binding = undefined;
+    }
+    return binding ? { state: 'admitted', recipes: binding.recipes } : { state: 'unreadable' };
   }
 
   /**
@@ -929,7 +962,12 @@ export class CodingActionBroker implements ActionBroker {
       return await inner(request);
     }
     if (!EDIT_OPERATIONS.has(request.operation) && !brokeredOnly) return await inner(request);
-    if (!(CODING_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
+    const mission = isMissionProxyOperation(request.operation);
+    // A mission operation belongs to an agent admitted under a capability preset, never to an automation workflow.
+    if (mission && binding.kind !== 'interactive') {
+      return agentRefusal('ACTION_DENIED', `${request.operation} is available only to an agent admitted under a capability preset`, undefined, { reasonCode: null, step: null, actionClass: null });
+    }
+    if (!mission && !(CODING_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
       return agentRefusal('ACTION_DENIED', `${request.operation} is not part of the coding tool set`, undefined, { reasonCode: null, step: null, actionClass: null });
     }
     const agent = { agentId: request.agentId, generation: request.agentGeneration, requestId: request.requestId };
@@ -965,7 +1003,10 @@ export class CodingActionBroker implements ActionBroker {
       toolInput = brokeredExecInput(toolInput, plan.form, plan.cwd, parsed.success ? parsed.data.command ?? [] : [], {
         keys: parsed.success ? parsed.data.envKeys ?? [] : [], values: plan.env
       });
-    } else if (BROKERED_READS.has(request.operation)) {
+    } else if (BROKERED_READS.has(request.operation) || mission) {
+      // A mission spawn is decided as the run admission is: a `read` under the live context of the
+      // calling run (pinned revisions, budget usage, preset), so a revoked policy or a spent budget
+      // refuses it. The child it starts is admitted under its own preset and decided action by action.
       step = request.operation as CodingActionStep;
       descriptor = { version: 1, actionClass: 'read', repository: binding.repository };
     } else {
