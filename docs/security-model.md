@@ -1901,6 +1901,23 @@ Project execution policy. It never grants anything by itself:
   the workspace environment in the metadata store and the repository from the
   checkout URL; prompts, repository files, tool inputs and webhook payloads
   cannot select the preset, project or revision.
+- **A ceiling in the gate.** The gate
+  ([`gate-evaluator.ts`](../apps/runner/src/agent-governance/gate-evaluator.ts),
+  step 2b) intersects the policy's bound preset with the preset a run was
+  admitted under and denies, before any rule is read, an action class the
+  preset does not admit (`PRESET_CLASS_EXCLUDED`), a `research` command whose
+  programs are not all data-only (`PRESET_COMMAND_EXCLUDED`), and any change
+  to a CI definition or a secret file such as `.env`, a private key or a
+  credential directory (`PRESET_PROTECTED_PATH`). The classes each preset
+  admits are `CAPABILITY_PRESET_CLASSES` in
+  [`agent-policy-api.ts`](../packages/contracts/src/agent-policy-api.ts). The
+  preset bounds every action under the policy, automations included; the
+  policy's own denies, scope, approvals and budgets still apply below it.
+- **Activation is an ordinary edit.** Activating a preset in the Dashboard
+  fills the draft from `presetGlobalPolicy` or `presetProjectPolicy`: an
+  explicit `allow` default for each admitted class on Global, or a project
+  restricted to the admitted classes. Scope, budget and approvals stay the
+  owner's, and the save shows the runner's weakening diff like any other.
 - **The same broker as coding automations.** An admitted agent is bound to its
   pinned revisions and workspace generation in `interactive_coding_runs`. Its
   edits, `exec_run`, Git reads and `github_read` go through the coding broker

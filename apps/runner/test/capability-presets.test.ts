@@ -1,13 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AGENT_ACTION_CLASSES,
+  AgentActionDescriptorSchema,
+  CAPABILITY_PRESET_CLASSES,
   CAPABILITY_PRESETS,
   DEFAULT_GLOBAL_EXECUTION_POLICY,
+  GlobalExecutionPolicySchema,
   narrowerPreset,
+  presetGlobalPolicy,
+  presetProjectPolicy,
   presetWithin,
+  ProjectExecutionPolicySchema,
+  type AgentActionClass,
+  type AgentActionDescriptorInput,
   type CapabilityPreset,
-  type GlobalExecutionPolicy
+  type GateContext,
+  type GlobalExecutionPolicy,
+  type ProjectExecutionPolicy
 } from '@cloud-harness/contracts';
+import { evaluateGate } from '../src/agent-governance/gate-evaluator.js';
 import { policyWeakenings, resolveEffectivePolicy } from '../src/agent-governance/policy-merge.js';
+import { isSecretPath, pathSegments } from '../src/agent-governance/sensitive-paths.js';
 
 const globalWith = (preset?: CapabilityPreset): GlobalExecutionPolicy => ({ ...DEFAULT_GLOBAL_EXECUTION_POLICY, ...(preset ? { preset } : {}) });
 
@@ -47,5 +60,134 @@ describe('preset merge', () => {
     expect(policyWeakenings(effective('ship-pr'), effective())).toEqual(['preset: no longer bounds agents by ship-pr']);
     expect(policyWeakenings(effective('ship-pr'), effective('research'))).toEqual([]);
     expect(policyWeakenings(effective('ship-pr'), effective('ship-pr'))).toEqual([]);
+  });
+});
+
+/** A policy that allows every class outright, so only the preset can refuse an action. */
+const OPEN: GlobalExecutionPolicy = GlobalExecutionPolicySchema.parse({
+  version: 1, hardDeny: [], mandatoryApproval: [], allowedActionClasses: [...AGENT_ACTION_CLASSES],
+  defaults: Object.fromEntries(AGENT_ACTION_CLASSES.map((actionClass) => [actionClass, { effect: 'allow', delegable: true }])),
+  scope: { repositories: ['acme/*'], branchPrefixes: ['agent/'], pathScopes: ['*'], commands: ['*'], packages: ['*'], registries: ['*'], networkHosts: ['*'] },
+  budget: DEFAULT_GLOBAL_EXECUTION_POLICY.budget,
+  approval: DEFAULT_GLOBAL_EXECUTION_POLICY.approval
+});
+const PROJECT = `prj_${'p'.repeat(32)}`;
+
+const EXTRA: Record<AgentActionClass, Partial<AgentActionDescriptorInput>> = {
+  read: {}, edit: { paths: ['src/a.ts'] }, test: { command: ['npm', 'test'] }, vcs_local: { command: ['git', 'commit', '-m', 'x'] },
+  publish_branch: { branch: 'agent/x' }, open_pr: { branch: 'agent/x' }, network: { host: 'example.com' },
+  package_install: { package: { ecosystem: 'npm', name: 'left-pad', registry: 'registry.npmjs.org' } }
+};
+
+function gate(options: { global?: CapabilityPreset; project?: ProjectExecutionPolicy; context?: GateContext }, actionClass: AgentActionClass, extra: Partial<AgentActionDescriptorInput> = {}) {
+  const document = GlobalExecutionPolicySchema.parse({ ...OPEN, ...(options.global ? { preset: options.global } : {}) });
+  return evaluateGate({
+    descriptor: AgentActionDescriptorSchema.parse({ version: 1, actionClass, repository: 'acme/widgets', ...EXTRA[actionClass], ...extra }),
+    snapshot: {
+      global: { revisionId: null, document, source: 'stored' },
+      project: options.project ? { projectId: PROJECT, state: 'active', revisionId: null, document: options.project, source: 'stored' } : null
+    },
+    ...(options.context ? { context: options.context } : {})
+  });
+}
+
+describe('preset ceiling in the gate', () => {
+  it('leaves the policy alone when no preset is bound and none was asked for', () => {
+    for (const actionClass of AGENT_ACTION_CLASSES) expect(gate({}, actionClass).decision).toBe('ALLOW');
+  });
+
+  it('admits exactly the classes of the bound preset and denies the rest, whatever the rules allow', () => {
+    for (const preset of CAPABILITY_PRESETS) {
+      for (const actionClass of AGENT_ACTION_CLASSES) {
+        const decision = gate({ global: preset }, actionClass, actionClass === 'test' ? { command: ['grep', '-r', 'TODO', 'src'] } : {});
+        if (CAPABILITY_PRESET_CLASSES[preset].includes(actionClass)) expect(decision.decision, `${preset} ${actionClass}`).toBe('ALLOW');
+        else expect(decision).toMatchObject({ decision: 'DENY', reasonCode: 'PRESET_CLASS_EXCLUDED', reasons: [expect.objectContaining({ source: 'global' })] });
+      }
+    }
+  });
+
+  it('lets the caller narrow the bound preset and never widen it', () => {
+    // Narrower: a research run under a ship-pr policy cannot edit.
+    expect(gate({ global: 'ship-pr', context: { preset: 'research' } }, 'edit')).toMatchObject({ decision: 'DENY', reasonCode: 'PRESET_CLASS_EXCLUDED', reasons: [expect.objectContaining({ source: 'runtime' })] });
+    // Wider: a full-autonomy run under a research policy is still bounded by research.
+    expect(gate({ global: 'research', context: { preset: 'full-autonomy' } }, 'edit')).toMatchObject({ decision: 'DENY', reasonCode: 'PRESET_CLASS_EXCLUDED', reasons: [expect.objectContaining({ source: 'global' })] });
+    expect(gate({ global: 'research', context: { preset: 'full-autonomy' } }, 'publish_branch').decision).toBe('DENY');
+    // A run admitted under a preset stays bounded by it even where the policy binds none.
+    expect(gate({ context: { preset: 'safe-coding' } }, 'open_pr').reasonCode).toBe('PRESET_CLASS_EXCLUDED');
+  });
+
+  it('applies a project preset that narrows the global one', () => {
+    const narrowed = gate({ global: 'ship-pr', project: ProjectExecutionPolicySchema.parse({ version: 1, preset: 'research' }) }, 'edit');
+    expect(narrowed).toMatchObject({ decision: 'DENY', reasonCode: 'PRESET_CLASS_EXCLUDED', reasons: [expect.objectContaining({ source: 'project' })] });
+    // A project preset above the global one is ignored, so it cannot unlock publishing.
+    expect(gate({ global: 'safe-coding', project: ProjectExecutionPolicySchema.parse({ version: 1, preset: 'full-autonomy' }) }, 'publish_branch').reasonCode).toBe('PRESET_CLASS_EXCLUDED');
+  });
+
+  it('runs only read-only commands under research', () => {
+    expect(gate({ global: 'research' }, 'test', { command: ['rg', 'needle', 'src'] }).decision).toBe('ALLOW');
+    expect(gate({ global: 'research' }, 'test', { command: ['cat', 'README.md'] }).decision).toBe('ALLOW');
+    for (const command of [['npm', 'test'], ['node', 'script.mjs'], ['env', 'npm', 'test'], ['sh', '-c', 'cat x | node y'], ['rg', '--pre', 'node', 'x']]) {
+      expect(gate({ global: 'research' }, 'test', { command }).reasonCode, command.join(' ')).toBe('PRESET_COMMAND_EXCLUDED');
+    }
+    expect(gate({ global: 'safe-coding' }, 'test', { command: ['npm', 'test'] }).decision).toBe('ALLOW');
+  });
+
+  it('never lets a preset change CI definitions or secret files', () => {
+    for (const path of ['.github/workflows/ci.yml', './.gitlab-ci.yml', '.env', 'config/.env.production', 'deploy/server.pem', 'home/.ssh/config', 'id_ed25519']) {
+      expect(gate({ global: 'full-autonomy' }, 'edit', { paths: [path] }).reasonCode, path).toBe('PRESET_PROTECTED_PATH');
+    }
+    expect(gate({ global: 'full-autonomy' }, 'edit', { paths: ['.env.example'] }).decision).toBe('ALLOW');
+    // Reading them is a read, which the preset does not restrict further.
+    expect(gate({ global: 'safe-coding' }, 'read', { paths: ['.github/workflows/ci.yml'] }).decision).toBe('ALLOW');
+    // Without a preset the policy alone decides, exactly as before.
+    expect(gate({}, 'edit', { paths: ['.github/workflows/ci.yml'] }).decision).toBe('ALLOW');
+  });
+
+  it('keeps every hard limit of the policy below the preset', () => {
+    const denied = GlobalExecutionPolicySchema.parse({ ...OPEN, preset: 'full-autonomy', hardDeny: ['edit'], allowedActionClasses: AGENT_ACTION_CLASSES.filter((value) => value !== 'edit') });
+    const decision = evaluateGate({
+      descriptor: AgentActionDescriptorSchema.parse({ version: 1, actionClass: 'edit', repository: 'acme/widgets', paths: ['src/a.ts'] }),
+      snapshot: { global: { revisionId: null, document: denied, source: 'stored' }, project: null }
+    });
+    expect(decision.reasonCode).toBe('GLOBAL_HARD_DENY');
+  });
+});
+
+describe('isSecretPath', () => {
+  it('names credential files and leaves templates and code alone', () => {
+    const secret = (path: string) => isSecretPath(pathSegments(path));
+    for (const path of ['.env', '.env.local', 'app/prod.env', '.netrc', '.git-credentials', 'certs/tls.key', 'a/.aws/credentials', '.config/gcloud/x.json', 'keys/id_rsa']) expect(secret(path), path).toBe(true);
+    for (const path of ['.env.example', '.env.sample', 'src/environment.ts', 'docs/keys.md', 'src/key.ts']) expect(secret(path), path).toBe(false);
+  });
+});
+
+describe('preset templates', () => {
+  it('activates a preset on the global policy with explicit allow rules and keeps everything else', () => {
+    const base = GlobalExecutionPolicySchema.parse({ ...DEFAULT_GLOBAL_EXECUTION_POLICY, hardDeny: ['edit', 'network'], mandatoryApproval: ['vcs_local'] });
+    const template = GlobalExecutionPolicySchema.parse(presetGlobalPolicy(base, 'safe-coding'));
+    expect(template.preset).toBe('safe-coding');
+    expect(template.allowedActionClasses).toEqual(['read', 'edit', 'test', 'vcs_local']);
+    expect(template.hardDeny).toEqual(['network']);
+    expect(template.mandatoryApproval).toEqual(['vcs_local']);
+    for (const actionClass of CAPABILITY_PRESET_CLASSES['safe-coding']) expect(template.defaults[actionClass]?.effect).toBe('allow');
+    expect(template.scope).toEqual(base.scope);
+    expect(template.budget).toEqual(base.budget);
+  });
+
+  it('reports the activation as a weakening the owner must confirm', () => {
+    const before = resolveEffectivePolicy(DEFAULT_GLOBAL_EXECUTION_POLICY, null);
+    const after = resolveEffectivePolicy(presetGlobalPolicy(DEFAULT_GLOBAL_EXECUTION_POLICY, 'ship-pr'), null);
+    const weakenings = policyWeakenings(before, after);
+    expect(weakenings).toContain('preset: binds ship-pr, which interactive agents may now spawn under');
+    expect(weakenings.length).toBeGreaterThan(1);
+  });
+
+  it('activates a project preset by narrowing only, within the global classes', () => {
+    const global = presetGlobalPolicy(DEFAULT_GLOBAL_EXECUTION_POLICY, 'safe-coding');
+    const project = ProjectExecutionPolicySchema.parse(presetProjectPolicy({ version: 1, hardDeny: ['network'] }, 'research', global));
+    expect(project).toEqual({ version: 1, hardDeny: ['network'], allowedActionClasses: ['read', 'test'], preset: 'research' });
+    const effective = resolveEffectivePolicy(global, project);
+    expect(effective.ignoredProjectFields).toEqual([]);
+    expect(policyWeakenings(resolveEffectivePolicy(global, null), effective)).toEqual([]);
   });
 });

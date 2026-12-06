@@ -56,3 +56,26 @@ export function touchesSensitivePaths(paths: readonly string[] | undefined): boo
     return isDependencyManifest(parts) || isCiConfiguration(parts);
   });
 }
+
+/** Directory segments that hold credentials, lower-case. */
+const SECRET_DIRECTORIES: ReadonlySet<string> = new Set(['.ssh', '.aws', '.gnupg', '.docker', '.kube', '.azure', '.config/gcloud']);
+/** File names that hold credentials, lower-case. */
+const SECRET_FILES: ReadonlySet<string> = new Set([
+  '.netrc', '.pgpass', '.git-credentials', 'credentials', 'credentials.json', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', '.htpasswd'
+]);
+const SECRET_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.asc'];
+/** Committed templates of an environment file carry no values. */
+const ENV_TEMPLATE_SUFFIXES = ['.example', '.sample', '.template', '.dist'];
+
+/**
+ * A file that conventionally holds a credential: an environment file (`.env`, `.env.production`, not
+ * `.env.example`), a private key or certificate store, or a file under a credential directory. A
+ * capability preset never lets an agent change one.
+ */
+export function isSecretPath(parts: readonly string[]): boolean {
+  const name = parts.at(-1) ?? '';
+  if (parts.some((part, index) => SECRET_DIRECTORIES.has(part) || SECRET_DIRECTORIES.has(`${part}/${parts[index + 1] ?? ''}`))) return true;
+  if (SECRET_FILES.has(name) || SECRET_EXTENSIONS.some((extension) => name.endsWith(extension))) return true;
+  if (name === '.env' || name.startsWith('.env.')) return !ENV_TEMPLATE_SUFFIXES.some((suffix) => name.endsWith(suffix));
+  return name.endsWith('.env');
+}

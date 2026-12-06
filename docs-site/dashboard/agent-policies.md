@@ -58,6 +58,35 @@ Some actions are denied whatever the policy says: access to credentials or the
 Docker socket, network escalation, privilege escalation, and paths outside the
 workspace.
 
+## Capability presets
+
+A capability preset is a named bundle of what agents may do. From narrowest to
+widest:
+
+| Preset | Admits |
+| --- | --- |
+| **Research** | Read the repository and run read-only commands (`grep`, `rg`, `cat` and similar). |
+| **Safe coding** | Edit, build and test the checkout, and inspect it with local git. |
+| **Ship pull requests** | Safe coding, plus the runner-owned verify, commit, `agent/` branch push and pull request. |
+| **Full autonomy** | Ship pull requests, plus a fail-closed auto-merge that also needs the project's auto-merge opt-in. |
+
+Choose a **Bound preset** at the top of the form, then **Apply preset rules**
+to fill the class table from it. On the global page this writes an explicit
+**Allow** default for each class the preset admits and lifts those classes
+from the hard denies; scope, budgets, approvals and the advisor stay as you set
+them. On a project page it restricts the project to the classes the preset and
+the global policy both admit. Nothing is saved until you press **Save
+policy**, and binding, raising or removing a preset is a weakening you confirm
+there.
+
+A bound preset is a ceiling, not a grant. Whatever the rules say, the runner
+denies a class the preset does not admit, a non-read-only command under
+**Research**, and any change to a CI definition (such as `.github/`) or a
+secret file (such as `.env` or a private key). A project preset can only be
+at or below the global one. It is also the widest preset an interactive
+`agent_spawn` may ask for; a caller can ask for a narrower one, never a wider
+one. The **Effective policy** view shows the preset that applies.
+
 ## Execution-risk advisor
 
 The **Execution-risk advisor** section lets TypeSafe Jev clear routine

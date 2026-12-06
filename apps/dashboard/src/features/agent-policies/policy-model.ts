@@ -19,6 +19,28 @@ export const POLICY_ACTION_LABELS: Record<PolicyActionClass, string> = {
 };
 export const actionLabel = (value: string) => POLICY_ACTION_LABELS[value as PolicyActionClass] ?? value;
 
+/**
+ * Capability presets, narrowest first, and the classes each admits. The runner's gate enforces them
+ * (`CAPABILITY_PRESET_CLASSES` in the contracts package); this copy only fills the editor form when
+ * the owner activates a preset, and the runner checks and diffs the result like any other draft.
+ */
+export const POLICY_PRESETS = ['research', 'safe-coding', 'ship-pr', 'full-autonomy'] as const;
+export type PolicyPreset = (typeof POLICY_PRESETS)[number];
+export const POLICY_PRESET_LABELS: Record<PolicyPreset, string> = {
+  research: 'Research', 'safe-coding': 'Safe coding', 'ship-pr': 'Ship pull requests', 'full-autonomy': 'Full autonomy'
+};
+export const POLICY_PRESET_DESCRIPTIONS: Record<PolicyPreset, string> = {
+  research: 'Read the repository and run read-only commands such as grep or cat.',
+  'safe-coding': 'Edit, build and test the checkout and inspect it with local git. CI definitions and secret files stay protected.',
+  'ship-pr': 'Safe coding, plus the runner-owned verify, commit, agent/ branch push and pull request.',
+  'full-autonomy': 'Ship pull requests, plus a fail-closed auto-merge that also needs the project auto-merge opt-in.'
+};
+const SHIP_CLASSES: readonly PolicyActionClass[] = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'];
+export const POLICY_PRESET_CLASSES: Record<PolicyPreset, readonly PolicyActionClass[]> = {
+  research: ['read', 'test'], 'safe-coding': ['read', 'edit', 'test', 'vcs_local'], 'ship-pr': SHIP_CLASSES, 'full-autonomy': SHIP_CLASSES
+};
+const isPreset = (value: unknown): value is PolicyPreset => POLICY_PRESETS.includes(value as PolicyPreset);
+
 export const POLICY_EFFECTS = ['allow', 'advisor_or_approval', 'require_approval'] as const;
 export type PolicyEffect = (typeof POLICY_EFFECTS)[number];
 export const POLICY_EFFECT_LABELS: Record<PolicyEffect, string> = { allow: 'Allow', advisor_or_approval: 'Advisor or approval', require_approval: 'Require approval' };
@@ -84,6 +106,8 @@ export type PolicyForm = {
   minConfidence: string;
   /** Global: 'require_approval' or 'deny'. Project: 'deny' or '' (inherit). */
   advisorFallback: string;
+  /** The bound capability preset, or '' for none. */
+  preset: PolicyPreset | '';
 };
 
 const byClass = <T>(value: (actionClass: PolicyActionClass) => T) => Object.fromEntries(POLICY_ACTION_CLASSES.map((actionClass) => [actionClass, value(actionClass)])) as Record<PolicyActionClass, T>;
@@ -115,7 +139,8 @@ export function formFromDocument(scope: PolicyScopeName, document: PolicyDocumen
     advisorEnabled: global ? (advisor.enabled === true ? 'on' : '') : (advisor.enabled === false ? 'off' : ''),
     riskThreshold: textOf(advisor.riskThreshold ?? (global ? POLICY_ADVISOR_DEFAULTS.riskThreshold : '')),
     minConfidence: textOf(advisor.minConfidence ?? (global ? POLICY_ADVISOR_DEFAULTS.minConfidence : '')),
-    advisorFallback: global ? textOf(advisor.fallback ?? POLICY_ADVISOR_DEFAULTS.fallback) : (advisor.fallback === 'deny' ? 'deny' : '')
+    advisorFallback: global ? textOf(advisor.fallback ?? POLICY_ADVISOR_DEFAULTS.fallback) : (advisor.fallback === 'deny' ? 'deny' : ''),
+    preset: isPreset(doc.preset) ? doc.preset : ''
   };
 }
 
@@ -171,7 +196,8 @@ function globalDocument(form: PolicyForm): PolicyDocument {
     scope: byScope((key) => linesToList(form.scope[key])),
     budget: byBudget((key) => numberField(form.budget[key])),
     approval: { ttlSeconds: numberField(form.ttlSeconds), approverRoles: ['owner'] },
-    ...(untouched ? {} : { advisor })
+    ...(untouched ? {} : { advisor }),
+    ...(form.preset ? { preset: form.preset } : {})
   };
 }
 
@@ -205,7 +231,30 @@ function projectDocument(form: PolicyForm): PolicyDocument {
   if (minConfidence !== undefined) advisor.minConfidence = minConfidence;
   if (form.advisorFallback === 'deny') advisor.fallback = 'deny';
   if (Object.keys(advisor).length) document.advisor = advisor;
+  if (form.preset) document.preset = form.preset;
   return document;
+}
+
+/**
+ * The form with `preset` activated, mirroring `presetGlobalPolicy` and `presetProjectPolicy` in the
+ * contracts package. Global: binds the preset and writes an explicit Allow default for each class it
+ * admits, adding the class to the allowed classes and lifting it from the hard denies. Project: binds
+ * the preset and restricts the project to the classes both the preset and the global policy admit.
+ * Nothing is saved here: the owner reviews the draft, and "Save" shows the runner's weakening diff.
+ */
+export function applyPreset(scope: PolicyScopeName, form: PolicyForm, preset: PolicyPreset, globalDocument: PolicyDocument | null): PolicyForm {
+  const admitted = POLICY_PRESET_CLASSES[preset];
+  if (scope === 'project') {
+    const base = form.restrictClasses ? form.allowedActionClasses : classes(rec(globalDocument).allowedActionClasses);
+    return { ...form, preset, restrictClasses: true, allowedActionClasses: ordered(base.filter((actionClass) => admitted.includes(actionClass))) };
+  }
+  return {
+    ...form,
+    preset,
+    hardDeny: form.hardDeny.filter((actionClass) => !admitted.includes(actionClass)),
+    allowedActionClasses: ordered([...form.allowedActionClasses, ...admitted]),
+    effects: { ...form.effects, ...Object.fromEntries(admitted.map((actionClass) => [actionClass, 'allow'])) }
+  };
 }
 
 /** The policy document the form describes. A project document carries only what the owner narrowed. */
@@ -250,6 +299,8 @@ export type EffectivePolicy = {
   hardDeny: string[]; mandatoryApproval: string[]; allowedActionClasses: string[]; effects: EffectiveRule[];
   scope: Record<string, unknown>; budget: Record<string, unknown>; approval: Record<string, unknown>; advisor: Record<string, unknown>;
   ignoredProjectFields: string[];
+  /** The preset the merge bound, or null when none is. */
+  preset: PolicyPreset | null;
 };
 export type PolicyView = {
   head: PolicyHead | null;
@@ -288,7 +339,8 @@ export function readEffective(value: unknown): EffectivePolicy | null {
       delegable: entry.delegable === true, mandatoryApproval: entry.mandatoryApproval === true
     })),
     scope: rec(effective.scope), budget: rec(effective.budget), approval: rec(effective.approval), advisor: rec(effective.advisor),
-    ignoredProjectFields: strings(effective.ignoredProjectFields)
+    ignoredProjectFields: strings(effective.ignoredProjectFields),
+    preset: isPreset(effective.preset) ? effective.preset : null
   };
 }
 
@@ -380,6 +432,11 @@ export function advisorSummary(advisor: Record<string, unknown> | undefined): st
   const value = { ...POLICY_ADVISOR_DEFAULTS, ...(advisor ?? {}) };
   if (!value.enabled) return 'Off';
   return `On: escalates at risk ${String(value.riskThreshold)} or above, needs confidence ${String(value.minConfidence)}, otherwise ${POLICY_ADVISOR_FALLBACK_LABELS[String(value.fallback)] ?? String(value.fallback)}`;
+}
+
+/** The bound preset as one line. */
+export function presetSummary(preset: PolicyPreset | null): string {
+  return preset ? `${POLICY_PRESET_LABELS[preset]}: ${POLICY_PRESET_DESCRIPTIONS[preset]}` : 'None: interactive agents cannot ask for a preset';
 }
 
 /** What the advisor contributed to one gate decision, in words. The decision id is shown separately. */

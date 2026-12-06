@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyPreset, POLICY_PRESET_CLASSES, presetSummary, readEffective,
   actionFromSimulation, advisorSummary, confirmation, decisionAdvisorSummary, documentFromForm, EMPTY_SIMULATION, expectedVersion,
   formFromDocument, linesToList, readHistory, readOverview, readPolicyView, readValidation, savedDocument, unconfirmable
 } from './policy-model';
@@ -123,5 +124,50 @@ describe('runner answers', () => {
     expect(decisionAdvisorSummary(null)).toBe('Not required');
     expect(decisionAdvisorSummary({ consulted: true, effect: 'escalate', risk: 0.9 })).toBe('Jev consulted: escalated to a human (risk 0.9)');
     expect(decisionAdvisorSummary({ consulted: false, fallbackReason: 'unconfigured', fallback: 'require_approval' })).toBe('Jev not consulted (no TypeSafe key), falls back to Require approval');
+  });
+});
+
+describe('capability presets', () => {
+  it('round-trips a bound preset on both scopes and leaves it out when none is bound', () => {
+    expect(documentFromForm('global', formFromDocument('global', { ...GLOBAL, preset: 'ship-pr' }))).toEqual({ ...GLOBAL, preset: 'ship-pr' });
+    expect(documentFromForm('project', formFromDocument('project', { version: 1, preset: 'research' }))).toEqual({ version: 1, preset: 'research' });
+    expect(documentFromForm('global', formFromDocument('global', GLOBAL))).not.toHaveProperty('preset');
+    // A value the runner does not know is dropped rather than sent on.
+    expect(formFromDocument('global', { ...GLOBAL, preset: 'root' }).preset).toBe('');
+  });
+
+  it('pins the classes each preset admits, matching the runner contract', () => {
+    expect(POLICY_PRESET_CLASSES).toEqual({
+      research: ['read', 'test'],
+      'safe-coding': ['read', 'edit', 'test', 'vcs_local'],
+      'ship-pr': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'],
+      'full-autonomy': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr']
+    });
+  });
+
+  it('activates a global preset with explicit allow rules and keeps the rest of the policy', () => {
+    const form = applyPreset('global', formFromDocument('global', GLOBAL), 'safe-coding', null);
+    const document = documentFromForm('global', form);
+    expect(document.preset).toBe('safe-coding');
+    expect(document.allowedActionClasses).toEqual(['read', 'edit', 'test', 'vcs_local', 'open_pr']);
+    expect(document.hardDeny).toEqual(['network']);
+    expect(document.mandatoryApproval).toEqual(['open_pr']);
+    expect(document.defaults).toMatchObject({ read: { effect: 'allow' }, edit: { effect: 'allow', delegable: true }, test: { effect: 'allow' }, vcs_local: { effect: 'allow' } });
+    expect(document.scope).toEqual(GLOBAL.scope);
+    expect(document.budget).toEqual(GLOBAL.budget);
+  });
+
+  it('activates a project preset by narrowing to the classes the global policy also allows', () => {
+    const form = applyPreset('project', formFromDocument('project', { version: 1 }), 'ship-pr', GLOBAL);
+    expect(documentFromForm('project', form)).toEqual({ version: 1, allowedActionClasses: ['read', 'edit', 'test', 'open_pr'], preset: 'ship-pr' });
+    const kept = applyPreset('project', formFromDocument('project', { version: 1, allowedActionClasses: ['read', 'edit'] }), 'research', GLOBAL);
+    expect(documentFromForm('project', kept).allowedActionClasses).toEqual(['read']);
+  });
+
+  it('reads the effective preset and names it', () => {
+    expect(readEffective({ preset: 'research' })?.preset).toBe('research');
+    expect(readEffective({ preset: 'anything' })?.preset).toBeNull();
+    expect(presetSummary('research')).toMatch(/^Research: /u);
+    expect(presetSummary(null)).toMatch(/^None/u);
   });
 });

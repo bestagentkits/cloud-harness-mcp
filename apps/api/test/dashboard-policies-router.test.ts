@@ -3,6 +3,7 @@ import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_GLOBAL_EXECUTION_POLICY,
+  presetGlobalPolicy,
   DEFAULT_POLICY_ADVISOR,
   type AgentPoliciesRunnerRequest,
   type AgentPoliciesRunnerResponse,
@@ -196,6 +197,15 @@ describe('dashboard agent policy BFF', () => {
     expect(scoped.status).toBe(200);
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({ principal, input: { scope: 'project', projectId } });
+  });
+
+  it('carries a preset activation to the runner as an ordinary save, confirmation included', async () => {
+    const headers = await mutationHeaders();
+    const activated = presetGlobalPolicy(DEFAULT_GLOBAL_EXECUTION_POLICY, 'ship-pr');
+    const response = await send('/api/v1/agent-policies/global', { method: 'PUT', headers, body: JSON.stringify({ document: activated, expectedVersion: 1, confirmWeakening: true, weakeningDigest: 'a'.repeat(64) }) });
+    expect(response.status).toBe(200);
+    expect(requests.at(-1)).toMatchObject({ operation: 'policy_put', input: { scope: 'global', document: { preset: 'ship-pr', allowedActionClasses: activated.allowedActionClasses }, confirmWeakening: true } });
+    // The runner validates the document itself, so the BFF forwards it untouched.
   });
 
   it('rejects malformed identifiers and queries before reaching the runner', async () => {

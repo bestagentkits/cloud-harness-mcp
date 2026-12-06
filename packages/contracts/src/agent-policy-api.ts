@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CapabilityPresetSchema } from './capability-presets.js';
+import { CapabilityPresetSchema, type CapabilityPreset } from './capability-presets.js';
 import { RunnerPrincipalSelectorSchema } from './runner-api.js';
 
 /**
@@ -249,6 +249,54 @@ export const DEFAULT_GLOBAL_EXECUTION_POLICY: GlobalExecutionPolicy = Object.fre
 }) as GlobalExecutionPolicy;
 
 /**
+ * The action classes each capability preset admits. The gate denies any other class for a run bound
+ * by the preset, whatever the policy rules say; `research` admits `test` only for read-only commands,
+ * and every preset keeps CI definitions and secret files out of reach of a change.
+ */
+export const CAPABILITY_PRESET_CLASSES: Readonly<Record<CapabilityPreset, readonly AgentActionClass[]>> = Object.freeze({
+  research: Object.freeze(['read', 'test'] as const),
+  'safe-coding': Object.freeze(['read', 'edit', 'test', 'vcs_local'] as const),
+  'ship-pr': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'] as const),
+  'full-autonomy': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'] as const)
+});
+
+/**
+ * The Global policy that activates `preset`: it binds the preset and writes an explicit `allow` default
+ * for each class the preset admits, adding the class to the allowed classes and lifting it from the
+ * hard denies. Everything else (scope, budget, approvals, the advisor, other classes) is kept, so the
+ * owner still decides which repositories, paths and commands the preset reaches. The result is an
+ * ordinary document: saving it goes through the usual check, weakening diff and confirmation.
+ */
+export function presetGlobalPolicy(policy: GlobalExecutionPolicy, preset: CapabilityPreset): GlobalExecutionPolicy {
+  const admitted = CAPABILITY_PRESET_CLASSES[preset];
+  const ordered = (values: Iterable<AgentActionClass>) => {
+    const set = new Set(values);
+    return AGENT_ACTION_CLASSES.filter((actionClass) => set.has(actionClass));
+  };
+  const defaults = { ...policy.defaults };
+  for (const actionClass of admitted) defaults[actionClass] = { effect: 'allow', delegable: policy.defaults[actionClass]?.delegable ?? false };
+  return {
+    ...policy,
+    hardDeny: policy.hardDeny.filter((actionClass) => !admitted.includes(actionClass)),
+    allowedActionClasses: ordered([...policy.allowedActionClasses, ...admitted]),
+    defaults,
+    preset
+  };
+}
+
+/**
+ * The Project policy that activates `preset`: it binds the preset and restricts the project to the
+ * classes both the preset and the Global policy admit. It only narrows, so it never needs a weakening
+ * confirmation of its own.
+ */
+export function presetProjectPolicy(policy: ProjectExecutionPolicy | null, preset: CapabilityPreset, global: GlobalExecutionPolicy): ProjectExecutionPolicy {
+  const base = policy ?? { version: 1 as const };
+  const admitted = CAPABILITY_PRESET_CLASSES[preset];
+  const allowed = (base.allowedActionClasses ?? global.allowedActionClasses).filter((actionClass) => admitted.includes(actionClass));
+  return { ...base, allowedActionClasses: allowed, preset };
+}
+
+/**
  * One proposed action, built by a trusted broker (or by the owner in a simulation). Strict: a field
  * that names a principal, project, policy or decision is rejected rather than ignored. `reason` is
  * free text for humans; the evaluator never reads it.
@@ -309,7 +357,8 @@ export const GATE_REASON_CODES = [
   'MANDATORY_APPROVAL', 'PROJECT_MANDATORY_APPROVAL',
   'RULE_ALLOW', 'RULE_REQUIRE_APPROVAL', 'ADVISOR_REQUIRED', 'ADVISOR_UNAVAILABLE', 'ADVISOR_ESCALATED', 'ADVISOR_NO_CHANGE',
   'GLOBAL_POLICY_DEFAULT', 'PROJECT_POLICY_ABSENT', 'PROJECT_WIDENING_IGNORED',
-  'ADVISOR_FALLBACK_DENY'
+  'ADVISOR_FALLBACK_DENY',
+  'PRESET_CLASS_EXCLUDED', 'PRESET_COMMAND_EXCLUDED', 'PRESET_PROTECTED_PATH'
 ] as const;
 export const GateReasonCodeSchema = z.enum(GATE_REASON_CODES);
 
