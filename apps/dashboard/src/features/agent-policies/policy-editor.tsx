@@ -1,4 +1,5 @@
 import { type ReactNode, useId } from 'react';
+import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Field } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -6,7 +7,8 @@ import { Label } from '@/components/ui/label';
 import { NativeSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import {
-  actionLabel, POLICY_ACTION_CLASSES, POLICY_ADVISOR_FALLBACK_LABELS, POLICY_BUDGET_FIELDS, POLICY_EFFECT_LABELS, POLICY_EFFECTS,
+  actionLabel, applyPreset, POLICY_ACTION_CLASSES, POLICY_PRESET_CLASSES, POLICY_PRESET_DESCRIPTIONS, POLICY_PRESET_LABELS, POLICY_PRESETS,
+  type PolicyDocument, type PolicyPreset, type PolicyMergeMethod, POLICY_MERGE_METHOD_LABELS, POLICY_MERGE_METHODS, POLICY_ADVISOR_FALLBACK_LABELS, POLICY_BUDGET_FIELDS, POLICY_EFFECT_LABELS, POLICY_EFFECTS,
   POLICY_SCOPE_FIELDS, type PolicyActionClass, type PolicyForm, type PolicyScopeName
 } from './policy-model';
 import { PolicyTable, Row } from './policy-views';
@@ -172,10 +174,68 @@ function AdvisorFields({ scope, form, onChange, typesafe }: EditorProps & { type
   );
 }
 
+/**
+ * Binds a capability preset and fills the class matrix from it. The preset is a ceiling the runner's
+ * gate applies on top of the rules; filling the rules only edits the draft, which the owner then
+ * checks and saves through the usual weakening confirmation.
+ */
+function PresetFields({ scope, form, onChange, globalDocument }: EditorProps & { globalDocument: PolicyDocument | null }) {
+  const project = scope === 'project';
+  const selected = form.preset;
+  return (
+    <fieldset className="grid gap-3" data-testid="policy-preset">
+      <legend className="mb-1 text-sm font-semibold">Capability preset</legend>
+      <p className="text-xs text-muted-foreground">
+        {project
+          ? 'A project preset can only be at or below the global preset. Applying it restricts this project to the classes the preset admits.'
+          : 'The widest preset an interactive agent_spawn may ask for, and a ceiling on every agent action under this policy. Applying it writes an explicit Allow default for each class the preset admits; scope, budget and approvals stay yours.'}
+      </p>
+      <div className="flex flex-wrap items-end gap-3">
+        <Field label="Bound preset">
+          <NativeSelect className="min-w-56" value={selected} onChange={(event) => onChange({ ...form, preset: event.target.value as PolicyPreset | '' })}>
+            <option value="">{project ? 'Inherit the global preset' : 'None'}</option>
+            {POLICY_PRESETS.map((preset) => <option key={preset} value={preset}>{POLICY_PRESET_LABELS[preset]}</option>)}
+          </NativeSelect>
+        </Field>
+        <Button type="button" variant="outline" disabled={!selected} onClick={() => { if (selected) onChange(applyPreset(scope, form, selected, globalDocument)); }}>
+          Apply preset rules
+        </Button>
+      </div>
+      {selected ? (
+        <p className="text-xs text-muted-foreground" data-testid="policy-preset-description">
+          {POLICY_PRESET_DESCRIPTIONS[selected]} Admits: {POLICY_PRESET_CLASSES[selected].map(actionLabel).join(', ')}.
+        </p>
+      ) : null}
+      {project ? (
+        <div className="grid gap-1" data-testid="policy-auto-merge">
+          <Field label="Auto-merge">
+            <NativeSelect className="min-w-56" value={form.autoMerge} onChange={(event) => onChange({ ...form, autoMerge: event.target.value as PolicyMergeMethod | '' })}>
+              <option value="">Off</option>
+              {POLICY_MERGE_METHODS.map((method) => <option key={method} value={method}>{POLICY_MERGE_METHOD_LABELS[method]}</option>)}
+            </NativeSelect>
+          </Field>
+          <p className="text-xs text-muted-foreground">
+            Lets a full-autonomy run merge its own pull request. The runner still refuses unless the base branch is protected with required checks, every required check is green on the exact head commit and no review requests changes; anything it cannot confirm leaves the pull request open.
+          </p>
+          {form.autoMerge ? (
+            <div className="grid gap-1" data-testid="policy-auto-merge-review">
+              <CheckField label="Require an approving review" checked={form.autoMergeRequireReview} onChange={(on) => onChange({ ...form, autoMergeRequireReview: on })} />
+              <p className="text-xs text-muted-foreground">
+                The run waits until someone other than the harness approves its head commit, and stops after about an hour without one. Turning this off lets the agent merge code no human has read: the required checks run code the agent wrote, so it can change a test or build script to make them pass. Saving it off needs your confirmation. The review protects nothing if the project's workspaces have a GH_TOKEN or GITHUB_TOKEN runtime secret, because the agent can approve as you.
+              </p>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </fieldset>
+  );
+}
+
 /** The form view of the draft document. */
-export function PolicyFormEditor(props: EditorProps & { typesafe: ReactNode }) {
+export function PolicyFormEditor(props: EditorProps & { typesafe: ReactNode; globalDocument: PolicyDocument | null }) {
   return (
     <div className="grid gap-6">
+      <PresetFields {...props} />
       <ClassMatrix {...props} />
       <ScopeFields {...props} />
       <BudgetFields {...props} />

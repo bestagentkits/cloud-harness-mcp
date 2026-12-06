@@ -5,6 +5,7 @@ import {
   AgentProxyOperationSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   HarnessError,
+  presetWithin,
   composeAgentBootstrapPrompt,
   resolveEffectivePricing,
   TOOL_SCHEMA_BY_NAME,
@@ -21,6 +22,9 @@ import {
   type AgentRuntimeKind,
   type AgentStatus,
   type AgentTerminalReasonCode,
+  type CapabilityPreset,
+  type CodingShipAction,
+  type AgentGovernedRun,
   type GuidanceProfile,
   type ModelProviderKind,
   type RepositoryGuidanceSnapshot,
@@ -248,8 +252,23 @@ export type AgentManagerDependencies = {
   now?: (() => number) | undefined;
   /** Durable trace recording; absent when agent traces are disabled. Its failures never fail an agent. */
   traceRecorder?: AgentTraceHooks | undefined;
-  /** Resolves the automation workflow that owns a workspace, so its runs' traces carry the workflow id. */
-  workflowFor?: ((ownerId: string, workspaceId: string) => string | null) | undefined;
+  /**
+   * Resolves the workflow an agent belongs to (the interactive run it was admitted under, or the
+   * automation workflow that owns its workspace), so its traces carry the workflow id.
+   */
+  workflowFor?: ((ownerId: string, workspaceId: string, agentId?: string) => string | null) | undefined;
+  /**
+   * Admits a spawn that names a capability preset against the owner's policy, inside the reservation
+   * transaction, and binds the agent to the pinned policy snapshot; throws to refuse. Absent means every
+   * preset spawn is refused.
+   */
+  admitPresetSpawn?: ((request: {
+    ownerId: string; workspaceId: string; workspaceGeneration: number; agentId: string; agentGeneration: number; preset: CapabilityPreset;
+    /** The runner-owned publish steps to run once the agent finishes; only with a preset that ships. */
+    ship?: CodingShipAction;
+  }) => void) | undefined;
+  /** The policy-governed run a preset agent generation was admitted under, for its status. */
+  governedRunFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => AgentGovernedRun | undefined) | undefined;
   /**
    * Whether this workspace's agents may be granted the brokered-only proxy operations (commands and Git
    * reads). Absent means never: only a coding workflow's broker can execute them.
@@ -606,7 +625,18 @@ export class AgentManager {
     if (tools.some((operation) => !profile.maxProxyOperations.includes(operation))) {
       throw new HarnessError('INVALID_INPUT', 'requested proxy operation exceeds the selected profile');
     }
-    if (tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
+    // A preset spawn is admitted against the owner's policy in the reservation transaction below, and its
+    // brokered tools are then decided action by action; without a preset nothing changes.
+    const preset = input.preset as CapabilityPreset | undefined;
+    const admitPreset = this.dependencies.admitPresetSpawn;
+    if (preset !== undefined && !admitPreset) {
+      throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
+    }
+    const ship = input.ship as CodingShipAction | undefined;
+    if (ship !== undefined && (preset === undefined || !presetWithin('ship-pr', preset))) {
+      throw new HarnessError('FORBIDDEN', 'ship needs preset ship-pr or full-autonomy', 403, false);
+    }
+    if (preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
       throw new HarnessError('FORBIDDEN', 'exec_run, git_status and git_diff are available only to a coding workflow agent', 403, false);
     }
     const budget: AgentBudget = {
@@ -677,6 +707,9 @@ export class AgentManager {
       // still enforces the cap itself; a policy only bounds how many caps may be outstanding.
       lookupSpendLineageRoot: (leaseId: string) => this.spendLedger.find(leaseId)?.lineageRootId ?? null,
       admit: ({ lineageRootId }) => {
+        if (preset !== undefined && admitPreset) {
+          admitPreset({ ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset, ...(ship ? { ship } : {}) });
+        }
         crossings = this.spendLedger.admit({
           leaseId: gatewayLeaseId,
           principalId: ownerId,
@@ -708,7 +741,7 @@ export class AgentManager {
         : null,
       profileId: profile.spendProfileKey.replace(/^(?:profile|static):/u, ''),
       profileRevisionId: profile.revisionId,
-      workflowId: this.dependencies.workflowFor?.(ownerId, workspace.id) ?? null,
+      workflowId: this.dependencies.workflowFor?.(ownerId, workspace.id, reservation.record.id) ?? null,
       at: now
     }));
     this.traced(reservation.record, (traces) => traces.budget(traceKey(reservation.record), {
@@ -2220,8 +2253,15 @@ export class AgentManager {
       outcomeUnknown: record.outcomeUnknown,
       ...this.sessionStatus(record),
       // Only a non-default engine is named, so the status of a coding-runtime agent is unchanged.
-      ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime })
+      ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime }),
+      ...this.governedRun(record)
     };
+  }
+
+  /** Only an agent spawned with a capability preset carries its governed run. */
+  private governedRun(record: AgentRecord): { governedRun?: AgentGovernedRun } {
+    const run = this.dependencies.governedRunFor?.(record.ownerId, record.workspaceId, record.id, record.generation);
+    return run ? { governedRun: run } : {};
   }
 
   /** Session fields appear only for an agent spawned with session persistence. */

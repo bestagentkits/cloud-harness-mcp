@@ -5,6 +5,11 @@ import { BoundedJsonSchema, type AgentProxyOperation, type OutputRecord, type To
 import type { Redactor } from './redaction.js';
 const PATH = Type.String({ minLength: 1, maxLength: 1_024, description: 'Workspace-relative path' });
 const SHA256 = Type.Optional(Type.String({ minLength: 64, maxLength: 64 }));
+/** Read-only GitHub actions an agent may ask for; the runner re-validates each one against its own list. */
+export const GITHUB_READ_ACTIONS = [
+  'pr_list', 'pr_view', 'pr_review_threads', 'pr_reviews', 'issue_list', 'issue_view', 'commit_list', 'compare', 'release_list', 'tag_list',
+  'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view', 'pr_diff', 'file_read'
+] as const;
 const PROXY_PARAMETERS: Record<AgentProxyOperation, TSchema> = {
   files_list: Type.Object({
     path: Type.Optional(PATH),
@@ -84,7 +89,58 @@ const PROXY_PARAMETERS: Record<AgentProxyOperation, TSchema> = {
     path: Type.Optional(PATH),
     cursor: Type.Optional(Type.String({ maxLength: 256 })),
     limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500_000 }))
+  }, { additionalProperties: false }),
+  // At most 50 files, so every path fits one policy decision.
+  files_write_batch: Type.Object({
+    files: Type.Array(Type.Object({
+      path: PATH,
+      content: Type.String({ maxLength: 1_048_576 }),
+      expectedSha256: SHA256
+    }, { additionalProperties: false }), { minItems: 1, maxItems: 50 }),
+    createParents: Type.Optional(Type.Boolean())
+  }, { additionalProperties: false }),
+  git_log: Type.Object({
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
+    cursor: Type.Optional(Type.String({ maxLength: 256 }))
+  }, { additionalProperties: false }),
+  github_read: Type.Object({
+    action: Type.Union(GITHUB_READ_ACTIONS.map((action) => Type.Literal(action))),
+    prNumber: Type.Optional(Type.Integer({ minimum: 1 })),
+    issueNumber: Type.Optional(Type.Integer({ minimum: 1 })),
+    sha: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+    ref: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+    base: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+    head: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+    path: Type.Optional(PATH),
+    state: Type.Optional(Type.Union([Type.Literal('open'), Type.Literal('closed'), Type.Literal('all')])),
+    checkName: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+    runId: Type.Optional(Type.Integer({ minimum: 1 })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+    cursor: Type.Optional(Type.String({ maxLength: 256 }))
   }, { additionalProperties: false })
+};
+
+/**
+ * What each tool does and where its bounds are, so the model picks the right one. Brokered tools
+ * say so: the runner decides every call against the owner's policy and may refuse it.
+ */
+export const PROXY_DESCRIPTIONS: Record<AgentProxyOperation, string> = {
+  files_list: 'List entries under a workspace-relative directory (default: the repository root). Paged: pass the returned cursor for the next page, up to 500 entries per page.',
+  files_read: 'Read a UTF-8 text file by workspace-relative path. Use offset and limit (bytes, up to 256 KiB) to page through a large file.',
+  files_write: 'Create or replace a whole file with the given content (up to 1 MiB). Pass expectedSha256 of the current content to refuse the write if the file changed since you read it.',
+  files_apply_patch: 'Replace one exact occurrence of oldText with newText in a file. Prefer this to files_write for small edits; it fails if oldText is missing or ambiguous.',
+  files_delete: 'Delete a file, or a directory with recursive=true. Pass expectedSha256 to refuse deleting a file whose content changed.',
+  files_move: 'Move or rename a file or directory inside the workspace. Fails if the destination exists unless overwrite=true.',
+  files_mkdir: 'Create a directory, with missing parents when recursive=true.',
+  grep_search: 'Search file contents with a regular expression, optionally limited to a path and glob. Returns up to maxResults (500) matching lines with their paths.',
+  symbols_search: 'Find symbol definitions (functions, classes, types) whose name matches the query, optionally limited to a path or language.',
+  symbols_references: 'Find references to a symbol name across the workspace, optionally limited to a path and glob.',
+  exec_run: 'Brokered: run one build, test or lint command given as plain space-separated tokens (no pipes, redirects, quotes or variables). The owner\'s policy decides each command; no network is available.',
+  git_status: 'Brokered: show the working tree status (changed, staged and untracked files) of the repository.',
+  git_diff: 'Brokered: show the unified diff of the working tree, or of the index with staged=true, optionally for one path. Paged with cursor and limit.',
+  files_write_batch: 'Brokered: write up to 50 files in one all-or-nothing call, creating missing parent directories. Each file may carry expectedSha256; one mismatch refuses the whole batch.',
+  git_log: 'Brokered: list recent commits (sha, author, date, subject) of the checked-out branch, newest first, up to 500 per page.',
+  github_read: 'Brokered: read the repository on GitHub without changing it: pull requests and their diffs, reviews and review threads, issues, commits, comparisons, files at a revision, refs, tags, releases, commit statuses, check runs and Actions workflow runs. Pick one action and pass only the fields it needs.'
 };
 
 
@@ -210,7 +266,7 @@ export class ProxyToolBroker {
     return operations.map((operation) => defineTool({
       name: operation,
       label: operation,
-      description: `Execute the bounded ${operation} operation in the validated workspace.`,
+      description: PROXY_DESCRIPTIONS[operation],
       parameters: PROXY_PARAMETERS[operation],
       execute: (toolCallId, params, signal, onUpdate, ctx) =>
         this.#execute(operation, toolCallId, params, signal, onUpdate, ctx as ToolSessionContext)

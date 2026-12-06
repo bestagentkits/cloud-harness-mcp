@@ -27,7 +27,10 @@ export const AgentProxyOperationSchema = z.enum([
   'symbols_references',
   'exec_run',
   'git_status',
-  'git_diff'
+  'git_diff',
+  'files_write_batch',
+  'git_log',
+  'github_read'
 ]);
 
 function isBoundedJson(value: unknown): boolean {

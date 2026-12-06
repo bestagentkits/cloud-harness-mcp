@@ -69,6 +69,92 @@ Some actions are denied whatever the policy says: access to credentials or the
 Docker socket, network escalation, privilege escalation, and paths outside the
 workspace.
 
+## Capability presets
+
+A capability preset is a named bundle of what agents may do. From narrowest to
+widest:
+
+| Preset | Admits |
+| --- | --- |
+| **Research** | Read the repository and run read-only commands (`grep`, `rg`, `cat` and similar). |
+| **Safe coding** | Edit, build and test the checkout, and inspect it with local git. |
+| **Ship pull requests** | Safe coding, plus the runner-owned verify, commit, `agent/` branch push and pull request. |
+| **Full autonomy** | Ship pull requests, plus a fail-closed auto-merge that also needs the project's auto-merge opt-in. |
+
+Choose a **Bound preset** at the top of the form, then **Apply preset rules**
+to fill the class table from it. On the global page this writes an explicit
+**Allow** default for each class the preset admits and lifts those classes
+from the hard denies; scope, budgets, approvals and the advisor stay as you set
+them. On a project page it restricts the project to the classes the preset and
+the global policy both admit. Nothing is saved until you press **Save
+policy**, and binding, raising or removing a preset is a weakening you confirm
+there.
+
+A bound preset is a ceiling, not a grant. Whatever the rules say, the runner
+denies:
+
+- a class the preset does not admit;
+- a non-read-only command under **Research**, including a data-only program
+  told to write a file, such as `sort -o`;
+- a change to a dependency manifest of any ecosystem (such as
+  `requirements.txt`, `go.mod` or `Cargo.toml`), which counts as **Install
+  packages**;
+- any change to a CI definition (such as `.github/`) or a secret file (such as
+  `.env`, a private key, `kubeconfig` or Terraform state).
+
+The protected-path rule applies under every preset, **Full autonomy**
+included, even where your path scope would allow the file. That is deliberate:
+an agent running under a preset cannot change the checks that judge its work,
+or touch credentials. Make such changes yourself, or in a run without a
+preset. A project preset can only be
+at or below the global one. It is also the widest preset an interactive
+`agent_spawn` may ask for; a caller can ask for a narrower one, never a wider
+one. The **Effective policy** view shows the preset that applies.
+
+Under **Ship pull requests** a caller can also pass `ship` to `agent_spawn`
+with a verify command and a base branch. When the agent finishes, the runner
+runs the verify command, commits the change, pushes a new `agent/preset-…`
+branch and opens a pull request, each step decided by this policy and listed in
+the run's receipts. Keep the verify command in the policy's command scope,
+otherwise the spawn is refused. A step this policy holds for approval stops the
+run instead of waiting, and a **Ship pull requests** run never merges.
+
+Under **Full autonomy** the run can also merge its own pull request, but only
+in a project whose policy turns on **Auto-merge** (choose a merge method on the
+project's policy; the global policy has no such setting). Turning it on is a
+weakening you confirm like any other. Even then the runner merges only when
+all of these hold:
+
+- the base branch is protected and requires at least one status check;
+- every required check passed on the exact commit it pushed;
+- no review requests changes;
+- the pull request has no conflict.
+
+A required check that your branch protection binds to a GitHub App counts only
+when that App reports it. Do not make the harness's GitHub App a bypass actor
+of the branch protection or rulesets.
+
+**Require an approving review** is on by default. The run then also waits for
+someone other than the harness to approve the exact commit it pushed. Without
+an approval it stops after about an hour with `MERGE_REVIEW_REQUIRED`.
+
+Turning it off lets the agent merge code no human has read. The required checks
+run code the agent wrote, so it can change a test or a build script to make
+them pass. Turning it off is a weakening you confirm.
+
+The review only protects you while the agent cannot approve as you. If the
+project's workspaces have a `GH_TOKEN` or `GITHUB_TOKEN` runtime secret, the
+agent can use it to approve its own pull request, so do not combine that secret
+with **Auto-merge**. Without a GitHub App the pull request is opened with your
+own token and GitHub does not let you approve it, so the run stops with
+`MERGE_REVIEW_REQUIRED` unless another collaborator approves.
+
+If anything is missing or cannot be read, the run stops with a `MERGE_` code
+and the pull request stays open for you. When the base branch uses a merge
+queue, the run ends with `MERGE_QUEUED` and the queue decides the merge. The
+**Effective policy** view shows whether auto-merge is on and whether it needs
+a review.
+
 ## Execution-risk advisor
 
 The **Execution-risk advisor** section lets TypeSafe Jev clear routine

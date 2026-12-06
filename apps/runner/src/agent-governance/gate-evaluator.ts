@@ -7,6 +7,7 @@ import {
   type AgentActionClass,
   type AgentActionDescriptor,
   type AgentPlatformEffect,
+  type CapabilityPreset,
   type EffectivePolicy,
   type GateContext,
   type GateDecision,
@@ -15,10 +16,13 @@ import {
   type GateReasonCode,
   type GlobalExecutionPolicy,
   type PolicyScope,
-  type ProjectExecutionPolicy
+  type ProjectExecutionPolicy,
+  CAPABILITY_PRESET_CLASSES,
+  narrowerPreset
 } from '@cloud-harness/contracts';
 import { AGENT_GOVERNANCE_PORTS_VERSION, type GateEvaluator as GateEvaluatorPort } from './ports.js';
-import { analyzeCommand, DATA_ONLY_PROGRAMS, leadingAssignmentNames, DOCKER_PROGRAMS, isValidBranchName, PRIVILEGE_PROGRAMS, programName, type GitPush } from './command-analysis.js';
+import { analyzeCommand, DATA_ONLY_PROGRAMS, dataOnlyWritesFiles, DOCKER_PROGRAMS, isValidBranchName, leadingAssignmentNames, PRIVILEGE_PROGRAMS, programName, type GitPush } from './command-analysis.js';
+import { isCiConfiguration, isDependencyManifest, isSecretPath, pathSegments } from './sensitive-paths.js';
 import { actionFingerprint, commandAdmitted, listAdmits, normalizeWorkspacePath, resolveEffectivePolicy, scopeList } from './policy-merge.js';
 
 /**
@@ -31,6 +35,9 @@ import { actionFingerprint, commandAdmitted, listAdmits, normalizeWorkspacePath,
  *     container runtime or privilege tool in program position after unwrapping launchers, and an
  *     environment key that changes how programs start or names a credential) -> DENY
  *  2. Runtime facts: orphaned/unknown project, revoked grant, stale generation, stale policy, budget -> DENY
+ *     2b. Capability preset ceiling: the narrower of the policy's bound preset and the preset the run was
+ *     admitted under. A class the preset does not admit, a `research` command that is not read-only,
+ *     or a change to a CI definition or secret file -> DENY
  *  3. Global hard-deny -> DENY
  *  4. Repository, branch, path, command, environment key, package and host scope (deny on a miss) -> DENY
  *  5. Class not in the global allowed classes -> DENY
@@ -113,15 +120,15 @@ const PLATFORM_EFFECT_CODES: Record<AgentPlatformEffect, GateReasonCode> = {
   outside_workspace: 'PLATFORM_OUTSIDE_WORKSPACE',
   privilege_escalation: 'PLATFORM_PRIVILEGE_ESCALATION'
 };
-const BRANCH_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr']);
-const BRANCH_CHECKED_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'vcs_local']);
+const BRANCH_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'merge']);
+const BRANCH_CHECKED_CLASSES = new Set<AgentActionClass>(['publish_branch', 'open_pr', 'vcs_local', 'merge']);
 
 function escapesWorkspace(path: string): boolean {
   return path.startsWith('/') || /^[A-Za-z]:/u.test(path) || path.includes('\\') || path.split('/').includes('..');
 }
 
 /** `verdict` is a definite platform DENY; `unanalyzable` (the reason) forces a mandatory approval. */
-type Inspection = { verdict?: Verdict | undefined; unanalyzable?: string | undefined; pushes: GitPush[] };
+type Inspection = { verdict?: Verdict | undefined; unanalyzable?: string | undefined; pushes: GitPush[]; segments?: string[][] | undefined };
 
 const unanalyzable = (detail: string): Verdict => ({ decision: 'REQUIRE_APPROVAL', code: 'PLATFORM_COMMAND_UNANALYZABLE', source: 'platform', detail });
 
@@ -167,7 +174,7 @@ function inspectUnchecked(descriptor: AgentActionDescriptor): Inspection {
   const analysis = analyzeCommand(argv);
   const definite = definitePlatformAccess(analysis.segments);
   if (definite) return { verdict: definite, pushes: analysis.pushes };
-  return analysis.ok ? { pushes: analysis.pushes } : { unanalyzable: `the command cannot be analysed: ${analysis.reason}`, pushes: analysis.pushes };
+  return analysis.ok ? { pushes: analysis.pushes, segments: analysis.segments } : { unanalyzable: `the command cannot be analysed: ${analysis.reason}`, pushes: analysis.pushes };
 }
 
 /**
@@ -187,6 +194,49 @@ function definitePlatformAccess(segments: readonly string[][]): Verdict | undefi
     return { decision: 'DENY', code: 'PLATFORM_PRIVILEGE_ESCALATION', source: 'platform', detail: 'privilege changes are never permitted' };
   }
   return undefined;
+}
+
+/**
+ * Step 2b. The preset bounding this action: the policy's bound preset, narrowed by the preset the run was
+ * admitted under. Neither can widen the other, and with neither there is no ceiling. The source names
+ * who set the binding ceiling, so a decision explains whether the owner or the caller narrowed it.
+ */
+function presetViolation(input: GateInput, effective: EffectivePolicy, actionClass: AgentActionClass, inspection: Inspection): Verdict | undefined {
+  const preset = narrowerPreset(effective.preset, input.context?.preset);
+  if (!preset) return undefined;
+  const source: GateReason['source'] = preset !== effective.preset ? 'runtime' : input.snapshot.global.document.preset === preset ? 'global' : 'project';
+  const rule = `preset.${preset}`;
+  if (!CAPABILITY_PRESET_CLASSES[preset].includes(actionClass)) {
+    return { decision: 'DENY', code: 'PRESET_CLASS_EXCLUDED', source, detail: `the ${preset} preset does not admit ${actionClass}`, rule };
+  }
+  const { descriptor } = input;
+  // The broker classifies only npm-family manifests as package_install. Under a preset, a change to any
+  // ecosystem's dependency manifest, lockfile or registry configuration counts as one, which no preset admits.
+  if (actionClass !== 'read' && (descriptor.paths ?? []).some((path) => isDependencyManifest(pathSegments(normalizeWorkspacePath(path))))) {
+    return { decision: 'DENY', code: 'PRESET_CLASS_EXCLUDED', source, detail: `the ${preset} preset does not admit package_install (a dependency manifest)`, rule };
+  }
+  if (actionClass !== 'read' && (descriptor.paths ?? []).some((path) => {
+    const parts = pathSegments(normalizeWorkspacePath(path));
+    return isCiConfiguration(parts) || isSecretPath(parts);
+  })) {
+    return { decision: 'DENY', code: 'PRESET_PROTECTED_PATH', source, detail: `the ${preset} preset never changes CI definitions or secret files`, rule };
+  }
+  if (descriptor.command && !readOnlyCommandAllowed(preset, inspection)) {
+    return { decision: 'DENY', code: 'PRESET_COMMAND_EXCLUDED', source, detail: `the ${preset} preset runs only read-only commands`, rule };
+  }
+  return undefined;
+}
+
+/**
+ * `research` runs only data-only programs that write no file (no `sort -o`, no `uniq IN OUT`), and
+ * only when the analysis read the whole command. A command descriptor names no paths, so a write
+ * here would also escape the protected-path check.
+ */
+function readOnlyCommandAllowed(preset: CapabilityPreset, inspection: Inspection): boolean {
+  if (preset !== 'research') return true;
+  const segments = inspection.segments;
+  return segments !== undefined && segments.length > 0 && inspection.pushes.length === 0
+    && segments.every((segment) => DATA_ONLY_PROGRAMS.has(programName(segment[0] ?? '')) && !dataOnlyWritesFiles(segment));
 }
 
 /** Step 2. Facts that only exist at execution time. */
@@ -398,6 +448,8 @@ function evaluateAs(input: GateInput, actionClass: AgentActionClass, inspection:
   if (inspection.verdict) return finish({ ...inspection.verdict, rule: 'platform' });
   const runtime = runtimeViolation(input, effective);
   if (runtime) return finish({ ...runtime, rule: 'runtime' });
+  const preset = presetViolation(input, effective, actionClass, inspection);
+  if (preset) return finish(preset);
   if (global.hardDeny.includes(actionClass)) {
     return finish({ decision: 'DENY', code: 'GLOBAL_HARD_DENY', source: 'global', detail: `the global policy hard-denies ${actionClass}`, rule: `global.hardDeny.${actionClass}` });
   }
@@ -411,6 +463,11 @@ function evaluateAs(input: GateInput, actionClass: AgentActionClass, inspection:
   }
   if (!effective.allowedActionClasses.includes(actionClass)) {
     return finish({ decision: 'DENY', code: 'PROJECT_CLASS_REMOVED', source: 'project', detail: `the project policy does not allow ${actionClass}`, rule: 'project.allowedActionClasses' });
+  }
+  // Merging needs the project's own explicit opt-in on top of every rule: no global default, preset or
+  // approval can stand in for it.
+  if (actionClass === 'merge' && !effective.autoMerge) {
+    return finish({ decision: 'DENY', code: 'AUTO_MERGE_NOT_ENABLED', source: project ? 'project' : 'global', detail: 'merge needs the project auto-merge opt-in', rule: 'project.autoMerge' });
   }
   if (global.mandatoryApproval.includes(actionClass)) {
     return finish({ decision: 'REQUIRE_APPROVAL', code: 'MANDATORY_APPROVAL', source: 'global', detail: `the global policy always requires approval for ${actionClass}`, rule: `global.mandatoryApproval.${actionClass}` });

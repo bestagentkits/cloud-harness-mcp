@@ -8,6 +8,8 @@ import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema } from './github-repository-schemas.js';
+import { CapabilityPresetSchema } from './capability-presets.js';
+import { CodingShipActionSchema } from './coding-actions.js';
 import {
   ModelConnectionVerifyToolInputSchema,
   ModelProfileCreateToolInputSchema,
@@ -1533,7 +1535,13 @@ const schemas = {
       .describe('Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     dependencyBootstrap: AgentDependencyBootstrapSchema.optional()
-      .describe('Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there.')
+      .describe('Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    preset: CapabilityPresetSchema.optional()
+      .describe('Capability preset to run under, bound to the owner policy. It must be at or below the preset the Global or Project policy binds; it unlocks the policy-gated brokered tools, and every action is decided by the policy gate and recorded. Omitted runs an ordinary agent without brokered tools.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    ship: CodingShipActionSchema.optional()
+      .describe('Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded.')
   }).strict(),
   agent_status: agentLookup,
   agent_result: agentLookup,
