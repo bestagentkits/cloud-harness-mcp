@@ -5,7 +5,7 @@ import { loadRunnerConfigWithReadiness } from '../config.js';
 import { runDocker } from '../docker-engine.js';
 import { NetworkProfileManager } from '../network-profile-manager.js';
 import { CONNECT_CLIENTS, CONNECT_LANES, ConnectError, planClientConnection, type ConnectClient, type ConnectLane } from './connect-config.js';
-import { formatDoctorReport, redactSecrets, runDoctor } from './doctor.js';
+import { formatDoctorReport, redactSecrets, runDoctor, type DoctorDependencies } from './doctor.js';
 
 const USAGE = `Usage:
   cloud-harness doctor [--json]
@@ -19,6 +19,13 @@ connect  Prints the MCP client configuration for this instance (/mcp?profile=cor
 `;
 
 type Output = { out: (text: string) => void; err: (text: string) => void };
+/** Host probes `doctor` runs; tests replace them so a run does not need a Docker daemon. */
+type HostChecks = Pick<DoctorDependencies, 'dockerServerVersion' | 'attestDependencyEgress'>;
+
+const defaultHostChecks: HostChecks = {
+  dockerServerVersion,
+  attestDependencyEgress: async (config) => await new NetworkProfileManager(config).checkAttestation()
+};
 
 const isConnectClient = (value: string | undefined): value is ConnectClient => CONNECT_CLIENTS.some((client) => client === value);
 const isConnectLane = (value: string | undefined): value is ConnectLane => CONNECT_LANES.some((lane) => lane === value);
@@ -30,7 +37,7 @@ async function dockerServerVersion(): Promise<string> {
 }
 
 /** Runs one CLI invocation and returns its exit code. */
-export async function main(argv: readonly string[], output: Output, environment: NodeJS.ProcessEnv = process.env): Promise<number> {
+export async function main(argv: readonly string[], output: Output, environment: NodeJS.ProcessEnv = process.env, hostChecks: HostChecks = defaultHostChecks): Promise<number> {
   let parsed;
   try {
     parsed = parseArgs({
@@ -62,8 +69,7 @@ export async function main(argv: readonly string[], output: Output, environment:
     const report = await runDoctor({
       environment,
       loadRunnerConfig: loadRunnerConfigWithReadiness,
-      dockerServerVersion,
-      attestDependencyEgress: async (config) => await new NetworkProfileManager(config).checkAttestation()
+      ...hostChecks
     });
     output.out(parsed.values.json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctorReport(report));
     return report.ok ? 0 : 1;

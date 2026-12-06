@@ -32,11 +32,13 @@ mean coordinating a dozen variables. Set it once in the env file that the
 - `minimal` (the default when unset) applies nothing. A deployment that never
   sets the variable reads exactly the flags it did before.
 - `standard` defaults traces, notifications, packages, agent session
-  persistence and Agent Events v2 on.
+  persistence and Agent Events v2 on. Turning packages on does not approve
+  installs: `PACKAGES_APPROVAL_MODE` keeps its own `required` default, so every
+  toolbox install still waits for an owner decision before it is applied.
 - `autonomous` adds policies, automations, coding automations, approvals,
-  autonomy, missions and every implemented Decision Plane purpose. A purpose
-  still runs only for an owner who stored a TypeSafe key, and
-  `TYPESAFE_EGRESS=off` still stops every call.
+  autonomy, missions and every implemented Decision Plane purpose. Setting the
+  purposes makes no call by itself: a purpose runs only for an owner who
+  stored a TypeSafe key, and `TYPESAFE_EGRESS=off` stops every call.
 
 The executable list is `deploymentProfileDefaults()` in
 [`packages/contracts/src/deployment-profile.ts`](../packages/contracts/src/deployment-profile.ts).
@@ -58,7 +60,7 @@ Precedence is deliberate:
   explicit flag without its prerequisites still fails startup.
 - An unknown value fails startup on both services.
 
-The runner logs which flags the profile defaulted (names only) at startup.
+The runner logs which flags the profile defaulted (names only) to stderr at startup.
 `cloudharness doctor` (or `cloud-harness doctor` inside the runner) prints the
 effective profile, the flags it defaulted and the flags set explicitly.
 

@@ -1,5 +1,8 @@
 import { RunnerConfigSchema, type RunnerConfig } from '@cloud-harness/contracts';
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { main } from '../src/cli/cloud-harness.js';
 import { ConnectError, planClientConnection } from '../src/cli/connect-config.js';
 import { formatDoctorReport, redactSecrets, runDoctor, type DoctorDependencies } from '../src/cli/doctor.js';
@@ -103,7 +106,8 @@ describe('cloud-harness doctor', () => {
     expect(report.checks.map((check) => check.id)).toEqual(['profile', 'config', 'docker', 'egress', 'github', 'oauth', 'models']);
     const text = formatDoctorReport(report);
     expect(text).toContain('effective profile: minimal');
-    expect(text).toContain('MCP_BEARER_TOKEN: present');
+    expect(text).toContain('MCP_BEARER_TOKEN: not checked (only the API container receives it');
+    expect(text).not.toContain('MCP_BEARER_TOKEN: absent');
     expect(text).toContain('GITHUB_APP_PRIVATE_KEY: present');
     expect(text).not.toContain(OWNER_TOKEN);
     expect(text).not.toContain(PRIVATE_KEY);
@@ -158,8 +162,58 @@ describe('cloud-harness doctor', () => {
     expect(foreign.checks.find((check) => check.id === 'oauth')?.status).toBe('warn');
   });
 
+  it('redacts secrets read from *_FILE paths', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'doctor-redaction-'));
+    try {
+      const keyFile = join(directory, 'github-app.pem');
+      writeFileSync(keyFile, `${PRIVATE_KEY}\n`);
+      const environment = { GITHUB_APP_PRIVATE_KEY_FILE: keyFile, MISSING_TOKEN_FILE: join(directory, 'absent') };
+      expect(redactSecrets(`key ${PRIVATE_KEY} leaked`, environment)).toBe('key [redacted] leaked');
+      const report = await runDoctor(doctorDependencies({
+        environment,
+        loadRunnerConfig: () => { throw new Error(`cannot parse ${PRIVATE_KEY}`); }
+      }));
+      const text = formatDoctorReport(report);
+      expect(text).toContain('cannot parse [redacted]');
+      expect(text).not.toContain(PRIVATE_KEY);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('redacts only secret-named values of a useful length', () => {
     expect(redactSecrets('token abcdefgh and host mcp.example.com', { SOME_TOKEN: 'abcdefgh', API_PUBLIC_HOSTS: 'mcp.example.com', SHORT_SECRET: 'ab' }))
       .toBe('token [redacted] and host mcp.example.com');
+  });
+});
+
+describe('cloud-harness doctor --json', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('prints parseable JSON on stdout when a deployment profile defaults flags', async () => {
+    vi.stubEnv('RUNNER_TOKEN', 'r'.repeat(32));
+    vi.stubEnv('CLOUD_HARNESS_PROFILE', 'standard');
+    // Node writes console.info and console.log to stdout and console.warn/error to stderr, so
+    // route them the same way to see exactly what a shell pipeline would receive.
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const toStdout = (...parts: unknown[]) => { stdout.push(`${parts.join(' ')}\n`); };
+    const toStderr = (...parts: unknown[]) => { stderr.push(`${parts.join(' ')}\n`); };
+    vi.spyOn(console, 'info').mockImplementation(toStdout);
+    vi.spyOn(console, 'log').mockImplementation(toStdout);
+    vi.spyOn(console, 'warn').mockImplementation(toStderr);
+    vi.spyOn(console, 'error').mockImplementation(toStderr);
+
+    await main(['doctor', '--json'], { out: (text) => stdout.push(text), err: (text) => stderr.push(text) }, process.env, {
+      dockerServerVersion: async () => '27.3.1',
+      attestDependencyEgress: async () => ({ ok: true })
+    });
+
+    const report = JSON.parse(stdout.join('')) as { checks: Array<{ id: string; detail: string[] }> };
+    expect(report.checks.find((check) => check.id === 'profile')?.detail).toContain('effective profile: standard');
+    expect(stderr.join('')).toContain('[runner-config] CLOUD_HARNESS_PROFILE=standard defaulted');
   });
 });

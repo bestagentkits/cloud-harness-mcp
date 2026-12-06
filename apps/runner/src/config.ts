@@ -311,7 +311,8 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     console.warn(`[runner-config] GITHUB_APP_ID is set in ${config.authMode} mode without GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET: the Dashboard cannot bind a GitHub App installation until both are set and the GitHub App Callback URL is <origin>/dashboard/integrations/github`);
   }
   if (profile.applied.length > 0) {
-    console.info(`[runner-config] CLOUD_HARNESS_PROFILE=${profile.profile} defaulted: ${profile.applied.join(', ')}`);
+    // stderr keeps machine-readable stdout (such as `cloud-harness doctor --json`) parseable.
+    console.warn(`[runner-config] CLOUD_HARNESS_PROFILE=${profile.profile} defaulted: ${profile.applied.join(', ')}`);
   }
   return { config, profileDefaults: profile.applied, ...(secretReadinessError ? { secretReadinessError } : {}) };
 }
