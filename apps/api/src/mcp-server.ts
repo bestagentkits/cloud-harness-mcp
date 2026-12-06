@@ -160,7 +160,7 @@ export function createCloudHarnessServer(
 
   const profile = backend.toolProfile ?? 'full';
   const server = new McpServer(
-    { name: 'cloud-harness-mcp', version: '2.7.0-beta.25' },
+    { name: 'cloud-harness-mcp', version: '2.7.0-beta.26' },
     { instructions: profile === 'core' ? instructions + CORE_PROFILE_INSTRUCTIONS : instructions }
   );
 

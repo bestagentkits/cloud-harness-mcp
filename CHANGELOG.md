@@ -1,3 +1,17 @@
+# [2.7.0-beta.26](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.25...v2.7.0-beta.26) (2026-12-06)
+
+
+### Bug Fixes
+
+* **dashboard:** give the assistant widget's muted text AA contrast ([#806](https://github.com/bestagentkits/cloud-harness-mcp/issues/806)) ([e3abbc8](https://github.com/bestagentkits/cloud-harness-mcp/commit/e3abbc83a96d54e72ab96f2ac2657d1299433967)), closes [hi#contrast](https://github.com/hi/issues/contrast) [#805](https://github.com/bestagentkits/cloud-harness-mcp/issues/805)
+
+
+### Features
+
+* **agents:** let a mission orchestrator spawn children through brokered operations ([#803](https://github.com/bestagentkits/cloud-harness-mcp/issues/803)) ([d8c3da2](https://github.com/bestagentkits/cloud-harness-mcp/commit/d8c3da2bb536714d23e008f953832cb06d6ad002))
+* **dashboard:** approval cards in the docked assistant pane ([#804](https://github.com/bestagentkits/cloud-harness-mcp/issues/804)) ([d9e25c2](https://github.com/bestagentkits/cloud-harness-mcp/commit/d9e25c29363f95369852df8c76acb71e55638665)), closes [#790](https://github.com/bestagentkits/cloud-harness-mcp/issues/790)
+* **knowledge:** note and runbook kinds, repository scope, and a memories-to-knowledge copy ([#802](https://github.com/bestagentkits/cloud-harness-mcp/issues/802)) ([fae9fcc](https://github.com/bestagentkits/cloud-harness-mcp/commit/fae9fcc768df3823b17f808f30d5fef2e70804e9)), closes [#793](https://github.com/bestagentkits/cloud-harness-mcp/issues/793)
+
 # [2.7.0-beta.25](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.24...v2.7.0-beta.25) (2026-12-06)
 
 
