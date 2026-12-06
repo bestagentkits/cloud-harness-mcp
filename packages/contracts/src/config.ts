@@ -7,6 +7,7 @@ import { ImplementedDecisionPurposeSchema } from './decision-plane.js';
 import { DEFAULT_RECOVERABLE_GRACE_SECONDS, WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { MODEL_SPEND_LIMIT_MAX_MICROS } from './model-spend-schemas.js';
 import { AgentThinkingLevelSchema } from './model-profile-schemas.js';
+import { DeploymentProfileSchema } from './deployment-profile.js';
 const token = z.string().min(32).max(512).refine((value) => !value.startsWith('change-me'), 'placeholder secret is forbidden');
 
 const httpsUrl = z.url().refine((value) => {
@@ -285,6 +286,8 @@ export const ApiConfigSchema = z.object({
   /** `oidc` mode: the scope every accepted token must carry in its space-delimited `scope` claim. */
   /** Defaults to `cloudharness:operator` after validation; setting it outside oidc mode is refused. */
   oidcRequiredScope: scopeToken.optional(),
+  /** The resolved `CLOUD_HARNESS_PROFILE`, recorded for diagnostics; the loader has already applied its defaults. */
+  deploymentProfile: DeploymentProfileSchema.optional(),
   apiKeyAuthEnabled: enabled,
   /** Mounts the public webhook ingress for automations. Off by default; the runner flag must match. */
   automationsEnabled: enabled,
@@ -597,6 +600,8 @@ export const RunnerConfigSchema = z.object({
     maxGrantSeconds: z.coerce.number().int().min(3_600).max(315_360_000).optional()
   }).strict().optional(),
   agents: RunnerAgentsConfigSchema.optional(),
+  /** The resolved `CLOUD_HARNESS_PROFILE`, recorded for diagnostics; the loader has already applied its defaults. */
+  deploymentProfile: DeploymentProfileSchema.optional(),
   /** Admits webhook-triggered automation workflows. Off by default. */
   automationsEnabled: enabled,
   /** Instance-wide ceiling on automation workflows holding a workspace at once. */
