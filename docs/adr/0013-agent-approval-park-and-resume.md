@@ -84,7 +84,9 @@ interactive agents could not.
    call. Approval listeners (the park's continuation, the decided event) run
    only after the outermost transaction commits, so a rolled-back remember
    wakes nothing. Independently, an `APPROVED` agent approval lifts and is
-   consumed only while `expires_at` is in the future.
+   consumed only while `expires_at` is in the future; the sweeper moves one
+   left unused past that deadline to `EXPIRED`, so the retried call files a
+   new approval instead of meeting a dangling approved one.
 
 ## Consequences
 

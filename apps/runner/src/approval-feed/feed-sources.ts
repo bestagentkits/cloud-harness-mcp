@@ -231,17 +231,29 @@ const REDACTED = '[REDACTED]';
 /** A flag whose next argv token is a credential (`--token abc`, `-H "Authorization: …"` is caught by the text patterns). */
 const SECRET_FLAG = /^-{1,2}[A-Za-z0-9_-]{0,64}(?:key|token|secret|password|passwd|credential|auth)[A-Za-z0-9_-]{0,64}$/iu;
 const URL_USERINFO = /\b([a-z][a-z0-9+.-]{0,30}:\/\/)[^\s/@]{1,512}@/giu;
+// Flags whose value is a credential although their name does not say so: `curl -u user:pass`, `mysql -pSECRET`.
+const CREDENTIAL_VALUE_FLAG = /^(?:-u|-p|--user|--pass|--password|--proxy-user)$/u;
+const ATTACHED_CREDENTIAL = /^(-p|-u|--user=|--pass=|--password=|--proxy-user=)(.+)$/u;
+// Authorization schemes other than the Bearer and Basic ones the trace redactor already covers, e.g. GitHub's `token`.
+const AUTH_SCHEME = /\b(token|digest|bearer|basic|negotiate)(\s{1,8})[A-Za-z0-9._~+/=-]{6,}/giu;
 
 /**
- * The argv an owner sees for a held call: a token after a credential flag is dropped, URL user info and
+ * The argv an owner sees for a held call: a token after a credential flag (named so, or a value flag such as
+ * `-u`/`-p`) is dropped, an attached `-pSECRET` value, URL user info, authorization schemes and other
  * credential-shaped text are redacted, and each token and the list are cut to the detail bounds.
  */
 export function redactArgv(argv: readonly string[]): string[] {
   const shown: string[] = [];
   for (let index = 0; index < argv.length && shown.length < APPROVAL_DETAIL_LIMITS.maxCommandTokens; index += 1) {
     const token = argv[index]!;
-    const afterSecretFlag = index > 0 && SECRET_FLAG.test(argv[index - 1]!.slice(0, 130));
-    const redacted = afterSecretFlag ? REDACTED : redactTraceText(token.replace(URL_USERINFO, `$1${REDACTED}@`));
+    const previous = index > 0 ? argv[index - 1]!.slice(0, 130) : '';
+    const afterSecretFlag = index > 0 && (SECRET_FLAG.test(previous) || CREDENTIAL_VALUE_FLAG.test(previous));
+    const attached = ATTACHED_CREDENTIAL.exec(token);
+    const redacted = afterSecretFlag
+      ? REDACTED
+      : attached
+        ? `${attached[1]}${REDACTED}`
+        : redactTraceText(token.replace(URL_USERINFO, `$1${REDACTED}@`).replace(AUTH_SCHEME, `$1$2${REDACTED}`));
     shown.push(bounded(redacted, APPROVAL_DETAIL_LIMITS.maxTokenChars));
   }
   return shown;

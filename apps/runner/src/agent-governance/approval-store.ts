@@ -256,6 +256,13 @@ export class AgentApprovalStore {
     return rows.map(recordOf);
   }
 
+  /** APPROVED agent approvals whose deadline passed before they were used; they can no longer lift anything. */
+  approvedAgentsPastDeadline(now: number, limit: number): AgentApprovalRecord[] {
+    const rows = this.database.prepare(`SELECT * FROM agent_action_approvals WHERE state = 'APPROVED' AND subject_kind = 'agent'
+      AND expires_at <= ? ORDER BY expires_at, approval_id LIMIT ?`).all(now, limit) as ApprovalRow[];
+    return rows.map(recordOf);
+  }
+
   /** PENDING agent approvals, oldest deadline first; the sweeper checks their deadline and workspace. */
   pendingAgents(limit: number): AgentApprovalRecord[] {
     const rows = this.database.prepare(`SELECT * FROM agent_action_approvals WHERE state = 'PENDING' AND subject_kind = 'agent'

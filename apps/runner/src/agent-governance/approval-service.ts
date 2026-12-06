@@ -620,6 +620,16 @@ export class AgentApprovalService {
       else if (record.expiresAt <= now) this.expireAgent(record, 'APPROVAL_EXPIRED');
       else if (this.agentWorkspaceStale(record)) this.expireAgent(record, 'APPROVAL_STALE');
     }
+    // An approval granted but never used before its deadline can no longer lift a call; settle it so it does not
+    // stay APPROVED in the inbox forever. The retried call, if any, files a new approval.
+    for (const record of this.store.approvedAgentsPastDeadline(now, SWEEP_BATCH)) {
+      withEventSavepoint(this.database, () => {
+        if (!this.store.revoke(record.approvalId)) return;
+        emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, 'EXPIRED'), now, now);
+        this.audit(this.database, record.principalId, 'agent.approval.expired', 'agent_approval', record.approvalId, record.generation,
+          { agentId: record.agentId ?? '', step: record.step, reason: 'APPROVAL_EXPIRED', unused: true });
+      });
+    }
   }
 
   /** Whether the workspace the workflow waits in is gone or no longer the generation it paused in. */

@@ -377,6 +377,18 @@ describe('agent approval deadlines', () => {
     expect((await context.broker.executeAgentTool(context.tool({ command: VERIFY_COMMAND }), context.ok)).ok).toBe(true);
     expect(context.approvals.store.get(record.approvalId)?.state).toBe('CONSUMED');
   });
+
+  it('settles an approval that was never used before its deadline instead of leaving it APPROVED', async () => {
+    const context = setup(NOT_DELEGATED);
+    const record = await context.hold();
+    expect(context.run({ operation: 'approval_feed_decide', input: { approvalId: record.approvalId, decision: 'approve', digest: record.descriptorDigest } })).toMatchObject({ ok: true });
+    context.approvals.sweep();
+    expect(context.approvals.store.get(record.approvalId)?.state).toBe('APPROVED');
+    context.clock.now = record.expiresAt;
+    context.approvals.sweep();
+    expect(context.approvals.store.get(record.approvalId)?.state).toBe('EXPIRED');
+    expect(context.audits.some((entry) => entry.action === 'agent.approval.expired' && entry.subjectId === record.approvalId)).toBe(true);
+  });
 });
 
 describe('owner-only detail of an agent approval', () => {
@@ -429,6 +441,23 @@ describe('owner-only detail of an agent approval', () => {
     expect(detail.paths.every((path) => path.length <= APPROVAL_DETAIL_LIMITS.maxPathChars)).toBe(true);
     expect(detail.diff).toEqual({ files: 2, additions: 12, deletions: 3 });
     expect(detail.payloadHash).toBe('b'.repeat(64));
+  });
+
+  it('redacts credentials passed through value flags, attached values and other authorization schemes', () => {
+    const base = { descriptor: { version: 1, actionClass: 'test', repository: 'acme/widgets', platformEffects: [] } } as unknown as AgentApprovalRecord;
+    const record = {
+      ...base, subjectKind: 'agent', contentDigest: null, diff: { artifactId: null, files: null, additions: null, deletions: null },
+      descriptor: {
+        ...base.descriptor,
+        command: ['curl', '-u', 'admin:hunter2', '--user', 'ops:letmein1', '--user=root:swordfish', 'mysql', '-pdbpass99',
+          'sshpass', '-p', 'sshpass77', '-H', 'Authorization: token gho0123456789abcdef', 'git', '-c', 'http.extraHeader=Authorization: Digest qwertyuiop12']
+      }
+    } as unknown as AgentApprovalRecord;
+    const detail = agentActionDetail(record);
+    const shown = JSON.stringify(detail);
+    for (const secret of ['hunter2', 'letmein1', 'swordfish', 'dbpass99', 'sshpass77', 'gho0123456789abcdef', 'qwertyuiop12']) expect(shown).not.toContain(secret);
+    expect(detail.command).toEqual(['curl', '-u', '[REDACTED]', '--user', '[REDACTED]', '--user=[REDACTED]', 'mysql', '-p[REDACTED]',
+      'sshpass', '-p', '[REDACTED]', '-H', 'Authorization: token [REDACTED]', 'git', '-c', 'http.extraHeader=Authorization: Digest [REDACTED]']);
   });
 
   it('counts the lines of a held edit without keeping its content', () => {

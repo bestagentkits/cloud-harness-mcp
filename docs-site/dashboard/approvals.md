@@ -131,7 +131,8 @@ your [inbox](/dashboard/inbox).
 
 An undecided action expires at the earliest of `AGENT_APPROVAL_TTL_MINUTES` (60 by
 default), the policy's approval time limit, and the workspace lease, and the run fails with
-`APPROVAL_EXPIRED`. A tool call of the coding run's own agent that needs approval is
+`APPROVAL_EXPIRED`. An approved action the agent did not use before that deadline expires
+too, and the agent asks again if it still needs it. A tool call of the coding run's own agent that needs approval is
 listed under [Waiting on you](#waiting-on-you); the agent retries it once you decided.
 
 ## What a request shows
