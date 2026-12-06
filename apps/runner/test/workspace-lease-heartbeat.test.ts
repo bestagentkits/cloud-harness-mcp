@@ -101,7 +101,7 @@ function seedActive({ store, ownerId, jobsRoot }: Fixture, suffix: string, expir
 
 type Internals = {
   reapExpired: () => Promise<void>;
-  agentManager: { hasActiveAgents(ownerId: string, workspaceId: string): boolean } | undefined;
+  agentManager: { hasActiveAgents(ownerId: string, workspaceId: string): boolean; hasParkedAgents(ownerId: string, workspaceId: string): boolean } | undefined;
   operations: { hasLiveWork(workspaceId: string, idleWindowMs: number, now?: number): boolean };
 };
 
@@ -110,7 +110,7 @@ function internals(service: WorkspaceService): Internals {
 }
 
 function withLiveWork(service: WorkspaceService, live: { agents?: ReadonlySet<string>; work?: ReadonlySet<string> }): void {
-  internals(service).agentManager = { hasActiveAgents: (_ownerId, workspaceId) => live.agents?.has(workspaceId) === true };
+  internals(service).agentManager = { hasActiveAgents: (_ownerId, workspaceId) => live.agents?.has(workspaceId) === true, hasParkedAgents: () => false };
   vi.spyOn(internals(service).operations, 'hasLiveWork').mockImplementation((workspaceId) => live.work?.has(workspaceId) === true);
 }
 

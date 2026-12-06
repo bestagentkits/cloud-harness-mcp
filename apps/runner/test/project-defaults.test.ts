@@ -249,7 +249,7 @@ describe('agent_spawn({ projectId })', () => {
     const dispatch = vi.fn(async (_ownerId: string, workspace: { id: string; networkProfile: string }, _operation: string, input: Record<string, unknown>) => ({
       ok: true, message: 'agent started', data: { agentId: `agent_${'d'.repeat(24)}`, workspaceId: workspace.id, networkProfile: workspace.networkProfile, input }
     }));
-    const manager = { dispatch, hasActiveAgents: () => false, hostsDependencyAccessAgents: () => hostsDependencyAccess } as unknown as AgentManager;
+    const manager = { dispatch, hasActiveAgents: () => false, hasParkedAgents: () => false, hostsDependencyAccessAgents: () => hostsDependencyAccess } as unknown as AgentManager;
     return { ...fixture(manager), dispatch };
   }
   const projectDefaults = (environmentId: string): ProjectDefaultsInput => ({ ...defaults(environmentId), networkProfile: 'dependency-access', preset: 'ship-pr', profileId: 'fast', ship: { verifyCommand: 'npm test', baseBranch: 'dev' } });
