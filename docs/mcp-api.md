@@ -2188,7 +2188,11 @@ idempotency rules above.
     graceful runner stop, each workspace with a running executor gets a
     best-effort `drain` capture: at most two at once, within five seconds in
     total, never holding the stop past that; the workspace itself stays open.
-    A workspace with no changes gets no artifact. Each capture is audited as
+    A wall-TTL capture still running at the stop shares that bound and is
+    aborted with the drain captures when it runs out. A workspace with no
+    changes gets no artifact, and a `drain` capture whose patch matches the
+    workspace's latest stored checkpoint stores nothing new
+    (`workspace.checkpoint_unchanged`). Each capture is otherwise audited as
     `workspace.checkpoint_created` or `workspace.checkpoint_failed` with its
     trigger. An idle expiry keeps the checkout for `workspace_recover`, and
     `workspace_close` is the owner's decision to discard it, so neither takes a

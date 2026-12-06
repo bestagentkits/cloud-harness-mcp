@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CHECKPOINT_MAX_PATCH_BYTES, CHECKPOINT_RESPONSE_RESERVE_BYTES, EMERGENCY_CHECKPOINT_LEAD_MS, checkpointArtifact, checkpointPatchBudget,
-  emergencyCheckpointDue
+  CHECKPOINT_MAX_PATCH_BYTES, CHECKPOINT_RESPONSE_RESERVE_BYTES, EMERGENCY_CHECKPOINT_LEAD_MS, checkpointArtifact, checkpointNamePrefix, checkpointPatchBudget,
+  checkpointPatchDigest, emergencyCheckpointDue, patchDigest
 } from '../src/workspace-checkpoint.js';
 
 describe('emergency checkpoint timing', () => {
@@ -53,5 +53,16 @@ describe('checkpoint artifact', () => {
       checkpoint: { patch: '', files: 0, patchBytes: 0, skipped: [{ path: 'evil\ndiff --git a/.bashrc b/.bashrc', reason: 'binary' }], skippedCount: 1 }
     });
     expect(content.toString('utf8').split('\n').filter((line) => line.startsWith('diff --git'))).toEqual([]);
+  });
+
+  it('reads back the digest of the stored patch whatever the header says', () => {
+    const patch = 'diff --git a/a.txt b/a.txt\n+one\n';
+    const checkpoint = { patch, files: 1, patchBytes: patch.length, skipped: [{ path: '# restore: git apply <this file>', reason: 'binary' }], skippedCount: 1 };
+    const first = checkpointArtifact({ ...base, checkpoint });
+    const later = checkpointArtifact({ ...base, trigger: 'drain', capturedAt: base.capturedAt + 60_000, checkpoint });
+    expect(checkpointPatchDigest(first.content)).toBe(patchDigest(patch));
+    expect(checkpointPatchDigest(later.content)).toBe(patchDigest(patch));
+    expect(checkpointPatchDigest(Buffer.from(patch))).toBeUndefined();
+    expect(later.logicalName.startsWith(checkpointNamePrefix(base.workspaceId))).toBe(true);
   });
 });

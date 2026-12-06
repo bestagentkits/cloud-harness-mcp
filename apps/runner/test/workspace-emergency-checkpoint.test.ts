@@ -278,6 +278,43 @@ describe.skipIf(isWindows)('emergency workspace checkpoint', () => {
     expect(failed).toMatchObject({ subjectId: slow.id, details: { trigger: 'drain' } });
   }, 20_000);
 
+  it('aborts a wall-TTL capture still running at stop within the same bound, and audits it as failed', async () => {
+    const context = fixture();
+    const pending = seedWorkspace(context, 'l', 90_000, true, 'chm-exec-pending');
+    docker.hangExecutorCaptures = true;
+    // The pre-expiry capture starts beside the reaper and is still pending when the stop begins.
+    await (context.service as unknown as Internals).reapExpired.call(context.service);
+    expect(docker.executorRuns).toHaveLength(1);
+    const started = Date.now();
+    await context.service.stop();
+    expect(Date.now() - started).toBeLessThan(DRAIN_CHECKPOINT_BUDGET_MS + 2_000);
+    expect(checkpoints(context, pending.id)).toEqual([]);
+    const failed = context.metadata.listAudit(context.ownerId).filter((entry) => entry.action === 'workspace.checkpoint_failed');
+    expect(failed).toEqual([expect.objectContaining({ subjectId: pending.id, details: expect.objectContaining({ trigger: 'pre-expiry' }) })]);
+    // A capture the stop aborted is not retried, and the workspace already had its slot, so no drain capture ran.
+    expect(docker.executorRuns).toHaveLength(1);
+  }, 20_000);
+
+  it('stores no second drain checkpoint when the checkout has not changed since the last one', async () => {
+    const context = fixture();
+    const record = seedWorkspace(context, 'm', 3_600_000, true, 'chm-exec-repeat');
+    const restart = () => new WorkspaceService(context.config, context.store, context.metadata, undefined, undefined, context.artifacts);
+    await context.service.stop();
+    const [first] = checkpoints(context, record.id);
+    expect(first).toBeDefined();
+    // The next graceful stop finds the same uncommitted work.
+    await restart().stop();
+    expect(checkpoints(context, record.id)).toHaveLength(1);
+    const unchanged = context.metadata.listAudit(context.ownerId).find((entry) => entry.action === 'workspace.checkpoint_unchanged');
+    expect(unchanged).toMatchObject({ subjectId: record.id, details: { trigger: 'drain', artifactId: first!.artifactId } });
+    // New work makes a new restore point.
+    writeFileSync(join(context.jobsRoot, record.id, 'repo', 'plan.md'), 'more steps\n');
+    await restart().stop();
+    const after = checkpoints(context, record.id);
+    expect(after).toHaveLength(2);
+    expect(after.some((artifact) => artifact.text.includes('+more steps'))).toBe(true);
+  });
+
   it('frees the checkpoint slot of a workspace that is gone', async () => {
     const context = fixture();
     const record = seedWorkspace(context, 'k', 90_000);

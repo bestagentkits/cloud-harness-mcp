@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 /**
@@ -61,6 +62,28 @@ export function checkpointPatchBudget(maxArtifactBytes: number, responseMaxBytes
 
 const safeNamePart = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 40);
 
+/** The logical name prefix every checkpoint of one workspace (and repository alias) starts with. */
+export function checkpointNamePrefix(workspaceId: string, repositoryAlias?: string): string {
+  return ['checkpoint', workspaceId, ...(repositoryAlias ? [safeNamePart(repositoryAlias)] : [])].join('-') + '-';
+}
+
+const HEADER_END = '\n# restore: git apply <this file>\n';
+
+/**
+ * The SHA-256 of the patch a stored checkpoint artifact carries, without its header (which names the
+ * time and trigger), or undefined when the content is not a checkpoint. Listed paths are JSON-quoted, so
+ * no header line can contain the end marker.
+ */
+export function checkpointPatchDigest(content: Buffer): string | undefined {
+  const text = content.toString('utf8');
+  const end = text.indexOf(HEADER_END);
+  if (!text.startsWith('# Cloud Harness emergency checkpoint\n') || end < 0) return undefined;
+  return createHash('sha256').update(text.slice(end + HEADER_END.length), 'utf8').digest('hex');
+}
+
+/** The SHA-256 of a patch as `checkpointPatchDigest` reads it back from a stored artifact. */
+export const patchDigest = (patch: string): string => createHash('sha256').update(patch, 'utf8').digest('hex');
+
 /** A path quoted as JSON, so a name with a newline cannot start a line of its own in the header. */
 const listedPath = (path: string) => JSON.stringify(path.length > MAX_LISTED_PATH_CHARS ? `${path.slice(0, MAX_LISTED_PATH_CHARS)}…` : path);
 
@@ -79,8 +102,7 @@ export interface CheckpointArtifactInput {
  */
 export function checkpointArtifact(input: CheckpointArtifactInput): { logicalName: string; content: Buffer } {
   const stamp = new Date(input.capturedAt).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-  const logicalName = ['checkpoint', input.workspaceId, ...(input.repositoryAlias ? [safeNamePart(input.repositoryAlias)] : []), input.trigger, stamp]
-    .join('-').slice(0, 122) + '.patch';
+  const logicalName = `${checkpointNamePrefix(input.workspaceId, input.repositoryAlias)}${input.trigger}-${stamp}`.slice(0, 122) + '.patch';
   const { checkpoint } = input;
   const unlisted = checkpoint.skippedCount - checkpoint.skipped.length;
   const lines = [

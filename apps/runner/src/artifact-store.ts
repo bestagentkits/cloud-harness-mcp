@@ -190,6 +190,21 @@ export class ArtifactStore {
     return { metadata: artifactMetadata(row), content };
   }
 
+  /**
+   * The principal's newest unexpired artifact for one workspace (and repository, or none) whose logical
+   * name starts with `logicalNamePrefix`, compared literally rather than as a LIKE pattern.
+   */
+  latestForWorkspace(principalId: string, input: { workspaceId: string; repositoryId?: string | undefined; logicalNamePrefix: string; now?: number }): ArtifactMetadata | undefined {
+    this.validatePrincipal(principalId);
+    const row = this.database.prepare(`SELECT * FROM artifacts
+      WHERE principal_id = ? AND workspace_id = ? AND repository_id IS ? AND expires_at > ?
+        AND substr(logical_name, 1, length(?)) = ?
+      ORDER BY created_at DESC, id DESC LIMIT 1`).get(
+      principalId, input.workspaceId, input.repositoryId ?? null, input.now ?? Date.now(), input.logicalNamePrefix, input.logicalNamePrefix
+    ) as ArtifactRow | undefined;
+    return row ? artifactMetadata(row) : undefined;
+  }
+
   list(principalId: string, input: { limit: number; cursor?: string; now?: number }): { artifacts: ArtifactMetadata[]; cursor?: string } {
     this.validatePrincipal(principalId);
     if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100) throw new ArtifactStoreError('INVALID_INPUT', 'invalid artifact page limit');

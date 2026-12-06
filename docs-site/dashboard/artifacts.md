@@ -23,7 +23,8 @@ repository alias after the workspace ID in a multi-repository workspace
 (`checkpoint-<workspace>-<alias>-pre-expiry-<time>.patch`, one per checkout). The name says
 `expiry` instead when the deadline arrived with less notice, for example after a runner
 restart, and `drain` for the best-effort capture a graceful runner stop takes of workspaces
-that are still running (the workspace stays open). It holds the tracked changes and the
+that are still running (the workspace stays open; a stop that finds the same changes as the
+latest checkpoint stores no copy). It holds the tracked changes and the
 untracked files Git does not ignore, as a patch you can restore into a workspace and apply
 with `git apply`. Nothing under `.git/` and no environment variable is included, and no
 repository filter, hook or diff driver runs while it is built. Credential-like files (such
