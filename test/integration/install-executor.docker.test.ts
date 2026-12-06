@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -105,7 +105,9 @@ describe.skipIf(prerequisiteIssue !== undefined)('coding lockfile install in a r
 
     const target = workspace(lockText);
     attested.length = 0;
-    const result = await executor().install(target);
+    const admitted: string[] = [];
+    const result = await executor().install({ ...target, admit: (bytes) => { admitted.push(bytes.toString('utf8')); } });
+    expect(admitted).toEqual([lockText]);
     expect(result).toEqual({ ok: true, exitCode: 0 });
     expect(attested).toEqual(['dependency-access']);
 
@@ -122,6 +124,8 @@ describe.skipIf(prerequisiteIssue !== undefined)('coding lockfile install in a r
     // The lockfile is frozen: the install did not rewrite it.
     expect(readFileSync(join(target.repo, NPM_LOCKFILE), 'utf8')).toBe(lockText);
     expect(await installContainers()).toEqual([]);
+    // The stage beside the checkout is gone.
+    expect(readdirSync(target.workspacePath)).toEqual(['repo']);
   });
 
   it('fails the install when a tarball does not match its pinned integrity', async () => {
@@ -134,7 +138,7 @@ describe.skipIf(prerequisiteIssue !== undefined)('coding lockfile install in a r
     expect(admitNpmLockfile(tampered, [registry!.npmRegistry]).ok).toBe(true);
 
     const target = workspace(tampered);
-    const result = await executor().install(target);
+    const result = await executor().install({ ...target, admit: () => undefined });
     expect(result).toMatchObject({ ok: false, code: 'CODING_INSTALL_FAILED' });
     expect(result.ok ? '' : result.output).toMatch(/EINTEGRITY|integrity/iu);
     expect(existsSync(join(target.repo, 'node_modules', 'chm-dep', 'package.json'))).toBe(false);

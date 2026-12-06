@@ -17,7 +17,7 @@ This skill grants no credentials, host access, Docker or deployment authority, o
 | Open, recover, inspect, or close a workspace; interpret results/errors | [Workspace lifecycle and results](references/workspace-lifecycle-and-results.md) |
 | Work across several repositories in one workspace, choose `repositoryId`, or handle a `read-only` repository | [Multi-repository workspaces](references/multi-repository-workspaces.md) |
 | Read, edit, or search files and symbols, including partial reads and binary previews | [Files and search](references/files-and-search.md) |
-| Run a command, interactive shell, coding session, or dependency task; spawn or steer a subagent | [Execution and tasks](references/execution-and-tasks.md), [Subagents](references/subagents.md) |
+| Run a command, interactive shell, coding session, or dependency task; spawn, steer, or fan out subagents as a verified mission | [Execution and tasks](references/execution-and-tasks.md), [Subagents](references/subagents.md) |
 | Install, update, roll back, or uninstall a durable CLI tool for every workspace | [Managed packages](references/managed-packages.md) |
 | Inspect or change Git state, transfer origin refs, or use worktrees | [Git and worktrees](references/git-and-worktrees.md) |
 | Run an automated merge train: branch locks, commit statuses, check runs, review state, workflow dispatch and re-runs | [GitHub merge train](references/github-merge-train.md) |
@@ -116,11 +116,6 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    its continuation resumes that unfinished work. Leave `runtime` unset unless
    the owner asked for the durable engine. Both are off by default: on
    `NOT_SUPPORTED`, spawn a fresh agent and brief it in the prompt instead.
-   For parallel work, spawn the root with `mission` (one shared budget pool and
-   a Definition of Done of owner-pinned recipes) and its children with
-   `isolation: "worktree"`, then call `agent_verify` on the root once they
-   finish. Only a passing `agent_verify` makes `agent_result` report
-   `VERIFIED`; never report a mission verified on an agent's own word.
    `model_spend_summary` shows the headroom; no MCP tool changes policies, only
    the owner can, through the dashboard. A profile you save with
    `model_profile_create` stays disabled until the owner activates it; omit

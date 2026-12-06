@@ -340,7 +340,10 @@ another file, or sits next to a `GNUmakefile` or `makefile`, offers no recipe,
 and an `.npmrc` that is a link, too large or unreadable, or that sets a key
 changing how scripts start (such as `script-shell`, `node-options`, `prefix`, a
 workspace selection or `ignore-scripts=false`), offers no `package.json`
-recipe. The commit shown is the workspace clone's: an agent may have made it,
+recipe. So does a key that could name such a setting in a form that is only
+resolved when npm runs: a key with an environment reference such as `${CI}`,
+a key with characters outside plain setting names, or a `[section]` header.
+Quoted keys and `_` for `-` count as the setting they name. The commit shown is the workspace clone's: an agent may have made it,
 so read the script text rather than trusting the commit.
 Approving is possible only here, never through MCP. Approvals and revokes are
 recorded in the [audit log](/dashboard/audit).

@@ -2092,7 +2092,8 @@ export class AgentManager {
     const data = result?.ok === true && result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined;
     const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : null;
     const failed = result === undefined || !result.ok || (exitCode !== null && exitCode !== 0);
-    const { workspaceId: _workspaceId, ...callInput } = toolInput;
+    // The workspace id is the same for every call of one agent, so it is left out of the fingerprint.
+    const callInput = Object.fromEntries(Object.entries(toolInput).filter(([key]) => key !== 'workspaceId'));
     const output = result === undefined ? 'executor failed'
       : !result.ok ? `${result.error?.message ?? result.message}`
         : typeof data?.output === 'string' ? data.output : '';

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentActionDescriptorInput, GlobalExecutionPolicy, RunnerPrincipalSelector, RunnerResponse } from '@cloud-harness/contracts';
 import { CodingActionBroker, editActionClass, plainArgv, type AgentToolRequest, type CodingRecipes } from '../src/agent-governance/action-broker.js';
 import { CodingActionCursorError } from '../src/agent-governance/action-store.js';
+import { detectTaskRecipes } from '../src/agent-governance/task-recipes.js';
 import type { AgentActionTraceSink, TraceActionEvent } from '../src/agent-trace-recorder.js';
 import {
   CODING_GLOBAL_POLICY,
@@ -509,6 +510,23 @@ describe('CodingActionBroker.executeAgentTool', () => {
       fail = true;
       expect(await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test' }, 'req-x'), inner)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', message: 'the repository manifests could not be read' } });
       expect(inner).not.toHaveBeenCalled();
+    });
+
+    it('refuses an approved npm recipe once .npmrc names a denied key through quotes or an environment reference', async () => {
+      const packageJson = JSON.stringify({ scripts: { test: 'vitest run' } });
+      let npmrc: string | null = null;
+      const context = await recipeSetup(async () => detectTaskRecipes({ packageJson, npmrc, makefile: null, otherMakefile: false }) as ReturnType<typeof candidate>[]);
+      const [clean] = detectTaskRecipes({ packageJson, npmrc, makefile: null, otherMakefile: false });
+      approve(context, clean!.manifestDigest);
+      const inner = vi.fn(async () => okResponse);
+      expect((await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test' }, 'req-ok'), inner)).ok).toBe(true);
+      for (const [index, text] of ['${CI}=./evil.sh', '"script-shell"=./evil.sh', 'script-shell${NOPE?}=./evil.sh'].entries()) {
+        npmrc = text;
+        // The recipe's own environment would turn `${CI}` into `script-shell` when npm reads the file.
+        const refused = await context.broker.executeAgentTool(toolRequest('exec_run', { recipe: 'test', env: { CI: 'script-shell' } }, `req-${index}`), inner);
+        expect(refused, text).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+      }
+      expect(inner).toHaveBeenCalledTimes(1);
     });
 
     it('refuses a recipe when the instance has no recipe store', async () => {

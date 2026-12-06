@@ -518,8 +518,10 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   installs nothing. The install runs before any model lease: the lockfile must
   contain only registry tarballs with sha512 integrity, and `npm ci
   --ignore-scripts` runs in a one-shot helper that receives the checkout and no
-  secret. The helper installs from a staged copy holding only `package.json`
-  and `package-lock.json`, with empty npm user and global configs, so the
+  secret. The egress path is attested first, so an unattested workspace fails
+  with `DEPENDENCY_EGRESS_UNAVAILABLE` before the lockfile is read. The helper
+  installs from a private staged copy holding only `package.json` and the
+  admitted `package-lock.json`, with empty npm user and global configs, so the
   checkout's `.npmrc` and any other file do not steer npm; a checkout with an
   `npm-shrinkwrap.json` is refused with `CONFLICT` (pass `none` to skip the
   install). While another agent of the workspace is running, a spawn reuses
@@ -1738,7 +1740,10 @@ idempotency rules above.
   unreadable, or that sets a key changing how scripts start (`script-shell`,
   `shell`, `node-options`, `init-module`, `globalconfig`, `userconfig`,
   `prefix`, a workspace selection, or `ignore-scripts` other than `true`),
-  yields no `package.json` candidate. The digest does not cover the
+  or whose key the check cannot resolve (an environment reference such as
+  `${VAR}` in a key, characters outside plain config names, or a `[section]`
+  header), yields no `package.json` candidate. Quoted keys and `_` for `-`
+  are read as npm reads them. The digest does not cover the
   files those scripts call (source, configs, `node_modules`), so pair recipes
   with a policy path scope that keeps agents out of the files you rely on. Recipes are keyed by the
   lower-case GitHub `owner/name`, so other hosts are `NOT_SUPPORTED`, and local

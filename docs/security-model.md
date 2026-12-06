@@ -612,7 +612,12 @@ runner publishes":
   (`script-shell`, `shell`, `node-options`, `init-module`, `globalconfig`,
   `userconfig`, `prefix`, a workspace selection, `ignore-scripts` turned off
   and the others in `npmrcChangesExecution`), offers no `package.json` recipe,
-  and a pinned one stops running. `HEAD` is the workspace clone's commit, which
+  and a pinned one stops running. The check fails closed on any key it cannot
+  resolve to one setting: keys are unquoted as npm's ini parser does and
+  compared case-insensitively with `_` read as `-`, and a key with an
+  environment reference (npm substitutes `${VAR}` in keys, from the
+  environment the recipe runs with), a key outside plain config-name
+  characters, or a `[section]` header also offers no recipe. `HEAD` is the workspace clone's commit, which
   repository code an agent ran may have made, so the dialog labels it that way
   instead of presenting it as the repository's own. The approval dialog shows
   the commit and what runs: the named
@@ -782,6 +787,18 @@ runner publishes":
   receives no secrets, Docker socket, tools or caches
   ([`apps/runner/src/agent-governance/install-executor.ts`](../apps/runner/src/agent-governance/install-executor.ts)).
   The workspace and the agent stay on `network-none`.
+- **Owner-only workspace files are read as the workspace user.** The workspace
+  tools write files owner-only as the executor user (UID 10001), so a runner
+  that is neither root nor that user cannot open them. Recipe detection and
+  `artifacts_snapshot` then read such a file through a one-shot helper that
+  runs as UID 10001 with `--network none`, `--read-only`, `--cap-drop ALL` and
+  `no-new-privileges`, mounts only that checkout read-only and a private stage
+  beside it, and applies the runner's own checks: no link is followed, only a
+  regular file within the size cap, the resolved path stays inside the
+  checkout, and the opened inode is the one the path names. A file neither can
+  read is `FORBIDDEN`, never `NOT_FOUND`. The `files_write` mode is unchanged
+  ([`apps/runner/src/executor-file-reader.ts`](../apps/runner/src/executor-file-reader.ts),
+  [`test/integration/executor-file-reader.docker.test.ts`](../test/integration/executor-file-reader.docker.test.ts)).
 
 Residual risk: within what the policy allows, the agent can write any content
 to allowed paths, and the verify command runs that content inside the executor.
@@ -1789,8 +1806,11 @@ Three rules hold for every action:
   confirmation; `navigate`, `read`, filter and open-wizard actions change only
   what the page shows and run directly. A `mutate` or `destructive` action only
   prepares a request. The Dashboard validates the agent's arguments strictly,
-  builds the exact typed body itself, and shows the method, path and body in a
-  confirmation dialog. It sends that stored request only after the operator
+  builds the exact typed body itself, and shows it in a confirmation dialog: a
+  plain-language card (effect, risk badge, the fields it sets) derived from
+  that same request, with the exact method, path and body behind "Inspect raw
+  payload". The card only reads the stored request; it is never a second
+  source of what is sent. It sends that stored request only after the operator
   clicks confirm; dismissing the dialog is a denial reported to the agent.
   Agent arguments never reach the API as a raw payload, and no action is ever
   executed automatically. Creating secrets or API keys and deciding approvals
@@ -1804,7 +1824,9 @@ Three rules hold for every action:
   text; the operator's toast shows that message. The BFF backstop applies the
   same redaction as page context to every `dewee-action-result` block in a
   chat message, so results of reads and writes are stripped too; the
-  operator's own typed words are forwarded as written.
+  operator's own typed words are forwarded as written. The docked assistant
+  pane's step list keeps only each action's name and outcome, in memory; the
+  only thing persisted for it is the floating-or-docked display preference.
 - **The widget holds no stored credential.** Every widget request sends the
   in-memory CSRF header and the session cookie. The widget's own visitor token
   is removed from `localStorage` as soon as the widget writes it, so it lives
@@ -2609,15 +2631,20 @@ model are in [ADR 0012](adr/0012-two-phase-dependency-bootstrap.md).
 - **Phase one installs without credentials.** Before any model lease or agent
   container exists, the checkout's `package-lock.json` is admitted (registry
   tarballs with sha512 integrity only) and `npm ci --ignore-scripts` runs once
-  in a one-shot helper on the attested `dependency-access` path. The helper
-  mounts only the checkout and gets no secret, token, env file, Docker socket,
-  user tools or cache. npm installs from a staged copy holding only
-  `package.json` and `package-lock.json`, with empty user and global npm
-  configs, so the checkout's `.npmrc` cannot redirect it; a checkout with an
+  in a one-shot helper on the attested `dependency-access` path. The egress
+  path is attested first, before the lockfile is read, so an unattested
+  workspace always fails with `DEPENDENCY_EGRESS_UNAVAILABLE`. A no-network
+  helper copies `package.json` and `package-lock.json` (no links, regular
+  files only) into a staging directory beside the checkout that no workspace
+  executor or agent sandbox mounts; the runner admits the staged lockfile
+  there, and the install helper runs `npm ci` on exactly those bytes, checked
+  against their SHA-256 before and after. The install helper mounts only the
+  checkout and that stage and gets no secret, token, env file, Docker socket,
+  user tools or cache. It uses empty user and global npm configs, so the
+  checkout's `.npmrc` cannot redirect npm; a checkout with an
   `npm-shrinkwrap.json` is refused, since npm would prefer it over the
-  admitted lockfile. An unattested path fails the agent with
-  `DEPENDENCY_EGRESS_UNAVAILABLE`, and a refused lockfile or failed install
-  fails it too. Only a checkout with no lockfile, or a multi-repository
+  admitted lockfile. A refused lockfile or failed install fails the agent
+  too. Only a checkout with no lockfile, or a multi-repository
   workspace, is skipped, and only in `auto` mode. While another agent of the
   workspace runs, a spawn reuses the install in place instead of rewriting
   `node_modules` under that agent, and concurrent spawns share one install.

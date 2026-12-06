@@ -1,3 +1,10 @@
+# [2.7.0-beta.19](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.18...v2.7.0-beta.19) (2026-12-06)
+
+
+### Features
+
+* **agents:** structured argv, env allowlist, verified recipes and two-phase dependency bootstrap ([#787](https://github.com/bestagentkits/cloud-harness-mcp/issues/787)) ([3d3d84c](https://github.com/bestagentkits/cloud-harness-mcp/commit/3d3d84c7b57954aa8a49f092755f5a69d0693ddd))
+
 # [2.7.0-beta.18](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.17...v2.7.0-beta.18) (2026-12-06)
 
 

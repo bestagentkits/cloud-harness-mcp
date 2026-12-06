@@ -552,7 +552,7 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 3. If it persists while the client is idle, look for a stuck or duplicated client using the same credential, or for a flood of unauthenticated requests against the shared budget.
 
 ### 43. `agent_result` returns `NOT_SUPPORTED`, or reports `UNVERIFIED` or `UNKNOWN_EFFECTS`
-**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. Only `agent_verify` on a mission root can produce `VERIFIED` (item 49). `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
+**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. Only `agent_verify` on a mission root can produce `VERIFIED` (item 51). `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
 
 **Fix:**
 1. Without the flag, read the agent with `agent_status`, or ask the operator to set `AGENT_AUTONOMY_ENABLED=true` and restart the runner; see [Environment Variables](/reference/environment-variables).
@@ -605,7 +605,22 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 
 The bootstrap never falls back to running agent tools with network access. Agent commands on a `dependency-access` workspace see no runtime secret, including `GH_TOKEN`, so use the brokered Git tools to publish.
 
-### 49. `agent_verify` reports `BLOCKED`, `FAILED` or `CONFLICT`, or a mission spawn is refused
+### 49. Startup fails with `CLOUD_HARNESS_PROFILE must be one of minimal, standard, autonomous`, or a profile does not turn a feature on
+**Cause:** The API and runner refuse an unknown profile name rather than starting a narrower or wider instance. A profile also never overrides a flag you set yourself, including an empty value, and it leaves a dependent flag off when you switched its prerequisite off (for example `AUTOMATIONS_ENABLED=false` keeps coding automations and approvals off under `autonomous`). Managed agents additionally need their image, gateway and model profiles, which no profile supplies.
+
+**Fix:**
+1. Use exactly `minimal`, `standard` or `autonomous`, or remove the variable for `minimal`.
+2. Run `cloudharness doctor`: its profile check lists the flags the profile defaulted and those set explicitly. Remove the explicit entry from the env file to let the profile decide, then recreate the API and runner.
+3. An explicit dependent flag without its prerequisites, such as `AGENT_CODING_ENABLED=true` with `AGENT_POLICIES_ENABLED=false`, still fails startup by design; turn the prerequisite on or the dependent off.
+
+### 50. `cloudharness connect` says `API_PUBLIC_HOSTS names no public host` or `needs the API-key gateway`
+**Cause:** `connect` builds the URL from `API_PUBLIC_HOSTS` (or `API_KEY_GATEWAY_PUBLIC_URL` for the API-key lane), ignoring loopback hosts. Cursor and Gemini can only send a static header, so on a Cloudflare Access instance they need the API-key gateway; ChatGPT supports only the OAuth lane.
+
+**Fix:**
+1. Pass the public origin with `--url https://your-host.example.com`.
+2. Enable the [API-key gateway](/dashboard/api-keys) for header-only clients, or choose another lane with `--lane`.
+
+### 51. `agent_verify` reports `BLOCKED`, `FAILED` or `CONFLICT`, or a mission spawn is refused
 **Cause:** The runner-side verifier checks a finished mission root. `BLOCKED` means it could not run, and its `code` says why:
 - `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE` or `UNKNOWN_EFFECTS`: the root did not succeed, an agent of the mission is still running, or a change has an unknown outcome.
 - `NO_DEFINITION_OF_DONE`: the mission has no recipes.

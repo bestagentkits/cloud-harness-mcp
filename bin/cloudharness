@@ -153,6 +153,12 @@ cmd_upgrade() {
   fi
 }
 
+# doctor and connect run inside the runner container, which holds the Docker authority and the
+# runtime configuration. They print whether secrets are present, never their values.
+cmd_cli() {
+  run_compose exec -T runner node apps/runner/dist/cli/cloud-harness.js "$@"
+}
+
 cmd_help() {
   cat <<'EOF'
 CloudHarness MCP Server Management CLI
@@ -169,6 +175,8 @@ Commands:
   token view           Safely display the active MCP Bearer Token
   token rotate         Generate a new bearer token, update config, and restart
   upgrade [SHA]        Deploy the latest release (or specified 40-char commit SHA)
+  doctor [--json]      Diagnose Docker, egress attestation, GitHub, OAuth, models and profile
+  connect <client>     Print MCP client config (claude, codex, cursor, gemini, chatgpt)
   help                 Display this help information
 EOF
 }
@@ -197,6 +205,9 @@ case "${1:-help}" in
   upgrade)
     shift
     cmd_upgrade "${1:-}"
+    ;;
+  doctor|connect)
+    cmd_cli "$@"
     ;;
   help|--help|-h)
     cmd_help

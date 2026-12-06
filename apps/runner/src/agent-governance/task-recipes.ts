@@ -147,17 +147,33 @@ const NPMRC_EXECUTION_KEYS = new Set([
   'workspace', 'workspaces', 'include-workspace-root', 'scripts-prepend-node-path', 'node-gyp'
 ]);
 
-/** True when `.npmrc` sets a key that changes what a reviewed script runs. */
+/** The key characters npm config names and per-registry keys (`//host/:_authToken`, `@scope:registry`) use. */
+const NPMRC_PLAIN_KEY = /^[A-Za-z0-9_.:/@-]+$/u;
+
+/**
+ * True when `.npmrc` may change what a reviewed script runs. It fails closed: besides a denied key or
+ * `ignore-scripts` turned off, it refuses a line whose key, once unquoted as the ini parser does, could
+ * name a denied key in a form this check does not resolve. That covers a key with an environment
+ * reference (npm substitutes `${VAR}` in keys from the environment the recipe runs with), a key with any
+ * character outside plain config names, and a `[section]` header, whose keys npm merges.
+ */
 export function npmrcChangesExecution(text: string): boolean {
-  for (const raw of text.split(/\r?\n/u)) {
+  // The ini parser splits on any run of CR and LF.
+  for (const raw of text.split(/[\r\n]+/u)) {
     const line = raw.trim();
-    if (line === '' || line.startsWith(';') || line.startsWith('#') || line.startsWith('[')) continue;
+    if (line === '' || line.startsWith(';') || line.startsWith('#')) continue;
+    if (line.startsWith('[')) return true;
     const separator = line.indexOf('=');
     // npm reads a bare key as `key=true`.
-    const key = (separator === -1 ? line : line.slice(0, separator)).trim().toLowerCase().replaceAll('_', '-').replace(/\[\]$/u, '');
+    let key = (separator === -1 ? line : line.slice(0, separator)).trim();
+    const quoted = /^(["'])(.*)\1$/u.exec(key);
+    if (quoted) key = (quoted[2] as string).trim();
+    key = key.replace(/\[\]$/u, '');
+    if (key.includes('${') || !NPMRC_PLAIN_KEY.test(key)) return true;
+    const name = key.toLowerCase().replaceAll('_', '-');
     const value = separator === -1 ? 'true' : line.slice(separator + 1).trim().replace(/^(["'])(.*)\1$/u, '$2').toLowerCase();
-    if (NPMRC_EXECUTION_KEYS.has(key)) return true;
-    if (key === 'ignore-scripts' && value !== 'true') return true;
+    if (NPMRC_EXECUTION_KEYS.has(name)) return true;
+    if (name === 'ignore-scripts' && value !== 'true') return true;
   }
   return false;
 }

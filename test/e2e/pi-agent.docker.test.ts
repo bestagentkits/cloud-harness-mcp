@@ -393,7 +393,7 @@ describe.skipIf(Boolean(prerequisiteIssue))('actual Pi agent through MCP and the
       expect([
         `dependency bootstrap failed: dependency-access egress profile is unavailable: ${missingNetwork}`,
         `dependency bootstrap failed: workspace is quarantined due to network security policy drift (host firewall policy drift detected: ${missingNetwork}); use workspace_recover after policy reconciliation or workspace_close`
-      ]).toContain(terminal.terminalReason);
+      ], String(terminal.terminalReason)).toContain(terminal.terminalReason);
     }
     expect(fakeProviderRequestCount()).toBe(providerRequestsBefore);
     expect(await agentResourceInventory(workspaceId)).toEqual({ containers: [], networks: [] });

