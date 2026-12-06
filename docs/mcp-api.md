@@ -381,7 +381,8 @@ are the executable `TOOL_SCHEMA_BY_NAME` and `Agent*DataSchema` definitions in
 [`packages/contracts/src/tool-schemas.ts`](../packages/contracts/src/tool-schemas.ts)
 and
 [`packages/contracts/src/runner-api.ts`](../packages/contracts/src/runner-api.ts).
-Agent calls do not refresh the parent workspace idle TTL.
+Agent calls themselves do not refresh the parent workspace idle TTL, but a
+running agent keeps it alive (see the lease heartbeat under workspace lifecycle).
 
 - `agent_spawn` durably reserves the prompt, budgets, profile, parent, and
   requested proxy-tool subset before launch. Its result is an acknowledgement
@@ -2020,6 +2021,16 @@ and
     [`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts)
     and the bounds in
     [`packages/contracts/src/workspace-lifecycle.ts`](../packages/contracts/src/workspace-lifecycle.ts).
+  - **Lease heartbeat:** every reaper pass, and before a `workspace_open`
+    counts the active-workspace quota, the runner refreshes the idle lease of
+    each `ACTIVE` workspace with live work: a running agent, a running task or
+    operation, or a running shell, session, or terminal. The refresh is the same
+    one a tool call makes: it moves only `expiresAt` and `lastActivityAt`, never
+    passes `hardExpiresAt` and never changes the wall TTL, so a busy workspace
+    still ends at its hard deadline. Once the work stops, the workspace idles out
+    one idle TTL after the last refresh. Queued or blocked tasks do not count
+    until they start. Owner: `heartbeatLiveWork` in
+    [`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts).
   - **Long routines:** renewal extends only the idle lease and never passes
     `hardExpiresAt`. A routine that holds one workspace for about an hour opens
     it with `ttlSeconds: 3600` on an instance whose ceiling allows it, and checks

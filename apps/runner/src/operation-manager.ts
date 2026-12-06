@@ -1145,6 +1145,20 @@ export class OperationManager {
     return hasRunningTasks || hasRunningGeneric;
   }
 
+  /**
+   * Whether the workspace has live work that keeps its idle lease fresh: a running task or operation,
+   * or a running shell, session, or terminal. Queued and blocked tasks are not live until they start.
+   */
+  hasLiveWork(workspaceId: string): boolean {
+    if (this.hasRunningOperations(workspaceId)) return true;
+    for (const map of [this.shells, this.sessions, this.terminals] as const) {
+      for (const record of map.values()) {
+        if (record.workspaceId === workspaceId && record.status === 'running') return true;
+      }
+    }
+    return false;
+  }
+
   private ptyTransport(): PtyTransport {
     this.terminalTransport ??= new DockerPtyClient();
     return this.terminalTransport;

@@ -1438,6 +1438,7 @@ export class WorkspaceService {
   }
 
   private async ensureCapacity(ownerId: string): Promise<void> {
+    this.heartbeatLiveWork(this.store.list(ownerId));
     const list = this.store.list(ownerId);
     const active = list.filter((record) => activeStatus.has(record.status));
     const now = Date.now();
@@ -2696,6 +2697,26 @@ export class WorkspaceService {
       return this.store.byId(record.id) ?? record;
     }
     return record;
+  }
+
+  /**
+   * Refreshes the idle lease of every active workspace with live work: a running agent, task, operation,
+   * shell, session, or terminal. It is the same activity refresh a tool call makes, so it only moves
+   * `expiresAt` and `lastActivityAt`, keeps the generation, and never passes `hardExpiresAt`; the wall TTL
+   * still ends the workspace. A workspace whose work has stopped idles out from its last refresh.
+   */
+  private heartbeatLiveWork(records: readonly WorkspaceRecord[]): void {
+    const now = Date.now();
+    for (const record of records) {
+      if (record.status !== 'ACTIVE' || record.hardExpiresAt <= now) continue;
+      const live = this.agentManager?.hasActiveAgents(record.ownerId, record.id) === true || this.operations.hasLiveWork(record.id);
+      if (!live) continue;
+      try {
+        this.touch(record);
+      } catch {
+        // The lifecycle moved since the read; the next pass sees the new record.
+      }
+    }
   }
 
   private touch(record: WorkspaceRecord): WorkspaceRecord {
@@ -7447,6 +7468,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         }
       }
     }
+    this.heartbeatLiveWork(this.store.active());
     for (const record of this.store.active()) {
       if (record.status === 'ACTIVE' && (record.expiresAt <= now || record.hardExpiresAt <= now)) {
         const claimed = this.store.claimForExpiry(record.id, record.generation);
