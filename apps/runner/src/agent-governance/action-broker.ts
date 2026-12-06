@@ -3,14 +3,17 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   AGENT_POLICY_LIMITS,
   AgentActionDescriptorSchema,
+  AgentGovernedRunSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   CODING_PROXY_OPERATIONS,
   CodingRuleActionSchema,
+  CodingShipActionSchema,
   CapabilityPresetSchema,
   HarnessError,
   presetWithin,
   type AgentActionDescriptor,
   type AgentActionDescriptorInput,
+  type AgentGovernedRun,
   type AgentProxyOperation,
   type CapabilityPreset,
   type CodingActionOrigin,
@@ -18,7 +21,7 @@ import {
   type CodingActionState,
   type CodingActionStep,
   type CodingErrorCode,
-  type CodingRuleAction,
+  type CodingShipAction,
   type GateContext,
   type GateDecision,
   type RunnerResponse
@@ -58,7 +61,7 @@ export type CodingBinding = {
   /** Null only for an interactive run whose workspace belongs to no project: the global policy then applies alone. */
   projectId: string | null;
   /** The runner-owned publish settings; null for an interactive run that does not ship. */
-  coding: CodingRuleAction | null;
+  coding: CodingShipAction | null;
   /** The capability preset an interactive run was admitted under; null for an automation workflow. */
   preset: CapabilityPreset | null;
   state: string;
@@ -74,7 +77,7 @@ export type CodingBinding = {
 };
 
 /** A coding binding that publishes: its verify command and base branch are known. */
-export type PublishableBinding = CodingBinding & { coding: CodingRuleAction };
+export type PublishableBinding = CodingBinding & { coding: CodingShipAction };
 
 type InteractiveRow = {
   id: string; owner_id: string; workspace_id: string; workspace_generation: number; agent_id: string; agent_generation: number;
@@ -118,6 +121,8 @@ export type InteractiveSpawnRequest = {
   agentGeneration: number;
   /** The caller's requested preset. Never read from a prompt, a repository file or a webhook payload. */
   preset: CapabilityPreset;
+  /** The caller's explicit publish settings; the runner then verifies, commits, pushes and opens the pull request. */
+  ship?: CodingShipAction | undefined;
 };
 
 export type CodingActionBrokerOptions = {
@@ -321,6 +326,8 @@ export class CodingActionBroker implements ActionBroker {
       throw new HarnessError('FORBIDDEN', `${code}: ${message}`, 403, false);
     };
     const preset = CapabilityPresetSchema.parse(request.preset);
+    const ship = request.ship === undefined ? null : CodingShipActionSchema.parse(request.ship);
+    if (ship !== null && !presetWithin('ship-pr', preset)) forbid('ACTION_DENIED', `preset ${preset} does not publish; ship needs ship-pr or full-autonomy`);
     if (!this.enabled()) forbid('CODING_DISABLED', 'policy-governed agents are disabled on this instance');
     const presets = this.presets;
     if (!presets || !presets.isEnabled) return forbid('CODING_DISABLED', 'capability presets need agent policies, which are disabled on this instance');
@@ -339,6 +346,15 @@ export class CodingActionBroker implements ActionBroker {
       usage: { concurrentRuns }, preset
     });
     if (decision.decision !== 'ALLOW') forbid('ACTION_DENIED', `the policy gate refused the run (${decision.reasonCode})`);
+    if (ship !== null) {
+      // A verify command the gate would refuse could never let the run publish: refuse it before the agent works.
+      const argv = plainArgv(ship.verifyCommand);
+      if (!argv) return forbid('COMMAND_UNSUPPORTED', 'the verify command must be plain space-separated tokens');
+      const verify = this.policies.evaluate(request.ownerId, projectId, AgentActionDescriptorSchema.parse({ version: 1, actionClass: 'test', repository, command: argv }), {
+        usage: { concurrentRuns }, preset
+      });
+      if (verify.decision === 'DENY') forbid('ACTION_DENIED', `the policy gate refused the verify command (${verify.reasonCode})`);
+    }
     const workflowId = `wfl_${createHash('sha256').update(`${request.ownerId}\0${request.agentId}\0${request.agentGeneration}`).digest('hex').slice(0, 32)}`;
     const pinned = { globalRevisionId: decision.policy.globalRevisionId, projectRevisionId: decision.policy.projectRevisionId };
     this.database.prepare(`INSERT INTO interactive_coding_runs
@@ -346,7 +362,7 @@ export class CodingActionBroker implements ActionBroker {
        state, coding_phase, coding_started_at, policy_revision_json, next_attempt_at, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 'AGENT', ?, ?, ?, ?, ?)`).run(
       workflowId, request.ownerId, request.workspaceId, request.workspaceGeneration, request.agentId, request.agentGeneration,
-      projectId, repository, preset, JSON.stringify({ name: 'interactive agent', match: { repository } }),
+      projectId, repository, preset, JSON.stringify({ name: 'interactive agent', match: { repository }, ...(ship ? { action: { coding: ship } } : {}) }),
       now, JSON.stringify(pinned), now, now, now
     );
     const binding = this.binding(request.ownerId, workflowId);
@@ -359,6 +375,23 @@ export class CodingActionBroker implements ActionBroker {
     const row = this.database.prepare(`SELECT * FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
       .get(principalId, workspaceId, agentId, generation) as InteractiveRow | undefined;
     return row ? this.interactiveBindingOf(row) : undefined;
+  }
+
+  /** The status of the interactive run an agent generation was admitted under, if any. */
+  governedRun(principalId: string, workspaceId: string, agentId: string, generation: number): AgentGovernedRun | undefined {
+    const row = this.database.prepare(`SELECT id, preset, state, coding_phase, rule_snapshot_json, branch, commit_sha, pr_number, pr_url, error_code
+      FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
+      .get(principalId, workspaceId, agentId, generation) as {
+        id: string; preset: string; state: string; coding_phase: string; rule_snapshot_json: string; branch: string | null;
+        commit_sha: string | null; pr_number: number | null; pr_url: string | null; error_code: string | null;
+      } | undefined;
+    if (!row) return undefined;
+    const snapshot = JSON.parse(row.rule_snapshot_json) as { action?: { coding?: unknown } };
+    const parsed = AgentGovernedRunSchema.safeParse({
+      runId: row.id, preset: row.preset, state: row.state, phase: row.coding_phase, ships: snapshot.action?.coding !== undefined,
+      branch: row.branch, commitSha: row.commit_sha, prNumber: row.pr_number, prUrl: row.pr_url, errorCode: row.error_code
+    });
+    return parsed.success ? parsed.data : undefined;
   }
 
   /**
@@ -718,7 +751,7 @@ export class CodingActionBroker implements ActionBroker {
     const preset = CapabilityPresetSchema.safeParse(row.preset);
     if (!preset.success) return undefined;
     const snapshot = JSON.parse(row.rule_snapshot_json) as { action?: { coding?: unknown } };
-    const coding = snapshot.action?.coding === undefined ? null : CodingRuleActionSchema.safeParse(snapshot.action.coding);
+    const coding = snapshot.action?.coding === undefined ? null : CodingShipActionSchema.safeParse(snapshot.action.coding);
     if (coding !== null && !coding.success) return undefined;
     const parsed = JSON.parse(row.policy_revision_json) as { globalRevisionId?: string | null; projectRevisionId?: string | null };
     let usage: CodingUsage | null = null;

@@ -811,6 +811,7 @@ export class WorkspaceService {
       ? new AgentManager(config.agents, store, {
           workflowFor: (ownerId, workspaceId, agentId) => this.codingBroker?.workflowFor(ownerId, workspaceId, agentId) ?? null,
           permitsBrokeredOperations: (ownerId, workspaceId) => this.codingBroker?.permitsBrokeredSpawn(ownerId, workspaceId) === true,
+          governedRunFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.governedRun(ownerId, workspaceId, agentId, generation),
           admitPresetSpawn: (request) => {
             if (!this.codingBroker) throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
             this.codingBroker.admitInteractive(request);

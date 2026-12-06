@@ -1925,6 +1925,20 @@ Project execution policy. It never grants anything by itself:
   kill switch); `REQUIRE_APPROVAL` fails closed. Other agents of the same
   workspace keep the behaviour they had without presets and cannot reach the
   brokered tools. A spawn without a preset is unchanged.
+- **`ship-pr` publishes through the runner, never the agent.** With
+  `agent_spawn.ship` (`verifyCommand`, `baseBranch`, the caller's explicit
+  argument, refused below `ship-pr`) the run
+  ([`interactive-coding.ts`](../apps/runner/src/interactive-coding.ts)) first
+  records the checkout's HEAD as its base, which must be exactly the remote
+  base branch's commit (`BASE_UNVERIFIED` otherwise, so the pull request can
+  hold no commit nobody gated). Once the agent succeeded, the coding engine's
+  runner-owned steps run unchanged: verify, gated commit, create-only push of
+  that commit to a new `agent/preset-<run>` branch through the push verifier,
+  and the pull request, each with its receipt. Repository credentials stay in
+  the runner's push helper; a verify command the gate would refuse is refused
+  at admission. There is no owner wait for an interactive run, so a step held
+  for approval fails closed (`ACTION_DENIED:APPROVALS_DISABLED`). A run that
+  does not ship ends with its agent.
 
 ## Agent execution policies
 

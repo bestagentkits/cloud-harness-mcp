@@ -1,0 +1,233 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { CodingPhase, RunnerOperation } from '@cloud-harness/contracts';
+import type { CodingActionBroker } from './agent-governance/action-broker.js';
+import type { CodingGitPort } from './agent-governance/coding-git.js';
+import { CodingWorkflowEngine, type CodingPublishPort, type CodingWorkflowRow } from './automation-coding.js';
+import type { AutomationOperationResult } from './automation-service.js';
+
+const TICK_INTERVAL_MS = 2_000;
+/** Delay before an interactive run whose agent is still working is looked at again. */
+const AGENT_POLL_MS = 5_000;
+/** Delay before a base check that could not read the remote runs again. */
+const BASE_RETRY_MS = 5_000;
+/** Base checks in a row that could not read the remote before the run stops as BASE_UNVERIFIED. */
+const MAX_BASE_ATTEMPTS = 6;
+/** Due runs one pass looks at. */
+const BATCH = 20;
+const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
+const LIVE_AGENT = new Set(['SPAWNING', 'RUNNING', 'CANCELLING']);
+/** The run columns the coding engine and this driver may write; anything else is a programming error. */
+const WRITABLE = new Set([
+  'coding_phase', 'base_oid', 'branch', 'commit_sha', 'pr_number', 'pr_url', 'next_attempt_at', 'push_unverified_attempts', 'step_failures'
+]);
+
+type RunRow = {
+  id: string; owner_id: string; workspace_id: string; agent_id: string; agent_generation: number; resource_number: number;
+  rule_snapshot_json: string; project_id: string | null; coding_phase: string; base_oid: string | null; branch: string | null;
+  commit_sha: string | null; push_unverified_attempts: number; approval_generation: number; step_failures: number;
+};
+
+export type InteractiveCodingOptions = {
+  database: DatabaseSync;
+  broker: CodingActionBroker;
+  /** Owner-scoped runner operations, as the automation engine gets them. */
+  execute(ownerId: string, operation: RunnerOperation, input: Record<string, unknown>): Promise<AutomationOperationResult>;
+  /** Read-only Git inspection of the checkout. Without it a run that ships never commits (COMMIT_UNVERIFIED). */
+  git?: CodingGitPort | undefined;
+  /** The verified `git_push`. Without it a run that ships never pushes (COMMIT_UNVERIFIED). */
+  publish?: CodingPublishPort | undefined;
+  now?: () => number;
+  log?: ((record: Record<string, unknown>) => void) | undefined;
+};
+
+function outputOf(result: AutomationOperationResult): string {
+  const output = (result.data as { output?: unknown } | undefined)?.output;
+  return typeof output === 'string' ? output : '';
+}
+
+/**
+ * Drives the interactive runs that `agent_spawn` admitted under a capability preset. While the agent
+ * works, its brokered tools are decided action by action; this driver only watches it. A run that does
+ * not ship ends with its agent. A run that ships records its base first (the checkout's HEAD, which must
+ * be exactly the remote base branch's commit, so the pull request carries nothing the runner did not
+ * gate) and, once the agent succeeded, hands the run to the runner-owned steps of the coding engine:
+ * verify, commit, create-only `agent/` push and pull request, each decided by the gate, recorded and
+ * traced. Nothing here comes from the agent: the publish settings were the caller's explicit spawn
+ * arguments and the repository and project were resolved at admission. There is no approvals port, so a
+ * step the gate holds for approval fails closed. Turning coding off (the kill switch) fails every run.
+ */
+export class InteractiveCodingDriver {
+  private readonly database: DatabaseSync;
+  private readonly broker: CodingActionBroker;
+  private readonly engine: CodingWorkflowEngine;
+  private readonly execute: InteractiveCodingOptions['execute'];
+  private readonly now: () => number;
+  private readonly log: (record: Record<string, unknown>) => void;
+  private readonly steps = new Map<string, Promise<void>>();
+  private timer: NodeJS.Timeout | undefined;
+  private inFlight: Promise<void> | undefined;
+
+  constructor(options: InteractiveCodingOptions) {
+    this.database = options.database;
+    this.broker = options.broker;
+    this.execute = options.execute;
+    this.now = options.now ?? Date.now;
+    this.log = options.log ?? (() => undefined);
+    this.engine = new CodingWorkflowEngine(options.broker, {
+      call: async (ownerId, operation, input) => await this.call(ownerId, operation, input),
+      update: (id, fields) => this.update(id, fields),
+      fail: (id, code, fields) => { this.finish(id, 'FAILED', code, fields ?? {}); },
+      complete: (id, fields) => { this.finish(id, 'COMPLETED', null, fields); },
+      now: () => this.now(),
+      ...(options.git ? { git: options.git } : {}),
+      ...(options.publish ? { publish: options.publish } : {})
+    });
+  }
+
+  start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => { void this.schedule(); }, TICK_INTERVAL_MS);
+    this.timer.unref();
+  }
+
+  async stop(): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    await this.inFlight;
+    await Promise.all(this.steps.values());
+  }
+
+  /** Runs one pass and waits for the steps it launched. */
+  async tick(): Promise<void> {
+    await this.schedule();
+    await Promise.all(this.steps.values());
+  }
+
+  private async schedule(): Promise<void> {
+    if (this.inFlight) return await this.inFlight;
+    this.inFlight = this.pass().catch((error: unknown) => {
+      this.log({ event: 'interactive_coding_tick_failed', error: error instanceof Error ? error.name : 'unknown' });
+    }).finally(() => { this.inFlight = undefined; });
+    return await this.inFlight;
+  }
+
+  private async pass(): Promise<void> {
+    if (!this.broker.isEnabled) {
+      // The kill switch: every running interactive run stops, and with it its agent's brokered tools.
+      const running = this.database.prepare("SELECT id FROM interactive_coding_runs WHERE state IN ('RUNNING', 'WAITING_FOR_HUMAN')").all() as { id: string }[];
+      for (const { id } of running) this.finish(id, 'FAILED', 'CODING_DISABLED', {});
+      return;
+    }
+    const due = this.database.prepare(`SELECT id, owner_id, workspace_id, agent_id, agent_generation, resource_number, rule_snapshot_json, project_id,
+      coding_phase, base_oid, branch, commit_sha, push_unverified_attempts, approval_generation, step_failures
+      FROM interactive_coding_runs WHERE state = 'RUNNING' AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ${BATCH}`)
+      .all(this.now()) as RunRow[];
+    for (const row of due) {
+      if (this.steps.has(row.id)) continue;
+      const step = this.step(row).catch((error: unknown) => {
+        this.log({ event: 'interactive_coding_step_failed', error: error instanceof Error ? error.name : 'unknown' });
+        this.update(row.id, { next_attempt_at: this.now() + BASE_RETRY_MS });
+      }).finally(() => { this.steps.delete(row.id); });
+      this.steps.set(row.id, step);
+    }
+  }
+
+  private async step(row: RunRow): Promise<void> {
+    const engineRow: CodingWorkflowRow = { ...row, run_kind: 'interactive' };
+    if (row.coding_phase !== ('AGENT' satisfies CodingPhase)) return await this.engine.advance(engineRow);
+    const binding = this.broker.binding(row.owner_id, row.id);
+    if (!binding) {
+      this.finish(row.id, 'FAILED', 'CODING_RULE_INVALID', {});
+      return;
+    }
+    if (binding.coding !== null && row.base_oid === null) {
+      await this.recordBase(row, binding.coding.baseBranch);
+      return;
+    }
+    const status = this.agentStatus(row);
+    if (status !== null && LIVE_AGENT.has(status)) {
+      this.update(row.id, { next_attempt_at: this.now() + AGENT_POLL_MS });
+      return;
+    }
+    if (status !== 'SUCCEEDED') {
+      this.finish(row.id, 'FAILED', `CODING_AGENT_FAILED:${status ?? 'LOST'}`, {});
+      return;
+    }
+    if (binding.coding === null) {
+      this.finish(row.id, 'COMPLETED', null, { coding_phase: 'DONE' satisfies CodingPhase });
+      return;
+    }
+    this.update(row.id, { coding_phase: 'VERIFY' satisfies CodingPhase, next_attempt_at: this.now() });
+  }
+
+  /**
+   * Records the commit the run publishes on top of: the checkout's HEAD, which must be exactly the remote
+   * base branch's commit. A checkout ahead of it (earlier local commits, or the agent's own) would put
+   * commits nobody gated into the pull request, so the run stops as BASE_UNVERIFIED. A remote that cannot
+   * be read is asked again a bounded number of times.
+   */
+  private async recordBase(row: RunRow, baseBranch: string): Promise<void> {
+    const log = await this.call(row.owner_id, 'git_log', { workspaceId: row.workspace_id, limit: 1 });
+    const head = outputOf(log).split('\t')[0]?.trim() ?? '';
+    const remote = await this.call(row.owner_id, 'github_read', { workspaceId: row.workspace_id, action: 'ref_get', ref: `refs/heads/${baseBranch}` });
+    let parsed: { exists?: unknown; oid?: unknown } | undefined;
+    try {
+      parsed = remote.ok ? JSON.parse(outputOf(remote)) as { exists?: unknown; oid?: unknown } : undefined;
+    } catch {
+      parsed = undefined;
+    }
+    const readable = log.ok && SHA.test(head) && (parsed?.exists === false || (parsed?.exists === true && typeof parsed.oid === 'string'));
+    if (!readable) {
+      const attempts = row.step_failures + 1;
+      if (attempts >= MAX_BASE_ATTEMPTS) this.finish(row.id, 'FAILED', 'BASE_UNVERIFIED', {});
+      else this.update(row.id, { step_failures: attempts, next_attempt_at: this.now() + BASE_RETRY_MS });
+      return;
+    }
+    if (parsed?.exists !== true || parsed.oid !== head) {
+      this.finish(row.id, 'FAILED', 'BASE_UNVERIFIED', {});
+      return;
+    }
+    this.update(row.id, { base_oid: head, step_failures: 0, next_attempt_at: this.now() });
+  }
+
+  /** The admitted agent generation's status; null when it no longer exists. */
+  private agentStatus(row: RunRow): string | null {
+    const present = this.database.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get();
+    if (!present) return null;
+    const agent = this.database.prepare('SELECT status FROM agents WHERE owner_id = ? AND id = ? AND generation = ?')
+      .get(row.owner_id, row.agent_id, row.agent_generation) as { status: string } | undefined;
+    return agent?.status ?? null;
+  }
+
+  private async call(ownerId: string, operation: RunnerOperation, input: Record<string, unknown>): Promise<AutomationOperationResult> {
+    try {
+      return await this.execute(ownerId, operation, input);
+    } catch (error) {
+      const record = error as { code?: unknown; retryable?: unknown };
+      if (typeof record?.code === 'string') return { ok: false, error: { code: record.code, retryable: record.retryable === true } };
+      this.log({ event: 'interactive_coding_operation_failed', operation, error: error instanceof Error ? error.name : 'unknown' });
+      return { ok: false, error: { code: 'INTERNAL', retryable: true } };
+    }
+  }
+
+  private assignments(fields: Record<string, string | number | null>): { sql: string; values: (string | number | null)[] } {
+    for (const key of Object.keys(fields)) {
+      if (!WRITABLE.has(key)) throw new Error(`interactive run column ${key} is not writable`);
+    }
+    return { sql: Object.keys(fields).map((key) => `, ${key} = ?`).join(''), values: Object.values(fields) };
+  }
+
+  /** Updates a run that is still running; false when it already ended. */
+  private update(id: string, fields: Record<string, string | number | null>): boolean {
+    const { sql, values } = this.assignments(fields);
+    const result = this.database.prepare(`UPDATE interactive_coding_runs SET updated_at = ?${sql} WHERE id = ? AND state = 'RUNNING'`)
+      .run(this.now(), ...values, id);
+    return Number(result.changes) === 1;
+  }
+
+  private finish(id: string, state: 'FAILED' | 'COMPLETED', code: string | null, fields: Record<string, string | number | null>): void {
+    const { sql, values } = this.assignments(fields);
+    this.database.prepare(`UPDATE interactive_coding_runs SET state = ?, error_code = ?, updated_at = ?${sql}
+      WHERE id = ? AND state IN ('RUNNING', 'WAITING_FOR_HUMAN')`).run(state, code === null ? null : code.slice(0, 100), this.now(), ...values, id);
+  }
+}

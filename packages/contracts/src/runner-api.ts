@@ -3,6 +3,7 @@ import { AgentIdSchema, IdempotencyKeySchema, WorkspaceIdSchema, WorkspaceNetwor
 import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
 import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
+import { CapabilityPresetSchema } from './capability-presets.js';
 
 /**
  * The API tells the runner how long it waits for one request (its `requestTimeoutMs`), so work that answers with
@@ -535,6 +536,23 @@ export const AgentRunStatusSchema = z.object({
   resumable: z.boolean()
 }).strict();
 
+/**
+ * The policy-governed run of an agent spawned with a capability preset: its state, the runner-owned
+ * publish phase when it ships, and what it published. Present only for such an agent.
+ */
+export const AgentGovernedRunSchema = z.object({
+  runId: z.string().regex(/^wfl_[a-f0-9]{32}$/u),
+  preset: CapabilityPresetSchema,
+  state: z.enum(['RUNNING', 'WAITING_FOR_HUMAN', 'COMPLETED', 'FAILED', 'CANCELLED']),
+  phase: z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'DONE', 'BLOCKED']),
+  ships: z.boolean(),
+  branch: z.string().max(255).nullable(),
+  commitSha: z.string().max(64).nullable(),
+  prNumber: z.number().int().positive().nullable(),
+  prUrl: z.string().max(2_048).nullable(),
+  errorCode: z.string().max(100).nullable()
+}).strict();
+
 export const AgentLiveStatusDataSchema = z.object({
   agentId: AgentIdSchema,
   workspaceId: WorkspaceIdSchema,
@@ -564,7 +582,9 @@ export const AgentLiveStatusDataSchema = z.object({
   run: AgentRunStatusSchema.optional(),
   continuedFrom: AgentIdSchema.nullable().optional(),
   // Present only for an agent on a runtime other than the default pi-coding engine.
-  runtime: AgentRuntimeKindSchema.optional()
+  runtime: AgentRuntimeKindSchema.optional(),
+  // Present only for an agent spawned with a capability preset.
+  governedRun: AgentGovernedRunSchema.optional()
 }).strict();
 
 export const AgentCompactedStatusDataSchema = z.object({
@@ -688,6 +708,7 @@ export type AgentLeaseAccounting = z.infer<typeof AgentLeaseAccountingSchema>;
 export type AgentLineageSpend = z.infer<typeof AgentLineageSpendSchema>;
 export type AgentTerminalReasonCode = z.infer<typeof AgentTerminalReasonCodeSchema>;
 export type AgentStatusData = z.infer<typeof AgentStatusDataSchema>;
+export type AgentGovernedRun = z.infer<typeof AgentGovernedRunSchema>;
 export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
 export type AgentSpawnData = z.infer<typeof AgentSpawnDataSchema>;
 export type AgentLogsData = z.infer<typeof AgentLogsDataSchema>;

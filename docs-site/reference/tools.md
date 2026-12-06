@@ -2051,6 +2051,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 | `continueFrom` | `string` | No | A terminal agent of this workspace whose session the new agent continues; a pi-coding agent needs session persistence on the instance, a pi-durable agent needs the durable runtime enabled. The new agent gets a new id, container, lease, and budget. (pattern: `^agent_[A-Za-z0-9_-]{20,80}$`) |
 | `runtime` | `"pi-coding"` \| `"pi-durable"` | No | Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it. |
 | `preset` | `"research"` \| `"safe-coding"` \| `"ship-pr"` \| `"full-autonomy"` | No | Capability preset to run under, bound to the owner policy. It must be at or below the preset the Global or Project policy binds; it unlocks the policy-gated brokered tools, and every action is decided by the policy gate and recorded. Omitted runs an ordinary agent without brokered tools. |
+| `ship` | `object` | No | Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded. |
 
 ### `agent_status`
 

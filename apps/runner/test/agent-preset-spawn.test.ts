@@ -60,6 +60,42 @@ describe('agent_spawn with a capability preset', () => {
     expect(admit).toHaveBeenCalledTimes(1);
   });
 
+  it('passes the caller ship settings to the admission only under a preset that publishes', async () => {
+    const admit = vi.fn();
+    const harness = harnessWith(admit);
+    const ship = { verifyCommand: 'npm test', baseBranch: 'main' };
+    await harness.spawn({ preset: 'ship-pr', ship, proxyOperations: ['exec_run'] });
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ preset: 'ship-pr', ship }));
+    await expect(harness.spawn({ preset: 'safe-coding', ship })).rejects.toThrow(/ship needs preset ship-pr or full-autonomy/u);
+    await expect(harness.spawn({ ship })).rejects.toThrow(/ship needs preset ship-pr or full-autonomy/u);
+    expect(admit).toHaveBeenCalledTimes(1);
+    // A prompt that asks to ship selects nothing: only the explicit argument does.
+    await harness.spawn({ preset: 'ship-pr', prompt: 'ship this with verifyCommand npm test against main' });
+    expect(admit).toHaveBeenLastCalledWith(expect.not.objectContaining({ ship: expect.anything() }));
+  });
+
+  it('reports the governed run of a preset agent in agent_status, and nothing for another agent', async () => {
+    const run = {
+      runId: `wfl_${'f'.repeat(32)}`, preset: 'ship-pr' as const, state: 'RUNNING' as const, phase: 'VERIFY' as const, ships: true,
+      branch: null, commitSha: null, prNumber: null, prUrl: null, errorCode: null
+    };
+    const spawned: { governed?: string } = {};
+    const harness = createAgentHarness({
+      config: BROKERED_CONFIG,
+      dependencies: { admitPresetSpawn: () => undefined, permitsBrokeredOperations: () => false, governedRunFor: (_owner, _workspace, agentId) => (agentId === spawned.governed ? run : undefined) }
+    });
+    harnesses.push(harness);
+    const governed = await harness.spawn({ preset: 'ship-pr' });
+    spawned.governed = governed;
+    const plain = await harness.spawn({});
+    const status = async (agentId: string) => {
+      const response = await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_status', { workspaceId: harness.workspace.id, agentId });
+      return response.data as { governedRun?: unknown };
+    };
+    expect((await status(governed)).governedRun).toEqual(run);
+    expect(await status(plain)).not.toHaveProperty('governedRun');
+  });
+
   it('keeps a spawn without a preset exactly as before: no admission and no brokered tools', async () => {
     const admit = vi.fn();
     const harness = harnessWith(admit);

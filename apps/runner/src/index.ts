@@ -14,6 +14,8 @@ import { SqliteGitHubInstallationStore } from './github-installation-sqlite-stor
 import { MetadataStore } from './metadata-store.js';
 import { McpEventService } from './mcp-event-service.js';
 import { AutomationService, type AutomationOperationResult } from './automation-service.js';
+import { InteractiveCodingDriver } from './interactive-coding.js';
+import { createCodingGitPort } from './agent-governance/coding-git.js';
 import { AgentPolicyService } from './agent-governance/policy-service.js';
 import { CodingActionBroker } from './agent-governance/action-broker.js';
 import { DEFAULT_NPM_REGISTRY } from './package-builder.js';
@@ -219,6 +221,18 @@ const automations = new AutomationService({
   }
 });
 automations.start();
+// Interactive runs admitted under a capability preset: watched while their agent works, and published
+// through the same runner-owned coding steps when the caller asked the run to ship.
+const interactiveCoding = new InteractiveCodingDriver({
+  database: store.database,
+  broker: codingBroker,
+  execute: async (ownerId, operation, input) => await automationResult(async () => await service.execute(ownerId, operation, input)),
+  git: createCodingGitPort(async (ownerId, workspaceId, args, signal) => await service.runCodingGit(ownerId, workspaceId, args, signal)),
+  publish: async (ownerId, input, verifier) =>
+    await automationResult(async () => await service.execute(ownerId, 'git_push', input, undefined, { pushVerifier: verifier })),
+  log: (record) => logger.warn(record, 'interactive coding')
+});
+interactiveCoding.start();
 // Agent trace retention: traces past their retention period are removed hourly in bounded,
 // yielding batches, also while traces are disabled. A failure is logged and retried on the next
 // tick, and a tick never overlaps a purge still in progress. Shutdown aborts the purge between
@@ -267,6 +281,7 @@ async function shutdown(signal: string) {
   agentTracePurgeAbort.abort();
   await agentTracePurgeRunning;
   await automations.stop();
+  await interactiveCoding.stop();
   await notificationDispatcher.stop();
   await service.stop();
   metadata.close();

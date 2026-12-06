@@ -456,6 +456,20 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   revision. Each brokered call then writes a coding action receipt and a trace
   span, and a policy edit, a new workspace generation, the kill switch or an
   exhausted budget stops the next one. Without `preset` the spawn is unchanged.
+- `agent_spawn.ship` (optional, `{verifyCommand, baseBranch}`) asks the runner
+  to publish the agent's change once the agent succeeds. It needs preset
+  `ship-pr` or `full-autonomy` (otherwise `FORBIDDEN`), and a verify command
+  the policy would refuse is `FORBIDDEN` at spawn. The checkout's HEAD must be
+  exactly the remote `baseBranch` commit; the runner then verifies, commits as
+  the runner identity, pushes a new `agent/preset-<run>` branch create-only and
+  opens a pull request against `baseBranch`, each step decided by the policy
+  gate and recorded as a receipt. A step the policy holds for approval, a
+  failed verify, a moved HEAD or a failed agent ends the run without
+  publishing. The run never merges. `agent_status.governedRun` reports a
+  preset agent's run: `state`, the publish `phase`, `branch`, `commitSha`,
+  `prNumber`, `prUrl` and the `errorCode` that ended it (`BASE_UNVERIFIED`,
+  `CODING_AGENT_FAILED:<status>`, `CODING_VERIFY_FAILED`, `HEAD_MOVED`,
+  `ACTION_DENIED:<reason>` and the other coding codes).
   When the owner has set an aggregate model spend policy (daily or monthly,
   for the principal or for one model profile) or configured
   `AGENT_MAX_COST_MICROS_PER_LINEAGE`, the spawn also reserves its

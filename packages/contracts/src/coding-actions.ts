@@ -150,6 +150,12 @@ export const CodingRuleActionSchema = z.object({
     .refine((value) => value.split('/').every((part) => part.length > 0 && !part.startsWith('.') && !part.endsWith('.lock')) && !value.endsWith('.'), 'invalid base branch')
 }).strict();
 
+/**
+ * What an interactive `ship-pr` run publishes: the rule fields without a project, which an interactive run
+ * takes from its workspace environment, never from the caller.
+ */
+export const CodingShipActionSchema = CodingRuleActionSchema.omit({ projectId: true });
+
 export const CodingWorkflowSummarySchema = z.object({
   projectId: AgentPolicyProjectIdSchema,
   phase: CodingPhaseSchema,
@@ -166,6 +172,7 @@ export type CodingActionStep = z.infer<typeof CodingActionStepSchema>;
 export type CodingPhase = z.infer<typeof CodingPhaseSchema>;
 export type CodingErrorCode = z.infer<typeof CodingErrorCodeSchema>;
 export type CodingActionOutcome = z.infer<typeof CodingActionOutcomeSchema>;
+export type CodingShipAction = z.infer<typeof CodingShipActionSchema>;
 export type CodingActionRequest = z.infer<typeof CodingActionRequestSchema>;
 export type CodingActionReceipt = z.infer<typeof CodingActionReceiptSchema>;
 export type CodingRuleAction = z.infer<typeof CodingRuleActionSchema>;

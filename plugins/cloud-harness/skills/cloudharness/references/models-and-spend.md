@@ -154,6 +154,14 @@ owner. No MCP tool sets or clears the default.
   `PRESET_COMMAND_EXCLUDED` (`research` runs only read-only programs) or
   `PRESET_PROTECTED_PATH` (CI definitions and secret files); report it rather
   than working around it.
+- `agent_spawn.ship: {verifyCommand, baseBranch}` (only with `ship-pr` or
+  `full-autonomy`) makes the runner verify, commit, push a new
+  `agent/preset-<run>` branch and open a pull request after the agent
+  succeeds. Spawn from a clean checkout of the remote base branch
+  (`BASE_UNVERIFIED` otherwise), and do not commit or push from the agent:
+  the runner publishes, and a moved HEAD stops the run. Poll
+  `agent_status.governedRun` for `phase`, `prUrl` and `errorCode`; the
+  publish steps run after the agent itself has `SUCCEEDED`.
 - The result is `{profile, replayed, activation: "dashboard_required"}` and the
   profile is always `DISABLED`. Tell the owner to review its limits, prices,
   and proxy operations and activate it: a create is not checked against a

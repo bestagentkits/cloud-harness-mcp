@@ -87,6 +87,14 @@ at or below the global one. It is also the widest preset an interactive
 `agent_spawn` may ask for; a caller can ask for a narrower one, never a wider
 one. The **Effective policy** view shows the preset that applies.
 
+Under **Ship pull requests** a caller can also pass `ship` to `agent_spawn`
+with a verify command and a base branch. When the agent finishes, the runner
+runs the verify command, commits the change, pushes a new `agent/preset-…`
+branch and opens a pull request, each step decided by this policy and listed in
+the run's receipts. Keep the verify command in the policy's command scope,
+otherwise the spawn is refused. A step this policy holds for approval stops the
+run instead of waiting, and the runner never merges.
+
 ## Execution-risk advisor
 
 The **Execution-risk advisor** section lets TypeSafe Jev clear routine

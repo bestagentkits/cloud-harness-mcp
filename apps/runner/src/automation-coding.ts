@@ -74,6 +74,11 @@ export type CodingWorkflowRow = {
   push_unverified_attempts?: number | null;
   /** How many times the workflow paused for an owner decision. */
   approval_generation?: number | null;
+  /**
+   * `interactive`: a run an `agent_spawn` under a capability preset admitted, which resolves no issue,
+   * so its branch, commit message and pull request name the run instead of an issue number.
+   */
+  run_kind?: 'interactive' | undefined;
 };
 
 /** What the automation engine lends the coding engine: owner-scoped operations and guarded workflow updates. */
@@ -215,6 +220,22 @@ function instant(value: unknown): number | null {
  */
 export function codingBranch(resourceNumber: number, workflowId: string): string {
   return `${CODING_LIMITS.branchPrefix}${resourceNumber}-${workflowId.slice(4, 12)}`;
+}
+
+/** The branch an interactive run publishes, derived only from its run id. */
+export function interactiveBranch(workflowId: string): string {
+  return `${CODING_LIMITS.branchPrefix}preset-${workflowId.slice(4, 16)}`;
+}
+
+/** The message an interactive run commits with, in the form Git stores it (see `codingCommitMessage`). */
+export function interactiveCommitMessage(workflowId: string): string {
+  return [
+    'feat: apply an interactive agent change',
+    '',
+    'Automated change by a Cloud Harness agent under a capability preset, verified by the runner before it was committed.',
+    '',
+    workflowTrailer(workflowId)
+  ].join('\n');
 }
 
 /** The trailer that marks a commit as this workflow's own. */
@@ -516,7 +537,7 @@ export class CodingWorkflowEngine {
       this.host.fail(row.id, 'COMMIT_UNVERIFIED');
       return;
     }
-    const branch = row.branch ?? codingBranch(row.resource_number, row.id);
+    const branch = row.branch ?? (row.run_kind === 'interactive' ? interactiveBranch(row.id) : codingBranch(row.resource_number, row.id));
     if (!row.branch && !this.host.update(row.id, { branch })) return;
     const stepKey = `automation:${row.id}:commit`;
     // A commit the owner approved runs under its resume key; its first receipt holds the refusal.
@@ -718,12 +739,7 @@ export class CodingWorkflowEngine {
     const created = await this.host.call(row.owner_id, 'github_action', {
       workspaceId,
       action: 'pr_create',
-      title: bounded(`Resolve #${row.resource_number}: ${this.snapshotOf(row).name}`, 256),
-      body: [
-        `Closes #${row.resource_number}`,
-        '',
-        `Opened by the Cloud Harness coding automation for workflow \`${row.id}\`. The change was verified with \`${binding.coding.verifyCommand}\` before it was committed. Review it before merging; the automation never merges.`
-      ].join('\n'),
+      ...this.pullRequestText(row, binding),
       head: branch,
       // Always explicit: the provider's default base is never relied on.
       base: baseBranch
@@ -1039,7 +1055,27 @@ export class CodingWorkflowEngine {
   }
 
   private commitMessage(row: CodingWorkflowRow): string {
+    if (row.run_kind === 'interactive') return interactiveCommitMessage(row.id);
     return codingCommitMessage(row.resource_number, this.snapshotOf(row).name, row.id);
+  }
+
+  /** The pull request's title and body; an interactive run resolves no issue, so it closes none. */
+  private pullRequestText(row: CodingWorkflowRow, binding: PublishableBinding): { title: string; body: string } {
+    const verified = `The change was verified with \`${binding.coding.verifyCommand}\` before it was committed.`;
+    if (row.run_kind === 'interactive') {
+      return {
+        title: `Agent change from preset run ${row.id.slice(4, 16)}`,
+        body: `Opened by a Cloud Harness agent run under the \`${binding.preset ?? 'unknown'}\` capability preset (\`${row.id}\`). ${verified} Review it before merging.`
+      };
+    }
+    return {
+      title: bounded(`Resolve #${row.resource_number}: ${this.snapshotOf(row).name}`, 256),
+      body: [
+        `Closes #${row.resource_number}`,
+        '',
+        `Opened by the Cloud Harness coding automation for workflow \`${row.id}\`. ${verified} Review it before merging; the automation never merges.`
+      ].join('\n')
+    };
   }
 
   /**
