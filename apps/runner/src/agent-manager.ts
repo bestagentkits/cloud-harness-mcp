@@ -1784,7 +1784,7 @@ export class AgentManager {
   }
 
   private async finishTerminal(context: RuntimeContext, state: AgentStatus, reason: string | null): Promise<void> {
-    const reported: TerminalAgentStatus = state === 'SPAWNING' || state === 'RUNNING' || state === 'CANCELLING' ? 'FAILED' : state;
+    const reported: TerminalAgentStatus = state === 'SPAWNING' || state === 'RUNNING' || state === 'CANCELLING' || state === 'WAITING_FOR_HUMAN' || state === 'CONTINUED' ? 'FAILED' : state;
     await this.claimSettlement(context.record.id, reported, async (claim) => {
       const { decided } = claim();
       const current = this.repository.findAgent(context.record.ownerId, context.record.workspaceId, context.record.id);

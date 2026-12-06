@@ -31,7 +31,10 @@ const STATUS_TRANSITIONS: Record<AgentStatus, readonly AgentStatus[]> = {
   CANCELLED: [],
   TIMED_OUT: [],
   LIMIT_EXCEEDED: [],
-  INTERRUPTED: []
+  INTERRUPTED: [],
+  // Projected from an agent's park record for reads; never stored on the agent row.
+  WAITING_FOR_HUMAN: [],
+  CONTINUED: []
 };
 
 /** The on-disk sizes of the durable runtime's per-lineage session databases, as the runner last measured them. */
