@@ -351,6 +351,22 @@ describe('Project knowledge injection and suggestions', () => {
     expect(rotated.content).toContain('now ');
   });
 
+  it('retires unredacted v10 copies at runner start when the owner redactor cannot be built', async () => {
+    const { service, store, metadata, ownerId } = await boundWorkspace();
+    const legacy = store.createMemory({ principalId: ownerId, scope: 'owner', name: 'marked', content: 'token tok_live_project_secret_42' });
+    const copyId = `kn_${legacy.id.slice(4)}`;
+    // The schema v18 repair links a verbatim v10 copy and marks it out of date.
+    store.database.prepare(`
+      INSERT INTO knowledge_items (id, principal_id, kind, scope, project_id, workspace_id, source_memory_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
+      VALUES (?, ?, 'memory', 'owner', NULL, NULL, ?, 'marked', 'token tok_live_project_secret_42', ?, NULL, NULL, 1, 1, 0, NULL, NULL, '{}')
+    `).run(copyId, ownerId, legacy.id, 'c'.repeat(64));
+    const failing = vi.spyOn(metadata, 'listGlobalSecrets').mockImplementation(() => { throw new Error('keyring unavailable'); });
+    service.copyPendingMemoriesToKnowledge();
+    failing.mockRestore();
+    expect(store.knowledge.readItem({ principalId: ownerId, id: copyId })).toBeNull();
+    expect(store.knowledge.pendingMemoryCopies(ownerId, Date.now())).toBe(0);
+  });
+
   it('keeps repository knowledge to the workspace\'s own checkouts and derives the repository key itself', async () => {
     const { service, store, ownerId, workspaceId } = await boundWorkspace();
     for (const alias of ['api', 'docs']) mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', alias), { recursive: true });

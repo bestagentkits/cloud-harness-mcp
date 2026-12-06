@@ -118,6 +118,24 @@ describe('knowledge kinds, repository scope and the memory migration', () => {
     }
   });
 
+  it('stamps a rewritten copy no older than its memory, so it settles after the clock steps back', () => {
+    const { store, principalId } = open();
+    try {
+      const memory = store.createMemory({ principalId, scope: 'owner', name: 'future', content: 'body' });
+      expect(store.knowledge.migrateMemories({ principalId, dryRun: false, limit: 10, cleaner })).toMatchObject({ copied: 1 });
+      // The memory was written by a clock that later stepped back.
+      const ahead = Date.now() + 3_600_000;
+      store.database.prepare('UPDATE memories SET updated_at = ? WHERE id = ?').run(ahead, memory.id);
+      expect(store.knowledge.migrateMemories({ principalId, dryRun: false, limit: 10, cleaner })).toMatchObject({ updated: 1 });
+      const row = store.database.prepare('SELECT updated_at FROM knowledge_items WHERE id = ?').get(knowledgeIdForMemory(memory.id)) as { updated_at: number };
+      expect(row.updated_at).toBe(ahead);
+      expect(store.knowledge.pendingMemoryCopies(principalId, Date.now())).toBe(0);
+      expect(store.knowledge.migrateMemories({ principalId, dryRun: false, limit: 10, cleaner })).toMatchObject({ updated: 0, unchanged: 1 });
+    } finally {
+      store.close();
+    }
+  });
+
   it('retires the copy when its memory is deleted', () => {
     const { store, principalId } = open();
     try {

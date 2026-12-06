@@ -169,6 +169,43 @@ describe('state schema v18', () => {
     }
   });
 
+  it('retires a marked v10 copy that cannot be rewritten and keeps owner-deleted copies deleted', () => {
+    const { store, path } = open();
+    const secret = 'synthetic-v10-secret-conflict-42';
+    const ids: Record<string, string> = {};
+    let principalId = '';
+    try {
+      principalId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+      const renamed = store.createMemory({ principalId, scope: 'owner', name: 'deploy', content: `token ${secret}` });
+      const dropped = store.createMemory({ principalId, scope: 'owner', name: 'dropped', content: `token ${secret}` });
+      downgradeStateSchemaToV17(store.database);
+      const insert = store.database.prepare(`
+        INSERT INTO knowledge_items (id, principal_id, kind, scope, project_id, workspace_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
+        VALUES (?, ?, 'memory', 'owner', NULL, NULL, ?, ?, ?, NULL, NULL, 1, 1, 1, NULL, ?, '{}')
+      `);
+      // v10 copied an earlier title; the memory's current title is now taken by another owner item.
+      ids.renamed = `kn_${renamed.id.slice(4)}`;
+      insert.run(ids.renamed, principalId, 'deploy (draft)', `token ${secret}`, 'c'.repeat(64), null);
+      ids.dropped = `kn_${dropped.id.slice(4)}`;
+      insert.run(ids.dropped, principalId, 'dropped', `token ${secret}`, 'c'.repeat(64), 7);
+    } finally {
+      store.close();
+    }
+    const reopened = new StateStore(path);
+    try {
+      reopened.knowledge.createItem({ principalId, kind: 'memory', scope: 'owner', title: 'deploy', content: 'someone else' });
+      const result = reopened.knowledge.migrateMemories({ principalId, dryRun: false, limit: 10, cleaner: () => (text) => text.split(secret).join('[REDACTED]') });
+      expect(result.conflicts).toEqual([{ memoryId: expect.stringMatching(/^mem_/), scope: 'owner', reason: 'title_in_use' }]);
+      expect(reopened.knowledge.readItem({ principalId, id: ids.renamed! })).toBeNull();
+      expect(reopened.knowledge.listItems({ principalId, limit: 50 }).items.some((entry) => entry.content.includes(secret))).toBe(false);
+      // The owner deleted this copy before the upgrade; it is neither rewritten nor revived.
+      expect(item(reopened.database, ids.dropped!)!.deleted_at).toBe(7);
+      expect(reopened.knowledge.pendingMemoryCopies(principalId, Date.now())).toBe(0);
+    } finally {
+      reopened.close();
+    }
+  });
+
   it('refuses to downgrade while note, runbook or repository knowledge exists, and drops it only with consent', () => {
     const { store } = open();
     try {

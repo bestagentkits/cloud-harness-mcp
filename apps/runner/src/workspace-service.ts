@@ -1865,7 +1865,8 @@ export class WorkspaceService {
    * batches, once at runner start, so agent admission (which reads only knowledge) keeps every
    * repository note after the upgrade without waiting for the owner. Each copy goes through the same
    * redaction as the Dashboard copy, copies the owner deleted stay deleted, and a failure never
-   * stops startup: the Dashboard copy reports what is left.
+   * stops startup: the Dashboard copy reports what is left. An unredacted schema v10 copy that
+   * cannot be rewritten (a conflict, a skip, or a redactor that cannot be built) is retired.
    */
   copyPendingMemoriesToKnowledge(): void {
     const now = Date.now();
@@ -1887,7 +1888,13 @@ export class WorkspaceService {
           cursor = result.nextCursor;
         } while (cursor);
       } catch {
-        // Left for the owner's Dashboard copy, which reports the notes it cannot copy.
+        // Left for the owner's Dashboard copy, which reports the notes it cannot copy. An unredacted
+        // v10 copy is not left readable meanwhile: it is retired, failing closed.
+        try {
+          this.store.knowledge.retireUnrewrittenImportedCopies(principalId, Date.now());
+        } catch {
+          // Startup never stops on the copy.
+        }
       }
     }
   }

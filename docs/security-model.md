@@ -2602,7 +2602,11 @@ store, its search index or an admission block. A copy that cannot be redacted or
 written is retired instead, and the schema v18 upgrade moves no copy into a
 scope that admission reads. The unredacted copies schema v10 made are marked out
 of date by the v18 upgrade, so the copy at runner start rewrites each one the
-owner has not deleted through the same redaction. The migration never edits or deletes a memory and reports conflicts by
+owner has not deleted through the same redaction; one it cannot rewrite (a
+title conflict, a skipped or invalid memory, or a redactor that cannot be
+built) is retired rather than left readable. Redaction covers only the current
+values of active secrets: an archived, deleted or rotated-away value is not
+removed from a copy. The migration never edits or deletes a memory and reports conflicts by
 id and reason, never by title or content.
 
 Post-run "Save as Project Knowledge" suggestions are built from runner-recorded

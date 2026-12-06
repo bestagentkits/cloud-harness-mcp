@@ -651,34 +651,42 @@ export class KnowledgeStore {
    * Copies one legacy memory into knowledge, or brings an earlier copy up to date. It never
    * touches the memory itself. Title and content pass `clean` first, tags that knowledge cannot
    * hold are dropped, and the copy keeps the memory's expiry and trust labels. A copy the owner
-   * deleted stays deleted unless `revive` is set (a later write of the memory itself). Runs inside
-   * the caller's transaction; `dryRun` reports the outcome without writing.
+   * deleted stays deleted unless `revive` is set (a later write of the memory itself). A copy the
+   * schema v18 repair marked as an unredacted v10 copy (`updated_at = 0`) that cannot be rewritten
+   * (conflict or skip) is retired instead of being left readable. Runs inside the caller's
+   * transaction; `dryRun` reports the outcome without writing.
    */
   mirrorMemoryInTransaction(memory: MemoryMirrorSource, clean: (text: string) => string, options: { dryRun: boolean; revive: boolean; now: number }): MemoryMirrorOutcome {
     const id = knowledgeIdForMemory(memory.id);
+    const existing = this.database.prepare(`
+      SELECT * FROM knowledge_items WHERE principal_id = ? AND (id = ? OR source_memory_id = ?) ORDER BY id = ? DESC LIMIT 1
+    `).get(memory.principalId, id, memory.id, id) as unknown as KnowledgeItemRow | undefined;
+    const failClosed = (outcome: MemoryMirrorOutcome): MemoryMirrorOutcome => {
+      if (!options.dryRun && existing && existing.deleted_at === null && existing.updated_at === 0) {
+        this.retireItemInTransaction(memory.principalId, existing.id, options.now);
+      }
+      return outcome;
+    };
     const cleanName = clean(memory.name);
     const cleanContent = clean(memory.content);
     // Only a change the cleaner made counts as a redaction, not trimming or truncation.
     const redacted = cleanName !== memory.name || cleanContent !== memory.content;
     const title = cleanName.trim().slice(0, KNOWLEDGE_TITLE_MAX);
     const content = cleanContent.slice(0, KNOWLEDGE_CONTENT_MAX);
-    if (title.length === 0) return { outcome: 'conflict', redacted, reason: 'invalid_title' };
+    if (title.length === 0) return failClosed({ outcome: 'conflict', redacted, reason: 'invalid_title' });
     const tags = Array.from(new Set(memory.tags.map((tag) => tag.trim().toLowerCase()).filter((tag) => KNOWLEDGE_TAG_PATTERN.test(tag)))).slice(0, KNOWLEDGE_TAGS_MAX).sort();
     const repositoryKey = memory.scope === 'repository' ? memory.repositoryKey : null;
     const workspaceId = memory.scope === 'workspace' ? memory.workspaceId : null;
     if (memory.scope === 'repository' && (!repositoryKey || !REPOSITORY_KEY_PATTERN.test(repositoryKey))) {
-      return { outcome: 'skipped', redacted };
+      return failClosed({ outcome: 'skipped', redacted });
     }
     if (memory.scope === 'workspace') {
       const workspace = workspaceId ? this.database.prepare('SELECT 1 AS present FROM workspaces WHERE id = ?').get(workspaceId) : undefined;
-      if (!workspace) return { outcome: 'conflict', redacted, reason: 'workspace_gone' };
+      if (!workspace) return failClosed({ outcome: 'conflict', redacted, reason: 'workspace_gone' });
     }
     // An id taken by another principal can only be a collision; it is never read or changed.
     const owner = this.database.prepare('SELECT principal_id FROM knowledge_items WHERE id = ?').get(id) as { principal_id: string } | undefined;
-    if (owner && owner.principal_id !== memory.principalId) return { outcome: 'skipped', redacted };
-    const existing = this.database.prepare(`
-      SELECT * FROM knowledge_items WHERE principal_id = ? AND (id = ? OR source_memory_id = ?) ORDER BY id = ? DESC LIMIT 1
-    `).get(memory.principalId, id, memory.id, id) as unknown as KnowledgeItemRow | undefined;
+    if (owner && owner.principal_id !== memory.principalId) return failClosed({ outcome: 'skipped', redacted });
     if (existing && existing.deleted_at !== null && !options.revive) return { outcome: 'skipped', redacted };
     const sameTitle = `
       FROM knowledge_items
@@ -686,7 +694,7 @@ export class KnowledgeStore {
         AND (scope = 'owner' OR (scope = 'repository' AND repository_key = ?) OR (scope = 'workspace' AND workspace_id = ?))`;
     const sameTitleArgs = [memory.principalId, memory.scope, title, existing?.id ?? id, repositoryKey ?? '', workspaceId ?? ''] as const;
     const titleTaken = this.database.prepare(`SELECT 1 AS taken ${sameTitle} AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`).get(...sameTitleArgs, options.now);
-    if (titleTaken) return { outcome: 'conflict', redacted, reason: 'title_in_use' };
+    if (titleTaken) return failClosed({ outcome: 'conflict', redacted, reason: 'title_in_use' });
 
     const contentSha256 = createHash('sha256').update(content).digest('hex');
     const provenance = JSON.stringify({ ...memory.provenance, contentSha256 });
@@ -711,19 +719,21 @@ export class KnowledgeStore {
     }
     const targetId = existing?.id ?? id;
     const generation = existing ? existing.generation + 1 : 1;
+    // Never older than the memory, so a copy settles even after the clock steps back.
+    const stamp = Math.max(options.now, memory.updatedAt ?? 0);
     if (existing) {
       this.database.prepare(`
         UPDATE knowledge_items
         SET kind = 'memory', scope = ?, project_id = NULL, workspace_id = ?, repository_key = ?, source_memory_id = ?, title = ?, content = ?,
           content_sha256 = ?, journal_type = NULL, occurred_at = NULL, generation = ?, updated_at = ?, expires_at = ?, deleted_at = NULL, provenance_json = ?
         WHERE id = ? AND principal_id = ?
-      `).run(memory.scope, workspaceId, repositoryKey, memory.id, title, content, contentSha256, generation, options.now, memory.expiresAt, provenance, targetId, memory.principalId);
+      `).run(memory.scope, workspaceId, repositoryKey, memory.id, title, content, contentSha256, generation, stamp, memory.expiresAt, provenance, targetId, memory.principalId);
     } else {
       this.database.prepare(`
         INSERT INTO knowledge_items
         (id, principal_id, kind, scope, project_id, workspace_id, repository_key, source_memory_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
         VALUES (?, ?, 'memory', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, NULL, ?)
-      `).run(targetId, memory.principalId, memory.scope, workspaceId, repositoryKey, memory.id, title, content, contentSha256, options.now, options.now, memory.expiresAt, provenance);
+      `).run(targetId, memory.principalId, memory.scope, workspaceId, repositoryKey, memory.id, title, content, contentSha256, options.now, stamp, memory.expiresAt, provenance);
     }
     this.database.prepare('DELETE FROM knowledge_tags WHERE principal_id = ? AND item_id = ?').run(memory.principalId, targetId);
     for (const tag of tags) {
@@ -774,13 +784,37 @@ export class KnowledgeStore {
     for (const memoryId of memoryIds) {
       const row = this.database.prepare('SELECT id FROM knowledge_items WHERE principal_id = ? AND source_memory_id = ? AND deleted_at IS NULL').get(principalId, memoryId) as { id: string } | undefined;
       if (!row) continue;
-      this.database.prepare('UPDATE knowledge_items SET deleted_at = ?, generation = generation + 1, updated_at = ? WHERE id = ? AND principal_id = ?').run(now, now, row.id, principalId);
-      this.database.prepare('DELETE FROM knowledge_fts WHERE item_id = ?').run(row.id);
-      this.database.prepare('DELETE FROM knowledge_index_jobs WHERE principal_id = ? AND item_id = ?').run(principalId, row.id);
-      this.database.prepare('DELETE FROM knowledge_links WHERE principal_id = ? AND (source_id = ? OR target_id = ?)').run(principalId, row.id, row.id);
+      this.retireItemInTransaction(principalId, row.id, now);
       retired += 1;
     }
     return retired;
+  }
+
+  /**
+   * Retires every copy the schema v18 repair marked as an unredacted v10 copy (`updated_at = 0`)
+   * that is still live, for a principal whose redactor cannot be built, so no unredacted copy stays
+   * readable. Returns how many copies it retired.
+   */
+  retireUnrewrittenImportedCopies(principalId: string, now: number): number {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.database.prepare('SELECT id FROM knowledge_items WHERE principal_id = ? AND source_memory_id IS NOT NULL AND updated_at = 0 AND deleted_at IS NULL')
+        .all(principalId) as unknown as { id: string }[];
+      for (const row of rows) this.retireItemInTransaction(principalId, row.id, now);
+      this.database.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** Soft-deletes one item of a principal and drops its search entry, index job and links. */
+  private retireItemInTransaction(principalId: string, itemId: string, now: number): void {
+    this.database.prepare('UPDATE knowledge_items SET deleted_at = ?, generation = generation + 1, updated_at = ? WHERE id = ? AND principal_id = ?').run(now, now, itemId, principalId);
+    this.database.prepare('DELETE FROM knowledge_fts WHERE item_id = ?').run(itemId);
+    this.database.prepare('DELETE FROM knowledge_index_jobs WHERE principal_id = ? AND item_id = ?').run(principalId, itemId);
+    this.database.prepare('DELETE FROM knowledge_links WHERE principal_id = ? AND (source_id = ? OR target_id = ?)').run(principalId, itemId, itemId);
   }
 
   /**

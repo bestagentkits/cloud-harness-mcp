@@ -1360,7 +1360,8 @@ const KNOWLEDGE_ITEMS_V18_INDEXES_SQL = `
  * (run at runner start and from the Dashboard) counts each marked copy as pending and rewrites it
  * from its live memory through the secret redactor, which this schema step cannot reach. Without
  * the mark an owner or workspace copy would look current, since v10 kept the memory's scope and
- * `updated_at`. A copy the owner deleted stays deleted and is not rewritten.
+ * `updated_at`. A marked copy that cannot be rewritten is retired, failing closed. A copy the owner
+ * deleted stays deleted and is not rewritten.
  */
 function repairImportedMemoryMirrors(database: DatabaseSync): void {
   const hasMemories = (database.prepare("SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='memories'").get() as { count: number }).count;
