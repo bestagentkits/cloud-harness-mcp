@@ -609,14 +609,89 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   bound recognised by the gateway's own error code. A run the provider
   throttled or rejected (a provider 429, rate limit, quota, or provider 413)
   ends `FAILED`, because no harness limit can be raised to fix it.
+- `agent_spawn.mission` (optional, root agents only, needs
+  `AGENT_AUTONOMY_ENABLED`, otherwise `NOT_SUPPORTED`) makes the root a
+  mission ([ADR 0013](adr/0013-mission-fan-out-and-runner-verification.md)).
+  `mission.budget` is one pool of cost, input and output tokens, a wall-clock
+  `maxDurationSeconds` and `maxConcurrentChildren` (agents other than the
+  root that may run at once). Every agent of the lineage, root included,
+  reserves its whole caps out of that pool in the spawn transaction and
+  settles once, charged at most its reservation, when it ends. A spawn the
+  pool, the concurrency limit or the deadline cannot cover is `LIMIT_EXCEEDED`
+  before any agent exists (a full concurrency slot is retryable). A child of
+  a mission can never be granted a proxy operation, budget or capability
+  preset beyond its parent's (`FORBIDDEN`), and `ship` and `continueFrom` are
+  refused inside a mission (`INVALID_INPUT`); `agent_verify` decides its
+  outcome. `mission.definitionOfDone` names the owner-pinned Project Verified
+  Recipes the verifier runs (unique, at most
+  `AGENT_MISSION_LIMITS.maxRecipes`), an optional `timeoutMs` per recipe (at
+  most 300 seconds) and `allowCiChanges`. When the deadline passes, the
+  runner cancels the mission's agents in post-order with
+  `terminalReasonCode` `MISSION_DEADLINE` and closes the mission.
+  `agent_status` and `agent_result` include the pool as `mission`
+  (`AgentMissionSummarySchema` in
+  [`packages/contracts/src/agent-missions-api.ts`](../packages/contracts/src/agent-missions-api.ts)).
+- `agent_spawn.isolation: "worktree"` (optional, mission children only)
+  confines the child to its own linked worktree and branch, created from the
+  checkout `HEAD` before launch; its proxied tools resolve inside that
+  worktree, and its own children share it. `agent_status.worktree` reports the
+  name, branch, base commit and state. It needs a single-repository workspace
+  (`NOT_SUPPORTED` otherwise). A worktree is a coordination boundary, not a
+  security boundary: every agent of the workspace runs in the same executor.
+- `agent_verify` (needs `AGENT_AUTONOMY_ENABLED`; `INVALID_INPUT` for an agent
+  that is not a mission root) runs the runner-side verifier and returns the
+  verification at once as `RUNNING`; poll `agent_result` (or replay the same
+  `idempotencyKey`) for its verdict. A reused key with a different `remediate`
+  value is `CONFLICT`, and so is a second verification while one runs. A
+  precondition that fails records `BLOCKED` at once with a `code`:
+  `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE`, `UNKNOWN_EFFECTS`,
+  `NO_DEFINITION_OF_DONE` or `WORKTREE_UNAVAILABLE`. Otherwise the runner
+  commits the root checkout, then commits and merges each succeeded worktree
+  child's branch in creation order (agent id breaks a tie). A child that did
+  not succeed is never merged. A merge conflict resets the checkout to its
+  pre-reconcile head and ends `CONFLICT` with the paths; it never overwrites.
+  The changed paths are then checked (credential-like files and worktree
+  metadata always fail; CI configuration fails unless `allowCiChanges`), and
+  the recipes run in order. An unapproved or changed recipe is `BLOCKED`
+  with `RECIPE_NOT_APPROVED`, and the rest do not run. A failing recipe or
+  path is `FAILED`, and only a full pass is `PASSED`. The evidence (reconciled
+  branches, conflicts, recipe exit codes with a bounded, redacted output
+  tail, path findings) is bounded by `AGENT_MISSION_LIMITS`. With
+  `remediate: true`, a `FAILED` verification with budget and deadline left
+  spawns one worktree remediation child under the root. That child gets a
+  fixed prompt that quotes the evidence as data, plus the root's profile,
+  operations and preset, capped by the pool. A mission gets at most
+  `AGENT_MISSION_LIMITS.maxRemediationAttempts` remediations. A member that
+  joins after a verification started marks it `stale`, so the verdict no
+  longer covers the mission. A verification interrupted by a runner restart
+  is recorded `BLOCKED` with `RUNNER_RESTART`. On a mission root,
+  `agent_result` reports:
+  - `VERIFIED` for a current `PASSED` verification;
+  - `FAILED` with `nextAction` `REMEDIATE` (budget left) or `INSPECT_LOGS`
+    for a current failure or conflict;
+  - otherwise `UNVERIFIED` with `nextAction` `VERIFY` when it has a
+    Definition of Done.
+
+  `agent_result.verification` carries the latest verification.
+- The stuck-loop guard watches every agent's tool calls. After
+  `AGENT_STUCK_LOOP_STEER_AFTER` identical failing calls (the same operation,
+  input digest, error code, exit code and normalised output head), the runner
+  sends the agent one steering message. After `AGENT_STUCK_LOOP_STOP_AFTER` it
+  ends the run `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP`
+  ([configuration](configuration.md)). A different failure or a successful
+  mutation resets the count; a successful read does not. `agent_status.supervision`
+  reports the count and whether the agent was steered.
 - `agent_result` takes the same lookup as `agent_status` and is refused with
   `NOT_SUPPORTED` unless the owner set `AGENT_AUTONOMY_ENABLED`. It reports
   the runner's verdict, derived from the persisted terminal state and the
   agent's effect ledger ([ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md)):
   `ready` is false while the agent runs (`outcome: null`,
   `nextAction: "WAIT"`). A success is `UNVERIFIED`, because nothing has
-  checked its Definition of Done; `VERIFIED` is reserved for a runner-side
-  verifier and `BLOCKED` for missions, and neither is produced yet. An
+  checked its Definition of Done. `VERIFIED` comes only from the runner-side
+  verifier: a mission root whose latest verification `PASSED` and is not
+  `stale` (see `agent_verify` below). Agent text, a tool result or a log line
+  never produces it. `BLOCKED` stays reserved for a mission waiting on an
+  external decision and is not produced yet. An
   `outcomeUnknown` run, or one that left a workspace mutation `DISPATCHED` or
   `UNKNOWN`, is `UNKNOWN_EFFECTS` with `nextAction: "RECONCILE_EFFECTS"`, and
   its `outcomeUnknown` is `true`. Any other run that did not succeed is

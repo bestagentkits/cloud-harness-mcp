@@ -116,6 +116,11 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    its continuation resumes that unfinished work. Leave `runtime` unset unless
    the owner asked for the durable engine. Both are off by default: on
    `NOT_SUPPORTED`, spawn a fresh agent and brief it in the prompt instead.
+   For parallel work, spawn the root with `mission` (one shared budget pool and
+   a Definition of Done of owner-pinned recipes) and its children with
+   `isolation: "worktree"`, then call `agent_verify` on the root once they
+   finish. Only a passing `agent_verify` makes `agent_result` report
+   `VERIFIED`; never report a mission verified on an agent's own word.
    `model_spend_summary` shows the headroom; no MCP tool changes policies, only
    the owner can, through the dashboard. A profile you save with
    `model_profile_create` stays disabled until the owner activates it; omit

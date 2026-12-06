@@ -13,6 +13,7 @@ import { bffPath } from '@/lib/bff-query';
 import { useBffMutation } from '@/lib/bff-mutation';
 import { formatDateTime, formatDuration, formatNumber } from '@/lib/format';
 import { useIdempotencyKey } from '@/lib/idempotency';
+import { POLL_INTERVALS } from '@/lib/query-client';
 import {
   type Agent, type AgentMission, type AgentResult, type AgentVerification, budgetUtilization, canVerifyMission, costOf,
   isLiveAgent, percentLabel, usageOf, verificationCodeLabel
@@ -29,7 +30,13 @@ import { BudgetMeter } from './budget-meter';
 export function AgentMissionSection({ agent, workspaceId, invalidate }: { agent: Agent; workspaceId: string | undefined; invalidate: () => Promise<unknown> }) {
   const mission = agent.mission;
   const isRoot = Boolean(mission && mission.rootAgentId === agent.agentId);
-  const result = useQuery({ ...agentResultQuery(agent.agentId, workspaceId), enabled: Boolean(mission) && !isLiveAgent(agent.status) });
+  // A verification runs in the background on the runner, so its verdict is polled while it is RUNNING.
+  const result = useQuery({
+    ...agentResultQuery(agent.agentId, workspaceId),
+    enabled: Boolean(mission) && !isLiveAgent(agent.status),
+    refetchInterval: (query) => (query.state.data?.data?.verification?.state === 'RUNNING' ? POLL_INTERVALS.live : false),
+    refetchIntervalInBackground: false
+  });
   if (!mission && !agent.worktree && !agent.supervision) return null;
   const verdict = result.data?.data;
   return (
@@ -204,7 +211,7 @@ function MissionVerifyControl({ agentId, workspaceId, remediateSuggested, invali
       method: 'POST',
       body: { ...(workspaceId ? { workspaceId } : {}), idempotencyKey, remediate: fix }
     }),
-    successToast: 'Verification finished',
+    successToast: (body) => verificationToast(body),
     errorTitle: 'The mission was not verified',
     onSuccess: () => { idempotency.renew(); void invalidate(); }
   });
@@ -222,4 +229,11 @@ function MissionVerifyControl({ agentId, workspaceId, remediateSuggested, invali
       </div>
     </div>
   );
+}
+
+/** The runner answers at once: a started verification, a replay, or a precondition that blocked it. */
+function verificationToast(body: unknown): string {
+  const verification = body && typeof body === 'object' ? (body as { data?: { verification?: AgentVerification } }).data?.verification : undefined;
+  if (verification?.state === 'BLOCKED') return `Verification blocked: ${verificationCodeLabel(verification.code) ?? 'see the evidence'}`;
+  return verification?.state === 'RUNNING' ? 'Verification started' : 'Verification recorded';
 }

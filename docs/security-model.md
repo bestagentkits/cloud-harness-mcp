@@ -2550,6 +2550,39 @@ behaviour the model sees):
   successor continuing the agent; recording an outcome also requires a running
   or cancelling agent in the active workspace generation.
 
+### Agent missions and runner-side verification
+
+A mission ([ADR 0013](adr/0013-mission-fan-out-and-runner-verification.md),
+[`docs/mcp-api.md`](mcp-api.md) under `agent_spawn.mission` and
+`agent_verify`) changes what a fan-out may spend and who may report it done.
+It does not change what an agent may touch:
+
+- **Only the runner reports `VERIFIED`.** The verdict comes from the
+  runner-side verifier. It runs owner-pinned Project Verified Recipes through
+  the same digest approval as `task_recipe`, plus changed-path checks.
+  Credential-like files and worktree metadata always fail, and CI
+  configuration fails unless the Definition of Done allows it. Agent text,
+  tool results and logs never feed it, and `agent_verify` is not a proxy
+  operation, so an agent cannot verify itself.
+- **Children only narrow.** A mission child cannot exceed its parent's proxy
+  operations, budget or capability preset. Every member reserves its full
+  caps from one pool in the spawn transaction, so a fan-out cannot overdraw
+  the pool, whatever its concurrency.
+- **A worktree is not a sandbox.** Mission children with
+  `isolation: "worktree"` work in their own linked worktree, but they share
+  the workspace executor and its authority. Worktrees prevent overlapping
+  edits and allow deterministic merges; they do not contain a hostile agent.
+  The threat model stays single-owner.
+- **Reconciliation never overwrites.** A merge conflict resets the checkout
+  to its pre-reconcile head and is reported. A member that did not succeed is
+  never merged.
+- **Evidence is data, not instructions.** Recipe output tails are redacted
+  and bounded before they are stored. A remediation agent receives them
+  quoted inside a fixed prompt, as data.
+- **The stuck-loop guard is deterministic.** It compares normalised failure
+  fingerprints and never asks a model. It can only steer an agent or end it;
+  it never grants anything.
+
 ### Scoped SQLite memories with optimistic concurrency
 
 - Memories are stored in SQLite `StateStore` (schema v5), isolated by `principal_id`:

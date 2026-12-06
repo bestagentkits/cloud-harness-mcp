@@ -552,11 +552,11 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 3. If it persists while the client is idle, look for a stuck or duplicated client using the same credential, or for a flood of unauthenticated requests against the shared budget.
 
 ### 43. `agent_result` returns `NOT_SUPPORTED`, or reports `UNVERIFIED` or `UNKNOWN_EFFECTS`
-**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
+**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. Only `agent_verify` on a mission root can produce `VERIFIED` (item 49). `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
 
 **Fix:**
 1. Without the flag, read the agent with `agent_status`, or ask the operator to set `AGENT_AUTONOMY_ENABLED=true` and restart the runner; see [Environment Variables](/reference/environment-variables).
-2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it.
+2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it, or spawn the work as a mission with a Definition of Done and call `agent_verify`.
 3. `RAISE_BUDGET` appears only when the agent's own budget ended the run; for provider throttling or a per-request bound the next action is `INSPECT_LOGS`.
 4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 39.
 
@@ -604,3 +604,28 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 3. For an install or sandbox failure, check `workspace_status`, then retry `agent_spawn` with a new idempotency key.
 
 The bootstrap never falls back to running agent tools with network access. Agent commands on a `dependency-access` workspace see no runtime secret, including `GH_TOKEN`, so use the brokered Git tools to publish.
+
+### 49. `agent_verify` reports `BLOCKED`, `FAILED` or `CONFLICT`, or a mission spawn is refused
+**Cause:** The runner-side verifier checks a finished mission root. `BLOCKED` means it could not run, and its `code` says why:
+- `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE` or `UNKNOWN_EFFECTS`: the root did not succeed, an agent of the mission is still running, or a change has an unknown outcome.
+- `NO_DEFINITION_OF_DONE`: the mission has no recipes.
+- `RECIPE_NOT_APPROVED`: a recipe is not owner-pinned, or it changed since the owner pinned it.
+- `WORKTREE_UNAVAILABLE`: the workspace is not a single repository, or it moved to a new generation.
+- `RUNNER_RESTART`: the runner restarted while the verification ran.
+
+`FAILED` means a recipe exited non-zero (`RECIPE_FAILED`) or a changed path was refused (`PATH_CHECK_FAILED`: credential-like files and worktree metadata always fail; CI configuration fails unless `allowCiChanges` is set). `CONFLICT` means a child's worktree branch did not merge cleanly. The checkout was reset to its pre-reconcile head, and nothing was overwritten.
+
+A mission spawn fails for one of these reasons:
+- `LIMIT_EXCEEDED`: the shared pool, the concurrent-child limit (retryable) or the deadline cannot cover the agent.
+- `FORBIDDEN`: a child asked for more than its parent has.
+- `NOT_SUPPORTED`: missions need `AGENT_AUTONOMY_ENABLED`.
+
+An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated the same failing tool call past `AGENT_STUCK_LOOP_STOP_AFTER`. `MISSION_DEADLINE` means the mission's wall-clock limit ended it.
+
+**Fix:**
+1. Read `agent_result.verification` (or the agent's **Mission** section on the Dashboard) for the failing recipe's exit code and output tail, the refused paths or the conflicting paths.
+2. For `FAILED` with `nextAction` `REMEDIATE`, call `agent_verify` again with a new `idempotencyKey` and `remediate: true`, or spawn a fixing child yourself. Then verify again once it finishes; a member that joins after a verification makes that verification stale.
+3. For `RECIPE_NOT_APPROVED`, ask the owner to pin the recipe under **Agent policies** before you verify again.
+4. For `CONFLICT`, give the overlapping files to one child, or resolve them in the root checkout, then verify again.
+5. For a refused spawn, lower the child's caps, wait for running children to settle, or start a mission with a larger pool.
+6. For `STUCK_LOOP`, read the agent's logs for the repeated error and change the instructions or the environment before you spawn again.
