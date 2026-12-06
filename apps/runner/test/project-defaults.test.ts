@@ -151,11 +151,20 @@ describe('Project defaults on the Dashboard control plane', () => {
     await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 1, defaults: recipeDefaults(['test']) })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
   });
 
-  it('reads an existing defaults row without recipes as listing none', async () => {
-    const { call, project } = fixture();
-    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: { repositoryUrl: 'https://github.com/acme/api', preset: 'research' } });
+  it('stores no recipes field when none is listed and reads a row without one as listing none', async () => {
+    const context = fixture();
+    const { call, project, metadata, ownerId } = context;
+    const storedDocument = () => JSON.parse((metadata.database.prepare('SELECT document_json FROM project_defaults WHERE principal_id = ? AND project_id = ?')
+      .get(ownerId, project.id) as { document_json: string }).document_json) as Record<string, unknown>;
+    // An explicit empty list is left out of the stored document, so a rolled-back release still parses it.
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: { repositoryUrl: 'https://github.com/acme/api', preset: 'research', recipes: [] } });
+    expect(storedDocument()).not.toHaveProperty('recipes');
     const read = await call('project_defaults_get', { projectId: project.id });
     expect((read.data as { defaults: { recipes: unknown[] } }).defaults.recipes).toEqual([]);
+    // A listed recipe is stored as listed.
+    approveRecipes(context, ['test']);
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 1, defaults: recipeDefaults(['test']) });
+    expect(storedDocument()).toMatchObject({ recipes: [{ repository: 'acme/api', name: 'test', manifestDigest: DIGEST }] });
   });
 
   it('never counts another principal\'s approval toward a project recipe', async () => {

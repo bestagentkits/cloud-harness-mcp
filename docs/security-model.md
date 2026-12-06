@@ -652,7 +652,9 @@ runner publishes":
   admission (`RECIPE_APPROVAL_REQUIRED`) and needs approval at run time. A
   caller may name only a recipe the project lists for the workspace
   repository; a run admitted with project recipes runs no other recipe
-  without asking. Pins are principal-scoped, so another principal's approval
+  without asking. Project recipes only restrict the owner's approvals and
+  never grant one; a repository the project lists none for keeps the
+  approvals alone. Pins are principal-scoped, so another principal's approval
   never counts and another principal's project is `NOT_FOUND`. The list
   lives in the project defaults document, written only through the BFF
   session with its CSRF header, and its digests are never returned over MCP.

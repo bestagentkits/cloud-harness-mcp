@@ -49,7 +49,10 @@ A project may list owner-approved task recipes (`test`, `lint`, `typecheck`,
 `build`) for its repositories; `workspace_capabilities` shows them under each
 project's `recipes`. A preset agent launched from the project gets the listed
 recipes of its workspace repository in the same call, and its `exec_run`
-with `recipe` runs only those without asking. Pass `recipes` to narrow them:
+with `recipe` runs only those without asking. Project recipes only restrict
+what the owner already approved; they never approve one, and a repository the
+project lists none for keeps the owner's approvals alone. Pass `recipes` to
+narrow them:
 
 <!-- cloudharness-example:agent_spawn
 {"projectId":"prj_aaaaaaaaaaaaaaaaaaaaaaaa","prompt":"Make the lint recipe pass without changing behaviour.","proxyOperations":["files_read","files_write","exec_run"],"recipes":["lint"],"idempotencyKey":"spawn-project-lint-1"}

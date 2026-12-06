@@ -101,3 +101,6 @@ export const TaskRecipeViewSchema = z.object({
   approved: TaskRecipeCandidateSchema.omit({ name: true }).extend({ approvedAt: instant }).strict().nullable()
 }).strict();
 export type TaskRecipeView = z.infer<typeof TaskRecipeViewSchema>;
+
+/** The most task recipes one Project may list; shared by the defaults document and the capability projection. */
+export const MAX_PROJECT_RECIPES = 32;

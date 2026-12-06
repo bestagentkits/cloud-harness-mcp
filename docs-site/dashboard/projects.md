@@ -42,14 +42,15 @@ overwritten. Leave the editor empty to clear every default.
 into every workspace opened from the project, including those agents open. The
 confirmation is recorded in the audit log, and a launch without it fails.
 
-**Task recipes follow your approvals.** The editor lists the recipes you
+**Task recipes narrow your approvals.** The editor lists the recipes you
 approved under Agent policies; ticking one writes it with the manifest digest of
-that approval. Saving fails if a listed recipe is no longer approved at that
+that approval. Listing recipes never approves one: it restricts which approved
+recipes a project's preset agents run without asking. Saving fails if a listed recipe is no longer approved at that
 digest. A preset agent launched from the project runs only the listed recipes of
 its repository without asking, and only while your approval still pins the same
 manifest. A revoked or re-approved recipe makes the launch fail until you save
-the defaults again. With no recipe listed, your approvals alone decide, as
-before.
+the defaults again. For a repository with no recipe listed, your approvals
+alone decide, as before.
 
 **Calls can only narrow the defaults.** A caller may pick some of the project
 repositories, make one read-only, choose `network-none`, open without the

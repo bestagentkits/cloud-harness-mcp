@@ -48,7 +48,7 @@ export function ProjectRecipesPicker({ open, draft, onChange }: {
     <fieldset className="grid gap-2" data-testid="project-recipes-picker">
       <legend className="text-sm font-medium">Task recipes</legend>
       <p className="text-xs text-muted-foreground">
-        Preset agents launched from this project run only the ticked recipes without asking, and only while your approval still pins the same manifest. Leave all unticked to let your approvals alone decide. Approve recipes under Agent policies.
+        Preset agents launched from this project run only the ticked recipes without asking, and only while your approval still pins the same manifest. Ticking never approves a recipe; it only restricts your approvals. A repository with nothing ticked keeps your approvals alone. Approve recipes under Agent policies.
       </p>
       {read.isPending ? <p className="text-sm text-muted-foreground">Loading approved recipes…</p> : null}
       {read.isError ? <p className="text-sm text-destructive" role="alert">The approved recipes could not be read; you can still edit the JSON.</p> : null}

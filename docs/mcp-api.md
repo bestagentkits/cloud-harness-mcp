@@ -254,9 +254,10 @@ task recipes by repository and name, never a secret or digest).
   `FORBIDDEN` (`RECIPE_APPROVAL_REQUIRED`) naming the recipe. The run records
   the admitted names and digests; only those run without asking, and only
   while the approval still pins the admitted digest, so any other recipe
-  requires approval. A project that lists no recipe, launched without
-  `recipes`, leaves preset agents exactly as before: the owner's approval alone
-  decides. `data.project.recipes` names what the launch admitted.
+  requires approval. Project recipes only restrict what the owner's approvals
+  already allow; they never approve a recipe. A project that lists no recipe
+  for the workspace repository, launched without `recipes`, leaves preset
+  agents exactly as before: the owner's approval alone decides. `data.project.recipes` names what the launch admitted.
 - The environment pin is an explicit owner authorization recorded at the
   Project level: setting or changing it on the Dashboard requires a
   confirmation stored with the `project.defaults_updated` audit event. A pin

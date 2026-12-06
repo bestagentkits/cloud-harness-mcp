@@ -160,9 +160,20 @@ describe('resolveProjectAgentDefaults', () => {
       const resolved = resolveProjectAgentDefaults(withRecipes, {}, 'acme/api');
       expect(resolved.recipes?.map((recipe) => recipe.name)).toEqual(['test', 'lint']);
       expect(resolved.applied).toEqual(['preset', 'profileId', 'ship', 'recipes', 'knowledge']);
-      // Another repository of the project offers only its own recipes; a non-GitHub checkout none.
+      // Another repository of the project offers only its own recipes.
       expect(resolveProjectAgentDefaults(withRecipes, {}, 'acme/docs').recipes).toEqual([withRecipes.recipes[2]]);
-      expect(resolveProjectAgentDefaults(withRecipes, {}, null)).toMatchObject({ recipes: [] });
+    });
+
+    it('leaves the owner approvals alone for a repository the project lists no recipe for', () => {
+      // Recipes listed for other repositories do not restrict this one, nor a non-GitHub checkout.
+      for (const repository of ['acme/web', null]) {
+        const resolved = resolveProjectAgentDefaults(withRecipes, {}, repository);
+        expect(resolved).not.toHaveProperty('recipes');
+        expect(resolved.applied).not.toContain('recipes');
+      }
+      // A call that names recipes there still widens the project list.
+      expect(() => resolveProjectAgentDefaults(withRecipes, { recipes: ['test'] }, 'acme/web')).toThrow(ProjectWideningError);
+      expect(resolveProjectAgentDefaults(withRecipes, { recipes: [] }, 'acme/web').recipes).toEqual([]);
     });
 
     it('lets a call narrow the project recipes, down to none', () => {

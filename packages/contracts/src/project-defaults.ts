@@ -4,7 +4,7 @@ import { CapabilityPresetSchema, presetWithin } from './capability-presets.js';
 import { CodingShipActionSchema } from './coding-actions.js';
 import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { ProjectIdSchema } from './knowledge-schemas.js';
-import { TaskRecipeDigestSchema, TaskRecipeNameSchema, TaskRecipeRepositorySchema, taskRecipeRepositoryOf } from './task-recipes.js';
+import { MAX_PROJECT_RECIPES, TaskRecipeDigestSchema, TaskRecipeNameSchema, TaskRecipeRepositorySchema, taskRecipeRepositoryOf } from './task-recipes.js';
 import {
   AgentProfileSelectorSchema,
   EnvironmentIdSchema,
@@ -30,7 +30,7 @@ export const PROJECT_DEFAULTS_LIMITS = Object.freeze({
   suggestionContentBytes: 4_096,
   pendingSuggestionsPerProject: 50,
   capabilityProjects: 50,
-  recipes: 32
+  recipes: MAX_PROJECT_RECIPES
 });
 
 const gitRef = z.string().min(1).max(255).refine((value) => !value.startsWith('-') && !value.includes('\0'), 'Git argument cannot start with a dash');
@@ -73,7 +73,7 @@ export const ProjectDefaultsSchema = z.object({
   profileId: AgentProfileSelectorSchema.optional(),
   ship: CodingShipActionSchema.optional(),
   recipes: z.array(ProjectRecipeSchema).max(PROJECT_DEFAULTS_LIMITS.recipes).default([])
-    .describe('Approved task recipes a preset agent launched from this project may run without asking; a launch may only narrow them.'),
+    .describe('Restricts which owner-approved task recipes a preset agent launched from this project may run without asking, per repository; a repository with none listed keeps the owner approvals alone, and a launch may only narrow the list.'),
   knowledge: ProjectKnowledgeDefaultsSchema.default({ inject: true, maxBytes: PROJECT_DEFAULTS_LIMITS.knowledgeMaxBytes.default, suggestAfterRuns: true })
 }).strict().superRefine((value, context) => {
   if (value.repositoryUrl !== undefined && value.repositories !== undefined) {
@@ -142,7 +142,7 @@ export const ProjectLaunchSummarySchema = z.object({
   generation: z.number().int().nonnegative(),
   applied: z.array(ProjectLaunchFieldSchema),
   narrowed: z.array(ProjectLaunchFieldSchema),
-  /** The task recipes an agent launch admitted from the project; absent when the project lists none and the call names none. */
+  /** The task recipes an agent launch admitted from the project; absent when the project lists none for the workspace repository and the call names none. */
   recipes: z.array(TaskRecipeNameSchema).optional()
 }).strict();
 export type ProjectLaunchSummary = z.infer<typeof ProjectLaunchSummarySchema>;

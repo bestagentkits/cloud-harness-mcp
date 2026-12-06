@@ -234,10 +234,13 @@ function resolveProjectRecipes(
 ): ProjectRecipe[] | undefined {
   const listed = defaults?.recipes ?? [];
   if (requested !== undefined && preset === undefined) throw new ProjectLaunchInputError('recipes apply to a preset agent; pass a preset or omit recipes');
-  if (preset === undefined || (listed.length === 0 && requested === undefined)) return undefined;
+  if (preset === undefined) return undefined;
   const offered = repository === null ? [] : listed.filter((recipe) => recipe.repository === repository);
+  // A project that lists no recipe for this repository leaves the owner's approvals for it alone,
+  // unless the call itself names recipes (which must then be listed).
   if (requested === undefined) {
-    if (offered.length > 0) applied.push('recipes');
+    if (offered.length === 0) return undefined;
+    applied.push('recipes');
     return offered;
   }
   for (const name of requested) {
