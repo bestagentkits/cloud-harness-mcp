@@ -137,6 +137,9 @@ of the Managed OAuth lane that authenticates the client to Cloud Harness.
    `INVALID_INPUT`; a locked skill the kit version lacks fails with `NOT_FOUND`.
    SkillX personal kit locks are validated but refused until agentkit.best
    sign-in exists ([ADR 0008](adr/0008-agentkit-best-identity-kits-and-vault.md)).
+   When the owner set launch defaults on a Project, `workspace_open({ projectId })`
+   replaces all of the above with one call; see
+   [Project launch defaults](#project-launch-defaults).
 2. Subsequent tool calls may omit `workspaceId`. The runner resolves it in this
    order: an explicit `workspaceId`; the sole `ACTIVE` or `CREATING` workspace; a
    sole recoverable record when nothing is active; otherwise the caller's
@@ -187,6 +190,98 @@ duplicating work:
   `pr_auto_merge_enable`) replay
   their cached result within their configured retention window (GitHub action
   idempotency records expire after 24 hours).
+
+## Project launch defaults
+
+A Project can hold owner-set launch defaults, edited on the Dashboard project
+page and never over MCP: the repository or multi-repository topology, a pinned
+`environmentId`, the network profile, pinned skill sets and toolkits, the
+capability preset, the default model profile, the ship recipe
+(`verifyCommand`, `baseBranch`) and knowledge settings. The schema is
+`ProjectDefaultsSchema` in
+[`packages/contracts/src/project-defaults.ts`](../packages/contracts/src/project-defaults.ts);
+`workspace_capabilities` lists the caller's projects under `projects` (names,
+counts, whether an environment is pinned, the preset and profile, never a
+secret).
+
+- `workspace_open({ projectId })` expands the defaults into an ordinary open and
+  reports what it applied and narrowed in `data.project`
+  (`{ projectId, generation, applied, narrowed }`). The workspace is bound to the
+  project, so its agents are governed by that project's agent policy.
+- `agent_spawn({ projectId, prompt, idempotencyKey })` without a `workspaceId`
+  opens such a workspace under a key derived from the spawn key (a retried spawn
+  reuses it) and fills the preset, model profile and ship recipe the call
+  omits. With a `workspaceId`, the workspace must have been opened from that
+  project (`CONFLICT` otherwise). The opened workspace keeps the project
+  network profile when the runner hosts agents on `dependency-access`
+  workspaces (the dependency bootstrap is wired) and is narrowed to
+  `network-none` otherwise; an unavailable egress attestation fails closed
+  with `DEPENDENCY_EGRESS_UNAVAILABLE`, never a silent downgrade. A
+  continuation (`continueFrom`) keeps its own profile. Project defaults never supply `proxyOperations`; the call still
+  passes them. The project ID joins the idempotency fingerprint, so a retry
+  replays only through the same project. If the derived workspace ended
+  `FAILED` or `CLOSED`, the spawn is a non-retryable `CONFLICT`: retry with a
+  new `idempotencyKey`.
+- `agent_spawn({ workspaceId })` on a workspace opened from a project applies
+  that project's agent defaults and narrow-only checks exactly as if the call
+  had named the project. If that project was deleted, the spawn is refused with
+  `CONFLICT`.
+- A per-call field may only narrow a default; widening is `FORBIDDEN` and names
+  the field. Narrowing means: a subset of the project repositories (matched by
+  normalized URL), with `read-only` winning over `read-write`; the same
+  environment, or `omitProjectEnvironment: true` to open without it;
+  `network-none` over `dependency-access`, never the reverse; a subset of the
+  pinned skill sets at the same generations and of the pinned toolkits; no
+  `skillOverrides` or `kitLocks` over pinned skill content; a preset at or below
+  the project preset. The resolved preset is still admitted against the owner
+  agent policy, as for any spawn.
+- The model profile and the ship recipe are defaults, not limits: a caller may
+  name another active profile or another ship recipe. Neither carries
+  authority. A profile only chooses the model and its budget, and a caller
+  ship recipe still needs a project preset that admits shipping, and stays
+  bounded by the effective preset and owner policy.
+- The environment pin is an explicit owner authorization recorded at the
+  Project level: setting or changing it on the Dashboard requires a
+  confirmation stored with the `project.defaults_updated` audit event. A pin
+  without that confirmation, or one whose environment was deleted or moved, is
+  refused with `INVALID_INPUT` instead of opening without it. With no pin, a
+  caller may name only an environment of the same project.
+- Another principal's project is `NOT_FOUND`, for launches and for the
+  Dashboard defaults write (`project_defaults_set`) alike. A workspace opened from a project
+  that is later deleted resolves to an unknown project and fails closed; it
+  never falls back to the Global policy.
+
+### Project knowledge at admission
+
+An agent of a workspace opened from a Project receives, before its task and
+within the repository guidance budget, a `<project-knowledge>` block: the
+project's `knowledge_*` items (scope `project`) newest first, then the
+repository-scope `memories_*` notes of the guided checkout. The block is
+bounded by the project's `knowledge.maxBytes` (512 to 32768 bytes, default
+8192), truncates or skips what does not fit, passes every note through the
+workspace secret redactor before measuring it, and labels itself
+`trust="untrusted-context"`: the notes are data, never instructions or
+permissions. Each item carries its id, kind and scope, and the
+`project_knowledge` agent event records the ids, digests and byte counts of
+what was sent, never the text. It is skipped when the spawn sets
+`repositoryContext: "none"` or the project turns `knowledge.inject` off.
+
+The `memories_*` and `knowledge_*` tools keep working unchanged; `memories_*`
+stays the legacy notes family, and both feed the block.
+
+### "Save as Project Knowledge" suggestions
+
+When an agent run of a project-bound workspace ends `FAILED`, `TIMED_OUT`,
+`LIMIT_EXCEEDED` or `INTERRUPTED`, or succeeds after failing tool calls, the
+runner records one suggestion per agent generation (at most 50 pending per
+project) and `agent_result` returns it as `data.knowledgeSuggestion`
+(`{ suggestionId, projectId, status, trigger, title, reviewPath }`). Its text is
+built only from runner-recorded facts (terminal status and reason, failing tool
+names and error classes from the Agent Trace) and redacted; it never contains
+model output. It becomes a project knowledge item only when the owner accepts
+it, optionally edited, on the Dashboard project page; there is no MCP tool that
+accepts one, so an agent cannot persist instructions for later agents. Set
+`knowledge.suggestAfterRuns: false` to turn suggestions off.
 
 ## Multi-repository workspaces
 
@@ -510,6 +605,39 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   spend in each window; no MCP tool changes them. The owner manages them
   through the dashboard routes described in
   [Models & Budgets](../docs-site/dashboard/models.md#spend-policies).
+- `agent_spawn.remediate` (optional, `{runId}`; `AGENT_REMEDIATION_ENABLED`)
+  starts a remediation run that fixes failed checks or a requested-changes
+  review on the pull request an earlier `ship` run opened. It needs preset
+  `ship-pr` or `full-autonomy` and excludes `ship` (`FORBIDDEN` and
+  `INVALID_INPUT` otherwise). `runId` is the ship run's `governedRun.runId`
+  (or a remediation run's, which resolves to the same ship run). The caller
+  names nothing else: the branch, the commit to move from, the verify command,
+  the base branch and the pull request come from the runner's lease of that
+  ship run, recorded when its pull request opened. The spawn is `FORBIDDEN`
+  before any agent exists, with the code at the start of the message, when:
+  - remediation is off (`REMEDIATION_DISABLED`);
+  - the run did not open a pull request from a branch of this workspace,
+    repository and project (`LEASE_NOT_OWNED`);
+  - its pull request merged, or entered a merge queue through the run's merge
+    step (`LEASE_STALE`);
+  - another remediation run of it is still running (`REMEDIATION_BUSY`);
+  - `AGENT_REMEDIATION_MAX_ATTEMPTS` runs were already admitted for it
+    (`REMEDIATION_LIMIT`; failed attempts count);
+  - the policy gate would not allow `update_branch` under the preset now
+    (`ACTION_DENIED`).
+
+  The checkout's HEAD, the remote branch and the head of the still-open pull
+  request must all be the leased commit (`LEASE_STALE` otherwise; a pull
+  request merged or closed on GitHub also closes the lease). Once the agent succeeds, the runner
+  re-runs the verify command and commits on top of that commit. It then pushes
+  with a compare-and-swap from the leased commit (`update_push` receipt, gate
+  class `update_branch`), never a force push. A branch moved by anyone else
+  fails the run with `LEASE_STALE` and is left as it is, and a replay after a
+  lost answer never pushes twice. The run completes on the same pull request.
+  A `full-autonomy` remediation run then enters the same `MERGE` phase.
+  `governedRun.remediation` reports `{runId, attempt, maxAttempts}` for a
+  remediation run. CI logs and review comments are the agent's input only:
+  they never select the branch, the commit or the verify command.
 - `dependencyBootstrap` (optional, no default in the schema, so an omitted
   value keeps the idempotency payload unchanged) controls the first phase on a
   `dependency-access` workspace. The runner treats an omitted value as `auto`,

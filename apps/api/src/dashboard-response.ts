@@ -311,6 +311,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'tasks_list',
   'sessions_list',
   'project_list', 'project_create', 'project_update', 'project_delete',
+  'project_defaults_get', 'project_defaults_set', 'project_knowledge_suggestion_list', 'project_knowledge_suggestion_review',
   'environment_list', 'environment_create', 'environment_update', 'environment_delete',
   'secret_list', 'secret_create', 'secret_rotate', 'secret_update', 'secret_delete', 'secret_bulk_apply',
   'global_secret_list', 'global_secret_create', 'global_secret_rotate', 'global_secret_update', 'global_secret_delete', 'global_secret_bulk_apply',
@@ -368,6 +369,7 @@ function listedRepository(data: Record<string, unknown>): Record<string, string>
 
 const metadataKeys = ['id', 'name', 'state', 'generation', 'createdAt', 'updatedAt', 'deletedAt'] as const;
 const environmentKeys = [...metadataKeys, 'projectId'] as const;
+const knowledgeSuggestionKeys = ['suggestionId', 'projectId', 'workspaceId', 'agentId', 'generation', 'trigger', 'title', 'content', 'status', 'knowledgeItemId', 'createdAt', 'decidedAt'] as const;
 const secretKeys = ['id', 'environmentId', 'name', 'description', 'state', 'version', 'generation', 'createdAt', 'updatedAt', 'deletedAt'] as const;
 const artifactKeys = ['artifactId', 'logicalName', 'sha256', 'sizeBytes', 'projectId', 'environmentId', 'workspaceId', 'createdAt', 'updatedAt', 'expiresAt', 'retentionMs', 'generation'] as const;
 const privilegeGrantKeys = ['id', 'workspaceId', 'command', 'cwd', 'commandSha256', 'status', 'createdAt', 'expiresAt', 'consumedAt'] as const;
@@ -663,6 +665,10 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
   }
   if (operation === 'project_list') return list(data, 'projects', metadataKeys);
   if (['project_create', 'project_update', 'project_delete'].includes(operation)) return pick(data, metadataKeys);
+  // Defaults hold repository URLs, ids and settings an owner wrote; no secret value ever reaches them.
+  if (operation === 'project_defaults_get' || operation === 'project_defaults_set') return pick(data, ['projectId', 'generation', 'defaults', 'environmentConfirmedAt', 'updatedAt']);
+  if (operation === 'project_knowledge_suggestion_list') return list(data, 'suggestions', knowledgeSuggestionKeys);
+  if (operation === 'project_knowledge_suggestion_review') return pick(data, knowledgeSuggestionKeys);
   if (operation === 'environment_list') return list(data, 'environments', environmentKeys);
   if (['environment_create', 'environment_update', 'environment_delete'].includes(operation)) return pick(data, environmentKeys);
   if (operation === 'secret_list' || operation === 'global_secret_list') return { ...list(data, 'secrets', secretKeys), readiness: pick(data.readiness, ['ready', 'error']) };
@@ -808,6 +814,8 @@ const descriptiveOperations = new Set<string>([
   'secret_create', 'secret_rotate', 'secret_update', 'secret_delete', 'secret_bulk_apply',
   'global_secret_create', 'global_secret_rotate', 'global_secret_update', 'global_secret_delete', 'global_secret_bulk_apply',
   'project_create', 'project_update', 'project_delete',
+  // Defaults refusals name the field that failed (environment pin, confirmation, stale generation).
+  'project_defaults_set', 'project_knowledge_suggestion_review',
   'environment_create', 'environment_update', 'environment_delete',
   'artifact_snapshot', 'artifact_read', 'artifact_restore', 'artifact_delete',
   'knowledge_dashboard_create', 'knowledge_dashboard_update', 'knowledge_dashboard_delete',

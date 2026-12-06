@@ -27,12 +27,14 @@ Tools for opening, inspecting, listing, secrets discovery, and closing isolated 
 
 **Open workspace**
 
-Clone an approved HTTPS repository and start an owner-bound, TTL-limited coding workspace. The result hardExpiresAt is a fixed deadline that no renewal or activity extends: the instance default lifetime, or the optional ttlSeconds clamped to the instance ceiling (workspace_capabilities.workspaceLifetime.maxWorkspaceLifetimeSeconds). The result lifetime block reports requestedSeconds, grantedSeconds, and capped, so a caller can stop before starting work the deadline cannot fit.
+Clone an approved HTTPS repository and start an owner-bound, TTL-limited coding workspace. The result hardExpiresAt is a fixed deadline that no renewal or activity extends: the instance default lifetime, or the optional ttlSeconds clamped to the instance ceiling (workspace_capabilities.workspaceLifetime.maxWorkspaceLifetimeSeconds). The result lifetime block reports requestedSeconds, grantedSeconds, and capped, so a caller can stop before starting work the deadline cannot fit. With projectId the Project defaults supply the repositories, pinned environment, skill sets and toolkits, and the result project block lists what was applied and narrowed.
 
 **Attributes:** `idempotent` · <span class="badge-openworld">openWorld</span>
 
 | Parameter | Type | Required | Constraints & Notes |
 |---|---|---|---|
+| `projectId` | `string` | No | Open the workspace from a Project's owner-set defaults: its repositories, pinned environment, network profile, skill sets and toolkits. Fields passed alongside may only narrow those defaults (a subset of the repositories, read-only access, network-none, a subset of skill sets or toolkits); a widening field returns FORBIDDEN, and another principal's project returns NOT_FOUND. (pattern: `^prj_[A-Za-z0-9_-]{20,80}$`) |
+| `omitProjectEnvironment` | `true` | No | With projectId, skip the environment the project pins, so no project secrets are injected. |
 | `repositoryUrl` | `string` | No | format: `uri` |
 | `ref` | `string` | No | length: 1–255 |
 | `idempotencyKey` | `string` | No | Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation. (pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128) |
@@ -1305,7 +1307,7 @@ Execute one named repository-defined hook as a bounded shell command.
 
 **List memories**
 
-List Cloud Harness memory note names across owner, repository, and workspace scopes.
+List Cloud Harness memory note names across owner, repository, and workspace scopes. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
@@ -1322,7 +1324,7 @@ List Cloud Harness memory note names across owner, repository, and workspace sco
 
 **Read memory**
 
-Read one bounded Cloud Harness memory note by name or ID.
+Read one bounded Cloud Harness memory note by name or ID. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
@@ -1338,7 +1340,7 @@ Read one bounded Cloud Harness memory note by name or ID.
 
 **Write memory**
 
-Create or replace one scoped Cloud Harness memory note with optimistic concurrency.
+Create or replace one scoped Cloud Harness memory note with optimistic concurrency. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent`
 
@@ -1821,7 +1823,7 @@ Deactivate enrolled lifecycle hooks for a workspace.
 
 **Search memories**
 
-Search scoped memory notes by literal text query and tag filters with bounded pagination.
+Search scoped memory notes by literal text query and tag filters with bounded pagination. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 
@@ -1840,7 +1842,7 @@ Search scoped memory notes by literal text query and tag filters with bounded pa
 
 **Delete memory note**
 
-Delete one scoped memory note with generation guard.
+Delete one scoped memory note with generation guard. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).
 
 **Attributes:** <span class="badge-destructive">destructive</span>
 
@@ -2051,13 +2053,14 @@ Read-only GitHub access for the repository bound to an owner-authorized workspac
 
 **Spawn coding agent**
 
-Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container.
+Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container. With projectId (and no workspaceId) it opens a network-none workspace from the Project defaults and spawns in one call; project knowledge is placed before the task as untrusted, provenance-tagged context.
 
 **Attributes:** <span class="badge-destructive">destructive</span> · `idempotent` · <span class="badge-openworld">openWorld</span>
 
 | Parameter | Type | Required | Constraints & Notes |
 |---|---|---|---|
 | `workspaceId` | `string` | No | pattern: `^ws_[A-Za-z0-9_-]{20,80}$` |
+| `projectId` | `string` | No | Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile and ship recipe apply when the call omits them; a call may only narrow them. Another principal's project returns NOT_FOUND. (pattern: `^prj_[A-Za-z0-9_-]{20,80}$`) |
 | `prompt` | `string` | **Yes** | min length: 1 |
 | `idempotencyKey` | `string` | **Yes** | pattern: `^[A-Za-z0-9._:-]+$`, length: 8–128 |
 | `profileId` | `string` | No | Model profile to run on. Omitted uses the default model profile the owner set on the Dashboard Models page, and fails with a configure remediation when none is set; a continuation inherits the profile of the agent it continues and refuses a different one. (pattern: `^[A-Za-z0-9._-]{1,80}$`) |
@@ -2075,6 +2078,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 | `dependencyBootstrap` | `"auto"` \| `"lockfile"` \| `"none"` | No | Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there. |
 | `preset` | `"research"` \| `"safe-coding"` \| `"ship-pr"` \| `"full-autonomy"` | No | Capability preset to run under, bound to the owner policy. It must be at or below the preset the Global or Project policy binds; it unlocks the policy-gated brokered tools, and every action is decided by the policy gate and recorded. Omitted runs an ordinary agent without brokered tools. |
 | `ship` | `object` | No | Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded. |
+| `remediate` | `object` | No | Update the pull request an earlier ship run (runId) of this workspace opened, to address its failed checks or requested changes: once the agent finishes, the runner re-runs that run's verify command, commits on top of the branch head it recorded and moves the run's own agent/ branch from that commit with a compare-and-swap push, never a force push. The branch, commit, verify command and pull request come from the runner's record, not from this call. Needs preset ship-pr or full-autonomy and the update_branch class; excludes ship; attempts per pull request are bounded. |
 
 ### `agent_status`
 

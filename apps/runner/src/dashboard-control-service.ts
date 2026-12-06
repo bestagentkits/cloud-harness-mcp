@@ -10,7 +10,8 @@ import {
   type MetadataRunnerRequest, type ModelCatalogPriceRef, type ModelConnectionVerifyInput, type ModelProfileCreateToolInput,
   type ModelProfileEscalation, type ModelProfileUpdateToolInput, type ModelProviderKind, type ModelProfileValidateInput,
   type ModelProfileValidateResult, type ModelSpendSummaryToolResult, type ModelToolOperation, type RunnerConfig,
-  type RunnerPrincipalSelector, type RunnerResponse
+  type RunnerPrincipalSelector, type RunnerResponse,
+  type ProjectKnowledgeSuggestion, type ProjectKnowledgeSuggestionReviewInput
 } from '@cloud-harness/contracts';
 import { ArtifactStoreError, type ArtifactStore } from './artifact-store.js';
 import type { GitHubBindingService } from './github-binding-service.js';
@@ -330,6 +331,47 @@ export class DashboardControlService {
     this.integrationCredentialRepository ??= new IntegrationCredentialRepository(this.metadata.database, this.keyring);
     return this.integrationCredentialRepository;
   }
+  /**
+   * The owner's decision on a post-run knowledge suggestion. Accepting stores it as a
+   * project-scoped, owner-controlled knowledge item (optionally edited first), so later agents of
+   * the project receive it; dismissing only closes it. A decided suggestion cannot be decided again.
+   */
+  private reviewKnowledgeSuggestion(principalId: string, input: ProjectKnowledgeSuggestionReviewInput): ProjectKnowledgeSuggestion {
+    const suggestion = this.metadata.projectDefaults.suggestion(principalId, input.suggestionId);
+    if (!suggestion) throw new HarnessError('NOT_FOUND', 'knowledge suggestion not found', 404, false);
+    if (suggestion.status !== 'pending') throw new HarnessError('CONFLICT', `knowledge suggestion is already ${suggestion.status}`, 409, false);
+    if (input.decision === 'dismiss') {
+      const dismissed = this.metadata.projectDefaults.decideSuggestion(principalId, suggestion.suggestionId, 'dismissed', null);
+      if (!dismissed) throw new HarnessError('CONFLICT', 'knowledge suggestion was decided concurrently', 409, false);
+      this.metadata.recordAudit(principalId, 'project.knowledge_suggestion_dismissed', 'project', suggestion.projectId, 1, { trigger: suggestion.trigger });
+      return dismissed;
+    }
+    const content = input.content ?? suggestion.content;
+    const item = this.principals.knowledge.createItem({
+      principalId,
+      kind: input.kind ?? 'memory',
+      scope: 'project',
+      projectId: suggestion.projectId,
+      title: input.title ?? suggestion.title,
+      content,
+      tags: ['runbook', 'agent-trace', `trigger/${suggestion.trigger}`],
+      provenance: {
+        source: 'owner',
+        trust: 'owner-controlled',
+        mutableBy: 'owner',
+        contentSha256: createHash('sha256').update(content).digest('hex'),
+        discoveredAt: new Date().toISOString()
+      }
+    });
+    const accepted = this.metadata.projectDefaults.decideSuggestion(principalId, suggestion.suggestionId, 'accepted', item.id);
+    if (!accepted) {
+      this.principals.knowledge.deleteItem({ principalId, id: item.id, expectedGeneration: item.generation });
+      throw new HarnessError('CONFLICT', 'knowledge suggestion was decided concurrently', 409, false);
+    }
+    this.metadata.recordAudit(principalId, 'project.knowledge_suggestion_accepted', 'project', suggestion.projectId, 1, { trigger: suggestion.trigger, knowledgeItemId: item.id });
+    return accepted;
+  }
+
   async execute(request: MetadataRunnerRequest, options: { budgetMs?: number | undefined } = {}): Promise<RunnerResponse> {
     const parsed = MetadataRunnerRequestSchema.parse(request);
     const principalId = this.principals.resolvePrincipal(parsed.principal);
@@ -339,6 +381,22 @@ export class DashboardControlService {
         case 'project_create': return mutation('Project created', this.metadata.createProject(principalId, parsed.input.name, 0));
         case 'project_update': return mutation('Project updated', this.metadata.updateProject(principalId, parsed.input.projectId, parsed.input.expectedGeneration, parsed.input.name));
         case 'project_delete': return mutation('Project deleted', this.metadata.deleteProject(principalId, parsed.input.projectId, parsed.input.expectedGeneration));
+        case 'project_defaults_get': return ok('Project defaults read', required(this.metadata.projectDefaults.get(principalId, parsed.input.projectId), 'project not found'));
+        case 'project_defaults_set': {
+          const result = this.metadata.setProjectDefaults(
+            principalId, parsed.input.projectId, parsed.input.expectedGeneration, parsed.input.defaults, parsed.input.confirmEnvironmentInjection === true
+          );
+          if (result === 'environment_confirmation_required') {
+            throw new HarnessError('INVALID_INPUT', 'pinning an environment injects its secrets into every workspace opened from this project; confirm it with confirmEnvironmentInjection', 400, false);
+          }
+          if (result === 'not_found') throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
+          if (result === 'environment_not_in_project') throw new HarnessError('INVALID_INPUT', 'the pinned environment must be an active environment of this project', 400, false);
+          return mutation('Project defaults saved', result);
+        }
+        case 'project_knowledge_suggestion_list': return ok('Knowledge suggestions listed', {
+          suggestions: required(this.metadata.projectDefaults.listSuggestions(principalId, parsed.input.projectId, parsed.input.status), 'project not found')
+        });
+        case 'project_knowledge_suggestion_review': return ok('Knowledge suggestion reviewed', this.reviewKnowledgeSuggestion(principalId, parsed.input));
         case 'environment_list': return ok('Environments listed', { environments: this.metadata.listEnvironments(principalId, parsed.input.projectId) });
         case 'environment_create': return mutation('Environment created', this.metadata.createEnvironment(principalId, parsed.input.projectId, parsed.input.name, 0));
         case 'environment_update': return mutation('Environment updated', this.metadata.updateEnvironment(principalId, parsed.input.environmentId, parsed.input.expectedGeneration, parsed.input.name));

@@ -76,7 +76,7 @@ const PROJECT = `prj_${'p'.repeat(32)}`;
 const EXTRA: Record<AgentActionClass, Partial<AgentActionDescriptorInput>> = {
   read: {}, edit: { paths: ['src/a.ts'] }, test: { command: ['npm', 'test'] }, vcs_local: { command: ['git', 'commit', '-m', 'x'] },
   publish_branch: { branch: 'agent/x' }, open_pr: { branch: 'agent/x' }, network: { host: 'example.com' },
-  package_install: { package: { ecosystem: 'npm', name: 'left-pad', registry: 'registry.npmjs.org' } }, merge: { branch: 'agent/x' }
+  package_install: { package: { ecosystem: 'npm', name: 'left-pad', registry: 'registry.npmjs.org' } }, merge: { branch: 'agent/x' }, update_branch: { branch: 'agent/x' }
 };
 /** A merge needs the project's opt-in; the other classes are decided without a project. */
 const OPT_IN: ProjectExecutionPolicy = { version: 1, autoMerge: { method: 'squash', requireApprovingReview: true } };

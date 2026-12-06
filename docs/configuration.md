@@ -1017,6 +1017,8 @@ them on every action a coding workflow takes.
 | `AGENT_APPROVALS_ENABLED` | off | Runner only. Lets a runner step of a coding workflow (verify, path checks, commit, push, opening the pull request) that the execution policy holds for approval pause the run as `WAITING_FOR_HUMAN` until the owner approves or denies it once on the Dashboard Approvals page. Off: such a step fails as `ACTION_DENIED:APPROVALS_DISABLED`, and the sweeper fails runs still waiting with `APPROVALS_DISABLED`. It also lets a preset agent's tool call that the policy holds for approval open one agent approval, which the refusal names (see `AGENT_APPROVAL_PARK_ENABLED`); off, such a call is only refused. The coding-workflow pause has no effect while `AGENT_CODING_ENABLED` is off. |
 | `AGENT_APPROVAL_PARK_ENABLED` | on | Runner only, kill switch. While `AGENT_APPROVALS_ENABLED` is on, a top-level preset agent whose tool call waits on an owner approval is parked: its container and model lease are released, the workspace stays until the approval's deadline, and an approve starts a continuation that retries the call ([ADR 0013](adr/0013-agent-approval-park-and-resume.md)). Needs agent session persistence; agents without a recorded session are not parked. `false`: the call is refused with the pending approval and the same agent retries it once the owner decided. |
 | `AGENT_APPROVAL_TTL_MINUTES` | 60 | Runner only, 1 to 10080. The longest a run waits for a decision. The policy's `approval.ttlSeconds` and the workspace lease (renewed for the wait) can only shorten it; an undecided approval then expires and the run fails with `APPROVAL_EXPIRED`. |
+| `AGENT_REMEDIATION_ENABLED` | off | Runner only. Lets `agent_spawn` take `remediate: {runId}` under `ship-pr` or `full-autonomy`: the run fixes failed checks or requested changes on the pull request that ship run opened, re-runs the ship run's verify command, and updates the run's own `agent/` branch with a compare-and-swap push from the commit the runner last pushed there (the `update_branch` class, which the policy must allow). Needs `AGENT_CODING_ENABLED`; the runner refuses to start otherwise. It is also the kill switch: setting it back to off refuses new remediation spawns with `REMEDIATION_DISABLED` and fails running remediation runs with the same code before they push. |
+| `AGENT_REMEDIATION_MAX_ATTEMPTS` | 3 | Runner only, 1 to 10. Remediation runs one ship run's pull request may admit. Each is counted durably when it is admitted, failed attempts included, and makes at most one update push; the next spawn is refused with `REMEDIATION_LIMIT`. |
 
 Rule fields (`coding.projectId`, `verifyCommand`, `baseBranch`) and receipt
 shapes are owned by
@@ -1040,6 +1042,11 @@ waiting. Approval records stay readable until their workflow is purged. To
 stop only agent parking, set `AGENT_APPROVAL_PARK_ENABLED=false`: agents
 already parked still continue or fail on the owner's decision, and later held
 calls are refused with their approval instead.
+To stop only pull request remediation, set `AGENT_REMEDIATION_ENABLED=false`:
+remediation runs fail with `REMEDIATION_DISABLED` before their next push, new
+remediation spawns are refused, and the branch leases (with their attempt
+counts) stay in the runner database, so turning it on again resumes the same
+bounds.
 
 ## Managed agents
 

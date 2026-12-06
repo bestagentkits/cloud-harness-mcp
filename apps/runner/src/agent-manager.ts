@@ -23,6 +23,7 @@ import {
   type AgentStatus,
   type AgentTerminalReasonCode,
   type CapabilityPreset,
+  type CodingRemediateAction,
   type CodingShipAction,
   type AgentGovernedRun,
   type GuidanceProfile,
@@ -30,8 +31,10 @@ import {
   type RepositoryGuidanceSnapshot,
   type RunnerAgentsConfig,
   type RunnerOperation,
-  type RunnerResponse
+  type RunnerResponse,
+  type ProjectKnowledgeSuggestionCard
 } from '@cloud-harness/contracts';
+import type { ProjectKnowledgeReport } from './project-knowledge.js';
 import {
   AGENT_TERMINAL_STATUSES,
   AgentStateRepository,
@@ -296,6 +299,8 @@ export type AgentManagerDependencies = {
     ownerId: string; workspaceId: string; workspaceGeneration: number; agentId: string; agentGeneration: number; preset: CapabilityPreset;
     /** The runner-owned publish steps to run once the agent finishes; only with a preset that ships. */
     ship?: CodingShipAction;
+    /** The ship run whose pull request this run updates; only with a preset that ships, never with `ship`. */
+    remediate?: CodingRemediateAction;
   }) => void) | undefined;
   /** The policy-governed run a preset agent generation was admitted under, for its status. */
   governedRunFor?: ((ownerId: string, workspaceId: string, agentId: string, generation: number) => AgentGovernedRun | undefined) | undefined;
@@ -311,6 +316,19 @@ export type AgentManagerDependencies = {
   modelCapabilities?: ((provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined) | undefined;
   /** Parks a preset agent on an owner approval of a held tool call and resumes it after an approve. */
   approvalPark?: AgentApprovalParkPort | undefined;
+  /**
+   * The bounded, provenance-tagged Project and Repository knowledge block for an agent of a
+   * project-bound workspace, within `maxBytes`; undefined when the workspace has no project, the
+   * project turned injection off, or nothing fits. Never throws for a missing project.
+   */
+  projectKnowledge?: ((request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number }) => { text: string; report: ProjectKnowledgeReport } | undefined) | undefined;
+  /**
+   * Runs once an agent generation reached a terminal status and its trace is finished, to offer an
+   * owner-reviewable knowledge suggestion. Its failures never affect the agent.
+   */
+  onAgentTerminal?: ((record: AgentRecord) => void) | undefined;
+  /** The knowledge suggestion card a finished agent generation produced, for `agent_result`. */
+  knowledgeSuggestionCard?: ((ownerId: string, agentId: string, generation: number) => ProjectKnowledgeSuggestionCard | undefined) | undefined;
   /**
    * Admits agents on `dependency-access` workspaces through the two-phase bootstrap. Absent means such a
    * workspace cannot host agents and a spawn there is refused with CONFLICT.
@@ -729,6 +747,13 @@ export class AgentManager {
     if (ship !== undefined && (preset === undefined || !presetWithin('ship-pr', preset))) {
       throw new HarnessError('FORBIDDEN', 'ship needs preset ship-pr or full-autonomy', 403, false);
     }
+    const remediate = input.remediate as CodingRemediateAction | undefined;
+    if (remediate !== undefined && ship !== undefined) {
+      throw new HarnessError('INVALID_INPUT', 'ship and remediate are mutually exclusive: a remediation run updates the pull request of an earlier ship run');
+    }
+    if (remediate !== undefined && (preset === undefined || !presetWithin('ship-pr', preset))) {
+      throw new HarnessError('FORBIDDEN', 'remediate needs preset ship-pr or full-autonomy', 403, false);
+    }
     if (resume === undefined && preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation))
       && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
       throw new HarnessError('FORBIDDEN', 'exec_run, git_status and git_diff are available only to a coding workflow agent', 403, false);
@@ -808,7 +833,7 @@ export class AgentManager {
           }
         }
         if (preset !== undefined && admitPreset) {
-          admitPreset({ ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset, ...(ship ? { ship } : {}) });
+          admitPreset({ ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset, ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}) });
         }
         crossings = this.spendLedger.admit({
           leaseId: gatewayLeaseId,
@@ -875,7 +900,9 @@ export class AgentManager {
     session?: { bytes: number; messages: unknown[] },
     repositoryId?: string
   ): Promise<string> {
-    if (repositoryContext === 'none' || !this.dependencies.repositoryGuidance) return prompt;
+    if (repositoryContext === 'none') return prompt;
+    prompt = this.withProjectKnowledge(record, prompt, session, repositoryId);
+    if (!this.dependencies.repositoryGuidance) return prompt;
     let resolved: Awaited<ReturnType<AgentRepositoryGuidance>>;
     try {
       resolved = await this.dependencies.repositoryGuidance({
@@ -921,6 +948,41 @@ export class AgentManager {
       }
     }
     return composed.prompt;
+  }
+
+  /**
+   * Places the project's knowledge block before the task. It gets at most half of the room the
+   * guidance budget leaves for the task (so guidance keeps the rest), capped by the project's own
+   * byte limit. A `project_knowledge` log event records item ids, kinds, scopes and digests only.
+   */
+  private withProjectKnowledge(record: AgentRecord, prompt: string, session?: { bytes: number; messages: unknown[] }, repositoryId?: string): string {
+    if (!this.dependencies.projectKnowledge) return prompt;
+    const promptBytes = Buffer.byteLength(prompt, 'utf8');
+    const room = Math.max(0, Math.floor(Math.min(
+      Math.floor(record.budget.maxInputTokens / 4) - promptBytes,
+      AGENT_START_PROMPT_MAX_BYTES - promptBytes - 2_048,
+      session ? Math.floor(startRecordHeadroom({ bytes: session.bytes, messageCount: session.messages.length }, prompt) / 6) : Infinity
+    ) / 2));
+    const block = this.dependencies.projectKnowledge({
+      ownerId: record.ownerId,
+      workspaceId: record.workspaceId,
+      ...(repositoryId ? { repositoryId } : {}),
+      maxBytes: room
+    });
+    if (!block) return prompt;
+    const eventLimit = Math.min(this.config.limits.maxLogEventBytes, Math.floor(record.budget.maxOutputBytes / 4));
+    let serialized = JSON.stringify(block.report);
+    if (Buffer.byteLength(serialized, 'utf8') > eventLimit) {
+      serialized = JSON.stringify({ projectId: block.report.projectId, injected: block.report.injected.length, skipped: block.report.skipped, bytes: block.report.bytes, listsOmitted: true });
+    }
+    if (Buffer.byteLength(serialized, 'utf8') <= eventLimit) {
+      try {
+        this.repository.appendLog(record.ownerId, record.workspaceId, record.id, record.generation, 'project_knowledge', serialized, this.now());
+      } catch (error) {
+        if (!(error instanceof HarnessError && error.code === 'LIMIT_EXCEEDED')) throw error;
+      }
+    }
+    return `${block.text}${prompt}`;
   }
 
   private async launch(
@@ -1125,6 +1187,11 @@ export class AgentManager {
     return this.repository.findAgent(record.ownerId, record.workspaceId, record.id)?.status === 'SPAWNING';
   }
 
+  /** Whether agents may run on a `dependency-access` workspace, which needs the two-phase bootstrap. */
+  hostsDependencyAccessAgents(): boolean {
+    return this.dependencies.dependencyBootstrap !== undefined;
+  }
+
   /**
    * Whether agents may run on this workspace: a network-disabled one always, a dependency-access one only
    * when the two-phase bootstrap is wired, because its agents' tools then run in a network-disabled sandbox.
@@ -1203,6 +1270,17 @@ export class AgentManager {
     return success('Agent status', 'profileId' in record ? this.publicStatus(record) : this.compactedStatus(record));
   }
 
+  /** The post-run knowledge suggestion card, present only when this generation produced one. */
+  private knowledgeSuggestionField(record: AgentRecord): { knowledgeSuggestion?: ProjectKnowledgeSuggestionCard } {
+    if (!terminalStatuses.has(record.status) || !this.dependencies.knowledgeSuggestionCard) return {};
+    try {
+      const card = this.dependencies.knowledgeSuggestionCard(record.ownerId, record.id, record.generation);
+      return card ? { knowledgeSuggestion: card } : {};
+    } catch {
+      return {};
+    }
+  }
+
   /**
    * The runner's verdict on an agent, derived from its persisted terminal state and effect ledger.
    * A successful run is UNVERIFIED: nothing here checks the task's Definition of Done, and the
@@ -1260,7 +1338,8 @@ export class AgentManager {
       ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime }),
       ...(this.config.missionsEnabled ? {
         latestCheckpoint: this.checkpoints?.latestForAgent(record.ownerId, record.workspaceId, record.id, this.now()) ?? null
-      } : {})
+      } : {}),
+      ...this.knowledgeSuggestionField(record)
     });
   }
 
@@ -1968,6 +2047,11 @@ export class AgentManager {
         this.traced(record, (traces) => traces.finish(traceKey(record), {
           terminal, reason, ledger: this.ledgerTotals(record), at: this.now()
         }));
+        try {
+          this.dependencies.onAgentTerminal?.({ ...record, status: terminal, terminalReason: reason.slice(0, 2_000) });
+        } catch {
+          // A knowledge suggestion is advisory; failing to record one never affects the agent.
+        }
         this.releaseIdleSandbox(record);
       }
       this.cleanupTargets.delete(record.id);

@@ -184,7 +184,7 @@ export const AGENT_APPROVALS_DISABLED_COPY = 'A step that needs approval fails i
 
 export const AGENT_APPROVAL_STEP_LABELS: Record<string, string> = {
   verify: 'Run the verify command', path_check: 'Commit the changed paths', commit: 'Commit the change',
-  push: 'Push the branch', open_pr: 'Open the pull request'
+  push: 'Push the branch', open_pr: 'Open the pull request', update_push: 'Update the pull request branch'
 };
 export const AGENT_APPROVAL_STATE_LABELS: Record<string, string> = {
   PENDING: 'Pending', APPROVED: 'Approved, resuming', DENIED: 'Denied', EXPIRED: 'Expired', CONSUMED: 'Approved and used'

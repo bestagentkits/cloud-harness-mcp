@@ -45,6 +45,8 @@ const SERVER_DEEP_LINKS = [
   '/automations/runs/:workflowId',
   '/traces/:traceId',
   '/workspaces/:workspaceId/summary',
+  // agent_result knowledge suggestion cards (knowledgeSuggestionCard in the runner workspace service).
+  '/projects/:projectId',
   '/mcp-servers',
   '/mcp-servers/:serverId',
   '/integrations/github',
