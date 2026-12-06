@@ -132,7 +132,8 @@ export type CodingInstallPort = {
   enabled(): boolean;
   /** The registry `npm ci` uses; every locked package must resolve below it. */
   registry: string;
-  run(ownerId: string, workspaceId: string, signal: AbortSignal): Promise<InstallResult>;
+  /** Installs the lockfile whose bytes hash to `lockfileSha256`, the ones admitted here, and no other. */
+  run(ownerId: string, workspaceId: string, lockfileSha256: string, signal: AbortSignal): Promise<InstallResult>;
 };
 
 /** How admission of a coding run ended. `waiting`: the concurrency limit holds it back for now. */
@@ -381,6 +382,8 @@ export class CodingWorkflowEngine {
     if (typeof content !== 'string' || typeof totalBytes !== 'number' || totalBytes > MAX_LOCKFILE_BYTES) return { ok: false, code: 'LOCKFILE_REJECTED', retry: false };
     const lockfile = admitNpmLockfile(content, [install.registry]);
     if (!lockfile.ok) return { ok: false, code: 'LOCKFILE_REJECTED', retry: false };
+    // The install reads the lockfile again; it must install these admitted bytes and refuses any others.
+    const lockfileSha256 = createHash('sha256').update(content, 'utf8').digest('hex');
     if (lockfile.packages.length === 0) return { ok: true };
     const digest = packagesDigest(lockfile.packages);
     const packageCount = lockfile.packages.length;
@@ -413,7 +416,7 @@ export class CodingWorkflowEngine {
     if (!this.broker.dispatched(record)) return { ok: false, code: 'CODING_INSTALL_FAILED', retry: true };
     let result: InstallResult;
     try {
-      result = await install.run(row.owner_id, workspaceId, AbortSignal.timeout(INSTALL_TIMEOUT_MS + 60_000));
+      result = await install.run(row.owner_id, workspaceId, lockfileSha256, AbortSignal.timeout(INSTALL_TIMEOUT_MS + 60_000));
     } catch (error) {
       const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : 'CODING_INSTALL_FAILED';
       this.broker.settle(binding, record, 'REJECTED', { errorCode: bounded(code), packageCount, packagesDigest: digest }, startedAt);

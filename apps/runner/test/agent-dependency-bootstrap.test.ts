@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -29,7 +29,18 @@ const docker = vi.hoisted(() => {
       if (args.includes('/opt/harness/worker-runner.sh')) {
         return ok(JSON.stringify({ ok: true, message: 'done', data: { exitCode: 0 }, truncated: false }));
       }
-      if (args.includes('cloud-harness.role=coding-install')) {
+      if (args.includes('coding-install-stage')) {
+        // The copy helper: package.json and package-lock.json into the stage, refusing a link or a non-file.
+        const mount = (target: string) => args.find((arg) => arg.startsWith('type=bind,') && arg.includes(`,target=${target}`))!.split(',')[1]!.slice('source='.length);
+        const [repo, stage] = [mount('/workspace'), mount('/stage')];
+        for (const name of ['package.json', 'package-lock.json']) {
+          const stats = lstatSync(join(repo, name), { throwIfNoEntry: false });
+          if (!stats?.isFile()) return { ...ok(), exitCode: 65, stderr: `${name} must be a regular file\n` };
+          copyFileSync(join(repo, name), join(stage, name));
+        }
+        return ok();
+      }
+      if (args.includes('coding-install')) {
         await state.installGate;
         return { ...ok(), exitCode: state.installExit, stderr: state.installExit ? 'npm ERR! 404' : '' };
       }
@@ -100,7 +111,7 @@ async function fixture(options: { attested?: boolean; profile?: 'dependency-acce
   const config = {
     jobsRoot, stateDb: join(directory, 'state.db'), idleTtlSeconds: 3600, wallTtlSeconds: 14400, maxOutputBytes: 262144,
     maxWorkspaceBytes: 104857600, minFreeBytes: 0, maxActiveWorkspacesPerOwner: 3, networkProfile: 'network-none',
-    allowedGitHosts: ['github.com'], executorImage: 'cloud-harness-executor:test'
+    allowedGitHosts: ['github.com'], executorImage: 'cloud-harness-executor:test', agentCodingPackageInstallEnabled: true
   } as RunnerConfig;
   const store = new StateStore(config.stateDb);
   stores.push(store);
@@ -117,13 +128,15 @@ async function fixture(options: { attested?: boolean; profile?: 'dependency-acce
     store.database.prepare("UPDATE workspaces SET network_profile='dependency-access' WHERE id=?").run(workspaceId);
   }
   const record = store.byId(workspaceId)!;
+  writeFileSync(join(jobsRoot, workspaceId, 'repo', 'package.json'), JSON.stringify({ name: 'widgets' }));
   const request = (mode: string) => ({ ownerId: record.ownerId, workspaceId, workspaceGeneration: record.generation, mode, reuseInstall: false, signal: new AbortController().signal });
   return { service, store, internals, record, workspaceId, checkout: join(jobsRoot, workspaceId, 'repo'), request };
 }
 
 const createCalls = () => docker.runDocker.mock.calls.map((call) => call[0]).filter((args) => args[0] === 'create');
 const sandboxCreates = () => createCalls().filter((args) => args.includes('cloud-harness.role=agent-tool-sandbox'));
-const installRuns = () => docker.runDocker.mock.calls.map((call) => call[0]).filter((args) => args.includes('cloud-harness.role=coding-install'));
+const installRuns = () => docker.runDocker.mock.calls.map((call) => call[0]).filter((args) => args.includes('coding-install'));
+const stageRuns = () => docker.runDocker.mock.calls.map((call) => call[0]).filter((args) => args.includes('coding-install-stage'));
 const workerTargets = () => docker.runDocker.mock.calls.map((call) => call[0])
   .filter((args) => args.includes('/opt/harness/worker-runner.sh'))
   .map((args) => args[args.indexOf('/usr/bin/setsid') - 1]);
@@ -150,7 +163,15 @@ describe('two-phase dependency bootstrap', () => {
     expect(install![install!.indexOf('--network') + 1]).toBe('cloud-harness-dependency-access');
     expect(install).toContain('npm_config_ignore_scripts=true');
     expect(install!.some((arg) => arg.startsWith('--env-file') || arg.includes('.env.injected'))).toBe(false);
-    expect(install!.filter((arg) => arg.startsWith('type=bind'))).toEqual([`type=bind,source=${join(context.checkout)},target=/workspace`]);
+    // The checkout and a stage beside it that no workspace container mounts; the stage is gone afterwards.
+    const [, stage] = install!.filter((arg) => arg.startsWith('type=bind'));
+    expect(install!.filter((arg) => arg.startsWith('type=bind'))[0]).toBe(`type=bind,source=${context.checkout},target=/workspace`);
+    expect(stage).toMatch(new RegExp(`^type=bind,source=${join(context.checkout, '..')}/install-stage-[a-f0-9]{16},target=/stage$`, 'u'));
+    expect(readdirSync(join(context.checkout, '..')).filter((name) => name.startsWith('install-stage-'))).toEqual([]);
+    // The copy helper had no network and a read-only checkout.
+    const [copy] = stageRuns();
+    expect(copy![copy!.indexOf('--network') + 1]).toBe('none');
+    expect(copy).toContain(`type=bind,source=${context.checkout},target=/workspace,readonly`);
     // The helper must install exactly the bytes admitted here: their digest is the script's last argument.
     expect(install!.at(-1)).toBe(createHash('sha256').update(readFileSync(join(context.checkout, 'package-lock.json'))).digest('hex'));
 
@@ -269,8 +290,28 @@ describe('two-phase dependency bootstrap', () => {
     expect(installRuns()).toHaveLength(0);
   });
 
-  it('reuses the install of a running agent instead of reinstalling under it, and still readies the sandbox', async () => {
+  it('attests egress before every phase, so an unattested workspace never reaches the lockfile, a helper or the sandbox', async () => {
     const context = await fixture({ attested: false });
+    // An unreadable lockfile would fail differently; the attestation must fail first.
+    writeFileSync(join(context.checkout, 'package-lock.json'), '{');
+    for (const request of [context.request('auto'), context.request('lockfile'), context.request('none'), { ...context.request('auto'), reuseInstall: true }]) {
+      await expect(context.internals.prepareAgentDependencies(request)).rejects.toMatchObject({ code: 'DEPENDENCY_EGRESS_UNAVAILABLE' });
+    }
+    expect(stageRuns()).toHaveLength(0);
+    expect(installRuns()).toHaveLength(0);
+    expect(sandboxCreates()).toHaveLength(0);
+  });
+
+  it('admits the lockfile the copy helper staged, written owner-only as the workspace file tools write it', async () => {
+    const context = await fixture();
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}), { mode: 0o600 });
+    await expect(context.internals.prepareAgentDependencies(context.request('lockfile'))).resolves.toEqual({ outcome: 'installed', packages: 0 });
+    expect(stageRuns()).toHaveLength(1);
+    expect(installRuns()).toHaveLength(1);
+  });
+
+  it('reuses the install of a running agent instead of reinstalling under it, and still readies the sandbox', async () => {
+    const context = await fixture();
     writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
     await expect(context.internals.prepareAgentDependencies({ ...context.request('lockfile'), reuseInstall: true }))
       .resolves.toEqual({ outcome: 'skipped', reason: 'another agent of this workspace is running; reusing its install' });
@@ -300,6 +341,19 @@ describe('two-phase dependency bootstrap', () => {
     await expect(failing).rejects.toMatchObject({ code: 'UNAVAILABLE' });
     await expect(retry).rejects.toMatchObject({ code: 'UNAVAILABLE' });
     expect(installRuns()).toHaveLength(3);
+  });
+
+  it('installs a coding workflow lockfile only when the staged bytes match the digest the engine admitted', async () => {
+    const context = await fixture();
+    const lock = lockfile({});
+    writeFileSync(join(context.checkout, 'package-lock.json'), lock);
+    const admitted = createHash('sha256').update(lock).digest('hex');
+    const install = (digest: string) => context.service.installCodingDependencies(context.record.ownerId, context.workspaceId, digest);
+    await expect(install('0'.repeat(64))).rejects.toMatchObject({ code: 'CONFLICT', message: 'package-lock.json changed after it was admitted' });
+    await expect(install('not-a-digest')).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(installRuns()).toHaveLength(0);
+    await expect(install(admitted)).resolves.toEqual({ ok: true, exitCode: 0 });
+    expect(installRuns().map((args) => args.at(-1))).toEqual([admitted]);
   });
 
   it('removes the sandbox when released, but only for the owner and generation that hold it', async () => {

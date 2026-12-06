@@ -211,7 +211,7 @@ const automations = new AutomationService({
   codingInstall: {
     enabled: () => config.agentCodingPackageInstallEnabled,
     registry: DEFAULT_NPM_REGISTRY,
-    run: async (ownerId, workspaceId, signal) => await service.installCodingDependencies(ownerId, workspaceId, signal)
+    run: async (ownerId, workspaceId, lockfileSha256, signal) => await service.installCodingDependencies(ownerId, workspaceId, lockfileSha256, signal)
   },
   codingGit: async (ownerId, workspaceId, args, signal) => await service.runCodingGit(ownerId, workspaceId, args, signal),
   codingPublish: async (ownerId, input, verifier) =>

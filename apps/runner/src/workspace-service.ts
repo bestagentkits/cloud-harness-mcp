@@ -154,7 +154,7 @@ import {
   TASK_RECIPE_MANIFEST_FILES, UNREADABLE_MANIFEST, detectTaskRecipes, parseCommittedManifests, taskRecipeRepository, uncommittedManifests,
   type TaskRecipeManifests, type TaskRecipeStore
 } from './agent-governance/task-recipes.js';
-import { admitNpmLockfile, LockfileInstallExecutor, MAX_LOCKFILE_BYTES, NPM_LOCKFILE, NPM_SHRINKWRAP, type InstallResult } from './agent-governance/install-executor.js';
+import { admitNpmLockfile, LockfileInstallExecutor, NPM_LOCKFILE, NPM_SHRINKWRAP, type InstallResult } from './agent-governance/install-executor.js';
 import { AgentToolSandboxes, type AgentSandboxSpec } from './agent-tool-sandbox.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
 import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
@@ -1121,9 +1121,10 @@ export class WorkspaceService {
   /**
    * Installs a coding workspace's admitted npm lockfile in a one-shot `dependency-access` container (see
    * `agent-governance/install-executor.ts`). Only the coding engine calls this, after the gate allowed
-   * every locked package; the workspace's own network profile is not touched.
+   * every locked package of the lockfile whose SHA-256 it passes; the install refuses any other bytes.
+   * The workspace's own network profile is not touched.
    */
-  async installCodingDependencies(ownerId: string, workspaceId: string, signal?: AbortSignal): Promise<InstallResult> {
+  async installCodingDependencies(ownerId: string, workspaceId: string, lockfileSha256: string, signal?: AbortSignal): Promise<InstallResult> {
     if (!this.config.agentCodingPackageInstallEnabled) {
       throw new HarnessError('FORBIDDEN', 'coding package installs are disabled on this instance', 403, false);
     }
@@ -1132,7 +1133,15 @@ export class WorkspaceService {
     if (record.repositoryScope || this.store.workspaceRepositories(workspaceId).length > 1) {
       return { ok: false, code: 'CODING_INSTALL_FAILED', exitCode: null, output: 'installs need a single, unscoped checkout' };
     }
-    return await this.lockfileInstaller().install({ workspaceId: record.id, workspacePath: record.workspacePath }, signal);
+    if (!/^[a-f0-9]{64}$/u.test(lockfileSha256)) throw new HarnessError('INVALID_INPUT', 'the admitted lockfile digest is invalid', 400, false);
+    return await this.lockfileInstaller().install({
+      workspaceId: record.id, workspacePath: record.workspacePath,
+      admit: (lockfile) => {
+        if (createHash('sha256').update(lockfile).digest('hex') !== lockfileSha256) {
+          throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} changed after it was admitted`, 409, false);
+        }
+      }
+    }, signal);
   }
 
   private lockfileInstaller(): LockfileInstallExecutor {
@@ -1164,6 +1173,9 @@ export class WorkspaceService {
     if (record.networkProfile !== 'dependency-access') {
       throw new HarnessError('CONFLICT', 'the dependency bootstrap runs only on a dependency-access workspace', 409, false);
     }
+    // Attested before anything else, so an unattested egress path always fails closed with
+    // DEPENDENCY_EGRESS_UNAVAILABLE and never reaches the lockfile, a helper or the sandbox.
+    await this.networkProfileManager.ensureProfileReady('dependency-access');
     const report = await this.sharedAgentInstall(record, request.mode, request.reuseInstall, request.signal);
     const current = this.requireAgentBootstrapFence(request);
     await this.ensureAgentSandbox(current);
@@ -1237,29 +1249,34 @@ export class WorkspaceService {
       if (mode === 'lockfile') throw new HarnessError('CONFLICT', `dependencyBootstrap "lockfile" needs ${NPM_LOCKFILE} at the checkout root`, 409, false);
       return { outcome: 'skipped', reason: `no ${NPM_LOCKFILE}` };
     }
-    let bytes: Buffer;
-    try {
-      bytes = await readVerifiedWorkspaceFile(root, NPM_LOCKFILE, MAX_LOCKFILE_BYTES);
-    } catch (error) {
-      throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${error instanceof HarnessError ? error.message : 'it could not be read'}`, 409, false);
-    }
-    const admission = admitNpmLockfile(bytes.toString('utf8'), [DEFAULT_NPM_REGISTRY]);
-    // The helper copies the lockfile from the shared mount again, so it must install these exact bytes.
-    const lockfileSha256 = createHash('sha256').update(bytes).digest('hex');
-    if (!admission.ok) throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${admission.reason}`, 409, false);
+    // The install helper copies the lockfile out of the checkout as the executor user (files the workspace
+    // tools wrote are owner-only, so the runner may not read them in place) into a stage only the helpers
+    // mount, and installs exactly the bytes admitted here.
+    let packages = 0;
+    const admit = (lockfile: Buffer) => {
+      const admission = admitNpmLockfile(lockfile.toString('utf8'), [DEFAULT_NPM_REGISTRY]);
+      if (!admission.ok) throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${admission.reason}`, 409, false);
+      packages = admission.packages.length;
+    };
     // The helper mounts the tree read-write, so a repository change may neither run nor start meanwhile.
     const releaseTreeWriter = this.claimTreeWriter(record);
     let result: InstallResult;
     try {
-      result = await this.lockfileInstaller().install({ workspaceId: record.id, workspacePath: record.workspacePath, lockfileSha256 }, signal);
+      result = await this.lockfileInstaller().install({ workspaceId: record.id, workspacePath: record.workspacePath, admit }, signal);
+    } catch (error) {
+      if (error instanceof HarnessError && error.code !== 'CONFLICT' && error.code !== 'DEPENDENCY_EGRESS_UNAVAILABLE' && error.code !== 'UNAVAILABLE') {
+        throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${error.message}`, 409, false);
+      }
+      throw error;
     } finally {
       releaseTreeWriter();
     }
     if (!result.ok) {
       const output = this.getRedactor(record.id).sanitizeString(result.output).slice(-1_000);
+      if (result.code === 'LOCKFILE_REFUSED') throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${output.trim() || 'it could not be copied'}`, 409, false);
       throw new HarnessError('UNAVAILABLE', `npm ci exited with ${result.exitCode ?? 'no status'}${output ? `: ${output}` : ''}`, 502, false);
     }
-    return { outcome: 'installed', packages: admission.packages.length };
+    return { outcome: 'installed', packages };
   }
 
   /**
