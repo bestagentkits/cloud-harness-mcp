@@ -3,6 +3,7 @@ import { AgentIdSchema, IdempotencyKeySchema, WorkspaceIdSchema, WorkspaceNetwor
 import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
 import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
+import { CapabilityPresetSchema } from './capability-presets.js';
 
 /**
  * The API tells the runner how long it waits for one request (its `requestTimeoutMs`), so work that answers with
@@ -372,7 +373,10 @@ export const AgentProxyOperationSchema = z.enum([
   'symbols_references',
   'exec_run',
   'git_status',
-  'git_diff'
+  'git_diff',
+  'files_write_batch',
+  'git_log',
+  'github_read'
 ]);
 
 /**
@@ -391,13 +395,17 @@ export const AGENT_PROXY_REPLAY_CLASS = {
   symbols_references: 'read-safe',
   git_status: 'read-safe',
   git_diff: 'read-safe',
+  git_log: 'read-safe',
+  github_read: 'read-safe',
   files_write: 'conditional-write',
   files_apply_patch: 'conditional-write',
   files_mkdir: 'conditional-write',
   files_delete: 'destructive',
   files_move: 'destructive',
   // A command's effect cannot be observed afterwards, so a lost outcome always stays unknown.
-  exec_run: 'destructive'
+  exec_run: 'destructive',
+  // Several files land together; a lost outcome is not reconciled file by file, so it stays unknown.
+  files_write_batch: 'destructive'
 } as const satisfies Record<z.infer<typeof AgentProxyOperationSchema>, AgentProxyReplayClass>;
 
 /**
@@ -528,6 +536,29 @@ export const AgentRunStatusSchema = z.object({
   resumable: z.boolean()
 }).strict();
 
+/**
+ * The policy-governed run of an agent spawned with a capability preset: its state, the runner-owned
+ * publish phase when it ships, and what it published. Present only for such an agent.
+ */
+export const AgentGovernedRunSchema = z.object({
+  runId: z.string().regex(/^wfl_[a-f0-9]{32}$/u),
+  preset: CapabilityPresetSchema,
+  state: z.enum(['RUNNING', 'WAITING_FOR_HUMAN', 'COMPLETED', 'FAILED', 'CANCELLED']),
+  phase: z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'MERGE', 'DONE', 'BLOCKED']),
+  ships: z.boolean(),
+  branch: z.string().max(255).nullable(),
+  commitSha: z.string().max(64).nullable(),
+  prNumber: z.number().int().positive().nullable(),
+  prUrl: z.string().max(2_048).nullable(),
+  /** Set once a `full-autonomy` run merged its pull request: the merge commit GitHub reported. */
+  mergeCommitSha: z.string().max(64).nullable(),
+  /**
+   * Why a run failed, or the outcome code of a COMPLETED `full-autonomy` run that is not merged yet:
+   * MERGE_QUEUED when its pull request entered the base branch's merge queue (mergeCommitSha stays null).
+   */
+  errorCode: z.string().max(100).nullable()
+}).strict();
+
 export const AgentLiveStatusDataSchema = z.object({
   agentId: AgentIdSchema,
   workspaceId: WorkspaceIdSchema,
@@ -557,7 +588,9 @@ export const AgentLiveStatusDataSchema = z.object({
   run: AgentRunStatusSchema.optional(),
   continuedFrom: AgentIdSchema.nullable().optional(),
   // Present only for an agent on a runtime other than the default pi-coding engine.
-  runtime: AgentRuntimeKindSchema.optional()
+  runtime: AgentRuntimeKindSchema.optional(),
+  // Present only for an agent spawned with a capability preset.
+  governedRun: AgentGovernedRunSchema.optional()
 }).strict();
 
 export const AgentCompactedStatusDataSchema = z.object({
@@ -681,6 +714,7 @@ export type AgentLeaseAccounting = z.infer<typeof AgentLeaseAccountingSchema>;
 export type AgentLineageSpend = z.infer<typeof AgentLineageSpendSchema>;
 export type AgentTerminalReasonCode = z.infer<typeof AgentTerminalReasonCodeSchema>;
 export type AgentStatusData = z.infer<typeof AgentStatusDataSchema>;
+export type AgentGovernedRun = z.infer<typeof AgentGovernedRunSchema>;
 export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
 export type AgentSpawnData = z.infer<typeof AgentSpawnDataSchema>;
 export type AgentLogsData = z.infer<typeof AgentLogsDataSchema>;

@@ -434,13 +434,58 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   requested proxy-tool subset before launch. Its result is an acknowledgement
   with an opaque ID, generation, status, and replay flag—not prompt
   completion.
-  The proxy-tool enum also lists `exec_run`, `git_status` and `git_diff`, and
-  a profile's `maxProxyOperations` may hold up to 13 entries, so an owner can
-  build a profile for coding automations. Those three are granted only to an
-  agent a coding automation starts, where the coding broker decides each call
-  ([security model](security-model.md#coding-automations)); an MCP client that
-  requests them is refused with `FORBIDDEN` (403, not retryable) before any
-  agent exists.
+  The proxy-tool enum also lists the brokered operations `exec_run`,
+  `git_status`, `git_diff`, `files_write_batch`, `git_log` and `github_read`,
+  and a profile's `maxProxyOperations` may hold every entry of the enum, so an
+  owner can build a profile for coding automations. The brokered operations
+  are granted to an agent a coding automation starts and to an interactive
+  agent spawned with a capability `preset`; in both cases the coding broker decides each call
+  ([security model](security-model.md#capability-presets-and-interactive-agents)).
+  An MCP client that requests them without a `preset` is refused with
+  `FORBIDDEN` (403, not retryable) before any agent exists.
+- `agent_spawn.preset` (optional: `research`, `safe-coding`, `ship-pr` or
+  `full-autonomy`) binds the agent to the owner's pinned Global and Project
+  execution policy. It must be at or below the preset the owner bound to that
+  policy on the Dashboard; a wider preset, no bound preset, agent policies or
+  coding off (`AGENT_POLICIES_ENABLED`, `AGENT_CODING_ENABLED`), a workspace
+  that is not exactly one GitHub checkout, an inactive environment project, or
+  a gate refusal under the policy budget's concurrency limit is `FORBIDDEN`
+  before any agent exists. The project is the workspace environment's (the
+  global policy alone applies to a workspace without an environment); the
+  prompt, repository files and tool inputs never select a preset, project or
+  revision. Each brokered call then writes a coding action receipt and a trace
+  span, and a policy edit, a new workspace generation, the kill switch or an
+  exhausted budget stops the next one. Without `preset` the spawn is unchanged.
+- `agent_spawn.ship` (optional, `{verifyCommand, baseBranch}`) asks the runner
+  to publish the agent's change once the agent succeeds. It needs preset
+  `ship-pr` or `full-autonomy` (otherwise `FORBIDDEN`), and a verify command
+  the policy would refuse is `FORBIDDEN` at spawn. The checkout's HEAD must be
+  exactly the remote `baseBranch` commit; the runner then verifies, commits as
+  the runner identity, pushes a new `agent/preset-<run>` branch create-only and
+  opens a pull request against `baseBranch`, each step decided by the policy
+  gate and recorded as a receipt. A step the policy holds for approval, a
+  failed verify, a moved HEAD or a failed agent ends the run without
+  publishing. A `ship-pr` run never merges. A `full-autonomy` run then enters
+  the `MERGE` phase. It merges its pull request only when all of these hold
+  ([ADR 0011](adr/0011-full-autonomy-auto-merge.md)):
+  - the Project has the `autoMerge` opt-in;
+  - the base branch is protected and requires checks;
+  - every required check is green on the exact head commit, from the GitHub
+    App the protection names, if it names one;
+  - no review requests changes;
+  - unless the opt-in sets `requireApprovingReview: false`, another identity
+    has approved the head commit.
+
+  Otherwise it ends `FAILED` with a `MERGE_*` code or
+  `ACTION_DENIED:AUTO_MERGE_NOT_ENABLED`, and the pull request stays open. A
+  pull request that enters a merge queue completes the run with `errorCode`
+  `MERGE_QUEUED` and no `mergeCommitSha`. `agent_status.governedRun` reports
+  a preset agent's run: `state`, the publish `phase`, `branch`, `commitSha`,
+  `prNumber`, `prUrl`, `mergeCommitSha` (null unless the run merged and GitHub
+  reported the merge commit) and the `errorCode` that ended it
+  (`BASE_UNVERIFIED`, `CODING_AGENT_FAILED:<status>`, `CODING_VERIFY_FAILED`,
+  `HEAD_MOVED`, `ACTION_DENIED:<reason>`, the `MERGE_*` codes and the other
+  coding codes).
   When the owner has set an aggregate model spend policy (daily or monthly,
   for the principal or for one model profile) or configured
   `AGENT_MAX_COST_MICROS_PER_LINEAGE`, the spawn also reserves its

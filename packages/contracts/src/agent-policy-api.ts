@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CapabilityPresetSchema, type CapabilityPreset } from './capability-presets.js';
 import { RunnerPrincipalSelectorSchema } from './runner-api.js';
 
 /**
@@ -35,7 +36,7 @@ export const AGENT_POLICY_LIMITS = {
 } as const;
 
 /** Action classes a policy governs. Order is stable; new classes are appended in a later version. */
-export const AGENT_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install'] as const;
+export const AGENT_ACTION_CLASSES = ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install', 'merge'] as const;
 export const AgentActionClassSchema = z.enum(AGENT_ACTION_CLASSES);
 
 /**
@@ -178,7 +179,25 @@ export const PolicyDefaultRuleSchema = z.object({
 
 const perClass = <T extends z.ZodType>(value: T) => z.object({
   read: value.optional(), edit: value.optional(), test: value.optional(), vcs_local: value.optional(),
-  publish_branch: value.optional(), open_pr: value.optional(), network: value.optional(), package_install: value.optional()
+  publish_branch: value.optional(), open_pr: value.optional(), network: value.optional(), package_install: value.optional(),
+  merge: value.optional()
+}).strict();
+
+/** How an opted-in project merges the pull requests its `full-autonomy` runs open. */
+export const PolicyMergeMethodSchema = z.enum(['merge', 'squash', 'rebase']);
+/**
+ * The explicit Project opt-in to auto-merge. Without it the gate denies every `merge`, whatever the
+ * rules and the preset say. It exists only on a Project policy, so turning it on is always a choice
+ * made for one project, and saving it is a weakening the owner confirms.
+ *
+ * `requireApprovingReview` (default true) holds the merge until someone other than the identity that
+ * opened and merges the pull request approves its head commit. The required checks run code the agent
+ * wrote, so without a human review an agent can make its own checks pass; turning it off is a weakening
+ * the owner confirms too.
+ */
+export const PolicyAutoMergeSchema = z.object({
+  method: PolicyMergeMethodSchema,
+  requireApprovingReview: z.boolean().default(true)
 }).strict();
 
 const disjoint = (left: readonly string[], right: readonly string[]) => !left.some((value) => right.includes(value));
@@ -197,7 +216,12 @@ export const GlobalExecutionPolicySchema = z.object({
   budget: PolicyBudgetSchema,
   approval: PolicyApprovalSchema,
   /** The execution-risk advisor for `advisor_or_approval` classes. Absent means disabled. */
-  advisor: PolicyAdvisorSchema.optional()
+  advisor: PolicyAdvisorSchema.optional(),
+  /**
+   * The capability preset bound to this policy: a ceiling the gate applies on top of the rules, and the
+   * widest preset an interactive `agent_spawn` may ask for. Absent means no preset is bound.
+   */
+  preset: CapabilityPresetSchema.optional()
 }).strict()
   .refine((policy) => disjoint(policy.hardDeny, policy.allowedActionClasses), 'a class cannot be both hard-denied and allowed')
   .refine((policy) => disjoint(policy.hardDeny, policy.mandatoryApproval), 'a class cannot be both hard-denied and mandatory-approval');
@@ -222,7 +246,11 @@ export const ProjectExecutionPolicySchema = z.object({
    * May only make the advisor stricter: turn it off (discretionary actions then need approval), lower the
    * risk threshold, raise the minimum confidence, or make the fallback `deny`.
    */
-  advisor: PolicyAdvisorSchema.partial().strict().optional()
+  advisor: PolicyAdvisorSchema.partial().strict().optional(),
+  /** May only be at or below the global preset when the global policy binds one. */
+  preset: CapabilityPresetSchema.optional(),
+  /** The auto-merge opt-in for `full-autonomy` runs of this project. Absent means no run merges. */
+  autoMerge: PolicyAutoMergeSchema.optional()
 }).strict();
 
 /**
@@ -239,6 +267,58 @@ export const DEFAULT_GLOBAL_EXECUTION_POLICY: GlobalExecutionPolicy = Object.fre
   budget: { maxCostMicrosPerRun: 2_000_000, maxInputTokensPerRun: 200_000, maxOutputTokensPerRun: 32_000, maxRunSeconds: 900, maxConcurrentRuns: 1 },
   approval: { ttlSeconds: 3_600, approverRoles: ['owner'] }
 }) as GlobalExecutionPolicy;
+
+/**
+ * The action classes each capability preset admits. The gate denies any other class for a run bound
+ * by the preset, whatever the policy rules say; `research` admits `test` only for read-only commands,
+ * and every preset keeps CI definitions and secret files out of reach of a change.
+ */
+export const CAPABILITY_PRESET_CLASSES: Readonly<Record<CapabilityPreset, readonly AgentActionClass[]>> = Object.freeze({
+  research: Object.freeze(['read', 'test'] as const),
+  'safe-coding': Object.freeze(['read', 'edit', 'test', 'vcs_local'] as const),
+  'ship-pr': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr'] as const),
+  'full-autonomy': Object.freeze(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'merge'] as const)
+});
+
+/**
+ * The Global policy that activates `preset`: it binds the preset and writes an explicit `allow` default
+ * for each class the preset admits (keeping that class's delegation), adding the class to the allowed
+ * classes and lifting it from the hard denies. Everything else (scope, budget, approvals, the advisor,
+ * other classes) is kept, so the owner still decides which repositories, paths and commands the preset
+ * reaches. The result is an ordinary document: saving it goes through the usual check, weakening diff
+ * and confirmation. The Dashboard's `applyPreset` builds the same document (see its parity test).
+ */
+export function presetGlobalPolicy(policy: GlobalExecutionPolicy, preset: CapabilityPreset): GlobalExecutionPolicy {
+  const admitted = CAPABILITY_PRESET_CLASSES[preset];
+  const ordered = (values: Iterable<AgentActionClass>) => {
+    const set = new Set(values);
+    return AGENT_ACTION_CLASSES.filter((actionClass) => set.has(actionClass));
+  };
+  const defaults = { ...policy.defaults };
+  for (const actionClass of admitted) defaults[actionClass] = { effect: 'allow', delegable: policy.defaults[actionClass]?.delegable ?? false };
+  return {
+    ...policy,
+    hardDeny: ordered(policy.hardDeny.filter((actionClass) => !admitted.includes(actionClass))),
+    allowedActionClasses: ordered([...policy.allowedActionClasses, ...admitted]),
+    defaults,
+    preset
+  };
+}
+
+/**
+ * The Project policy that activates `preset`: it binds the preset and restricts the project to the
+ * classes both the preset and the Global policy admit. The class restriction only narrows, but binding
+ * a preset where none was bound, or a broader one, lets interactive agents spawn under it: the runner
+ * reports that as a weakening (see `presetWeakenings` in the runner's policy merge), and saving it needs
+ * the usual confirmation. The Dashboard's `applyPreset` builds the same documents; a parity test there
+ * holds the two together.
+ */
+export function presetProjectPolicy(policy: ProjectExecutionPolicy | null, preset: CapabilityPreset, global: GlobalExecutionPolicy): ProjectExecutionPolicy {
+  const base = policy ?? { version: 1 as const };
+  const admitted = CAPABILITY_PRESET_CLASSES[preset];
+  const allowed = (base.allowedActionClasses ?? global.allowedActionClasses).filter((actionClass) => admitted.includes(actionClass));
+  return { ...base, allowedActionClasses: allowed, preset };
+}
 
 /**
  * One proposed action, built by a trusted broker (or by the owner in a simulation). Strict: a field
@@ -284,7 +364,9 @@ export const GateContextSchema = z.object({
     projectRevisionId: AgentPolicyRevisionIdSchema.nullable()
   }).strict().optional(),
   workspaceGeneration: z.object({ pinned: z.number().int().positive(), current: z.number().int().positive() }).strict().optional(),
-  revoked: z.boolean().optional()
+  revoked: z.boolean().optional(),
+  /** The preset a run was admitted under, which the gate intersects with the policy's own preset. */
+  preset: CapabilityPresetSchema.optional()
 }).strict();
 
 export const GATE_REASON_CODES = [
@@ -299,7 +381,9 @@ export const GATE_REASON_CODES = [
   'MANDATORY_APPROVAL', 'PROJECT_MANDATORY_APPROVAL',
   'RULE_ALLOW', 'RULE_REQUIRE_APPROVAL', 'ADVISOR_REQUIRED', 'ADVISOR_UNAVAILABLE', 'ADVISOR_ESCALATED', 'ADVISOR_NO_CHANGE',
   'GLOBAL_POLICY_DEFAULT', 'PROJECT_POLICY_ABSENT', 'PROJECT_WIDENING_IGNORED',
-  'ADVISOR_FALLBACK_DENY'
+  'ADVISOR_FALLBACK_DENY',
+  'PRESET_CLASS_EXCLUDED', 'PRESET_COMMAND_EXCLUDED', 'PRESET_PROTECTED_PATH',
+  'AUTO_MERGE_NOT_ENABLED'
 ] as const;
 export const GateReasonCodeSchema = z.enum(GATE_REASON_CODES);
 
@@ -372,6 +456,10 @@ export const EffectivePolicySchema = z.object({
   budget: PolicyBudgetSchema,
   approval: PolicyApprovalSchema,
   advisor: PolicyAdvisorSchema,
+  /** The bound capability preset: the project's when it is at or below the global one, else the global one. */
+  preset: CapabilityPresetSchema.nullable().default(null),
+  /** The project's auto-merge opt-in, or null when the project has none (a global policy never has one). */
+  autoMerge: PolicyAutoMergeSchema.nullable().default(null),
   /** Project fields that would widen the global policy; the evaluator ignores them. */
   ignoredProjectFields: z.array(z.string().max(300)).max(AGENT_POLICY_LIMITS.maxDetails * 4)
 }).strict();
@@ -524,6 +612,8 @@ export type AdvisorEffect = z.infer<typeof AdvisorEffectSchema>;
 export type AdvisorFallbackReason = z.infer<typeof AdvisorFallbackReasonSchema>;
 export type AdvisorFallbackMode = z.infer<typeof AdvisorFallbackModeSchema>;
 export type PolicyAdvisor = z.infer<typeof PolicyAdvisorSchema>;
+export type PolicyAutoMerge = z.infer<typeof PolicyAutoMergeSchema>;
+export type PolicyMergeMethod = z.infer<typeof PolicyMergeMethodSchema>;
 export type PolicyScope = z.infer<typeof PolicyScopeSchema>;
 export type PolicyBudget = z.infer<typeof PolicyBudgetSchema>;
 export type GlobalExecutionPolicy = z.infer<typeof GlobalExecutionPolicySchema>;

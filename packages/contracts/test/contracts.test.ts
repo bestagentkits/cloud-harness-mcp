@@ -962,7 +962,7 @@ describe('contracts', () => {
     expect(AgentProxyOperationSchema.options).toEqual([
       'files_list', 'files_read', 'files_write', 'files_apply_patch', 'files_delete',
       'files_move', 'files_mkdir', 'grep_search', 'symbols_search', 'symbols_references',
-      'exec_run', 'git_status', 'git_diff'
+      'exec_run', 'git_status', 'git_diff', 'files_write_batch', 'git_log', 'github_read'
     ]);
     // Every proxy operation has exactly one replay class, and nothing outside the enum is classified.
     expect(Object.keys(AGENT_PROXY_REPLAY_CLASS).sort()).toEqual([...AgentProxyOperationSchema.options].sort());
@@ -970,9 +970,9 @@ describe('contracts', () => {
       expect(AgentProxyReplayClassSchema.options).toContain(AGENT_PROXY_REPLAY_CLASS[operation]);
     }
     expect(Object.entries(AGENT_PROXY_REPLAY_CLASS).filter(([, replayClass]) => replayClass === 'read-safe').map(([operation]) => operation).sort())
-      .toEqual(['files_list', 'files_read', 'git_diff', 'git_status', 'grep_search', 'symbols_references', 'symbols_search']);
+      .toEqual(['files_list', 'files_read', 'git_diff', 'git_log', 'git_status', 'github_read', 'grep_search', 'symbols_references', 'symbols_search']);
     expect(Object.entries(AGENT_PROXY_REPLAY_CLASS).filter(([, replayClass]) => replayClass === 'destructive').map(([operation]) => operation).sort())
-      .toEqual(['exec_run', 'files_delete', 'files_move']);
+      .toEqual(['exec_run', 'files_delete', 'files_move', 'files_write_batch']);
     expect(AgentEffectErrorCodeSchema.options).toEqual(['EFFECT_UNKNOWN', 'EFFECT_NOT_APPLIED', 'EFFECT_RECEIPT_UNAVAILABLE']);
     expect(() => TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
       workspaceId,

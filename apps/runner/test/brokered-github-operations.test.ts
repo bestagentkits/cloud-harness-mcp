@@ -1120,3 +1120,33 @@ describe('Brokered GitHub Issues and Pull Request Operations', () => {
     expect(result.error!.message).toContain('GH_TOKEN');
   });
 });
+
+describe('agent github_read through the proxy', () => {
+  type AgentProxy = { executeAgentProxy(request: Record<string, unknown>): Promise<{ ok: boolean }> };
+  const agentRequest = (fixtureValues: ReturnType<typeof fixture>, toolInput: Record<string, unknown>) => ({
+    ownerId: fixtureValues.principalId, workspaceId: fixtureValues.workspaceId, workspaceGeneration: 1,
+    agentId: `agent_${'b'.repeat(24)}`, agentGeneration: 1, requestId: 'req-1', operation: 'github_read',
+    toolInput: { workspaceId: fixtureValues.workspaceId, ...toolInput },
+    usage: { inputTokens: 0, outputTokens: 0, costMicros: 0 }, signal: new AbortController().signal
+  });
+
+  it('serves a read with a read-scoped runner credential and never a write action', async () => {
+    const values = fixture();
+    const service = new WorkspaceService(values.config, values.store, values.metadata, values.installations) as unknown as AgentProxy;
+    broker.mintPrincipalRepositoryScopedToken.mockResolvedValueOnce(mintedToken('pr-read-token', { pull_requests: 'read' }));
+    const result = await service.executeAgentProxy(agentRequest(values, { action: 'pr_view', prNumber: 7 }));
+    expect(result.ok).toBe(true);
+    expect(broker.mintPrincipalRepositoryScopedToken).toHaveBeenCalledWith(expect.objectContaining({ requiredPermission: 'read' }));
+    // A write action is not a github_read action; the schema refuses it before any credential is minted.
+    vi.clearAllMocks();
+    await expect(service.executeAgentProxy(agentRequest(values, { action: 'pr_merge', prNumber: 7, method: 'squash' }))).rejects.toThrow();
+    expect(broker.mintPrincipalRepositoryScopedToken).not.toHaveBeenCalled();
+  });
+
+  it('refuses a read once the agent lost its workspace fence', async () => {
+    const values = fixture();
+    const service = new WorkspaceService(values.config, values.store, values.metadata, values.installations) as unknown as AgentProxy;
+    await expect(service.executeAgentProxy({ ...agentRequest(values, { action: 'pr_list' }), workspaceGeneration: 2 })).rejects.toThrow(/workspace fence/u);
+    expect(broker.mintPrincipalRepositoryScopedToken).not.toHaveBeenCalled();
+  });
+});

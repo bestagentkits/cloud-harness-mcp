@@ -352,6 +352,66 @@ describe('CodingActionBroker.executeAgentTool', () => {
     expect(context.broker.actions.receipts(OWNER, WORKFLOW).receipts[0]).toMatchObject({ step: 'exec_run', command: ['node', 'test/run.mjs'], outcome: { exitCode: 0 } });
   });
 
+  it('refuses a batch write, git_log and github_read outside a coding workflow', async () => {
+    const context = await setup();
+    context.database.prepare('UPDATE automation_workflows SET project_id = NULL').run();
+    const inner = vi.fn(async () => okResponse);
+    for (const [operation, input] of [
+      ['files_write_batch', { files: [{ path: 'src/a.ts', content: 'x' }] }],
+      ['git_log', { limit: 5 }],
+      ['github_read', { action: 'pr_view', prNumber: 1 }]
+    ] as const) {
+      const refused = await context.broker.executeAgentTool(toolRequest(operation, input, `req-${operation}`), inner);
+      expect(refused.message).toMatch(/^ACTION_DENIED/u);
+    }
+    expect(inner).not.toHaveBeenCalled();
+  });
+
+  it('decides a batch write over every path it touches', async () => {
+    const context = await setup();
+    const inner = vi.fn(async () => okResponse);
+    const written = await context.broker.executeAgentTool(toolRequest('files_write_batch', {
+      files: [{ path: 'src/a.ts', content: 'a' }, { path: 'src/b.ts', content: 'b' }]
+    }, 'req-batch'), inner);
+    expect(written.ok).toBe(true);
+    // One out-of-scope file refuses the whole batch before anything is written.
+    const outside = await context.broker.executeAgentTool(toolRequest('files_write_batch', {
+      files: [{ path: 'src/c.ts', content: 'c' }, { path: '.github/workflows/ci.yml', content: 'x' }]
+    }, 'req-batch-2'), inner);
+    expect(outside).toMatchObject({ ok: false, data: { reasonCode: 'PATH_OUT_OF_SCOPE' } });
+    // A lockfile in a batch makes the batch a package install, which the coding policy does not allow.
+    const lockfile = await context.broker.executeAgentTool(toolRequest('files_write_batch', {
+      files: [{ path: 'src/d.ts', content: 'd' }, { path: 'package-lock.json', content: '{}' }]
+    }, 'req-batch-3'), inner);
+    expect(lockfile.ok).toBe(false);
+    expect(inner).toHaveBeenCalledTimes(1);
+    const receipts = context.broker.actions.receipts(OWNER, WORKFLOW).receipts;
+    expect(receipts.map((receipt) => [receipt.step, receipt.state, receipt.actionClass])).toEqual(expect.arrayContaining([
+      ['files_write_batch', 'APPLIED', 'edit'], ['files_write_batch', 'REJECTED', 'edit'], ['files_write_batch', 'REJECTED', 'package_install']
+    ]));
+    expect(receipts.find((receipt) => receipt.state === 'APPLIED')?.paths).toEqual(['src/a.ts', 'src/b.ts']);
+  });
+
+  it('brokers git_log and github_read as recorded reads of the bound repository', async () => {
+    const context = await setup();
+    const inner = vi.fn(async () => okResponse);
+    expect((await context.broker.executeAgentTool(toolRequest('git_log', { limit: 5 }, 'req-log'), inner)).ok).toBe(true);
+    expect((await context.broker.executeAgentTool(toolRequest('github_read', { action: 'check_runs_list', sha: 'a'.repeat(40) }, 'req-gh'), inner)).ok).toBe(true);
+    const receipts = context.broker.actions.receipts(OWNER, WORKFLOW).receipts;
+    expect(receipts.map((receipt) => [receipt.step, receipt.actionClass, receipt.repository, receipt.state]).sort()).toEqual([
+      ['git_log', 'read', CODING_REPOSITORY, 'APPLIED'], ['github_read', 'read', CODING_REPOSITORY, 'APPLIED']
+    ]);
+  });
+
+  it('stops brokered reads when coding is turned off', async () => {
+    const context = await setup();
+    context.setEnabled(false);
+    const inner = vi.fn(async () => okResponse);
+    const refused = await context.broker.executeAgentTool(toolRequest('github_read', { action: 'pr_list' }), inner);
+    expect(refused.message).toMatch(/^CODING_DISABLED/u);
+    expect(inner).not.toHaveBeenCalled();
+  });
+
   it('refuses a workspace with several repositories', async () => {
     const context = await setup({ repositories: 2 });
     const inner = vi.fn(async () => okResponse);

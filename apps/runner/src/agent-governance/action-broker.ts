@@ -3,18 +3,26 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   AGENT_POLICY_LIMITS,
   AgentActionDescriptorSchema,
+  AgentGovernedRunSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   CODING_PROXY_OPERATIONS,
   CodingRuleActionSchema,
+  CodingShipActionSchema,
+  CapabilityPresetSchema,
+  HarnessError,
+  presetWithin,
   type AgentActionDescriptor,
   type AgentActionDescriptorInput,
+  type AgentGovernedRun,
   type AgentProxyOperation,
+  type CapabilityPreset,
+  type PolicyAutoMerge,
   type CodingActionOrigin,
   type CodingActionOutcome,
   type CodingActionState,
   type CodingActionStep,
   type CodingErrorCode,
-  type CodingRuleAction,
+  type CodingShipAction,
   type GateContext,
   type GateDecision,
   type RunnerResponse
@@ -29,20 +37,34 @@ import { PACKAGE_MANIFESTS } from './sensitive-paths.js';
 /** Token shape the policy command scope uses; anything else is shell syntax the gate cannot analyze. */
 const PLAIN_COMMAND = /^[A-Za-z0-9._:@/=+-]+(?: [A-Za-z0-9._:@/=+-]+)*$/u;
 
-const EDIT_OPERATIONS = new Set<AgentProxyOperation>(['files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'files_delete']);
+const EDIT_OPERATIONS = new Set<AgentProxyOperation>(['files_write', 'files_write_batch', 'files_apply_patch', 'files_move', 'files_mkdir', 'files_delete']);
+/** Brokered reads: decided as `read` and recorded, but they change nothing. */
+const BROKERED_READS = new Set<AgentProxyOperation>(['git_status', 'git_diff', 'git_log', 'github_read']);
 const BROKERED_ONLY = new Set<AgentProxyOperation>(BROKERED_ONLY_PROXY_OPERATIONS);
 const ACTIVE_STATES = new Set(['STARTING', 'RUNNING']);
+/** Agent statuses during which an interactive run still holds its slot while the agent is editing. */
+const LIVE_AGENT_STATUSES = "('SPAWNING', 'RUNNING', 'CANCELLING')";
 
 export type CodingUsage = { inputTokens: number; outputTokens: number; costMicros: number };
 
-/** The coding workflow a workspace belongs to, read from the owner-authored rule snapshot and the workflow row. */
+/**
+ * The coding run an action belongs to. `automation`: a coding workflow, read from the owner-authored rule
+ * snapshot and the workflow row. `interactive`: an `agent_spawn` bound to a capability preset, read from
+ * its admission row; its repository is the workspace's checkout and its project the workspace
+ * environment's, both resolved server-side at admission.
+ */
 export type CodingBinding = {
+  kind: 'automation' | 'interactive';
   workflowId: string;
   principalId: string;
-  /** The rule's repository, never the webhook payload's. */
+  /** The rule's repository, never the webhook payload's; for an interactive run, the workspace checkout's. */
   repository: string;
-  projectId: string;
-  coding: CodingRuleAction;
+  /** Null only for an interactive run whose workspace belongs to no project: the global policy then applies alone. */
+  projectId: string | null;
+  /** The runner-owned publish settings; null for an interactive run that does not ship. */
+  coding: CodingShipAction | null;
+  /** The capability preset an interactive run was admitted under; null for an automation workflow. */
+  preset: CapabilityPreset | null;
   state: string;
   workspaceId: string | null;
   workspaceGeneration: number | null;
@@ -53,6 +75,15 @@ export type CodingBinding = {
   pausedMs: number;
   pinned: { globalRevisionId: string | null; projectRevisionId: string | null } | null;
   usage: CodingUsage | null;
+};
+
+/** A coding binding that publishes: its verify command and base branch are known. */
+export type PublishableBinding = CodingBinding & { coding: CodingShipAction };
+
+type InteractiveRow = {
+  id: string; owner_id: string; workspace_id: string; workspace_generation: number; agent_id: string; agent_generation: number;
+  project_id: string | null; repository: string; preset: string; rule_snapshot_json: string; state: string;
+  coding_started_at: number; policy_revision_json: string; usage_json: string | null; paused_ms: number;
 };
 
 type BindingRow = {
@@ -66,6 +97,35 @@ export type CodingWorkspaceFacts = {
   generation(workspaceId: string): number | null;
   /** Repositories checked out in the workspace. */
   repositoryCount(workspaceId: string): number;
+  /** The GitHub `owner/name` of the workspace's single checkout; null when it is not one GitHub repository. */
+  repository?(workspaceId: string): string | null;
+  /**
+   * The project of the workspace's environment, resolved from the metadata store: `none` when the
+   * workspace has no environment, `unknown` when its environment or project is no longer active.
+   */
+  project?(ownerId: string, workspaceId: string): { state: 'none' } | { state: 'active'; projectId: string } | { state: 'unknown' };
+};
+
+/** The policy facts an interactive admission reads; absent, every preset spawn is refused. */
+export type CodingPresetPolicies = {
+  /** `AGENT_POLICIES_ENABLED`. */
+  readonly isEnabled: boolean;
+  boundPreset(principalId: string, projectId: string | null): CapabilityPreset | null;
+  /** The project's auto-merge opt-in (its merge method). Without this lookup no run merges. */
+  autoMerge?(principalId: string, projectId: string | null): PolicyAutoMerge | null;
+};
+
+/** What an `agent_spawn` with a preset asks for; every other fact is resolved here, server-side. */
+export type InteractiveSpawnRequest = {
+  ownerId: string;
+  workspaceId: string;
+  workspaceGeneration: number;
+  agentId: string;
+  agentGeneration: number;
+  /** The caller's requested preset. Never read from a prompt, a repository file or a webhook payload. */
+  preset: CapabilityPreset;
+  /** The caller's explicit publish settings; the runner then verifies, commits, pushes and opens the pull request. */
+  ship?: CodingShipAction | undefined;
 };
 
 export type CodingActionBrokerOptions = {
@@ -78,6 +138,8 @@ export type CodingActionBrokerOptions = {
    */
   policies: Pick<AgentPolicyService, 'decide' | 'evaluate'>;
   workspaces: CodingWorkspaceFacts;
+  /** Preset admission for interactive spawns; without it every spawn that names a preset is refused. */
+  presets?: CodingPresetPolicies | undefined;
   traces?: AgentActionTraceSink | undefined;
   now?: () => number;
 };
@@ -142,12 +204,34 @@ export function plainArgv(command: string): string[] | null {
   return argv.length <= AGENT_POLICY_LIMITS.maxCommandTokens && argv.every((token) => token.length <= 512) ? argv : null;
 }
 
+/**
+ * The GitHub `owner/name` of a credential-free `https://github.com/owner/name(.git)` clone URL; null for
+ * any other host or shape, so a preset agent is only admitted for a checkout the gate can name.
+ */
+export function githubRepositoryOf(repositoryUrl: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(repositoryUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.username || url.password || url.search || url.hash) return null;
+  const parts = url.pathname.replace(/\/+$/u, '').replace(/\.git$/iu, '').split('/').filter((part) => part.length > 0);
+  if (parts.length !== 2) return null;
+  const repository = `${parts[0]}/${parts[1]}`;
+  return AgentActionDescriptorSchema.shape.repository.safeParse(repository).success ? repository : null;
+}
+
 /** An edit that touches a dependency manifest or lockfile is a package install. */
 export function editActionClass(paths: readonly string[]): 'edit' | 'package_install' {
   return paths.some((path) => PACKAGE_MANIFESTS.has(path.split('/').at(-1) ?? '')) ? 'package_install' : 'edit';
 }
 
 function pathsOf(operation: AgentProxyOperation, input: Record<string, unknown>): string[] {
+  if (operation === 'files_write_batch') {
+    const files = Array.isArray(input.files) ? input.files as unknown[] : [];
+    return files.map((file) => (file as { path?: unknown } | null)?.path).filter((value): value is string => typeof value === 'string');
+  }
   if (operation === 'files_move') return [input.source, input.destination].filter((value): value is string => typeof value === 'string');
   return typeof input.path === 'string' ? [input.path] : [];
 }
@@ -167,6 +251,7 @@ export class CodingActionBroker implements ActionBroker {
   private readonly enabled: () => boolean;
   private readonly policies: Pick<AgentPolicyService, 'decide' | 'evaluate'>;
   readonly workspaces: CodingWorkspaceFacts;
+  private readonly presets: CodingPresetPolicies | undefined;
   private readonly traces: AgentActionTraceSink | undefined;
   private readonly now: () => number;
 
@@ -175,6 +260,7 @@ export class CodingActionBroker implements ActionBroker {
     this.enabled = options.enabled;
     this.policies = options.policies;
     this.workspaces = options.workspaces;
+    this.presets = options.presets;
     this.traces = options.traces;
     this.now = options.now ?? Date.now;
     this.actions = new CodingActionStore(options.database, this.now);
@@ -194,15 +280,131 @@ export class CodingActionBroker implements ActionBroker {
    * budget's concurrency limit is enforced here, against the coding runs already admitted, so a run that
    * is already working is never stopped because another one started after it.
    */
-  admit(principalId: string, projectId: string, descriptor: AgentActionDescriptorInput, concurrentRuns: number): Promise<GateDecision> {
+  admit(principalId: string, projectId: string | null, descriptor: AgentActionDescriptorInput, concurrentRuns: number): Promise<GateDecision> {
     return this.executionDecision(principalId, projectId, AgentActionDescriptorSchema.parse(descriptor), { usage: { concurrentRuns } });
   }
 
-  /** Coding runs of the principal that were admitted and still hold, or are acquiring, a workspace. */
+  /**
+   * Coding runs of the principal that were admitted and still hold, or are acquiring, a workspace: coding
+   * workflows, and interactive runs whose agent is still live or whose runner-owned steps are running.
+   */
   activeCodingRuns(principalId: string): number {
     const row = this.database.prepare(`SELECT COUNT(*) AS count FROM automation_workflows WHERE owner_id = ? AND project_id IS NOT NULL
       AND state IN ('STARTING', 'RUNNING', 'WAITING_FOR_HUMAN')`).get(principalId) as { count: number };
+    return row.count + this.activeInteractiveRuns(principalId, null);
+  }
+
+  /** Active interactive runs of the principal, optionally only those admitted before `before`. */
+  private activeInteractiveRuns(principalId: string, before: { id: string; startedAt: number } | null): number {
+    const live = this.agentsTablePresent()
+      ? `(r.coding_phase != 'AGENT' OR EXISTS (SELECT 1 FROM agents a WHERE a.owner_id = r.owner_id AND a.id = r.agent_id
+          AND a.generation = r.agent_generation AND a.status IN ${LIVE_AGENT_STATUSES}))`
+      : `r.coding_phase != 'AGENT'`;
+    const order = before ? 'AND r.id != ? AND (r.coding_started_at < ? OR (r.coding_started_at = ? AND r.id < ?))' : '';
+    const parameters = before ? [principalId, before.id, before.startedAt, before.startedAt, before.id] : [principalId];
+    const row = this.database.prepare(`SELECT COUNT(*) AS count FROM interactive_coding_runs r WHERE r.owner_id = ?
+      AND r.state IN ('RUNNING', 'WAITING_FOR_HUMAN') AND ${live} ${order}`).get(...parameters) as { count: number };
     return row.count;
+  }
+
+  private agentsPresent = false;
+  private agentsTablePresent(): boolean {
+    if (!this.agentsPresent) {
+      this.agentsPresent = this.database.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get() !== undefined;
+    }
+    return this.agentsPresent;
+  }
+
+  /**
+   * Admits an interactive `agent_spawn` that names a capability preset, inside the spawn's reservation
+   * transaction (the caller inserts the agent row in the same transaction, so a refusal leaves nothing).
+   * Fails closed: coding and policies must be enabled, the workspace must hold exactly one GitHub
+   * checkout, its environment's project (if any) must be active, the policy heads must bind a preset,
+   * the requested preset must be at or below it, and the pure gate must allow reading the repository
+   * under the run budget's concurrency limit. The revisions it was admitted under are pinned, so a later
+   * policy edit stops the run. The project, repository and bound preset never come from the caller.
+   */
+  admitInteractive(request: InteractiveSpawnRequest): CodingBinding {
+    const forbid = (code: string, message: string): never => {
+      throw new HarnessError('FORBIDDEN', `${code}: ${message}`, 403, false);
+    };
+    const preset = CapabilityPresetSchema.parse(request.preset);
+    const ship = request.ship === undefined ? null : CodingShipActionSchema.parse(request.ship);
+    if (ship !== null && !presetWithin('ship-pr', preset)) forbid('ACTION_DENIED', `preset ${preset} does not publish; ship needs ship-pr or full-autonomy`);
+    if (!this.enabled()) forbid('CODING_DISABLED', 'policy-governed agents are disabled on this instance');
+    const presets = this.presets;
+    if (!presets || !presets.isEnabled) return forbid('CODING_DISABLED', 'capability presets need agent policies, which are disabled on this instance');
+    const project = this.workspaces.project?.(request.ownerId, request.workspaceId) ?? { state: 'unknown' as const };
+    if (project.state === 'unknown') forbid('PROJECT_UNKNOWN', 'the workspace environment does not belong to an active project');
+    const projectId = project.state === 'active' ? project.projectId : null;
+    if (this.workspaces.repositoryCount(request.workspaceId) > 1) forbid('REPOSITORY_AMBIGUOUS', 'a preset agent needs a workspace with one repository');
+    const repository = this.workspaces.repository?.(request.workspaceId) ?? null;
+    if (repository === null) return forbid('REPOSITORY_AMBIGUOUS', 'a preset agent needs a workspace whose checkout is one GitHub repository');
+    const bound = presets.boundPreset(request.ownerId, projectId);
+    if (bound === null) return forbid('ACTION_DENIED', 'no capability preset is bound to the policy for this workspace; the owner activates one on the Dashboard');
+    if (!presetWithin(preset, bound)) forbid('ACTION_DENIED', `preset ${preset} is wider than the bound preset ${bound}; a caller may only narrow it`);
+    const now = this.now();
+    const concurrentRuns = this.activeCodingRuns(request.ownerId);
+    const decision = this.policies.evaluate(request.ownerId, projectId, AgentActionDescriptorSchema.parse({ version: 1, actionClass: 'read', repository }), {
+      usage: { concurrentRuns }, preset
+    });
+    if (decision.decision !== 'ALLOW') forbid('ACTION_DENIED', `the policy gate refused the run (${decision.reasonCode})`);
+    if (ship !== null) {
+      // A verify command the gate would refuse could never let the run publish: refuse it before the agent works.
+      const argv = plainArgv(ship.verifyCommand);
+      if (!argv) return forbid('COMMAND_UNSUPPORTED', 'the verify command must be plain space-separated tokens');
+      const verify = this.policies.evaluate(request.ownerId, projectId, AgentActionDescriptorSchema.parse({ version: 1, actionClass: 'test', repository, command: argv }), {
+        usage: { concurrentRuns }, preset
+      });
+      if (verify.decision === 'DENY') forbid('ACTION_DENIED', `the policy gate refused the verify command (${verify.reasonCode})`);
+    }
+    const workflowId = `wfl_${createHash('sha256').update(`${request.ownerId}\0${request.agentId}\0${request.agentGeneration}`).digest('hex').slice(0, 32)}`;
+    const pinned = { globalRevisionId: decision.policy.globalRevisionId, projectRevisionId: decision.policy.projectRevisionId };
+    this.database.prepare(`INSERT INTO interactive_coding_runs
+      (id, owner_id, workspace_id, workspace_generation, agent_id, agent_generation, project_id, repository, preset, rule_snapshot_json,
+       state, coding_phase, coding_started_at, policy_revision_json, next_attempt_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 'AGENT', ?, ?, ?, ?, ?)`).run(
+      workflowId, request.ownerId, request.workspaceId, request.workspaceGeneration, request.agentId, request.agentGeneration,
+      projectId, repository, preset, JSON.stringify({ name: 'interactive agent', match: { repository }, ...(ship ? { action: { coding: ship } } : {}) }),
+      now, JSON.stringify(pinned), now, now, now
+    );
+    const binding = this.binding(request.ownerId, workflowId);
+    if (!binding) throw new Error('the admitted interactive run could not be read back');
+    return binding;
+  }
+
+  /** The interactive run an agent generation was admitted under, if any. */
+  bindingForAgent(principalId: string, workspaceId: string, agentId: string, generation: number): CodingBinding | undefined {
+    const row = this.database.prepare(`SELECT * FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
+      .get(principalId, workspaceId, agentId, generation) as InteractiveRow | undefined;
+    return row ? this.interactiveBindingOf(row) : undefined;
+  }
+
+  /**
+   * The auto-merge opt-in of the project an interactive run was admitted for (merge method and whether
+   * an approving review is required); null without one. The gate still decides every merge, and denies
+   * it without the opt-in.
+   */
+  autoMerge(binding: CodingBinding): PolicyAutoMerge | null {
+    return this.presets?.autoMerge?.(binding.principalId, binding.projectId) ?? null;
+  }
+
+  /** The status of the interactive run an agent generation was admitted under, if any. */
+  governedRun(principalId: string, workspaceId: string, agentId: string, generation: number): AgentGovernedRun | undefined {
+    const row = this.database.prepare(`SELECT id, preset, state, coding_phase, rule_snapshot_json, branch, commit_sha, pr_number, pr_url, merge_commit_sha, error_code
+      FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? AND agent_generation = ?`)
+      .get(principalId, workspaceId, agentId, generation) as {
+        id: string; preset: string; state: string; coding_phase: string; rule_snapshot_json: string; branch: string | null;
+        commit_sha: string | null; pr_number: number | null; pr_url: string | null; merge_commit_sha: string | null; error_code: string | null;
+      } | undefined;
+    if (!row) return undefined;
+    const snapshot = JSON.parse(row.rule_snapshot_json) as { action?: { coding?: unknown } };
+    const parsed = AgentGovernedRunSchema.safeParse({
+      runId: row.id, preset: row.preset, state: row.state, phase: row.coding_phase, ships: snapshot.action?.coding !== undefined,
+      branch: row.branch, commitSha: row.commit_sha, prNumber: row.pr_number, prUrl: row.pr_url, mergeCommitSha: row.merge_commit_sha,
+      errorCode: row.error_code
+    });
+    return parsed.success ? parsed.data : undefined;
   }
 
   /**
@@ -280,8 +482,16 @@ export class CodingActionBroker implements ActionBroker {
     return this.policies.decide(principalId, projectId, descriptor, context, signal ? { signal } : {});
   }
 
-  /** The automation workflow that holds this workspace, coding or not; used to label agent traces. */
-  workflowFor(principalId: string, workspaceId: string): string | null {
+  /**
+   * The workflow an agent's trace is labelled with: the interactive run the agent was admitted under, or
+   * the automation workflow that holds this workspace, coding or not.
+   */
+  workflowFor(principalId: string, workspaceId: string, agentId?: string): string | null {
+    if (agentId !== undefined) {
+      const interactive = this.database.prepare('SELECT id FROM interactive_coding_runs WHERE owner_id = ? AND workspace_id = ? AND agent_id = ? ORDER BY agent_generation DESC LIMIT 1')
+        .get(principalId, workspaceId, agentId) as { id: string } | undefined;
+      if (interactive) return interactive.id;
+    }
     const row = this.database.prepare(`SELECT id FROM automation_workflows WHERE owner_id = ? AND workspace_id = ?
       ORDER BY created_at DESC, id LIMIT 1`).get(principalId, workspaceId) as { id: string } | undefined;
     return row?.id ?? null;
@@ -297,7 +507,10 @@ export class CodingActionBroker implements ActionBroker {
   binding(principalId: string, workflowId: string): CodingBinding | undefined {
     const row = this.database.prepare('SELECT * FROM automation_workflows WHERE owner_id = ? AND id = ? AND project_id IS NOT NULL')
       .get(principalId, workflowId) as BindingRow | undefined;
-    return row ? this.bindingOf(row) : undefined;
+    if (row) return this.bindingOf(row);
+    const interactive = this.database.prepare('SELECT * FROM interactive_coding_runs WHERE owner_id = ? AND id = ?')
+      .get(principalId, workflowId) as InteractiveRow | undefined;
+    return interactive ? this.interactiveBindingOf(interactive) : undefined;
   }
 
   /**
@@ -384,15 +597,17 @@ export class CodingActionBroker implements ActionBroker {
   }
 
   /**
-   * Wraps the agent proxy executor. Reads pass through unchanged. Edits, commands and Git reads of a
-   * coding workspace are brokered; the brokered-only operations are refused for any other workspace, so
-   * an interactive agent can never run a command through the proxy.
+   * Wraps the agent proxy executor. Reads pass through unchanged. Edits, commands and Git reads of an
+   * agent admitted under a capability preset, or of a coding workspace, are brokered; the brokered-only
+   * operations are refused for any other agent, so an ordinary interactive agent can never run a
+   * command through the proxy.
    */
   async executeAgentTool(request: AgentToolRequest, inner: (request: AgentToolRequest) => Promise<RunnerResponse>): Promise<RunnerResponse> {
     const brokeredOnly = BROKERED_ONLY.has(request.operation);
-    const binding = this.bindingForWorkspace(request.ownerId, request.workspaceId);
+    const binding = this.bindingForAgent(request.ownerId, request.workspaceId, request.agentId, request.agentGeneration)
+      ?? this.bindingForWorkspace(request.ownerId, request.workspaceId);
     if (!binding) {
-      if (brokeredOnly) return refusal('ACTION_DENIED', `${request.operation} is available only to a coding workflow agent`);
+      if (brokeredOnly) return refusal('ACTION_DENIED', `${request.operation} is available only to a coding workflow or preset agent`);
       return await inner(request);
     }
     if (!EDIT_OPERATIONS.has(request.operation) && !brokeredOnly) return await inner(request);
@@ -419,8 +634,8 @@ export class CodingActionBroker implements ActionBroker {
       const { approvalGrantToken: _grant, ...rest } = toolInput;
       void _grant;
       toolInput = { ...rest, privileged: false, async: false };
-    } else if (request.operation === 'git_status' || request.operation === 'git_diff') {
-      step = request.operation;
+    } else if (BROKERED_READS.has(request.operation)) {
+      step = request.operation as CodingActionStep;
       descriptor = { version: 1, actionClass: 'read', repository: binding.repository };
     } else {
       step = request.operation as CodingActionStep;
@@ -433,6 +648,9 @@ export class CodingActionBroker implements ActionBroker {
     if (this.workspaces.repositoryCount(request.workspaceId) > 1) {
       const record = this.refuse({ ...base, step, descriptor }, 'REPOSITORY_AMBIGUOUS');
       return refusal('REPOSITORY_AMBIGUOUS', 'the coding workspace holds more than one repository', { actionId: record.actionId });
+    }
+    if (binding.kind === 'interactive' && (binding.workspaceId !== request.workspaceId || binding.agentGeneration !== request.agentGeneration)) {
+      return refusal('ACTION_DENIED', 'the tool request does not belong to the admitted agent');
     }
     const startedAt = this.now();
     const admission = await this.begin({ ...base, step, descriptor, signal: request.signal });
@@ -476,10 +694,11 @@ export class CodingActionBroker implements ActionBroker {
   /** Runtime facts the gate re-checks: usage, pinned revisions, workspace generation and revocation. */
   private context(binding: CodingBinding, usage: CodingUsage | null): GateContext {
     // Only runs admitted before this one count, so the run admitted first keeps its slot at every action.
-    const others = this.database.prepare(`SELECT COUNT(*) AS count FROM automation_workflows WHERE owner_id = ? AND id != ?
+    const automations = this.database.prepare(`SELECT COUNT(*) AS count FROM automation_workflows WHERE owner_id = ? AND id != ?
       AND project_id IS NOT NULL AND state IN ('STARTING', 'RUNNING', 'WAITING_FOR_HUMAN')
       AND (COALESCE(coding_started_at, created_at) < ? OR (COALESCE(coding_started_at, created_at) = ? AND id < ?))`)
       .get(binding.principalId, binding.workflowId, binding.startedAt, binding.startedAt, binding.workflowId) as { count: number };
+    const others = { count: automations.count + this.activeInteractiveRuns(binding.principalId, { id: binding.workflowId, startedAt: binding.startedAt }) };
     const current = binding.workspaceId === null ? null : this.workspaces.generation(binding.workspaceId);
     const revoked = !ACTIVE_STATES.has(binding.state) || (binding.workspaceId !== null && current === null);
     return {
@@ -492,7 +711,8 @@ export class CodingActionBroker implements ActionBroker {
       ...(binding.workspaceGeneration !== null && current !== null
         ? { workspaceGeneration: { pinned: binding.workspaceGeneration, current } }
         : {}),
-      revoked
+      revoked,
+      ...(binding.preset ? { preset: binding.preset } : {})
     };
   }
 
@@ -534,9 +754,32 @@ export class CodingActionBroker implements ActionBroker {
       }
     }
     return {
-      workflowId: row.id, principalId: row.owner_id, repository, projectId: row.project_id, coding: coding.data, state: row.state,
+      kind: 'automation', workflowId: row.id, principalId: row.owner_id, repository, projectId: row.project_id, coding: coding.data, preset: null, state: row.state,
       workspaceId: row.workspace_id, workspaceGeneration: row.workspace_generation, agentId: row.agent_id, agentGeneration: row.agent_generation,
       startedAt: row.coding_started_at ?? row.created_at, pausedMs: row.paused_ms ?? 0, pinned, usage
+    };
+  }
+
+  private interactiveBindingOf(row: InteractiveRow): CodingBinding | undefined {
+    const preset = CapabilityPresetSchema.safeParse(row.preset);
+    if (!preset.success) return undefined;
+    const snapshot = JSON.parse(row.rule_snapshot_json) as { action?: { coding?: unknown } };
+    const coding = snapshot.action?.coding === undefined ? null : CodingShipActionSchema.safeParse(snapshot.action.coding);
+    if (coding !== null && !coding.success) return undefined;
+    const parsed = JSON.parse(row.policy_revision_json) as { globalRevisionId?: string | null; projectRevisionId?: string | null };
+    let usage: CodingUsage | null = null;
+    if (row.usage_json) {
+      const value = JSON.parse(row.usage_json) as Partial<CodingUsage>;
+      if (typeof value.inputTokens === 'number' && typeof value.outputTokens === 'number' && typeof value.costMicros === 'number') {
+        usage = { inputTokens: value.inputTokens, outputTokens: value.outputTokens, costMicros: value.costMicros };
+      }
+    }
+    return {
+      kind: 'interactive', workflowId: row.id, principalId: row.owner_id, repository: row.repository, projectId: row.project_id,
+      coding: coding === null ? null : coding.data, preset: preset.data, state: row.state,
+      workspaceId: row.workspace_id, workspaceGeneration: row.workspace_generation, agentId: row.agent_id, agentGeneration: row.agent_generation,
+      startedAt: row.coding_started_at, pausedMs: row.paused_ms, usage,
+      pinned: { globalRevisionId: parsed.globalRevisionId ?? null, projectRevisionId: parsed.projectRevisionId ?? null }
     };
   }
 }

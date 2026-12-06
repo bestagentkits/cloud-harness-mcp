@@ -57,6 +57,8 @@ const GITHUB_ACTION_PERMISSIONS: Record<string, GitHubActionPermissions> = {
   release_list: { scope: 'contents', write: false },
   tag_list: { scope: 'contents', write: false },
   ref_get: { scope: 'contents', write: false },
+  // Runner-internal (no tool serves it): the required checks of a base branch, read before an auto-merge.
+  branch_protection_get: { scope: 'contents', write: false },
   commit_status_get: { scope: 'statuses', write: false },
   commit_status_create: { scope: 'statuses', write: true },
   check_runs_list: { scope: 'checks', write: false },

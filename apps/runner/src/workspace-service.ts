@@ -146,7 +146,7 @@ import { AgentStateRepository } from './agent-state-repository.js';
 import { ModelSpendLedger } from './model-spend-ledger.js';
 import { AgentTraceStore, executeAgentTraceOperation } from './agent-trace-store.js';
 import { AgentTraceRecorder, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
-import type { CodingActionBroker } from './agent-governance/action-broker.js';
+import { githubRepositoryOf, type CodingActionBroker, type CodingWorkspaceFacts } from './agent-governance/action-broker.js';
 import { LockfileInstallExecutor, type InstallResult } from './agent-governance/install-executor.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
 import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
@@ -809,8 +809,13 @@ export class WorkspaceService {
       : undefined);
     this.agentManager = manager ?? (config.agents
       ? new AgentManager(config.agents, store, {
-          workflowFor: (ownerId, workspaceId) => this.codingBroker?.workflowFor(ownerId, workspaceId) ?? null,
+          workflowFor: (ownerId, workspaceId, agentId) => this.codingBroker?.workflowFor(ownerId, workspaceId, agentId) ?? null,
           permitsBrokeredOperations: (ownerId, workspaceId) => this.codingBroker?.permitsBrokeredSpawn(ownerId, workspaceId) === true,
+          governedRunFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.governedRun(ownerId, workspaceId, agentId, generation),
+          admitPresetSpawn: (request) => {
+            if (!this.codingBroker) throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
+            this.codingBroker.admitInteractive(request);
+          },
           ...managerDependencies,
           repository: agentRepository,
           spendLedger: agentSpendLedger,
@@ -959,14 +964,30 @@ export class WorkspaceService {
     this.codingBroker = broker;
   }
 
-  /** Workspace facts the coding broker re-checks before each action: the live generation and the checkout count. */
-  codingWorkspaceFacts(): { generation(workspaceId: string): number | null; repositoryCount(workspaceId: string): number } {
+  /**
+   * Workspace facts the coding broker reads: the live generation and the checkout count before each
+   * action, and, when it admits a preset agent, the checkout's GitHub repository and the project of the
+   * workspace's environment. All of them come from the state and metadata stores, never from a caller.
+   */
+  codingWorkspaceFacts(): CodingWorkspaceFacts {
     return {
       generation: (workspaceId) => {
         const record = this.store.byId(workspaceId);
         return record && record.status === 'ACTIVE' ? record.generation : null;
       },
-      repositoryCount: (workspaceId) => Math.max(1, this.store.workspaceRepositories(workspaceId).length)
+      repositoryCount: (workspaceId) => Math.max(1, this.store.workspaceRepositories(workspaceId).length),
+      repository: (workspaceId) => {
+        const record = this.store.byId(workspaceId);
+        if (!record || record.status !== 'ACTIVE' || this.store.workspaceRepositories(workspaceId).length > 1) return null;
+        return githubRepositoryOf(record.repositoryUrl);
+      },
+      project: (ownerId, workspaceId) => {
+        const record = this.store.byId(workspaceId);
+        if (!record || record.ownerId !== ownerId) return { state: 'unknown' };
+        if (!record.environmentId) return { state: 'none' };
+        const projectId = this.metadata?.activeProjectOfEnvironment(ownerId, record.environmentId) ?? null;
+        return projectId === null ? { state: 'unknown' } : { state: 'active', projectId };
+      }
     };
   }
 
@@ -1028,6 +1049,22 @@ export class WorkspaceService {
     } finally {
       await removeContainer(helperName);
     }
+  }
+
+  /**
+   * The base-branch protection an auto-merge of a policy-governed run is checked against: whether the
+   * branch is protected and which status checks it requires, from classic protection and rulesets. It is
+   * runner-internal (no tool serves it) and read with the same brokered GitHub App credentials as
+   * github_read; nothing reaches the executor.
+   */
+  async readBranchProtection(ownerId: string, workspaceId: string, branch: string, signal?: AbortSignal): Promise<RunnerResponse> {
+    if (!/^[A-Za-z0-9._/-]{1,255}$/u.test(branch) || branch.startsWith('-') || branch.startsWith('/') || branch.endsWith('/') || branch.includes('..')) {
+      throw new HarnessError('INVALID_INPUT', 'branch must be a branch name', 400, false);
+    }
+    const record = this.store.byId(workspaceId);
+    if (!record || record.ownerId !== ownerId || record.status !== 'ACTIVE') throw new HarnessError('NOT_FOUND', 'workspace not found', 404, false);
+    const { result } = await this.runBrokeredGitHubAction(record, 'branch_protection_get', [branch], signal);
+    return result;
   }
 
   /**
@@ -7768,15 +7805,26 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
       validated.maxOutputBytes = Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes);
     }
+    if (operation === 'files_write_batch') {
+      // An agent batch lands whole or not at all; the effect ledger, not a stored key, makes it idempotent.
+      validated.atomic = true;
+      delete validated.idempotencyKey;
+    }
+    if (operation === 'github_read' && requiredGitHubPermissions(validated.action as string)?.write !== false) {
+      throw new HarnessError('FORBIDDEN', 'agent GitHub access is read-only', 403, false);
+    }
     const before = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
     if (before.generation !== request.workspaceGeneration || before.networkProfile !== 'network-none') {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);
     }
     // An agent's repositoryId confines its call to that checkout, exactly as the direct tool does.
     const scoped = this.scopeRecordForOperation(before, operation, validated);
-    const result = prepareSearchInput(operation, validated)
-      ? await this.searchAllRepositories(scoped, operation as SearchOperation, validated, request.signal)
-      : await this.runWorker(scoped, operation, validated, request.signal);
+    // GitHub reads run in the runner with its own brokered credential; nothing reaches the executor.
+    const result = operation === 'github_read'
+      ? await this.execute({ kind: 'owner', ownerId: request.ownerId }, 'github_read', { ...validated, workspaceId: request.workspaceId }, request.signal)
+      : prepareSearchInput(operation, validated)
+        ? await this.searchAllRepositories(scoped, operation as SearchOperation, validated, request.signal)
+        : await this.runWorker(scoped, operation, validated, request.signal);
     const after = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
     if (after.generation !== request.workspaceGeneration || after.networkProfile !== 'network-none') {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);

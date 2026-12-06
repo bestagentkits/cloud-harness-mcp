@@ -27,15 +27,21 @@ export const CODING_LIMITS = {
 
 /**
  * Tools a coding agent is granted. Deleting files stays off, as in the dashboard code-editing preset;
- * `exec_run`, `git_status` and `git_diff` exist only behind the coding broker.
+ * the brokered-only operations exist only behind the coding broker.
  */
 export const CODING_PROXY_OPERATIONS = [
   'files_list', 'files_read', 'files_write', 'files_apply_patch', 'files_move', 'files_mkdir',
-  'grep_search', 'symbols_search', 'symbols_references', 'exec_run', 'git_status', 'git_diff'
+  'grep_search', 'symbols_search', 'symbols_references', 'exec_run', 'git_status', 'git_diff',
+  'files_write_batch', 'git_log', 'github_read'
 ] as const satisfies readonly AgentProxyOperation[];
 
-/** Proxy operations only a coding broker may execute. Without a coding binding the runner refuses them. */
-export const BROKERED_ONLY_PROXY_OPERATIONS = ['exec_run', 'git_status', 'git_diff'] as const satisfies readonly AgentProxyOperation[];
+/**
+ * Proxy operations only a coding broker may execute: each one is decided by the policy gate and leaves a
+ * receipt. Without a coding binding the runner refuses them.
+ */
+export const BROKERED_ONLY_PROXY_OPERATIONS = [
+  'exec_run', 'git_status', 'git_diff', 'files_write_batch', 'git_log', 'github_read'
+] as const satisfies readonly AgentProxyOperation[];
 
 export const CodingActionIdSchema = z.string().regex(/^act_[a-f0-9]{32}$/u);
 /** An owner approval of one runner step of a coding workflow. */
@@ -53,11 +59,12 @@ export const CodingActionOriginSchema = z.enum(['agent', 'runner']);
 
 export const CodingActionStepSchema = z.enum([
   'files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'exec_run', 'git_status', 'git_diff',
-  'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr'
+  'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr',
+  'files_write_batch', 'git_log', 'github_read', 'merge'
 ]);
 
 /** Phases of the runner-owned part of a coding workflow, after the agent has finished editing. */
-export const CodingPhaseSchema = z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'DONE', 'BLOCKED']);
+export const CodingPhaseSchema = z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'MERGE', 'DONE', 'BLOCKED']);
 
 export const CODING_ERROR_CODES = [
   'CODING_DISABLED', 'ACTION_DENIED', 'ACTION_REQUIRES_APPROVAL', 'EFFECT_UNKNOWN', 'COMMAND_UNSUPPORTED',
@@ -143,6 +150,12 @@ export const CodingRuleActionSchema = z.object({
     .refine((value) => value.split('/').every((part) => part.length > 0 && !part.startsWith('.') && !part.endsWith('.lock')) && !value.endsWith('.'), 'invalid base branch')
 }).strict();
 
+/**
+ * What an interactive `ship-pr` run publishes: the rule fields without a project, which an interactive run
+ * takes from its workspace environment, never from the caller.
+ */
+export const CodingShipActionSchema = CodingRuleActionSchema.omit({ projectId: true });
+
 export const CodingWorkflowSummarySchema = z.object({
   projectId: AgentPolicyProjectIdSchema,
   phase: CodingPhaseSchema,
@@ -159,6 +172,7 @@ export type CodingActionStep = z.infer<typeof CodingActionStepSchema>;
 export type CodingPhase = z.infer<typeof CodingPhaseSchema>;
 export type CodingErrorCode = z.infer<typeof CodingErrorCodeSchema>;
 export type CodingActionOutcome = z.infer<typeof CodingActionOutcomeSchema>;
+export type CodingShipAction = z.infer<typeof CodingShipActionSchema>;
 export type CodingActionRequest = z.infer<typeof CodingActionRequestSchema>;
 export type CodingActionReceipt = z.infer<typeof CodingActionReceiptSchema>;
 export type CodingRuleAction = z.infer<typeof CodingRuleActionSchema>;

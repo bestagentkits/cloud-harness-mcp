@@ -559,8 +559,10 @@ runner publishes":
   branch are ignored.
 - **Every action goes through one gate.** The coding broker
   ([`apps/runner/src/agent-governance/action-broker.ts`](../apps/runner/src/agent-governance/action-broker.ts))
-  sits between the agent's tool calls and the workspace. Edits, `exec_run`,
-  `git_status` and `git_diff` are described as an action and decided by the
+  sits between the agent's tool calls and the workspace. Edits (including
+  `files_write_batch`, decided over every path it writes), `exec_run`, and the
+  brokered reads `git_status`, `git_diff`, `git_log` and `github_read` are
+  described as an action and decided by the
   same evaluator the Dashboard simulation uses. The revisions the run started
   under are pinned, so a policy edit or rollback stops it, and each call
   re-checks revocation (workflow state and workspace generation), the run's
@@ -568,7 +570,9 @@ runner publishes":
   `REQUIRE_APPROVAL` fails closed with `ACTION_REQUIRES_APPROVAL`; only the
   runner's own steps can wait for an owner approval (below). A refused call
   never reaches the workspace. Editing a lockfile or package
-  manifest is a `package_install` action, not an `edit`.
+  manifest is a `package_install` action, not an `edit`. `github_read` runs in
+  the runner with a read-scoped GitHub App credential and serves only the
+  read-only actions; the agent's executor never receives the credential.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs
   the rule's verify command (argv only, no shell), and only if it passes does
@@ -1874,6 +1878,109 @@ the owner has stored a TypeSafe integration key.
   metrics at `GET /api/v1/decision-plane/status` are in-memory, instance-wide
   aggregates, not per owner, and reset when the runner restarts.
 
+## Capability presets and interactive agents
+
+A capability preset (`research`, `safe-coding`, `ship-pr`, `full-autonomy`,
+ordered from narrowest to widest) is bound by the owner to the Global or a
+Project execution policy. It never grants anything by itself:
+
+- **Only the owner binds a preset, and binding one is a weakening.** It is a
+  field of the owner-authored policy document, saved through the usual
+  Dashboard routes. Binding a preset where none was, raising it or removing it
+  counts as a weakening that needs the owner's `weakeningDigest` confirmation
+  and creates a normal policy revision; lowering one does not. A project preset
+  may only narrow the global one; a wider one is refused at save and ignored in
+  evaluation.
+- **A caller may only narrow.** `agent_spawn.preset` must be at or below the
+  bound preset. The admission
+  ([`action-broker.ts`](../apps/runner/src/agent-governance/action-broker.ts),
+  `admitInteractive`) runs inside the spawn's reservation transaction and fails
+  closed: coding and policies on, one GitHub checkout, the workspace
+  environment's project active, a bound preset, and a gate `ALLOW` for reading
+  the repository under the budget's concurrency limit. The project comes from
+  the workspace environment in the metadata store and the repository from the
+  checkout URL; prompts, repository files, tool inputs and webhook payloads
+  cannot select the preset, project or revision.
+- **A ceiling in the gate.** The gate
+  ([`gate-evaluator.ts`](../apps/runner/src/agent-governance/gate-evaluator.ts),
+  step 2b) intersects the policy's bound preset with the preset a run was
+  admitted under and denies, before any rule is read, an action class the
+  preset does not admit (`PRESET_CLASS_EXCLUDED`), a `research` command whose
+  programs are not all data-only, or that tells a data-only program to write a
+  file (`sort -o`, `uniq IN OUT`; `PRESET_COMMAND_EXCLUDED`), a change to a
+  dependency manifest of any ecosystem, which counts as `package_install`
+  (`PRESET_CLASS_EXCLUDED`), and any change to a CI definition or a secret file
+  such as `.env`, a private key, `kubeconfig`, Terraform state or a credential
+  directory (`PRESET_PROTECTED_PATH`). The protected-path deny applies under
+  every preset, `full-autonomy` included, even where the policy's path scope
+  admits the file. This is deliberately stricter than the rules: a preset run
+  must not rewrite the checks that judge its own work or touch credentials, and
+  the deny also covers a file that `exec_run` wrote, because the commit and push
+  path checks see it. The classes each preset
+  admits are `CAPABILITY_PRESET_CLASSES` in
+  [`agent-policy-api.ts`](../packages/contracts/src/agent-policy-api.ts). The
+  preset bounds every action under the policy, automations included; the
+  policy's own denies, scope, approvals and budgets still apply below it.
+- **Activation is an ordinary edit.** Activating a preset in the Dashboard
+  fills the draft from `presetGlobalPolicy` or `presetProjectPolicy`: an
+  explicit `allow` default for each admitted class on Global, or a project
+  restricted to the admitted classes. Scope, budget and approvals stay the
+  owner's, and the save shows the runner's weakening diff like any other.
+- **The same broker as coding automations.** An admitted agent is bound to its
+  pinned revisions and workspace generation in `interactive_coding_runs`. Its
+  edits, `exec_run`, Git reads and `github_read` go through the coding broker
+  exactly as a coding workflow's do (receipt, trace span, revocation, budget,
+  kill switch); `REQUIRE_APPROVAL` fails closed. Other agents of the same
+  workspace keep the behaviour they had without presets and cannot reach the
+  brokered tools. A spawn without a preset is unchanged.
+- **`ship-pr` publishes through the runner, never the agent.** With
+  `agent_spawn.ship` (`verifyCommand`, `baseBranch`, the caller's explicit
+  argument, refused below `ship-pr`) the run
+  ([`interactive-coding.ts`](../apps/runner/src/interactive-coding.ts)) first
+  records the checkout's HEAD as its base, which must be exactly the remote
+  base branch's commit (`BASE_UNVERIFIED` otherwise, so the pull request can
+  hold no commit nobody gated). Once the agent succeeded, the coding engine's
+  runner-owned steps run unchanged: verify, gated commit, create-only push of
+  that commit to a new `agent/preset-<run>` branch through the push verifier,
+  and the pull request, each with its receipt. Repository credentials stay in
+  the runner's push helper; a verify command the gate would refuse is refused
+  at admission. There is no owner wait for an interactive run, so a step held
+  for approval fails closed (`ACTION_DENIED:APPROVALS_DISABLED`). A run that
+  does not ship ends with its agent.
+- **`full-autonomy` merges only under a fail-closed check.** The `merge`
+  action class is admitted by `full-autonomy` alone, and the gate denies it
+  without the Project's explicit `autoMerge` opt-in
+  (`AUTO_MERGE_NOT_ENABLED`; the global policy cannot opt in, and adding the
+  opt-in is a confirmed weakening). After the pull request opened, the merge
+  step ([`interactive-merge.ts`](../apps/runner/src/interactive-merge.ts))
+  reads the pull request, its reviews, the base branch's protection (through a
+  runner-internal helper action, not an MCP tool) and the head commit's checks
+  from GitHub. It merges, pinned to the verified commit, only when all of
+  these hold:
+  - The base is protected and requires checks.
+  - Every required check is green on that exact commit. A check the protection
+    binds to a GitHub App counts only that App's check runs; anything else
+    under its name is `MERGE_CHECK_SOURCE_MISMATCH`.
+  - No review requests changes.
+  - Unless the Project turned `requireApprovingReview` off, someone other than
+    the identity that opened the pull request (not a bot) approved that commit.
+    Otherwise the run ends with `MERGE_REVIEW_REQUIRED` after the wait bound.
+
+  The review default exists because the required checks run code the agent
+  wrote: without a human review, an agent can change a test or build script so
+  that its own checks pass. Turning the review off is a confirmed weakening.
+  The review is only independent of the agent while the executor holds no
+  GitHub credential. An owner-created `GH_TOKEN`/`GITHUB_TOKEN` runtime secret
+  lets the agent approve its own pull request as the owner (when a GitHub App
+  opened it), so it voids the review guarantee; that token could already push
+  and merge directly. Do not combine it with an auto-merge Project.
+  The harness's GitHub App must not be a bypass actor of the branch protection,
+  or GitHub skips its own enforcement for the merge. Anything unreadable or
+  unrecognised is `MERGE_STATE_UNKNOWN` and never merges, and a refusal leaves
+  the pull request open. A merge-queue entry completes with `MERGE_QUEUED` and
+  no merge commit. The threat model is in
+  [ADR 0011](adr/0011-full-autonomy-auto-merge.md).
+
 ## Agent execution policies
 
 Coding-agent execution policies are owner-authored
@@ -1882,8 +1989,10 @@ Coding-agent execution policies are owner-authored
 Dashboard simulation sit behind that flag. Enforcement is the coding broker
 (`AGENT_CODING_ENABLED`, see [Coding automations](#coding-automations)), which
 calls the same evaluator through the `GateEvaluator` port for every action of
-a coding run. Agents outside a coding run are not governed by a policy, so
-there a saved policy changes simulation results only.
+a coding run or of an interactive agent spawned with a capability preset
+([Capability presets](#capability-presets-and-interactive-agents)). Other
+agents are not governed by a policy, so there a saved policy changes
+simulation results only.
 
 - **One authority.** Only the owner writes policy, through owner-authenticated
   Dashboard routes with the usual Origin and CSRF checks. The principal comes
