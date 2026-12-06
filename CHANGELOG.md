@@ -1,3 +1,10 @@
+# [2.7.0-beta.16](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.15...v2.7.0-beta.16) (2026-12-06)
+
+
+### Features
+
+* **mcp:** tool profiles, remediation, smart defaults, prompts and context resources ([#783](https://github.com/bestagentkits/cloud-harness-mcp/issues/783)) ([853f86b](https://github.com/bestagentkits/cloud-harness-mcp/commit/853f86b43e154abb98c0d3ab2c01d08b971e59c2))
+
 # [2.7.0-beta.15](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.14...v2.7.0-beta.15) (2026-12-05)
 
 
