@@ -35,6 +35,9 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
   unchanged. No MCP tool reads or changes policies: ask the owner to adjust
   one in the dashboard rather than looking for a tool.
 
+- Missions (need `AGENT_AUTONOMY_ENABLED`): `mission: {budget, definitionOfDone?}` on a root agent opens one shared pool (`maxCostMicros`, `maxInputTokens`, `maxOutputTokens`, `maxDurationSeconds`, `maxConcurrentChildren`). Every agent of the lineage, root included, reserves its full caps from that pool at spawn. `definitionOfDone.recipes` names owner-pinned project recipes for `agent_verify`. Give children `parentAgentId` and `isolation: "worktree"` so each edits its own linked worktree and branch; their own children share it. Size each child's caps so they fit the remaining pool. A spawn the pool, the deadline or a full concurrency slot cannot cover is `LIMIT_EXCEEDED` (wait for a child to settle on a full slot). A child asking for more operations, budget or preset than its parent is `FORBIDDEN`; a child that omits `preset` inherits its parent's. A mission holds at most 64 agents. `ship` and `continueFrom` are refused inside a mission. A worktree prevents edit collisions; it is not a security boundary. Only a passing `agent_verify` makes `agent_result` report `VERIFIED`: never report a mission verified on an agent's own word.
+- An agent that repeats the same failing tool call is steered once, then ended `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP`; change the approach rather than respawning the same prompt.
+
 <!-- cloudharness-example:agent_spawn
 {"prompt":"Implement feature","idempotencyKey":"spawn-subagent-1234","profileId":"default","proxyOperations":["files_read","files_write","files_apply_patch"]}
 -->
@@ -80,6 +83,20 @@ Cancel an in-flight coding agent and cascade cancellation to all its child agent
 
 <!-- cloudharness-example:agent_cancel
 {"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}
+-->
+
+<!-- cloudharness-tool:agent_verify -->
+### `agent_verify`
+
+Run the runner-side verifier on a finished mission root. It path-checks the pending changes before committing anything, commits the checkout and each succeeded worktree child's branch to the checkout's current branch, merges them in creation order, checks the changed paths, and runs the Definition of Done recipes. Only `PASSED` keeps those commits: any other outcome resets the branch to its pre-verification head and leaves the files in the working tree.
+
+- Required: `agentId` (the mission root), `idempotencyKey`. Optional: `workspaceId`, `remediate` (default `false`).
+- The call returns the verification `RUNNING`; poll `agent_result` until `verification.state` leaves `RUNNING`. Reusing the key replays; reusing it with another `remediate` value is `CONFLICT`.
+- `BLOCKED` with `code`: `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE` (wait for the children), `UNKNOWN_EFFECTS`, `NO_DEFINITION_OF_DONE`, `RECIPE_NOT_APPROVED` (ask the owner to pin it), `WORKTREE_UNAVAILABLE`, `TOO_MANY_MEMBERS`, `FAILED_MEMBER_CHANGES` (a failed or cancelled child changed the shared tree; verifying again cannot clear it, so start a new mission and give children that may fail `isolation: "worktree"`), `GIT_FAILED`, or `RUNNER_RESTART` (verify again). `FAILED` (`RECIPE_FAILED`, `PATH_CHECK_FAILED`) or `CONFLICT` (`MERGE_CONFLICT`) comes with bounded evidence.
+- `remediate: true` spawns one remediation child under the root when a verification fails and budget remains, at most twice per mission. Verify again after it finishes: a member that joins later marks the old verification `stale`.
+
+<!-- cloudharness-example:agent_verify
+{"agentId":"agent_aaaaaaaaaaaaaaaaaaaa","idempotencyKey":"verify-mission-1234","remediate":true}
 -->
 
 <!-- cloudharness-tool:agent_list -->

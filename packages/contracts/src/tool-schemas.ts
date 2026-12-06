@@ -10,6 +10,7 @@ import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema } from './github-repository-schemas.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
 import { CodingRemediateActionSchema, CodingShipActionSchema } from './coding-actions.js';
+import { AgentIsolationSchema, AgentMissionSpawnSchema } from './agent-missions-api.js';
 import {
   ModelConnectionVerifyToolInputSchema,
   ModelProfileCreateToolInputSchema,
@@ -1560,6 +1561,12 @@ const schemas = {
     ship: CodingShipActionSchema.optional()
       .describe('Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    mission: AgentMissionSpawnSchema.optional()
+      .describe('Make this root agent a mission: one shared budget pool (cost, input and output tokens, wall time, concurrent children) every agent of its lineage reserves from, and an optional Definition of Done of owner-pinned project recipes that agent_verify checks. Root agents only; needs AGENT_AUTONOMY_ENABLED.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    isolation: AgentIsolationSchema.optional()
+      .describe('worktree confines a mission child to its own linked worktree and branch, which agent_verify later merges in a fixed order; shared (the default) works in the parent checkout. A worktree child\'s own children share its worktree.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     remediate: CodingRemediateActionSchema.optional()
       .describe('Update the pull request an earlier ship run (runId) of this workspace opened, to address its failed checks or requested changes: once the agent finishes, the runner re-runs that run\'s verify command, commits on top of the branch head it recorded and moves the run\'s own agent/ branch from that commit with a compare-and-swap push, never a force push. The branch, commit, verify command and pull request come from the runner\'s record, not from this call. Needs preset ship-pr or full-autonomy and the update_branch class; excludes ship; attempts per pull request are bounded.')
   }).strict(),
@@ -1589,6 +1596,13 @@ const schemas = {
     message: boundedUtf8Text(65_536)
   }).strict(),
   agent_cancel: z.object({ ...workspace, agentId: AgentIdSchema, reason: z.string().max(2_000).optional() }).strict(),
+  agent_verify: z.object({
+    ...workspace,
+    agentId: AgentIdSchema.describe('The mission root agent to verify.'),
+    idempotencyKey: IdempotencyKeySchema,
+    remediate: z.boolean().default(false)
+      .describe('On a recipe or path-check failure with budget left in the mission pool, spawn one remediation child (at most two per mission) fed the bounded failure evidence.')
+  }).strict(),
   agent_list: z.object({
     ...workspace,
     parentAgentId: AgentIdSchema.optional(),
@@ -1647,6 +1661,7 @@ const titles: Record<RunnerOperation, string> = {
   agent_events: 'Read coding agent events',
   agent_message: 'Message coding agent',
   agent_cancel: 'Cancel coding agent',
+  agent_verify: 'Verify coding agent mission',
   agent_list: 'List coding agents'
 };
 
@@ -1762,11 +1777,12 @@ const descriptions: Record<RunnerOperation, string> = {
   secrets_list: 'List available global and environment secret names and descriptions without revealing secret values. Reference credentials by name in commands.',
   agent_spawn: 'Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container. With projectId (and no workspaceId) it opens a network-none workspace from the Project defaults and spawns in one call; project knowledge is placed before the task as untrusted, provenance-tagged context.',
   agent_status: 'Read the execution state, budgets, and terminal summary of one coding agent.',
-  agent_result: 'Read the runner verdict on one coding agent: outcome (never VERIFIED on the model\'s word), effect-ledger evidence, usage, and the next action. Needs AGENT_AUTONOMY_ENABLED on the instance.',
+  agent_result: 'Read the runner verdict on one coding agent: outcome (VERIFIED only from the runner-side agent_verify of a mission root, never on the model\'s word), effect-ledger evidence, usage, the mission pool and verification evidence, and the next action. Needs AGENT_AUTONOMY_ENABLED on the instance.',
   agent_logs: 'Read bounded streaming diagnostic and tool events from one coding agent.',
   agent_events: 'Read typed, principal-scoped canonical events from one coding agent using monotonic byte-offset cursors, optional event-type filtering, and retention-gap reporting. Needs AGENT_EVENTS_V2 on the instance.',
   agent_message: 'Send an idempotent steering or follow-up message to a running coding agent.',
   agent_cancel: 'Cancel an in-flight coding agent and cascade cancellation to all its child agents.',
+  agent_verify: 'Run the runner-side verifier on a finished mission root: merge each worktree child branch into the checkout in a fixed order (a conflict is reported and reset, never overwritten), run the owner-pinned Definition of Done recipes, and check the changed paths. Only a PASSED verification makes agent_result report VERIFIED. Idempotent per idempotencyKey; needs AGENT_AUTONOMY_ENABLED.',
   agent_list: 'List coding agents in a workspace with bounded pagination.',
   agent_traces_list: 'List your durable coding-agent run traces, newest first, with KPI aggregates on the first page (state counts, tokens, cost, model-call p50/p95 latency and time to first token, per-profile cohorts). Filter by workspaceId, agentId, profileId, state, workflowId, and a since/until start-time window; page with the opaque cursor. Read-only. Traces outlive their workspace until retention removes them; a cursor whose position was removed fails with TRACE_EXPIRED. Returns FEATURE_DISABLED when the operator has not enabled agent traces.',
   agent_trace_get: 'Read one agent trace: state and finish reason, the immutable model profile revision, token and cost totals with their provenance, coverage, and the reconciliation of model-call spans against the agent usage ledger and the gateway settlement. Read-only; no prompts, model output, or tool arguments.',
@@ -1798,7 +1814,7 @@ const destructive = new Set<RunnerOperation>([
   'knowledge_create', 'knowledge_update', 'knowledge_delete', 'knowledge_link', 'knowledge_unlink',
   'deployments_run', 'artifacts_restore', 'artifacts_delete', 'github_action', 'github_repository_create',
   'packages_rollback', 'packages_remove',
-  'agent_spawn', 'agent_message', 'agent_cancel',
+  'agent_spawn', 'agent_message', 'agent_cancel', 'agent_verify',
   'model_profile_update'
 ]);
 const idempotent = new Set<RunnerOperation>([
@@ -1813,7 +1829,7 @@ const idempotent = new Set<RunnerOperation>([
   'deployments_list',
   'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read', 'github_repositories_list',
   'packages_apply', 'packages_list', 'packages_status', 'packages_rollback',
-  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list',
+  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list', 'agent_verify',
   'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
   'model_spend_summary',
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
@@ -1822,7 +1838,7 @@ const openWorld = new Set<RunnerOperation>([
   'workspace_open', 'workspace_repo_add', 'workspace_finalize', 'workspace_repos_finalize', 'exec_run', 'bash', 'shell_io', 'sessions_io', 'tasks_run', 'task_recipe',
   'git_fetch', 'git_pull', 'git_push', 'skills_run', 'skill_suggest', 'hooks_run', 'deployments_run', 'github_action', 'github_read', 'github_repository_create', 'github_repositories_list',
   'packages_plan', 'packages_apply',
-  'agent_spawn', 'agent_message',
+  'agent_spawn', 'agent_message', 'agent_verify',
   'model_catalog_search', 'model_connection_verify'
 ]);
 

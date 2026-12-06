@@ -553,11 +553,11 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 3. If it persists while the client is idle, look for a stuck or duplicated client using the same credential, or for a flood of unauthenticated requests against the shared budget.
 
 ### 43. `agent_result` returns `NOT_SUPPORTED`, or reports `UNVERIFIED` or `UNKNOWN_EFFECTS`
-**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
+**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. Only `agent_verify` on a mission root can produce `VERIFIED` (item 51). `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
 
 **Fix:**
 1. Without the flag, read the agent with `agent_status`, or ask the operator to set `AGENT_AUTONOMY_ENABLED=true` and restart the runner; see [Environment Variables](/reference/environment-variables).
-2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it.
+2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it, or spawn the work as a mission with a Definition of Done and call `agent_verify`.
 3. `RAISE_BUDGET` appears only when the agent's own budget ended the run; for provider throttling or a per-request bound the next action is `INSPECT_LOGS`.
 4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 39.
 
@@ -621,3 +621,33 @@ The bootstrap never falls back to running agent tools with network access. Agent
 1. Pass the public origin with `--url https://your-host.example.com`.
 2. Enable the [API-key gateway](/dashboard/api-keys) for header-only clients, or choose another lane with `--lane`.
 
+### 51. `agent_verify` reports `BLOCKED`, `FAILED` or `CONFLICT`, or a mission spawn is refused
+**Cause:** The runner-side verifier checks a finished mission root. `BLOCKED` means it could not run, and its `code` says why:
+- `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE` or `UNKNOWN_EFFECTS`: the root did not succeed, an agent of the mission is still running, or a change has an unknown outcome.
+- `NO_DEFINITION_OF_DONE`: the mission has no recipes.
+- `RECIPE_NOT_APPROVED`: a recipe is not owner-pinned, or it changed since the owner pinned it.
+- `WORKTREE_UNAVAILABLE`: the workspace is not a single repository, it moved to a new generation, or the runner already removed the mission's merged worktrees after the mission closed.
+- `FAILED_MEMBER_CHANGES`: an agent of the mission that did not succeed made changes (any mutation, `exec_run` included) in the checkout, or in the worktree of a child that succeeded. The runner cannot separate them from the work of the agents that succeeded.
+- `TOO_MANY_MEMBERS`: the mission has more agents than the verifier reconciles.
+- `GIT_FAILED`: a Git step failed, or there were too many changed paths to check.
+- `RUNNER_RESTART`: the runner restarted while the verification ran.
+
+`FAILED` means a recipe exited non-zero (`RECIPE_FAILED`) or a changed path was refused (`PATH_CHECK_FAILED`: credential-like files and worktree metadata always fail; CI configuration fails unless `allowCiChanges` is set). A path refused before reconciling means nothing was committed. `CONFLICT` means a child's worktree branch did not merge cleanly, and nothing was overwritten.
+
+Verification commits on the checkout's current branch, and only `PASSED` keeps those commits. After any other result the branch is back at the commit it held when verification started (`baseSha`), and the working tree still holds every change, uncommitted.
+
+A mission spawn fails for one of these reasons:
+- `LIMIT_EXCEEDED`: the shared pool, the concurrent-child limit (retryable) or the deadline cannot cover the agent.
+- `FORBIDDEN`: a child asked for more than its parent has.
+- `NOT_SUPPORTED`: missions need `AGENT_AUTONOMY_ENABLED`.
+
+An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated the same failing tool call past `AGENT_STUCK_LOOP_STOP_AFTER`. `MISSION_DEADLINE` means the mission's wall-clock limit ended it.
+
+**Fix:**
+1. Read `agent_result.verification` (or the agent's **Mission** section on the Dashboard) for the failing recipe's exit code and output tail, the refused paths or the conflicting paths.
+2. For `FAILED` with `nextAction` `REMEDIATE`, call `agent_verify` again with a new `idempotencyKey` and `remediate: true`, or spawn a fixing child yourself. Then verify again once it finishes; a member that joins after a verification makes that verification stale.
+3. For `RECIPE_NOT_APPROVED`, ask the owner to pin the recipe under **Agent policies** before you verify again.
+4. For `CONFLICT`, give the overlapping files to one child, or resolve them in the root checkout, then verify again.
+5. For `FAILED_MEMBER_CHANGES`, review the checkout's changes yourself. Verifying again cannot clear it, so start a new mission for the work, and give children that may fail `isolation: "worktree"`.
+6. For a refused spawn, lower the child's caps, wait for running children to settle, or start a mission with a larger pool.
+7. For `STUCK_LOOP`, read the agent's logs for the repeated error and change the instructions or the environment before you spawn again.

@@ -962,6 +962,14 @@
       "openWorld": false
     },
     {
+      "name": "agent_verify",
+      "title": "Verify coding agent mission",
+      "readOnly": false,
+      "destructive": true,
+      "idempotent": true,
+      "openWorld": true
+    },
+    {
       "name": "agent_list",
       "title": "List coding agents",
       "readOnly": true,
