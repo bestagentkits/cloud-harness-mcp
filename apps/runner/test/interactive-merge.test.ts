@@ -20,6 +20,7 @@ const MERGE_SHA = 'd'.repeat(40);
 const IDENTITY = `${CODING_COMMIT_AUTHOR.name} <${CODING_COMMIT_AUTHOR.email}>`;
 const SHIP: CodingShipAction = { verifyCommand: VERIFY_COMMAND, baseBranch: 'main' };
 const BRANCH = 'agent/preset-abc';
+const ACTIONS_APP = 15368;
 
 /** A global policy that admits the full-autonomy preset, merge included. */
 const AUTONOMY_POLICY: GlobalExecutionPolicy = {
@@ -35,16 +36,24 @@ function readyFacts(): MergeFacts {
   return {
     pr: {
       state: 'OPEN', isDraft: false, headRefName: BRANCH, baseRefName: 'main', headRefOid: COMMIT,
-      reviewDecision: 'APPROVED', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN'
+      reviewDecision: 'APPROVED', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+      // GraphQL spells the App that opened the pull request `app/<slug>`; REST spells it `<slug>[bot]`.
+      author: { login: 'app/cloud-harness', is_bot: true }
     },
-    reviews: { changesRequestedBy: [] },
-    protection: { branch: 'main', protected: true, ruleTypes: ['required_status_checks'], requiredChecks: ['build', 'lint'] },
-    checkRuns: { totalCount: 1, checkRuns: [{ name: 'build', status: 'completed', conclusion: 'success', headSha: COMMIT }] },
+    reviews: {
+      reviews: [{ author: 'octocat', state: 'APPROVED', commitId: COMMIT }],
+      latestByReviewer: { octocat: 'APPROVED' }, changesRequestedBy: [], approvedBy: ['octocat']
+    },
+    protection: {
+      branch: 'main', protected: true, ruleTypes: ['required_status_checks'], requiredChecks: ['build', 'lint'],
+      checkSources: [{ context: 'build', appIds: [ACTIONS_APP] }, { context: 'lint', appIds: [null] }]
+    },
+    checkRuns: { totalCount: 1, checkRuns: [{ name: 'build', status: 'completed', conclusion: 'success', headSha: COMMIT, app: 'github-actions', appId: ACTIONS_APP }] },
     statuses: { sha: COMMIT, state: 'success', statuses: [{ context: 'lint', state: 'success' }] }
   };
 }
 
-const EXPECTED: MergeExpectation = { branch: BRANCH, baseBranch: 'main', commitSha: COMMIT };
+const EXPECTED: MergeExpectation = { branch: BRANCH, baseBranch: 'main', commitSha: COMMIT, requireApprovingReview: true };
 
 function withFacts(change: (facts: Record<string, Record<string, unknown>>) => void): MergeFacts {
   const facts = structuredClone(readyFacts()) as unknown as Record<string, Record<string, unknown>>;
@@ -70,7 +79,17 @@ describe('merge readiness', () => {
     ['a dirty merge state', (facts) => { facts.pr!.mergeStateStatus = 'DIRTY'; }, 'MERGE_CONFLICT'],
     ['a branch behind its base', (facts) => { facts.pr!.mergeStateStatus = 'BEHIND'; }, 'MERGE_BRANCH_BEHIND'],
     ['an unprotected base branch', (facts) => { facts.protection!.protected = false; }, 'MERGE_BASE_UNPROTECTED'],
-    ['a protected base that requires no check', (facts) => { facts.protection!.requiredChecks = []; }, 'MERGE_BASE_UNPROTECTED'],
+    ['a protected base that requires no check', (facts) => { facts.protection!.requiredChecks = []; facts.protection!.checkSources = []; }, 'MERGE_BASE_UNPROTECTED'],
+    ['a required check reported by another App', (facts) => { (facts.checkRuns!.checkRuns as Array<Record<string, unknown>>)[0]!.appId = 999; }, 'MERGE_CHECK_SOURCE_MISMATCH'],
+    ['a second check run from another App beside the bound one', (facts) => {
+      (facts.checkRuns!.checkRuns as Array<Record<string, unknown>>).push({ name: 'build', status: 'completed', conclusion: 'success', headSha: COMMIT, appId: 999 });
+    }, 'MERGE_CHECK_SOURCE_MISMATCH'],
+    ['a commit status posted under an App-bound check', (facts) => { (facts.statuses!.statuses as Array<Record<string, unknown>>).push({ context: 'build', state: 'success', creator: 'mallory' }); }, 'MERGE_CHECK_SOURCE_MISMATCH'],
+    ['a check run without its App', (facts) => { delete (facts.checkRuns!.checkRuns as Array<Record<string, unknown>>)[0]!.appId; }, 'MERGE_CHECK_SOURCE_MISMATCH'],
+    ['a protection answer without check sources', (facts) => { delete facts.protection!.checkSources; }, 'MERGE_STATE_UNKNOWN'],
+    ['a malformed check source', (facts) => { facts.protection!.checkSources = [{ context: 'build', appIds: [-1] }]; }, 'MERGE_STATE_UNKNOWN'],
+    ['an unreadable pull request author', (facts) => { delete facts.pr!.author; }, 'MERGE_STATE_UNKNOWN'],
+    ['unreadable review entries', (facts) => { facts.reviews!.reviews = ['approved']; }, 'MERGE_STATE_UNKNOWN'],
     ['a failed required check', (facts) => { (facts.checkRuns!.checkRuns as Array<Record<string, unknown>>)[0]!.conclusion = 'failure'; }, 'MERGE_CHECKS_FAILED'],
     ['a neutral required check', (facts) => { (facts.checkRuns!.checkRuns as Array<Record<string, unknown>>)[0]!.conclusion = 'neutral'; }, 'MERGE_CHECKS_FAILED'],
     ['a skipped required check', (facts) => { (facts.checkRuns!.checkRuns as Array<Record<string, unknown>>)[0]!.conclusion = 'skipped'; }, 'MERGE_CHECKS_FAILED'],
@@ -96,9 +115,38 @@ describe('merge readiness', () => {
     expect(mergeReadiness(withFacts((facts) => { facts.pr!.mergeStateStatus = 'BLOCKED'; }), EXPECTED)).toEqual({ kind: 'wait', reason: 'MERGE_STATE_PENDING' });
   });
 
+  it('needs every App a required check is bound to, and accepts any source for an unbound check', () => {
+    const twoApps = withFacts((facts) => { facts.protection!.checkSources = [{ context: 'build', appIds: [ACTIONS_APP, 77] }, { context: 'lint', appIds: [null] }]; });
+    expect(mergeReadiness(twoApps, EXPECTED)).toEqual({ kind: 'wait', reason: 'MERGE_CHECKS_PENDING' });
+    (twoApps.checkRuns as { checkRuns: unknown[] }).checkRuns.push({ name: 'build', status: 'completed', conclusion: 'success', headSha: COMMIT, appId: 77 });
+    expect(mergeReadiness(twoApps, EXPECTED)).toEqual({ kind: 'ready' });
+    const anySource = withFacts((facts) => { facts.protection!.checkSources = [{ context: 'build', appIds: [null] }, { context: 'lint', appIds: [null] }]; (facts.checkRuns!.checkRuns as Array<Record<string, unknown>>)[0]!.appId = 999; });
+    expect(mergeReadiness(anySource, EXPECTED)).toEqual({ kind: 'ready' });
+  });
+
+  it('waits for an approving review from another identity on the head commit when the project requires one', () => {
+    const waiting = { kind: 'wait', reason: 'MERGE_REVIEW_REQUIRED' };
+    const reviewedBy = (author: string, commitId = COMMIT, latest = 'APPROVED') => withFacts((facts) => {
+      facts.reviews = { reviews: [{ author, state: 'APPROVED', commitId }], latestByReviewer: { [author]: latest }, changesRequestedBy: [], approvedBy: [] };
+    });
+    expect(mergeReadiness(withFacts((facts) => { facts.reviews = { reviews: [], latestByReviewer: {}, changesRequestedBy: [], approvedBy: [] }; }), EXPECTED)).toEqual(waiting);
+    // The App that opened the pull request (and would merge it) cannot approve its own change, however GitHub spells it.
+    expect(mergeReadiness(reviewedBy('cloud-harness[bot]'), EXPECTED)).toEqual(waiting);
+    expect(mergeReadiness(reviewedBy('Cloud-Harness'), EXPECTED)).toEqual(waiting);
+    // Another bot is not a human review either.
+    expect(mergeReadiness(reviewedBy('approver-bot[bot]'), EXPECTED)).toEqual(waiting);
+    // An approval of another commit, or one its author dismissed since, does not approve this head.
+    expect(mergeReadiness(reviewedBy('octocat', 'e'.repeat(40)), EXPECTED)).toEqual(waiting);
+    expect(mergeReadiness(reviewedBy('octocat', COMMIT, 'DISMISSED'), EXPECTED)).toEqual(waiting);
+    expect(mergeReadiness(reviewedBy('octocat'), EXPECTED)).toEqual({ kind: 'ready' });
+    // With the setting off, no review is needed.
+    const unreviewed = withFacts((facts) => { facts.reviews = { reviews: [], latestByReviewer: {}, changesRequestedBy: [], approvedBy: [] }; delete facts.pr!.author; });
+    expect(mergeReadiness(unreviewed, { ...EXPECTED, requireApprovingReview: false })).toEqual({ kind: 'ready' });
+  });
+
   it('counts a context reported both ways as green only when both are green', () => {
     const facts = withFacts((value) => {
-      (value.statuses!.statuses as Array<Record<string, unknown>>).push({ context: 'build', state: 'failure' });
+      (value.statuses!.statuses as Array<Record<string, unknown>>).push({ context: 'lint', state: 'failure' });
     });
     expect(mergeReadiness(facts, EXPECTED)).toEqual({ kind: 'refuse', code: 'MERGE_CHECKS_FAILED' });
   });
@@ -330,6 +378,31 @@ describe('interactive full-autonomy runs', () => {
     await context.ticks(1);
     expect(context.run(binding.workflowId)).toMatchObject({ state: 'FAILED', error_code: 'MERGE_CHECKS_PENDING' });
     expect(context.merges()).toHaveLength(0);
+  });
+
+  it('waits for an approving review up to its bound, then stops with MERGE_REVIEW_REQUIRED', async () => {
+    const unreviewed = (branch: string) => withFacts((facts) => {
+      facts.pr!.headRefName = branch;
+      facts.reviews = { reviews: [], latestByReviewer: {}, changesRequestedBy: [], approvedBy: [] };
+    });
+    const context = setup({ facts: unreviewed });
+    const binding = await context.ship();
+    expect(context.run(binding.workflowId)).toMatchObject({ state: 'RUNNING', coding_phase: 'MERGE' });
+    context.database.prepare('UPDATE interactive_coding_runs SET step_failures = ? WHERE id = ?').run(MAX_MERGE_WAITS - 1, binding.workflowId);
+    context.due(binding.workflowId);
+    await context.ticks(1);
+    expect(context.run(binding.workflowId)).toMatchObject({ state: 'FAILED', error_code: 'MERGE_REVIEW_REQUIRED', merge_commit_sha: null });
+    expect(context.merges()).toHaveLength(0);
+  });
+
+  it('merges without a review only when the project turned the review requirement off', async () => {
+    const context = setup({
+      project: { version: 1, autoMerge: { method: 'rebase', requireApprovingReview: false } },
+      facts: (branch) => withFacts((facts) => { facts.pr!.headRefName = branch; facts.reviews = { reviews: [], latestByReviewer: {}, changesRequestedBy: [], approvedBy: [] }; })
+    });
+    const binding = await context.ship();
+    expect(context.run(binding.workflowId)).toMatchObject({ state: 'COMPLETED', coding_phase: 'DONE', merge_commit_sha: MERGE_SHA });
+    expect(context.merges()[0]!.input).toMatchObject({ method: 'rebase' });
   });
 
   it('stops when GitHub refuses the merge, and treats an unconfirmed merge as unknown rather than done', async () => {

@@ -183,11 +183,25 @@ describe('project auto-merge opt-in', () => {
     expect(formFromDocument('project', { version: 1, autoMerge: { method: 'force' } }).autoMerge).toBe('');
   });
 
+  it('requires an approving review unless the owner turns it off, and writes only the off setting', () => {
+    expect(formFromDocument('project', { version: 1, autoMerge: { method: 'squash' } }).autoMergeRequireReview).toBe(true);
+    expect(formFromDocument('project', { version: 1 }).autoMergeRequireReview).toBe(true);
+    const off = { version: 1, autoMerge: { method: 'merge', requireApprovingReview: false } };
+    expect(formFromDocument('project', off).autoMergeRequireReview).toBe(false);
+    expect(documentFromForm('project', formFromDocument('project', off))).toEqual(off);
+    expect(documentFromForm('project', formFromDocument('project', { version: 1, autoMerge: { method: 'merge', requireApprovingReview: true } })))
+      .toEqual({ version: 1, autoMerge: { method: 'merge' } });
+    // Without the opt-in the review setting writes nothing.
+    expect(documentFromForm('project', { ...formFromDocument('project', { version: 1 }), autoMergeRequireReview: false })).not.toHaveProperty('autoMerge');
+  });
+
   it('reads the effective opt-in and describes it without claiming a merge is guaranteed', () => {
-    expect(readEffective({ autoMerge: { method: 'rebase' } })?.autoMerge).toEqual({ method: 'rebase' });
+    expect(readEffective({ autoMerge: { method: 'rebase' } })?.autoMerge).toEqual({ method: 'rebase', requireApprovingReview: true });
+    expect(readEffective({ autoMerge: { method: 'rebase', requireApprovingReview: false } })?.autoMerge).toEqual({ method: 'rebase', requireApprovingReview: false });
     expect(readEffective({ autoMerge: { method: 'yolo' } })?.autoMerge).toBeNull();
     expect(readEffective({})?.autoMerge).toBeNull();
     expect(autoMergeSummary(null)).toMatch(/^Off/u);
-    expect(autoMergeSummary({ method: 'squash' })).toMatch(/^On \(Squash\): .*only when every required check is green/u);
+    expect(autoMergeSummary({ method: 'squash', requireApprovingReview: true })).toMatch(/^On \(Squash\): .*only after someone else approves its head commit, every required check is green/u);
+    expect(autoMergeSummary({ method: 'squash', requireApprovingReview: false })).toMatch(/^On \(Squash\), without review: .*with no human approval$/u);
   });
 });

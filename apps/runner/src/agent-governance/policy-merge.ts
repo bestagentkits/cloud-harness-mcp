@@ -205,7 +205,7 @@ export function resolveEffectivePolicy(global: GlobalExecutionPolicy, project: P
   const advisor = resolveAdvisor(global.advisor ?? DEFAULT_POLICY_ADVISOR, project?.advisor, ignored);
   const preset = resolvePreset(global.preset, project?.preset, ignored);
   // Only a Project policy can opt in, so the opt-in is always a choice made for one project.
-  const autoMerge = project?.autoMerge ? { method: project.autoMerge.method } : null;
+  const autoMerge = project?.autoMerge ? { method: project.autoMerge.method, requireApprovingReview: project.autoMerge.requireApprovingReview !== false } : null;
   return { hardDeny, mandatoryApproval, allowedActionClasses, effects, scope, budget, approval, advisor, preset, autoMerge, ignoredProjectFields: ignored };
 }
 
@@ -305,6 +305,10 @@ export function policyWeakenings(before: EffectivePolicy, after: EffectivePolicy
   changes.push(...advisorWeakenings(before.advisor, after.advisor));
   changes.push(...presetWeakenings(before.preset ?? null, after.preset ?? null));
   if (after.autoMerge && !before.autoMerge) changes.push(`autoMerge: full-autonomy runs may now merge their pull requests (${after.autoMerge.method})`);
+  // Merging without an approving review lets checks the agent wrote decide alone, so it widens even an existing opt-in.
+  if (after.autoMerge && !after.autoMerge.requireApprovingReview && (!before.autoMerge || before.autoMerge.requireApprovingReview)) {
+    changes.push('autoMerge.requireApprovingReview: full-autonomy runs may now merge without an approving review');
+  }
   return changes;
 }
 

@@ -116,6 +116,8 @@ export type PolicyForm = {
   preset: PolicyPreset | '';
   /** Project only: the auto-merge opt-in's merge method, or '' for no opt-in. */
   autoMerge: PolicyMergeMethod | '';
+  /** Project only: an opted-in merge waits for an approving review from another identity (default on). */
+  autoMergeRequireReview: boolean;
 };
 
 const byClass = <T>(value: (actionClass: PolicyActionClass) => T) => Object.fromEntries(POLICY_ACTION_CLASSES.map((actionClass) => [actionClass, value(actionClass)])) as Record<PolicyActionClass, T>;
@@ -149,7 +151,8 @@ export function formFromDocument(scope: PolicyScopeName, document: PolicyDocumen
     minConfidence: textOf(advisor.minConfidence ?? (global ? POLICY_ADVISOR_DEFAULTS.minConfidence : '')),
     advisorFallback: global ? textOf(advisor.fallback ?? POLICY_ADVISOR_DEFAULTS.fallback) : (advisor.fallback === 'deny' ? 'deny' : ''),
     preset: isPreset(doc.preset) ? doc.preset : '',
-    autoMerge: !global && isMergeMethod(rec(doc.autoMerge).method) ? rec(doc.autoMerge).method as PolicyMergeMethod : ''
+    autoMerge: !global && isMergeMethod(rec(doc.autoMerge).method) ? rec(doc.autoMerge).method as PolicyMergeMethod : '',
+    autoMergeRequireReview: rec(doc.autoMerge).requireApprovingReview !== false
   };
 }
 
@@ -241,7 +244,8 @@ function projectDocument(form: PolicyForm): PolicyDocument {
   if (form.advisorFallback === 'deny') advisor.fallback = 'deny';
   if (Object.keys(advisor).length) document.advisor = advisor;
   if (form.preset) document.preset = form.preset;
-  if (form.autoMerge) document.autoMerge = { method: form.autoMerge };
+  // The runner defaults to requiring a review, so only turning it off is written.
+  if (form.autoMerge) document.autoMerge = form.autoMergeRequireReview ? { method: form.autoMerge } : { method: form.autoMerge, requireApprovingReview: false };
   return document;
 }
 
@@ -313,7 +317,7 @@ export type EffectivePolicy = {
   /** The preset the merge bound, or null when none is. */
   preset: PolicyPreset | null;
   /** The Project's auto-merge opt-in, or null when the project has none. */
-  autoMerge: { method: PolicyMergeMethod } | null;
+  autoMerge: { method: PolicyMergeMethod; requireApprovingReview: boolean } | null;
 };
 export type PolicyView = {
   head: PolicyHead | null;
@@ -354,7 +358,9 @@ export function readEffective(value: unknown): EffectivePolicy | null {
     scope: rec(effective.scope), budget: rec(effective.budget), approval: rec(effective.approval), advisor: rec(effective.advisor),
     ignoredProjectFields: strings(effective.ignoredProjectFields),
     preset: isPreset(effective.preset) ? effective.preset : null,
-    autoMerge: isMergeMethod(rec(effective.autoMerge).method) ? { method: rec(effective.autoMerge).method as PolicyMergeMethod } : null
+    autoMerge: isMergeMethod(rec(effective.autoMerge).method)
+      ? { method: rec(effective.autoMerge).method as PolicyMergeMethod, requireApprovingReview: rec(effective.autoMerge).requireApprovingReview !== false }
+      : null
   };
 }
 
@@ -455,9 +461,11 @@ export function presetSummary(preset: PolicyPreset | null): string {
 
 /** The effective auto-merge opt-in as one line. */
 export function autoMergeSummary(autoMerge: EffectivePolicy['autoMerge']): string {
-  return autoMerge
-    ? `On (${POLICY_MERGE_METHOD_LABELS[autoMerge.method]}): a full-autonomy run merges its pull request only when every required check is green on its head commit and no review requests changes`
-    : 'Off: no agent merges a pull request';
+  if (!autoMerge) return 'Off: no agent merges a pull request';
+  const method = POLICY_MERGE_METHOD_LABELS[autoMerge.method];
+  return autoMerge.requireApprovingReview
+    ? `On (${method}): a full-autonomy run merges its pull request only after someone else approves its head commit, every required check is green on it and no review requests changes`
+    : `On (${method}), without review: a full-autonomy run merges its pull request once every required check is green on its head commit and no review requests changes, with no human approval`;
 }
 
 /** What the advisor contributed to one gate decision, in words. The decision id is shown separately. */

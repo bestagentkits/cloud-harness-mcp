@@ -55,4 +55,17 @@ describe('capability preset editor', () => {
     await userEvent.setup().selectOptions(select, 'squash');
     expect(documentFromForm('project', latest!)).toEqual({ version: 1, autoMerge: { method: 'squash' } });
   });
+
+  it('requires an approving review for auto-merge by default and states the risk of turning it off', async () => {
+    let latest: PolicyForm | null = null;
+    render(<Harness scope="project" document={{ version: 1 }} onForm={(form) => { latest = form; }} />);
+    expect(screen.queryByTestId('policy-auto-merge-review')).toBeNull();
+    const user = userEvent.setup();
+    await user.selectOptions(screen.getByLabelText('Auto-merge'), 'rebase');
+    const review = screen.getByRole('checkbox', { name: 'Require an approving review' });
+    expect(review).toBeChecked();
+    expect(screen.getByTestId('policy-auto-merge-review')).toHaveTextContent(/merge code no human has read/u);
+    await user.click(review);
+    expect(documentFromForm('project', latest!)).toEqual({ version: 1, autoMerge: { method: 'rebase', requireApprovingReview: false } });
+  });
 });

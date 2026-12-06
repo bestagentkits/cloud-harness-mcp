@@ -16,7 +16,7 @@ const RETRYABLE_CODES = new Set(['UNAVAILABLE', 'TIMEOUT', 'GITHUB_RATE_LIMITED'
 /** Why a pull request is not merged. Each is final: nothing the run does later can turn it into a merge. */
 export const MERGE_REFUSAL_CODES = [
   'MERGE_PR_NOT_OPEN', 'MERGE_PR_DRAFT', 'MERGE_PR_MISMATCH', 'MERGE_HEAD_MOVED', 'MERGE_CHANGES_REQUESTED', 'MERGE_CONFLICT',
-  'MERGE_BRANCH_BEHIND', 'MERGE_BASE_UNPROTECTED', 'MERGE_CHECKS_FAILED', 'MERGE_STATE_UNKNOWN'
+  'MERGE_BRANCH_BEHIND', 'MERGE_BASE_UNPROTECTED', 'MERGE_CHECKS_FAILED', 'MERGE_CHECK_SOURCE_MISMATCH', 'MERGE_STATE_UNKNOWN'
 ] as const;
 export type MergeRefusalCode = (typeof MERGE_REFUSAL_CODES)[number];
 /**
@@ -29,7 +29,7 @@ export type MergeOutcomeCode = typeof MERGE_QUEUED;
 export type MergeVerdict =
   | { kind: 'ready' }
   /** Not ready yet, and it may become ready on its own (a check still running, mergeability being computed). */
-  | { kind: 'wait'; reason: 'MERGE_CHECKS_PENDING' | 'MERGE_STATE_PENDING' }
+  | { kind: 'wait'; reason: 'MERGE_CHECKS_PENDING' | 'MERGE_STATE_PENDING' | 'MERGE_REVIEW_REQUIRED' }
   | { kind: 'refuse'; code: MergeRefusalCode };
 
 /** What the runner read from GitHub about the pull request, its base branch and its head commit. */
@@ -46,7 +46,11 @@ export type MergeFacts = {
   statuses: unknown;
 };
 
-export type MergeExpectation = { branch: string; baseBranch: string; commitSha: string };
+export type MergeExpectation = {
+  branch: string; baseBranch: string; commitSha: string;
+  /** The project's auto-merge setting: hold the merge until another identity approves the head commit. */
+  requireApprovingReview: boolean;
+};
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -71,7 +75,10 @@ const STATUS_STATES = new Set(['success', 'pending', 'failure', 'error']);
  * still on the run's branch, base and exact commit, without a requested change and without conflicts;
  * the base branch must be protected and require at least one status check; and every required check must
  * be green on that exact commit. Green means a completed check run that succeeded or a successful commit
- * status: a neutral, skipped, cancelled or stale result is not green. A check still running waits.
+ * status: a neutral, skipped, cancelled or stale result is not green. A check still running waits. A
+ * required check that branch protection binds to a GitHub App counts only that App's check runs; any
+ * other result under its name refuses (MERGE_CHECK_SOURCE_MISMATCH). When the project requires an
+ * approving review (the default), the run also waits for one from another identity on the head commit.
  */
 export function mergeReadiness(facts: MergeFacts, expected: MergeExpectation): MergeVerdict {
   const pr = record(facts.pr);
@@ -95,55 +102,125 @@ export function mergeReadiness(facts: MergeFacts, expected: MergeExpectation): M
   if (typeof pr.mergeStateStatus !== 'string' || (!MERGEABLE_STATES.has(pr.mergeStateStatus) && !PENDING_STATES.has(pr.mergeStateStatus))) return UNKNOWN;
 
   const protection = record(facts.protection);
-  const required = strings(protection?.requiredChecks);
+  const required = checkSources(protection?.checkSources);
   if (!protection || typeof protection.protected !== 'boolean' || !required) return UNKNOWN;
   // Without a protected base that requires checks, "every required check is green" would hold for nothing.
-  if (!protection.protected || required.length === 0) return refuse('MERGE_BASE_UNPROTECTED');
+  if (!protection.protected || required.size === 0) return refuse('MERGE_BASE_UNPROTECTED');
 
-  const checks = checkResults(facts.checkRuns, facts.statuses, expected.commitSha);
-  if (!checks) return UNKNOWN;
+  const results = checkResults(facts.checkRuns, facts.statuses, expected.commitSha);
+  if (!results) return UNKNOWN;
   let pending = false;
-  for (const context of required) {
-    const state = checks.get(context) ?? 'missing';
+  for (const [context, appIds] of required) {
+    const state = requiredCheckState(results.get(context) ?? [], appIds);
+    if (state === 'mismatch') return refuse('MERGE_CHECK_SOURCE_MISMATCH');
     if (state === 'failed') return refuse('MERGE_CHECKS_FAILED');
     if (state !== 'green') pending = true;
   }
   if (pending) return { kind: 'wait', reason: 'MERGE_CHECKS_PENDING' };
+  if (expected.requireApprovingReview) {
+    const approved = approvedByAnotherIdentity(pr, reviews, expected.commitSha);
+    if (approved === null) return UNKNOWN;
+    // A reviewer may still approve: wait, up to the bound, then stop with MERGE_REVIEW_REQUIRED.
+    if (!approved) return { kind: 'wait', reason: 'MERGE_REVIEW_REQUIRED' };
+  }
   if (pr.mergeable !== 'MERGEABLE' || !MERGEABLE_STATES.has(pr.mergeStateStatus)) return { kind: 'wait', reason: 'MERGE_STATE_PENDING' };
   return { kind: 'ready' };
 }
 
-type CheckState = 'green' | 'pending' | 'failed';
+/** A login as GitHub's REST (`name[bot]`) and GraphQL (`app/name`, `name`) answers spell it. */
+const identity = (login: string) => login.toLowerCase().replace(/^app\//u, '').replace(/\[bot\]$/u, '');
 
 /**
- * The state of each check context on the head commit, from its check runs and commit statuses. A context
- * with both is green only when both are. Null when either listing is malformed or names another commit.
+ * Whether someone other than the identity that opened (and will merge) the pull request approved its
+ * exact head commit and still approves: their latest verdict is APPROVED. A bot's approval does not
+ * count, since no human looked at the change. Null when the pull request author or the reviews cannot be
+ * read.
  */
-function checkResults(checkRuns: unknown, statuses: unknown, commitSha: string): Map<string, CheckState> | null {
+function approvedByAnotherIdentity(pr: Record<string, unknown>, reviews: Record<string, unknown> | undefined, commitSha: string): boolean | null {
+  const author = record(pr.author)?.login;
+  const latest = record(reviews?.latestByReviewer);
+  if (typeof author !== 'string' || author.length === 0 || !latest || !Array.isArray(reviews?.reviews)) return null;
+  for (const entry of reviews.reviews as unknown[]) {
+    const review = record(entry);
+    if (!review) return null;
+    const reviewer = review.author;
+    if (typeof reviewer !== 'string' || review.state !== 'APPROVED' || review.commitId !== commitSha) continue;
+    if (latest[reviewer] !== 'APPROVED' || /\[bot\]$/u.test(reviewer) || identity(reviewer) === identity(author)) continue;
+    return true;
+  }
+  return false;
+}
+
+type CheckState = 'green' | 'pending' | 'failed';
+/** One result reported for a check context on the head commit: a check run (with its App) or a commit status. */
+type CheckResult = { kind: 'run'; appId: number | null; state: CheckState } | { kind: 'status'; state: CheckState };
+
+/**
+ * The base branch's required checks, each with the GitHub Apps that must report it (null: any source).
+ * Null when the list is missing or malformed, so an older or unexpected protection read never merges.
+ */
+function checkSources(value: unknown): Map<string, ReadonlySet<number | null>> | null {
+  if (!Array.isArray(value)) return null;
+  const sources = new Map<string, Set<number | null>>();
+  for (const entry of value as unknown[]) {
+    const item = record(entry);
+    if (!item || typeof item.context !== 'string' || item.context.length === 0 || !Array.isArray(item.appIds) || item.appIds.length === 0) return null;
+    const appIds = sources.get(item.context) ?? new Set<number | null>();
+    for (const appId of item.appIds as unknown[]) {
+      if (appId !== null && !(Number.isSafeInteger(appId) && (appId as number) > 0)) return null;
+      appIds.add(appId as number | null);
+    }
+    sources.set(item.context, appIds);
+  }
+  return sources;
+}
+
+const combine = (states: readonly CheckState[]): CheckState | 'missing' => {
+  if (states.length === 0) return 'missing';
+  if (states.includes('failed')) return 'failed';
+  return states.includes('pending') ? 'pending' : 'green';
+};
+
+/**
+ * Whether one required check is green on the head commit. A check bound to GitHub Apps counts only check
+ * runs those Apps reported, each green: anything else reported under its name (another App's check run,
+ * or a commit status, whose App GitHub does not report) is a source mismatch, which refuses rather than
+ * being ignored, because it is what a spoofed green looks like. A check any source may report is green
+ * only when every result under its name is.
+ */
+function requiredCheckState(results: readonly CheckResult[], appIds: ReadonlySet<number | null>): CheckState | 'missing' | 'mismatch' {
+  const bound = [...appIds].filter((appId): appId is number => appId !== null);
+  if (bound.length === 0) return combine(results.map((result) => result.state));
+  if (results.some((result) => result.kind !== 'run' || result.appId === null || !bound.includes(result.appId))) return 'mismatch';
+  const perApp = bound.map((appId) => combine(results.filter((result) => result.kind === 'run' && result.appId === appId).map((result) => result.state)));
+  if (perApp.includes('failed')) return 'failed';
+  return perApp.every((state) => state === 'green') ? 'green' : 'pending';
+}
+
+/**
+ * Every result reported for each check context on the head commit, from its check runs and commit
+ * statuses. Null when either listing is malformed or names another commit.
+ */
+function checkResults(checkRuns: unknown, statuses: unknown, commitSha: string): Map<string, CheckResult[]> | null {
   const runs = record(checkRuns);
   const status = record(statuses);
   if (!runs || !Array.isArray(runs.checkRuns) || !status || !Array.isArray(status.statuses)) return null;
   if (typeof status.sha === 'string' && status.sha !== commitSha) return null;
-  const states = new Map<string, CheckState>();
-  const merge = (context: string, state: CheckState) => {
-    const previous = states.get(context);
-    if (previous === 'failed' || state === 'failed') states.set(context, 'failed');
-    else if (previous === 'pending' || state === 'pending') states.set(context, 'pending');
-    else states.set(context, 'green');
-  };
+  const results = new Map<string, CheckResult[]>();
+  const add = (context: string, result: CheckResult) => results.set(context, [...(results.get(context) ?? []), result]);
   for (const entry of runs.checkRuns as unknown[]) {
     const run = record(entry);
     if (!run || typeof run.name !== 'string' || typeof run.status !== 'string' || !CHECK_RUN_STATUSES.has(run.status)) return null;
     if (run.headSha !== commitSha) return null;
-    if (run.status !== 'completed') merge(run.name, 'pending');
-    else merge(run.name, run.conclusion === 'success' ? 'green' : 'failed');
+    const appId = Number.isSafeInteger(run.appId) ? run.appId as number : null;
+    add(run.name, { kind: 'run', appId, state: run.status !== 'completed' ? 'pending' : run.conclusion === 'success' ? 'green' : 'failed' });
   }
   for (const entry of status.statuses as unknown[]) {
     const item = record(entry);
     if (!item || typeof item.context !== 'string' || typeof item.state !== 'string' || !STATUS_STATES.has(item.state)) return null;
-    merge(item.context, item.state === 'success' ? 'green' : item.state === 'pending' ? 'pending' : 'failed');
+    add(item.context, { kind: 'status', state: item.state === 'success' ? 'green' : item.state === 'pending' ? 'pending' : 'failed' });
   }
-  return states;
+  return results;
 }
 
 export type MergeRunRow = {
@@ -213,8 +290,9 @@ export class InteractiveMergeStep {
       return;
     }
     const startedAt = this.host.now();
-    const method = this.broker.autoMergeMethod(binding);
-    if (method === null) return this.refused(row, binding, action, 'ACTION_DENIED:AUTO_MERGE_NOT_ENABLED', startedAt);
+    const autoMerge = this.broker.autoMerge(binding);
+    if (autoMerge === null) return this.refused(row, binding, action, 'ACTION_DENIED:AUTO_MERGE_NOT_ENABLED', startedAt);
+    const { method, requireApprovingReview } = autoMerge;
     const facts = await this.read(row.owner_id, workspaceId, prNumber, baseBranch, commitSha);
     const pr = record(facts?.pr);
     if (action.state !== 'INTENT' && pr?.state === 'MERGED' && pr.headRefOid === commitSha) {
@@ -223,7 +301,7 @@ export class InteractiveMergeStep {
       this.host.complete(row.id, { coding_phase: 'DONE' satisfies CodingPhase, merge_commit_sha: null });
       return;
     }
-    const verdict = facts ? mergeReadiness(facts, { branch, baseBranch, commitSha }) : { kind: 'wait' as const, reason: 'MERGE_STATE_PENDING' as const };
+    const verdict = facts ? mergeReadiness(facts, { branch, baseBranch, commitSha, requireApprovingReview }) : { kind: 'wait' as const, reason: 'MERGE_STATE_PENDING' as const };
     if (verdict.kind === 'refuse') return this.refused(row, binding, action, verdict.code, startedAt);
     if (verdict.kind === 'wait') return this.wait(row, binding, action, facts ? verdict.reason : 'MERGE_STATE_UNKNOWN', startedAt);
     if (!this.broker.dispatched(action)) return;

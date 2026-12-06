@@ -189,8 +189,16 @@ export const PolicyMergeMethodSchema = z.enum(['merge', 'squash', 'rebase']);
  * The explicit Project opt-in to auto-merge. Without it the gate denies every `merge`, whatever the
  * rules and the preset say. It exists only on a Project policy, so turning it on is always a choice
  * made for one project, and saving it is a weakening the owner confirms.
+ *
+ * `requireApprovingReview` (default true) holds the merge until someone other than the identity that
+ * opened and merges the pull request approves its head commit. The required checks run code the agent
+ * wrote, so without a human review an agent can make its own checks pass; turning it off is a weakening
+ * the owner confirms too.
  */
-export const PolicyAutoMergeSchema = z.object({ method: PolicyMergeMethodSchema }).strict();
+export const PolicyAutoMergeSchema = z.object({
+  method: PolicyMergeMethodSchema,
+  requireApprovingReview: z.boolean().default(true)
+}).strict();
 
 const disjoint = (left: readonly string[], right: readonly string[]) => !left.some((value) => right.includes(value));
 

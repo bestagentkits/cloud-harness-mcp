@@ -79,7 +79,7 @@ const EXTRA: Record<AgentActionClass, Partial<AgentActionDescriptorInput>> = {
   package_install: { package: { ecosystem: 'npm', name: 'left-pad', registry: 'registry.npmjs.org' } }, merge: { branch: 'agent/x' }
 };
 /** A merge needs the project's opt-in; the other classes are decided without a project. */
-const OPT_IN: ProjectExecutionPolicy = { version: 1, autoMerge: { method: 'squash' } };
+const OPT_IN: ProjectExecutionPolicy = { version: 1, autoMerge: { method: 'squash', requireApprovingReview: true } };
 
 function gate(options: { global?: CapabilityPreset; project?: ProjectExecutionPolicy; context?: GateContext }, actionClass: AgentActionClass, extra: Partial<AgentActionDescriptorInput> = {}) {
   const document = GlobalExecutionPolicySchema.parse({ ...OPEN, ...(options.global ? { preset: options.global } : {}) });
@@ -113,9 +113,20 @@ describe('auto-merge opt-in', () => {
     expect(GlobalExecutionPolicySchema.safeParse({ ...OPEN, autoMerge: { method: 'merge' } }).success).toBe(false);
     expect(resolveEffectivePolicy(OPEN, null).autoMerge).toBeNull();
     const on = resolveEffectivePolicy(OPEN, OPT_IN);
-    expect(on.autoMerge).toEqual({ method: 'squash' });
+    expect(on.autoMerge).toEqual({ method: 'squash', requireApprovingReview: true });
     expect(policyWeakenings(resolveEffectivePolicy(OPEN, { version: 1 }), on)).toEqual(['autoMerge: full-autonomy runs may now merge their pull requests (squash)']);
     expect(policyWeakenings(on, resolveEffectivePolicy(OPEN, { version: 1 }))).toEqual([]);
+  });
+
+  it('requires an approving review by default, and counts turning that off as a weakening', () => {
+    expect(ProjectExecutionPolicySchema.parse({ version: 1, autoMerge: { method: 'merge' } }).autoMerge).toEqual({ method: 'merge', requireApprovingReview: true });
+    const unreviewed = resolveEffectivePolicy(OPEN, ProjectExecutionPolicySchema.parse({ version: 1, autoMerge: { method: 'squash', requireApprovingReview: false } }));
+    expect(unreviewed.autoMerge).toEqual({ method: 'squash', requireApprovingReview: false });
+    const off = 'autoMerge.requireApprovingReview: full-autonomy runs may now merge without an approving review';
+    expect(policyWeakenings(resolveEffectivePolicy(OPEN, OPT_IN), unreviewed)).toEqual([off]);
+    expect(policyWeakenings(resolveEffectivePolicy(OPEN, { version: 1 }), unreviewed)).toEqual(['autoMerge: full-autonomy runs may now merge their pull requests (squash)', off]);
+    expect(policyWeakenings(unreviewed, resolveEffectivePolicy(OPEN, OPT_IN))).toEqual([]);
+    expect(policyWeakenings(unreviewed, unreviewed)).toEqual([]);
   });
 });
 

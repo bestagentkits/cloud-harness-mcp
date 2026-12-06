@@ -73,14 +73,31 @@ describe.skipIf(process.platform === 'win32')('gh-helper branch protection read'
       classic({ enforcement_level: 'non_admins', contexts: ['build'], checks: [{ context: 'lint', app_id: null }] }),
       [[{ type: 'pull_request' }], [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'e2e' }, { context: 'build' }] } }]]);
     expect(result.status).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual({ branch: 'main', protected: true, ruleTypes: ['pull_request', 'required_status_checks'], requiredChecks: ['build', 'e2e', 'lint'] });
+    expect(JSON.parse(result.stdout)).toEqual({
+      branch: 'main', protected: true, ruleTypes: ['pull_request', 'required_status_checks'], requiredChecks: ['build', 'e2e', 'lint'],
+      checkSources: [{ context: 'build', appIds: [null] }, { context: 'e2e', appIds: [null] }, { context: 'lint', appIds: [null] }]
+    });
+  });
+
+  it('carries the GitHub App each required check must come from, from classic protection and rulesets', () => {
+    const { run } = workspace();
+    const result = run(['branch_protection_get', 'main'],
+      classic({ enforcement_level: 'everyone', contexts: [], checks: [{ context: 'build', app_id: 15368 }, { context: 'lint', app_id: -1 }, { context: 'docs', app_id: null }] }),
+      [[{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'build', integration_id: 15368 }, { context: 'e2e', integration_id: 99 }, { context: 'build', integration_id: 7 }] } }]]);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).checkSources).toEqual([
+      { context: 'build', appIds: [7, 15368] },
+      { context: 'docs', appIds: [null] },
+      { context: 'e2e', appIds: [99] },
+      { context: 'lint', appIds: [null] }
+    ]);
   });
 
   it('reports an unprotected branch with no required checks, and ignores classic checks that are switched off', () => {
     const { run } = workspace();
-    expect(JSON.parse(run(['branch_protection_get', 'main'], classic(null), [[]]).stdout)).toEqual({ branch: 'main', protected: false, ruleTypes: [], requiredChecks: [] });
+    expect(JSON.parse(run(['branch_protection_get', 'main'], classic(null), [[]]).stdout)).toEqual({ branch: 'main', protected: false, ruleTypes: [], requiredChecks: [], checkSources: [] });
     const off = run(['branch_protection_get', 'main'], classic({ enforcement_level: 'off', contexts: ['build'] }), [[]]);
-    expect(JSON.parse(off.stdout)).toMatchObject({ protected: true, requiredChecks: [] });
+    expect(JSON.parse(off.stdout)).toMatchObject({ protected: true, requiredChecks: [], checkSources: [] });
   });
 
   it('fails instead of answering when either read fails, so an unreadable branch never looks unprotected', () => {

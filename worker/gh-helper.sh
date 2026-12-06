@@ -510,17 +510,20 @@ case "$action" in
     # exits non-zero, so the runner never mistakes an unreadable branch for an unprotected one.
     branch="${1:-}"
     require_revision "$branch"
+    # Each required check carries the GitHub App that must report it (classic app_id, ruleset
+    # integration_id); null, absent or -1 means any source may report it.
     if ! branch_json=$(gh api "repos/{owner}/{repo}/branches/${branch}" --jq '{
         protected: (.protected == true),
-        contexts: (if (.protection.required_status_checks.enforcement_level // "") == "off" then [] else
-          ((.protection.required_status_checks.contexts // []) + [(.protection.required_status_checks.checks // [])[] | .context]) end)
+        checks: (if (.protection.required_status_checks.enforcement_level // "") == "off" then [] else
+          ([(.protection.required_status_checks.contexts // [])[] | { context: ., appId: null }]
+            + [(.protection.required_status_checks.checks // [])[] | { context, appId: .app_id }]) end)
       }'); then
       echo "Branch $branch could not be read" >&2
       exit 1
     fi
     if ! rules_json=$(gh api --paginate --slurp "repos/{owner}/{repo}/rules/branches/${branch}?per_page=100" | jq '(add // []) | {
         types: [.[] | .type] | unique,
-        contexts: [.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context]
+        checks: [.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]? | { context, appId: .integration_id }]
       }'); then
       echo "Rules of branch $branch could not be read" >&2
       exit 1
@@ -529,7 +532,11 @@ case "$action" in
       branch: $branch,
       protected: ($classic.protected or ($rules.types | length > 0)),
       ruleTypes: $rules.types,
-      requiredChecks: (($classic.contexts + $rules.contexts) | map(select(type == "string" and length > 0)) | unique)
+      requiredChecks: (($classic.checks + $rules.checks) | map(.context | select(type == "string" and length > 0)) | unique),
+      checkSources: (($classic.checks + $rules.checks)
+        | map(select((.context | type) == "string" and (.context | length) > 0)
+          | { context, appId: (if (.appId | type) == "number" and .appId > 0 then .appId else null end) })
+        | group_by(.context) | map({ context: .[0].context, appIds: (map(.appId) | unique) }))
     }'
     ;;
   commit_status_get)
@@ -548,7 +555,7 @@ case "$action" in
     require_number "$limit" "Check run limit"
     cmd=(gh api -X GET "repos/{owner}/{repo}/commits/${sha}/check-runs" -f "per_page=$limit" -f "filter=latest")
     if [ -n "$check_name" ]; then cmd+=(-f "check_name=$check_name"); fi
-    exec "${cmd[@]}" --jq '{ totalCount: .total_count, checkRuns: [.check_runs[] | { id, name, status, conclusion, headSha: .head_sha, startedAt: .started_at, completedAt: .completed_at, detailsUrl: .details_url, url: .html_url, app: .app.slug, externalId: .external_id }] }'
+    exec "${cmd[@]}" --jq '{ totalCount: .total_count, checkRuns: [.check_runs[] | { id, name, status, conclusion, headSha: .head_sha, startedAt: .started_at, completedAt: .completed_at, detailsUrl: .details_url, url: .html_url, app: .app.slug, appId: .app.id, externalId: .external_id }] }'
     ;;
   workflow_runs_list)
     limit="${1:-20}"

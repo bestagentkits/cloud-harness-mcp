@@ -17,7 +17,6 @@ import {
   type AgentProxyOperation,
   type CapabilityPreset,
   type PolicyAutoMerge,
-  type PolicyMergeMethod,
   type CodingActionOrigin,
   type CodingActionOutcome,
   type CodingActionState,
@@ -382,11 +381,12 @@ export class CodingActionBroker implements ActionBroker {
   }
 
   /**
-   * The merge method of the project an interactive run was admitted for, from its auto-merge opt-in;
-   * null without one. The gate still decides every merge, and denies it without the opt-in.
+   * The auto-merge opt-in of the project an interactive run was admitted for (merge method and whether
+   * an approving review is required); null without one. The gate still decides every merge, and denies
+   * it without the opt-in.
    */
-  autoMergeMethod(binding: CodingBinding): PolicyMergeMethod | null {
-    return this.presets?.autoMerge?.(binding.principalId, binding.projectId)?.method ?? null;
+  autoMerge(binding: CodingBinding): PolicyAutoMerge | null {
+    return this.presets?.autoMerge?.(binding.principalId, binding.projectId) ?? null;
   }
 
   /** The status of the interactive run an agent generation was admitted under, if any. */
