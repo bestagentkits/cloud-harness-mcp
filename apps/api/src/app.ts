@@ -57,9 +57,10 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
   // Owner automation management stays on the authenticated MCP endpoints; the public webhook
   // ingress below only ever forwards `webhook_ingest`.
   const automations = { enabled: config.automationsEnabled === true };
-  const handler = createMcpHandler(createCloudHarnessServerFactory(runnerClient, events, automations), { legacy: 'stateless', responseMode: 'auto' });
+  const surface = { dashboard: hasOperatorDashboard(config.authMode) };
+  const handler = createMcpHandler(createCloudHarnessServerFactory(runnerClient, events, automations, surface), { legacy: 'stateless', responseMode: 'auto' });
   const nodeHandler = toNodeHandler(handler);
-  const boundHandler = createMcpHandler(createWorkspaceBoundServerFactory(runnerClient, events, automations), { legacy: 'stateless', responseMode: 'auto' });
+  const boundHandler = createMcpHandler(createWorkspaceBoundServerFactory(runnerClient, events, automations, surface), { legacy: 'stateless', responseMode: 'auto' });
   const boundNodeHandler = toNodeHandler(boundHandler);
   const gateway = createMcpGateway(config, runnerClient, {
     ...(overrides.gatewayFetchImpl ? { fetchImpl: overrides.gatewayFetchImpl } : {})

@@ -1,6 +1,6 @@
 import { McpServer, type McpRequestContext } from '@modelcontextprotocol/server';
 import type { FetchLike } from '@modelcontextprotocol/client';
-import type { ApiConfig } from '@cloud-harness/contracts';
+import { hasOperatorDashboard, type ApiConfig } from '@cloud-harness/contracts';
 import type { RunnerClient } from '../runner-client.js';
 import { serverVersion } from '../version.js';
 import { GatewayConnectionManager, type GatewayConnectionOptions } from './connection-manager.js';
@@ -107,7 +107,7 @@ export function createMcpGateway(
     );
     // The five tools are always registered so `tools/list` is constant; a request
     // without a verified principal is refused at call time instead.
-    registerGatewayTools(server, service, context.authInfo);
+    registerGatewayTools(server, service, context.authInfo, { dashboard: hasOperatorDashboard(config.authMode) });
     return server;
   };
   return { factory, service };

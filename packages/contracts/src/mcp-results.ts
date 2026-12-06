@@ -52,6 +52,50 @@ export const ErrorCodeSchema = z.enum([
   'TRACE_EXPIRED'
 ]);
 export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
+
+/**
+ * Relative Dashboard paths a remediation may point to. The server picks one of these by error
+ * code; a remediation never carries a path built from caller input or error text, so it cannot
+ * name an owner, a token, or any other identifier.
+ */
+export const REMEDIATION_DASHBOARD_PATHS = [
+  '/dashboard/approvals',
+  '/dashboard/models',
+  '/dashboard/integrations/github',
+  '/dashboard/mcp-servers'
+] as const;
+export const RemediationDashboardPathSchema = z.enum(REMEDIATION_DASHBOARD_PATHS);
+
+export const RemediationKindSchema = z.enum([
+  // An owner decides on the Dashboard; retry the same call after the decision.
+  'owner_approval',
+  // The state moved under the caller: re-read it, then retry with the current value.
+  'refresh_and_retry',
+  // The request exceeds a limit or budget: narrow it, or raise the limit on the Dashboard.
+  'reduce_request',
+  // A person (re)connects an authorization on the Dashboard.
+  'authorize',
+  // An operation is still running: wait for it instead of starting another.
+  'wait_for_operation',
+  // A setting the call relies on is missing: an owner configures it on the Dashboard.
+  'configure'
+]);
+export type RemediationKind = z.infer<typeof RemediationKindSchema>;
+
+/** Scalar arguments only, so a suggested call never relays caller payloads such as file content. */
+const SuggestedCallArgumentSchema = z.union([z.string().max(256), z.number(), z.boolean()]);
+
+export const ToolRemediationSchema = z.object({
+  kind: RemediationKindSchema,
+  summary: z.string().min(1).max(500),
+  dashboardUrl: RemediationDashboardPathSchema.optional(),
+  waitOperationId: z.string().regex(/^op_[A-Za-z0-9_-]{20,80}$/u).optional(),
+  suggestedCall: z.object({
+    tool: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u),
+    arguments: z.record(z.string().max(64), SuggestedCallArgumentSchema).optional()
+  }).optional()
+});
+export type ToolRemediation = z.infer<typeof ToolRemediationSchema>;
 export const ToolResultSchema = z.object({
   ok: z.boolean(),
   message: z.string().max(2_000),
@@ -79,7 +123,8 @@ export const ToolResultSchema = z.object({
       expectedRemoteOid: z.string().optional(),
       currentHeadOid: z.string().optional(),
       expectedHeadOid: z.string().optional(),
-      resumeAction: z.string().optional()
+      resumeAction: z.string().optional(),
+      remediation: ToolRemediationSchema.optional()
     })
     .optional(),
   truncated: z.boolean().default(false),

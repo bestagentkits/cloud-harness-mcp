@@ -34,6 +34,8 @@ export interface OperationBackend {
    * the render tool's default workspace; it does not constrain other tool calls.
    */
   readonly boundWorkspaceId?: WorkspaceId | undefined;
+  /** The instance serves the operator Dashboard, so error remediation may link to its pages. */
+  readonly dashboard?: boolean | undefined;
   getInstructions?(): string;
   close?(): Promise<void>;
 }

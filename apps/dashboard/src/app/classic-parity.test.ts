@@ -47,7 +47,9 @@ const SERVER_DEEP_LINKS = [
   '/workspaces/:workspaceId/summary',
   '/mcp-servers',
   '/mcp-servers/:serverId',
-  '/integrations/github'
+  '/integrations/github',
+  // Error remediation links (REMEDIATION_DASHBOARD_PATHS in the contracts package).
+  '/models'
 ];
 
 const SAMPLE_PARAMS: Record<string, string> = {

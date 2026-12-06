@@ -1,4 +1,4 @@
-import type { ToolResult } from '@cloud-harness/contracts';
+import type { ToolRemediation, ToolResult } from '@cloud-harness/contracts';
 
 const BLOB_KEYS: Record<string, true> = { content: true, output: true };
 
@@ -106,6 +106,17 @@ function formatData(data: unknown): string[] {
   return [String(data)];
 }
 
+function formatRemediation(remediation: ToolRemediation): string {
+  const lines = [`Next step [${remediation.kind}]: ${remediation.summary}`];
+  if (remediation.dashboardUrl) lines.push(`Dashboard: ${remediation.dashboardUrl}`);
+  if (remediation.waitOperationId) lines.push(`Wait for operation: ${remediation.waitOperationId}`);
+  if (remediation.suggestedCall) {
+    const args = remediation.suggestedCall.arguments;
+    lines.push(`Suggested call: ${remediation.suggestedCall.tool}${args ? ` ${JSON.stringify(args)}` : ''}`);
+  }
+  return lines.join('\n');
+}
+
 export function formatToolResultText(result: ToolResult): string {
   const sections: string[] = [];
   if (result.message) {
@@ -130,6 +141,7 @@ export function formatToolResultText(result: ToolResult): string {
     }
     details.push(`retryable: ${result.error.retryable}`);
     sections.push(`Error [${result.error.code}]: ${result.error.message} (${details.join(', ')})`);
+    if (result.error.remediation) sections.push(formatRemediation(result.error.remediation));
   }
   if (result.truncated && result.cursor) {
     sections.push(`[truncated — next cursor: ${result.cursor}]`);

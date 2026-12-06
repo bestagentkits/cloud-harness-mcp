@@ -17,6 +17,7 @@ import { principalFromAuthInfo } from './auth.js';
 import { RunnerClient } from './runner-client.js';
 import type { OperationBackend, SkillsExtensionOperation } from './operation-backend.js';
 import { formatToolResultText } from './mcp-response-text.js';
+import { withRemediation, type RemediationContext } from './mcp-remediation.js';
 import { registerSkillsExtension, supportsSkillsExtension } from './skills-extension.js';
 import { registerEventsExtension, type EventsBackend } from './events/events-extension.js';
 import type { WebhookSender } from './events/webhook-sender.js';
@@ -32,12 +33,22 @@ export type EventsOptions = { sender: WebhookSender };
  * UNAVAILABLE.
  */
 export type AutomationsOptions = { enabled: boolean };
+/** Request-independent facts about the serving instance. */
+export type SurfaceOptions = {
+  /** The instance serves the operator Dashboard, so remediation may link to it. */
+  dashboard?: boolean;
+};
 
-export function resultToMcp(result: ToolResult): CallToolResult {
+/**
+ * Every tool result leaves through here, so a failed result gains its structured remediation in one
+ * place. The remediation is derived from the error code and server-side context only.
+ */
+export function resultToMcp(result: ToolResult, context: RemediationContext = {}): CallToolResult {
+  const enriched = withRemediation(result, context);
   return {
-    content: [{ type: 'text', text: formatToolResultText(result) }],
-    structuredContent: result,
-    isError: !result.ok
+    content: [{ type: 'text', text: formatToolResultText(enriched) }],
+    structuredContent: enriched,
+    isError: !enriched.ok
   };
 }
 
@@ -52,8 +63,10 @@ export class RunnerOperationBackend implements OperationBackend {
     private readonly principal?: RunnerPrincipalSelector,
     private readonly skillsWorkspaceId?: WorkspaceId,
     eventsOptions?: EventsOptions & { apiKeyId?: string | undefined },
-    automationsOptions?: AutomationsOptions & { scopes: readonly string[] }
+    automationsOptions?: AutomationsOptions & { scopes: readonly string[] },
+    surface: SurfaceOptions = {}
   ) {
+    this.dashboard = surface.dashboard === true;
     if (automationsOptions) {
       this.automations = {
         principal: this.principal,
@@ -79,6 +92,7 @@ export class RunnerOperationBackend implements OperationBackend {
   readonly events?: EventsBackend;
   readonly automations?: AutomationsBackend;
   readonly apps = true;
+  readonly dashboard: boolean;
 
   get boundWorkspaceId(): WorkspaceId | undefined {
     return this.skillsWorkspaceId;
@@ -132,18 +146,19 @@ export function createCloudHarnessServer(
     { instructions }
   );
 
+  const dashboard = backend.dashboard === true;
   for (const spec of TOOL_SPECS) {
-    registerSpecTool(server, spec, async (input, signal) => await backend.call(spec.name, input, signal));
+    registerSpecTool(server, spec, dashboard, async (input, signal) => await backend.call(spec.name, input, signal));
   }
   const automations = backend.automations;
   if (automations) {
     for (const spec of AUTOMATION_TOOL_SPECS) {
-      registerSpecTool(server, spec, async (input, signal) => await callAutomationTool(automations, spec, input, signal));
+      registerSpecTool(server, spec, dashboard, async (input, signal) => await callAutomationTool(automations, spec, input, signal));
     }
   }
   if (backend.apps) {
     for (const spec of APP_TOOL_SPECS) {
-      registerSpecTool(server, spec, async (input, signal) => await callAppTool(backend, spec, input, signal), { ui: { resourceUri: spec.resourceUri } });
+      registerSpecTool(server, spec, dashboard, async (input, signal) => await callAppTool(backend, spec, input, signal), { ui: { resourceUri: spec.resourceUri } });
     }
   }
   if (supportsSkillsExtension(backend)) registerSkillsExtension(server, backend, backend.apps ? appResources : undefined);
@@ -155,6 +170,7 @@ export function createCloudHarnessServer(
 function registerSpecTool(
   server: McpServer,
   spec: Omit<ToolSpec, 'name'> & { name: string },
+  dashboard: boolean,
   call: (input: Record<string, unknown>, signal: AbortSignal) => Promise<ToolResult>,
   meta?: Record<string, unknown>
 ): void {
@@ -173,7 +189,10 @@ function registerSpecTool(
       },
       ...(meta ? { _meta: meta } : {})
     },
-    async (input, context) => resultToMcp(await call(input as Record<string, unknown>, context.mcpReq.signal))
+    async (input, context) => {
+      const args = input as Record<string, unknown>;
+      return resultToMcp(await call(args, context.mcpReq.signal), { toolName: spec.name, input: args, dashboard });
+    }
   );
 }
 
@@ -189,9 +208,11 @@ function automationsFor(authInfo: AuthInfo | undefined, automations: Automations
   return automations ? { ...automations, scopes: authInfo?.scopes ?? [] } : undefined;
 }
 
-export function createCloudHarnessServerFactory(client: RunnerClient, events?: EventsOptions, automations?: AutomationsOptions): (context: McpRequestContext) => McpServer {
+export function createCloudHarnessServerFactory(
+  client: RunnerClient, events?: EventsOptions, automations?: AutomationsOptions, surface: SurfaceOptions = {}
+): (context: McpRequestContext) => McpServer {
   return (context) => createCloudHarnessServer(new RunnerOperationBackend(
-    client, principalFromAuthInfo(context.authInfo), undefined, eventsFor(context.authInfo, events), automationsFor(context.authInfo, automations)
+    client, principalFromAuthInfo(context.authInfo), undefined, eventsFor(context.authInfo, events), automationsFor(context.authInfo, automations), surface
   ));
 }
 
@@ -211,12 +232,14 @@ export function bindWorkspace(authInfo: AuthInfo, workspaceId: WorkspaceId): Aut
  * named by the endpoint path. A request without a valid binding fails closed instead of falling
  * back to the unbound skill set.
  */
-export function createWorkspaceBoundServerFactory(client: RunnerClient, events?: EventsOptions, automations?: AutomationsOptions): (context: McpRequestContext) => McpServer {
+export function createWorkspaceBoundServerFactory(
+  client: RunnerClient, events?: EventsOptions, automations?: AutomationsOptions, surface: SurfaceOptions = {}
+): (context: McpRequestContext) => McpServer {
   return (context) => {
     const workspaceId = WorkspaceIdSchema.safeParse(context.authInfo?.extra?.[WORKSPACE_BINDING_KEY]);
     if (!workspaceId.success) throw new Error('Workspace binding unavailable');
     return createCloudHarnessServer(new RunnerOperationBackend(
-      client, principalFromAuthInfo(context.authInfo), workspaceId.data, eventsFor(context.authInfo, events), automationsFor(context.authInfo, automations)
+      client, principalFromAuthInfo(context.authInfo), workspaceId.data, eventsFor(context.authInfo, events), automationsFor(context.authInfo, automations), surface
     ));
   };
 }
