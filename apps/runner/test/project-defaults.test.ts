@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectDefaultsSchema, type MetadataRunnerRequest, type ProjectDefaultsInput, type ProjectKnowledgeSuggestion, type RunnerConfig } from '@cloud-harness/contracts';
 import type { ArtifactStore } from '../src/artifact-store.js';
+import type { AgentManager } from '../src/agent-manager.js';
 import type { AgentRecord } from '../src/agent-store.js';
 import { DashboardControlService } from '../src/dashboard-control-service.js';
 import { MetadataStore } from '../src/metadata-store.js';
@@ -41,7 +42,7 @@ afterEach(() => {
 const owner = { kind: 'owner', ownerId: 'test-owner' } as const;
 const intruder = { kind: 'external', issuer: 'https://access.example.com', subject: 'someone-else' } as const;
 
-function fixture() {
+function fixture(agentManager?: AgentManager) {
   const directory = mkdtempSync(join(tmpdir(), 'cloud-harness-project-defaults-'));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const jobsRoot = join(directory, 'jobs');
@@ -72,7 +73,7 @@ function fixture() {
   const otherProject = metadata.createProject(ownerId, 'Other', 0)!;
   const otherEnvironment = metadata.createEnvironment(ownerId, otherProject.id, 'Other env', 0)!;
   metadata.secrets.create(ownerId, environment.id, 'API_TOKEN', 'tok_live_project_secret_42', 0, 'Project API token');
-  const service = new WorkspaceService(config, store, metadata);
+  const service = new WorkspaceService(config, store, metadata, undefined, undefined, undefined, agentManager ? { manager: agentManager } : undefined);
   const controls = new DashboardControlService(config, store, metadata, {} as ArtifactStore, service, undefined, undefined, undefined, undefined, keyring);
   const call = async (operation: MetadataRunnerRequest['operation'], input: Record<string, unknown>, principal: MetadataRunnerRequest['principal'] = owner) =>
     controls.execute({ version: 2, principal, operation, input } as MetadataRunnerRequest);
@@ -240,5 +241,48 @@ describe('Project knowledge injection and suggestions', () => {
     const dismissed = await call('project_knowledge_suggestion_review', { suggestionId: timedOut.suggestionId, decision: 'dismiss' });
     expect(dismissed.data).toMatchObject({ status: 'dismissed', knowledgeItemId: null });
     expect(store.knowledge.listItems({ principalId: ownerId, scope: 'project', projectId: project.id, limit: 10 }).items).toHaveLength(1);
+  });
+});
+
+describe('agent_spawn({ projectId })', () => {
+  function withManager() {
+    const dispatch = vi.fn(async (_ownerId: string, workspace: { id: string; networkProfile: string }, _operation: string, input: Record<string, unknown>) => ({
+      ok: true, message: 'agent started', data: { agentId: `agent_${'d'.repeat(24)}`, workspaceId: workspace.id, networkProfile: workspace.networkProfile, input }
+    }));
+    const manager = { dispatch, hasActiveAgents: () => false } as unknown as AgentManager;
+    return { ...fixture(manager), dispatch };
+  }
+  const projectDefaults = (environmentId: string): ProjectDefaultsInput => ({ ...defaults(environmentId), networkProfile: 'dependency-access', preset: 'ship-pr', profileId: 'fast', ship: { verifyCommand: 'npm test', baseBranch: 'dev' } });
+
+  it('opens a network-disabled project workspace and fills the preset, profile and ship recipe in one call', async () => {
+    const { service, call, project, environment, dispatch, store } = withManager();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    const spawned = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix the failing test.', proxyOperations: ['files_read'], idempotencyKey: 'project-spawn-1' });
+    expect(spawned.ok).toBe(true);
+    const data = spawned.data as { workspaceId: string; networkProfile: string; input: Record<string, unknown>; project: { applied: string[]; narrowed: string[] } };
+    expect(data.networkProfile).toBe('network-none');
+    expect(data.input).toMatchObject({ preset: 'ship-pr', profileId: 'fast', ship: { verifyCommand: 'npm test', baseBranch: 'dev' }, workspaceId: data.workspaceId });
+    expect(data.project.applied).toEqual(expect.arrayContaining(['repositories', 'environment', 'preset', 'profileId', 'ship']));
+    expect(data.project.narrowed).toContain('networkProfile');
+    expect(store.byId(data.workspaceId)!.environmentId).toBe(environment.id);
+
+    // A retried spawn reuses the same project workspace.
+    const retried = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix the failing test.', proxyOperations: ['files_read'], idempotencyKey: 'project-spawn-1' });
+    expect((retried.data as { workspaceId: string }).workspaceId).toBe(data.workspaceId);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses another principal\'s project, a wider preset, and a workspace of another project', async () => {
+    const { service, call, project, environment, dispatch } = withManager();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    await expect(service.execute(intruder, 'agent_spawn', { projectId: project.id, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'intruder-spawn' }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'wide-spawn', preset: 'full-autonomy' }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const plain = await service.execute(owner, 'workspace_open', { repositoryUrl: 'https://github.com/acme/api', networkProfile: 'network-none', idempotencyKey: 'plain-spawn-open' });
+    await expect(service.execute(owner, 'agent_spawn', {
+      projectId: project.id, workspaceId: (plain.data as { workspaceId: string }).workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'foreign-spawn'
+    })).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });

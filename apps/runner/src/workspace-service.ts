@@ -1113,8 +1113,9 @@ export class WorkspaceService {
 
   /**
    * `agent_spawn({projectId, ...})`: without a workspaceId it opens a workspace from the Project
-   * defaults under a key derived from the spawn key (so a retried spawn reuses it); with one,
-   * the workspace must belong to that project. The project preset, model profile and ship recipe
+   * defaults, narrowed to `network-none` because agents require a network-disabled workspace, under
+   * a key derived from the spawn key (so a retried spawn reuses it); with one, the workspace must
+   * belong to that project. The project preset, model profile and ship recipe
    * fill the fields the call omits, a caller field may only narrow them, and the preset is still
    * admitted against the owner policy by the coding broker.
    */
@@ -1131,7 +1132,7 @@ export class WorkspaceService {
       }
     } else {
       const openKey = `prj.${createHash('sha256').update(`${projectId}\0${String(validated.idempotencyKey)}`).digest('hex').slice(0, 48)}`;
-      const result = await this.open(ownerId, { projectId, idempotencyKey: openKey });
+      const result = await this.open(ownerId, { projectId, networkProfile: 'network-none', idempotencyKey: openKey });
       const workspace = this.store.byIdempotency(ownerId, openKey);
       if (!result.ok || !workspace || workspace.status !== 'ACTIVE') {
         throw new HarnessError('UNAVAILABLE', 'the project workspace could not be opened', 503, true);
