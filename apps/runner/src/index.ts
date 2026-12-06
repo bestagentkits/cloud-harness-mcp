@@ -178,9 +178,11 @@ const codingBroker = new CodingActionBroker({
   // Interactive spawns that name a capability preset are admitted against the owner's bound preset.
   presets: agentPolicies,
   workspaces: service.codingWorkspaceFacts(),
+  recipes: service.codingRecipes(agentPolicies.recipes),
   traces: service.actionTraces
 });
 service.useCodingBroker(codingBroker);
+service.useTaskRecipes(agentPolicies.recipes);
 /** A runner response as the automation engine sees it; a harness error becomes a failed result. */
 async function automationResult(run: () => Promise<RunnerResponse>): Promise<AutomationOperationResult> {
   try {
@@ -212,7 +214,7 @@ const automations = new AutomationService({
   codingInstall: {
     enabled: () => config.agentCodingPackageInstallEnabled,
     registry: DEFAULT_NPM_REGISTRY,
-    run: async (ownerId, workspaceId, signal) => await service.installCodingDependencies(ownerId, workspaceId, signal)
+    run: async (ownerId, workspaceId, lockfileSha256, signal) => await service.installCodingDependencies(ownerId, workspaceId, lockfileSha256, signal)
   },
   codingGit: async (ownerId, workspaceId, args, signal) => await service.runCodingGit(ownerId, workspaceId, args, signal),
   codingPublish: async (ownerId, input, verifier) =>

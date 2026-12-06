@@ -10,17 +10,63 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
 <!-- cloudharness-tool:exec_run -->
 ### `exec_run`
 
-- Required: `workspaceId`, `command` (1–32,768 characters).
+- Required: `workspaceId` and exactly one of `command` (1–32,768 characters,
+  run by `bash -lc`) or `argv` (1–64 elements of 1–512 characters, run as one
+  process with no shell; each element is one literal argument).
+- Use `argv` when an argument holds spaces or quotes, or when a coding policy
+  matches the command: it is matched element by element. `argv[0]` cannot be
+  `NAME=value`, and `argv` cannot be `privileged`. In local mode on Windows,
+  `argv` cannot start a `.cmd`/`.bat` shim such as `npm`; use `command`.
+- Optional `env`: up to 16 variables from `NODE_ENV`, `CI`, `FORCE_COLOR`,
+  `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*` (values up to 1,024 characters).
+  `PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` and credential-like keys are always
+  refused. `GOFLAGS` takes only unquoted build-tuning flags (`-mod`, `-tags`,
+  `-trimpath`, `-count`, `-p`, `-race`, `-v`, `-run`, `-timeout` and similar);
+  `-ldflags`, `-gcflags`, `-toolexec` and other flags are refused. A coding policy may narrow the list further; for a
+  coding agent it also governs leading `NAME=value` assignments in `command`.
 - Optional: `cwd` defaults to `.`, `timeoutMs` defaults to 60,000 and permits
   100–300,000, `maxOutputBytes` defaults to 262,144 and permits
   1,024–1,048,576. The service may enforce a lower output ceiling.
-- The command runs through a shell and can change files, Git state, processes,
-  or external systems when egress exists.
+- The command can change files, Git state, processes, or external systems
+  when egress exists.
 - A timeout or disconnect terminates the owned process group, but changes made
   before termination can remain. Inspect state before retrying.
 
 <!-- cloudharness-example:exec_run
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","command":"npm test -- --runInBand","cwd":".","timeoutMs":300000,"maxOutputBytes":262144}
+-->
+
+<!-- cloudharness-example:exec_run
+{"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","argv":["npx","vitest","run","-t","handles spaces"],"env":{"CI":"1"},"timeoutMs":300000}
+-->
+
+<!-- cloudharness-tool:task_recipe -->
+### `task_recipe`
+
+- Lists or runs the repository's `test`, `lint`, `typecheck` and `build`
+  recipes, detected from `package.json` scripts (`npm run <name>`) and
+  `Makefile` targets (`make <name>`). Required: `workspaceId` and `action`
+  (`list`, or `run` with `name`); `repositoryId` in a multi-repository
+  workspace. GitHub repositories only.
+- A recipe runs at the checkout root only while the owner's approval on the
+  Dashboard (Agent policies, Task recipes) matches its argv and the digest of
+  the scripts, `.npmrc` or `Makefile`. Otherwise `run` returns
+  `OWNER_APPROVAL_REQUIRED` and runs nothing; a changed script needs a new
+  approval. This tool cannot approve. A Makefile with `include`, or a
+  `GNUmakefile`/`makefile` beside it, offers no recipe, nor does a
+  `package.json` beside an unreadable or linked `.npmrc`, or one that sets
+  `script-shell`, `node-options`, `prefix`, a workspace or similar keys, even
+  quoted, or that has a key with `${VAR}`, unusual characters or a
+  `[section]` header.
+- Recipes come from the committed manifests: while `package.json`, `.npmrc`
+  or `Makefile` has uncommitted changes, `list` and `run` return `CONFLICT`.
+  Commit or discard the change first.
+- Coding agents pass `recipe` (instead of `command` or `argv`) to `exec_run`;
+  an approved recipe replaces only the policy's command list, so a rule that
+  requires approval or the advisor for `test` still applies.
+
+<!-- cloudharness-example:task_recipe
+{"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","action":"run","name":"test","timeoutMs":300000}
 -->
 
 <!-- cloudharness-tool:bash -->
@@ -200,95 +246,10 @@ Wait for an operation to reach a terminal state with a server timeout.
 {"operationId":"op_aaaaaaaaaaaaaaaaaaaa","timeoutMs":30000}
 -->
 
-## Subagents (Pi coding-agent)
+## Subagents
 
-<!-- cloudharness-tool:agent_spawn -->
-### `agent_spawn`
+`agent_spawn` and the other `agent_*` tools are in [Subagents](subagents.md).
 
-Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container.
-
-- Required: `prompt`, `idempotencyKey`, `proxyOperations`, and `profileId` unless `continueFrom` is set or the owner set a default model profile.
-- Optional: `workspaceId`, `parentAgentId`, `ttlSeconds`, `maxOutputBytes`, `maxInputTokens`, `maxOutputTokens`, `maxCostMicros`, `repositoryContext`, `continueFrom`, `runtime`. `maxInputTokens` is cumulative: every model turn re-sends the whole conversation, so a few whole-file reads can use it up long before the cost cap. Prefer `grep_search` and ranged `files_read` (`offset`/`limit`). A `LIMIT_EXCEEDED` agent's error names the exhausted bound: `model_input_budget_exhausted` (raise `maxInputTokens`), `model_output_budget_exhausted` (raise `maxOutputTokens`) or `model_cost_budget_exhausted` (raise `maxCostMicros`), with the requested and remaining counts. `model_bound_exceeded` means one request exceeded the profile's per-request bound. Provider throttling and outages are retried inside the run within its deadline and budget; a run that still fails ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` or `PROVIDER_TRANSIENT`. Raising the budget does not help there: wait, or choose another model profile, then `continueFrom`. Long runs compact their conversation automatically (a `context compaction` notice in the log) once it nears the model window; each summary is charged to the same budget, so a long task still needs enough `maxInputTokens`.
-- `continueFrom` starts a new agent (own ID, container, budget) that replays an ended agent's conversation before your `prompt`, when its `agent_status` reports `session.continuable`; it never resumes the old run in place. `LIMIT_EXCEEDED` on a continuation means the copied log would not fit the start record or the operator's session byte budget (durable session stores count toward it too); start a fresh agent instead. `runtime: "pi-durable"` runs the agent on the opt-in durable engine (`NOT_SUPPORTED` when the owner has not enabled it; omit `runtime` otherwise). A continuation keeps its predecessor's engine: omit `runtime` (another one is `INVALID_INPUT`). When a durable agent's `agent_status` reports `run.resumable: true` (for example after a runner crash), a `continueFrom` resumes its unfinished work before your `prompt` without redoing edits that may already have landed; a cancelled agent's leftover work is cancelled, not resumed. A durable agent whose session store is still over its cap when the run ends (it normally ends `LIMIT_EXCEEDED`) reports `session.continuable: false` and `run.resumable: false`; start a fresh agent. Nothing resumes without `continueFrom`.
-- A continuation runs on the earlier agent's profile: omit `profileId` (another one is `INVALID_INPUT`). Each agent is continued once (`CONFLICT` names the successor); `NOT_SUPPORTED` means persistence is off, so restate the context in `prompt`. A continuation never repeats earlier workspace edits: a repeated tool call gets the recorded result, and a call the earlier run left unanswered is closed with its settled outcome (applied, rejected, `EFFECT_NOT_APPLIED`, or `EFFECT_UNKNOWN`) instead of a bare interruption. The exception is a cancelled durable agent: its unfinished calls are aborted without an outcome, so check the workspace before continuing it. If the agent reports `EFFECT_UNKNOWN`, inspect the named paths before asking it to redo the work.
-- The agent's first message automatically carries the workspace's applicable
-  repository guidance (for example `AGENTS.md`, `REVIEW.md`, `DESIGN.md`) in a
-  delimited untrusted block before your verbatim task, so do not paste those
-  files into `prompt`. Choose `repositoryContext` to match the guidance family
-  the agent should follow (`codex` when omitted, or `claude`, `cursor`,
-  `aider`, `all`); pass `none` to send the task alone.
-- A `repository_context` event in `agent_logs` lists the injected and skipped
-  paths and digests, never content. If guidance cannot be scanned the agent
-  ends `FAILED` with an "agent bootstrap failed" reason: retry, or spawn again
-  with `repositoryContext: "none"` and a new idempotency key.
-- If the owner set an aggregate model spend policy (daily or monthly, for the
-  principal or one model profile), the spawn reserves its whole
-  `maxCostMicros` against it until the agent ends. A spawn that would exceed a
-  policy fails with `LIMIT_EXCEEDED` (429, not retryable) and creates no
-  agent; the message names the policy and the headroom left. Lower
-  `maxCostMicros`, or wait for running agents to finish, before retrying; a
-  refused spawn records nothing, so its idempotency key can be reused.
-  Aggregate spend is an estimate, not provider billing, and per-run caps are
-  unchanged. No MCP tool reads or changes policies: ask the owner to adjust
-  one in the dashboard rather than looking for a tool.
-
-<!-- cloudharness-example:agent_spawn
-{"prompt":"Implement feature","idempotencyKey":"spawn-subagent-1234","profileId":"default","proxyOperations":["files_read","files_write","files_apply_patch"]}
--->
-
-<!-- cloudharness-tool:agent_status -->
-### `agent_status`
-
-Read the execution state, budgets, lease and cumulative `lineageSpend` accounting, and terminal summary (including structured `terminalReasonCode`) of one coding agent.
-
-- Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`.
-<!-- cloudharness-example:agent_status
-{"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}
--->
-
-<!-- cloudharness-tool:agent_logs -->
-### `agent_logs`
-
-Read bounded streaming diagnostic and tool events from one coding agent.
-
-- Required: `agentId`. Optional: `workspaceId`, `cursor`, `limitBytes`.
-
-<!-- cloudharness-example:agent_logs
-{"agentId":"agent_aaaaaaaaaaaaaaaaaaaa","cursor":"0","limitBytes":65536}
--->
-
-<!-- cloudharness-tool:agent_message -->
-### `agent_message`
-
-Send an idempotent steering or follow-up message to a running coding agent.
-
-- Required: `agentId`, `idempotencyKey`, `mode` (`steer` or `followUp`), `message`. Optional: `workspaceId`.
-
-<!-- cloudharness-example:agent_message
-{"agentId":"agent_aaaaaaaaaaaaaaaaaaaa","idempotencyKey":"msg-steer-1234","mode":"steer","message":"Please also add unit tests"}
--->
-
-<!-- cloudharness-tool:agent_cancel -->
-### `agent_cancel`
-
-Cancel an in-flight coding agent and cascade cancellation to all its child agents.
-
-- Required: `agentId`. Optional: `workspaceId`, `reason`.
-
-<!-- cloudharness-example:agent_cancel
-{"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}
--->
-
-<!-- cloudharness-tool:agent_list -->
-### `agent_list`
-
-List coding agents in a workspace with bounded pagination (each entry uses the live `agent_status` projection including `lineageSpend` and `terminalReasonCode`).
-
-- Optional: `workspaceId`, `parentAgentId`, `status`, `cursor`, `limit`.
-
-<!-- cloudharness-example:agent_list
-{"limit":50}
--->
 ## Recovery and cleanup
 
 1. For a lost create response, reuse its original idempotency key.

@@ -10,6 +10,7 @@ import {
   resolveEffectivePricing,
   TOOL_SCHEMA_BY_NAME,
   type AgentBudget,
+  type AgentDependencyBootstrap,
   type AgentEventType,
   type AgentLeaseAccounting,
   type AgentLineageSpend,
@@ -229,6 +230,43 @@ export type AgentApprovalParkPort = {
   expireApproval(approvalId: string, code: 'APPROVAL_STALE' | 'AGENT_CANCELLED'): void;
 };
 
+/** What the first bootstrap phase did, recorded as the agent's `dependency_bootstrap` log event. */
+export type AgentDependencyBootstrapReport =
+  | { outcome: 'installed'; packages: number }
+  | { outcome: 'skipped'; reason: string };
+
+/**
+ * The two-phase dependency bootstrap of a `dependency-access` workspace (docs/adr/0012). `prepare` runs
+ * before any gateway lease or agent container exists: phase one installs the admitted npm lockfile in a
+ * credential-free helper on the attested egress path, phase two readies the network-disabled tool sandbox
+ * every agent tool call of that workspace then runs in. A rejection fails the agent; nothing falls back.
+ */
+export type AgentDependencyBootstrapControl = {
+  prepare(request: {
+    ownerId: string;
+    workspaceId: string;
+    workspaceGeneration: number;
+    mode: AgentDependencyBootstrap;
+    /**
+     * True while another agent of the workspace is running. Phase one is then skipped and that agent's
+     * install reused, since reinstalling would replace `node_modules` under its tool calls.
+     */
+    reuseInstall: boolean;
+    signal: AbortSignal;
+  }): Promise<AgentDependencyBootstrapReport>;
+  /**
+   * Called once the workspace's last active agent has ended, to remove its tool sandbox. Best-effort: a
+   * failure never fails the agent, and the next agent tool call recreates a sandbox that is still needed.
+   */
+  release(request: {
+    ownerId: string;
+    workspaceId: string;
+    workspaceGeneration: number;
+    /** Re-checked right before the removal: false once another agent of the workspace is active again. */
+    stillIdle: () => boolean;
+  }): Promise<void>;
+};
+
 export type AgentManagerDependencies = {
   repository?: AgentStateRepository | undefined;
   gateway?: AgentGatewayControl | undefined;
@@ -273,6 +311,11 @@ export type AgentManagerDependencies = {
   modelCapabilities?: ((provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined) | undefined;
   /** Parks a preset agent on an owner approval of a held tool call and resumes it after an approve. */
   approvalPark?: AgentApprovalParkPort | undefined;
+  /**
+   * Admits agents on `dependency-access` workspaces through the two-phase bootstrap. Absent means such a
+   * workspace cannot host agents and a spawn there is refused with CONFLICT.
+   */
+  dependencyBootstrap?: AgentDependencyBootstrapControl | undefined;
 };
 
 /**
@@ -392,6 +435,8 @@ export class AgentManager {
   private spendSweep?: Promise<void> | undefined;
   private readonly runtimes = new Map<string, RuntimeContext>();
   private readonly launches = new Map<string, Promise<void>>();
+  /** Aborts a launch's dependency bootstrap when the agent is cancelled before it starts. */
+  private readonly launchAborts = new Map<string, AbortController>();
   private readonly cleanupTargets = new Map<string, TerminalAgentStatus>();
   private readonly now: () => number;
   private accepting = true;
@@ -409,7 +454,9 @@ export class AgentManager {
     private readonly dependencies: AgentManagerDependencies
   ) {
     this.modelProfiles = dependencies.modelProfiles;
-    this.repository = dependencies.repository ?? new AgentStateRepository(store.database, config.limits, store.instanceId());
+    this.repository = dependencies.repository ?? new AgentStateRepository(store.database, config.limits, store.instanceId(), {
+      agentNetworkProfiles: dependencies.dependencyBootstrap ? ['network-none', 'dependency-access'] : ['network-none']
+    });
     this.gateway = dependencies.gateway ?? new DockerAgentGatewayControl();
     this.launcher = dependencies.launcher ?? new DockerAgentLauncher(this.gateway, store.instanceId());
     this.now = dependencies.now ?? Date.now;
@@ -473,13 +520,12 @@ export class AgentManager {
     }
     for (const workspace of this.store.active()) {
       if (workspace.status !== 'ACTIVE') continue;
-      // Agent admission is defined only for network-disabled workspaces, matching the eligibility
-      // guard in reserveSpawn and dispatch. An ACTIVE dependency-access workspace is a normal,
-      // lease-bounded workspace that simply cannot host agents (its profile is fixed at creation,
-      // and the workspace service has already reconciled its executor), so it is skipped rather
-      // than closed. Admitting it would throw CONFLICT, abort runner startup, and take the whole
-      // compose stack down.
-      if (workspace.networkProfile !== 'network-none') continue;
+      // Agent admission matches the eligibility guard in reserveSpawn and dispatch: network-disabled
+      // workspaces always, dependency-access workspaces only through the two-phase bootstrap. Without
+      // it an ACTIVE dependency-access workspace is a normal, lease-bounded workspace that simply cannot
+      // host agents, so it is skipped rather than closed. Admitting it would throw CONFLICT, abort runner
+      // startup, and take the whole compose stack down.
+      if (!this.hostsAgents(workspace)) continue;
       const records = this.repository.prepareWorkspaceStartupRepair(workspace.ownerId, workspace.id, workspace.generation, this.now());
       records.sort((left, right) => agentDepth(right, records) - agentDepth(left, records));
       for (const record of records) await this.reconcileInterrupted(record);
@@ -642,8 +688,13 @@ export class AgentManager {
     if (workspace.ownerId !== ownerId || workspace.status !== 'ACTIVE' || workspace.expiresAt <= this.now()) {
       throw new HarnessError('NOT_FOUND', 'workspace was not found', 404, false);
     }
-    if (workspace.networkProfile !== 'network-none') {
+    if (!this.hostsAgents(workspace)) {
       throw new HarnessError('CONFLICT', 'agents require a network-disabled workspace; open a separate workspace with networkProfile "network-none"', 409, false);
+    }
+    const dependencyBootstrap = (input.dependencyBootstrap as AgentDependencyBootstrap | undefined) ?? 'auto';
+    // A network-disabled workspace has no egress, so an install it cannot perform is refused, never skipped.
+    if (workspace.networkProfile === 'network-none' && dependencyBootstrap === 'lockfile') {
+      throw new HarnessError('INVALID_INPUT', 'dependencyBootstrap "lockfile" needs a dependency-access workspace; a network-none workspace has no egress to install from', 400, false);
     }
     const continueFrom = input.continueFrom as string | undefined;
     if (continueFrom !== undefined && !this.config.sessionPersistenceEnabled && !this.config.durableRuntimeEnabled) {
@@ -798,8 +849,14 @@ export class AgentManager {
     }));
     const repositoryContext = (input.repositoryContext as AgentRepositoryContext | undefined) ?? 'codex';
     const guidanceRepositoryId = typeof input.repositoryId === 'string' ? input.repositoryId : undefined;
-    const launch = this.launch(reservation.record, prompt, profile, repositoryContext, dashboardManaged, guidanceRepositoryId)
-      .finally(() => this.launches.delete(reservation.record.id));
+    const bootstrapAbort = new AbortController();
+    this.launchAborts.set(reservation.record.id, bootstrapAbort);
+    const launch = this.launch(reservation.record, prompt, profile, repositoryContext, dashboardManaged, guidanceRepositoryId,
+      workspace.networkProfile === 'dependency-access' ? { mode: dependencyBootstrap, signal: bootstrapAbort.signal } : undefined)
+      .finally(() => {
+        this.launches.delete(reservation.record.id);
+        this.launchAborts.delete(reservation.record.id);
+      });
     this.launches.set(reservation.record.id, launch);
     void launch.catch(() => undefined);
     return success('Agent spawn accepted', spawnData(reservation.record, false));
@@ -872,7 +929,8 @@ export class AgentManager {
     profile: PricedAgentModelProfile,
     repositoryContext: AgentRepositoryContext,
     reconcileGateway: boolean,
-    guidanceRepositoryId?: string
+    guidanceRepositoryId?: string,
+    bootstrap?: { mode: AgentDependencyBootstrap; signal: AbortSignal }
   ): Promise<void> {
     const spec = this.launchSpec(record);
     let leaseMayExist = false;
@@ -899,6 +957,12 @@ export class AgentManager {
       // first turn without the repository's applicable guidance, and a failed scan costs nothing.
       const initialPrompt = await this.bootstrapPrompt(record, prompt, repositoryContext, sessionLog, guidanceRepositoryId);
       if (!this.stillSpawning(record)) return;
+      // Dependencies are installed and the network-disabled tool sandbox is ready before any lease or
+      // container exists, so a failed install or an unattested egress path costs nothing.
+      if (bootstrap) {
+        await this.prepareDependencies(record, bootstrap);
+        if (!this.stillSpawning(record)) return;
+      }
       // The engine session is opened before any lease exists: for the durable engine this claims
       // the lineage's session store, so a run that cannot own it costs nothing.
       runSession = await this.adapters[record.runtime].open({
@@ -1059,6 +1123,63 @@ export class AgentManager {
 
   private stillSpawning(record: AgentRecord): boolean {
     return this.repository.findAgent(record.ownerId, record.workspaceId, record.id)?.status === 'SPAWNING';
+  }
+
+  /**
+   * Whether agents may run on this workspace: a network-disabled one always, a dependency-access one only
+   * when the two-phase bootstrap is wired, because its agents' tools then run in a network-disabled sandbox.
+   */
+  private hostsAgents(workspace: Pick<WorkspaceRecord, 'networkProfile'>): boolean {
+    return workspace.networkProfile === 'network-none'
+      || (workspace.networkProfile === 'dependency-access' && this.dependencies.dependencyBootstrap !== undefined);
+  }
+
+  /** Runs both bootstrap phases and records what the first did as a bounded `dependency_bootstrap` log event. */
+  private async prepareDependencies(record: AgentRecord, bootstrap: { mode: AgentDependencyBootstrap; signal: AbortSignal }): Promise<void> {
+    const control = this.dependencies.dependencyBootstrap;
+    if (!control) throw new HarnessError('CONFLICT', 'agents require a network-disabled workspace; open a separate workspace with networkProfile "network-none"', 409, false);
+    let report: AgentDependencyBootstrapReport;
+    try {
+      report = await control.prepare({
+        ownerId: record.ownerId,
+        workspaceId: record.workspaceId,
+        workspaceGeneration: record.workspaceGeneration,
+        mode: bootstrap.mode,
+        reuseInstall: this.repository.listActiveAgents(record.ownerId, record.workspaceId, record.workspaceGeneration)
+          .some((agent) => agent.id !== record.id && (agent.status === 'RUNNING' || agent.status === 'CANCELLING')),
+        signal: bootstrap.signal
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'dependency bootstrap failed';
+      const code = error instanceof HarnessError ? error.code : 'UNAVAILABLE';
+      throw new HarnessError(code, `dependency bootstrap failed: ${reason}`.slice(0, 2_000), error instanceof HarnessError ? error.status : 503, false);
+    }
+    try {
+      this.repository.appendLog(record.ownerId, record.workspaceId, record.id, record.generation, 'dependency_bootstrap',
+        JSON.stringify({ mode: bootstrap.mode, ...report }), this.now());
+    } catch (error) {
+      if (!(error instanceof HarnessError && error.code === 'LIMIT_EXCEEDED')) throw error;
+    }
+  }
+
+  /**
+   * Removes the tool sandbox of a dependency-access workspace once its last active agent has ended, so an
+   * idle workspace holds no sandbox container. Best-effort and never awaited: the agent has already ended.
+   */
+  private releaseIdleSandbox(record: AgentRecord): void {
+    const control = this.dependencies.dependencyBootstrap;
+    if (!control) return;
+    try {
+      const stillIdle = () => this.repository.listActiveAgents(record.ownerId, record.workspaceId).length === 0;
+      if (!stillIdle()) return;
+      // An agent can start while the release awaits, so the release asks again right before it removes.
+      void control.release({
+        ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration,
+        stillIdle: () => { try { return stillIdle(); } catch { return false; } }
+      }).catch(() => undefined);
+    } catch {
+      // A failed lookup keeps the sandbox; workspace close or expiry removes it.
+    }
   }
 
   /** Ends an agent whose launch failed: cancels its descendants, releases its lease, and records it FAILED. */
@@ -1771,6 +1892,7 @@ export class AgentManager {
       now: this.now(), cleanupReason: reason.slice(0, 2_000)
     });
     if (!cancelling) return;
+    this.launchAborts.get(current.id)?.abort();
     await this.claimSettlement(current.id, terminal, async (claim) => {
       await this.launches.get(current.id);
       // The runtime may only exist once the launch has settled, so the claim is retaken here.
@@ -1846,6 +1968,7 @@ export class AgentManager {
         this.traced(record, (traces) => traces.finish(traceKey(record), {
           terminal, reason, ledger: this.ledgerTotals(record), at: this.now()
         }));
+        this.releaseIdleSandbox(record);
       }
       this.cleanupTargets.delete(record.id);
     } catch (error) {
@@ -2293,7 +2416,7 @@ export class AgentManager {
     const record = this.repository.findAgent(expected.ownerId, expected.workspaceId, expected.id);
     const now = this.now();
     if (!workspace || workspace.ownerId !== expected.ownerId || workspace.generation !== expected.workspaceGeneration
-      || workspace.status !== 'ACTIVE' || workspace.networkProfile !== 'network-none' || workspace.expiresAt <= now
+      || workspace.status !== 'ACTIVE' || !this.hostsAgents(workspace) || workspace.expiresAt <= now
       || !record || record.generation !== expected.generation || record.runtimeEpoch !== this.epoch
       || record.status !== 'RUNNING' || record.expiresAt <= now) {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its lifecycle fence', 410, false);

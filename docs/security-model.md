@@ -569,10 +569,82 @@ runner publishes":
   budget and the kill switch. Only `ALLOW` runs. For an agent tool call,
   `REQUIRE_APPROVAL` fails closed with `ACTION_REQUIRES_APPROVAL`; only the
   runner's own steps can wait for an owner approval (below). A refused call
-  never reaches the workspace. Editing a lockfile or package
+  never reaches the workspace. An agent command is a structured `argv` or a
+  shell string of plain tokens. The policy command scope matches an `argv`
+  element by element, so one element holding a space or quote never forges
+  several tokens, and the executor receives the analyzed array itself and
+  runs it with no shell ([`brokered-exec.ts`](../apps/runner/src/agent-governance/brokered-exec.ts)).
+  Any other shell string is refused as `COMMAND_UNSUPPORTED`; the broker never
+  wraps a command in `sh -c`. An agent may set environment variables only from
+  a closed allowlist ([`exec-env.ts`](../packages/contracts/src/exec-env.ts)),
+  which a policy's `envKeys` scope can narrow but never widen. The gate denies
+  a key that changes program, loader, shell or Git start-up (`PATH`,
+  `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`, `LD_*`, `GIT_*` and the others
+  listed there) or looks like a credential as `PLATFORM_ENV_FORBIDDEN`, and a
+  key outside the effective list as `ENV_NOT_ALLOWED`. Only key names enter the
+  action descriptor, its fingerprint and the receipt; values go to the
+  executor alone and the runner's logs redact `env`. For a shell-form
+  command the names of leading `NAME=value` assignments join those keys, so a
+  policy that narrows `envKeys` governs them too; without such a list the
+  command analysis keeps its own safe list for them. `PYTEST_ADDOPTS`
+  can change what a test run executes, which adds nothing to the repository
+  code the admitted test command already runs. `GOFLAGS` is held to an
+  allowlist of build-tuning flags (`-mod`, `-tags`, `-trimpath`, `-buildvcs`,
+  `-count`, `-p`, `-race`, `-v`, `-run`, `-timeout` and the few others in
+  `exec-env.ts`) with no quoting; anything else is refused, because several
+  `go` flags (`-ldflags` with `-extld`, `-gccgoflags`, `-toolexec`,
+  `-vettool`, `-overlay`, `-modfile`) let a build run a program or read
+  files outside the repository. Editing a lockfile or package
   manifest is a `package_install` action, not an `edit`. `github_read` runs in
   the runner with a read-scoped GitHub App credential and serves only the
   read-only actions; the agent's executor never receives the credential.
+- **Project recipes run only what the owner reviewed.** `task_recipe` and an
+  agent's `exec_run` with `recipe` run one of four named recipes as a fixed
+  argv template (`npm run <name>` or `make <name>`,
+  [`task-recipes.ts`](../packages/contracts/src/task-recipes.ts)). Detection
+  ([`agent-governance/task-recipes.ts`](../apps/runner/src/agent-governance/task-recipes.ts))
+  reads `package.json`, `.npmrc` and `Makefile` from the checkout root without
+  following links and records each candidate only as a suggestion. It reads
+  only committed content: it compares each file with its blob at `HEAD` by
+  object ID (so index flags such as `--skip-worktree` cannot hide an edit) and
+  refuses with `CONFLICT` while one differs. An `.npmrc` that is a link, too
+  large or unreadable, or that sets a key changing what a reviewed script runs
+  (`script-shell`, `shell`, `node-options`, `init-module`, `globalconfig`,
+  `userconfig`, `prefix`, a workspace selection, `ignore-scripts` turned off
+  and the others in `npmrcChangesExecution`), offers no `package.json` recipe,
+  and a pinned one stops running. The check fails closed on any key it cannot
+  resolve to one setting: keys are unquoted as npm's ini parser does and
+  compared case-insensitively with `_` read as `-`, and a key with an
+  environment reference (npm substitutes `${VAR}` in keys, from the
+  environment the recipe runs with), a key outside plain config-name
+  characters, or a `[section]` header also offers no recipe. `HEAD` is the workspace clone's commit, which
+  repository code an agent ran may have made, so the dialog labels it that way
+  instead of presenting it as the repository's own. The approval dialog shows
+  the commit and what runs: the named
+  script with its `pre`/`post` hooks, or the target's Makefile rules. The owner's
+  approval on the Dashboard pins the exact argv and a SHA-256 digest of
+  everything detection read that steers the command: the whole `scripts`
+  object (a script can call another, and npm runs `pre`/`post` scripts) with
+  `.npmrc` (`script-shell`, `node-options`), or the whole `Makefile`. A
+  Makefile that includes another file, or sits beside a `GNUmakefile` or
+  `makefile` that `make` would read first, offers no recipe, because the
+  digest would not cover what runs. Every run re-detects the digest and
+  compares it with the pin read at that moment, so any change to those files,
+  or a revoke, falls back to approval; the agent never supplies the argv,
+  `cwd` or digest. Approval is a compare-and-set against the latest detected
+  candidate, audited as `task_recipe.approved`/`task_recipe.revoked`, available
+  only through the BFF session with its CSRF header, and keyed by principal and
+  lower-case GitHub `owner/name`. At the gate the recipe step comes after
+  platform inspection, hard denies, the repository scope and mandatory
+  approval, and an approved recipe skips only the command list: the class
+  rule still applies after it, so a project or global rule that makes `test`
+  need approval or the advisor keeps that verdict. Approving a recipe trusts
+  the repository's scripts as they stand: the recipe still runs
+  repository-controlled code in the same constrained executor as any command.
+  The digest does not cover the files those scripts call (sources, test
+  configs, `node_modules`), so an agent that can edit them changes what an
+  approved recipe runs; pair recipes with a policy path scope that keeps
+  agents out of those files.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs
   the rule's verify command (argv only, no shell), and only if it passes does
@@ -715,6 +787,18 @@ runner publishes":
   receives no secrets, Docker socket, tools or caches
   ([`apps/runner/src/agent-governance/install-executor.ts`](../apps/runner/src/agent-governance/install-executor.ts)).
   The workspace and the agent stay on `network-none`.
+- **Owner-only workspace files are read as the workspace user.** The workspace
+  tools write files owner-only as the executor user (UID 10001), so a runner
+  that is neither root nor that user cannot open them. Recipe detection and
+  `artifacts_snapshot` then read such a file through a one-shot helper that
+  runs as UID 10001 with `--network none`, `--read-only`, `--cap-drop ALL` and
+  `no-new-privileges`, mounts only that checkout read-only and a private stage
+  beside it, and applies the runner's own checks: no link is followed, only a
+  regular file within the size cap, the resolved path stays inside the
+  checkout, and the opened inode is the one the path names. A file neither can
+  read is `FORBIDDEN`, never `NOT_FOUND`. The `files_write` mode is unchanged
+  ([`apps/runner/src/executor-file-reader.ts`](../apps/runner/src/executor-file-reader.ts),
+  [`test/integration/executor-file-reader.docker.test.ts`](../test/integration/executor-file-reader.docker.test.ts)).
 
 Residual risk: within what the policy allows, the agent can write any content
 to allowed paths, and the verify command runs that content inside the executor.
@@ -1722,8 +1806,11 @@ Three rules hold for every action:
   confirmation; `navigate`, `read`, filter and open-wizard actions change only
   what the page shows and run directly. A `mutate` or `destructive` action only
   prepares a request. The Dashboard validates the agent's arguments strictly,
-  builds the exact typed body itself, and shows the method, path and body in a
-  confirmation dialog. It sends that stored request only after the operator
+  builds the exact typed body itself, and shows it in a confirmation dialog: a
+  plain-language card (effect, risk badge, the fields it sets) derived from
+  that same request, with the exact method, path and body behind "Inspect raw
+  payload". The card only reads the stored request; it is never a second
+  source of what is sent. It sends that stored request only after the operator
   clicks confirm; dismissing the dialog is a denial reported to the agent.
   Agent arguments never reach the API as a raw payload, and no action is ever
   executed automatically. Creating secrets or API keys and deciding approvals
@@ -1737,7 +1824,9 @@ Three rules hold for every action:
   text; the operator's toast shows that message. The BFF backstop applies the
   same redaction as page context to every `dewee-action-result` block in a
   chat message, so results of reads and writes are stripped too; the
-  operator's own typed words are forwarded as written.
+  operator's own typed words are forwarded as written. The docked assistant
+  pane's step list keeps only each action's name and outcome, in memory; the
+  only thing persisted for it is the floating-or-docked display preference.
 - **The widget holds no stored credential.** Every widget request sends the
   in-memory CSRF header and the session cookie. The widget's own visitor token
   is removed from `localStorage` as soon as the widget writes it, so it lives
@@ -2497,6 +2586,66 @@ behaviour the model sees):
 - Automatic lifecycle execution requires explicit owner activation (`hooks_activate`) pinned to the exact manifest SHA-256 digest.
 - Modifying the hook script or manifest invalidates activation and blocks execution before process spawn.
 - All hooks execute in the workspace's own unprivileged executor container, so they inherit its `networkProfile` (`dependency-access` is the shipped default, `network-none` the isolation opt-out), with no broker credentials and no Docker socket.
+
+### Agents on dependency-access workspaces
+
+An agent never runs a tool with network access. On a `network-none` workspace
+its tools run in the executor. On a `dependency-access` workspace the runner
+first runs a two-phase bootstrap, and every agent tool call then runs in a
+separate network-disabled sandbox on the same checkout. The design and threat
+model are in [ADR 0012](adr/0012-two-phase-dependency-bootstrap.md).
+
+- **Phase one installs without credentials.** Before any model lease or agent
+  container exists, the checkout's `package-lock.json` is admitted (registry
+  tarballs with sha512 integrity only) and `npm ci --ignore-scripts` runs once
+  in a one-shot helper on the attested `dependency-access` path. The egress
+  path is attested first, before the lockfile is read, so an unattested
+  workspace always fails with `DEPENDENCY_EGRESS_UNAVAILABLE`. A no-network
+  helper copies `package.json` and `package-lock.json` (no links, regular
+  files only) into a staging directory beside the checkout that no workspace
+  executor or agent sandbox mounts; the runner admits the staged lockfile
+  there, and the install helper runs `npm ci` on exactly those bytes, checked
+  against their SHA-256 before and after. The install helper mounts only the
+  checkout and that stage and gets no secret, token, env file, Docker socket,
+  user tools or cache. It uses empty user and global npm configs, so the
+  checkout's `.npmrc` cannot redirect npm; a checkout with an
+  `npm-shrinkwrap.json` is refused, since npm would prefer it over the
+  admitted lockfile. A refused lockfile or failed install fails the agent
+  too. Only a checkout with no lockfile, or a multi-repository
+  workspace, is skipped, and only in `auto` mode. While another agent of the
+  workspace runs, a spawn reuses the install in place instead of rewriting
+  `node_modules` under that agent, and concurrent spawns share one install.
+- **Phase two runs agent tools without network.** The sandbox
+  (`cloud-harness-ag-<workspace>`) carries the executor hardening and
+  resource bounds, `--network none` fixed in code, no env file (so no runtime
+  secret, `GH_TOKEN` included, reaches an agent command), the user tools
+  directory read-only, and a private tmpfs instead of the shared download
+  cache. That way an agent cannot plant a binary or a cache entry that the
+  networked executor would later run. After start the runner inspects it and
+  removes it unless Docker reports network mode `none`, this instance's
+  managed, workspace, role and generation labels, and a running, unpaused
+  state. Any sandbox failure refuses the call; nothing falls back to the
+  networked executor.
+- **Cleanup is label-scoped.** The sandbox is removed by exact name only after
+  its labels show this instance and workspace; a same-named foreign container
+  is refused, never removed, also when a create fails after Docker reserved
+  the name. Close, expiry, the end of the workspace's last active agent and
+  every pause of the tree (a repository change or Git transfer) remove it,
+  and a pause or release waits for a creation in flight. The startup sweep removes it like any managed container
+  that is not an executor, and the next agent call recreates it for the
+  current generation.
+
+Residual risk: the sandbox shares the checkout with the networked executor, so
+a file an agent writes can later run with network access when the owner runs
+it there. Review agent changes before running them in the executor. Owners:
+[`apps/runner/src/agent-tool-sandbox.ts`](../apps/runner/src/agent-tool-sandbox.ts)
+and `prepareAgentDependencies` and `executeAgentProxy` in
+[`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts);
+evidence:
+[`apps/runner/test/agent-dependency-bootstrap.test.ts`](../apps/runner/test/agent-dependency-bootstrap.test.ts),
+[`apps/runner/test/agent-tool-sandbox.test.ts`](../apps/runner/test/agent-tool-sandbox.test.ts)
+and
+[`apps/runner/test/agent-manager-dependency-bootstrap.test.ts`](../apps/runner/test/agent-manager-dependency-bootstrap.test.ts).
 
 ### Third-Party Agent Toolkits & Provisioning Network Firewall
 

@@ -81,6 +81,8 @@ describe('OSS 1-Click Installer & Ingress Templates', () => {
     expect(content).toContain('token view');
     expect(content).toContain('token rotate');
     expect(content).toContain('http://127.0.0.1:3100/readyz');
+    expect(content).toContain('apps/runner/dist/cli/cloud-harness.js "$@"');
+    expect(content).toContain('doctor|connect)');
   });
 
   it('docs/adr/0001-multi-tenant-isolation-and-haas-ladder.md maintains closed owner gate status', () => {

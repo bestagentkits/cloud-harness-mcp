@@ -1,3 +1,22 @@
+# [2.7.0-beta.20](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.19...v2.7.0-beta.20) (2026-12-06)
+
+
+### Bug Fixes
+
+* **runner:** read owner-only workspace files as the workspace user ([#792](https://github.com/bestagentkits/cloud-harness-mcp/issues/792)) ([73eb05b](https://github.com/bestagentkits/cloud-harness-mcp/commit/73eb05bf6c714329784eb1b6e5cc85c2f7005903))
+
+
+### Features
+
+* deployment capability profiles, doctor/connect CLI and docked assistant ([#791](https://github.com/bestagentkits/cloud-harness-mcp/issues/791)) ([ae406c1](https://github.com/bestagentkits/cloud-harness-mcp/commit/ae406c17cd331184939f3bd32023c60a7ad91bad))
+
+# [2.7.0-beta.19](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.18...v2.7.0-beta.19) (2026-12-06)
+
+
+### Features
+
+* **agents:** structured argv, env allowlist, verified recipes and two-phase dependency bootstrap ([#787](https://github.com/bestagentkits/cloud-harness-mcp/issues/787)) ([3d3d84c](https://github.com/bestagentkits/cloud-harness-mcp/commit/3d3d84c7b57954aa8a49f092755f5a69d0693ddd))
+
 # [2.7.0-beta.18](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.17...v2.7.0-beta.18) (2026-12-06)
 
 

@@ -152,7 +152,7 @@ test('browser storage holds only display preferences and scroll positions', asyn
     return { local: dump(localStorage), session: dump(sessionStorage) };
   });
   expect(Object.keys(storage.local).sort()).toEqual(['ch-dashboard-preferences']);
-  expect(Object.keys(JSON.parse(storage.local['ch-dashboard-preferences']!)).sort()).toEqual(['contrast', 'density', 'fontScale', 'sidebar', 'theme']);
+  expect(Object.keys(JSON.parse(storage.local['ch-dashboard-preferences']!)).sort()).toEqual(['assistantLayout', 'contrast', 'density', 'fontScale', 'sidebar', 'theme']);
   expect(Object.keys(storage.session).every((key) => key.startsWith('tsr-scroll-restoration'))).toBe(true);
   // No other browser store is used at all.
   const stores = await page.evaluate(async () => ({

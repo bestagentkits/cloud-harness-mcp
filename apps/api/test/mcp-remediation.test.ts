@@ -48,13 +48,19 @@ describe('error remediation', () => {
     expect(remediation?.dashboardUrl).toBe(dashboardUrl);
   });
 
+  it('sends an unapproved project recipe to the Agent policies page, not the Models page', () => {
+    const remediation = remediationFor(failure('OWNER_APPROVAL_REQUIRED'), { toolName: 'task_recipe', input: { workspaceId: WORKSPACE_ID }, dashboard: true });
+    expect(remediation).toMatchObject({ kind: 'owner_approval', dashboardUrl: '/dashboard/settings/agent-policies' });
+    expect(remediation?.summary).toContain('recipe');
+  });
+
   it('never repeats the error text, owner ids, or tokens, and links only to allowlisted relative paths', () => {
     const codes: ErrorCode[] = [
       'PRIVILEGE_APPROVAL_REQUIRED', 'PACKAGE_APPROVAL_REQUIRED', 'OWNER_APPROVAL_REQUIRED', 'STALE_HEAD', 'STALE_GENERATION',
       'CONFLICT', 'LIMIT_EXCEEDED', 'AUTHORIZATION_REQUIRED', 'GITHUB_USER_AUTHORIZATION_REQUIRED', 'TIMEOUT', 'INVALID_INPUT'
     ];
     for (const code of codes) {
-      for (const toolName of ['agent_spawn', 'files_write', 'operation_wait', 'model_profile_update', undefined]) {
+      for (const toolName of ['agent_spawn', 'files_write', 'operation_wait', 'model_profile_update', 'task_recipe', undefined]) {
         const result = failure(code, { resumeAction: 'dashboard:models', repository: OWNER_ID, operation: TOKEN }, { operationId: OPERATION_ID, owner: OWNER_ID });
         const enriched = withRemediation(result, {
           toolName, dashboard: true,
@@ -141,7 +147,8 @@ describe('error remediation', () => {
 
   it('names only Dashboard paths the React app routes', () => {
     const routes = readdirSync(fileURLToPath(new URL('../../dashboard/src/routes/', import.meta.url)))
-      .map((file) => `/dashboard/${file.replace(/\.tsx$/u, '').replace(/\.index$/u, '').replaceAll('.', '/')}`);
+      // A trailing `_` on a segment (`settings_.agent-policies`) only opts out of the parent layout.
+      .map((file) => `/dashboard/${file.replace(/\.tsx$/u, '').replace(/\.index$/u, '').split('.').map((segment) => segment.replace(/_$/u, '')).join('/')}`);
     for (const path of REMEDIATION_DASHBOARD_PATHS) expect(routes, path).toContain(path);
   });
 });

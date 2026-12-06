@@ -337,6 +337,10 @@ See OpenAI's [plugin packaging](https://developers.openai.com/plugins/build/plug
 
 ## Connect from AI clients
 
+On a self-hosted instance, `cloudharness connect <claude|codex|cursor|gemini|chatgpt>`
+prints the configuration below for your own host and lane, with the token as a
+reference to `CLOUD_HARNESS_MCP_TOKEN`.
+
 The owner deployment exposes two remote Streamable HTTP MCP lanes:
 
 ```text
@@ -646,6 +650,22 @@ replace those entries with the hostname and origins of your deployment.
 | `STATE_DB` | `/var/lib/cloud-harness/state/cloud-harness.db` | Runner SQLite state-file path. |
 | `EXECUTOR_IMAGE` | `cloud-harness-executor:local` | Trusted executor image selected by the operator, never by MCP callers. |
 | `NETWORK_GUARD_IMAGE` | `cloud-harness-network-guard:local` | Trusted `NET_ADMIN`-only image used to attest the host firewall for `dependency-access`. |
+
+### Capability profiles
+
+Optional features are off by default. `CLOUD_HARNESS_PROFILE` turns a tier of
+them on at once: `minimal` (the default) applies nothing, `standard` adds
+traces, notifications, packages, session persistence and Agent Events v2, and
+`autonomous` adds policies, automations, coding automations, approvals,
+autonomy, missions and the Decision Plane purposes. A profile only supplies
+defaults: any flag you set wins, so `FLAG=false` stays a kill switch, and a
+profile never changes network, egress, authentication or CSP defaults. See the
+[configuration guide](docs/configuration.md#deployment-capability-profiles).
+
+On an installed host, `cloudharness doctor` checks Docker access, egress
+attestation, GitHub authorization, OAuth redirect settings, model profiles and
+the effective profile, and `cloudharness connect <client>` prints a ready
+client configuration. Neither prints a secret.
 
 The maintained template contains every setting needed for the normal local
 Compose workflow. The following limits are optional; omit them to use their

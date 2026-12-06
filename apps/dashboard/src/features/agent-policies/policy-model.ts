@@ -59,9 +59,17 @@ export const POLICY_SCOPE_FIELDS = [
   { key: 'commands', label: 'Commands', help: 'Command prefixes such as npm test. Empty allows none.' },
   { key: 'packages', label: 'Packages', help: 'ecosystem:name or ecosystem:*. Empty allows none.' },
   { key: 'registries', label: 'Registries', help: 'Registry hostnames. Empty allows none.' },
-  { key: 'networkHosts', label: 'Network hosts', help: 'Hostnames or *.domain. Empty allows none.' }
+  { key: 'networkHosts', label: 'Network hosts', help: 'Hostnames or *.domain. Empty allows none.' },
+  { key: 'envKeys', label: 'Environment keys', help: 'Keys exec_run may set, such as CI or VITEST_*. Only narrows the platform list. Empty allows none.' }
 ] as const;
 export type PolicyScopeKey = (typeof POLICY_SCOPE_FIELDS)[number]['key'];
+
+/**
+ * The platform environment allowlist (`DEFAULT_EXEC_ENV_KEYS` in the contracts package, which a test
+ * pins this copy to). A global policy without `envKeys` uses it, so the editor shows it rather than an
+ * empty list that would mean "none" once saved.
+ */
+export const PLATFORM_EXEC_ENV_KEYS: readonly string[] = ['NODE_ENV', 'CI', 'FORCE_COLOR', 'GOFLAGS', 'PYTEST_ADDOPTS', 'VITEST_*'];
 
 export const POLICY_BUDGET_FIELDS = [
   { key: 'maxCostMicrosPerRun', label: 'Cost per run (micro-dollars)' },
@@ -142,7 +150,7 @@ export function formFromDocument(scope: PolicyScopeName, document: PolicyDocumen
     restrictClasses: Array.isArray(doc.allowedActionClasses),
     effects: byClass((actionClass) => textOf(global ? rec(defaults[actionClass]).effect : rules[actionClass])),
     delegable: byClass((actionClass) => rec(defaults[actionClass]).delegable === true),
-    scope: byScope((key) => arr<unknown>(scopeValues[key]).map(String).join('\n')),
+    scope: byScope((key) => (global && key === 'envKeys' && !Array.isArray(scopeValues[key]) ? PLATFORM_EXEC_ENV_KEYS : arr<unknown>(scopeValues[key]).map(String)).join('\n')),
     scopeOverride: byScope((key) => Array.isArray(scopeValues[key])),
     budget: byBudget((key) => textOf(budget[key])),
     ttlSeconds: textOf(rec(doc.approval).ttlSeconds),
@@ -205,12 +213,23 @@ function globalDocument(form: PolicyForm): PolicyDocument {
     mandatoryApproval: ordered(form.mandatoryApproval),
     allowedActionClasses: ordered(form.allowedActionClasses),
     defaults,
-    scope: byScope((key) => linesToList(form.scope[key])),
+    scope: globalScope(form),
     budget: byBudget((key) => numberField(form.budget[key])),
     approval: { ttlSeconds: numberField(form.ttlSeconds), approverRoles: ['owner'] },
     ...(untouched ? {} : { advisor }),
     ...(form.preset ? { preset: form.preset } : {})
   };
+}
+
+/**
+ * The global scope lists. An `envKeys` list equal to the platform list is left out, so a policy that never set it
+ * keeps using the platform list and saving it unchanged writes nothing new.
+ */
+function globalScope(form: PolicyForm): Record<string, string[]> {
+  const scope: Record<string, string[]> = byScope((key) => linesToList(form.scope[key]));
+  const envKeys = scope.envKeys ?? [];
+  if (envKeys.length === PLATFORM_EXEC_ENV_KEYS.length && envKeys.every((key, index) => key === PLATFORM_EXEC_ENV_KEYS[index])) delete scope.envKeys;
+  return scope;
 }
 
 function projectDocument(form: PolicyForm): PolicyDocument {

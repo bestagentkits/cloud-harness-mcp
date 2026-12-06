@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { AgentIdSchema, ExecutorNetworkProfileSchema, IdempotencyKeySchema, OperationIdSchema, RepositorySelectorSchema, SessionIdSchema, ShellIdSchema, SkillRevisionIdSchema, SkillSetIdSchema, TaskIdSchema, WorkspaceIdSchema } from './identifiers.js';
-import { AgentProxyOperationSchema, AgentRuntimeKindSchema, AgentStatusSchema, HookEventSchema, MemoryScopeSchema, ProvenanceSourceSchema, type RunnerOperation } from './runner-api.js';
+import { AgentDependencyBootstrapSchema, AgentProxyOperationSchema, AgentRuntimeKindSchema, AgentStatusSchema, HookEventSchema, MemoryScopeSchema, ProvenanceSourceSchema, type RunnerOperation } from './runner-api.js';
 import { SkillSuggestInputSchema } from './typesafe-schemas.js';
+import { ExecEnvSchema } from './exec-env.js';
+import { TaskRecipeNameSchema } from './task-recipes.js';
 import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
@@ -891,6 +893,36 @@ export const COMMAND_MAX_TIMEOUT_MS = 300_000;
 /** A NUL byte cannot cross a process argv, so a command containing one is invalid input rather than a spawn failure. */
 const shellCommand = z.string().min(1).max(32_768).refine((value) => !value.includes('\0'), 'command must not contain NUL bytes');
 
+/**
+ * Bounds for a structured `exec_run` argv. They match the policy descriptor's command limits, so an argv
+ * the tool accepts is always one the policy gate can analyze token by token.
+ */
+export const EXEC_ARGV_LIMITS = Object.freeze({ maxTokens: 64, maxTokenLength: 512 });
+const ARGV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
+const argvToken = z.string().min(1).max(EXEC_ARGV_LIMITS.maxTokenLength)
+  .refine((value) => !value.includes('\0'), 'argv elements must not contain NUL bytes');
+/**
+ * An argv runs as one process with exactly these elements and no shell, so spaces, quotes and shell
+ * metacharacters inside an element are literal bytes of that one argument.
+ */
+export const ExecArgvSchema = z.array(argvToken).min(1).max(EXEC_ARGV_LIMITS.maxTokens)
+  .refine((argv) => !ARGV_ASSIGNMENT.test(argv[0] ?? ''), 'argv[0] must be a program, not a NAME=value assignment; pass environment variables in env');
+
+type ExecCommandShape = { command?: string | undefined; argv?: string[] | undefined; env?: Record<string, string> | undefined; privileged?: boolean | undefined };
+function refineExecCommand(input: ExecCommandShape, context: z.RefinementCtx): void {
+  const hasCommand = input.command !== undefined;
+  const hasArgv = input.argv !== undefined;
+  if (hasCommand === hasArgv) {
+    context.addIssue({ code: 'custom', path: hasArgv ? ['argv'] : ['command'], message: 'provide exactly one of command or argv' });
+  }
+  if (hasArgv && input.privileged === true) {
+    context.addIssue({ code: 'custom', path: ['privileged'], message: 'privileged commands take a shell command, not argv' });
+  }
+  if (input.env !== undefined && input.privileged === true) {
+    context.addIssue({ code: 'custom', path: ['env'], message: 'privileged commands cannot set environment variables' });
+  }
+}
+
 /** Two repositories entries naming the same remote, modulo case, a trailing slash, or `.git`, are one repository. */
 export function normalizedRepositoryUrlKey(value: string): string {
   try {
@@ -1129,13 +1161,26 @@ const schemas = {
   exec_run: z.object({
     ...workspace,
     ...repository,
-    command: shellCommand,
+    command: shellCommand.optional().describe('Shell command run by bash -lc. Provide exactly one of command or argv.'),
+    argv: ExecArgvSchema.optional().describe('Program and arguments run directly with no shell; each element is one literal argument. Provide exactly one of command or argv.'),
+    env: ExecEnvSchema.optional().describe('Extra environment variables from a closed allowlist (NODE_ENV, CI, FORCE_COLOR, GOFLAGS, PYTEST_ADDOPTS, VITEST_*); at most 16, values up to 1,024 characters. Loader, interpreter, shell, Git and credential-like keys are always refused.'),
     cwd: relativePath.default('.'),
     timeoutMs: z.number().int().min(100).max(COMMAND_MAX_TIMEOUT_MS).default(60_000),
     maxOutputBytes: z.number().int().min(1_024).max(1_048_576).default(262_144),
     privileged: z.boolean().default(false),
     approvalGrantToken: z.string().min(1).max(128).optional(),
     async: z.boolean().default(false)
+  }).superRefine(refineExecCommand),
+  task_recipe: z.object({
+    ...workspace,
+    ...repository,
+    action: z.enum(['list', 'run']),
+    name: TaskRecipeNameSchema.optional().describe('The recipe to run: test, lint, typecheck or build. Required for run, refused for list.'),
+    timeoutMs: z.number().int().min(100).max(COMMAND_MAX_TIMEOUT_MS).default(COMMAND_MAX_TIMEOUT_MS),
+    maxOutputBytes: z.number().int().min(1_024).max(1_048_576).default(262_144)
+  }).superRefine((value, context) => {
+    if (value.action === 'run' && value.name === undefined) context.addIssue({ code: 'custom', path: ['name'], message: 'run needs the recipe name' });
+    if (value.action === 'list' && value.name !== undefined) context.addIssue({ code: 'custom', path: ['name'], message: 'list takes no recipe name' });
   }),
   // `bash` deliberately has no `privileged` or `approvalGrantToken`: a strict object refuses them, so
   // privileged commands can only take the `exec_run` approval path.
@@ -1499,6 +1544,9 @@ const schemas = {
     runtime: AgentRuntimeKindSchema.optional()
       .describe('Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    dependencyBootstrap: AgentDependencyBootstrapSchema.optional()
+      .describe('Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     preset: CapabilityPresetSchema.optional()
       .describe('Capability preset to run under, bound to the owner policy. It must be at or below the preset the Global or Project policy binds; it unlocks the policy-gated brokered tools, and every action is decided by the policy gate and recorded. Omitted runs an ordinary agent without brokered tools.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
@@ -1558,7 +1606,7 @@ const titles: Record<RunnerOperation, string> = {
   workspace_repos_finalize: 'Finalize several workspace repositories in order',
   files_list: 'List files', files_read: 'Read file', files_write: 'Write file', files_write_batch: 'Write batch files', files_apply_patch: 'Apply text patch', files_delete: 'Delete file or directory', files_move: 'Move file or directory', files_mkdir: 'Create directory', grep_search: 'Search workspace',
   symbols_search: 'Find symbol definitions', symbols_references: 'Find lexical symbol references',
-  exec_run: 'Run command', bash: 'Run bash command',
+  exec_run: 'Run command', bash: 'Run bash command', task_recipe: 'Project recipe',
   packages_plan: 'Plan managed package change', packages_apply: 'Apply managed package plan', packages_list: 'List managed packages', packages_status: 'Managed package status', packages_rollback: 'Roll back managed package', packages_remove: 'Uninstall managed package',
   model_provider_list: 'List model providers', model_catalog_search: 'Search model catalog', model_connection_verify: 'Check model connection',
   model_profile_list: 'List agent model profiles', model_profile_validate: 'Dry-run agent model profile change', model_profile_create: 'Create agent model profile',
@@ -1619,13 +1667,14 @@ const descriptions: Record<RunnerOperation, string> = {
   grep_search: 'Search workspace text with a bounded regular expression and optional path and glob filter. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
   symbols_search: 'Find bounded indexed symbol definitions by case-insensitive substring. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
   symbols_references: 'Find bounded lexical whole-word occurrences of a symbol in workspace text. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
-  exec_run: 'Run one bounded shell command in the workspace and return captured output.',
+  exec_run: 'Run one bounded command in the workspace and return captured output. Pass command for a bash -lc shell string, or argv for a program and literal arguments run with no shell.',
   packages_plan: 'Resolve one managed toolbox package change into an immutable plan without installing anything and without running package code (uv accepts wheels only; npm lifecycle scripts stay off unless allowed). ecosystem "npm" or "uv" (uv tools get their own managed Python); "apt" is not supported and returns NOT_SUPPORTED because system packages need a reviewed executor image variant. scope "owner" (default) makes the tool available to all your new workspaces and the bash toolbox target; scope "workspace" needs workspaceId and overrides the owner binding there. "instance" scope does not exist. If resolution is still running after about 20 seconds, the result is { resolutionId, state: "RESOLVING" } instead: poll packages_status with that resolutionId (and waitMs) until it is READY with the plan or FAILED. The plan lists the exact version, source, integrity, dependency count, size, binaries, conflicts, affected workspaces, and planDigest. approval "required" means an operator approves the plan in the Dashboard first; "unavailable" means this instance cannot approve plans. Use for durable CLI tools; use npm install or uv in a workspace for project dependencies. Off unless the operator sets PACKAGES_ENABLED=true.',
   packages_apply: 'Build an approved plan (planId with the exact planDigest from packages_plan) into an immutable release in an isolated builder, verify its file tree, and launch-check every binary without network. Returns an applyId immediately; poll packages_status with applyId. Replaying the same plan returns the same apply. A release is installed only when the apply reaches SUCCEEDED. Existing workspaces keep their mounted releases until they are recreated; new workspaces and the bash toolbox target use the new release.',
   packages_list: 'List managed package bindings (what each scope uses now) and verified releases, with versions, digests, sizes, binaries, and whether a release was built for an older executor image (stale). Set includeHistory to see earlier releases you can roll back to.',
   packages_status: 'Read a managed package apply by applyId (state, error code, bounded output tail, release id) or a plan resolution by resolutionId (RESOLVING, READY with the plan, or FAILED with its error), optionally waiting up to waitMs for it to change. Without either, summarize in-flight applies, plans waiting for approval, missing releases, and workspaces that need recreation to pick up a change.',
   packages_rollback: 'Point a managed package binding back to an earlier verified release from its history. Needs bindingId, releaseId, and the binding generation you last read (expectedGeneration); a moved generation returns STALE_GENERATION. Needs no new approval. Workspaces pick up the change when recreated.',
   packages_remove: 'Uninstall a managed package from one scope: deletes the binding (bindingId from packages_list, with its current generation as expectedGeneration) and its rollback history, and collects releases no retained workspace still mounts. A moved generation returns STALE_GENERATION; a running apply returns CONFLICT. Needs no approval. New workspaces and the bash toolbox stop seeing the tool at once; existing workspaces keep it until recreated. Reinstalling needs a new plan.',
+  task_recipe: 'List or run the project recipes (test, lint, typecheck, build) detected from the repository root: `npm run <name>` from package.json scripts, or `make <name>` from the Makefile. list returns each recipe with its state (approved, changed, suggested, missing), the detected argv and manifest digest, and the approval pin. run executes the detected argv with no shell, only when the owner approved that argv for the current manifest digest on the Dashboard (Settings, Agent policies); otherwise it returns OWNER_APPROVAL_REQUIRED with the recipe and runs nothing. A changed script needs approval again. This tool cannot approve.',
   bash: 'Run one bounded bash command. target "workspace" (default) uses the exec_run path in the workspace executor. target "toolbox" runs in a disposable no-network container with no workspace checkout, no secrets, and no workspaceId; it is available only when the operator enables packages. Both targets accept async: true for an operation handle. bash has no privileged mode: use exec_run with its approval flow for privileged commands.',
   model_provider_list: 'List the supported model providers (auth header modes, API modes and endpoints, catalog source) and your connected provider credentials as metadata (id, provider, status, key version, last check). Keys are never returned, and no tool creates, rotates, or reads one: the owner adds keys on the Dashboard. Optional provider narrows both lists.',
   model_catalog_search: 'Search the cached model catalog for one provider, optionally through your credential\'s models listing (credentialId). Prices are integer micro-USD per million tokens and are estimates; null means unknown, not free. A cold or stale cache may be filled from the provider, so the call can be slow. When saving a profile, use an entry\'s providerModelId as model and its pricing.provenance.sourceModelId as catalogPriceRef.sourceModelId to pin catalog-verified prices.',
@@ -1733,7 +1782,7 @@ const destructive = new Set<RunnerOperation>([
   'workspace_close', 'workspace_recover', 'workspace_finalize', 'workspace_repos_finalize', 'workspace_repo_remove',
   'files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move',
   'exec_run', 'bash', 'shell_io', 'shell_close', 'sessions_io', 'sessions_close',
-  'tasks_run', 'tasks_cancel', 'operation_cancel',
+  'tasks_run', 'tasks_cancel', 'operation_cancel', 'task_recipe',
   'git_branch', 'git_checkout', 'git_pull', 'git_push', 'git_merge', 'git_rebase', 'git_identity_set',
   'worktrees_remove', 'skills_run', 'hooks_run', 'hooks_activate', 'hooks_deactivate', 'memories_write', 'memories_delete',
   'knowledge_create', 'knowledge_update', 'knowledge_delete', 'knowledge_link', 'knowledge_unlink',
@@ -1760,7 +1809,7 @@ const idempotent = new Set<RunnerOperation>([
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
 const openWorld = new Set<RunnerOperation>([
-  'workspace_open', 'workspace_repo_add', 'workspace_finalize', 'workspace_repos_finalize', 'exec_run', 'bash', 'shell_io', 'sessions_io', 'tasks_run',
+  'workspace_open', 'workspace_repo_add', 'workspace_finalize', 'workspace_repos_finalize', 'exec_run', 'bash', 'shell_io', 'sessions_io', 'tasks_run', 'task_recipe',
   'git_fetch', 'git_pull', 'git_push', 'skills_run', 'skill_suggest', 'hooks_run', 'deployments_run', 'github_action', 'github_read', 'github_repository_create', 'github_repositories_list',
   'packages_plan', 'packages_apply',
   'agent_spawn', 'agent_message',
