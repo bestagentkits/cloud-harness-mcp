@@ -44,6 +44,16 @@ export type InteractiveCodingOptions = {
   log?: ((record: Record<string, unknown>) => void) | undefined;
 };
 
+/** A JSON object from a tool's output, or undefined when it is not one. */
+function jsonRecord(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function outputOf(result: AutomationOperationResult): string {
   const output = (result.data as { output?: unknown } | undefined)?.output;
   return typeof output === 'string' ? output : '';
@@ -95,7 +105,9 @@ export class InteractiveCodingDriver {
       branchProtection: options.branchProtection,
       update: (id, fields) => this.update(id, fields),
       fail: (id, code) => { this.finish(id, 'FAILED', code, {}); },
-      complete: (id, fields, outcome) => { this.finish(id, 'COMPLETED', outcome ?? null, fields, outcome === undefined); },
+      // Merged, or entered the merge queue: either way the lease closes, since an update push would
+      // drop a queued pull request from the queue. A queue that later ejects it needs a new ship run.
+      complete: (id, fields, outcome) => { this.finish(id, 'COMPLETED', outcome ?? null, fields, true); },
       now: () => this.now()
     });
   }
@@ -224,9 +236,11 @@ export class InteractiveCodingDriver {
   /**
    * Records the base of a remediation run: the commit the runner last pushed to the leased branch, read
    * from the lease (never from the remote or the caller). The checkout's HEAD must be exactly that commit,
-   * so the update carries nothing the runner did not gate, and the remote branch must still hold it;
-   * anything else stops the run as LEASE_STALE before the agent's change is committed. A remote that
-   * cannot be read is asked again a bounded number of times.
+   * so the update carries nothing the runner did not gate; the remote branch must still hold it; and the
+   * leased pull request must still be open on this branch at that commit. A pull request merged or closed
+   * outside the runner closes the lease, so no later remediation can push onto it; anything else that does
+   * not match stops the run as LEASE_STALE before the agent's change is committed. A read that fails is
+   * asked again a bounded number of times.
    */
   private async recordLeaseBase(row: RunRow): Promise<void> {
     const lease = this.broker.heldLease(row.owner_id, row.id);
@@ -234,23 +248,31 @@ export class InteractiveCodingDriver {
       this.finish(row.id, 'FAILED', 'LEASE_NOT_OWNED', {});
       return;
     }
-    const log = await this.call(row.owner_id, 'git_log', { workspaceId: row.workspace_id, limit: 1 });
+    const [log, remote, view] = await Promise.all([
+      this.call(row.owner_id, 'git_log', { workspaceId: row.workspace_id, limit: 1 }),
+      this.call(row.owner_id, 'github_read', { workspaceId: row.workspace_id, action: 'ref_get', ref: `refs/heads/${lease.branch}` }),
+      this.call(row.owner_id, 'github_read', { workspaceId: row.workspace_id, action: 'pr_view', prNumber: lease.prNumber })
+    ]);
     const head = outputOf(log).split('\t')[0]?.trim() ?? '';
-    const remote = await this.call(row.owner_id, 'github_read', { workspaceId: row.workspace_id, action: 'ref_get', ref: `refs/heads/${lease.branch}` });
-    let parsed: { exists?: unknown; oid?: unknown } | undefined;
-    try {
-      parsed = remote.ok ? JSON.parse(outputOf(remote)) as { exists?: unknown; oid?: unknown } : undefined;
-    } catch {
-      parsed = undefined;
-    }
-    const readable = log.ok && SHA.test(head) && (parsed?.exists === false || (parsed?.exists === true && typeof parsed.oid === 'string'));
+    const parsed = remote.ok ? jsonRecord(outputOf(remote)) : undefined;
+    const pr = view.ok ? jsonRecord(outputOf(view)) : undefined;
+    const readable = log.ok && SHA.test(head)
+      && (parsed?.exists === false || (parsed?.exists === true && typeof parsed.oid === 'string'))
+      && typeof pr?.state === 'string' && typeof pr.headRefOid === 'string';
     if (!readable) {
       const attempts = row.step_failures + 1;
       if (attempts >= MAX_BASE_ATTEMPTS) this.finish(row.id, 'FAILED', 'BASE_UNVERIFIED', {});
       else this.update(row.id, { step_failures: attempts, next_attempt_at: this.now() + BASE_RETRY_MS });
       return;
     }
-    if (head !== lease.headSha || parsed?.exists !== true || parsed.oid !== lease.headSha) {
+    if (pr.state !== 'OPEN') {
+      // Merged or closed on GitHub: the branch is no longer this run's pull request to update.
+      this.broker.releaseLease(row.id, true);
+      this.finish(row.id, 'FAILED', 'LEASE_STALE', {});
+      return;
+    }
+    if (head !== lease.headSha || parsed?.exists !== true || parsed.oid !== lease.headSha
+      || pr.headRefOid !== lease.headSha || pr.headRefName !== lease.branch) {
       this.finish(row.id, 'FAILED', 'LEASE_STALE', {});
       return;
     }
@@ -313,11 +335,11 @@ export class InteractiveCodingDriver {
     return Number(result.changes) === 1;
   }
 
-  /** Ends a run and releases the branch lease it held; `merged`: its pull request merged, which closes the lease. */
-  private finish(id: string, state: 'FAILED' | 'COMPLETED', code: string | null, fields: Record<string, string | number | null>, merged = false): void {
+  /** Ends a run and releases the branch lease it held; `close`: its pull request merged or entered the merge queue, which closes the lease. */
+  private finish(id: string, state: 'FAILED' | 'COMPLETED', code: string | null, fields: Record<string, string | number | null>, close = false): void {
     const { sql, values } = this.assignments(fields);
     this.database.prepare(`UPDATE interactive_coding_runs SET state = ?, error_code = ?, updated_at = ?${sql}
       WHERE id = ? AND state IN ('RUNNING', 'WAITING_FOR_HUMAN')`).run(state, code === null ? null : code.slice(0, 100), this.now(), ...values, id);
-    this.broker.releaseLease(id, merged);
+    this.broker.releaseLease(id, close);
   }
 }

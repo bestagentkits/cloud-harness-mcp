@@ -523,15 +523,17 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   - remediation is off (`REMEDIATION_DISABLED`);
   - the run did not open a pull request from a branch of this workspace,
     repository and project (`LEASE_NOT_OWNED`);
-  - its pull request merged (`LEASE_STALE`);
+  - its pull request merged, or entered a merge queue through the run's merge
+    step (`LEASE_STALE`);
   - another remediation run of it is still running (`REMEDIATION_BUSY`);
   - `AGENT_REMEDIATION_MAX_ATTEMPTS` runs were already admitted for it
     (`REMEDIATION_LIMIT`; failed attempts count);
   - the policy gate would not allow `update_branch` under the preset now
     (`ACTION_DENIED`).
 
-  The checkout's HEAD and the remote branch must both still be the leased
-  commit (`LEASE_STALE` otherwise). Once the agent succeeds, the runner
+  The checkout's HEAD, the remote branch and the head of the still-open pull
+  request must all be the leased commit (`LEASE_STALE` otherwise; a pull
+  request merged or closed on GitHub also closes the lease). Once the agent succeeds, the runner
   re-runs the verify command and commits on top of that commit. It then pushes
   with a compare-and-swap from the leased commit (`update_push` receipt, gate
   class `update_branch`), never a force push. A branch moved by anyone else

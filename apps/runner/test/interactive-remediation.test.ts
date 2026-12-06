@@ -77,6 +77,8 @@ function setup(options: { policy?: GlobalExecutionPolicy; maxAttempts?: number }
   const calls: Call[] = [];
   const pushes: Record<string, unknown>[] = [];
   const faults = { loseNextPushAnswer: false };
+  // The pull request as GitHub reports it: its head follows the branch the root run pushed.
+  const pull = { state: 'OPEN', branch: '' };
   const handlers: Partial<Record<RunnerOperation, (input: Record<string, unknown>) => AutomationOperationResult>> = {
     exec_run: () => ({ ok: true, data: { output: '', exitCode: 0 } }),
     git_log: () => text(`${checkout.head}\t2026-12-01T00:00:00Z\tdev\tbase`),
@@ -91,6 +93,9 @@ function setup(options: { policy?: GlobalExecutionPolicy; maxAttempts?: number }
     artifacts_snapshot: () => ({ ok: true, data: { artifactId: 'art_1' } }),
     github_read: (input) => {
       if (input.action === 'pr_list') return text('[]');
+      if (input.action === 'pr_view') {
+        return text(JSON.stringify({ number: 31, state: pull.state, headRefName: pull.branch, headRefOid: remote.get(`refs/heads/${pull.branch}`) ?? BASE }));
+      }
       const oid = remote.get(String(input.ref));
       return text(JSON.stringify(oid === undefined ? { exists: false } : { exists: true, oid }));
     },
@@ -116,6 +121,7 @@ function setup(options: { policy?: GlobalExecutionPolicy; maxAttempts?: number }
       return { ok: false, error: { code: 'CONFLICT', retryable: false } };
     }
     remote.set(ref, source);
+    if (input.expectedAbsent === true) pull.branch = ref.replace('refs/heads/', '');
     pushes.push(input);
     calls.push({ operation: 'git_push', input });
     if (faults.loseNextPushAnswer) {
@@ -164,7 +170,7 @@ function setup(options: { policy?: GlobalExecutionPolicy; maxAttempts?: number }
     throw new Error('expected a refusal');
   };
   return {
-    database, broker, policies, admit, checkout, remote, calls, pushes, faults, switches, driver, run, lease, ticks, agentEnds, count,
+    database, broker, policies, admit, checkout, remote, pull, calls, pushes, faults, switches, driver, run, lease, ticks, agentEnds, count,
     shipped, remediate, refusal, makeBroker, makeDriver
   };
 }
@@ -330,6 +336,33 @@ describe('pull request remediation runs', () => {
     // Ticking on finds nothing to do.
     await context.ticks(4);
     expect(context.pushes).toHaveLength(pushesBefore + 1);
+  });
+
+  it.each(['MERGED', 'CLOSED'])('closes the lease and pushes nothing when GitHub reports the pull request %s', async (state) => {
+    const context = setup();
+    const root = await context.shipped();
+    // Merged or closed outside the runner: the branch is still there at the leased commit.
+    context.pull.state = state;
+    const pushesBefore = context.pushes.length;
+    const fix = await context.remediate(root.workflowId);
+    expect(context.run(fix.workflowId)).toMatchObject({ state: 'FAILED', error_code: 'LEASE_STALE', base_oid: null });
+    expect(context.pushes).toHaveLength(pushesBefore);
+    expect(context.count('git_commit')).toBe(1);
+    expect(context.lease(root.workflowId)).toMatchObject({ closed: 1, holder_run_id: null, head_sha: COMMITS[0] });
+    expect(context.refusal(() => context.admit('ship-pr', { remediate: { runId: root.workflowId } })).message).toMatch(/^LEASE_STALE/u);
+  });
+
+  it('stops when the pull request head is not the leased commit', async () => {
+    const context = setup();
+    const root = await context.shipped();
+    const fix = context.admit('ship-pr', { remediate: { runId: root.workflowId } });
+    // GitHub still reports an older head than the branch: the pull request is not on the leased commit.
+    context.pull.branch = 'agent/other';
+    context.agentEnds(fix.agent);
+    await context.ticks(4);
+    expect(context.run(fix.workflowId)).toMatchObject({ state: 'FAILED', error_code: 'LEASE_STALE' });
+    // Not merged or closed, so the lease stays open for a later attempt.
+    expect(context.lease(root.workflowId)).toMatchObject({ closed: 0, holder_run_id: null });
   });
 
   it('refuses ship and remediate together', async () => {

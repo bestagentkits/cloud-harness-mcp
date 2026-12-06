@@ -460,7 +460,7 @@ export class CodingActionBroker implements ActionBroker {
     if (!row || row.workspace_id !== request.workspaceId || row.repository !== repository || row.project_id !== projectId) {
       return forbid('LEASE_NOT_OWNED', 'the run did not create and open a pull request from a branch of this workspace');
     }
-    if (row.closed !== 0) forbid('LEASE_STALE', 'the pull request of this run was merged');
+    if (row.closed !== 0) forbid('LEASE_STALE', 'the pull request of this run was merged, closed or queued to merge');
     if (row.holder_run_id !== null) {
       const holder = this.database.prepare("SELECT 1 AS active FROM interactive_coding_runs WHERE owner_id = ? AND id = ? AND state IN ('RUNNING', 'WAITING_FOR_HUMAN')")
         .get(request.ownerId, row.holder_run_id);
@@ -518,10 +518,13 @@ export class CodingActionBroker implements ActionBroker {
     return Number(result.changes) === 1;
   }
 
-  /** Releases the lease a run held, when the run ends; `merged`: its pull request merged, so the lease closes. */
-  releaseLease(runId: string, merged: boolean): void {
+  /**
+   * Releases the lease a run held, when the run ends; `close`: its pull request merged, was closed, or
+   * entered the merge queue, so the lease closes and no remediation may push to the branch again.
+   */
+  releaseLease(runId: string, close: boolean): void {
     this.database.prepare(`UPDATE interactive_branch_leases SET holder_run_id = NULL, closed = CASE WHEN ? THEN 1 ELSE closed END, updated_at = ?
-      WHERE holder_run_id = ?`).run(merged ? 1 : 0, this.now(), runId);
+      WHERE holder_run_id = ?`).run(close ? 1 : 0, this.now(), runId);
   }
 
   /** The interactive run an agent generation was admitted under, if any. */

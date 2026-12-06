@@ -2059,8 +2059,11 @@ Project execution policy. It never grants anything by itself:
   fail closed until the owner re-applies the preset, which is a confirmed
   weakening. The gate also denies, as a platform invariant whatever the
   policy's branch scope says, an update of a branch outside `agent/` or one
-  carrying a command or paths. The run must start on the leased commit, both
-  in the checkout and on the remote (`LEASE_STALE`). It re-runs the verify
+  carrying a command or paths. The run must start on the leased commit, in
+  the checkout, on the remote and as the head of its still-open pull request
+  (`LEASE_STALE`). A pull request merged or closed on GitHub outside the
+  runner, or one the merge step put in a merge queue (where an update push
+  would drop it), closes the lease for good. It re-runs the verify
   command, commits on top of the leased commit, and pushes through the push
   verifier, which requires that commit as the only parent, so the update is a
   fast-forward. The push itself is `--force-with-lease` with that exact
@@ -2071,8 +2074,8 @@ Project execution policy. It never grants anything by itself:
   lost answer is recognised by the push's idempotency key or by the branch
   already holding the run's commit, and never pushes twice. Turning
   `AGENT_REMEDIATION_ENABLED` (or `AGENT_CODING_ENABLED`) off fails running
-  remediation runs before they push. The update push neither reads nor waits
-  on the pull request's checks or reviews: the compare-and-swap is the
+  remediation runs before they push. The update push itself neither reads nor
+  waits on the pull request's checks or reviews: the compare-and-swap is the
   authority on what it may move, and the next ship-pr or full-autonomy step
   (a human review, or the merge readiness checks) judges the result. Like the
   create push, verify binds to the working tree the agent left, not to a tree

@@ -183,7 +183,8 @@ owner. No MCP tool sets or clears the default.
   re-runs verify and updates the branch with a compare-and-swap push, never a
   force push. `governedRun.remediation` shows `{attempt, maxAttempts}`.
   Report these refusals to the owner instead of retrying around them:
-  `LEASE_STALE` (someone else moved the branch, or the pull request merged),
+  `LEASE_STALE` (someone else moved the branch, or the pull request merged,
+  closed or entered a merge queue),
   `REMEDIATION_LIMIT` (attempts exhausted), `REMEDIATION_BUSY` (another
   remediation run is still running: wait for it), `LEASE_NOT_OWNED` (that run
   opened no pull request here), `REMEDIATION_DISABLED`, and `ACTION_DENIED`
