@@ -195,8 +195,15 @@ export const RunnerAgentLimitsSchema = z.object({
   maxCostMicrosPerLineage: z.preprocess(
     (value) => (typeof value === 'string' && value.trim() === '' ? Number.NaN : value),
     z.coerce.number().int().min(0).max(MODEL_SPEND_LIMIT_MAX_MICROS).optional()
-  )
+  ),
+  // Stuck-loop guard: identical failing tool calls (same operation, input, error and output head)
+  // after which the runner steers the agent once, then ends it with STUCK_LOOP. 0 turns a step off.
+  stuckLoopSteerAfter: z.coerce.number().int().min(0).max(100).default(3),
+  stuckLoopStopAfter: z.coerce.number().int().min(0).max(100).default(6)
 }).strict().superRefine((limits, context) => {
+  if (limits.stuckLoopStopAfter !== 0 && limits.stuckLoopSteerAfter !== 0 && limits.stuckLoopStopAfter <= limits.stuckLoopSteerAfter) {
+    context.addIssue({ code: 'custom', path: ['stuckLoopStopAfter'], message: 'the stuck-loop stop threshold must be above the steer threshold' });
+  }
   if (limits.minTtlSeconds > limits.maxTtlSeconds) {
     context.addIssue({ code: 'custom', path: ['minTtlSeconds'], message: 'minimum agent TTL cannot exceed maximum agent TTL' });
   }

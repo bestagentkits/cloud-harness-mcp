@@ -1049,11 +1049,12 @@ describe('contracts', () => {
     const specs = Object.fromEntries(TOOL_SPECS.filter(({ name }) => name.startsWith('agent_')).map((spec) => [spec.name, spec]));
     expect(Object.keys(specs).sort()).toEqual([
       'agent_cancel', 'agent_events', 'agent_list', 'agent_logs', 'agent_message', 'agent_result', 'agent_spawn', 'agent_status',
-      'agent_trace_export', 'agent_trace_get', 'agent_trace_spans', 'agent_traces_list'
+      'agent_trace_export', 'agent_verify', 'agent_trace_get', 'agent_trace_spans', 'agent_traces_list'
     ].sort());
     expect(specs.agent_spawn).toMatchObject({ title: 'Spawn coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_message).toMatchObject({ title: 'Message coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_cancel).toMatchObject({ title: 'Cancel coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: false });
+    expect(specs.agent_verify).toMatchObject({ title: 'Verify coding agent mission', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     for (const name of ['agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_list', 'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export']) {
       expect(specs[name]).toMatchObject({ readOnly: true, destructive: false, idempotent: true, openWorld: false });
     }

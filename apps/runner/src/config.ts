@@ -150,7 +150,9 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     'AGENT_MISSIONS_ENABLED',
     'AGENT_DURABLE_MAX_LINEAGE_BYTES',
     'AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE',
-    'AGENT_MAX_COST_MICROS_PER_LINEAGE'
+    'AGENT_MAX_COST_MICROS_PER_LINEAGE',
+    'AGENT_STUCK_LOOP_STEER_AFTER',
+    'AGENT_STUCK_LOOP_STOP_AFTER'
   ].some((name) => process.env[name] !== undefined);
   const config = RunnerConfigSchema.parse({
     authMode: process.env.AUTH_MODE,
@@ -286,7 +288,9 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
         maxDurableLineageBytes: process.env.AGENT_DURABLE_MAX_LINEAGE_BYTES,
         maxReceiptBytesPerLineage: process.env.AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE,
         // An empty or whitespace value must not coerce to 0, which would refuse every paid agent spawn.
-        maxCostMicrosPerLineage: process.env.AGENT_MAX_COST_MICROS_PER_LINEAGE?.trim() || undefined
+        maxCostMicrosPerLineage: process.env.AGENT_MAX_COST_MICROS_PER_LINEAGE?.trim() || undefined,
+        stuckLoopSteerAfter: process.env.AGENT_STUCK_LOOP_STEER_AFTER?.trim() || undefined,
+        stuckLoopStopAfter: process.env.AGENT_STUCK_LOOP_STOP_AFTER?.trim() || undefined
       }
     } : undefined,
     agentPoliciesEnabled: process.env.AGENT_POLICIES_ENABLED,

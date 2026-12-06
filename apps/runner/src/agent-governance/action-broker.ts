@@ -164,6 +164,8 @@ export type AgentToolRequest = {
   requestId: string;
   operation: AgentProxyOperation;
   toolInput: Record<string, unknown>;
+  /** Set for a mission member confined to its linked worktree; the proxy scopes the call to it. */
+  worktree?: string | undefined;
   usage: CodingUsage;
   signal: AbortSignal;
 };

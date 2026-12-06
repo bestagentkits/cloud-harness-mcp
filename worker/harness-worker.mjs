@@ -278,6 +278,9 @@ function execEnvironment(env) {
   return result;
 }
 
+/** The fixed author of runner-made mission commits and merges. */
+const MISSION_GIT_AUTHOR = Object.freeze({ name: 'Cloud Harness Mission', email: 'mission@cloud-harness.invalid' });
+
 const gitArgs = (args) => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', ...args];
 async function git(args, options = {}) {
   return await command('git', gitArgs(args), { ...options, env: { ...gitEnvironment, ...options.env } });
@@ -2163,6 +2166,102 @@ const handlers = {
       return ok('Remote-tracking ref updated', { ref, commit });
     }
     return fail('INVALID_INPUT', `unsupported recovery mode ${mode}`);
+  },
+  /**
+   * Runner-internal Git steps of a mission: never an MCP tool. Every call names its Git directory and
+   * work tree explicitly, so a `.git` file an agent rewrote inside its worktree cannot redirect it, runs
+   * with hooks and fsmonitor off, and commits and merges under a fixed author.
+   */
+  async mission_git(input) {
+    const action = input?.action;
+    const root = getWorkspaceRoot();
+    const common = resolve(root, '.git');
+    const name = input?.name;
+    const validName = (value) => typeof value === 'string' && /^mission-[a-z0-9]{8,40}-[a-z0-9]{8,40}$/u.test(value);
+    const validSha = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value);
+    const identity = ['-c', `user.name=${MISSION_GIT_AUTHOR.name}`, '-c', `user.email=${MISSION_GIT_AUTHOR.email}`, '-c', 'commit.gpgsign=false'];
+    const main = (args, options = {}) => git([`--git-dir=${common}`, `--work-tree=${root}`, ...args], options);
+    const inWorktree = (worktree, args, options = {}) => git(
+      [`--git-dir=${resolve(common, 'worktrees', worktree)}`, `--work-tree=${resolve(root, '.worktrees', worktree)}`, ...args],
+      { ...options, cwd: resolve(root, '.worktrees', worktree) }
+    );
+    const head = async (run) => {
+      const result = await run(['rev-parse', '--verify', 'HEAD^{commit}']);
+      const sha = result.output.trim();
+      return result.exitCode === 0 && validSha(sha) ? sha : null;
+    };
+    if (action === 'head') {
+      const sha = await head(main);
+      return sha ? ok('Mission head', { sha }) : fail('CONFLICT', 'the checkout has no commit');
+    }
+    if (action === 'prepare') {
+      if (!validName(name)) return fail('INVALID_INPUT', 'invalid mission worktree name');
+      if (input.base !== undefined && !validSha(input.base)) return fail('INVALID_INPUT', 'invalid base commit');
+      // Linked worktrees are kept out of the checkout's own status and commits.
+      const exclude = resolve(common, 'info', 'exclude');
+      await mkdir(dirname(exclude), { recursive: true });
+      const existing = await readFile(exclude, 'utf8').catch(() => '');
+      if (!existing.split('\n').includes('/.worktrees/')) await writeFile(exclude, `${existing}${existing === '' || existing.endsWith('\n') ? '' : '\n'}/.worktrees/\n`);
+      const location = resolve(root, '.worktrees', name);
+      if (existsSync(resolve(common, 'worktrees', name)) && existsSync(location)) {
+        const sha = await head((args) => inWorktree(name, args));
+        return sha ? ok('Mission worktree ready', { name, path: `.worktrees/${name}`, branch: name, baseSha: sha, reused: true }) : fail('CONFLICT', 'mission worktree has no commit');
+      }
+      await safePath('.worktrees', true).then((path) => mkdir(path, { recursive: true }));
+      const base = input.base ?? await head(main);
+      if (!base) return fail('CONFLICT', 'the checkout has no commit to base a worktree on');
+      const created = await main(['worktree', 'add', '--quiet', '-b', name, `.worktrees/${name}`, base], { cwd: root });
+      if (created.exitCode !== 0) return fail('CONFLICT', created.output || 'mission worktree creation failed');
+      return ok('Mission worktree ready', { name, path: `.worktrees/${name}`, branch: name, baseSha: base, reused: false });
+    }
+    if (action === 'commit') {
+      const worktree = input.worktree ?? null;
+      if (worktree !== null && !validName(worktree)) return fail('INVALID_INPUT', 'invalid mission worktree name');
+      if (typeof input.message !== 'string' || input.message.length === 0 || input.message.length > 2_000) return fail('INVALID_INPUT', 'invalid commit message');
+      const run = worktree === null ? main : (args, options) => inWorktree(worktree, args, options);
+      const status = await run(['status', '--porcelain', '-z', '--untracked-files=all'], { includeStderr: false });
+      if (status.exitCode !== 0) return fail('CONFLICT', 'git status failed');
+      if (status.output.length === 0) {
+        const sha = await head(run);
+        return sha ? ok('Nothing to commit', { committed: false, sha }) : fail('CONFLICT', 'no commit');
+      }
+      const added = await run(['add', '--all']);
+      if (added.exitCode !== 0) return fail('CONFLICT', added.output || 'git add failed');
+      const committed = await run([...identity, 'commit', '--quiet', '--no-verify', '--no-gpg-sign', '-m', input.message]);
+      if (committed.exitCode !== 0) return fail('CONFLICT', committed.output || 'git commit failed');
+      const sha = await head(run);
+      return sha ? ok('Mission commit created', { committed: true, sha }) : fail('CONFLICT', 'commit not found');
+    }
+    if (action === 'merge') {
+      if (!validName(input.branch)) return fail('INVALID_INPUT', 'invalid mission branch');
+      if (typeof input.message !== 'string' || input.message.length === 0 || input.message.length > 2_000) return fail('INVALID_INPUT', 'invalid merge message');
+      const before = await head(main);
+      if (!before) return fail('CONFLICT', 'the checkout has no commit');
+      const merged = await main([...identity, 'merge', '--no-ff', '--no-edit', '--no-verify', '--no-gpg-sign', '-m', input.message, `refs/heads/${input.branch}`], { cwd: root, timeoutMs: 120_000 });
+      if (merged.exitCode === 0) {
+        const after = await head(main);
+        return after ? ok('Mission branch merged', { merged: true, sha: after, conflicts: [] }) : fail('CONFLICT', 'merge commit not found');
+      }
+      const unmerged = await main(['diff', '--name-only', '-z', '--diff-filter=U'], { includeStderr: false });
+      const conflicts = unmerged.output.split('\0').filter(Boolean).slice(0, 50);
+      await main(['merge', '--abort'], { cwd: root });
+      const reset = await main(['reset', '--hard', '--quiet', before], { cwd: root });
+      if (reset.exitCode !== 0) return fail('CONFLICT', 'merge failed and the checkout could not be reset');
+      return ok('Mission branch conflicts', { merged: false, sha: before, conflicts });
+    }
+    if (action === 'reset') {
+      if (!validSha(input.sha)) return fail('INVALID_INPUT', 'invalid commit');
+      const reset = await main(['reset', '--hard', '--quiet', input.sha], { cwd: root });
+      return reset.exitCode === 0 ? ok('Checkout reset', { sha: input.sha }) : fail('CONFLICT', 'reset failed');
+    }
+    if (action === 'changed_paths') {
+      if (!validSha(input.base)) return fail('INVALID_INPUT', 'invalid base commit');
+      const diff = await main(['diff', '--name-only', '-z', '--no-renames', input.base, 'HEAD'], { includeStderr: false, maxBytes: 1_048_576 });
+      if (diff.exitCode !== 0) return fail('CONFLICT', 'git diff failed');
+      const paths = diff.output.split('\0').filter(Boolean);
+      return ok('Changed paths', { paths: paths.slice(0, 5_000), truncated: diff.truncated || paths.length > 5_000 });
+    }
+    return fail('INVALID_INPUT', 'unsupported mission git action');
   },
 };
 
