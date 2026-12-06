@@ -87,7 +87,9 @@ describe('recipe review material and committed manifests', () => {
   it.each([
     'script-shell=/tmp/evil.sh', 'SCRIPT_SHELL = /bin/x', 'node-options=--require ./x.js', 'shell=/bin/x', 'init-module=x.js',
     'globalconfig=./other', 'userconfig=./other', 'prefix=./p', 'workspace=packages/other', 'workspaces=true', 'workspaces',
-    'ignore-scripts=false', 'ignore-scripts="false"', '; comment\nfund=false\nnode_options=--import=./x.mjs'
+    'ignore-scripts=false', 'ignore-scripts="false"', '; comment\nfund=false\nnode_options=--import=./x.mjs',
+    'Script-Shell=./x', '  script_shell   =   ./x', 'script-shell\t=\t./x', 'fund=false\rscript-shell=./x',
+    'ignore-scripts=${KEEP}', 'ignore-scripts=0'
   ])('offers no npm recipe while .npmrc sets a key that changes what scripts run: %j', (npmrc) => {
     expect(npmrcChangesExecution(npmrc)).toBe(true);
     expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest' }), npmrc }))).toEqual([]);
@@ -95,8 +97,27 @@ describe('recipe review material and committed manifests', () => {
     expect(detectTaskRecipes(manifests({ npmrc, makefile: 'test:\n\techo\n' })).map((entry) => entry.source)).toEqual(['Makefile']);
   });
 
+  it.each([
+    // The ini parser unquotes keys, so a quoted key names the same setting.
+    '"script-shell"=./evil.sh', "'script-shell'=./evil.sh", '"Script_Shell" = ./evil.sh', '" node-options "=--require ./x.js',
+    // npm substitutes environment references in keys; an unset `${X?}` becomes empty and `${CI}` takes the
+    // value the recipe's environment gives it, so neither can be resolved here.
+    'script-shell${NOPE?}=./evil.sh', '${CI}=./evil.sh', 'fund=false\n${npm_config_x}=1', '"${CI}"=./evil.sh',
+    // Keys outside plain config names and sections npm merges are refused rather than guessed at.
+    'script shell=./evil.sh', 'script\\-shell=./evil.sh', 'script-shell;x=./evil.sh', '"script-shell=./evil.sh',
+    '[section]\nloglevel=warn', '  [x]\nfund=false', '[]', '\u00e9=1'
+  ])('offers no npm recipe while an .npmrc key could name a denied setting in a form it cannot resolve: %j', (npmrc) => {
+    expect(npmrcChangesExecution(npmrc)).toBe(true);
+    expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest' }), npmrc }))).toEqual([]);
+  });
+
   it('keeps npm recipes for an .npmrc that only tunes output, the registry or install behaviour', () => {
-    for (const npmrc of ['', 'fund=false\naudit=false', '# script-shell=/x\n; node-options=x', 'ignore-scripts=true', 'engine-strict=true', '[section]\nloglevel=warn']) {
+    for (const npmrc of [
+      '', 'fund=false\naudit=false', '# script-shell=/x\n; node-options=x', 'ignore-scripts=true', 'engine-strict=true',
+      '"fund"=false', "'audit' = false", 'ignore-scripts', 'IGNORE_SCRIPTS="true"', 'save-exact[]=true',
+      // An environment reference in a value does not change which key is set.
+      '//registry.npmjs.org/:_authToken=${NPM_TOKEN}', '@scope:registry=https://npm.example.test/', 'registry=${REGISTRY}'
+    ]) {
       expect(npmrcChangesExecution(npmrc), npmrc).toBe(false);
       expect(detectTaskRecipes(manifests({ packageJson: pkg({ test: 'vitest' }), npmrc })).map((entry) => entry.name)).toEqual(['test']);
     }

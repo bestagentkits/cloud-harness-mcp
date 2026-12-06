@@ -157,6 +157,13 @@ describe('task_recipe', () => {
     writeFileSync(join(checkout, '.npmrc'), 'script-shell=/tmp/evil\n');
     commit(checkout);
     await expect(context.service.execute(principal, 'task_recipe', { workspaceId, action: 'run', name: 'test' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    // So does one that names such a key quoted or through an environment reference npm resolves at run time.
+    for (const npmrc of ['"script-shell"=./evil.sh\n', "'Script_Shell' = ./evil.sh\n", 'script-shell${NOPE?}=./evil.sh\n', '${CI}=./evil.sh\n']) {
+      writeFileSync(join(checkout, '.npmrc'), npmrc);
+      commit(checkout);
+      await expect(context.service.execute(principal, 'task_recipe', { workspaceId, action: 'run', name: 'test' }), npmrc)
+        .rejects.toMatchObject({ code: 'NOT_FOUND' });
+    }
     expect(execCalls()).toHaveLength(0);
   });
 
