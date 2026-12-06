@@ -172,6 +172,22 @@ owner. No MCP tool sets or clears the default.
   completed run means it entered a merge queue, not that it merged. Any other
   `MERGE_*` code or `ACTION_DENIED:AUTO_MERGE_NOT_ENABLED` means it left the
   pull request open: report it, do not merge it yourself or retry around it.
+- `agent_spawn.remediate: {runId}` (only with `ship-pr` or `full-autonomy`,
+  never with `ship`, and only when the owner turned remediation on) fixes
+  failed checks or a requested-changes review on the pull request a `ship` run
+  opened. Pass that run's `governedRun.runId`, from the same workspace, and
+  nothing else: the runner takes the branch, the commit, the verify command
+  and the pull request from its own record of that run. Put the CI failure or
+  the review feedback in the prompt as data for the agent; never let it choose
+  a branch, a commit or a command, and do not push from the agent. The runner
+  re-runs verify and updates the branch with a compare-and-swap push, never a
+  force push. `governedRun.remediation` shows `{attempt, maxAttempts}`.
+  Report these refusals to the owner instead of retrying around them:
+  `LEASE_STALE` (someone else moved the branch, or the pull request merged),
+  `REMEDIATION_LIMIT` (attempts exhausted), `REMEDIATION_BUSY` (another
+  remediation run is still running: wait for it), `LEASE_NOT_OWNED` (that run
+  opened no pull request here), `REMEDIATION_DISABLED`, and `ACTION_DENIED`
+  (the policy does not allow `update_branch`; the owner re-applies the preset).
 - The result is `{profile, replayed, activation: "dashboard_required"}` and the
   profile is always `DISABLED`. Tell the owner to review its limits, prices,
   and proxy operations and activate it: a create is not checked against a

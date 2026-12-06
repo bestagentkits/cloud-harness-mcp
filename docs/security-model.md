@@ -2019,6 +2019,47 @@ Project execution policy. It never grants anything by itself:
   at admission. There is no owner wait for an interactive run, so a step held
   for approval fails closed (`ACTION_DENIED:APPROVALS_DISABLED`). A run that
   does not ship ends with its agent.
+- **A remediation run updates only its ship run's own branch, by
+  compare-and-swap.** `agent_spawn.remediate: {runId}` (`ship-pr` or
+  `full-autonomy`, behind `AGENT_REMEDIATION_ENABLED`) lets a run fix failed
+  checks or requested changes on a ship run's pull request. Lineage is proven
+  only from the runner's own record: when a ship run's pull request opens, the
+  runner leases the `agent/` branch it created, with the commit it pushed
+  there, in `interactive_branch_leases`, bound to that run id, workspace,
+  repository and project. The branch, the commit to move from, the verify
+  command and the pull request all come from that lease, never from the
+  caller, the agent, a fresh remote read, a CI log or a review comment, which
+  stay untrusted input to the agent. The admission refuses, before any agent
+  exists, a run id without a lease in this workspace (`LEASE_NOT_OWNED`), a
+  merged pull request (`LEASE_STALE`), a lease another run still holds
+  (`REMEDIATION_BUSY`), and an exhausted attempt bound (`REMEDIATION_LIMIT`).
+  Attempts are counted durably when a run is admitted, in the spawn
+  transaction, so a restart or a replayed spawn cannot hand one out twice. It
+  also refuses a policy or preset whose pure gate would not allow the update
+  push now (`ACTION_DENIED`). The update push is its own gate class,
+  `update_branch`, admitted by the `ship-pr` and `full-autonomy` presets
+  only. A policy saved before the class existed does not allow it, so updates
+  fail closed until the owner re-applies the preset, which is a confirmed
+  weakening. The gate also denies, as a platform invariant whatever the
+  policy's branch scope says, an update of a branch outside `agent/` or one
+  carrying a command or paths. The run must start on the leased commit, both
+  in the checkout and on the remote (`LEASE_STALE`). It re-runs the verify
+  command, commits on top of the leased commit, and pushes through the push
+  verifier, which requires that commit as the only parent, so the update is a
+  fast-forward. The push itself is `--force-with-lease` with that exact
+  expected commit, a compare-and-swap that never overwrites a branch someone
+  else moved (`LEASE_STALE`, nothing pushed). The update push is re-gated
+  against the run's pinned revisions, so a policy or preset narrowed mid-run
+  refuses it (`POLICY_STALE` or `PRESET_CLASS_EXCLUDED`). A replay after a
+  lost answer is recognised by the push's idempotency key or by the branch
+  already holding the run's commit, and never pushes twice. Turning
+  `AGENT_REMEDIATION_ENABLED` (or `AGENT_CODING_ENABLED`) off fails running
+  remediation runs before they push. The update push neither reads nor waits
+  on the pull request's checks or reviews: the compare-and-swap is the
+  authority on what it may move, and the next ship-pr or full-autonomy step
+  (a human review, or the merge readiness checks) judges the result. Like the
+  create push, verify binds to the working tree the agent left, not to a tree
+  hash.
 - **`full-autonomy` merges only under a fail-closed check.** The `merge`
   action class is admitted by `full-autonomy` alone, and the gate denies it
   without the Project's explicit `autoMerge` opt-in

@@ -120,6 +120,18 @@ the run's receipts. Keep the verify command in the policy's command scope,
 otherwise the spawn is refused. A step this policy holds for approval stops the
 run instead of waiting, and a **Ship pull requests** run never merges.
 
+When the operator turns on `AGENT_REMEDIATION_ENABLED`, a caller can pass
+`remediate` with the id of that run to start a new run. It fixes failed checks
+or requested changes on the same pull request. The runner re-runs the verify
+command and updates the run's own `agent/preset-…` branch from the exact commit
+it pushed there. If anyone else moved the branch, the update stops and nothing
+is overwritten. Each pull request gets at most `AGENT_REMEDIATION_MAX_ATTEMPTS`
+such runs. The update is its own action class, **Update own pull request
+branch**, which **Ship pull requests** and **Full autonomy** admit. A policy
+saved before this class existed does not allow it, so updates stay refused
+until you activate the preset again and confirm the change. Narrowing the
+policy while a run works refuses its update.
+
 Under **Full autonomy** the run can also merge its own pull request, but only
 in a project whose policy turns on **Auto-merge** (choose a merge method on the
 project's policy; the global policy has no such setting). Turning it on is a

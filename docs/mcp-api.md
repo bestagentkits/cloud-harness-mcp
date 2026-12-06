@@ -510,6 +510,37 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   spend in each window; no MCP tool changes them. The owner manages them
   through the dashboard routes described in
   [Models & Budgets](../docs-site/dashboard/models.md#spend-policies).
+- `agent_spawn.remediate` (optional, `{runId}`; `AGENT_REMEDIATION_ENABLED`)
+  starts a remediation run that fixes failed checks or a requested-changes
+  review on the pull request an earlier `ship` run opened. It needs preset
+  `ship-pr` or `full-autonomy` and excludes `ship` (`FORBIDDEN` and
+  `INVALID_INPUT` otherwise). `runId` is the ship run's `governedRun.runId`
+  (or a remediation run's, which resolves to the same ship run). The caller
+  names nothing else: the branch, the commit to move from, the verify command,
+  the base branch and the pull request come from the runner's lease of that
+  ship run, recorded when its pull request opened. The spawn is `FORBIDDEN`
+  before any agent exists, with the code at the start of the message, when:
+  - remediation is off (`REMEDIATION_DISABLED`);
+  - the run did not open a pull request from a branch of this workspace,
+    repository and project (`LEASE_NOT_OWNED`);
+  - its pull request merged (`LEASE_STALE`);
+  - another remediation run of it is still running (`REMEDIATION_BUSY`);
+  - `AGENT_REMEDIATION_MAX_ATTEMPTS` runs were already admitted for it
+    (`REMEDIATION_LIMIT`; failed attempts count);
+  - the policy gate would not allow `update_branch` under the preset now
+    (`ACTION_DENIED`).
+
+  The checkout's HEAD and the remote branch must both still be the leased
+  commit (`LEASE_STALE` otherwise). Once the agent succeeds, the runner
+  re-runs the verify command and commits on top of that commit. It then pushes
+  with a compare-and-swap from the leased commit (`update_push` receipt, gate
+  class `update_branch`), never a force push. A branch moved by anyone else
+  fails the run with `LEASE_STALE` and is left as it is, and a replay after a
+  lost answer never pushes twice. The run completes on the same pull request.
+  A `full-autonomy` remediation run then enters the same `MERGE` phase.
+  `governedRun.remediation` reports `{runId, attempt, maxAttempts}` for a
+  remediation run. CI logs and review comments are the agent's input only:
+  they never select the branch, the commit or the verify command.
 - `dependencyBootstrap` (optional, no default in the schema, so an omitted
   value keeps the idempotency payload unchanged) controls the first phase on a
   `dependency-access` workspace. The runner treats an omitted value as `auto`,
