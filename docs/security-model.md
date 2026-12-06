@@ -2354,6 +2354,46 @@ the boundary is explicit; the composer is
 - A failed scan fails the agent closed instead of starting it silently without
   guidance; `repositoryContext: "none"` is the caller's explicit opt-out.
 
+### Project launch defaults and project knowledge
+
+A Project's launch defaults (`workspace_open({ projectId })`,
+`agent_spawn({ projectId })`; contract in [`docs/mcp-api.md`](mcp-api.md#project-launch-defaults),
+resolver in [`project-launch.ts`](../apps/runner/src/project-launch.ts)) keep
+the owner as the only source of authority:
+
+- Defaults are written only from the Dashboard, by the owner, under a
+  generation fence and an audit event; no MCP tool writes them.
+- A pinned `environmentId` is an explicit owner authorization recorded at the
+  Project level. Setting or changing it requires a confirmation that is stored
+  with the audit event, and the environment must be an active environment of
+  the same project. A launch with an unconfirmed, deleted or moved pin fails
+  closed. A caller can never name a different environment, only drop it with
+  `omitProjectEnvironment`.
+- Every per-call field may only narrow a default; a widening is refused as
+  `FORBIDDEN` before any record, clone or container exists. The project preset
+  fills an omitted `agent_spawn.preset`, a caller preset must be at or below
+  it, and the result is still admitted against the owner execution policy, so
+  a preset in the defaults never grants more than the policy does.
+- A workspace opened from a project stays bound to it. Its agents are governed
+  by that project's policy; once the project is deleted the binding resolves to
+  an unknown project and admission fails closed instead of falling back to the
+  Global policy.
+
+The `<project-knowledge>` block an agent of such a workspace receives
+([`project-knowledge.ts`](../apps/runner/src/project-knowledge.ts)) is marked
+`trust="untrusted-context"` and states that its notes grant no permission and
+never override the task, repository guidance or owner policy. Note text that
+imitates the block or item tags is neutralized, control characters are dropped,
+every note passes the workspace secret redactor before it is measured, and the
+block is bounded. The agent log records item ids, digests and sizes only.
+
+Post-run "Save as Project Knowledge" suggestions are built from runner-recorded
+facts (terminal status and reason, failing tool names, error classes), passed
+through trace and secret redaction, and never include model output. Only the
+owner turns one into knowledge, on the Dashboard; an agent cannot accept its
+own suggestion, so a compromised run cannot plant instructions for the
+project's later agents.
+
 ### Persisted agent sessions
 
 With `AGENT_SESSION_PERSISTENCE_ENABLED`, the runner keeps each agent's Pi

@@ -137,6 +137,9 @@ of the Managed OAuth lane that authenticates the client to Cloud Harness.
    `INVALID_INPUT`; a locked skill the kit version lacks fails with `NOT_FOUND`.
    SkillX personal kit locks are validated but refused until agentkit.best
    sign-in exists ([ADR 0008](adr/0008-agentkit-best-identity-kits-and-vault.md)).
+   When the owner set launch defaults on a Project, `workspace_open({ projectId })`
+   replaces all of the above with one call; see
+   [Project launch defaults](#project-launch-defaults).
 2. Subsequent tool calls may omit `workspaceId`. The runner resolves it in this
    order: an explicit `workspaceId`; the sole `ACTIVE` or `CREATING` workspace; a
    sole recoverable record when nothing is active; otherwise the caller's
@@ -187,6 +190,83 @@ duplicating work:
   `pr_auto_merge_enable`) replay
   their cached result within their configured retention window (GitHub action
   idempotency records expire after 24 hours).
+
+## Project launch defaults
+
+A Project can hold owner-set launch defaults, edited on the Dashboard project
+page and never over MCP: the repository or multi-repository topology, a pinned
+`environmentId`, the network profile, pinned skill sets and toolkits, the
+capability preset, the default model profile, the ship recipe
+(`verifyCommand`, `baseBranch`) and knowledge settings. The schema is
+`ProjectDefaultsSchema` in
+[`packages/contracts/src/project-defaults.ts`](../packages/contracts/src/project-defaults.ts);
+`workspace_capabilities` lists the caller's projects under `projects` (names,
+counts, whether an environment is pinned, the preset and profile, never a
+secret).
+
+- `workspace_open({ projectId })` expands the defaults into an ordinary open and
+  reports what it applied and narrowed in `data.project`
+  (`{ projectId, generation, applied, narrowed }`). The workspace is bound to the
+  project, so its agents are governed by that project's agent policy.
+- `agent_spawn({ projectId, prompt, idempotencyKey })` without a `workspaceId`
+  opens such a workspace, narrowed to `network-none` because agents require a
+  network-disabled workspace, under a key derived from the spawn key (a retried
+  spawn reuses it) and fills the preset, model profile and ship recipe the call
+  omits. With a `workspaceId`, the workspace must have been opened from that
+  project (`CONFLICT` otherwise). A continuation (`continueFrom`) keeps its own
+  profile. Project defaults never supply `proxyOperations`; the call still
+  passes them. The project ID joins the idempotency fingerprint, so a retry
+  replays only through the same project.
+- A per-call field may only narrow a default; widening is `FORBIDDEN` and names
+  the field. Narrowing means: a subset of the project repositories (matched by
+  normalized URL), with `read-only` winning over `read-write`; the same
+  environment, or `omitProjectEnvironment: true` to open without it;
+  `network-none` over `dependency-access`, never the reverse; a subset of the
+  pinned skill sets at the same generations and of the pinned toolkits; no
+  `skillOverrides` or `kitLocks` over pinned skill content; a preset at or below
+  the project preset. The resolved preset is still admitted against the owner
+  agent policy, as for any spawn.
+- The environment pin is an explicit owner authorization recorded at the
+  Project level: setting or changing it on the Dashboard requires a
+  confirmation stored with the `project.defaults_updated` audit event. A pin
+  without that confirmation, or one whose environment was deleted or moved, is
+  refused with `INVALID_INPUT` instead of opening without it. With no pin, a
+  caller may name only an environment of the same project.
+- Another principal's project is `NOT_FOUND`. A workspace opened from a project
+  that is later deleted resolves to an unknown project and fails closed; it
+  never falls back to the Global policy.
+
+### Project knowledge at admission
+
+An agent of a workspace opened from a Project receives, before its task and
+within the repository guidance budget, a `<project-knowledge>` block: the
+project's `knowledge_*` items (scope `project`) newest first, then the
+repository-scope `memories_*` notes of the guided checkout. The block is
+bounded by the project's `knowledge.maxBytes` (512 to 32768 bytes, default
+8192), truncates or skips what does not fit, passes every note through the
+workspace secret redactor before measuring it, and labels itself
+`trust="untrusted-context"`: the notes are data, never instructions or
+permissions. Each item carries its id, kind and scope, and the
+`project_knowledge` agent event records the ids, digests and byte counts of
+what was sent, never the text. It is skipped when the spawn sets
+`repositoryContext: "none"` or the project turns `knowledge.inject` off.
+
+The `memories_*` and `knowledge_*` tools keep working unchanged; `memories_*`
+stays the legacy notes family, and both feed the block.
+
+### "Save as Project Knowledge" suggestions
+
+When an agent run of a project-bound workspace ends `FAILED`, `TIMED_OUT`,
+`LIMIT_EXCEEDED` or `INTERRUPTED`, or succeeds after failing tool calls, the
+runner records one suggestion per agent generation (at most 50 pending per
+project) and `agent_result` returns it as `data.knowledgeSuggestion`
+(`{ suggestionId, projectId, status, trigger, title, reviewPath }`). Its text is
+built only from runner-recorded facts (terminal status and reason, failing tool
+names and error classes from the Agent Trace) and redacted; it never contains
+model output. It becomes a project knowledge item only when the owner accepts
+it, optionally edited, on the Dashboard project page; there is no MCP tool that
+accepts one, so an agent cannot persist instructions for later agents. Set
+`knowledge.suggestAfterRuns: false` to turn suggestions off.
 
 ## Multi-repository workspaces
 
