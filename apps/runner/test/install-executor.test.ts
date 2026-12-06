@@ -98,6 +98,12 @@ describe('install container', () => {
     expect(() => npmInstallContainerArgs({ ...spec, workspacePath: 'relative/path' })).toThrow(HarnessError);
     expect(() => npmInstallContainerArgs({ ...spec, workspacePath: '/jobs/a,readonly=false' })).toThrow(HarnessError);
     expect(() => npmInstallContainerArgs({ ...spec, registry: 'https://user:pw@registry.npmjs.org/' })).toThrow(HarnessError);
+    expect(() => npmInstallContainerArgs({ ...spec, lockfileSha256: '--rm' })).toThrow(HarnessError);
+  });
+
+  it('passes the admitted lockfile digest as a positional argument after the registry', () => {
+    const digest = 'a'.repeat(64);
+    expect(npmInstallContainerArgs({ ...spec, lockfileSha256: digest }).slice(-5)).toEqual(['-c', NPM_LOCKFILE_INSTALL_SCRIPT, 'coding-install', REGISTRY, digest]);
   });
 });
 
@@ -155,7 +161,7 @@ describe.skipIf(!npmAvailable)('the npm lockfile install script', () => {
     return root;
   }
 
-  const run = (root: string) => spawnSync('sh', ['-c', NPM_LOCKFILE_INSTALL_SCRIPT, 'coding-install', REGISTRY], {
+  const run = (root: string, ...extra: string[]) => spawnSync('sh', ['-c', NPM_LOCKFILE_INSTALL_SCRIPT, 'coding-install', REGISTRY, ...extra], {
     cwd: root, encoding: 'utf8', env: { ...process.env, HOME: join(root, '.home') }, timeout: 120_000
   });
 
@@ -167,6 +173,19 @@ describe.skipIf(!npmAvailable)('the npm lockfile install script', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(existsSync(join(root, NPM_INSTALL_STAGE))).toBe(false);
     expect(readFileSync(join(root, '.git', 'info', 'exclude'), 'utf8').split('\n')).toEqual(expect.arrayContaining(['/node_modules/', `/${NPM_INSTALL_STAGE}/`]));
+  });
+
+  it('installs only the lockfile bytes the runner admitted', () => {
+    const root = checkout();
+    const admitted = createHash('sha256').update(readFileSync(join(root, 'package-lock.json'))).digest('hex');
+    const installed = run(root, admitted);
+    expect(installed.status, installed.stderr).toBe(0);
+    // A lockfile swapped on the shared mount after its admission is refused before npm runs.
+    writeFileSync(join(root, 'package-lock.json'), readFileSync(join(root, 'package-lock.json'), 'utf8').replace('"app"', '"app" '));
+    const refused = run(root, admitted);
+    expect(refused.status).toBe(66);
+    expect(refused.stderr).toContain('package-lock.json changed after it was admitted');
+    expect(existsSync(join(root, NPM_INSTALL_STAGE))).toBe(false);
   });
 
   it('refuses a checkout with an npm-shrinkwrap.json before npm runs', () => {

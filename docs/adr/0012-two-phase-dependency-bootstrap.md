@@ -27,7 +27,9 @@ access in either one:
    `package-lock.json`, with empty user and global npm configs, so the
    checkout's `.npmrc` and other files are not read. A checkout with an
    `npm-shrinkwrap.json` is refused, because npm would prefer it over the
-   admitted lockfile.
+   admitted lockfile. The helper copies the lockfile from the shared mount
+   again, so the runner passes it the SHA-256 of the bytes it admitted, and
+   the install stops when the staged copy differs before or after `npm ci`.
 2. **Run (phase two).** The runner hands the checkout to a network-disabled
    tool sandbox, `cloud-harness-ag-<workspace>`, and every tool call of every
    agent on that workspace runs there instead of in the networked executor

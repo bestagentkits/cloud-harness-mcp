@@ -1234,19 +1234,21 @@ export class WorkspaceService {
       if (mode === 'lockfile') throw new HarnessError('CONFLICT', `dependencyBootstrap "lockfile" needs ${NPM_LOCKFILE} at the checkout root`, 409, false);
       return { outcome: 'skipped', reason: `no ${NPM_LOCKFILE}` };
     }
-    let text: string;
+    let bytes: Buffer;
     try {
-      text = (await readVerifiedWorkspaceFile(root, NPM_LOCKFILE, MAX_LOCKFILE_BYTES)).toString('utf8');
+      bytes = await readVerifiedWorkspaceFile(root, NPM_LOCKFILE, MAX_LOCKFILE_BYTES);
     } catch (error) {
       throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${error instanceof HarnessError ? error.message : 'it could not be read'}`, 409, false);
     }
-    const admission = admitNpmLockfile(text, [DEFAULT_NPM_REGISTRY]);
+    const admission = admitNpmLockfile(bytes.toString('utf8'), [DEFAULT_NPM_REGISTRY]);
+    // The helper copies the lockfile from the shared mount again, so it must install these exact bytes.
+    const lockfileSha256 = createHash('sha256').update(bytes).digest('hex');
     if (!admission.ok) throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${admission.reason}`, 409, false);
     // The helper mounts the tree read-write, so a repository change may neither run nor start meanwhile.
     const releaseTreeWriter = this.claimTreeWriter(record);
     let result: InstallResult;
     try {
-      result = await this.lockfileInstaller().install({ workspaceId: record.id, workspacePath: record.workspacePath }, signal);
+      result = await this.lockfileInstaller().install({ workspaceId: record.id, workspacePath: record.workspacePath, lockfileSha256 }, signal);
     } finally {
       releaseTreeWriter();
     }

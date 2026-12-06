@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -150,6 +151,8 @@ describe('two-phase dependency bootstrap', () => {
     expect(install).toContain('npm_config_ignore_scripts=true');
     expect(install!.some((arg) => arg.startsWith('--env-file') || arg.includes('.env.injected'))).toBe(false);
     expect(install!.filter((arg) => arg.startsWith('type=bind'))).toEqual([`type=bind,source=${join(context.checkout)},target=/workspace`]);
+    // The helper must install exactly the bytes admitted here: their digest is the script's last argument.
+    expect(install!.at(-1)).toBe(createHash('sha256').update(readFileSync(join(context.checkout, 'package-lock.json'))).digest('hex'));
 
     const [sandbox] = sandboxCreates();
     expect(sandbox).toBeDefined();

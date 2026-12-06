@@ -95,11 +95,25 @@ export const NPM_INSTALL_STAGE = '.cloud-harness-npm-stage';
  * `npm-shrinkwrap.json` (whose presence refuses the install), and not a parent `package.json`
  * workspace declaration. User and global config point at an empty file. The installed tree is then moved
  * into the checkout with a same-filesystem rename. Nothing in the script comes from the repository, the
- * agent or the workflow; the registry arrives as a positional argument.
+ * agent or the workflow; the registry arrives as a positional argument. When the runner admitted the
+ * lockfile itself, the SHA-256 of the bytes it admitted is the second argument, and the staged copy must
+ * match it before npm runs and still match it after: a lockfile changed on the shared mount between the
+ * admission and the copy is refused.
  */
 export const NPM_LOCKFILE_INSTALL_SCRIPT = `set -eu
 registry=$1
+expected=\${2:-}
 stage=${NPM_INSTALL_STAGE}
+staged_digest() {
+  node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' "$1"
+}
+check_lockfile() {
+  if [ -n "$expected" ] && [ "$(staged_digest "$1")" != "$expected" ]; then
+    echo 'package-lock.json changed after it was admitted' >&2
+    rm -rf "$stage"
+    exit 66
+  fi
+}
 mkdir -p .git/info /tmp/cloud-harness-home /tmp/npm-cache
 for entry in /node_modules/ "/$stage/"; do
   grep -qxF "$entry" .git/info/exclude 2>/dev/null || printf '%s\\n' "$entry" >> .git/info/exclude
@@ -118,12 +132,14 @@ rm -rf "$stage"
 mkdir "$stage"
 cat package.json > "$stage/package.json"
 cat package-lock.json > "$stage/package-lock.json"
+check_lockfile "$stage/package-lock.json"
 : > /tmp/cloud-harness-home/empty-npmrc
 cd "$stage"
 npm ci --ignore-scripts --no-audit --no-fund --workspaces=false \\
   --userconfig /tmp/cloud-harness-home/empty-npmrc --globalconfig /tmp/cloud-harness-home/empty-npmrc \\
   --registry "$registry"
 cd ..
+check_lockfile "$stage/package-lock.json"
 rm -rf node_modules
 if [ -d "$stage/node_modules" ]; then mv "$stage/node_modules" node_modules; fi
 rm -rf "$stage"
@@ -138,6 +154,8 @@ export type InstallContainerSpec = {
   workspacePath: string;
   registry: string;
   networkArgs: readonly string[];
+  /** SHA-256 (hex) of the lockfile bytes the runner admitted; the staged copy must match it. */
+  lockfileSha256?: string | undefined;
 };
 
 export function installContainerName(): string {
@@ -156,6 +174,9 @@ export function npmInstallContainerArgs(spec: InstallContainerSpec): string[] {
   const registry = new URL(spec.registry);
   if ((registry.protocol !== 'https:' && registry.protocol !== 'http:') || registry.username || registry.password) {
     throw new HarnessError('INTERNAL_ERROR', 'install registry is invalid', 500, false);
+  }
+  if (spec.lockfileSha256 !== undefined && !/^[a-f0-9]{64}$/u.test(spec.lockfileSha256)) {
+    throw new HarnessError('INTERNAL_ERROR', 'install lockfile digest is invalid', 500, false);
   }
   return [
     'run', '--rm', '--pull', 'never', '--name', spec.name,
@@ -180,7 +201,8 @@ export function npmInstallContainerArgs(spec: InstallContainerSpec): string[] {
     '--env', 'npm_config_audit=false',
     '--entrypoint', '/bin/sh',
     spec.image,
-    '-c', NPM_LOCKFILE_INSTALL_SCRIPT, 'coding-install', registry.href
+    '-c', NPM_LOCKFILE_INSTALL_SCRIPT, 'coding-install', registry.href,
+    ...(spec.lockfileSha256 !== undefined ? [spec.lockfileSha256] : [])
   ];
 }
 
@@ -213,13 +235,14 @@ export class LockfileInstallExecutor {
    * Installs the checkout's lockfile. The dependency-access attestation runs first and a failure stops
    * the install with DEPENDENCY_EGRESS_UNAVAILABLE: egress is never silently downgraded or widened.
    */
-  async install(target: { workspaceId: string; workspacePath: string }, signal?: AbortSignal): Promise<InstallResult> {
+  async install(target: { workspaceId: string; workspacePath: string; lockfileSha256?: string | undefined }, signal?: AbortSignal): Promise<InstallResult> {
     await this.options.network.ensureProfileReady('dependency-access');
     const name = installContainerName();
     const args = npmInstallContainerArgs({
       name, image: this.options.image, instanceId: this.options.instanceId, workspaceId: target.workspaceId,
       workspacePath: target.workspacePath, registry: this.options.registry,
-      networkArgs: this.options.network.dockerLaunchArgs('dependency-access')
+      networkArgs: this.options.network.dockerLaunchArgs('dependency-access'),
+      lockfileSha256: target.lockfileSha256
     });
     try {
       const result = await this.run(args, { timeoutMs: INSTALL_TIMEOUT_MS, maxBytes: INSTALL_MAX_OUTPUT_BYTES, ...(signal ? { signal } : {}) });
