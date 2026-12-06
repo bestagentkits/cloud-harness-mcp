@@ -159,13 +159,14 @@ export class AgentToolSandboxes {
     }
     const created = await this.docker.run(agentSandboxCreateArgs(spec, this.instanceId), { timeoutMs: 30_000, maxBytes: 65_536 });
     if (created.exitCode !== 0) {
-      await this.docker.remove(name).catch(() => undefined);
+      // A failed create may mean another container took the name meanwhile; only an owned one is removed.
+      await this.remove(workspaceId).catch(() => undefined);
       throw new HarnessError('UNAVAILABLE', 'the agent tool sandbox could not be created', 503, true);
     }
     const started = await this.docker.run(['start', name], { timeoutMs: 30_000, maxBytes: 65_536 });
     const verified = started.exitCode === 0 ? await this.docker.inspect(name) : undefined;
     if (!verified || !this.usable(verified, workspaceId, generation)) {
-      await this.docker.remove(name).catch(() => undefined);
+      await this.remove(workspaceId).catch(() => undefined);
       throw new HarnessError('UNAVAILABLE', 'the agent tool sandbox did not start network-disabled', 503, true);
     }
     return name;

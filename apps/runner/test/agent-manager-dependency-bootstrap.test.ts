@@ -14,14 +14,14 @@ afterEach(async () => {
 type Prepare = AgentDependencyBootstrapControl['prepare'];
 
 function harnessWith(prepare: Prepare | undefined, options: AgentHarnessOptions = {}) {
-  const control = prepare ? { prepare: vi.fn(prepare) } : undefined;
+  const control = prepare ? { prepare: vi.fn(prepare), release: vi.fn(async () => undefined) } : undefined;
   const harness = createAgentHarness({
     networkProfile: 'dependency-access',
     ...options,
     ...(control ? { dependencies: { dependencyBootstrap: control } } : {})
   });
   harnesses.push(harness);
-  return { harness, prepare: control?.prepare };
+  return { harness, prepare: control?.prepare, release: control?.release };
 }
 
 function logEvents(harness: AgentHarness, agentId: string) {
@@ -42,7 +42,7 @@ describe('agent spawn on a dependency-access workspace', () => {
     await harness.waitForStatus(agentId, 'RUNNING');
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(prepare!.mock.calls[0]![0]).toMatchObject({
-      ownerId: harness.ownerId, workspaceId: harness.workspace.id, workspaceGeneration: 1, mode: 'auto'
+      ownerId: harness.ownerId, workspaceId: harness.workspace.id, workspaceGeneration: 1, mode: 'auto', reuseInstall: false
     });
     expect(leasesAtPrepare).toBe(0);
     expect(processesAtPrepare).toBe(0);
@@ -94,6 +94,40 @@ describe('agent spawn on a dependency-access workspace', () => {
     expect(opened).toHaveBeenCalledWith(harness.ownerId, harness.workspace.id, 1, expect.any(Number));
     const agentId = await harness.spawn();
     await harness.waitForStatus(agentId, 'RUNNING');
+  });
+
+  it('asks to reuse the install while another agent of the workspace is running', async () => {
+    const { harness, prepare } = harnessWith(async () => ({ outcome: 'skipped', reason: 'not requested' }));
+    const first = await harness.spawn();
+    await harness.waitForStatus(first, 'RUNNING');
+    const second = await harness.spawn();
+    await harness.waitForStatus(second, 'RUNNING');
+    expect(prepare!.mock.calls.map((call) => call[0].reuseInstall)).toEqual([false, true]);
+  });
+
+  it('releases the sandbox only once the last active agent of the workspace has ended', async () => {
+    const { harness, release } = harnessWith(async () => ({ outcome: 'skipped', reason: 'not requested' }));
+    const first = await harness.spawn();
+    await harness.waitForStatus(first, 'RUNNING');
+    const second = await harness.spawn();
+    await harness.waitForStatus(second, 'RUNNING');
+    await harness.cancel(first);
+    await harness.waitForStatus(first, 'CANCELLED');
+    expect(release).not.toHaveBeenCalled();
+    await harness.cancel(second);
+    await harness.waitForStatus(second, 'CANCELLED');
+    await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
+    expect(release!.mock.calls[0]![0]).toEqual({ ownerId: harness.ownerId, workspaceId: harness.workspace.id, workspaceGeneration: 1 });
+  });
+
+  it('never fails an ending agent when the sandbox release fails', async () => {
+    const { harness, release } = harnessWith(async () => ({ outcome: 'skipped', reason: 'not requested' }));
+    release!.mockRejectedValue(new Error('docker unavailable'));
+    const agentId = await harness.spawn();
+    await harness.waitForStatus(agentId, 'RUNNING');
+    await harness.cancel(agentId);
+    await harness.waitForStatus(agentId, 'CANCELLED');
+    await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
   });
 
   it('still refuses the spawn with CONFLICT when no bootstrap is wired', async () => {

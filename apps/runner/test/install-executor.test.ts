@@ -1,13 +1,20 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HarnessError } from '@cloud-harness/contracts';
 import {
   admitNpmLockfile,
   installContainerName,
   LockfileInstallExecutor,
+  NPM_INSTALL_STAGE,
   NPM_LOCKFILE_INSTALL_SCRIPT,
+  NPM_SHRINKWRAP,
   npmInstallContainerArgs
 } from '../src/agent-governance/install-executor.js';
+import { isWindows, symlinksSupported } from './platform-support.js';
 
 const REGISTRY = 'https://registry.npmjs.org/';
 const integrity = (seed: string) => `sha512-${createHash('sha512').update(seed).digest('base64')}`;
@@ -125,5 +132,57 @@ describe('LockfileInstallExecutor', () => {
     expect(profiles).toEqual(['dependency-access', 'dependency-access']);
     const args = run.mock.calls[0]?.[0] as string[];
     expect(remove).toHaveBeenCalledWith(args[args.indexOf('--name') + 1]);
+  });
+});
+
+/**
+ * The install script itself, run with the host's npm against a dependency-free checkout (nothing is
+ * fetched). A dependency in the lockfile is not needed to show which configuration npm reads.
+ */
+const npmAvailable = !isWindows && spawnSync('npm', ['--version'], { encoding: 'utf8' }).status === 0;
+
+describe.skipIf(!npmAvailable)('the npm lockfile install script', () => {
+  const roots: string[] = [];
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+  function checkout(): string {
+    const root = mkdtempSync(join(tmpdir(), 'cloud-harness-install-script-'));
+    roots.push(root);
+    mkdirSync(join(root, '.git'));
+    const manifest = { name: 'app', version: '1.0.0', engines: { node: '<1' } };
+    writeFileSync(join(root, 'package.json'), JSON.stringify(manifest));
+    writeFileSync(join(root, 'package-lock.json'), JSON.stringify({ name: 'app', version: '1.0.0', lockfileVersion: 3, requires: true, packages: { '': manifest } }));
+    return root;
+  }
+
+  const run = (root: string) => spawnSync('sh', ['-c', NPM_LOCKFILE_INSTALL_SCRIPT, 'coding-install', REGISTRY], {
+    cwd: root, encoding: 'utf8', env: { ...process.env, HOME: join(root, '.home') }, timeout: 120_000
+  });
+
+  it('ignores the checkout .npmrc, installs from a staged copy and removes the stage', () => {
+    const root = checkout();
+    // Read by npm, this would fail the install: the manifest's engines do not match any Node version.
+    writeFileSync(join(root, '.npmrc'), 'engine-strict=true\n');
+    const result = run(root);
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(root, NPM_INSTALL_STAGE))).toBe(false);
+    expect(readFileSync(join(root, '.git', 'info', 'exclude'), 'utf8').split('\n')).toEqual(expect.arrayContaining(['/node_modules/', `/${NPM_INSTALL_STAGE}/`]));
+  });
+
+  it('refuses a checkout with an npm-shrinkwrap.json before npm runs', () => {
+    const root = checkout();
+    writeFileSync(join(root, NPM_SHRINKWRAP), '{}');
+    const result = run(root);
+    expect(result.status).toBe(64);
+    expect(result.stderr).toContain('npm-shrinkwrap.json is not supported');
+    expect(existsSync(join(root, NPM_INSTALL_STAGE))).toBe(false);
+  });
+
+  it.skipIf(!symlinksSupported)('refuses a symlinked package.json', () => {
+    const root = checkout();
+    writeFileSync(join(root, 'other.json'), readFileSync(join(root, 'package.json')));
+    rmSync(join(root, 'package.json'));
+    symlinkSync('other.json', join(root, 'package.json'));
+    expect(run(root).status).toBe(65);
   });
 });

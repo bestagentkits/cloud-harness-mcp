@@ -82,16 +82,51 @@ export function admitNpmLockfile(text: string, allowedRegistries: readonly strin
   return { ok: true, packages: admitted };
 }
 
+/** npm installs from a shrinkwrap file in preference to the lockfile, so its presence refuses the install. */
+export const NPM_SHRINKWRAP = 'npm-shrinkwrap.json';
+/** The staging directory inside the checkout that the install runs in; removed when the install ends. */
+export const NPM_INSTALL_STAGE = '.cloud-harness-npm-stage';
+
 /**
- * The fixed install script. It keeps `node_modules` out of the commit the runner makes later by adding
- * it to the clone's local exclude file, then runs a frozen, script-free install. Nothing in it comes from
- * the repository, the agent or the workflow; the registry arrives as a positional argument.
+ * The fixed install script. It keeps `node_modules` (and the staging directory) out of the commit the
+ * runner makes later by adding them to the clone's local exclude file, then runs a frozen, script-free
+ * install in a staging directory that holds only copies of `package.json` and the admitted
+ * `package-lock.json`. No repository npm configuration is read: not the checkout's `.npmrc`, not an
+ * `npm-shrinkwrap.json` (whose presence refuses the install), and not a parent `package.json`
+ * workspace declaration. User and global config point at an empty file. The installed tree is then moved
+ * into the checkout with a same-filesystem rename. Nothing in the script comes from the repository, the
+ * agent or the workflow; the registry arrives as a positional argument.
  */
 export const NPM_LOCKFILE_INSTALL_SCRIPT = `set -eu
 registry=$1
+stage=${NPM_INSTALL_STAGE}
 mkdir -p .git/info /tmp/cloud-harness-home /tmp/npm-cache
-grep -qxF '/node_modules/' .git/info/exclude 2>/dev/null || printf '%s\\n' '/node_modules/' >> .git/info/exclude
-exec npm ci --ignore-scripts --no-audit --no-fund --registry "$registry"
+for entry in /node_modules/ "/$stage/"; do
+  grep -qxF "$entry" .git/info/exclude 2>/dev/null || printf '%s\\n' "$entry" >> .git/info/exclude
+done
+if [ -e ${NPM_SHRINKWRAP} ] || [ -L ${NPM_SHRINKWRAP} ]; then
+  echo '${NPM_SHRINKWRAP} is not supported; remove it to install from package-lock.json' >&2
+  exit 64
+fi
+for file in package.json package-lock.json; do
+  if [ -L "$file" ] || [ ! -f "$file" ]; then
+    echo "$file must be a regular file" >&2
+    exit 65
+  fi
+done
+rm -rf "$stage"
+mkdir "$stage"
+cat package.json > "$stage/package.json"
+cat package-lock.json > "$stage/package-lock.json"
+: > /tmp/cloud-harness-home/empty-npmrc
+cd "$stage"
+npm ci --ignore-scripts --no-audit --no-fund --workspaces=false \\
+  --userconfig /tmp/cloud-harness-home/empty-npmrc --globalconfig /tmp/cloud-harness-home/empty-npmrc \\
+  --registry "$registry"
+cd ..
+rm -rf node_modules
+if [ -d "$stage/node_modules" ]; then mv "$stage/node_modules" node_modules; fi
+rm -rf "$stage"
 `;
 
 export type InstallContainerSpec = {

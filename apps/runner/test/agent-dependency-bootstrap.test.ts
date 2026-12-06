@@ -11,7 +11,7 @@ type Container = { labels: Record<string, string>; network: string; running: boo
 const docker = vi.hoisted(() => {
   const containers = new Map<string, Container>();
   const ok = (stdout = '') => ({ stdout, stderr: '', exitCode: 0, truncated: false });
-  const state = { installExit: 0, sandboxNetwork: undefined as string | undefined };
+  const state = { installExit: 0, sandboxNetwork: undefined as string | undefined, installGate: undefined as Promise<void> | undefined };
   return {
     containers,
     state,
@@ -28,7 +28,10 @@ const docker = vi.hoisted(() => {
       if (args.includes('/opt/harness/worker-runner.sh')) {
         return ok(JSON.stringify({ ok: true, message: 'done', data: { exitCode: 0 }, truncated: false }));
       }
-      if (args.includes('cloud-harness.role=coding-install')) return { ...ok(), exitCode: state.installExit, stderr: state.installExit ? 'npm ERR! 404' : '' };
+      if (args.includes('cloud-harness.role=coding-install')) {
+        await state.installGate;
+        return { ...ok(), exitCode: state.installExit, stderr: state.installExit ? 'npm ERR! 404' : '' };
+      }
       if (args[0] === 'create') {
         const name = args[args.indexOf('--name') + 1]!;
         const labels: Record<string, string> = {};
@@ -75,12 +78,14 @@ afterEach(() => {
   docker.containers.clear();
   docker.state.installExit = 0;
   docker.state.sandboxNetwork = undefined;
+  docker.state.installGate = undefined;
   for (const store of stores.splice(0)) store.close();
   for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
 type Internals = {
   prepareAgentDependencies(request: Record<string, unknown>): Promise<{ outcome: string; packages?: number; reason?: string }>;
+  releaseAgentSandbox(request: Record<string, unknown>): Promise<void>;
   executeAgentProxy(request: Record<string, unknown>): Promise<RunnerResponse>;
   withPausedExecutor<T>(record: unknown, action: () => Promise<T>): Promise<T>;
   networkProfileManager: { attestor: { verify(): Promise<{ ok: boolean; reason?: string }> } };
@@ -111,7 +116,7 @@ async function fixture(options: { attested?: boolean; profile?: 'dependency-acce
     store.database.prepare("UPDATE workspaces SET network_profile='dependency-access' WHERE id=?").run(workspaceId);
   }
   const record = store.byId(workspaceId)!;
-  const request = (mode: string) => ({ ownerId: record.ownerId, workspaceId, workspaceGeneration: record.generation, mode, signal: new AbortController().signal });
+  const request = (mode: string) => ({ ownerId: record.ownerId, workspaceId, workspaceGeneration: record.generation, mode, reuseInstall: false, signal: new AbortController().signal });
   return { service, store, internals, record, workspaceId, checkout: join(jobsRoot, workspaceId, 'repo'), request };
 }
 
@@ -247,6 +252,62 @@ describe('two-phase dependency bootstrap', () => {
     expect(docker.containers.has(sandboxName)).toBe(true);
     await context.service.execute(principal, 'workspace_close', { workspaceId: context.workspaceId });
     expect(docker.removeContainer).toHaveBeenCalledWith(sandboxName);
+    expect(docker.containers.has(sandboxName)).toBe(false);
+  });
+  it('refuses phase one while an npm-shrinkwrap.json is present, since npm would prefer it over the admitted lockfile', async () => {
+    const context = await fixture();
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
+    writeFileSync(join(context.checkout, 'npm-shrinkwrap.json'), lockfile({ 'node_modules/evil': { version: '1.0.0', resolved: 'https://evil.example/evil.tgz' } }));
+    await expect(context.internals.prepareAgentDependencies(context.request('auto')))
+      .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringContaining('npm-shrinkwrap.json is not supported') });
+    rmSync(join(context.checkout, 'package-lock.json'));
+    await expect(context.internals.prepareAgentDependencies(context.request('auto'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(context.internals.prepareAgentDependencies(context.request('none'))).resolves.toEqual({ outcome: 'skipped', reason: 'not requested' });
+    expect(installRuns()).toHaveLength(0);
+  });
+
+  it('reuses the install of a running agent instead of reinstalling under it, and still readies the sandbox', async () => {
+    const context = await fixture({ attested: false });
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
+    await expect(context.internals.prepareAgentDependencies({ ...context.request('lockfile'), reuseInstall: true }))
+      .resolves.toEqual({ outcome: 'skipped', reason: 'another agent of this workspace is running; reusing its install' });
+    expect(installRuns()).toHaveLength(0);
+    expect(sandboxCreates()).toHaveLength(1);
+  });
+
+  it('shares one install between concurrent spawns, and installs again only when the shared install failed', async () => {
+    const context = await fixture();
+    writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
+    let open!: () => void;
+    docker.state.installGate = new Promise((resolve) => { open = resolve; });
+    const first = context.internals.prepareAgentDependencies(context.request('auto'));
+    await vi.waitFor(() => expect(installRuns()).toHaveLength(1));
+    const second = context.internals.prepareAgentDependencies(context.request('auto'));
+    open();
+    await expect(first).resolves.toEqual({ outcome: 'installed', packages: 0 });
+    await expect(second).resolves.toEqual({ outcome: 'skipped', reason: 'reused the install of a concurrent agent spawn' });
+    expect(installRuns()).toHaveLength(1);
+
+    docker.state.installExit = 1;
+    docker.state.installGate = new Promise((resolve) => { open = resolve; });
+    const failing = context.internals.prepareAgentDependencies(context.request('auto'));
+    await vi.waitFor(() => expect(installRuns()).toHaveLength(2));
+    const retry = context.internals.prepareAgentDependencies(context.request('auto'));
+    open();
+    await expect(failing).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    await expect(retry).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    expect(installRuns()).toHaveLength(3);
+  });
+
+  it('removes the sandbox when released, but only for the owner and generation that hold it', async () => {
+    const context = await fixture();
+    await context.internals.prepareAgentDependencies(context.request('none'));
+    const sandboxName = `cloud-harness-ag-${context.workspaceId.slice(3, 19).toLowerCase()}`;
+    const release = { ownerId: context.record.ownerId, workspaceId: context.workspaceId, workspaceGeneration: context.record.generation };
+    await context.internals.releaseAgentSandbox({ ...release, ownerId: 'someone-else' });
+    await context.internals.releaseAgentSandbox({ ...release, workspaceGeneration: context.record.generation + 1 });
+    expect(docker.containers.has(sandboxName)).toBe(true);
+    await context.internals.releaseAgentSandbox(release);
     expect(docker.containers.has(sandboxName)).toBe(false);
   });
 });

@@ -219,8 +219,18 @@ export type AgentDependencyBootstrapControl = {
     workspaceId: string;
     workspaceGeneration: number;
     mode: AgentDependencyBootstrap;
+    /**
+     * True while another agent of the workspace is running. Phase one is then skipped and that agent's
+     * install reused, since reinstalling would replace `node_modules` under its tool calls.
+     */
+    reuseInstall: boolean;
     signal: AbortSignal;
   }): Promise<AgentDependencyBootstrapReport>;
+  /**
+   * Called once the workspace's last active agent has ended, to remove its tool sandbox. Best-effort: a
+   * failure never fails the agent, and the next agent tool call recreates a sandbox that is still needed.
+   */
+  release(request: { ownerId: string; workspaceId: string; workspaceGeneration: number }): Promise<void>;
 };
 
 export type AgentManagerDependencies = {
@@ -1002,6 +1012,8 @@ export class AgentManager {
         workspaceId: record.workspaceId,
         workspaceGeneration: record.workspaceGeneration,
         mode: bootstrap.mode,
+        reuseInstall: this.repository.listActiveAgents(record.ownerId, record.workspaceId, record.workspaceGeneration)
+          .some((agent) => agent.id !== record.id && (agent.status === 'RUNNING' || agent.status === 'CANCELLING')),
         signal: bootstrap.signal
       });
     } catch (error) {
@@ -1014,6 +1026,23 @@ export class AgentManager {
         JSON.stringify({ mode: bootstrap.mode, ...report }), this.now());
     } catch (error) {
       if (!(error instanceof HarnessError && error.code === 'LIMIT_EXCEEDED')) throw error;
+    }
+  }
+
+  /**
+   * Removes the tool sandbox of a dependency-access workspace once its last active agent has ended, so an
+   * idle workspace holds no sandbox container. Best-effort and never awaited: the agent has already ended.
+   */
+  private releaseIdleSandbox(record: AgentRecord): void {
+    const control = this.dependencies.dependencyBootstrap;
+    if (!control) return;
+    try {
+      if (this.repository.listActiveAgents(record.ownerId, record.workspaceId).length !== 0) return;
+      void control.release({
+        ownerId: record.ownerId, workspaceId: record.workspaceId, workspaceGeneration: record.workspaceGeneration
+      }).catch(() => undefined);
+    } catch {
+      // A failed lookup keeps the sandbox; workspace close or expiry removes it.
     }
   }
 
@@ -1781,6 +1810,7 @@ export class AgentManager {
         this.traced(record, (traces) => traces.finish(traceKey(record), {
           terminal, reason, ledger: this.ledgerTotals(record), at: this.now()
         }));
+        this.releaseIdleSandbox(record);
       }
       this.cleanupTargets.delete(record.id);
     } catch (error) {

@@ -68,7 +68,7 @@ import {
   TERMINAL_MAX_INPUT_BYTES,
   isAgentTraceOperation
 } from '@cloud-harness/contracts';
-import { inspectContainer, removeContainer, runDocker, terminateContainerProcessGroup } from './docker-engine.js';
+import { inspectContainer, removeContainer, runDocker, terminateContainerProcessGroup, type CommandResult } from './docker-engine.js';
 import { EXECUTOR_HARDENING_ARGS, EXECUTOR_RESOURCE_CEILINGS, TOOLBOX_STALE_AFTER_MS, managedPathEnvArgs, reapStaleToolboxContainers, runToolboxCommand, toolboxContainerName, withManagedBins, type ToolboxRunResult } from './toolbox-runner.js';
 import { DEFAULT_NPM_REGISTRY, PackageBuilder } from './package-builder.js';
 import { PACKAGE_OPERATIONS, PackageService, databaseWorkspaceDirectory, type PackageOperation } from './package-service.js';
@@ -151,9 +151,10 @@ import { AgentTraceStore, executeAgentTraceOperation } from './agent-trace-store
 import { AgentTraceRecorder, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
 import type { CodingActionBroker, CodingRecipes } from './agent-governance/action-broker.js';
 import {
-  TASK_RECIPE_MANIFEST_FILES, detectTaskRecipes, taskRecipeRepository, type TaskRecipeManifests, type TaskRecipeStore
+  TASK_RECIPE_MANIFEST_FILES, UNREADABLE_MANIFEST, detectTaskRecipes, parseCommittedManifests, taskRecipeRepository, uncommittedManifests,
+  type TaskRecipeManifests, type TaskRecipeStore
 } from './agent-governance/task-recipes.js';
-import { admitNpmLockfile, LockfileInstallExecutor, MAX_LOCKFILE_BYTES, NPM_LOCKFILE, type InstallResult } from './agent-governance/install-executor.js';
+import { admitNpmLockfile, LockfileInstallExecutor, MAX_LOCKFILE_BYTES, NPM_LOCKFILE, NPM_SHRINKWRAP, type InstallResult } from './agent-governance/install-executor.js';
 import { AgentToolSandboxes, type AgentSandboxSpec } from './agent-tool-sandbox.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
 import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
@@ -704,6 +705,8 @@ export class WorkspaceService {
   private readonly instanceId: string;
   /** The network-disabled tool sandboxes of dependency-access workspaces' agents (see agent-tool-sandbox.ts). */
   private readonly agentSandboxes: AgentToolSandboxes;
+  /** The phase-one npm install running now per workspace, shared by concurrent agent spawns. */
+  private readonly agentInstalls = new Map<string, Promise<AgentDependencyBootstrapReport>>();
   private readonly bootId: string = randomBytes(16).toString('hex');
   private readonly redactorCache = new Map<string, SecretSnapshotRedactor>();
   /** Workspaces whose emergency checkpoint ran or is running, so each gets one. */
@@ -824,7 +827,10 @@ export class WorkspaceService {
       ? new AgentManager(config.agents, store, {
           workflowFor: (ownerId, workspaceId) => this.codingBroker?.workflowFor(ownerId, workspaceId) ?? null,
           permitsBrokeredOperations: (ownerId, workspaceId) => this.codingBroker?.permitsBrokeredSpawn(ownerId, workspaceId) === true,
-          dependencyBootstrap: { prepare: async (request) => await this.prepareAgentDependencies(request) },
+          dependencyBootstrap: {
+            prepare: async (request) => await this.prepareAgentDependencies(request),
+            release: async (request) => await this.releaseAgentSandbox(request)
+          },
           ...managerDependencies,
           repository: agentRepository,
           spendLedger: agentSpendLedger,
@@ -982,34 +988,64 @@ export class WorkspaceService {
   codingRecipes(store: TaskRecipeStore): CodingRecipes {
     return {
       pins: store,
-      detect: async (ownerId, workspaceId) => {
+      detect: async (ownerId, workspaceId, signal) => {
         const record = this.store.byId(workspaceId);
         if (!record || record.ownerId !== ownerId || record.status !== 'ACTIVE') throw new HarnessError('NOT_FOUND', 'workspace not found', 404, false);
-        return detectTaskRecipes(await this.readTaskRecipeManifests(record));
+        return detectTaskRecipes(await this.readTaskRecipeManifests(record, signal));
       }
     };
   }
 
   /**
-   * Reads the recipe manifests from a checkout root on the host, never following a link. A manifest that
-   * is missing, not a regular file or over the size cap counts as absent, so it yields no candidate.
+   * Reads the recipe manifests from a checkout root on the host, never following a link, and requires
+   * them to match the checkout's HEAD commit. A manifest that exists but is a link, not a regular file or
+   * over the size cap is unreadable and offers no recipe from its source (npm would still read such a
+   * `.npmrc`). An uncommitted change to any readable manifest refuses detection with CONFLICT, so an owner
+   * only ever reviews committed content.
    */
-  private async readTaskRecipeManifests(record: WorkspaceRecord): Promise<TaskRecipeManifests> {
+  private async readTaskRecipeManifests(record: WorkspaceRecord, signal?: AbortSignal): Promise<TaskRecipeManifests> {
     const root = await this.verifiedCheckoutPath(record);
-    const read = async (name: string): Promise<string | null> => {
+    const read = async (name: string): Promise<Buffer | null | typeof UNREADABLE_MANIFEST> => {
+      const present = await lstat(join(root, name)).then(() => true, (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return false;
+        throw new HarnessError('UNAVAILABLE', `${name} could not be inspected`, 503, true);
+      });
+      if (!present) return null;
       try {
-        return (await readVerifiedWorkspaceFile(root, name, TASK_RECIPE_LIMITS.maxManifestBytes)).toString('utf8');
+        return await readVerifiedWorkspaceFile(root, name, TASK_RECIPE_LIMITS.maxManifestBytes);
       } catch (error) {
-        if (error instanceof HarnessError) return null;
+        if (error instanceof HarnessError) return UNREADABLE_MANIFEST;
         throw error;
       }
     };
+    const names = [TASK_RECIPE_MANIFEST_FILES.packageJson, TASK_RECIPE_MANIFEST_FILES.npmrc, TASK_RECIPE_MANIFEST_FILES.makefile];
+    const [packageJson, npmrc, makefile] = await Promise.all(names.map(read));
     const entries = new Set(await readdir(root));
+    const working = new Map<string, Buffer | null>();
+    names.forEach((name, index) => {
+      const content = [packageJson, npmrc, makefile][index];
+      if (content === null || Buffer.isBuffer(content)) working.set(name, content ?? null);
+    });
+    const head = await this.runCheckoutGit(record, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], 8_192, signal);
+    const commit = head.exitCode === 0 ? head.stdout.trim() : '';
+    let committed = new Map<string, { mode: string; oid: string }>();
+    if (commit !== '') {
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(commit)) throw new HarnessError('UNAVAILABLE', 'the checkout HEAD could not be read', 503, true);
+      const tree = await this.runCheckoutGit(record, ['ls-tree', '-z', commit, '--', ...names], 65_536, signal);
+      if (tree.exitCode !== 0 || tree.truncated) throw new HarnessError('UNAVAILABLE', 'the committed recipe manifests could not be read', 503, true);
+      committed = parseCommittedManifests(tree.stdout);
+    }
+    const dirty = uncommittedManifests(working, committed);
+    if (dirty.length > 0) {
+      throw new HarnessError('CONFLICT', `project recipes read committed manifests only, and ${dirty.join(', ')} ${dirty.length === 1 ? 'has' : 'have'} uncommitted changes; commit or discard them first`, 409, false);
+    }
+    const text = (content: Buffer | null | typeof UNREADABLE_MANIFEST) => (Buffer.isBuffer(content) ? content.toString('utf8') : content);
     return {
-      packageJson: await read(TASK_RECIPE_MANIFEST_FILES.packageJson),
-      npmrc: await read(TASK_RECIPE_MANIFEST_FILES.npmrc),
-      makefile: await read(TASK_RECIPE_MANIFEST_FILES.makefile),
-      otherMakefile: TASK_RECIPE_MANIFEST_FILES.otherMakefiles.some((name) => entries.has(name))
+      packageJson: text(packageJson ?? null),
+      npmrc: text(npmrc ?? null),
+      makefile: text(makefile ?? null),
+      otherMakefile: TASK_RECIPE_MANIFEST_FILES.otherMakefiles.some((name) => entries.has(name)),
+      ...(commit !== '' ? { commit } : {})
     };
   }
 
@@ -1023,7 +1059,7 @@ export class WorkspaceService {
     if (!store) throw new HarnessError('UNAVAILABLE', 'project recipes are not available on this runner', 503, false);
     const repository = taskRecipeRepository(record.repositoryUrl);
     if (!repository) throw new HarnessError('NOT_SUPPORTED', 'project recipes are available for GitHub repositories only', 400, false);
-    const candidates = detectTaskRecipes(await this.readTaskRecipeManifests(record));
+    const candidates = detectTaskRecipes(await this.readTaskRecipeManifests(record, signal));
     store.observe(record.ownerId, repository, candidates);
     if (validated.action === 'list') {
       const { recipes, truncated } = store.list(record.ownerId, repository);
@@ -1100,16 +1136,50 @@ export class WorkspaceService {
    * begins without one.
    */
   private async prepareAgentDependencies(request: {
-    ownerId: string; workspaceId: string; workspaceGeneration: number; mode: AgentDependencyBootstrap; signal: AbortSignal;
+    ownerId: string; workspaceId: string; workspaceGeneration: number; mode: AgentDependencyBootstrap;
+    reuseInstall: boolean; signal: AbortSignal;
   }): Promise<AgentDependencyBootstrapReport> {
     const record = this.requireAgentBootstrapFence(request);
     if (record.networkProfile !== 'dependency-access') {
       throw new HarnessError('CONFLICT', 'the dependency bootstrap runs only on a dependency-access workspace', 409, false);
     }
-    const report = await this.installAgentLockfile(record, request.mode, request.signal);
+    const report = await this.sharedAgentInstall(record, request.mode, request.reuseInstall, request.signal);
     const current = this.requireAgentBootstrapFence(request);
     await this.ensureAgentSandbox(current);
     return report;
+  }
+
+  /**
+   * Phase one, at most once at a time per workspace. A running agent's install is reused rather than
+   * replaced under its tool calls, and a spawn that arrives while another spawn installs waits for it and
+   * reuses its result; it installs itself only when that install failed.
+   */
+  private async sharedAgentInstall(
+    record: WorkspaceRecord, mode: AgentDependencyBootstrap, reuseInstall: boolean, signal: AbortSignal
+  ): Promise<AgentDependencyBootstrapReport> {
+    if (mode === 'none') return { outcome: 'skipped', reason: 'not requested' };
+    if (reuseInstall) return { outcome: 'skipped', reason: 'another agent of this workspace is running; reusing its install' };
+    const inFlight = this.agentInstalls.get(record.id);
+    if (inFlight) {
+      const reused = await inFlight.then(() => true, () => false);
+      if (reused) return { outcome: 'skipped', reason: 'reused the install of a concurrent agent spawn' };
+      if (signal.aborted) throw new HarnessError('UNAVAILABLE', 'dependency install was aborted', 503, true);
+      return await this.sharedAgentInstall(record, mode, false, signal);
+    }
+    const task = this.installAgentLockfile(record, mode, signal);
+    const tracked = task.finally(() => {
+      if (this.agentInstalls.get(record.id) === tracked) this.agentInstalls.delete(record.id);
+    });
+    this.agentInstalls.set(record.id, tracked);
+    return await tracked;
+  }
+
+  /** Removes an idle dependency-access workspace's tool sandbox; a spawn that is creating one keeps it. */
+  private async releaseAgentSandbox(request: { ownerId: string; workspaceId: string; workspaceGeneration: number }): Promise<void> {
+    const record = this.store.byId(request.workspaceId);
+    if (!record || record.ownerId !== request.ownerId || record.generation !== request.workspaceGeneration) return;
+    if (record.networkProfile !== 'dependency-access' || this.agentSandboxes.creating(record.id)) return;
+    await this.agentSandboxes.remove(record.id);
   }
 
   private requireAgentBootstrapFence(request: { ownerId: string; workspaceId: string; workspaceGeneration: number }): WorkspaceRecord {
@@ -1127,6 +1197,14 @@ export class WorkspaceService {
       return { outcome: 'skipped', reason: 'multi-repository workspace' };
     }
     const root = await this.verifiedCheckoutPath(record);
+    // npm prefers a shrinkwrap over package-lock.json, so its entries would bypass the lockfile admission.
+    const shrinkwrap = await lstat(join(root, NPM_SHRINKWRAP)).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return false;
+      throw new HarnessError('UNAVAILABLE', `${NPM_SHRINKWRAP} could not be inspected`, 503, true);
+    });
+    if (shrinkwrap) {
+      throw new HarnessError('CONFLICT', `${NPM_SHRINKWRAP} is not supported by the dependency bootstrap; remove it or pass dependencyBootstrap "none"`, 409, false);
+    }
     const present = await lstat(join(root, NPM_LOCKFILE)).then(() => true, (error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return false;
       throw new HarnessError('UNAVAILABLE', `${NPM_LOCKFILE} could not be inspected`, 503, true);
@@ -3669,16 +3747,25 @@ export class WorkspaceService {
   private async currentHead(record: WorkspaceRecord, signal?: AbortSignal, revision = 'HEAD'): Promise<string> {
     const revParse = revision === 'HEAD' ? ['rev-parse', 'HEAD'] : ['rev-parse', '--verify', '--quiet', `${revision}^{commit}`];
     const unresolved = revision === 'HEAD' ? 'current Git HEAD could not be determined' : `Git revision ${revision} could not be resolved`;
+    const result = await this.runCheckoutGit(record, revParse, 8_192, signal);
+    if (result.exitCode !== 0) throw new HarnessError('CONFLICT', unresolved, 409, false);
+    return result.stdout.trim();
+  }
+
+  /**
+   * Runs a read-only Git command in the checkout: in the executor when it runs, else in a one-shot
+   * network-disabled helper that mounts the checkout read-only. Hooks and pagers are off.
+   */
+  private async runCheckoutGit(record: WorkspaceRecord, gitArgs: string[], maxBytes: number, signal?: AbortSignal): Promise<CommandResult> {
+    const options = { timeoutMs: 30_000, maxBytes, ...(signal ? { signal } : {}) };
     if (record.containerName) {
-      const result = await runDocker([
-        'exec', ...scopedWorkdirArgs(record), record.containerName, 'git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', ...revParse
-      ], { timeoutMs: 30_000, maxBytes: 8_192, ...(signal ? { signal } : {}) });
-      if (result.exitCode !== 0) throw new HarnessError('CONFLICT', unresolved, 409, false);
-      return result.stdout.trim();
+      return await runDocker([
+        'exec', ...scopedWorkdirArgs(record), record.containerName, 'git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', ...gitArgs
+      ], options);
     }
     const helperName = `chm-hd-${record.id.slice(3, 15)}-${randomBytes(4).toString('hex')}`;
     try {
-      const result = await runDocker([
+      return await runDocker([
         'run', '--rm', '--name', helperName,
         '--label', 'cloud-harness.ephemeral=true',
         '--network', 'none', '--user', '10001:10001', '--read-only',
@@ -3686,10 +3773,8 @@ export class WorkspaceService {
         '--workdir', checkoutContainerPath(record),
         '--entrypoint', 'git',
         this.config.executorImage,
-        '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', ...revParse
-      ], { timeoutMs: 30_000, maxBytes: 8_192, ...(signal ? { signal } : {}) });
-      if (result.exitCode !== 0) throw new HarnessError('CONFLICT', unresolved, 409, false);
-      return result.stdout.trim();
+        '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', ...gitArgs
+      ], options);
     } finally {
       await removeContainer(helperName);
     }

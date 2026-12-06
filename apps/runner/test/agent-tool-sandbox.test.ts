@@ -122,6 +122,18 @@ describe('agent tool sandbox lifecycle', () => {
     await expect(new AgentToolSandboxes('inst-1', docker).ensure(WORKSPACE, 2, async () => spec())).rejects.toMatchObject({ code: 'UNAVAILABLE' });
   });
 
+  it('leaves a foreign container alone when creation fails because it took the name meanwhile', async () => {
+    const docker = fakeDocker();
+    const foreign = owned(2, { labels: { ...owned(2).labels, 'cloud-harness.workspace': `ws_${'Zyxwvuts'.repeat(3)}` } });
+    docker.run.mockImplementation(async (args: string[]) => {
+      if (args[0] === 'create') docker.containers.set(agentSandboxName(WORKSPACE), foreign);
+      return { stdout: '', stderr: 'Conflict. The container name is already in use', exitCode: 1, truncated: false };
+    });
+    await expect(new AgentToolSandboxes('inst-1', docker).ensure(WORKSPACE, 2, async () => spec())).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    expect(docker.remove).not.toHaveBeenCalled();
+    expect(docker.containers.get(agentSandboxName(WORKSPACE))).toBe(foreign);
+  });
+
   it('never removes or reuses a same-named container another instance or workspace owns', async () => {
     const foreign = owned(2, { labels: { ...owned(2).labels, 'cloud-harness.instance': 'inst-2' } });
     const docker = fakeDocker({ [agentSandboxName(WORKSPACE)]: foreign });

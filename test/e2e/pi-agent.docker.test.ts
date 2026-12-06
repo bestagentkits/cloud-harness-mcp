@@ -35,6 +35,7 @@ const prerequisiteIssue = dockerPrerequisiteIssue([
 requireDockerPrerequisites(prerequisiteIssue);
 const bearer = 'pi-agent-e2e-bearer-token-that-is-longer-than-32-characters';
 const serviceToken = 'pi-agent-e2e-runner-token-that-is-longer-than-32-characters';
+const UNATTESTED_DEPENDENCY_NETWORK = 'ch-pi-e2e-unattested-egress';
 const terminalAgentStatuses: Record<string, true> = {
   SUCCEEDED: true,
   FAILED: true,
@@ -69,6 +70,8 @@ beforeAll(async () => {
     executorImage: 'cloud-harness-executor:local',
     allowedGitHosts: ['github.com'],
     networkProfile: 'network-none',
+    // No such network exists, so a dependency-access record can never attest its egress path here.
+    dependencyNetworkName: UNATTESTED_DEPENDENCY_NETWORK,
     wallTtlSeconds: 300,
     idleTtlSeconds: 180,
     maxOutputBytes: 262_144,
@@ -327,28 +330,67 @@ describe.skipIf(Boolean(prerequisiteIssue))('actual Pi agent through MCP and the
     expect(existsSync(workspaceRecord.workspacePath)).toBe(false);
   }, 180_000);
 
-  it('rejects agent spawn for a bridge-backed workspace before creating agent resources', async () => {
-    const workspaceId = await openWorkspace('pi-agent-bridge-rejection', 'network-none');
+  it('fails an agent closed on a dependency-access workspace without attested egress, before creating agent resources', async () => {
+    const workspaceId = await openWorkspace('pi-agent-unattested-egress', 'network-none');
+    // An admissible lockfile with no dependencies, so phase one reaches the egress attestation.
+    await call('files_write', {
+      workspaceId,
+      path: 'package-lock.json',
+      content: `${JSON.stringify({ name: 'fixture', lockfileVersion: 3, requires: true, packages: { '': { name: 'fixture' } } })}\n`
+    });
+    // The record claims dependency-access, but no dependency network exists to attest.
     store.database.prepare("UPDATE workspaces SET network_profile='dependency-access' WHERE id=?").run(workspaceId);
+    const workspaceRecord = store.byId(workspaceId);
+    if (!workspaceRecord?.containerName) throw new Error('workspace container record is unavailable');
+    const workspaceContainers = async () => {
+      const listed = await runDocker(['ps', '-a', '--filter', `label=cloud-harness.workspace=${workspaceId}`, '--format', '{{.Names}}']);
+      expect(listed.exitCode, listed.stderr).toBe(0);
+      return listed.stdout.split('\n').filter((name) => name !== '' && name !== workspaceRecord.containerName).sort();
+    };
     expect(await agentResourceInventory(workspaceId)).toEqual({ containers: [], networks: [] });
+    expect(await workspaceContainers()).toEqual([]);
+    const providerRequestsBefore = fakeProviderRequestCount();
     const result = await client.callTool({
       name: 'agent_spawn',
       arguments: {
         workspaceId,
         prompt: 'must not launch',
-        idempotencyKey: 'pi-agent-bridge-spawn',
+        idempotencyKey: 'pi-agent-unattested-egress-spawn',
         profileId: 'fake-test-only',
         proxyOperations: ['files_write'],
         ttlSeconds: 30,
         maxOutputBytes: 262_144,
         maxInputTokens: 65_536,
         maxOutputTokens: 1_024,
-        maxCostMicros: 1_000_000
+        maxCostMicros: 1_000_000,
+        dependencyBootstrap: 'lockfile'
       }
     });
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({ error: { code: 'CONFLICT' } });
+    const missingNetwork = `dedicated bridge network '${UNATTESTED_DEPENDENCY_NETWORK}' is not found`;
+    if (result.isError) {
+      // The reaper attests dependency-access workspaces too, and may quarantine this one before the spawn.
+      expect(result.structuredContent).toMatchObject({ error: { code: 'DEPENDENCY_EGRESS_UNAVAILABLE' } });
+    } else {
+      const agentId = (result.structuredContent as Record<string, any>).data.agentId as string;
+      await waitFor(
+        () => repository.findAgent(ownerId, workspaceId, agentId),
+        (record) => record !== undefined && terminalAgentStatuses[record.status] === true,
+        30_000
+      );
+      const terminal = (await call('agent_status', { workspaceId, agentId })).data;
+      expect(terminal.status).toBe('FAILED');
+      // The spend reservation was released without ever reaching the issuing state: no lease existed.
+      expect(terminal.lease).toMatchObject({ state: 'released', chargedMicros: 0 });
+      // Phase one attests the egress path before any lease, install helper, sandbox or agent container.
+      // A reaper pass that quarantines the workspace first fails the bootstrap fence with the same cause.
+      expect([
+        `dependency bootstrap failed: dependency-access egress profile is unavailable: ${missingNetwork}`,
+        `dependency bootstrap failed: workspace is quarantined due to network security policy drift (host firewall policy drift detected: ${missingNetwork}); use workspace_recover after policy reconciliation or workspace_close`
+      ]).toContain(terminal.terminalReason);
+    }
+    expect(fakeProviderRequestCount()).toBe(providerRequestsBefore);
     expect(await agentResourceInventory(workspaceId)).toEqual({ containers: [], networks: [] });
+    expect(await workspaceContainers()).toEqual([]);
     await call('workspace_close', { workspaceId });
     activeWorkspaceIds.delete(workspaceId);
   }, 60_000);
