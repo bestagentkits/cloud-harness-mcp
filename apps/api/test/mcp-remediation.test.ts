@@ -102,6 +102,28 @@ describe('error remediation', () => {
     expect(remediationFor(failure('TIMEOUT'), { toolName: 'operation_wait', input: { operationId: 'not-an-operation' } })).toBeUndefined();
   });
 
+  it('suggests waiting on the same approval or agent after an operation_wait timeout', () => {
+    const approvalId = `apv_${'a'.repeat(32)}`;
+    expect(remediationFor(failure('TIMEOUT', { retryable: true }), { toolName: 'operation_wait', input: { approvalId } })).toEqual({
+      kind: 'wait_for_approval',
+      summary: expect.any(String),
+      waitApprovalId: approvalId,
+      suggestedCall: { tool: 'operation_wait', arguments: { approvalId } }
+    });
+    // An activation request is waitable, but it is not an id the remediation names as an approval to decide.
+    const activationId = `oar_${'b'.repeat(32)}`;
+    const activation = remediationFor(failure('TIMEOUT', { retryable: true }), { toolName: 'operation_wait', input: { approvalId: activationId } });
+    expect(activation?.waitApprovalId).toBeUndefined();
+    expect(activation?.suggestedCall).toEqual({ tool: 'operation_wait', arguments: { approvalId: activationId } });
+    const agentId = `agent_${'c'.repeat(24)}`;
+    expect(remediationFor(failure('TIMEOUT', { retryable: true }), { toolName: 'operation_wait', input: { agentId } })).toEqual({
+      kind: 'wait_for_operation',
+      summary: expect.any(String),
+      suggestedCall: { tool: 'operation_wait', arguments: { agentId } }
+    });
+    expect(remediationFor(failure('TIMEOUT'), { toolName: 'operation_wait', input: { approvalId: 'apv_not-an-id' } })).toBeUndefined();
+  });
+
   it('passes successes and existing remediation through unchanged', () => {
     const ok: ToolResult = { ok: true, message: 'done', truncated: false };
     expect(withRemediation(ok, { dashboard: true })).toBe(ok);

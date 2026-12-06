@@ -274,6 +274,7 @@ const approvalFeed = new ApprovalFeedService({
     reauthorizationSource(metadata.database)
   ]
 });
+service.useApprovalFeed(approvalFeed);
 // Interactive runs admitted under a capability preset: watched while their agent works, and published
 // through the same runner-owned coding steps when the caller asked the run to ship.
 const interactiveCoding = new InteractiveCodingDriver({

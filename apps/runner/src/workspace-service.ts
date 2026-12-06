@@ -49,6 +49,7 @@ import {
   type GuidanceProfile,
   type RepositoryGuidanceSnapshot,
   type AgentProxyOperation,
+  type ApprovalItem,
   type RunnerConfig,
   type InternalRunnerOperation,
   type RunnerOperation,
@@ -169,6 +170,24 @@ export type AgentParkApprovals = {
   approval(approvalId: string): { state: string; expiresAt: number } | undefined;
   expireApproval(approvalId: string, code: 'APPROVAL_STALE' | 'AGENT_CANCELLED'): void;
 };
+
+/** The principal-scoped approval feed `operation_wait({approvalId})` observes; it never decides. */
+export type ApprovalWaitFeed = {
+  get(principalId: string, approvalId: string): ApprovalItem | null;
+};
+const OPERATION_WAIT_POLL_MS = 250;
+
+/** A retryable wait timeout that keeps the last observed state, so the caller can wait again. */
+function waitTimeout(message: string, detail: string, startTime: number, timeoutMs: number, data: Record<string, unknown>): RunnerResponse {
+  return {
+    ok: false,
+    message,
+    data,
+    error: { code: 'TIMEOUT', message: detail, retryable: true, retryAfterMs: 2000, deadline: new Date(startTime + timeoutMs).toISOString() },
+    truncated: false
+  };
+}
+
 interface RepositoryCredential {
   token: string;
   source: RepositoryCredentialSource;
@@ -765,6 +784,7 @@ export class WorkspaceService {
   private codingBroker: CodingActionBroker | undefined;
   /** Owner approvals parked agents wait for; wired once the approval service exists. */
   private agentApprovals: AgentParkApprovals | undefined;
+  private approvalFeed: ApprovalWaitFeed | undefined;
   private readonly metadata?: MetadataStore | undefined;
   private failureIntelligence?: FailureIntelligence | undefined;
   /** Workspace-independent organization repository creation through the principal's App installation. */
@@ -991,6 +1011,68 @@ export class WorkspaceService {
   /** Attaches the owner approvals agents park on; without them a held agent tool call is only refused. */
   useAgentApprovals(approvals: AgentParkApprovals): void {
     this.agentApprovals = approvals;
+  }
+
+  /** Binds the approval feed `operation_wait({approvalId})` reads; it is built after this service. */
+  useApprovalFeed(feed: ApprovalWaitFeed): void {
+    this.approvalFeed = feed;
+  }
+
+  /**
+   * Waits until the principal's approval leaves PENDING. Observes only: it never decides and never
+   * extends the approval's deadline, and the result carries no digest, command or diff.
+   */
+  private async waitForApproval(ownerId: string, approvalId: string, timeoutMs: number): Promise<RunnerResponse> {
+    const feed = this.approvalFeed;
+    if (!feed) throw new HarnessError('UNAVAILABLE', 'approvals are not available on this instance', 503, false);
+    const startTime = Date.now();
+    for (;;) {
+      const item = feed.get(ownerId, approvalId);
+      if (!item) throw new HarnessError('NOT_FOUND', 'approval not found', 404, false);
+      const data = {
+        approvalId: item.approvalId,
+        kind: item.kind,
+        status: item.state,
+        terminal: item.state !== 'PENDING',
+        workspaceId: item.workspaceId,
+        dashboardUrl: item.dashboardUrl,
+        expiresAt: item.expiresAt,
+        decidedAt: item.decidedAt
+      };
+      if (data.terminal) return { ok: true, message: `Approval ${item.state.toLowerCase()}`, data, truncated: false };
+      if (Date.now() - startTime >= timeoutMs) return waitTimeout('Approval wait timed out', 'The approval is still waiting for an owner decision', startTime, timeoutMs, data);
+      await new Promise((resolve) => setTimeout(resolve, OPERATION_WAIT_POLL_MS));
+    }
+  }
+
+  /**
+   * Waits until the principal's agent is terminal or parked on an owner approval, following a
+   * continuation to the agent that carries the work on.
+   */
+  private async waitForAgent(ownerId: string, agentId: string, timeoutMs: number): Promise<RunnerResponse> {
+    const manager = this.agentManager;
+    if (!manager) throw new HarnessError('UNAVAILABLE', 'agent execution is not configured', 503, false);
+    const startTime = Date.now();
+    for (;;) {
+      const view = manager.waitView(ownerId, agentId);
+      const data = {
+        agentId: view.agentId,
+        requestedAgentId: agentId,
+        workspaceId: view.workspaceId,
+        status: view.status,
+        terminal: view.settled && view.status !== 'WAITING_FOR_HUMAN',
+        ...(view.followed.length > 0 ? { followed: view.followed } : {}),
+        ...(view.terminalReasonCode ? { terminalReasonCode: view.terminalReasonCode } : {}),
+        ...(view.continuedBy ? { continuedBy: view.continuedBy } : {}),
+        ...(view.pendingApprovalId ? { approvalId: view.pendingApprovalId, dashboardUrl: '/dashboard/approvals' as const } : {})
+      };
+      if (view.settled) {
+        const message = view.status === 'WAITING_FOR_HUMAN' ? 'Agent is waiting for an owner approval' : `Agent ${view.status.toLowerCase()}`;
+        return { ok: true, message, data, truncated: false };
+      }
+      if (Date.now() - startTime >= timeoutMs) return waitTimeout('Agent wait timed out', 'The agent is still working', startTime, timeoutMs, data);
+      await new Promise((resolve) => setTimeout(resolve, OPERATION_WAIT_POLL_MS));
+    }
   }
 
   /** Continues or fails the agent parked on an approval the owner decided or that expired. */
@@ -4994,8 +5076,13 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       };
     }
     if (operation === 'operation_wait') {
-      const opId = this.ownedOperation(ownerId, validated.operationId as string).id;
       const timeoutMs = (validated.timeoutMs as number) || 60_000;
+      if (validated.missionId !== undefined) {
+        throw new HarnessError('NOT_SUPPORTED', 'missions are not available on this instance', 400, false);
+      }
+      if (validated.approvalId !== undefined) return await this.waitForApproval(ownerId, validated.approvalId as string, timeoutMs);
+      if (validated.agentId !== undefined) return await this.waitForAgent(ownerId, validated.agentId as string, timeoutMs);
+      const opId = this.ownedOperation(ownerId, validated.operationId as string).id;
       const startTime = Date.now();
       while (Date.now() - startTime < timeoutMs) {
         const op = this.operations.getGenericOperation(opId);

@@ -542,6 +542,41 @@ export class AgentManager {
     }
   }
 
+  /**
+   * What `operation_wait({agentId})` reports: the agent's public status, following `continuedBy` to the
+   * agent that carries the work on now. Principal-scoped: another principal's agent is NOT_FOUND.
+   * `settled` is true once the agent is terminal or parked on an owner approval.
+   */
+  waitView(ownerId: string, agentId: string): AgentWaitView {
+    let current = agentId;
+    const followed: string[] = [];
+    for (let hop = 0; hop <= AGENT_WAIT_MAX_HOPS; hop += 1) {
+      const record = this.repository.findAgentForPrincipal(ownerId, current);
+      if (!record) {
+        const tombstone = this.repository.findTombstoneForPrincipal(ownerId, current, this.now());
+        if (!tombstone) throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
+        return { agentId: tombstone.agentId, workspaceId: tombstone.workspaceId, status: tombstone.status, settled: true, followed };
+      }
+      const view = this.publicStatus(record);
+      if (view.status === 'CONTINUED' && view.continuedBy && hop < AGENT_WAIT_MAX_HOPS) {
+        followed.push(record.id);
+        current = view.continuedBy;
+        continue;
+      }
+      return {
+        agentId: record.id,
+        workspaceId: record.workspaceId,
+        status: view.status,
+        settled: view.status === 'WAITING_FOR_HUMAN' || terminalStatuses.has(view.status) || view.status === 'CONTINUED',
+        followed,
+        ...(view.pendingApprovalId ? { pendingApprovalId: view.pendingApprovalId } : {}),
+        ...(view.continuedBy ? { continuedBy: view.continuedBy } : {}),
+        terminalReasonCode: view.terminalReasonCode
+      };
+    }
+    throw new HarnessError('NOT_FOUND', 'agent was not found', 404, false);
+  }
+
   /** Whether any agent of this workspace is still running, which keeps the reaper from auto-closing it. */
   hasActiveAgents(ownerId: string, workspaceId: string): boolean {
     // The agent reaper skips expired workspaces, so an agent past its TTL is never timed out there and
@@ -2577,6 +2612,21 @@ const APPROVAL_ID = /^apv_[a-f0-9]{32}$/u;
 function parksAfter(context: RuntimeContext, requestId: string): boolean {
   return context.parking?.requestId === requestId;
 }
+
+/** A continuation chain longer than this is reported at its last followed agent instead of followed further. */
+const AGENT_WAIT_MAX_HOPS = 16;
+
+export type AgentWaitView = {
+  agentId: string;
+  workspaceId: string;
+  status: AgentStatus;
+  settled: boolean;
+  /** The agents whose `continuedBy` was followed to reach this one, oldest first. */
+  followed: string[];
+  pendingApprovalId?: string;
+  continuedBy?: string;
+  terminalReasonCode?: AgentTerminalReasonCode | null;
+};
 
 /** The PENDING approval a held agent tool call names, read from the broker refusal's alternative hint. */
 function heldApprovalId(result: RunnerResponse): string | null {

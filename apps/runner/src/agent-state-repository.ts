@@ -682,6 +682,12 @@ export class AgentStateRepository {
       .get(ownerId, workspaceId, agentId, now) as TombstoneRow | undefined;
     return row ? tombstoneFromRow(row) : undefined;
   }
+  /** Principal-scoped tombstone lookup by agent ID, for a caller that has no workspace handle. */
+  findTombstoneForPrincipal(ownerId: string, agentId: string, now = Date.now()): AgentTombstone | undefined {
+    const row = this.database.prepare('SELECT * FROM agent_tombstones WHERE owner_id=? AND agent_id=? AND expires_at>?')
+      .get(ownerId, agentId, now) as TombstoneRow | undefined;
+    return row ? tombstoneFromRow(row) : undefined;
+  }
   findTombstoneByIdempotency(ownerId: string, workspaceId: string, idempotencyKey: string, now = Date.now()): AgentTombstone | undefined {
     const row = this.database.prepare('SELECT * FROM agent_tombstones WHERE owner_id=? AND workspace_id=? AND idempotency_key=? AND expires_at>?')
       .get(ownerId, workspaceId, idempotencyKey, now) as TombstoneRow | undefined;

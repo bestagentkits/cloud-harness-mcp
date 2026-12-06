@@ -428,6 +428,25 @@ describe('parking an agent on an owner approval', () => {
     expect(context.manager.hasParkedAgents(context.ownerId, WORKSPACE)).toBe(false);
   });
 
+  it('reports a parked agent to operation_wait, then follows its continuation to the agent doing the work', async () => {
+    const context = managerSetup();
+    const agentId = await spawnHeld(context);
+    await vi.waitFor(() => expect(context.manager.hasParkedAgents(context.ownerId, WORKSPACE)).toBe(true));
+    await vi.waitFor(() => expect(context.repository.findAgent(context.ownerId, WORKSPACE, agentId)?.status).toBe('CANCELLED'));
+    expect(context.manager.waitView(context.ownerId, agentId)).toMatchObject({
+      agentId, workspaceId: WORKSPACE, status: 'WAITING_FOR_HUMAN', settled: true, followed: [], pendingApprovalId: APPROVAL
+    });
+    // Another principal never sees the agent.
+    const other = context.store.resolvePrincipal({ kind: 'owner', ownerId: 'someone-else' });
+    expect(() => context.manager.waitView(other, agentId)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
+    context.approval.state = 'APPROVED';
+    await context.manager.onApprovalSettled(APPROVAL, 'APPROVED', null);
+    await vi.waitFor(() => expect(context.port.resumed).toHaveLength(1));
+    const successorId = context.port.resumed[0]!.to;
+    await vi.waitFor(() => expect(context.manager.waitView(context.ownerId, agentId)).toMatchObject({ agentId: successorId, followed: [agentId] }));
+    expect(context.manager.waitView(context.ownerId, agentId).settled).toBe(false);
+  });
+
   it('fails a denied park and its run, and cancels a parked agent with its approval', async () => {
     const denied = managerSetup();
     const deniedId = await spawnHeld(denied);
