@@ -20,6 +20,21 @@ export const TaskRecipeRepositorySchema = z.string().max(141)
   .regex(/^[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9._-]{1,100}$/u, 'repository must be a lower-case GitHub owner/name');
 export const TaskRecipeDigestSchema = z.string().regex(/^[a-f0-9]{64}$/u, 'digest must be a SHA-256 hex digest');
 
+/** The lower-case `owner/name` recipe key of a GitHub HTTPS repository URL, or null for any other URL. */
+export function taskRecipeRepositoryOf(repositoryUrl: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(repositoryUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.username || url.password || url.search || url.hash) return null;
+  const match = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/u.exec(url.pathname);
+  if (!match?.[1] || !match[2]) return null;
+  const parsed = TaskRecipeRepositorySchema.safeParse(`${match[1]}/${match[2]}`.toLowerCase());
+  return parsed.success ? parsed.data : null;
+}
+
 /** The fixed argv templates a recipe may have: `npm run <script>` or `make <target>`, nothing else. */
 export const TaskRecipeArgvSchema = z.union([
   z.tuple([z.literal('npm'), z.literal('run'), TaskRecipeNameSchema]),
@@ -86,3 +101,6 @@ export const TaskRecipeViewSchema = z.object({
   approved: TaskRecipeCandidateSchema.omit({ name: true }).extend({ approvedAt: instant }).strict().nullable()
 }).strict();
 export type TaskRecipeView = z.infer<typeof TaskRecipeViewSchema>;
+
+/** The most task recipes one Project may list; shared by the defaults document and the capability projection. */
+export const MAX_PROJECT_RECIPES = 32;

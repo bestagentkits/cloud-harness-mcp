@@ -383,6 +383,12 @@ export class DashboardControlService {
         case 'project_delete': return mutation('Project deleted', this.metadata.deleteProject(principalId, parsed.input.projectId, parsed.input.expectedGeneration));
         case 'project_defaults_get': return ok('Project defaults read', required(this.metadata.projectDefaults.get(principalId, parsed.input.projectId), 'project not found'));
         case 'project_defaults_set': {
+          // A project may offer only a recipe the owner approved, pinned to the digest of that approval.
+          for (const recipe of parsed.input.defaults?.recipes ?? []) {
+            if (!this.workspaces.taskRecipeApproved(principalId, recipe.repository, recipe.name, recipe.manifestDigest)) {
+              throw new HarnessError('INVALID_INPUT', `the ${recipe.name} recipe of ${recipe.repository} is not approved for that manifest digest; approve it under Agent policies, then pick it again`, 400, false);
+            }
+          }
           const result = this.metadata.setProjectDefaults(
             principalId, parsed.input.projectId, parsed.input.expectedGeneration, parsed.input.defaults, parsed.input.confirmEnvironmentInjection === true
           );

@@ -31,6 +31,7 @@ The defaults are a JSON document. It can hold:
 | `skillSets`, `toolkits` | Skills from your library and agent toolkits to mount. |
 | `preset`, `profileId` | The capability preset and the model profile for agents. |
 | `ship` | The `verifyCommand` and `baseBranch` used by `ship-pr` agents. |
+| `recipes` | Approved [task recipes](/dashboard/agent-policies) the project offers to preset agents, each `{ repository, name, manifestDigest }`. Tick them under **Task recipes** in the editor. |
 | `knowledge` | Whether agents receive project knowledge (`inject`), its size limit (`maxBytes`, 512 to 32768 bytes) and whether runs leave suggestions (`suggestAfterRuns`). |
 
 Saving checks the generation you loaded, so a change made elsewhere is never
@@ -41,11 +42,22 @@ overwritten. Leave the editor empty to clear every default.
 into every workspace opened from the project, including those agents open. The
 confirmation is recorded in the audit log, and a launch without it fails.
 
+**Task recipes narrow your approvals.** The editor lists the recipes you
+approved under Agent policies; ticking one writes it with the manifest digest of
+that approval. Listing recipes never approves one: it restricts which approved
+recipes a project's preset agents run without asking. Saving fails if a listed recipe is no longer approved at that
+digest. A preset agent launched from the project runs only the listed recipes of
+its repository without asking, and only while your approval still pins the same
+manifest. A revoked or re-approved recipe makes the launch fail until you save
+the defaults again. For a repository with no recipe listed, your approvals
+alone decide, as before.
+
 **Calls can only narrow the defaults.** A caller may pick some of the project
 repositories, make one read-only, choose `network-none`, open without the
-environment (`omitProjectEnvironment: true`), or ask for a narrower preset. A
-different repository or environment, `dependency-access` over `network-none`, or
-a wider preset is refused. The preset is still checked against your
+environment (`omitProjectEnvironment: true`), ask for a narrower preset, or
+name fewer task recipes (`recipes`). A different repository or environment,
+`dependency-access` over `network-none`, a wider preset, or a recipe the project
+does not list is refused. The preset is still checked against your
 [agent policy](/dashboard/agent-policies).
 
 Agents see your launchable projects in `workspace_capabilities`.

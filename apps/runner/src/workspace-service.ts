@@ -37,6 +37,7 @@ import {
   RunnerResponseSchema,
   TASK_RECIPE_LIMITS,
   TaskRecipeNameSchema,
+  type TaskRecipeName,
   TOOL_SCHEMA_BY_NAME,
   applyGuidanceActivity,
   normalizedRepositoryUrlKey,
@@ -1031,6 +1032,14 @@ export class WorkspaceService {
     this.taskRecipes = store;
   }
 
+  /**
+   * Whether the owner's approval of a task recipe pins exactly this manifest digest now; the Dashboard
+   * may list a recipe in Project defaults only then. False when recipes are unavailable on this runner.
+   */
+  taskRecipeApproved(ownerId: string, repository: string, name: TaskRecipeName, manifestDigest: string): boolean {
+    return this.taskRecipes?.pin(ownerId, repository, name)?.manifestDigest === manifestDigest;
+  }
+
   /** Recipe pins and detection for the coding broker: detection reads the workspace's checkout root now. */
   codingRecipes(store: TaskRecipeStore): CodingRecipes {
     return {
@@ -1251,7 +1260,8 @@ export class WorkspaceService {
         repositoryCount: defaults?.repositories?.length ?? (defaults?.repositoryUrl ? 1 : 0),
         environmentPinned: defaults?.environmentId !== undefined,
         preset: defaults?.preset ?? null,
-        profileId: defaults?.profileId ?? null
+        profileId: defaults?.profileId ?? null,
+        ...(defaults?.recipes.length ? { recipes: defaults.recipes.map(({ repository, name }) => ({ repository, name })) } : {})
       };
     });
   }
@@ -1315,19 +1325,23 @@ export class WorkspaceService {
     }
     let agentDefaults: ReturnType<typeof resolveProjectAgentDefaults>;
     try {
-      agentDefaults = resolveProjectAgentDefaults(record.defaults, validated as Parameters<typeof resolveProjectAgentDefaults>[1]);
+      agentDefaults = resolveProjectAgentDefaults(
+        record.defaults, validated as Parameters<typeof resolveProjectAgentDefaults>[1], taskRecipeRepository(targetWorkspace.repositoryUrl)
+      );
     } catch (error) {
       throw projectLaunchHarnessError(error);
     }
-    const { applied, narrowed, ...fields } = agentDefaults;
+    const { applied, narrowed, recipes, ...fields } = agentDefaults;
     const spawnInput: Record<string, unknown> = { ...validated, ...fields, workspaceId: targetWorkspace.id };
     if (spawnInput.repositoryId !== undefined) this.resolveRepositoryView(targetWorkspace, spawnInput, 'optional', 'agent_spawn');
-    const response = await this.agentManager!.dispatch(ownerId, targetWorkspace, 'agent_spawn', spawnInput);
+    // The digest-pinned recipes travel beside the caller input, never in it: a caller names recipes only.
+    const response = await this.agentManager!.dispatch(ownerId, targetWorkspace, 'agent_spawn', spawnInput, recipes === undefined ? {} : { projectRecipes: recipes });
     const summary: ProjectLaunchSummary = {
       projectId,
       generation: record.generation,
       applied: [...new Set([...(opened?.applied ?? []), ...applied])],
-      narrowed: [...new Set([...(opened?.narrowed ?? []), ...narrowed])]
+      narrowed: [...new Set([...(opened?.narrowed ?? []), ...narrowed])],
+      ...(recipes === undefined ? {} : { recipes: recipes.map((recipe) => recipe.name) })
     };
     return { ...response, data: { ...(response.data as Record<string, unknown> | undefined ?? {}), project: summary } };
   }
@@ -6114,6 +6128,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
           throw new HarnessError('CONFLICT', 'the project this workspace was opened from no longer exists; open a new workspace to start an agent', 409, false);
         }
         return await this.spawnFromProject(ownerId, { ...validated, projectId: bound, workspaceId: targetWorkspace.id });
+      }
+      if (operation === 'agent_spawn' && validated.recipes !== undefined) {
+        throw new HarnessError('INVALID_INPUT', 'recipes select from the task recipes of a project; pass projectId or spawn in a workspace opened from a project', 400, false);
       }
       // A spawn's guidance selector is normalized to the stable id (or dropped for a single repository,
       // keeping its idempotency payload unchanged) and an unknown repository is refused before admission.

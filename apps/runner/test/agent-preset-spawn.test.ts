@@ -87,6 +87,28 @@ describe('agent_spawn with a capability preset', () => {
     expect(admit).toHaveBeenCalledTimes(1);
   });
 
+  it('forwards the project recipes of a launch to the admission, and refuses them without a preset', async () => {
+    const admit = vi.fn();
+    const harness = harnessWith(admit);
+    const projectRecipes = [{ repository: 'github.com/acme/app', name: 'test' as const, manifestDigest: `sha256:${'a'.repeat(64)}` }];
+    const input = { workspaceId: harness.workspace.id, prompt: 'inspect', profileId: 'default', proxyOperations: ['exec_run'],
+      ttlSeconds: 60, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 };
+    const admitted = await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_spawn',
+      { ...input, idempotencyKey: 'project-recipes-1', preset: 'safe-coding' }, { projectRecipes });
+    expect(admitted.ok).toBe(true);
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ preset: 'safe-coding', recipes: projectRecipes }));
+    // An empty project list still travels: it admits no recipe rather than falling back to approvals alone.
+    await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_spawn',
+      { ...input, idempotencyKey: 'project-recipes-2', preset: 'safe-coding' }, { projectRecipes: [] });
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ recipes: [] }));
+    const refused = await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_spawn',
+      { ...input, idempotencyKey: 'project-recipes-3' }, { projectRecipes }).catch((error: unknown) => error);
+    const code = refused instanceof HarnessError ? refused.code : (refused as { ok: boolean; error?: { code?: string } }).error?.code;
+    expect(code).toBe('INVALID_INPUT');
+    expect(admit).toHaveBeenCalledTimes(2);
+    expect(agents(harness)).toBe(2);
+  });
+
   it('reports the governed run of a preset agent in agent_status, and nothing for another agent', async () => {
     const run = {
       runId: `wfl_${'f'.repeat(32)}`, preset: 'ship-pr' as const, state: 'RUNNING' as const, phase: 'VERIFY' as const, ships: true,

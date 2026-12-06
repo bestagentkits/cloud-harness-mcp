@@ -1,6 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HarnessError, type CapabilityPreset, type GlobalExecutionPolicy, type RunnerPrincipalSelector, type RunnerResponse } from '@cloud-harness/contracts';
+import {
+  HarnessError, type CapabilityPreset, type GlobalExecutionPolicy, type ProjectRecipe, type RunnerPrincipalSelector, type RunnerResponse, type TaskRecipeCandidate
+} from '@cloud-harness/contracts';
 import { CodingActionBroker, githubRepositoryOf, type AgentToolRequest, type CodingWorkspaceFacts } from '../src/agent-governance/action-broker.js';
 import { initializeAutomationSchema } from '../src/automation-schema.js';
 import { CODING_GLOBAL_POLICY, CODING_PROJECT, createPolicyService, VERIFY_COMMAND } from './support/coding-policy.js';
@@ -27,6 +29,7 @@ function setup(options: {
   repositories?: number;
   repository?: string | null;
   maxConcurrentRuns?: number;
+  recipes?: boolean;
 } = {}) {
   const database = new DatabaseSync(':memory:');
   databases.push(database);
@@ -55,19 +58,25 @@ function setup(options: {
     ...(options.presets === false ? {} : {
       presets: { isEnabled: options.policiesEnabled ?? true, boundPreset: (principalId, projectId) => policies.service.boundPreset(principalId, projectId) }
     }),
+    ...(options.recipes ? { recipes: { pins: policies.service.recipes, detect: async () => detected } } : {}),
     workspaces: facts
   });
+  let detected: TaskRecipeCandidate[] = [];
   let agents = 0;
-  const admit = (preset: CapabilityPreset, agentId = `agent_${String(++agents).padStart(24, 'a')}`) => {
+  const admit = (preset: CapabilityPreset, agentId = `agent_${String(++agents).padStart(24, 'a')}`, recipes?: ProjectRecipe[]) => {
     database.prepare("INSERT INTO agents (id, owner_id, generation, status) VALUES (?, ?, 1, 'RUNNING')").run(agentId, OWNER);
-    return { agentId, binding: broker.admitInteractive({ ownerId: OWNER, workspaceId: WORKSPACE, workspaceGeneration: 1, agentId, agentGeneration: 1, preset }) };
+    return { agentId, binding: broker.admitInteractive({ ownerId: OWNER, workspaceId: WORKSPACE, workspaceGeneration: 1, agentId, agentGeneration: 1, preset, ...(recipes ? { recipes } : {}) }) };
   };
   const tool = (agentId: string, operation: AgentToolRequest['operation'], toolInput: Record<string, unknown>, requestId = `req-${Math.random()}`): AgentToolRequest => ({
     ownerId: OWNER, workspaceId: WORKSPACE, workspaceGeneration: 1, agentId, agentGeneration: 1, requestId, operation, toolInput,
     usage: { inputTokens: 0, outputTokens: 0, costMicros: 0 }, signal: new AbortController().signal
   });
   const rows = () => (database.prepare('SELECT COUNT(*) AS count FROM interactive_coding_runs').get() as { count: number }).count;
-  return { database, broker, policies, admit, tool, rows, setCodingEnabled: (value: boolean) => { codingEnabled = value; } };
+  return {
+    database, broker, policies, admit, tool, rows,
+    setCodingEnabled: (value: boolean) => { codingEnabled = value; },
+    setDetected: (candidates: TaskRecipeCandidate[]) => { detected = candidates; }
+  };
 }
 
 const ok = async (): Promise<RunnerResponse> => ({ ok: true, message: 'done', data: { exitCode: 0 }, truncated: false });
@@ -200,6 +209,86 @@ describe('interactive preset brokering', () => {
     const context = setup();
     const { agentId, binding } = context.admit('research');
     expect(context.broker.workflowFor(OWNER, WORKSPACE, agentId)).toBe(binding.workflowId);
+  });
+});
+
+describe('project recipes on an interactive run', () => {
+  const DIGEST = 'd'.repeat(64);
+  const STALE = 'e'.repeat(64);
+  const candidate = (name: 'test' | 'lint', manifestDigest = DIGEST): TaskRecipeCandidate => ({ name, argv: ['npm', 'run', name], source: 'package.json', manifestDigest });
+  const listed = (name: 'test' | 'lint', manifestDigest = DIGEST): ProjectRecipe => ({ repository: REPOSITORY, name, manifestDigest });
+
+  function recipeSetup() {
+    const context = setup({ recipes: true });
+    context.setDetected([candidate('test'), candidate('lint')]);
+    const approve = (name: 'test' | 'lint', manifestDigest = DIGEST) => {
+      context.policies.service.recipes.observe(OWNER, REPOSITORY, [candidate(name, manifestDigest)]);
+      context.policies.service.recipes.approve(OWNER, REPOSITORY, name, ['npm', 'run', name], manifestDigest);
+    };
+    return { ...context, approve };
+  }
+
+  it('admits a listed recipe the owner still approves at the listed digest and records it on the run', () => {
+    const context = recipeSetup();
+    context.approve('test');
+    const { binding } = context.admit('safe-coding', undefined, [listed('test')]);
+    expect(binding.recipes).toEqual([{ name: 'test', manifestDigest: DIGEST }]);
+    // A run admitted without project recipes stays unrestricted: the owner's approval alone decides.
+    expect(context.admit('safe-coding').binding.recipes).toBeUndefined();
+  });
+
+  it('refuses the spawn when the owner no longer approves a listed recipe, and records nothing', () => {
+    const context = recipeSetup();
+    refusedWith(() => context.admit('safe-coding', undefined, [listed('test')]), /RECIPE_APPROVAL_REQUIRED.*no longer approves/u);
+    context.approve('test');
+    context.policies.service.recipes.revoke(OWNER, REPOSITORY, 'test');
+    refusedWith(() => context.admit('safe-coding', undefined, [listed('test')]), /RECIPE_APPROVAL_REQUIRED/u);
+    expect(context.rows()).toBe(0);
+  });
+
+  it('refuses a listed recipe whose digest the owner approval no longer pins', () => {
+    const context = recipeSetup();
+    context.approve('test', DIGEST);
+    refusedWith(() => context.admit('safe-coding', undefined, [listed('test', STALE)]), /RECIPE_APPROVAL_REQUIRED.*another manifest/u);
+    expect(context.rows()).toBe(0);
+  });
+
+  it('refuses a recipe of another repository and fails closed without a recipe store', () => {
+    const context = recipeSetup();
+    context.approve('test');
+    refusedWith(() => context.admit('safe-coding', undefined, [{ ...listed('test'), repository: 'acme/other' }]), /RECIPE_NOT_OFFERED/u);
+    refusedWith(() => setup().admit('safe-coding', undefined, [listed('test')]), /RECIPE_APPROVAL_REQUIRED/u);
+  });
+
+  it('runs only admitted recipes without asking, and only while the approval pins the admitted digest', async () => {
+    const context = recipeSetup();
+    context.approve('test');
+    context.approve('lint');
+    const { agentId } = context.admit('safe-coding', undefined, [listed('test')]);
+    const inner = vi.fn(ok);
+    expect((await context.broker.executeAgentTool(context.tool(agentId, 'exec_run', { recipe: 'test' }), inner)).ok).toBe(true);
+    // The owner approves lint, but this project launch did not admit it.
+    const unlisted = await context.broker.executeAgentTool(context.tool(agentId, 'exec_run', { recipe: 'lint' }), inner);
+    expect(unlisted).toMatchObject({ ok: false, data: { decision: 'REQUIRE_APPROVAL', reasonCode: 'RECIPE_APPROVAL_REQUIRED' } });
+    // A re-approval under a new manifest is not the approval the run was admitted with.
+    context.setDetected([candidate('test', STALE), candidate('lint')]);
+    context.approve('test', STALE);
+    const reapproved = await context.broker.executeAgentTool(context.tool(agentId, 'exec_run', { recipe: 'test' }), inner);
+    expect(reapproved).toMatchObject({ ok: false, data: { reasonCode: 'RECIPE_APPROVAL_REQUIRED' } });
+    expect(inner).toHaveBeenCalledTimes(1);
+  });
+
+  it('admits no recipe for an empty list, and binds nothing when the recorded list is unreadable', async () => {
+    const context = recipeSetup();
+    context.approve('test');
+    const { agentId, binding } = context.admit('safe-coding', undefined, []);
+    expect(binding.recipes).toEqual([]);
+    const inner = vi.fn(ok);
+    const refused = await context.broker.executeAgentTool(context.tool(agentId, 'exec_run', { recipe: 'test' }), inner);
+    expect(refused).toMatchObject({ ok: false, data: { reasonCode: 'RECIPE_APPROVAL_REQUIRED' } });
+    context.database.prepare("UPDATE interactive_coding_runs SET rule_snapshot_json = json_set(rule_snapshot_json, '$.recipes', 'all') WHERE id = ?").run(binding.workflowId);
+    expect(context.broker.bindingForAgent(OWNER, WORKSPACE, agentId, 1)).toBeUndefined();
+    expect(inner).not.toHaveBeenCalled();
   });
 });
 
