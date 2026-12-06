@@ -196,6 +196,37 @@ describe('interactive preset brokering', () => {
     expect(inner).not.toHaveBeenCalled();
   });
 
+  it('decides each mission operation through the gate and records it before running it in the runner', async () => {
+    const context = setup();
+    const { agentId, binding } = context.admit('safe-coding');
+    const inner = vi.fn(ok);
+    const spawn = await context.broker.executeAgentTool(context.tool(agentId, 'mission_spawn', { prompt: 'fix the parser' }, 'req-spawn'), inner);
+    expect(spawn.ok).toBe(true);
+    const status = await context.broker.executeAgentTool(context.tool(agentId, 'mission_status', {}, 'req-status'), inner);
+    expect(status.ok).toBe(true);
+    expect(inner).toHaveBeenCalledTimes(2);
+    const receipts = context.broker.actions.receipts(OWNER, binding.workflowId).receipts;
+    expect(receipts.map((receipt) => ({ step: receipt.step, decision: receipt.decision, state: receipt.state, agentId: receipt.agentId }))).toEqual(expect.arrayContaining([
+      { step: 'mission_spawn', decision: 'ALLOW', state: 'APPLIED', agentId },
+      { step: 'mission_status', decision: 'ALLOW', state: 'APPLIED', agentId }
+    ]));
+  });
+
+  it('refuses a mission spawn the live policy no longer allows, and one from an agent without a preset', async () => {
+    const stale = setup();
+    const { agentId } = stale.admit('safe-coding');
+    stale.policies.saveGlobal({ ...CODING_GLOBAL_POLICY, preset: 'safe-coding', approval: { ttlSeconds: 1_800, approverRoles: ['owner'] } });
+    const inner = vi.fn(ok);
+    expect((await stale.broker.executeAgentTool(stale.tool(agentId, 'mission_spawn', { prompt: 'x' }), inner)).message).toMatch(/POLICY_STALE/u);
+    const disabled = setup();
+    const admitted = disabled.admit('safe-coding');
+    disabled.setCodingEnabled(false);
+    expect((await disabled.broker.executeAgentTool(disabled.tool(admitted.agentId, 'mission_spawn', { prompt: 'x' }), inner)).message).toMatch(/CODING_DISABLED/u);
+    const plain = await disabled.broker.executeAgentTool(disabled.tool(`agent_${'z'.repeat(24)}`, 'mission_status', {}), inner);
+    expect(plain.message).toMatch(/available only to a coding workflow or preset agent/u);
+    expect(inner).not.toHaveBeenCalled();
+  });
+
   it('labels the agent trace with its interactive run', () => {
     const context = setup();
     const { agentId, binding } = context.admit('research');

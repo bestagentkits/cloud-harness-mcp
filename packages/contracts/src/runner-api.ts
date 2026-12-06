@@ -392,7 +392,9 @@ export const AgentProxyOperationSchema = z.enum([
   'git_diff',
   'files_write_batch',
   'git_log',
-  'github_read'
+  'github_read',
+  'mission_spawn',
+  'mission_status'
 ]);
 
 /**
@@ -413,6 +415,7 @@ export const AGENT_PROXY_REPLAY_CLASS = {
   git_diff: 'read-safe',
   git_log: 'read-safe',
   github_read: 'read-safe',
+  mission_status: 'read-safe',
   files_write: 'conditional-write',
   files_apply_patch: 'conditional-write',
   files_mkdir: 'conditional-write',
@@ -421,7 +424,10 @@ export const AGENT_PROXY_REPLAY_CLASS = {
   // A command's effect cannot be observed afterwards, so a lost outcome always stays unknown.
   exec_run: 'destructive',
   // Several files land together; a lost outcome is not reconciled file by file, so it stays unknown.
-  files_write_batch: 'destructive'
+  files_write_batch: 'destructive',
+  // A spawned child cannot be observed from the workspace, so a lost outcome stays unknown; the spawn's
+  // idempotency key still lets the agent's identical retry return the same child instead of a second one.
+  mission_spawn: 'destructive'
 } as const satisfies Record<z.infer<typeof AgentProxyOperationSchema>, AgentProxyReplayClass>;
 
 /**

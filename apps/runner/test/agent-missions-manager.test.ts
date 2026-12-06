@@ -1,6 +1,11 @@
-import { AgentResultDataSchema, AgentStatusDataSchema, AgentVerifyDataSchema, RunnerAgentsConfigSchema, TOOL_SCHEMA_BY_NAME, type AgentGovernedRun, type CapabilityPreset, type RunnerAgentsConfig, type RunnerResponse } from '@cloud-harness/contracts';
+import {
+  AgentProxyOperationSchema, AgentResultDataSchema, AgentStatusDataSchema, AgentVerifyDataSchema, MISSION_PROXY_OPERATIONS, MissionSpawnToolResultSchema,
+  MissionStatusToolResultSchema, RunnerAgentsConfigSchema, TOOL_SCHEMA_BY_NAME, type AgentGovernedRun, type CapabilityPreset, type RunnerAgentsConfig,
+  type RunnerResponse
+} from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MISSION_DEADLINE_TERMINAL_REASON } from '../src/agent-manager.js';
+import { MISSION_DEADLINE_TERMINAL_REASON, type AgentToolExecutor } from '../src/agent-manager.js';
+import { AgentOutputRecordSchema } from '../src/agent-protocol.js';
 import type { MissionGitPort, MissionRecipeRunner } from '../src/agent-mission-verifier.js';
 import { STUCK_LOOP_STEER_MESSAGE } from '../src/agent-stuck-loop.js';
 import { createAgentHarness, RecordScript, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
@@ -539,5 +544,223 @@ describe('stuck-loop supervision', () => {
     await harness.waitForStatus(agentId, 'RUNNING');
     for (const call of ['p1', 'p2', 'p3', 'p4']) await writeFrom(harness, agentId, call);
     expect(harness.status(agentId)).toBe('RUNNING');
+  });
+});
+
+/** Preset admission doubles: every admitted agent runs under a governed run of the preset it was admitted with. */
+function presetDependencies() {
+  const presets = new Map<string, CapabilityPreset>();
+  const admit = vi.fn((request: { agentId: string; preset: CapabilityPreset }) => { presets.set(request.agentId, request.preset); });
+  const run = (preset: CapabilityPreset): AgentGovernedRun => ({
+    runId: `wfl_${'f'.repeat(32)}`, preset, state: 'RUNNING', phase: 'VERIFY', ships: false,
+    branch: null, commitSha: null, prNumber: null, prUrl: null, mergeCommitSha: null, errorCode: null
+  });
+  return {
+    admit,
+    dependencies: {
+      admitPresetSpawn: admit,
+      governedRunFor: (_owner: string, _workspace: string, agentId: string) => { const preset = presets.get(agentId); return preset ? run(preset) : undefined; }
+    } satisfies HarnessDependencies
+  };
+}
+
+/**
+ * Stands in for the coding broker: it lets every call through and runs a mission operation in the
+ * runner, as the broker does once the gate allowed it. Any other operation answers like an executor.
+ */
+const brokerDouble: AgentToolExecutor = async (request) => request.runInRunner
+  ? await request.runInRunner(request)
+  : { ok: true, message: 'done', data: { content: 'ok' }, truncated: false };
+
+const MISSION_OPERATIONS = ['files_read', 'files_write', 'mission_spawn', 'mission_status'] as const;
+
+function orchestratorSetup(limits?: Record<string, unknown>) {
+  const preset = presetDependencies();
+  const profile = TEST_AGENTS_CONFIG.profiles[0]!;
+  const context = setup({
+    config: { profiles: [{ ...profile, maxProxyOperations: [...MISSION_OPERATIONS] }] },
+    toolExecutor: brokerDouble, dependencies: preset.dependencies, ...(limits ? { limits } : {})
+  });
+  return { ...context, admit: preset.admit };
+}
+
+const childRequest = (overrides: Record<string, unknown> = {}) => ({
+  prompt: 'fix the parser', proxyOperations: ['files_read'], ttlSeconds: 60, maxOutputBytes: 65_536,
+  maxInputTokens: 1_000, maxOutputTokens: 500, maxCostMicros: 100_000, ...overrides
+});
+
+type ToolAnswer = { isError: boolean; text: string; body: (RunnerResponse & { data?: unknown }) | null };
+
+/** Sends one proxied tool call from an agent and returns the tool result the runtime received for it. */
+async function proxyCall(harness: AgentHarness, agentId: string, toolCallId: string, operation: string, input: Record<string, unknown>): Promise<ToolAnswer> {
+  const chunks: Buffer[] = [];
+  const stdin = harness.launcher.processFor(agentId).stdin;
+  const listener = (chunk: Buffer) => { chunks.push(chunk); };
+  stdin.on('data', listener);
+  try {
+    harness.send(agentId, new RecordScript().turn({ tools: [{ toolCallId, operation: operation as never, input }] }));
+    let found: { isError: boolean; content: Array<{ text: string }> } | undefined;
+    await vi.waitFor(() => {
+      found = Buffer.concat(chunks).toString('utf8').split('\n').filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; requestId?: string; isError: boolean; content: Array<{ text: string }> })
+        .find((record) => record.type === 'tool_result' && record.requestId === `req-${toolCallId}`);
+      expect(found).toBeDefined();
+    }, { timeout: 5_000, interval: 5 });
+    const text = found!.content[0]!.text;
+    let body: ToolAnswer['body'] = null;
+    try { body = JSON.parse(text) as ToolAnswer['body']; } catch { body = null; }
+    return { isError: found!.isError, text, body };
+  } finally {
+    stdin.off('data', listener);
+  }
+}
+
+async function spawnThrough(harness: AgentHarness, parent: string, toolCallId: string, request: Record<string, unknown>) {
+  const answer = await proxyCall(harness, parent, toolCallId, 'mission_spawn', request);
+  expect(answer.isError, answer.text).toBe(false);
+  return MissionSpawnToolResultSchema.parse(answer.body?.data);
+}
+
+function refusalCode(answer: ToolAnswer): string | undefined {
+  return answer.body?.error?.code;
+}
+
+describe('brokered mission operations', () => {
+  it('spawns a narrowed child of the calling orchestrator and lets it inspect its own mission', async () => {
+    const { harness, admit } = orchestratorSetup();
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    await harness.waitForStatus(root, 'RUNNING');
+
+    const spawned = await spawnThrough(harness, root, 'spawn-1', childRequest({ isolation: 'worktree', preset: 'research' }));
+    expect(spawned).toMatchObject({ parentAgentId: root, rootAgentId: root, depth: 1, replayed: false });
+    // The runner forced the parent and the profile; the child holds only what it asked for, within its parent.
+    const child = harness.repository.findAgent(harness.ownerId, harness.workspace.id, spawned.agentId)!;
+    expect(child).toMatchObject({ parentAgentId: root, profileId: 'default', proxyOperations: ['files_read'] });
+    expect(child.budget).toMatchObject({ maxCostMicros: 100_000, maxInputTokens: 1_000, ttlSeconds: 60 });
+    expect(admit).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: spawned.agentId, preset: 'research' }));
+    // It was reserved from the mission pool like any member.
+    expect((await result(harness, root)).mission).toMatchObject({ members: 2, reserved: { costMicros: 1_100_000 } });
+
+    const listed = await proxyCall(harness, root, 'status-all', 'mission_status', {});
+    expect(listed.isError).toBe(false);
+    const view = MissionStatusToolResultSchema.parse(listed.body?.data);
+    expect(view.mission).toMatchObject({ members: 2, state: 'OPEN' });
+    expect(view.members.map((member) => member.agentId).sort()).toEqual([root, spawned.agentId].sort());
+    expect(view.members.find((member) => member.agentId === spawned.agentId)).toMatchObject({
+      parentAgentId: root, isRoot: false, isolation: 'worktree', proxyOperations: ['files_read'], terminalReasonCode: null
+    });
+    // The projection carries no profile, lease or log data.
+    for (const member of view.members) expect(Object.keys(member)).not.toEqual(expect.arrayContaining(['profileId']));
+
+    const one = await proxyCall(harness, root, 'status-one', 'mission_status', { agentId: spawned.agentId });
+    expect(MissionStatusToolResultSchema.parse(one.body?.data).members.map((member) => member.agentId)).toEqual([spawned.agentId]);
+  });
+
+  it('refuses a child wider than its parent in operations, budget, lifetime or preset', async () => {
+    const { harness } = orchestratorSetup();
+    const root = await harness.spawn(missionSpawn({
+      preset: 'safe-coding', proxyOperations: ['files_read', 'mission_spawn', 'mission_status'], maxCostMicros: 500_000
+    }));
+    await harness.waitForStatus(root, 'RUNNING');
+    const widened: Array<[string, Record<string, unknown>]> = [
+      ['operation', { proxyOperations: ['files_read', 'files_write'] }],
+      ['cost', { maxCostMicros: 600_000 }],
+      ['lifetime', { ttlSeconds: 120 }],
+      ['preset', { preset: 'full-autonomy' }]
+    ];
+    for (const [name, overrides] of widened) {
+      const answer = await proxyCall(harness, root, `wide-${name}`, 'mission_spawn', childRequest(overrides));
+      expect(answer.isError, name).toBe(true);
+      expect(refusalCode(answer), name).toBe('FORBIDDEN');
+    }
+    // Nothing the agent sends can choose the parent, profile, runtime, mission, ship or remediation.
+    const smuggled: Array<[string, Record<string, unknown>]> = [
+      ['parent', { parentAgentId: `agent_${'a'.repeat(32)}` }],
+      ['profile', { profileId: 'default' }],
+      ['runtime', { runtime: 'pi-coding' }],
+      ['mission', { mission: { budget: POOL, definitionOfDone: { recipes: ['test'] } } }],
+      ['ship', { ship: 'pr' }],
+      ['remediate', { remediate: { runId: `wfl_${'a'.repeat(32)}` } }]
+    ];
+    for (const [name, overrides] of smuggled) {
+      const answer = await proxyCall(harness, root, `smuggle-${name}`, 'mission_spawn', childRequest(overrides));
+      expect(answer.isError, name).toBe(true);
+    }
+    expect((await result(harness, root)).mission).toMatchObject({ members: 1 });
+  });
+
+  it('refuses a child the mission pool cannot hold', async () => {
+    const { harness } = orchestratorSetup();
+    const root = await harness.spawn(missionSpawn({
+      preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS], maxCostMicros: 500_000,
+      mission: { budget: { ...POOL, maxCostMicros: 1_000_000 }, definitionOfDone: { recipes: ['test'] } }
+    }));
+    await harness.waitForStatus(root, 'RUNNING');
+    await spawnThrough(harness, root, 'fits', childRequest({ maxCostMicros: 400_000 }));
+    const overdraw = await proxyCall(harness, root, 'overdraw', 'mission_spawn', childRequest({ maxCostMicros: 400_000 }));
+    expect(overdraw.isError).toBe(true);
+    expect(refusalCode(overdraw)).toBe('LIMIT_EXCEEDED');
+    expect(overdraw.body?.error?.message).toMatch(/remains in the mission pool/u);
+    expect((await result(harness, root)).mission).toMatchObject({ members: 2, reserved: { costMicros: 900_000 } });
+  });
+
+  it('bounds how deep orchestrators may spawn below the mission root', async () => {
+    const { harness } = orchestratorSetup({ workspaceActive: 8, principalActive: 8 });
+    // Room for more children than the depth allows, so only the depth bound can refuse.
+    const root = await harness.spawn(missionSpawn({
+      preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS],
+      mission: { budget: { ...POOL, maxConcurrentChildren: 8 }, definitionOfDone: { recipes: ['test'] } }
+    }));
+    await harness.waitForStatus(root, 'RUNNING');
+    const orchestrating = childRequest({ proxyOperations: ['files_read', 'mission_spawn', 'mission_status'] });
+    let parent = root;
+    for (const depth of [1, 2, 3]) {
+      const spawned = await spawnThrough(harness, parent, `depth-${depth}`, orchestrating);
+      expect(spawned.depth).toBe(depth);
+      await harness.waitForStatus(spawned.agentId, 'RUNNING');
+      parent = spawned.agentId;
+    }
+    const tooDeep = await proxyCall(harness, parent, 'depth-4', 'mission_spawn', orchestrating);
+    expect(tooDeep.isError).toBe(true);
+    expect(refusalCode(tooDeep)).toBe('LIMIT_EXCEEDED');
+    expect(tooDeep.body?.error?.message).toMatch(/levels below the root/u);
+    expect((await result(harness, root)).mission).toMatchObject({ members: 4 });
+    // A sibling at an allowed depth still fits, so the pool was not what refused.
+    await spawnThrough(harness, root, 'sibling', orchestrating);
+  });
+
+  it('scopes inspection to the caller mission and refuses an agent outside any mission', async () => {
+    const { harness } = orchestratorSetup();
+    const first = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    const second = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    const loner = await harness.spawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] });
+    for (const agentId of [first, second, loner]) await harness.waitForStatus(agentId, 'RUNNING');
+
+    for (const [name, agentId] of [['other-mission', second], ['no-mission', loner]] as const) {
+      const answer = await proxyCall(harness, first, `peek-${name}`, 'mission_status', { agentId });
+      expect(answer.isError, name).toBe(true);
+      expect(refusalCode(answer), name).toBe('NOT_FOUND');
+    }
+    const own = await proxyCall(harness, first, 'own', 'mission_status', {});
+    expect(MissionStatusToolResultSchema.parse(own.body?.data).members.map((member) => member.agentId)).toEqual([first]);
+
+    for (const operation of ['mission_status', 'mission_spawn'] as const) {
+      const answer = await proxyCall(harness, loner, `loner-${operation}`, operation, operation === 'mission_spawn' ? childRequest() : {});
+      expect(answer.isError, operation).toBe(true);
+      expect(refusalCode(answer), operation).toBe('FORBIDDEN');
+    }
+  });
+
+  it('grants mission operations only to an agent admitted under a preset', async () => {
+    const { harness } = orchestratorSetup();
+    await expect(harness.spawn(missionSpawn({ proxyOperations: [...MISSION_OPERATIONS] }))).rejects.toThrow(/available only to a coding workflow agent/u);
+  });
+
+  it('exposes no verification, shipping or remediation operation to an agent', () => {
+    expect(MISSION_PROXY_OPERATIONS).toEqual(['mission_spawn', 'mission_status']);
+    for (const operation of ['agent_verify', 'agent_spawn', 'ship', 'remediate', 'agent_cancel']) {
+      expect(AgentProxyOperationSchema.safeParse(operation).success, operation).toBe(false);
+      expect(AgentOutputRecordSchema.safeParse({ type: 'tool_request', requestId: 'req-1', toolCallId: 'req-1', operation, input: {} }).success, operation).toBe(false);
+    }
   });
 });

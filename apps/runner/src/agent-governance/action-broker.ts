@@ -4,6 +4,7 @@ import {
   AgentActionDescriptorSchema,
   AgentGovernedRunSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
+  isMissionProxyOperation,
   CODING_PROXY_OPERATIONS,
   CodingRemediateActionSchema,
   CodingRuleActionSchema,
@@ -775,7 +776,12 @@ export class CodingActionBroker implements ActionBroker {
       return await inner(request);
     }
     if (!EDIT_OPERATIONS.has(request.operation) && !brokeredOnly) return await inner(request);
-    if (!(CODING_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
+    const mission = isMissionProxyOperation(request.operation);
+    // A mission operation belongs to an agent admitted under a capability preset, never to an automation workflow.
+    if (mission && binding.kind !== 'interactive') {
+      return refusal('ACTION_DENIED', `${request.operation} is available only to an agent admitted under a capability preset`);
+    }
+    if (!mission && !(CODING_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
       return refusal('ACTION_DENIED', `${request.operation} is not part of the coding tool set`);
     }
     const agent = { agentId: request.agentId, generation: request.agentGeneration, requestId: request.requestId };
@@ -811,7 +817,10 @@ export class CodingActionBroker implements ActionBroker {
       toolInput = brokeredExecInput(toolInput, plan.form, plan.cwd, parsed.success ? parsed.data.command ?? [] : [], {
         keys: parsed.success ? parsed.data.envKeys ?? [] : [], values: plan.env
       });
-    } else if (BROKERED_READS.has(request.operation)) {
+    } else if (BROKERED_READS.has(request.operation) || mission) {
+      // A mission spawn is decided as the run admission is: a `read` under the live context of the
+      // calling run (pinned revisions, budget usage, preset), so a revoked policy or a spent budget
+      // refuses it. The child it starts is admitted under its own preset and decided action by action.
       step = request.operation as CodingActionStep;
       descriptor = { version: 1, actionClass: 'read', repository: binding.repository };
     } else {

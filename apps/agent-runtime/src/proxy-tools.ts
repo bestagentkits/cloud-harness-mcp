@@ -117,6 +117,28 @@ const PROXY_PARAMETERS: Record<AgentProxyOperation, TSchema> = {
     runId: Type.Optional(Type.Integer({ minimum: 1 })),
     limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
     cursor: Type.Optional(Type.String({ maxLength: 256 }))
+  }, { additionalProperties: false }),
+  // Runner-side mission operations: the runner forces the child's parent, profile and runtime, and the
+  // owner's policy decides each call.
+  mission_spawn: Type.Object({
+    prompt: Type.String({ minLength: 1, maxLength: 131_072, description: 'Task for the child agent' }),
+    proxyOperations: Type.Array(Type.String({ minLength: 1, maxLength: 64 }), {
+      minItems: 1, maxItems: 32, description: 'Tools for the child: a subset of your own tools'
+    }),
+    ttlSeconds: Type.Integer({ minimum: 30, maximum: 86_400, description: 'At most your own TTL' }),
+    maxOutputBytes: Type.Integer({ minimum: 1_024, maximum: 10_485_760, description: 'At most your own output byte cap' }),
+    maxInputTokens: Type.Integer({ minimum: 1, maximum: 2_000_000, description: 'At most your own input token cap' }),
+    maxOutputTokens: Type.Integer({ minimum: 1, maximum: 2_000_000, description: 'At most your own output token cap' }),
+    maxCostMicros: Type.Integer({ minimum: 0, maximum: 1_000_000_000, description: 'At most your own cost cap; reserved from the mission pool' }),
+    isolation: Type.Optional(Type.Union([Type.Literal('shared'), Type.Literal('worktree')], {
+      description: 'worktree gives the child its own linked worktree and branch; shared (default) works in your checkout'
+    })),
+    preset: Type.Optional(Type.Union(['research', 'safe-coding', 'ship-pr', 'full-autonomy'].map((preset) => Type.Literal(preset)), {
+      description: 'Capability preset at or below your own; omitted inherits yours'
+    }))
+  }, { additionalProperties: false }),
+  mission_status: Type.Object({
+    agentId: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: 'A member of your mission; omitted lists every member' }))
   }, { additionalProperties: false })
 };
 
@@ -140,7 +162,9 @@ export const PROXY_DESCRIPTIONS: Record<AgentProxyOperation, string> = {
   git_diff: 'Brokered: show the unified diff of the working tree, or of the index with staged=true, optionally for one path. Paged with cursor and limit.',
   files_write_batch: 'Brokered: write up to 50 files in one all-or-nothing call, creating missing parent directories. Each file may carry expectedSha256; one mismatch refuses the whole batch.',
   git_log: 'Brokered: list recent commits (sha, author, date, subject) of the checked-out branch, newest first, up to 500 per page.',
-  github_read: 'Brokered: read the repository on GitHub without changing it: pull requests and their diffs, reviews and review threads, issues, commits, comparisons, files at a revision, refs, tags, releases, commit statuses, check runs and Actions workflow runs. Pick one action and pass only the fields it needs.'
+  github_read: 'Brokered: read the repository on GitHub without changing it: pull requests and their diffs, reviews and review threads, issues, commits, comparisons, files at a revision, refs, tags, releases, commit statuses, check runs and Actions workflow runs. Pick one action and pass only the fields it needs.',
+  mission_spawn: 'Brokered: spawn a child agent in your own mission. Its tools must be a subset of yours, its budget and TTL at most yours, its preset yours or narrower; its caps are reserved from the mission pool. Spawn depth is bounded. Returns the child agentId; follow it with mission_status. Only the owner verifies the mission.',
+  mission_status: 'Brokered: show your mission (pool reserved, settled and remaining, active children, deadline) and the status, budget and terminal reason code of its members, or of one member by agentId. Only agents of your own mission are visible.'
 };
 
 

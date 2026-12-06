@@ -319,6 +319,17 @@ describe('CodingActionBroker.executeAgentTool', () => {
     expect(inner).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses mission operations to an automation workflow agent, which is admitted under no preset', async () => {
+    const context = await setup();
+    const inner = vi.fn(async () => okResponse);
+    for (const operation of ['mission_spawn', 'mission_status'] as const) {
+      const refused = await context.broker.executeAgentTool(toolRequest(operation, {}, `req-${operation}`), inner);
+      expect(refused, operation).toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
+      expect(refused.message).toMatch(/admitted under a capability preset/u);
+    }
+    expect(inner).not.toHaveBeenCalled();
+  });
+
   it('brokers edits, records a receipt and an action span, and keeps reads unbrokered', async () => {
     const context = await setup();
     const inner = vi.fn(async () => okResponse);
