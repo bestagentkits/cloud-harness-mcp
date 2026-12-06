@@ -1,4 +1,4 @@
-import type { RunnerOperation, RunnerResponse, WorkspaceId } from '@cloud-harness/contracts';
+import type { McpToolProfile, RunnerOperation, RunnerResponse, WorkspaceId } from '@cloud-harness/contracts';
 import type { EventsBackend } from './events/events-extension.js';
 import type { AutomationsBackend } from './automations/automation-tools.js';
 
@@ -36,6 +36,8 @@ export interface OperationBackend {
   readonly boundWorkspaceId?: WorkspaceId | undefined;
   /** The instance serves the operator Dashboard, so error remediation may link to its pages. */
   readonly dashboard?: boolean | undefined;
+  /** What `tools/list` presents; absent means `full`. Every registered tool stays callable either way. */
+  readonly toolProfile?: McpToolProfile | undefined;
   getInstructions?(): string;
   close?(): Promise<void>;
 }

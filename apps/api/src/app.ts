@@ -12,6 +12,7 @@ import { createDashboardReactRouter, loadDashboardReactBundle } from './dashboar
 import { createDashboardRouter } from './dashboard-router.js';
 import { bindWorkspace, createCloudHarnessServerFactory, createWorkspaceBoundServerFactory } from './mcp-server.js';
 import { createMcpGateway } from './mcp-gateway/index.js';
+import { INVALID_TOOL_PROFILE_BODY, bindToolProfile, parseToolProfileQuery } from './mcp-tool-profiles.js';
 import type { McpGatewayService } from './mcp-gateway/service.js';
 import { createProtectedResourceMetadataRouter } from './protected-resource-metadata.js';
 import { preAuthRequestLimits, principalRequestLimits, requestSecurity } from './request-security.js';
@@ -44,6 +45,20 @@ export type ApiAppOverrides = {
   /** Built React Dashboard directory; defaults to `apps/dashboard/dist`. */
   dashboardReactDirectory?: string;
 };
+
+/**
+ * Applies `?profile=` to an authenticated MCP request. It answers 400 and returns false for an
+ * unknown profile; the value is never echoed. The profile only selects what `tools/list` presents.
+ */
+function applyToolProfile(request: AuthenticatedRequest, response: Response): boolean {
+  const profile = parseToolProfileQuery(request.query);
+  if (!profile.ok) {
+    response.status(400).json(INVALID_TOOL_PROFILE_BODY);
+    return false;
+  }
+  if (request.auth) request.auth = bindToolProfile(request.auth, profile.profile);
+  return true;
+}
 
 export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {}): ApiRuntime {
   const app = express();
@@ -93,11 +108,12 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
   }
   app.use('/mcp', requestSecurity(config), preAuthRequestLimits(), mcpAuth, principalRequestLimits());
   app.use('/mcp', express.json({ limit: config.maxBodyBytes, strict: true }));
-  app.all('/mcp', async (request: Request, response: Response) => {
+  app.all('/mcp', async (request: AuthenticatedRequest, response: Response) => {
     if (request.method === 'POST' && !request.is('application/json')) {
       response.status(415).json({ error: 'unsupported_media_type' });
       return;
     }
+    if (!applyToolProfile(request, response)) return;
     await nodeHandler(request, response, request.body);
   });
   // The `app.use('/mcp', ...)` chain above is a prefix mount, so this route is already behind
@@ -118,6 +134,7 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
       return;
     }
     request.auth = bindWorkspace(request.auth, workspaceId.data);
+    if (!applyToolProfile(request, response)) return;
     await boundNodeHandler(request, response, request.body);
   });
   // Express `app.use('/mcp', ...)` does not match `/mcp-gateway` (the next character
@@ -145,11 +162,12 @@ export function createApiApp(config: ApiConfig, overrides: ApiAppOverrides = {})
       principalRequestLimits()
     );
     app.use('/mcp-api-key', express.json({ limit: config.maxBodyBytes, strict: true }));
-    app.all('/mcp-api-key', async (request: Request, response: Response) => {
+    app.all('/mcp-api-key', async (request: AuthenticatedRequest, response: Response) => {
       if (request.method === 'POST' && !request.is('application/json')) {
         response.status(415).json({ error: 'unsupported_media_type' });
         return;
       }
+      if (!applyToolProfile(request, response)) return;
       await nodeHandler(request, response, request.body);
     });
     // The prefix mount above already applies the host/origin checks, the dual-credential
