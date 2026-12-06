@@ -17,6 +17,7 @@ import { AutomationService, type AutomationOperationResult } from './automation-
 import { InteractiveCodingDriver } from './interactive-coding.js';
 import { createCodingGitPort } from './agent-governance/coding-git.js';
 import { AgentPolicyService } from './agent-governance/policy-service.js';
+import { DeferredBundleService } from './agent-governance/deferred-bundle.js';
 import { CodingActionBroker } from './agent-governance/action-broker.js';
 import { DEFAULT_NPM_REGISTRY } from './package-builder.js';
 import { HarnessError, type ModelProviderKind, type RunnerResponse } from '@cloud-harness/contracts';
@@ -242,6 +243,24 @@ codingBroker.useAgentApprovals({
     return record ? { approvalId: record.approvalId } : null;
   }
 });
+// Review bundles: a preset agent's held file edit is staged in runner state (never the checkout) and the
+// owner decides the run's bundle once, when its agent finished. AGENT_APPROVAL_DEFER_ENABLED is the kill switch.
+const deferredBundles = new DeferredBundleService({
+  database: store.database,
+  broker: codingBroker,
+  enabled: () => config.agentApprovalDeferEnabled,
+  approvals: {
+    enabled: () => automations.approvals.enabled,
+    get: (approvalId) => automations.approvals.store.get(approvalId),
+    request: (input, hold) => automations.approvals.requestBundle(input, hold),
+    consume: (approvalId) => automations.approvals.consumeBundle(approvalId),
+    stale: (approvalId, reason) => { automations.approvals.staleBundle(approvalId, reason); },
+    cancel: (approvalId) => { automations.approvals.expireAgentApproval(approvalId, 'AGENT_CANCELLED'); }
+  },
+  execute: async (ownerId, operation, input) => await service.execute(ownerId, operation, input),
+  workspaceGeneration: (workspaceId) => codingBroker.workspaces.generation(workspaceId)
+});
+codingBroker.useAgentDeferrals({ stage: async (request) => await deferredBundles.stage(request) });
 service.useAgentApprovals({
   approval: (approvalId) => {
     const record = automations.approvals.store.get(approvalId);
@@ -287,7 +306,8 @@ const approvalFeed = new ApprovalFeedService({
       list: (principalId, limit) => automations.approvals.store.list(principalId, { limit }),
       get: (approvalId) => automations.approvals.store.get(approvalId),
       decide: (principalId, approvalId, decision, digest) => automations.approvals.decideFromFeed(principalId, approvalId, decision, digest),
-      rememberable: (record) => approvalRemember.rememberable(record)
+      rememberable: (record) => approvalRemember.rememberable(record),
+      bundle: (record) => deferredBundles.detail(record)
     }),
     activationSource(store.database, (principalId, type, id) => activationSubjectState(store.database, principalId, type, id)),
     reauthorizationSource(metadata.database)
@@ -306,6 +326,7 @@ const interactiveCoding = new InteractiveCodingDriver({
     await automationResult(async () => await service.execute(ownerId, 'git_push', input, undefined, { pushVerifier: verifier })),
   branchProtection: async (ownerId, workspaceId, branch) =>
     await automationResult(async () => await service.readBranchProtection(ownerId, workspaceId, branch)),
+  bundles: deferredBundles,
   log: (record) => logger.warn(record, 'interactive coding')
 });
 interactiveCoding.start();

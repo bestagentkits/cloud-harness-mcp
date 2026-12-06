@@ -71,6 +71,12 @@ often a tool call to make next, and, where your instance serves the Dashboard, t
 tokens. It is relative to your harness address (the host that serves `/mcp` and `/dashboard`), not
 the API-key edge; sessions that connect with a managed API key get no link.
 
+A coding agent your AI tool started can also report `ACTION_DEFERRED` for a file edit: the policy
+holds that edit for your approval, so it is staged on the runner instead of written, and the agent
+keeps working. When the agent finishes, you review all of its held edits at once as one **Review
+bundle** on the [Approvals](/dashboard/approvals#a-review-bundle-of-held-edits) page. Your AI tool
+cannot approve it, and nothing changes in the workspace until you do.
+
 ---
 
 ## Staying Signed In (Managed OAuth)

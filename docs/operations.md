@@ -473,6 +473,14 @@ agent approval on the **Approvals** page, so no agent is left parked: an older
 runner does not read the park records and reports a parked agent only as
 `CANCELLED`. Its workspace then expires on its own lease.
 
+Review bundles ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md))
+add the `agent_deferred_entries` table on the first start; the change is
+additive. Before a code-only rollback to a release without them, set
+`AGENT_APPROVAL_DEFER_ENABLED=false` and decide every pending `Review bundle`
+on the **Approvals** page and let the runner apply or discard them: an older
+runner neither applies nor discards staged entries, so an approved bundle it
+finds is never written.
+
 ## Model catalog state schema rollback
 
 The model catalog adds runner state schema v14: one table of last-good catalog

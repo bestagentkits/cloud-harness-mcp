@@ -100,6 +100,7 @@ import { DurableSessionStore } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
 import type { StateStore, WorkspaceRecord } from './state-store.js';
 import { truncateUtf8, type AgentTraceHooks } from './agent-trace-recorder.js';
+import { hasOpenBundle } from './agent-governance/deferred-bundle.js';
 import { AgentParkStore, type AgentParkErrorCode, type AgentParkRecord } from './agent-governance/agent-park.js';
 import { AgentMissionStore, type AgentMissionMember } from './agent-missions.js';
 import { remediationPrompt, runMissionVerification, type MissionGitPort, type MissionRecipeRunner } from './agent-mission-verifier.js';
@@ -695,7 +696,8 @@ export class AgentManager {
    * Its workspace is kept alive for it until then, so an approve can still continue it.
    */
   hasParkedAgents(ownerId: string, workspaceId: string): boolean {
-    return this.parks.hasOpen(ownerId, workspaceId, this.now());
+    // A review bundle staged or waiting in this workspace keeps it too: its approve applies there.
+    return this.parks.hasOpen(ownerId, workspaceId, this.now()) || hasOpenBundle(this.store.database, ownerId, workspaceId);
   }
 
   /** Stops every agent of a closing or expiring workspace, then deletes its persisted sessions. */

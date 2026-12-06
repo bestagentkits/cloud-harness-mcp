@@ -14,7 +14,7 @@ import { reportActionError } from '../shared/report-error';
 import { Section } from '../shared/section';
 import { type BadgeTone, StatusBadge } from '../shared/status-badge';
 import {
-  APPROVAL_FEED_LIST_LIMIT, approvalAgentDetailFrom, approvalEditText, approvalFeedApi, approvalFeedErrorText, approvalFeedFrom, type ApprovalFeedItem, approvalItemHref, approvalItemIsDecidable,
+  APPROVAL_FEED_LIST_LIMIT, approvalAgentDetailFrom, approvalBundleEntryText, approvalEditText, approvalFeedApi, approvalFeedErrorText, approvalFeedFrom, type ApprovalFeedItem, approvalItemHref, approvalItemIsDecidable,
   approvalItemIsRememberable, approvalItemStateLabel, agentCommandText, type ApprovalRememberPreview, groupApprovalItems, shortDigest
 } from './approvals-model';
 
@@ -36,6 +36,8 @@ function AgentActionDetails({ item }: { item: ApprovalFeedItem }) {
   const edit = approvalEditText(detail.diff);
   const hiddenTokens = detail.commandTokenCount - detail.command.length;
   const hiddenPaths = detail.pathCount - detail.paths.length;
+  const bundle = detail.bundle;
+  const hiddenEntries = bundle ? bundle.entryCount - bundle.entries.length : 0;
   return (
     <dl className="grid gap-2 rounded-md border p-2 text-sm" data-testid="approval-detail">
       <div className="grid gap-0.5">
@@ -50,7 +52,22 @@ function AgentActionDetails({ item }: { item: ApprovalFeedItem }) {
           </dd>
         </div>
       ) : null}
-      {detail.paths.length > 0 ? (
+      {bundle ? (
+        <div className="grid gap-0.5">
+          <dt className="text-xs text-muted-foreground">Staged edits ({bundle.entryCount}), outside the checkout until approved</dt>
+          <dd>
+            <ul className="grid gap-0.5 text-xs" data-testid="approval-detail-bundle">
+              {bundle.entries.map((entry, index) => (
+                <li key={`${index}:${entry.path}`} className="flex flex-wrap gap-x-2 break-all">
+                  <code className="font-mono">{entry.path}</code>
+                  <span className="text-muted-foreground">{approvalBundleEntryText(entry)}</span>
+                </li>
+              ))}
+            </ul>
+            {hiddenEntries > 0 ? <p className="text-xs text-muted-foreground">and {hiddenEntries} more</p> : null}
+          </dd>
+        </div>
+      ) : detail.paths.length > 0 ? (
         <div className="grid gap-0.5">
           <dt className="text-xs text-muted-foreground">Paths ({detail.pathCount})</dt>
           <dd>

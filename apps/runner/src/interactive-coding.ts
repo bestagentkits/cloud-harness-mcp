@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CodingPhase, RunnerOperation } from '@cloud-harness/contracts';
 import type { CodingActionBroker } from './agent-governance/action-broker.js';
 import type { CodingGitPort } from './agent-governance/coding-git.js';
+import type { BundleRun, DeferredBundleService } from './agent-governance/deferred-bundle.js';
 import { CodingWorkflowEngine, type CodingPublishPort, type CodingWorkflowRow } from './automation-coding.js';
 import type { AutomationOperationResult } from './automation-service.js';
 import { InteractiveMergeStep } from './interactive-merge.js';
@@ -26,7 +27,7 @@ type RunRow = {
   id: string; owner_id: string; workspace_id: string; agent_id: string; agent_generation: number; resource_number: number;
   rule_snapshot_json: string; project_id: string | null; coding_phase: string; base_oid: string | null; branch: string | null;
   commit_sha: string | null; pr_number: number | null; push_unverified_attempts: number; approval_generation: number; step_failures: number;
-  remediates_run_id: string | null;
+  remediates_run_id: string | null; workspace_generation: number; repository: string; approval_id: string | null;
 };
 
 export type InteractiveCodingOptions = {
@@ -40,6 +41,11 @@ export type InteractiveCodingOptions = {
   publish?: CodingPublishPort | undefined;
   /** The runner-internal protection read of a base branch. Without it a `full-autonomy` run never merges (MERGE_STATE_UNKNOWN). */
   branchProtection?: ((ownerId: string, workspaceId: string, branch: string) => Promise<AutomationOperationResult>) | undefined;
+  /**
+   * Review bundles. With them, a run whose agent staged held edits asks the owner for one bundle when the
+   * agent succeeded, waits, and applies or discards it once decided; without them nothing is ever staged.
+   */
+  bundles?: DeferredBundleService | undefined;
   now?: () => number;
   log?: ((record: Record<string, unknown>) => void) | undefined;
 };
@@ -70,8 +76,10 @@ function outputOf(result: AutomationOperationResult): string {
  * under the Project's explicit auto-merge opt-in, a protected base branch, every required check green on
  * the exact head commit and no requested changes; anything unknown leaves the pull request open.
  * Nothing here comes from the agent: the publish settings were the caller's explicit spawn
- * arguments and the repository and project were resolved at admission. There is no approvals port, so a
- * step the gate holds for approval fails closed. Turning coding off (the kill switch) fails every run.
+ * arguments and the repository and project were resolved at admission. The only owner decision a run
+ * waits on here is its review bundle (the held edits its agent staged, decided once when the agent
+ * succeeded); a runner step the gate holds for approval still fails closed. Turning coding off (the kill
+ * switch) fails every run.
  */
 export class InteractiveCodingDriver {
   private readonly database: DatabaseSync;
@@ -79,6 +87,7 @@ export class InteractiveCodingDriver {
   private readonly engine: CodingWorkflowEngine;
   private readonly merge: InteractiveMergeStep;
   private readonly execute: InteractiveCodingOptions['execute'];
+  private readonly bundles: DeferredBundleService | undefined;
   private readonly now: () => number;
   private readonly log: (record: Record<string, unknown>) => void;
   private readonly steps = new Map<string, Promise<void>>();
@@ -89,6 +98,7 @@ export class InteractiveCodingDriver {
     this.database = options.database;
     this.broker = options.broker;
     this.execute = options.execute;
+    this.bundles = options.bundles;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (() => undefined);
     this.engine = new CodingWorkflowEngine(options.broker, {
@@ -140,6 +150,8 @@ export class InteractiveCodingDriver {
   }
 
   private async pass(): Promise<void> {
+    // Bytes staged for runs that ended are dropped, and a bundle nobody waits for any more is withdrawn.
+    this.bundles?.reconcile();
     if (!this.broker.isEnabled) {
       // The kill switch: every running interactive run stops, and with it its agent's brokered tools.
       const running = this.database.prepare("SELECT id FROM interactive_coding_runs WHERE state IN ('RUNNING', 'WAITING_FOR_HUMAN')").all() as { id: string }[];
@@ -153,7 +165,8 @@ export class InteractiveCodingDriver {
       for (const { id } of running) this.finish(id, 'FAILED', 'REMEDIATION_DISABLED', {});
     }
     const due = this.database.prepare(`SELECT id, owner_id, workspace_id, agent_id, agent_generation, resource_number, rule_snapshot_json, project_id,
-      coding_phase, base_oid, branch, commit_sha, pr_number, push_unverified_attempts, approval_generation, step_failures, remediates_run_id
+      coding_phase, base_oid, branch, commit_sha, pr_number, push_unverified_attempts, approval_generation, step_failures, remediates_run_id,
+      workspace_generation, repository, approval_id
       FROM interactive_coding_runs WHERE state = 'RUNNING' AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ${BATCH}`)
       .all(this.now()) as RunRow[];
     for (const row of due) {
@@ -164,6 +177,58 @@ export class InteractiveCodingDriver {
       }).finally(() => { this.steps.delete(row.id); });
       this.steps.set(row.id, step);
     }
+    for (const run of this.bundles?.decidedRuns(BATCH) ?? []) {
+      if (this.steps.has(run.id)) continue;
+      const step = Promise.resolve().then(() => { this.settleWaiting(run); }).catch((error: unknown) => {
+        this.log({ event: 'interactive_bundle_settle_failed', error: error instanceof Error ? error.name : 'unknown' });
+      }).finally(() => { this.steps.delete(run.id); });
+      this.steps.set(run.id, step);
+    }
+  }
+
+  /**
+   * A waiting run whose bundle the owner decided (or that expired): an approve resumes the run, which then
+   * applies the bundle on its next step; a deny, an expiry or a stale workspace discards the staged bytes
+   * and fails the run.
+   */
+  private settleWaiting(run: BundleRun): void {
+    const bundles = this.bundles!;
+    const approval = bundles.approvalOf(run);
+    if (!approval || approval.state === 'PENDING') return;
+    if (approval.state === 'APPROVED' || approval.state === 'CONSUMED') {
+      const now = this.now();
+      this.database.prepare(`UPDATE interactive_coding_runs SET state = 'RUNNING',
+        paused_ms = paused_ms + MAX(0, ? - COALESCE(waiting_since, ?)), waiting_since = NULL, next_attempt_at = ?, updated_at = ?
+        WHERE id = ? AND state = 'WAITING_FOR_HUMAN' AND approval_id = ?`).run(now, now, now, now, run.id, approval.approvalId);
+      return;
+    }
+    bundles.discard(run.id);
+    this.finish(run.id, 'FAILED', bundles.endedCode(approval), {});
+  }
+
+  /**
+   * The review bundle of a run whose agent succeeded. True when the bundle decided the run's next state
+   * (it now waits, or it failed); false when there is nothing staged, or the approved bundle was applied
+   * and the run goes on as if the agent had written the files itself.
+   */
+  private async finalizeBundle(row: RunRow): Promise<boolean> {
+    const bundles = this.bundles;
+    if (!bundles?.hasEntries(row.id)) return false;
+    const approval = bundles.approvalOf(row);
+    if (!approval) {
+      const outcome = bundles.request(row);
+      if (outcome === 'disabled') this.finish(row.id, 'FAILED', 'APPROVALS_DISABLED', {});
+      return true;
+    }
+    if (approval.state === 'APPROVED' || approval.state === 'CONSUMED') {
+      const result = await bundles.apply(row, approval);
+      if (result.ok) return false;
+      this.finish(row.id, 'FAILED', result.code, {});
+      return true;
+    }
+    bundles.discard(row.id);
+    this.finish(row.id, 'FAILED', bundles.endedCode(approval), {});
+    return true;
   }
 
   private async step(row: RunRow): Promise<void> {
@@ -187,14 +252,21 @@ export class InteractiveCodingDriver {
       else await this.recordBase(row, binding.coding.baseBranch);
       return;
     }
-    const status = this.agentStatus(row);
-    if (status !== null && LIVE_AGENT.has(status)) {
-      this.update(row.id, { next_attempt_at: this.now() + AGENT_POLL_MS });
-      return;
-    }
-    if (status !== 'SUCCEEDED') {
-      this.finish(row.id, 'FAILED', `CODING_AGENT_FAILED:${status ?? 'LOST'}`, {});
-      return;
+    // A run resumed by an approved bundle already had a successful agent; it applies the bundle now.
+    const decided = this.bundles?.approvalOf(row);
+    if (decided?.state === 'APPROVED' || decided?.state === 'CONSUMED') {
+      if (await this.finalizeBundle(row)) return;
+    } else {
+      const status = this.agentStatus(row);
+      if (status !== null && LIVE_AGENT.has(status)) {
+        this.update(row.id, { next_attempt_at: this.now() + AGENT_POLL_MS });
+        return;
+      }
+      if (status !== 'SUCCEEDED') {
+        this.finish(row.id, 'FAILED', `CODING_AGENT_FAILED:${status ?? 'LOST'}`, {});
+        return;
+      }
+      if (await this.finalizeBundle(row)) return;
     }
     if (binding.coding === null) {
       this.finish(row.id, 'COMPLETED', null, { coding_phase: 'DONE' satisfies CodingPhase });

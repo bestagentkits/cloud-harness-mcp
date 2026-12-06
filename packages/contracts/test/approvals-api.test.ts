@@ -5,6 +5,7 @@ import {
   AgentTerminalReasonCodeSchema,
   AlternativeHintSchema,
   APPROVAL_DASHBOARD_PATHS,
+  ApprovalAgentActionDetailSchema,
   ApprovalDecidedPayloadSchema,
   ApprovalFeedRunnerRequestSchema,
   ApprovalItemIdSchema,
@@ -80,6 +81,22 @@ describe('unified approval item contract', () => {
     expect(ApprovalFeedRunnerRequestSchema.safeParse({
       ...base, input: { ...decide, remember: { expectedVersion: 0 } }
     }).success).toBe(false);
+  });
+});
+
+describe('agent action detail', () => {
+  const detail = {
+    kind: 'agent_action', actionClass: 'edit', repository: 'acme/widgets', branch: null, command: [], commandTokenCount: 0,
+    paths: ['src/a.ts'], pathCount: 1, payloadHash: null, diff: { files: 1, additions: 2, deletions: 1 }
+  };
+
+  it('accepts a bounded review bundle summary without content and rejects anything else in it', () => {
+    const bundle = { entryCount: 1, entries: [{ path: 'src/a.ts', created: false, additions: 2, deletions: 1 }] };
+    expect(ApprovalAgentActionDetailSchema.safeParse({ ...detail, bundle }).success).toBe(true);
+    expect(ApprovalAgentActionDetailSchema.safeParse(detail).success).toBe(true);
+    expect(ApprovalAgentActionDetailSchema.safeParse({ ...detail, bundle: { ...bundle, entries: [{ ...bundle.entries[0], content: 'x' }] } }).success).toBe(false);
+    const many = Array.from({ length: 51 }, (_, index) => ({ path: `src/${index}.ts`, created: true, additions: 1, deletions: null }));
+    expect(ApprovalAgentActionDetailSchema.safeParse({ ...detail, bundle: { entryCount: 51, entries: many } }).success).toBe(false);
   });
 });
 

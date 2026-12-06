@@ -20,6 +20,7 @@ import {
 } from '../notifications/notification-emitter.js';
 import type { CodingActionRecord } from './action-store.js';
 import { AgentApprovalStore, approvalSummary, type AgentApprovalRecord } from './approval-store.js';
+import type { BundleApprovalRequest } from './deferred-bundle.js';
 
 /** PENDING approvals the sweeper settles per pass; the rest wait for the next pass. */
 const SWEEP_BATCH = 50;
@@ -300,13 +301,76 @@ export class AgentApprovalService {
   }
 
   /**
+   * Records the PENDING approval of a run's review bundle and holds the run, in one savepoint: either the
+   * owner is asked and the run waits, or neither happened (the run already left RUNNING). Its step key is
+   * `bundle:<run>`, which no agent call's `agent:` key matches, so only the driver can apply it after an
+   * owner decision on the Dashboard; the digest binds every entry's path, base and content hash.
+   */
+  requestBundle(input: BundleApprovalRequest, hold: (approvalId: string) => boolean): AgentApprovalRecord | null {
+    if (!this.enabled) return null;
+    const now = this.now();
+    try {
+      return withEventSavepoint(this.database, () => {
+        const created = this.store.create({
+          principalId: input.principalId,
+          subject: {
+            kind: 'agent', agentRootId: input.agentId, agentId: input.agentId, agentGeneration: input.agentGeneration,
+            workspaceId: input.workspaceId, workspaceGeneration: input.workspaceGeneration
+          },
+          actionId: input.actionId, step: 'files_write_batch', stepKey: input.stepKey, descriptor: input.descriptor,
+          gate: input.gate, generation: 1, diff: input.diff, contentDigest: input.digest, descriptorDigest: input.digest,
+          expiresAt: now + this.ttlSeconds() * 1_000
+        }, now);
+        if (!hold(created.approvalId)) throw new TransitionLost();
+        const files = input.diff.files ?? 0;
+        emitAgentWaitingForHumanNotification(this.database, {
+          principalId: input.principalId, agentId: input.agentId, approvalId: created.approvalId,
+          title: `Review bundle: ${files} deferred edit${files === 1 ? '' : 's'} in ${created.descriptor.repository}`
+        }, now);
+        emitApprovalEvent(this.database, input.principalId, approvalEventItem(created, 'PENDING'), now, now);
+        this.audit(this.database, input.principalId, 'agent.approval.requested', 'agent_approval', created.approvalId, created.generation, {
+          agentId: input.agentId, step: created.step, reasonCode: input.gate.reasonCode, descriptorDigest: created.descriptorDigest,
+          bundleEntries: files, expiresAt: new Date(created.expiresAt).toISOString()
+        });
+        return created;
+      });
+    } catch (error) {
+      if (error instanceof TransitionLost) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Spends an approved bundle once, before its deadline. The driver calls it only after the stored entries
+   * matched the digest and the live gate was re-run for each, so the single use is the apply itself.
+   */
+  consumeBundle(approvalId: string): boolean {
+    const record = this.store.get(approvalId);
+    return record?.subjectKind === 'agent' && record.stepKey.startsWith('bundle:') && this.store.consumeLive(approvalId, this.now());
+  }
+
+  /** Ends a bundle whose staged content, base or gate drifted after the owner approved it; nothing was applied. */
+  staleBundle(approvalId: string, reason: string): void {
+    const record = this.store.get(approvalId);
+    if (!record?.stepKey.startsWith('bundle:')) return;
+    const now = this.now();
+    withEventSavepoint(this.database, () => {
+      const revoked = this.store.revoke(approvalId);
+      if (revoked) emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, 'EXPIRED'), now, now);
+      this.audit(this.database, record.principalId, 'agent.approval.stale', 'agent_approval', approvalId, record.generation,
+        { agentId: record.agentId ?? '', step: record.step, reason: reason.slice(0, 64), revoked });
+    });
+  }
+
+  /**
    * Whether an agent's held tool call may run now under an owner approval. Only an APPROVED approval of
    * the same lineage, the same described action (step key) and exactly this action digest lifts it, only
    * before its deadline, and the lift consumes it, so it is single-use. An approved one granted for a different payload is
    * revoked and reported stale: the owner never approved what would run now.
    */
   liftForAgent(principalId: string, agentRootId: string, stepKey: string, actionDigest: string): AgentApprovalLift {
-    if (!this.enabled) return null;
+    // Only an agent call's own `agent:` key is ever lifted: a review bundle is applied by the runner alone.
+    if (!this.enabled || !stepKey.startsWith('agent:')) return null;
     const now = this.now();
     const approved = this.store.forAgentStep(principalId, agentRootId, stepKey, ['APPROVED'], now);
     if (approved.length === 0) return null;

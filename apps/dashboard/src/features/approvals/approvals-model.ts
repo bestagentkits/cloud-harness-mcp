@@ -442,7 +442,14 @@ export type ApprovalAgentDetail = {
   pathCount: number;
   payloadHash: string | null;
   diff: { files: number | null; additions: number | null; deletions: number | null } | null;
+  /**
+   * A review bundle's staged entries: path, whether the edit creates the file and its line counts, never
+   * content. Present only on a bundle approval while its entries are kept.
+   */
+  bundle?: { entryCount: number; entries: ApprovalBundleEntry[] };
 };
+
+export type ApprovalBundleEntry = { path: string; created: boolean; additions: number | null; deletions: number | null };
 
 const count = (value: unknown, fallback: number): number => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback);
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []);
@@ -464,8 +471,29 @@ export function approvalAgentDetailFrom(body: unknown): ApprovalAgentDetail | un
     command, commandTokenCount: Math.max(count(raw.commandTokenCount, command.length), command.length),
     paths, pathCount: Math.max(count(raw.pathCount, paths.length), paths.length),
     payloadHash: typeof raw.payloadHash === 'string' && AGENT_APPROVAL_DIGEST.test(raw.payloadHash) ? raw.payloadHash : null,
-    diff: diff ? { files: nullableCount(diff.files), additions: nullableCount(diff.additions), deletions: nullableCount(diff.deletions) } : null
+    diff: diff ? { files: nullableCount(diff.files), additions: nullableCount(diff.additions), deletions: nullableCount(diff.deletions) } : null,
+    ...bundleFrom(raw.bundle)
   };
+}
+
+function bundleFrom(value: unknown): Pick<ApprovalAgentDetail, 'bundle'> {
+  if (!value || typeof value !== 'object') return {};
+  const raw = value as { entryCount?: unknown; entries?: unknown };
+  const entries: ApprovalBundleEntry[] = (Array.isArray(raw.entries) ? raw.entries : []).flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const fields = entry as Record<string, unknown>;
+    if (typeof fields.path !== 'string') return [];
+    return [{ path: fields.path, created: fields.created === true, additions: nullableCount(fields.additions), deletions: nullableCount(fields.deletions) }];
+  });
+  return { bundle: { entryCount: Math.max(count(raw.entryCount, entries.length), entries.length), entries } };
+}
+
+/** One bundle entry's change in words: a new file, and its added and removed lines. */
+export function approvalBundleEntryText(entry: ApprovalBundleEntry): string {
+  const parts = [entry.created ? 'new file' : 'modified'];
+  if (entry.additions !== null) parts.push(`+${entry.additions}`);
+  if (entry.deletions !== null) parts.push(`−${entry.deletions}`);
+  return parts.join(' ');
 }
 
 /** Line counts of a held edit in words; an overwrite reports the lines it writes, not those it replaces. */

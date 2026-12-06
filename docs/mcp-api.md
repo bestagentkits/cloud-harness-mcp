@@ -1614,6 +1614,19 @@ and states are owned by
   `AGENT_APPROVAL_PARK_ENABLED=false` are not parked: they get the refusal and
   retry the identical call once the owner decided
   ([ADR 0013](adr/0013-agent-approval-park-and-resume.md)).
+- **A held file edit is deferred instead.** While `AGENT_APPROVALS_ENABLED`
+  and `AGENT_APPROVAL_DEFER_ENABLED` are on, a `files_write`,
+  `files_write_batch` or `files_apply_patch` call of a preset agent that the
+  policy holds for approval is staged for a review bundle and refused with
+  `ACTION_DEFERRED` (`data.deferred: true`, the staged `entries` with their
+  content hashes, and `bundleEntryCount`). Nothing is written to the checkout
+  and the agent is not parked; it continues and does not see the edit on disk.
+  A conflicting `expectedSha256` or an ambiguous patch against what the agent
+  already staged returns `CONFLICT`. When the agent succeeds, its interactive
+  run waits as `WAITING_FOR_HUMAN` for one bundle approval, decided only on the
+  Dashboard. Approve applies the staged bytes once; deny, expiry or drift fail
+  the run with `APPROVAL_DENIED`, `APPROVAL_EXPIRED` or `APPROVAL_STALE`
+  ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md)).
 - **`operation_wait` names exactly one target.** `operationId` waits for an
   operation to finish, `approvalId` waits until the approval leaves `PENDING`,
   and `agentId` waits until the agent is terminal or parked on an approval,

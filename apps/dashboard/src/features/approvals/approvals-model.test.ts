@@ -3,6 +3,7 @@ import { apiClient } from '@/lib/api-client';
 import type * as ApiClientModule from '@/lib/api-client';
 import {
   approvalAgentDetailFrom,
+  approvalBundleEntryText,
   approvalEditText,
   type AgentApproval,
   agentAdvisorText,
@@ -379,6 +380,14 @@ describe('agent action detail', () => {
       actionClass: 'edit', repository: 'acme/widgets', branch: null, command: ['a', 'b'], commandTokenCount: 2, paths: ['src/x.ts'], pathCount: 1,
       payloadHash: null, diff: { files: 1, additions: 2, deletions: null }
     });
+    expect(detail?.bundle).toBeUndefined();
+    const bundled = approvalAgentDetailFrom({ data: { detail: {
+      kind: 'agent_action', actionClass: 'edit', repository: 'acme/widgets', paths: [],
+      bundle: { entryCount: 0, entries: [{ path: 'src/a.ts', created: true, additions: 2, deletions: -1 }, { created: false }, 'x'] }
+    } } });
+    expect(bundled?.bundle).toEqual({ entryCount: 1, entries: [{ path: 'src/a.ts', created: true, additions: 2, deletions: null }] });
+    expect(approvalBundleEntryText({ path: 'a', created: false, additions: 1, deletions: 2 })).toBe('modified +1 −2');
+    expect(approvalBundleEntryText({ path: 'a', created: true, additions: 3, deletions: null })).toBe('new file +3');
     expect(approvalEditText(null)).toBeUndefined();
     expect(approvalEditText({ files: 1, additions: 1, deletions: 2 })).toBe('1 file, +1 line, −2 lines');
   });

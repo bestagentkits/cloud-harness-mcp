@@ -38,6 +38,7 @@ import { traceInputDigest } from '../agent-trace-recorder.js';
 import { effectPayloadHash } from '../agent-effect-reconciler.js';
 import { CodingActionStore, type CodingActionRecord } from './action-store.js';
 import type { AgentApprovalLift, AgentApprovalRequest } from './approval-service.js';
+import type { StageRequest, StageResult } from './deferred-bundle.js';
 import { agentActionDigest } from './approval-store.js';
 import { editDiffSummary } from './edit-diff-summary.js';
 import type { AgentPolicyService } from './policy-service.js';
@@ -211,6 +212,14 @@ export type AgentApprovalPort = {
   request(input: AgentApprovalRequest): { approvalId: string } | null;
 };
 
+/**
+ * Review bundles: a held edit of an interactive run is staged in runner state instead of asking per call
+ * (see `DeferredBundleService`). `unavailable` falls back to the ordinary ask-and-park refusal.
+ */
+export type AgentDeferralPort = {
+  stage(request: StageRequest): Promise<StageResult>;
+};
+
 export type CodingRecipes = {
   pins: Pick<TaskRecipeStore, 'pin'>;
   /** Detects the recipe candidates of the workspace's checkout now, from its manifests. */
@@ -340,6 +349,7 @@ export class CodingActionBroker implements ActionBroker {
   private readonly recipes: CodingRecipes | undefined;
   private readonly now: () => number;
   private agentApprovals: AgentApprovalPort | undefined;
+  private agentDeferrals: AgentDeferralPort | undefined;
 
   constructor(options: CodingActionBrokerOptions) {
     this.database = options.database;
@@ -361,6 +371,11 @@ export class CodingActionBroker implements ActionBroker {
   /** Wires owner approvals of agents' held tool calls; the approval service is built after the broker. */
   useAgentApprovals(port: AgentApprovalPort): void {
     this.agentApprovals = port;
+  }
+
+  /** Wires review bundles; the bundle service is built after the broker. */
+  useAgentDeferrals(port: AgentDeferralPort): void {
+    this.agentDeferrals = port;
   }
 
   /** Whether remediation runs may be admitted and may push: coding and AGENT_REMEDIATION_ENABLED both on. */
@@ -994,6 +1009,26 @@ export class CodingActionBroker implements ActionBroker {
       // A recipe or package plan is the owner's way to allow those actions, so they are hinted at, not asked for.
       const askable = code === 'ACTION_REQUIRES_APPROVAL'
         && hintFor({ refusalCode: code, reasonCode: decision?.reasonCode ?? null, step, actionClass: descriptor.actionClass }).code === 'not_available';
+      // A held file edit of a top-level preset agent is staged for the owner's review bundle instead of
+      // asked for: the bytes stay in runner state, the checkout is untouched, and the agent carries on with
+      // its task. A DENY, a command and every other operation never reach this branch's staging.
+      if (askable && decision && approvals && this.agentDeferrals && binding.kind === 'interactive'
+        && request.worktree === undefined) {
+        const staged = await this.agentDeferrals.stage({
+          binding, operation: request.operation, toolInput: request.toolInput, actionId: admission.record.actionId, decision,
+          read: async (input) => await inner({ ...request, operation: 'files_read', toolInput: { ...input, workspaceId: request.workspaceId } })
+        });
+        if (staged.kind === 'conflict') {
+          return { ok: false, message: staged.message, error: { code: 'CONFLICT', message: staged.message, retryable: false }, truncated: false };
+        }
+        if (staged.kind === 'staged') {
+          return refusal('ACTION_DEFERRED', 'the edit is staged for the owner\'s review bundle and was not written to the checkout; '
+            + 'continue the task without relying on it on disk, the owner decides the bundle when you finish', {
+            actionId: admission.record.actionId, decision: decision.decision, reasonCode: admission.record.reasonCode, deferred: true,
+            entries: staged.entries, bundleEntryCount: staged.entryCount
+          });
+        }
+      }
       const pending = askable && approvals && decision
         ? approvals.request({
           principalId: binding.principalId, agentRootId: rootAgentId, agentId: request.agentId, agentGeneration: request.agentGeneration,
