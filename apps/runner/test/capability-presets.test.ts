@@ -171,6 +171,18 @@ describe('preset ceiling in the gate', () => {
     expect(gate({ global: 'safe-coding' }, 'test', { command: ['npm', 'test'] }).decision).toBe('ALLOW');
   });
 
+  it('bounds a pinned recipe and an env-carrying command by the preset before any pin or rule', () => {
+    const manifestDigest = 'a'.repeat(64);
+    const recipe = { command: ['npm', 'run', 'test'], recipe: { name: 'test' as const, manifestDigest } };
+    const recipePin = { name: 'test' as const, argv: ['npm', 'run', 'test'], manifestDigest };
+    // An approved recipe still runs repository code, which research never admits.
+    expect(gate({ global: 'research', context: { recipePin } }, 'test', recipe).reasonCode).toBe('PRESET_COMMAND_EXCLUDED');
+    expect(gate({ global: 'safe-coding', context: { recipePin } }, 'test', recipe).reasonCode).toBe('RECIPE_APPROVED');
+    // Env keys neither widen nor hide the command: research still judges the program behind an assignment.
+    expect(gate({ global: 'research' }, 'test', { command: ['rg', 'needle'], envKeys: ['CI'] }).decision).toBe('ALLOW');
+    expect(gate({ global: 'research' }, 'test', { command: ['CI=1', 'npm', 'test'] }).reasonCode).toBe('PRESET_COMMAND_EXCLUDED');
+  });
+
   it('refuses a data-only program told to write a file under research', () => {
     for (const command of [
       ['sort', '-o', 'src/x.ts', 'README.md'], ['sort', '-uo', '.github/workflows/ci.yml', 'README.md'], ['sort', '--output=.env', 'README.md'],

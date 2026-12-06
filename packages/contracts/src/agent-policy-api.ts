@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { CapabilityPresetSchema, type CapabilityPreset } from './capability-presets.js';
+import { EXEC_ENV_LIMITS, PolicyEnvKeySchema } from './exec-env.js';
 import { RunnerPrincipalSelectorSchema } from './runner-api.js';
+import { TASK_RECIPE_LIMITS, TaskRecipeArgvSchema, TaskRecipeDigestSchema, TaskRecipeNameSchema, TaskRecipeRepositorySchema, TaskRecipeViewSchema } from './task-recipes.js';
 
 /**
  * Owner-authored execution policy for agent actions (#417). A principal owns one global policy and
@@ -153,7 +155,12 @@ export const PolicyScopeSchema = z.object({
   commands: uniqueList(PolicyCommandSchema),
   packages: uniqueList(PolicyPackageSchema, undefined, true),
   registries: uniqueList(PolicyRegistrySchema, undefined, true),
-  networkHosts: uniqueList(PolicyNetworkHostSchema, undefined, true)
+  networkHosts: uniqueList(PolicyNetworkHostSchema, undefined, true),
+  /**
+   * Environment keys a command may set. Absent means the platform allowlist (`DEFAULT_EXEC_ENV_KEYS`);
+   * each entry must be covered by that list, so a policy can only narrow it.
+   */
+  envKeys: uniqueList(PolicyEnvKeySchema, EXEC_ENV_LIMITS.maxPolicyEntries).optional()
 }).strict();
 
 export const PolicyBudgetSchema = z.object({
@@ -334,12 +341,22 @@ export const AgentActionDescriptorSchema = z.object({
   paths: z.array(z.string().min(1).max(1_024).refine((value) => !value.includes('\0'), 'path cannot contain null bytes')).max(AGENT_POLICY_LIMITS.maxPathsPerAction).optional(),
   /** Program and arguments, as argv. */
   command: z.array(z.string().min(1).max(512).refine((value) => !value.includes('\0'), 'argument cannot contain null bytes')).min(1).max(AGENT_POLICY_LIMITS.maxCommandTokens).optional(),
+  /**
+   * Names of the environment variables the command sets, never their values. Any identifier is accepted
+   * here; the platform rule denies a forbidden key and the scope denies one the policy does not list.
+   */
+  envKeys: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/u, 'environment key must be an identifier')).max(EXEC_ENV_LIMITS.maxEntries).optional(),
   package: z.object({
     ecosystem: z.string().regex(/^[a-z0-9]{1,20}$/u),
     name: z.string().regex(/^[@A-Za-z0-9._/-]{1,200}$/u),
     registry: hostname
   }).strict().optional(),
   host: hostname.optional(),
+  /**
+   * The project recipe the command came from, with the manifest digest the runner computed when it
+   * built the command. Set only by the runner; the gate compares it with the owner's approval pin.
+   */
+  recipe: z.object({ name: TaskRecipeNameSchema, manifestDigest: TaskRecipeDigestSchema }).strict().optional(),
   platformEffects: z.array(AgentPlatformEffectSchema).max(AGENT_PLATFORM_EFFECTS.length).default([]),
   reason: z.string().max(AGENT_POLICY_LIMITS.maxReasonChars).optional()
 }).strict();
@@ -365,6 +382,8 @@ export const GateContextSchema = z.object({
   }).strict().optional(),
   workspaceGeneration: z.object({ pinned: z.number().int().positive(), current: z.number().int().positive() }).strict().optional(),
   revoked: z.boolean().optional(),
+  /** The owner's approval pin for the descriptor's recipe, read by the runner; null when there is none. */
+  recipePin: z.object({ name: TaskRecipeNameSchema, argv: TaskRecipeArgvSchema, manifestDigest: TaskRecipeDigestSchema }).strict().nullable().optional(),
   /** The preset a run was admitted under, which the gate intersects with the policy's own preset. */
   preset: CapabilityPresetSchema.optional()
 }).strict();
@@ -375,10 +394,12 @@ export const GATE_REASON_CODES = [
   'POLICY_STALE', 'GENERATION_STALE', 'GRANT_REVOKED', 'BUDGET_EXHAUSTED', 'PROJECT_POLICY_ORPHANED', 'PROJECT_UNKNOWN',
   'GLOBAL_HARD_DENY',
   'REPOSITORY_OUT_OF_SCOPE', 'BRANCH_REQUIRED', 'BRANCH_INVALID', 'BRANCH_OUT_OF_SCOPE', 'PATH_REQUIRED', 'PATH_OUT_OF_SCOPE',
+  'PLATFORM_ENV_FORBIDDEN', 'ENV_NOT_ALLOWED',
   'COMMAND_REQUIRED', 'COMMAND_NOT_ALLOWED', 'PACKAGE_REQUIRED', 'PACKAGE_NOT_ALLOWED', 'REGISTRY_NOT_ALLOWED',
   'HOST_REQUIRED', 'HOST_NOT_ALLOWED',
   'ACTION_CLASS_NOT_ALLOWED', 'PROJECT_HARD_DENY', 'PROJECT_CLASS_REMOVED',
   'MANDATORY_APPROVAL', 'PROJECT_MANDATORY_APPROVAL',
+  'RECIPE_APPROVED', 'RECIPE_APPROVAL_REQUIRED',
   'RULE_ALLOW', 'RULE_REQUIRE_APPROVAL', 'ADVISOR_REQUIRED', 'ADVISOR_UNAVAILABLE', 'ADVISOR_ESCALATED', 'ADVISOR_NO_CHANGE',
   'GLOBAL_POLICY_DEFAULT', 'PROJECT_POLICY_ABSENT', 'PROJECT_WIDENING_IGNORED',
   'ADVISOR_FALLBACK_DENY',
@@ -533,7 +554,13 @@ export const AgentPoliciesRunnerRequestSchema = z.discriminatedUnion('operation'
     context: GateContextSchema.optional(),
     /** Evaluate an unsaved document in place of the stored one, with the same evaluator. */
     draft: z.object({ scope: AgentPolicyScopeSchema, document: z.unknown() }).strict().optional()
-  }).strict())
+  }).strict()),
+  owner('recipe_list', z.object({ repository: TaskRecipeRepositorySchema.optional() }).strict()),
+  /** Approves exactly the detected candidate the owner was shown: a different argv or digest is a conflict. */
+  owner('recipe_approve', z.object({
+    repository: TaskRecipeRepositorySchema, name: TaskRecipeNameSchema, argv: TaskRecipeArgvSchema, manifestDigest: TaskRecipeDigestSchema
+  }).strict().refine((input) => input.argv.at(-1) === input.name, { path: ['argv'], message: 'argv must run the named recipe' })),
+  owner('recipe_revoke', z.object({ repository: TaskRecipeRepositorySchema, name: TaskRecipeNameSchema }).strict())
 ]);
 
 const head = AgentPolicyRevisionSchema.nullable();
@@ -580,7 +607,10 @@ ull when nothing is permitted because the project no longer exists (PROJECT_POLI
   policy_revision_get: z.object({ revision: AgentPolicyRevisionSchema }).strict(),
   policy_diff: z.object({ changes: z.array(PolicyChangeSchema).max(500) }).strict(),
   policy_rollback: z.object({ head: AgentPolicyRevisionSchema, weakenings: z.array(z.string().max(300)) }).strict(),
-  policy_simulate: z.object({ decision: GateDecisionSchema, effective: EffectivePolicySchema.nullable() }).strict()
+  policy_simulate: z.object({ decision: GateDecisionSchema, effective: EffectivePolicySchema.nullable() }).strict(),
+  recipe_list: z.object({ recipes: z.array(TaskRecipeViewSchema).max(TASK_RECIPE_LIMITS.maxListed), truncated: z.boolean() }).strict(),
+  recipe_approve: z.object({ recipe: TaskRecipeViewSchema }).strict(),
+  recipe_revoke: z.object({ recipe: TaskRecipeViewSchema }).strict()
 } as const;
 
 /**

@@ -30,6 +30,7 @@ import type { AdvisorAvailability, AdvisorFacts, DecisionAdvisor } from './ports
 import { canonicalJson, diffPolicyDocuments, policyWeakenings, resolveEffectivePolicy, sha256 } from './policy-merge.js';
 import { StorePolicyResolver, type ProjectStateLookup } from './policy-resolver.js';
 import { PolicyStore, PolicyStoreError } from './policy-store.js';
+import { TaskRecipeError, TaskRecipeStore } from './task-recipes.js';
 
 export type AgentPolicyAudit = (
   database: DatabaseSync,
@@ -95,6 +96,8 @@ const projectSubject = (scope: AgentPolicyScope, projectId: string | null) => (s
 export class AgentPolicyService {
   readonly store: PolicyStore;
   readonly resolver: StorePolicyResolver;
+  /** Project recipe candidates and owner approval pins; the broker reads pins from it at every decision. */
+  readonly recipes: TaskRecipeStore;
   private readonly database: DatabaseSync;
   private readonly enabled: boolean;
   private readonly resolvePrincipal: (selector: RunnerPrincipalSelector) => string;
@@ -113,6 +116,7 @@ export class AgentPolicyService {
     this.advisor = options.advisor;
     this.store = new PolicyStore(options.database, options.now);
     this.resolver = new StorePolicyResolver(this.store, options.projectState);
+    this.recipes = new TaskRecipeStore(options.database, options.now);
   }
 
   get isEnabled(): boolean {
@@ -209,7 +213,7 @@ export class AgentPolicyService {
       if (error instanceof AgentPolicyError) {
         return { ok: false, error: { code: error.code, message: bounded(error.message, 500), ...(error.details ? { details: details(error.details) } : {}) } };
       }
-      if (error instanceof PolicyStoreError) return { ok: false, error: { code: error.code, message: bounded(error.message, 500) } };
+      if (error instanceof PolicyStoreError || error instanceof TaskRecipeError) return { ok: false, error: { code: error.code, message: bounded(error.message, 500) } };
       throw error;
     }
   }
@@ -227,6 +231,9 @@ export class AgentPolicyService {
       case 'policy_diff': return this.diff(principalId, request.input);
       case 'policy_rollback': return this.rollback(principalId, request.input);
       case 'policy_simulate': return this.simulate(principalId, request.input);
+      case 'recipe_list': return this.recipes.list(principalId, request.input.repository);
+      case 'recipe_approve': return this.approveRecipe(principalId, request.input);
+      case 'recipe_revoke': return this.revokeRecipe(principalId, request.input);
     }
   }
 
@@ -440,6 +447,29 @@ export class AgentPolicyService {
         scope: 'project', weakened: weakenings.length > 0, weakenings: weakenings.length
       });
       return { deleted: true as const };
+    });
+  }
+
+  // ---------------------------------------------------------------- recipes
+
+  /** Pins the owner's approval to the candidate the owner reviewed; the audit row names the digest, never the script text. */
+  private approveRecipe(principalId: string, input: Request<'recipe_approve'>) {
+    return withEventSavepoint(this.database, () => {
+      const recipe = this.recipes.approve(principalId, input.repository, input.name, input.argv, input.manifestDigest);
+      this.audit(this.database, principalId, 'task_recipe.approved', 'task_recipe', `${input.repository}:${input.name}`, 1, {
+        repository: input.repository, name: input.name, argv: input.argv.join(' '), manifestDigest: input.manifestDigest
+      });
+      return { recipe };
+    });
+  }
+
+  private revokeRecipe(principalId: string, input: Request<'recipe_revoke'>) {
+    return withEventSavepoint(this.database, () => {
+      const recipe = this.recipes.revoke(principalId, input.repository, input.name);
+      this.audit(this.database, principalId, 'task_recipe.revoked', 'task_recipe', `${input.repository}:${input.name}`, 1, {
+        repository: input.repository, name: input.name
+      });
+      return { recipe };
     });
   }
 

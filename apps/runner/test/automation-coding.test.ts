@@ -698,10 +698,13 @@ describe('CodingWorkflowEngine.installDependencies', () => {
   });
 
   it('installs as one action with the package count and list digest, and a replay does not install again', async () => {
-    const run = vi.fn(async (_owner: string, _workspace: string, signal: AbortSignal) => {
+    const run = vi.fn(async (_owner: string, _workspace: string, lockfileSha256: string, signal: AbortSignal) => {
       expect(signal).toBeInstanceOf(AbortSignal);
+      // The install is bound to the lockfile bytes this step admitted.
+      expect(lockfileSha256).toBe(createHash('sha256').update(installed).digest('hex'));
       return { ok: true as const, exitCode: 0 as const };
     });
+    let installed = lock;
     const context = await setup({ policy: installPolicy, install: { enabled: () => true, registry, run } });
     withLockfile(context);
     expect(await context.engine.installDependencies(context.row(), WORKSPACE)).toEqual({ ok: true });
@@ -720,7 +723,8 @@ describe('CodingWorkflowEngine.installDependencies', () => {
     expect(recorded.package).toBeUndefined();
 
     // A changed lockfile is a different install.
-    withLockfile(context, lockOf({ 'node_modules/left-pad': entry('left-pad', '1.3.1') }));
+    installed = lockOf({ 'node_modules/left-pad': entry('left-pad', '1.3.1') });
+    withLockfile(context, installed);
     expect(await context.engine.installDependencies(context.row(), WORKSPACE)).toEqual({ ok: true });
     expect(run).toHaveBeenCalledTimes(2);
     expect(context.receipts()).toHaveLength(2);
