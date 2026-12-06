@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ProjectExecutionPolicySchema, DEFAULT_EXEC_ENV_KEYS, EXEC_ENV_LIMITS, ExecEnvSchema, PolicyEnvKeySchema, TOOL_SCHEMA_BY_NAME,
-  execEnvEntryAdmits, execEnvEntryCovers, execEnvKeyAllowed, forbiddenExecEnvKey, forbiddenExecEnvValue, secretLookingEnvKey
+  execEnvEntryAdmits, execEnvEntryCovers, execEnvKeyAllowed, forbiddenExecEnvKey, forbiddenExecEnvValue, GOFLAGS_REFUSAL, secretLookingEnvKey
 } from '../src/index.js';
 
 const schema = TOOL_SCHEMA_BY_NAME.exec_run;
@@ -44,17 +44,26 @@ describe('exec environment allowlist', () => {
   it.each([
     '-toolexec=/tmp/x', '--toolexec=/tmp/x', '-toolexec /tmp/x', '--toolexec /tmp/x', '-count=1 -toolexec=x',
     '-vettool=x', '--vettool x', '-exec=x', '--exec x', '-overlay=o.json', '--overlay o.json', '-modfile=alt.mod',
-    '--modfile alt.mod', "'-toolexec=x'", '"-exec" x', '-mod=mod\t-exec=x'
-  ])('refuses GOFLAGS that run another program or swap inputs: %s', (value) => {
-    expect(forbiddenExecEnvValue('GOFLAGS', value)).toBe('GOFLAGS may not set -toolexec, -vettool, -exec, -overlay or -modfile');
+    '--modfile alt.mod', "'-toolexec=x'", '"-exec" x', '-mod=mod\t-exec=x',
+    // Flags that hand options to the linker, compiler or assembler can name a program to run.
+    "'-ldflags=-linkmode=external -extld=/tmp/x.sh'", '-ldflags=-linkmode=external', '-ldflags=-tmpdir=/tmp/x',
+    '--ldflags=-s', '-gcflags=all=-N', '-asmflags=-trimpath', '-gccgoflags=-B/tmp/x', '-pkgdir=/tmp/p',
+    '-coverprofile=c.out', '-o=/tmp/out', '-compiler=gccgo', '-mod=readonly -ldflags=-s',
+    // Quoting, an unknown flag, a bare value and a value outside the allowed set are refused too.
+    '"-count=1"', '-tags="x y"', '-execution=1', 'x', '-tags', '-mod=other', '-count=one', '-run=Test|Other', '-msan'
+  ])('refuses GOFLAGS outside the build-tuning allowlist: %s', (value) => {
+    expect(forbiddenExecEnvValue('GOFLAGS', value)).toBe(GOFLAGS_REFUSAL);
     const result = ExecEnvSchema.safeParse({ GOFLAGS: value });
     expect(result.success).toBe(false);
-    expect(issueText(result)).toContain('GOFLAGS may not set');
+    expect(issueText(result)).toContain('GOFLAGS may hold only build-tuning flags');
   });
 
-  it('admits ordinary GOFLAGS and the same words in other keys or inside other flags', () => {
-    for (const value of ['-count=1', '-count=1 -mod=mod', '-race -v', '-tags=exec', '-run=TestExec', '-trimpath', '-modcacherw', '-execution=1']) {
-      expect(forbiddenExecEnvValue('GOFLAGS', value)).toBeNull();
+  it('admits build-tuning GOFLAGS and leaves other keys alone', () => {
+    for (const value of [
+      '', '-count=1', '-count=1 -mod=mod', '-race -v', '-tags=exec,integration', '-run=TestExec/sub', '-trimpath', '-modcacherw',
+      '--mod=vendor', '-buildvcs=false', '-p=4', '-timeout=30s', '-short -failfast', '-covermode=atomic -cover', '-cpu=1,2,4'
+    ]) {
+      expect(forbiddenExecEnvValue('GOFLAGS', value), value).toBeNull();
       expect(ExecEnvSchema.safeParse({ GOFLAGS: value }).success).toBe(true);
     }
     expect(forbiddenExecEnvValue('PYTEST_ADDOPTS', '-exec=x')).toBeNull();

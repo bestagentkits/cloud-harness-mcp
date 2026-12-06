@@ -586,12 +586,15 @@ runner publishes":
   executor alone and the runner's logs redact `env`. For a shell-form
   command the names of leading `NAME=value` assignments join those keys, so a
   policy that narrows `envKeys` governs them too; without such a list the
-  command analysis keeps its own safe list for them. `PYTEST_ADDOPTS` and
-  `GOFLAGS` can change what a test run executes, which adds nothing to the
-  repository code the admitted test command already runs, but a `GOFLAGS`
-  value that names another program or swaps the inputs (`-toolexec`,
-  `-vettool`, `-exec`, `-overlay`, `-modfile`, in either dash form) is
-  refused, because it would run a program outside the repository. Editing a lockfile or package
+  command analysis keeps its own safe list for them. `PYTEST_ADDOPTS`
+  can change what a test run executes, which adds nothing to the repository
+  code the admitted test command already runs. `GOFLAGS` is held to an
+  allowlist of build-tuning flags (`-mod`, `-tags`, `-trimpath`, `-buildvcs`,
+  `-count`, `-p`, `-race`, `-v`, `-run`, `-timeout` and the few others in
+  `exec-env.ts`) with no quoting; anything else is refused, because several
+  `go` flags (`-ldflags` with `-extld`, `-gccgoflags`, `-toolexec`,
+  `-vettool`, `-overlay`, `-modfile`) let a build run a program or read
+  files outside the repository. Editing a lockfile or package
   manifest is a `package_install` action, not an `edit`. `github_read` runs in
   the runner with a read-scoped GitHub App credential and serves only the
   read-only actions; the agent's executor never receives the credential.

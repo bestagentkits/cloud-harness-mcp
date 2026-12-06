@@ -61,9 +61,10 @@ command.
 never set it uses that list, and an empty list allows none. The list also
 covers assignments at the start of a shell command (`CI=1 npm test` sets
 `CI`). Keys such as `PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` or anything that
-looks like a credential are refused whatever the list says, and so is a
-`GOFLAGS` value that sets `-toolexec`, `-vettool`, `-exec`, `-overlay` or
-`-modfile`.
+looks like a credential are refused whatever the list says, and a
+`GOFLAGS` value may hold only build-tuning flags such as `-mod`, `-tags`,
+`-count`, `-race` or `-v` (no `-ldflags`, `-gcflags`, `-toolexec` and the
+like, and no quotes).
 
 Some actions are denied whatever the policy says: access to credentials or the
 Docker socket, network escalation, privilege escalation, and paths outside the

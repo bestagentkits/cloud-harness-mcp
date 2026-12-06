@@ -1622,9 +1622,11 @@ idempotency rules above.
   shell or Git start (`PATH`, `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`, `LD_*`,
   `GIT_*` and the others listed there) and keys that look like credentials are
   refused whatever any list says; an error names the key and the rule, never
-  the value. A `GOFLAGS` value that sets `-toolexec`, `-vettool`, `-exec`,
-  `-overlay` or `-modfile` (single or double dash, with `=` or a separate
-  value) is refused. For a coding agent's shell-form command, the names of
+  the value. A `GOFLAGS` value may hold only space-separated build-tuning
+  flags from the allowlist in `exec-env.ts` (`-mod`, `-tags`, `-trimpath`,
+  `-buildvcs`, `-count`, `-p`, `-race`, `-v`, `-run`, `-timeout` and similar),
+  without quotes; any other flag, including `-ldflags`, `-gcflags`,
+  `-gccgoflags`, `-toolexec` or `-overlay`, is refused. For a coding agent's shell-form command, the names of
   leading `NAME=value` assignments are recorded with the `env` keys, so a
   policy `envKeys` list governs both; setting the same name both ways is
   `INVALID_INPUT`. In local mode `argv` runs the program without a shell, so on

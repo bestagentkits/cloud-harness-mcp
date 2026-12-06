@@ -48,20 +48,44 @@ export function forbiddenExecEnvKey(key: string): string | null {
 }
 
 /**
- * `go` flags that make a build, vet or list run a program or read files the command does not name. A
- * `GOFLAGS` value holding one would let an admitted `go build` run agent-chosen code, so it is refused
- * in every spelling: `-flag`, `--flag`, with `=value` or followed by a separate value.
+ * The `GOFLAGS` entries that only tune a build, vet, list or test run. `go` hands several build flags
+ * (`-ldflags`, `-gcflags`, `-asmflags`, `-gccgoflags`, `-toolexec`, `-vettool`, `-overlay`, `-modfile`,
+ * `-pkgdir`, `-coverprofile`, ...) to tools or files of the caller's choosing, so an admitted
+ * `go build` could run agent-chosen code. The value is therefore an allowlist: space-separated
+ * standalone flags from a strict character set (no quotes, so `go` cannot re-split one entry into
+ * several), each matching one of these forms, with one or two leading dashes.
  */
-const GOFLAGS_FORBIDDEN = /(?:^|[\s'"])--?(?:toolexec|vettool|exec|overlay|modfile)(?=$|[=\s'"])/u;
+const GOFLAGS_ENTRY_PATTERNS: readonly RegExp[] = [
+  /^(?:v|x|n|a|race|short|failfast|cover|json|trimpath|modcacherw|benchmem)$/u,
+  /^(?:trimpath|race|short|failfast|cover|json|v)=(?:true|false)$/u,
+  /^mod=(?:readonly|vendor|mod)$/u,
+  /^buildvcs=(?:true|false|auto)$/u,
+  /^covermode=(?:set|count|atomic)$/u,
+  /^tags=[A-Za-z0-9_.,]{1,200}$/u,
+  /^(?:count|p|parallel|cpu)=[0-9]{1,6}(?:,[0-9]{1,6}){0,15}$/u,
+  /^(?:timeout|benchtime)=[0-9]{1,9}(?:\.[0-9]{1,6})?(?:ns|us|ms|s|m|h|x)?$/u,
+  /^(?:run|skip|bench)=[A-Za-z0-9_/.]{1,200}$/u
+];
+const GOFLAGS_CHARSET = /^[A-Za-z0-9_=.,/ -]*$/u;
+
+/** True when every entry of a `GOFLAGS` value is on the allowlist above. */
+function goflagsAllowed(value: string): boolean {
+  if (!GOFLAGS_CHARSET.test(value)) return false;
+  return value.split(' ').filter((entry) => entry !== '').every((entry) => {
+    const flag = /^--?([a-z][a-z0-9]*(?:=.*)?)$/u.exec(entry)?.[1];
+    return flag !== undefined && GOFLAGS_ENTRY_PATTERNS.some((pattern) => pattern.test(flag));
+  });
+}
+
+/** The message for a refused `GOFLAGS` value. It names the rule, never the value. */
+export const GOFLAGS_REFUSAL = 'GOFLAGS may hold only build-tuning flags (-mod, -tags, -trimpath, -buildvcs, -count, -p, -race, -v, -run, -timeout and similar), unquoted; flags that pass options to tools or name files, such as -ldflags, -gcflags, -toolexec or -overlay, are refused';
 
 /**
  * Why a value can never be set for this key, or null when nothing forbids it. The reason names the rule,
  * never the value.
  */
 export function forbiddenExecEnvValue(key: string, value: string): string | null {
-  if (key === 'GOFLAGS' && GOFLAGS_FORBIDDEN.test(value)) {
-    return 'GOFLAGS may not set -toolexec, -vettool, -exec, -overlay or -modfile';
-  }
+  if (key === 'GOFLAGS' && !goflagsAllowed(value)) return GOFLAGS_REFUSAL;
   return null;
 }
 

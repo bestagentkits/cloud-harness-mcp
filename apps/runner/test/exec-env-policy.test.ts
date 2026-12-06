@@ -108,13 +108,14 @@ describe('inline assignments in a plain command', () => {
     expect(gate('TZ=UTC npm test', anyCommand(), project(['CI'])).reasons[0]?.code).toBe('ENV_NOT_ALLOWED');
   });
 
-  it('refuses GOFLAGS that would run another program, given in env or inline', () => {
-    for (const value of ['-toolexec=/bin/sh', '--vettool x', '-exec=./run', '-overlay=o.json', '--modfile=alt.mod']) {
+  it('refuses GOFLAGS outside the build-tuning allowlist, given in env or inline', () => {
+    for (const value of ['-toolexec=/bin/sh', '--vettool x', '-exec=./run', '-overlay=o.json', '--modfile=alt.mod', '-ldflags=-linkmode=external', '-gccgoflags=-B/tmp/x']) {
       expect(planBrokeredExec('acme/widgets', { argv: ['go', 'test', './...'], env: { GOFLAGS: value } })).toMatchObject({ ok: false, code: 'INVALID_INPUT' });
     }
     expect(plan({ argv: ['go', 'test', './...'], env: { GOFLAGS: '-count=1 -mod=mod' } }).env).toEqual({ GOFLAGS: '-count=1 -mod=mod' });
     // An inline GOFLAGS is not on the command analysis safe list at all.
     expect(gate('GOFLAGS=-toolexec=/bin/sh go test ./...', anyCommand()).decision).not.toBe('ALLOW');
+    expect(gate('GOFLAGS=-ldflags=-linkmode=external go build ./...', anyCommand()).decision).not.toBe('ALLOW');
   });
 
   it('never passes an inline key on as an env entry', () => {

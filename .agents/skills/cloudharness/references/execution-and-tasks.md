@@ -20,8 +20,9 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
 - Optional `env`: up to 16 variables from `NODE_ENV`, `CI`, `FORCE_COLOR`,
   `GOFLAGS`, `PYTEST_ADDOPTS` and `VITEST_*` (values up to 1,024 characters).
   `PATH`, `NODE_OPTIONS`, `LD_*`, `GIT_*` and credential-like keys are always
-  refused, and so is a `GOFLAGS` value with `-toolexec`, `-vettool`, `-exec`,
-  `-overlay` or `-modfile`. A coding policy may narrow the list further; for a
+  refused. `GOFLAGS` takes only unquoted build-tuning flags (`-mod`, `-tags`,
+  `-trimpath`, `-count`, `-p`, `-race`, `-v`, `-run`, `-timeout` and similar);
+  `-ldflags`, `-gcflags`, `-toolexec` and other flags are refused. A coding policy may narrow the list further; for a
   coding agent it also governs leading `NAME=value` assignments in `command`.
 - Optional: `cwd` defaults to `.`, `timeoutMs` defaults to 60,000 and permits
   100–300,000, `maxOutputBytes` defaults to 262,144 and permits
