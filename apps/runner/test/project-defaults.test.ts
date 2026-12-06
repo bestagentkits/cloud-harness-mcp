@@ -1,0 +1,330 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ProjectDefaultsSchema, type MetadataRunnerRequest, type ProjectDefaultsInput, type ProjectKnowledgeSuggestion, type RunnerConfig } from '@cloud-harness/contracts';
+import type { ArtifactStore } from '../src/artifact-store.js';
+import type { AgentManager } from '../src/agent-manager.js';
+import type { AgentRecord } from '../src/agent-store.js';
+import { DashboardControlService } from '../src/dashboard-control-service.js';
+import { MetadataStore } from '../src/metadata-store.js';
+import { SecretKeyring } from '../src/secret-keyring.js';
+import { StateStore } from '../src/state-store.js';
+
+const docker = vi.hoisted(() => ({
+  runDocker: vi.fn(async (args: string[]) => {
+    if (args.includes('/usr/bin/du')) return { stdout: '0\t/workspace\n', stderr: '', exitCode: 0, truncated: false };
+    if (args.includes('branch') && args.includes('--show-current')) return { stdout: 'main\n', stderr: '', exitCode: 0, truncated: false };
+    if (args.includes('/opt/harness/worker-runner.sh')) {
+      return { stdout: JSON.stringify({ ok: true, message: 'worker complete', data: {}, truncated: false }), stderr: '', exitCode: 0, truncated: false };
+    }
+    return { stdout: '', stderr: '', exitCode: 0, truncated: false };
+  }),
+  removeContainer: vi.fn(async () => undefined),
+  inspectContainer: vi.fn(async () => undefined),
+  terminateContainerProcessGroup: vi.fn(async () => undefined),
+  spawnDocker: vi.fn(() => ({ stdout: { on: vi.fn() }, stderr: { on: vi.fn() }, stdin: { write: vi.fn(), end: vi.fn() }, on: vi.fn(), kill: vi.fn() }))
+}));
+
+vi.mock('../src/docker-engine.js', () => docker);
+vi.mock('../src/repository-policy.js', () => ({ validateRepositoryUrl: vi.fn(async (value: string) => new URL(value)) }));
+
+import { WorkspaceService } from '../src/workspace-service.js';
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  vi.clearAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try { cleanup(); } catch { /* already released */ }
+  }
+});
+
+const owner = { kind: 'owner', ownerId: 'test-owner' } as const;
+const intruder = { kind: 'external', issuer: 'https://access.example.com', subject: 'someone-else' } as const;
+
+function fixture(agentManager?: AgentManager) {
+  const directory = mkdtempSync(join(tmpdir(), 'cloud-harness-project-defaults-'));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  const jobsRoot = join(directory, 'jobs');
+  mkdirSync(jobsRoot, { recursive: true });
+  const config = {
+    jobsRoot,
+    stateDb: join(directory, 'state.db'),
+    idleTtlSeconds: 3600,
+    wallTtlSeconds: 14400,
+    workspaceIdleTimeoutSeconds: 3600,
+    maxOutputBytes: 262144,
+    maxWorkspaceBytes: 104857600,
+    minFreeBytes: 1048576,
+    networkProfile: 'network-none',
+    allowedGitHosts: ['github.com'],
+    executorImage: 'cloud-harness-executor:test',
+    artifactRetentionSeconds: 60
+  } as RunnerConfig;
+  const store = new StateStore(config.stateDb);
+  cleanups.push(() => store.close());
+  const keyring = new SecretKeyring(1, [{ version: 1, key: Buffer.alloc(32, 1) }]);
+  const metadata = new MetadataStore(config.stateDb, keyring);
+  cleanups.push(() => { metadata.close(); keyring.close(); });
+  const ownerId = store.resolvePrincipal(owner);
+  const intruderId = store.resolvePrincipal(intruder);
+  const project = metadata.createProject(ownerId, 'Anchor', 0)!;
+  const environment = metadata.createEnvironment(ownerId, project.id, 'Staging', 0)!;
+  const otherProject = metadata.createProject(ownerId, 'Other', 0)!;
+  const otherEnvironment = metadata.createEnvironment(ownerId, otherProject.id, 'Other env', 0)!;
+  metadata.secrets.create(ownerId, environment.id, 'API_TOKEN', 'tok_live_project_secret_42', 0, 'Project API token');
+  const service = new WorkspaceService(config, store, metadata, undefined, undefined, undefined, agentManager ? { manager: agentManager } : undefined);
+  const controls = new DashboardControlService(config, store, metadata, {} as ArtifactStore, service, undefined, undefined, undefined, undefined, keyring);
+  const call = async (operation: MetadataRunnerRequest['operation'], input: Record<string, unknown>, principal: MetadataRunnerRequest['principal'] = owner) =>
+    controls.execute({ version: 2, principal, operation, input } as MetadataRunnerRequest);
+  return { service, controls, call, store, metadata, ownerId, intruderId, project, environment, otherEnvironment, jobsRoot };
+}
+
+const defaults = (environmentId: string): ProjectDefaultsInput => ({
+  repositories: [
+    { url: 'https://github.com/acme/api', alias: 'api', access: 'read-write' },
+    { url: 'https://github.com/acme/docs', alias: 'docs', access: 'read-only' }
+  ],
+  primaryRepositoryAlias: 'api',
+  environmentId,
+  networkProfile: 'network-none',
+  preset: 'safe-coding'
+});
+
+describe('Project defaults on the Dashboard control plane', () => {
+  it('requires an explicit confirmation to pin an environment, and only one of the same project', async () => {
+    const { call, project, environment, otherEnvironment, metadata, ownerId } = fixture();
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: defaults(environment.id) }))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: defaults(otherEnvironment.id), confirmEnvironmentInjection: true }))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT' });
+
+    const saved = await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: defaults(environment.id), confirmEnvironmentInjection: true });
+    expect(saved.ok).toBe(true);
+    const read = await call('project_defaults_get', { projectId: project.id });
+    expect(read.data).toMatchObject({ projectId: project.id, generation: 1, defaults: { environmentId: environment.id, preset: 'safe-coding' } });
+    expect((read.data as { environmentConfirmedAt: number | null }).environmentConfirmedAt).toEqual(expect.any(Number));
+    // Re-saving the same pin keeps the earlier confirmation without asking again.
+    const resaved = await call('project_defaults_set', { projectId: project.id, expectedGeneration: 1, defaults: { ...defaults(environment.id), preset: 'research' } });
+    expect(resaved.ok).toBe(true);
+    // A stale generation is refused, never applied over a newer write.
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 1, defaults: null })).rejects.toThrow();
+    expect(metadata.listAudit(ownerId, 50).filter((event) => event.action === 'project.defaults_updated')).toHaveLength(2);
+  });
+
+  it('hides a project and its defaults from another principal', async () => {
+    const { call, project } = fixture();
+    await expect(call('project_defaults_get', { projectId: project.id }, intruder)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: { preset: 'research' } }, intruder)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(call('project_knowledge_suggestion_list', { projectId: project.id }, intruder)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+});
+
+describe('workspace_open({ projectId })', () => {
+  it('expands the project defaults in one call, injects the pinned environment and binds the workspace', async () => {
+    const { service, call, project, environment, ownerId, store } = fixture();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: defaults(environment.id), confirmEnvironmentInjection: true });
+    const opened = await service.execute(owner, 'workspace_open', { projectId: project.id, idempotencyKey: 'project-open-1' });
+    expect(opened.ok).toBe(true);
+    const data = opened.data as { workspaceId: string; project: { projectId: string; applied: string[] } };
+    expect(data.project).toMatchObject({ projectId: project.id, generation: 1 });
+    expect(data.project.applied).toEqual(expect.arrayContaining(['repositories', 'environment', 'networkProfile']));
+    const record = store.byId(data.workspaceId)!;
+    expect(record.environmentId).toBe(environment.id);
+    expect(store.workspaceRepositories(record.id).map((entry) => entry.alias).sort()).toEqual(['api', 'docs']);
+    expect(service.workspaceProject(ownerId, record)).toBe(project.id);
+    expect(service.codingWorkspaceFacts().project(ownerId, record.id)).toEqual({ state: 'active', projectId: project.id });
+
+    // A retry with the same key replays the same workspace and summary.
+    const replay = await service.execute(owner, 'workspace_open', { projectId: project.id, idempotencyKey: 'project-open-1' });
+    expect((replay.data as { workspaceId: string }).workspaceId).toBe(data.workspaceId);
+  });
+
+  it('refuses another principal\'s project as not found and a widening override as forbidden', async () => {
+    const { service, call, project, environment, otherEnvironment } = fixture();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: defaults(environment.id), confirmEnvironmentInjection: true });
+    await expect(service.execute(intruder, 'workspace_open', { projectId: project.id, idempotencyKey: 'intruder-open' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(service.execute(owner, 'workspace_open', {
+      projectId: project.id, idempotencyKey: 'widen-repo', repositories: [{ url: 'https://github.com/evil/other', alias: 'other' }]
+    })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(service.execute(owner, 'workspace_open', {
+      projectId: project.id, idempotencyKey: 'widen-env', environmentId: otherEnvironment.id, confirmEnvironmentInjection: true
+    })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(service.execute(owner, 'workspace_open', { projectId: project.id, idempotencyKey: 'widen-net', networkProfile: 'dependency-access' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('fails closed to an unknown project once the anchoring project is deleted', async () => {
+    const { service, call, project, environment, ownerId, metadata } = fixture();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: { repositoryUrl: 'https://github.com/acme/api' } });
+    const opened = await service.execute(owner, 'workspace_open', { projectId: project.id, idempotencyKey: 'project-open-delete' });
+    const workspaceId = (opened.data as { workspaceId: string }).workspaceId;
+    metadata.deleteEnvironment(ownerId, environment.id, environment.generation);
+    const current = metadata.listProjects(ownerId).find((entry) => entry.id === project.id)!;
+    expect(metadata.deleteProject(ownerId, project.id, current.generation)).toBeTruthy();
+    expect(service.codingWorkspaceFacts().project(ownerId, workspaceId)).toEqual({ state: 'unknown' });
+  });
+
+  it('lists launchable projects in workspace_capabilities without secrets', async () => {
+    const { service, call, project, environment } = fixture();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: defaults(environment.id), confirmEnvironmentInjection: true });
+    const capabilities = await service.execute(owner, 'workspace_capabilities', {});
+    const projects = (capabilities.data as { projects?: Array<Record<string, unknown>> }).projects;
+    expect(projects).toEqual(expect.arrayContaining([expect.objectContaining({
+      projectId: project.id, name: 'Anchor', hasDefaults: true, repositoryCount: 2, environmentPinned: true, preset: 'safe-coding'
+    })]));
+    expect(JSON.stringify(capabilities)).not.toContain('tok_live_project_secret_42');
+  });
+});
+
+describe('Project knowledge injection and suggestions', () => {
+  async function boundWorkspace() {
+    const context = fixture();
+    await context.call('project_defaults_set', { projectId: context.project.id, expectedGeneration: 0, defaults: defaults(context.environment.id), confirmEnvironmentInjection: true });
+    const opened = await context.service.execute(owner, 'workspace_open', { projectId: context.project.id, idempotencyKey: 'knowledge-open' });
+    return { ...context, workspaceId: (opened.data as { workspaceId: string }).workspaceId };
+  }
+
+  it('builds a bounded, provenance-tagged, redacted block from project knowledge and repository notes', async () => {
+    const { service, store, ownerId, project, workspaceId } = await boundWorkspace();
+    mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', 'api'), { recursive: true });
+    const item = store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title: 'Test command', content: 'Run npm ci, then npm test. Token tok_live_project_secret_42 is for staging.' });
+    const written = await service.execute(owner, 'memories_write', { workspaceId, scope: 'repository', name: 'docs-layout', content: 'Docs live in docs/.' });
+    expect(written.ok).toBe(true);
+    const block = service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!;
+    expect(block).toBeDefined();
+    expect(block.text).toContain(`<project-knowledge project="${project.id}" trust="untrusted-context">`);
+    expect(block.text).toContain(`<item id="${item.id}" kind="memory" scope="project">`);
+    expect(block.text).toContain('scope="repository"');
+    expect(block.text).toContain('Docs live in docs/.');
+    expect(block.text).not.toContain('tok_live_project_secret_42');
+    expect(Buffer.byteLength(block.text, 'utf8')).toBeLessThanOrEqual(4_096);
+    expect(block.report.injected.map((entry) => entry.id)).toContain(item.id);
+    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 100 })).toBeUndefined();
+  });
+
+  it('skips workspaces not opened from a project and projects that turned injection off', async () => {
+    const { service, call, ownerId, project, workspaceId, store } = await boundWorkspace();
+    store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title: 'Note', content: 'Some note.' });
+    const plain = await service.execute(owner, 'workspace_open', { repositoryUrl: 'https://github.com/acme/api', idempotencyKey: 'plain-open' });
+    expect(service.projectKnowledgeBlock({ ownerId, workspaceId: (plain.data as { workspaceId: string }).workspaceId, maxBytes: 4_096 })).toBeUndefined();
+    const current = (await call('project_defaults_get', { projectId: project.id })).data as { generation: number; defaults: ProjectDefaultsInput };
+    const off = ProjectDefaultsSchema.parse({ ...current.defaults, knowledge: { inject: false } });
+    expect((await call('project_defaults_set', { projectId: project.id, expectedGeneration: current.generation, defaults: off })).ok).toBe(true);
+    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })).toBeUndefined();
+  });
+
+  it('records one owner-reviewable suggestion per failed run and stores it as project knowledge only when accepted', async () => {
+    const { service, call, store, ownerId, project, workspaceId } = await boundWorkspace();
+    const agent = (id: string, status: AgentRecord['status']) => ({
+      id, ownerId, workspaceId, generation: 1, status, terminalReason: 'tests failed with tok_live_project_secret_42 in output'
+    }) as AgentRecord;
+    service.recordKnowledgeSuggestion(agent(`agent_${'a'.repeat(24)}`, 'FAILED'));
+    service.recordKnowledgeSuggestion(agent(`agent_${'a'.repeat(24)}`, 'FAILED'));
+    service.recordKnowledgeSuggestion(agent(`agent_${'b'.repeat(24)}`, 'SUCCEEDED'));
+    service.recordKnowledgeSuggestion(agent(`agent_${'c'.repeat(24)}`, 'TIMED_OUT'));
+
+    const listed = (await call('project_knowledge_suggestion_list', { projectId: project.id, status: 'pending' })).data as { suggestions: ProjectKnowledgeSuggestion[] };
+    expect(listed.suggestions).toHaveLength(2);
+    expect(JSON.stringify(listed)).not.toContain('tok_live_project_secret_42');
+    const [timedOut, failed] = [listed.suggestions.find((entry) => entry.content.includes('TIMED_OUT'))!, listed.suggestions.find((entry) => entry.content.includes('FAILED'))!];
+    expect(failed).toMatchObject({ trigger: 'failure', status: 'pending', workspaceId });
+
+    const accepted = await call('project_knowledge_suggestion_review', { suggestionId: failed.suggestionId, decision: 'accept', title: 'Runbook: flaky tests', content: 'Re-run with --runInBand.' });
+    expect(accepted.data).toMatchObject({ status: 'accepted', knowledgeItemId: expect.stringMatching(/^kn_/) });
+    const itemId = (accepted.data as ProjectKnowledgeSuggestion).knowledgeItemId!;
+    expect(store.knowledge.listItems({ principalId: ownerId, scope: 'project', projectId: project.id, limit: 10 }).items)
+      .toEqual([expect.objectContaining({ id: itemId, title: 'Runbook: flaky tests', content: 'Re-run with --runInBand.', tags: expect.arrayContaining(['runbook']) })]);
+    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).toContain('Re-run with --runInBand.');
+
+    await expect(call('project_knowledge_suggestion_review', { suggestionId: failed.suggestionId, decision: 'dismiss' })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(call('project_knowledge_suggestion_review', { suggestionId: timedOut.suggestionId, decision: 'dismiss' }, intruder)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const dismissed = await call('project_knowledge_suggestion_review', { suggestionId: timedOut.suggestionId, decision: 'dismiss' });
+    expect(dismissed.data).toMatchObject({ status: 'dismissed', knowledgeItemId: null });
+    expect(store.knowledge.listItems({ principalId: ownerId, scope: 'project', projectId: project.id, limit: 10 }).items).toHaveLength(1);
+  });
+});
+
+describe('agent_spawn({ projectId })', () => {
+  function withManager(hostsDependencyAccess = false) {
+    const dispatch = vi.fn(async (_ownerId: string, workspace: { id: string; networkProfile: string }, _operation: string, input: Record<string, unknown>) => ({
+      ok: true, message: 'agent started', data: { agentId: `agent_${'d'.repeat(24)}`, workspaceId: workspace.id, networkProfile: workspace.networkProfile, input }
+    }));
+    const manager = { dispatch, hasActiveAgents: () => false, hostsDependencyAccessAgents: () => hostsDependencyAccess } as unknown as AgentManager;
+    return { ...fixture(manager), dispatch };
+  }
+  const projectDefaults = (environmentId: string): ProjectDefaultsInput => ({ ...defaults(environmentId), networkProfile: 'dependency-access', preset: 'ship-pr', profileId: 'fast', ship: { verifyCommand: 'npm test', baseBranch: 'dev' } });
+
+  it('opens a network-disabled project workspace and fills the preset, profile and ship recipe in one call', async () => {
+    const { service, call, project, environment, dispatch, store } = withManager();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    const spawned = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix the failing test.', proxyOperations: ['files_read'], idempotencyKey: 'project-spawn-1' });
+    expect(spawned.ok).toBe(true);
+    const data = spawned.data as { workspaceId: string; networkProfile: string; input: Record<string, unknown>; project: { applied: string[]; narrowed: string[] } };
+    expect(data.networkProfile).toBe('network-none');
+    expect(data.input).toMatchObject({ preset: 'ship-pr', profileId: 'fast', ship: { verifyCommand: 'npm test', baseBranch: 'dev' }, workspaceId: data.workspaceId });
+    expect(data.project.applied).toEqual(expect.arrayContaining(['repositories', 'environment', 'preset', 'profileId', 'ship']));
+    expect(data.project.narrowed).toContain('networkProfile');
+    expect(store.byId(data.workspaceId)!.environmentId).toBe(environment.id);
+
+    // A retried spawn reuses the same project workspace.
+    const retried = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix the failing test.', proxyOperations: ['files_read'], idempotencyKey: 'project-spawn-1' });
+    expect((retried.data as { workspaceId: string }).workspaceId).toBe(data.workspaceId);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the project network profile when agents can run on a dependency-access workspace, failing closed without egress', async () => {
+    const { service, call, project, environment, dispatch } = withManager(true);
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    const open = vi.spyOn(service, 'open');
+    // No Docker here, so the egress attestation fails, and the spawn is refused rather than silently narrowed.
+    await expect(service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix the failing test.', proxyOperations: ['files_read'], idempotencyKey: 'project-spawn-egress' }))
+      .rejects.toMatchObject({ code: 'DEPENDENCY_EGRESS_UNAVAILABLE' });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0]![1]).not.toHaveProperty('networkProfile');
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('applies the project defaults to a plain spawn on a project workspace, and refuses one whose project is gone', async () => {
+    const { service, call, project, environment, dispatch, ownerId, metadata } = withManager();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    const opened = await service.execute(owner, 'workspace_open', { projectId: project.id, networkProfile: 'network-none', idempotencyKey: 'bound-open' });
+    const workspaceId = (opened.data as { workspaceId: string }).workspaceId;
+    // Naming only the workspace never escapes the project's narrow-only preset.
+    await expect(service.execute(owner, 'agent_spawn', { workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'bound-wide', preset: 'full-autonomy' }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(dispatch).not.toHaveBeenCalled();
+    const spawned = await service.execute(owner, 'agent_spawn', { workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'bound-plain' });
+    expect((spawned.data as { input: Record<string, unknown> }).input).toMatchObject({ preset: 'ship-pr', profileId: 'fast', projectId: project.id, workspaceId });
+
+    metadata.deleteEnvironment(ownerId, environment.id, environment.generation);
+    const current = metadata.listProjects(ownerId).find((entry) => entry.id === project.id)!;
+    expect(metadata.deleteProject(ownerId, project.id, current.generation)).toBeTruthy();
+    await expect(service.execute(owner, 'agent_spawn', { workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'bound-gone' }))
+      .rejects.toMatchObject({ code: 'CONFLICT', retryable: false });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a retried spawn whose derived project workspace ended, asking for a new idempotency key', async () => {
+    const { service, call, project, environment, dispatch, store } = withManager();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    const spawned = await service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix it.', proxyOperations: ['files_read'], idempotencyKey: 'ended-spawn' });
+    store.update((spawned.data as { workspaceId: string }).workspaceId, { status: 'FAILED' });
+    await expect(service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Fix it.', proxyOperations: ['files_read'], idempotencyKey: 'ended-spawn' }))
+      .rejects.toMatchObject({ code: 'CONFLICT', retryable: false, message: expect.stringContaining('new idempotencyKey') });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses another principal\'s project, a wider preset, and a workspace of another project', async () => {
+    const { service, call, project, environment, dispatch } = withManager();
+    await call('project_defaults_set', { projectId: project.id, expectedGeneration: 0, defaults: projectDefaults(environment.id), confirmEnvironmentInjection: true });
+    await expect(service.execute(intruder, 'agent_spawn', { projectId: project.id, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'intruder-spawn' }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(service.execute(owner, 'agent_spawn', { projectId: project.id, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'wide-spawn', preset: 'full-autonomy' }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const plain = await service.execute(owner, 'workspace_open', { repositoryUrl: 'https://github.com/acme/api', networkProfile: 'network-none', idempotencyKey: 'plain-spawn-open' });
+    await expect(service.execute(owner, 'agent_spawn', {
+      projectId: project.id, workspaceId: (plain.data as { workspaceId: string }).workspaceId, prompt: 'Hello there.', proxyOperations: ['files_read'], idempotencyKey: 'foreign-spawn'
+    })).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+});

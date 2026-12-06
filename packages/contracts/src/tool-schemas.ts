@@ -92,7 +92,7 @@ const gitRefspec = z.string().min(1).max(512).refine((value) => {
   return /^[A-Za-z0-9._/-]+$/.test(destination);
 }, 'invalid Git branch push refspec');
 const sessionName = z.string().regex(/^[A-Za-z0-9._-]{1,80}$/);
-const EnvironmentIdSchema = z.string().regex(/^env_[A-Za-z0-9_-]{20,80}$/);
+export const EnvironmentIdSchema = z.string().regex(/^env_[A-Za-z0-9_-]{20,80}$/);
 const SkillFilterSchema = z.object({
   include: z.array(z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/)).max(128).optional(),
   exclude: z.array(z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/)).max(128).optional()
@@ -863,7 +863,8 @@ const githubActionInput = z.object({
   idempotencyKey: IdempotencyKeySchema.optional()
 });
 
-const profileId = z.string().regex(/^[A-Za-z0-9._-]{1,80}$/);
+export const AgentProfileSelectorSchema = z.string().regex(/^[A-Za-z0-9._-]{1,80}$/);
+const profileId = AgentProfileSelectorSchema;
 const uniqueProxyOperations = z.array(AgentProxyOperationSchema)
   .min(1)
   .max(AgentProxyOperationSchema.options.length)
@@ -982,6 +983,10 @@ const optionalCreateKey = IdempotencyKeySchema.optional()
 
 const schemas = {
   workspace_open: z.object({
+    projectId: ProjectIdSchema.optional()
+      .describe('Open the workspace from a Project\'s owner-set defaults: its repositories, pinned environment, network profile, skill sets and toolkits. Fields passed alongside may only narrow those defaults (a subset of the repositories, read-only access, network-none, a subset of skill sets or toolkits); a widening field returns FORBIDDEN, and another principal\'s project returns NOT_FOUND.'),
+    omitProjectEnvironment: z.literal(true).optional()
+      .describe('With projectId, skip the environment the project pins, so no project secrets are injected.'),
     repositoryUrl: z.url().optional(), ref: gitArgument.optional(), idempotencyKey: optionalCreateKey,
     repositories: z.array(WorkspaceRepositoryInputSchema).min(1).max(MAX_WORKSPACE_REPOSITORIES_LIMIT).optional()
       .describe('Open a multi-repository workspace: one independent checkout per entry under `repos/<alias>/`. Mutually exclusive with repositoryUrl and ref.'),
@@ -1008,8 +1013,17 @@ const schemas = {
     idleTtlSeconds: z.number().int().min(WORKSPACE_LIFECYCLE_BOUNDS.idleTtlSeconds.min).max(WORKSPACE_LIFECYCLE_BOUNDS.idleTtlSeconds.max).optional()
       .describe('Requested idle timeout in seconds, clamped to the granted lifetime. Omitted keeps the instance default idle timeout.')
   }).superRefine((input, context) => {
-    if ((input.repositoryUrl === undefined) === (input.repositories === undefined)) {
+    if (input.projectId === undefined && (input.repositoryUrl === undefined) === (input.repositories === undefined)) {
       context.addIssue({ code: 'custom', path: ['repositoryUrl'], message: 'provide either repositoryUrl or repositories, but not both' });
+    }
+    if (input.projectId !== undefined && input.repositoryUrl !== undefined && input.repositories !== undefined) {
+      context.addIssue({ code: 'custom', path: ['repositories'], message: 'provide either repositoryUrl or repositories, but not both' });
+    }
+    if (input.omitProjectEnvironment !== undefined && input.projectId === undefined) {
+      context.addIssue({ code: 'custom', path: ['omitProjectEnvironment'], message: 'omitProjectEnvironment requires projectId' });
+    }
+    if (input.omitProjectEnvironment !== undefined && input.environmentId !== undefined) {
+      context.addIssue({ code: 'custom', path: ['omitProjectEnvironment'], message: 'choose either environmentId or omitProjectEnvironment, not both' });
     }
     if (input.repositories !== undefined) {
       if (input.ref !== undefined) {
@@ -1063,7 +1077,7 @@ const schemas = {
       skillSetIds.add(set.skillSetId);
     }
     const overrideNames = Object.keys(input.skillOverrides);
-    if (overrideNames.length > 0 && input.skillSets.length === 0 && input.toolkits.length === 0) {
+    if (overrideNames.length > 0 && input.skillSets.length === 0 && input.toolkits.length === 0 && input.projectId === undefined) {
       context.addIssue({
         code: 'custom',
         path: ['skillOverrides'],
@@ -1507,6 +1521,9 @@ const schemas = {
   }),
   agent_spawn: z.object({
     ...workspace,
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    projectId: ProjectIdSchema.optional()
+      .describe('Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile and ship recipe apply when the call omits them; a call may only narrow them. Another principal\'s project returns NOT_FOUND.'),
     prompt: boundedUtf8Text(131_072),
     idempotencyKey: IdempotencyKeySchema,
     // Omitted means the owner's default model profile; a continuation runs on its predecessor's profile.
@@ -1634,7 +1651,7 @@ const titles: Record<RunnerOperation, string> = {
 };
 
 const descriptions: Record<RunnerOperation, string> = {
-  workspace_open: 'Clone an approved HTTPS repository and start an owner-bound, TTL-limited coding workspace. The result hardExpiresAt is a fixed deadline that no renewal or activity extends: the instance default lifetime, or the optional ttlSeconds clamped to the instance ceiling (workspace_capabilities.workspaceLifetime.maxWorkspaceLifetimeSeconds). The result lifetime block reports requestedSeconds, grantedSeconds, and capped, so a caller can stop before starting work the deadline cannot fit.',
+  workspace_open: 'Clone an approved HTTPS repository and start an owner-bound, TTL-limited coding workspace. The result hardExpiresAt is a fixed deadline that no renewal or activity extends: the instance default lifetime, or the optional ttlSeconds clamped to the instance ceiling (workspace_capabilities.workspaceLifetime.maxWorkspaceLifetimeSeconds). The result lifetime block reports requestedSeconds, grantedSeconds, and capped, so a caller can stop before starting work the deadline cannot fit. With projectId the Project defaults supply the repositories, pinned environment, skill sets and toolkits, and the result project block lists what was applied and narrowed.',
   workspace_list: 'List owner-visible workspace records with bounded cursor pagination.',
   workspace_status: 'Read the lifecycle state and metadata for one workspace.',
   workspace_capabilities: 'Inspect workspace and repository authorization capabilities (including issue and pull request operations mapped to github_action) without modifying state or minting tokens. githubRepositoryCreate reports whether github_repository_create is available and for which organizations; called without a workspaceId when no workspace is active, it returns only the principal-level blocks (workspaceId: null). workspaceLifetime (defaultLifetimeSeconds, maxWorkspaceLifetimeSeconds, minLifetimeSeconds, defaultIdleTtlSeconds) reports the lifetime the next workspace_open can be granted, with or without a workspace.',
@@ -1717,11 +1734,11 @@ const descriptions: Record<RunnerOperation, string> = {
   hooks_run: 'Execute one named repository-defined hook as a bounded shell command.',
   hooks_activate: 'Explicitly activate reviewed lifecycle hooks for a workspace by exact manifest digest.',
   hooks_deactivate: 'Deactivate enrolled lifecycle hooks for a workspace.',
-  memories_list: 'List Cloud Harness memory note names across owner, repository, and workspace scopes.',
-  memories_read: 'Read one bounded Cloud Harness memory note by name or ID.',
-  memories_write: 'Create or replace one scoped Cloud Harness memory note with optimistic concurrency.',
-  memories_search: 'Search scoped memory notes by literal text query and tag filters with bounded pagination.',
-  memories_delete: 'Delete one scoped memory note with generation guard.',
+  memories_list: 'List Cloud Harness memory note names across owner, repository, and workspace scopes. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).',
+  memories_read: 'Read one bounded Cloud Harness memory note by name or ID. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).',
+  memories_write: 'Create or replace one scoped Cloud Harness memory note with optimistic concurrency. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).',
+  memories_search: 'Search scoped memory notes by literal text query and tag filters with bounded pagination. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).',
+  memories_delete: 'Delete one scoped memory note with generation guard. Kept as the legacy notes family; agent launches inject repository-scope notes together with Project knowledge (knowledge_* scope project).',
   knowledge_create: 'Create a new scoped memory or chronological journal entry in the control plane with CAS generation 0.',
   knowledge_read: 'Read one scoped knowledge item by stable ID with metadata, tags, and link relationships.',
   knowledge_update: 'Atomically update title, content, or metadata of one knowledge item with CAS expectedGeneration.',
@@ -1743,7 +1760,7 @@ const descriptions: Record<RunnerOperation, string> = {
   github_read: 'Read-only GitHub access for the repository bound to an owner-authorized workspace. Annotated read-only and non-destructive, so clients may group or pre-allow it. Supported actions: pr_list, pr_view, pr_diff (per-file patches of a pull request with its base and head SHAs; page with the returned nextCursor until it is null; each file reports patchStatus included, unavailable_upstream when GitHub omits the patch, or exceeds_response_limit; filesUnavailableUpstream counts changed files GitHub does not list, so the diff is complete only when it is 0 on the last page; STALE_HEAD when the pull request moved since the cursor), pr_reviews (every review with its state and the latest state per reviewer, including CHANGES_REQUESTED), pr_review_threads (review threads with stable thread IDs), issue_list, issue_view, commit_list (history with sha, path, since, until filters), compare (base...head commits and changed files), file_read (one repository path at a branch, tag, or commit SHA given as sha, classified by its Git mode at the resolved commitSha: text content paged by byte offset with nextCursor, directory entries, a symlink target, or a submodule commit, and exists: false for a path absent at that commit; contentStatus binary or too_large instead of content when it cannot be returned as text; STALE_HEAD when the file changed since the cursor), release_list, tag_list, ref_get (current OID of refs/heads/... or refs/tags/..., or exists: false), commit_status_get (combined status and every status context for a SHA or ref), check_runs_list (check runs for a SHA or ref), workflow_runs_list (Actions runs filtered by workflow, headSha, branch, event, status), and workflow_run_view (one run with its jobs and conclusions). pr_diff and file_read exist only on github_read. Maps to operations.pullRequestList, pullRequestView, pullRequestDiff, pullRequestReviewList, issueList, issueView, commitList, compare, fileRead, releaseList, tagList, refGet, commitStatusRead, checkRunList, and workflowRunRead. Uses broker-managed GitHub App credentials via an ephemeral helper; GitHub tokens are never exposed to the workspace.',
   github_repositories_list: 'List the GitHub repositories this principal can open with workspace_open, across the personal account and organizations, read live from GitHub. Not bound to a workspace. Sources follow the runner\'s credential order: the GitHub App installations bound to this principal (via "installation"; each call re-verifies them with GitHub, which also refreshes their stored repository grants; a bound installation is verified up to 1,000 repositories, past which its stored grants are shown with a warning), then the installations of this App the connected GitHub user can reach (via "user"). In owner-bearer mode the operator-configured installation is read directly. While a GitHub user is connected, only repositories that user can access are listed and access is capped at the user\'s permission; if the user\'s access cannot be read, nothing is listed and a warning says why. A GitHub App reaches only accounts where it is installed: unreachableAccounts names the user\'s own account and public organization memberships (private memberships are invisible to the App) that no installation reachable by the user covers, with installUrl when known; their public repositories still clone. Each repository reports fullName, repositoryUrl (pass it to workspace_open), access ("write" is the permission git_push needs, not a guarantee; repositories the user listing reports archived are "read"), via, and when known private, archived, defaultBranch. Optional owner and query filter; cursor and limit page the sorted result; refresh bypasses the 60-second per-principal cache, which is also dropped whenever the GitHub connection or a binding changes. One call reads for at most about 45 seconds; failures on one account, that time budget, and the listing bound (10,000 repositories) become warnings and set incomplete: true. Returns NOT_SUPPORTED when no GitHub App is configured. No credential is issued or returned to the caller; internally the runner mints short-lived installation tokens to read GitHub and may renew the stored user token.',
   secrets_list: 'List available global and environment secret names and descriptions without revealing secret values. Reference credentials by name in commands.',
-  agent_spawn: 'Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container.',
+  agent_spawn: 'Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container. With projectId (and no workspaceId) it opens a network-none workspace from the Project defaults and spawns in one call; project knowledge is placed before the task as untrusted, provenance-tagged context.',
   agent_status: 'Read the execution state, budgets, and terminal summary of one coding agent.',
   agent_result: 'Read the runner verdict on one coding agent: outcome (never VERIFIED on the model\'s word), effect-ledger evidence, usage, and the next action. Needs AGENT_AUTONOMY_ENABLED on the instance.',
   agent_logs: 'Read bounded streaming diagnostic and tool events from one coding agent.',
