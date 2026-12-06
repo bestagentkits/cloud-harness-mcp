@@ -1,3 +1,10 @@
+# [2.7.0-beta.24](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.23...v2.7.0-beta.24) (2026-12-06)
+
+
+### Features
+
+* **projects:** offer approved repository task recipes through Project defaults ([#800](https://github.com/bestagentkits/cloud-harness-mcp/issues/800)) ([75cbe0f](https://github.com/bestagentkits/cloud-harness-mcp/commit/75cbe0ff04ba64081903a0e5e0514c15a83e34e5))
+
 # [2.7.0-beta.23](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.22...v2.7.0-beta.23) (2026-12-06)
 
 
