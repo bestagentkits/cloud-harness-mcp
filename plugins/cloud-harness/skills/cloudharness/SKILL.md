@@ -24,7 +24,7 @@ This skill grants no credentials, host access, Docker or deployment authority, o
 | Run an automated merge train: branch locks, commit statuses, check runs, review state, workflow dispatch and re-runs | [GitHub merge train](references/github-merge-train.md) |
 | Review or draft webhook automation rules (GitHub, Linear, Jira, custom), disable a rule, or read and cancel automation runs | [Webhook automations](references/webhook-automations.md) |
 | List the repositories you can open (personal and organizations), or create a new organization repository and bootstrap it (only when the user explicitly asks) | [GitHub repository discovery and bootstrap](references/github-repository-bootstrap.md) |
-| Read/run repository skills, hooks, knowledge (memories & journals), or deployments | [Repository automation](references/repository-automation.md) |
+| Read/run repository skills, hooks, knowledge (notes, runbooks, journals), or deployments | [Repository automation](references/repository-automation.md) |
 | Snapshot, list, read, restore, or delete retained artifacts | [Retained artifacts](references/artifacts.md) |
 | Choose a subagent model, check a connection, save an agent model profile, or read estimated model spend | [Models and spend](references/models-and-spend.md) |
 | Explain where a finished coding-agent run spent time, tokens, and cost; compare profiles; export a run trace | [Agent traces](references/agent-traces.md) |
@@ -256,7 +256,7 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
 | New organization repository (user asked for it) | `workspace_capabilities` (`githubRepositoryCreate`), then `github_repository_create` | creating it on github.com by hand |
 | Helper / workflow discovery | native `skills/*` if supported, else `skills_list` then `skills_read` | `skills_run` after review |
 | Automation hooks / deployments | `hooks_list` / `deployments_list` | run only owner-reviewed target |
-| Durable repository note | `memories_*` | never store credentials or personal data |
+| Durable repository note or runbook | `knowledge_create` (`scope: "repository"`); `memories_*` is a deprecated alias | never store credentials or personal data |
 | Retain build output / snapshot | `artifacts_snapshot` | unmetered workspace disk retention |
 | Model for a subagent | `model_profile_list`, then `model_profile_validate` before a save | `model_profile_create` (owner activates it) |
 | Webhook automation rules and runs | `automation_rules_list`, `automation_runs_list`, `automation_run_get` | `automation_rule_create` (owner enables it), `automation_rule_disable`, `automation_run_cancel` |

@@ -17,7 +17,8 @@ import { lazyDialog } from '@/lib/lazy-dialog';
 import { usePagePrimaryAction } from '@/lib/page-primary-action';
 import { renderInline } from './knowledge-markdown';
 import { KnowledgeGraphView } from './knowledge-graph-view';
-import { createBody, itemTitle, JOURNAL_TYPE_LABELS, type JournalType, KIND_LABELS, type KnowledgeKind, type KnowledgeRow, knowledgeGraph, knowledgeItem, knowledgeRows, type KnowledgeSearch, KNOWLEDGE_SCOPES, SCOPE_LABELS, type KnowledgeScope } from './knowledge-model';
+import { createBody, itemTitle, JOURNAL_TYPE_LABELS, type JournalType, KIND_LABELS, type KnowledgeKind, type KnowledgeRow, knowledgeGraph, knowledgeItem, knowledgeRows, type KnowledgeSearch, KNOWLEDGE_SCOPES, MEMORY_MIGRATION_PATH, type MemoryMigrationInput, memoryMigrationResult, SCOPE_LABELS, type KnowledgeScope } from './knowledge-model';
+import { MemoryMigrationPanel } from './memory-migration-panel';
 import type { CreateKnowledgeValues } from './knowledge-form-schema';
 import { KNOWLEDGE_GRAPH_PATH, KNOWLEDGE_PATH, KNOWLEDGE_SEARCH_PATH, knowledgeGraphQuery, knowledgeListQuery, knowledgeSearchQuery } from './knowledge-queries';
 
@@ -52,6 +53,7 @@ function KnowledgeCard({ row }: { row: KnowledgeRow }) {
         <span>{label<KnowledgeKind>(KIND_LABELS, item.kind) ?? 'Entry'}</span>
         <span>{label<KnowledgeScope>(SCOPE_LABELS, item.scope) ?? 'Unknown'} scope</span>
         {journalType ? <span>{journalType}</span> : null}
+        {item.sourceMemoryId ? <span title="Copied from a legacy memory note">From memory note <span className="font-mono">{item.sourceMemoryId}</span></span> : null}
         <span>{formatDateTime(when)}</span>
         <span>Generation {item.generation ?? '—'}</span>
         <span className="font-mono">{item.id}</span>
@@ -95,6 +97,13 @@ export function KnowledgePage({ search, onSearch }: { search: KnowledgeSearch; o
     }
   });
 
+  const migrate = useBffMutation<MemoryMigrationInput, BffEnvelope<unknown>>({
+    mutationFn: (input) => apiClient.request(MEMORY_MIGRATION_PATH, { method: 'POST', body: input }),
+    // A preview writes nothing; only a real batch can change the lists.
+    invalidate: (input) => input.dryRun ? [] : [bffKey(KNOWLEDGE_PATH).slice(0, 2), bffKey(KNOWLEDGE_SEARCH_PATH).slice(0, 2), bffKey(KNOWLEDGE_GRAPH_PATH).slice(0, 2)],
+    errorTitle: 'The memory notes were not copied'
+  });
+
   const tab: Tab = graphView ? 'graph' : search.kind ?? 'all';
   const filtered = Boolean(search.kind || search.scope || search.projectId || q);
   const change = (next: Partial<KnowledgeSearch>) => onSearch({ ...search, ...next, cursor: undefined });
@@ -102,12 +111,15 @@ export function KnowledgePage({ search, onSearch }: { search: KnowledgeSearch; o
   return (
     <div className="grid gap-(--stack-gap)">
       <p className="max-w-prose text-sm text-muted-foreground">
-        Scoped memories and chronological journals persist independently of volatile workspace files and repository state.
+        Scoped memories, notes, runbooks and chronological journals persist independently of volatile workspace files and repository state.
+        Repository items are written by agents through workspace tools and belong to one repository.
       </p>
       <Tabs className="grid gap-(--stack-gap)" value={tab} onValueChange={(value) => change(value === 'graph' ? { view: 'graph' } : { view: undefined, kind: value === 'all' ? undefined : value as KnowledgeKind })}>
         <TabsList aria-label="Knowledge views" className="max-w-full overflow-x-auto">
           <TabsTrigger value="all">All</TabsTrigger>
           <TabsTrigger value="memory">Memories</TabsTrigger>
+          <TabsTrigger value="note">Notes</TabsTrigger>
+          <TabsTrigger value="runbook">Runbooks</TabsTrigger>
           <TabsTrigger value="journal">Journals</TabsTrigger>
           <TabsTrigger value="graph">Graph</TabsTrigger>
         </TabsList>
@@ -133,7 +145,7 @@ export function KnowledgePage({ search, onSearch }: { search: KnowledgeSearch; o
                 ) : filtered || search.cursor ? (
                   <EmptyState icon={SearchXIcon} title="No entries match these filters" action={<Button variant="outline" size="sm" onClick={() => onSearch({})}>Clear filters</Button>} />
                 ) : (
-                  <EmptyState icon={BookOpenIcon} title="No knowledge yet" description="Use New entry to record a memory note or a journal entry with durable context." />
+                  <EmptyState icon={BookOpenIcon} title="No knowledge yet" description="Use New entry to record a memory, note, runbook or journal entry with durable context." />
                 )}
                 <CursorPager label="Knowledge" cursor={search.cursor} nextCursor={envelope.cursor} onCursor={(cursor) => onSearch({ ...search, cursor })} />
               </section>
@@ -142,6 +154,7 @@ export function KnowledgePage({ search, onSearch }: { search: KnowledgeSearch; o
         </AsyncStatus>
         </TabsContent>
       </Tabs>
+      <MemoryMigrationPanel onRun={async (input) => memoryMigrationResult(await migrate.mutateAsync(input))} />
       <CreateKnowledgeDialog open={creating} onOpenChange={setCreating} onCreate={(values) => create.mutateAsync(values)} />
     </div>
   );

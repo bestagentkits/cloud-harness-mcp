@@ -332,7 +332,8 @@ export class DashboardControlService {
   }
   /**
    * The owner's decision on a post-run knowledge suggestion. Accepting stores it as a
-   * project-scoped, owner-controlled knowledge item (optionally edited first), so later agents of
+   * project-scoped, owner-controlled knowledge item (optionally edited first), of kind `note` unless
+   * the owner picks another, so it stays apart from hand-written runbooks; later agents of
    * the project receive it; dismissing only closes it. A decided suggestion cannot be decided again.
    */
   private reviewKnowledgeSuggestion(principalId: string, input: ProjectKnowledgeSuggestionReviewInput): ProjectKnowledgeSuggestion {
@@ -348,7 +349,7 @@ export class DashboardControlService {
     const content = input.content ?? suggestion.content;
     const item = this.principals.knowledge.createItem({
       principalId,
-      kind: input.kind ?? 'memory',
+      kind: input.kind ?? 'note',
       scope: 'project',
       projectId: suggestion.projectId,
       title: input.title ?? suggestion.title,
@@ -856,6 +857,15 @@ export class DashboardControlService {
             ...(parsed.input.expectedGeneration ? { expectedGeneration: parsed.input.expectedGeneration } : {})
           });
           return ok('Knowledge link deleted', { unlinked });
+        }
+        case 'knowledge_dashboard_migrate_memories': {
+          const result = this.workspaces.migrateMemoriesToKnowledge(principalId, parsed.input);
+          if (!result.dryRun) {
+            this.metadata.recordAudit(principalId, 'knowledge.memories_migrated', 'principal', principalId, 1, {
+              scanned: result.scanned, copied: result.copied, updated: result.updated, conflicts: result.conflicts.length
+            });
+          }
+          return result.dryRun ? ok('Memory migration previewed', result) : mutation('Memories copied to knowledge', result);
         }
         case 'mcp_server_list': return ok('MCP servers listed', { servers: this.mcp().listServers(principalId) });
         case 'mcp_server_get': {

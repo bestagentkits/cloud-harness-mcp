@@ -62,12 +62,15 @@ Agents started with `agent_spawn` receive the workspace's applicable instruction
 ### Persisted Agent Sessions
 When the operator sets `AGENT_SESSION_PERSISTENCE_ENABLED=true` (off by default), the runner keeps each new agent's conversation in its own state store, never in the agent container. Once an agent ends and `agent_status` reports `session.continuable`, `agent_spawn` with `continueFrom` starts a *new* agent (its own ID, container, lease, and budget) on the same model profile that first replays that conversation and then receives the new `prompt`. A run is never resumed in place (`run.resumable` is always `false`), each agent can be continued once, and closing the workspace or the retention window deletes the stored sessions. A continuation never repeats the earlier run's workspace edits: the runner keeps a receipt per proxied tool call, a repeated call gets the recorded result, and a call the earlier run left unanswered is closed with its settled outcome. A lost mutation is judged from workspace state and never issued again; one it cannot prove either way reaches the agent as `EFFECT_UNKNOWN`, so inspect the named paths before asking for the work again. See [`agent_spawn`](/reference/tools#agent-spawn) and the [environment variables](/reference/environment-variables).
 
-### Scoped Memories
-Persistent notes stored in SQLite `StateStore` v5 isolated by `principal_id` across 3 scopes:
-- `owner`: Principal-wide notes persistent across all workspaces.
-- `repository`: Notes bound to `(principal_id, repository_key)`, persistent across workspaces for the same repository.
-- `workspace`: Notes bound to `(principal_id, workspace_id)`, reaped when the workspace terminates.
-Enforces Optimistic Concurrency Control via `expectedGeneration` (CAS: 0 for create, positive integer for update/delete) and automatic TTL cleanup.
+### Knowledge and Scoped Memories
+Knowledge items are principal-isolated reference data in four kinds: `memory` (a fact), `note`, `runbook` (a procedure) and `journal` (a dated entry), in four scopes:
+- `owner`: principal-wide, across all workspaces.
+- `project`: one Project; agents of its workspaces receive these items at launch.
+- `repository`: one repository, keyed by a hash of its URL; `knowledge_*` tools pick it from the workspace's primary checkout or `repositoryId`, and agents of a Project workspace receive the items of their repository at launch.
+- `workspace`: one workspace, removed when it is reaped.
+Writes use optimistic concurrency via `expectedGeneration` (0 to create). Knowledge is untrusted reference data: it never grants a permission or overrides the task.
+
+The older `memories_*` tools (owner, repository and workspace notes) are deprecated aliases with unchanged answers. Each note they write also gets a redacted knowledge copy, and notes from before state schema v18 are copied once by the owner from the [Knowledge](/dashboard/knowledge#copying-memory-notes-into-knowledge) page. Prefer `knowledge_*` for new work.
 
 ### Declarative Lifecycle Hooks
 Pre-configured automation commands declared in `.cloud-harness/hooks.json` for named lifecycle events (`on_workspace_open`, `post_checkout`, `pre_commit`, `post_commit`, `manual`). Automatic lifecycle execution requires explicit owner activation (`hooks_activate`) pinned to the manifest SHA-256 digest and runs exclusively inside an unprivileged executor container. Each hook runs for its own manifest `timeoutMs` (100–300,000 ms, default 60,000) unless a `hooks_run` call names a `timeoutMs` of its own.

@@ -2478,6 +2478,8 @@ export class StateStore {
         throw new Error(`memory generation conflict: expected ${params.expectedGeneration}, current is ${row.generation}`);
       }
       this.database.prepare('UPDATE memories SET deleted_at = ? WHERE id = ?').run(now, row.id);
+      // The knowledge copy never outlives its memory.
+      this.knowledge.retireMemoryMirrorsInTransaction(params.principalId, [row.id], now);
       this.database.exec('COMMIT');
       return true;
     } catch (error) {
@@ -2736,13 +2738,29 @@ export class StateStore {
     };
   }
   reapWorkspaceMemories(principalId: string, workspaceId: string): number {
-    const res = this.database.prepare('DELETE FROM memories WHERE principal_id = ? AND workspace_id = ? AND scope = \'workspace\'')
-      .run(principalId, workspaceId);
-    this.database.prepare('DELETE FROM hook_activations WHERE principal_id = ? AND workspace_id = ?')
-      .run(principalId, workspaceId);
-    this.database.prepare('DELETE FROM repository_hook_activations WHERE principal_id = ? AND workspace_id = ?')
-      .run(principalId, workspaceId);
-    return Number(res.changes);
+    const reap = (): number => {
+      const ids = (this.database.prepare('SELECT id FROM memories WHERE principal_id = ? AND workspace_id = ? AND scope = \'workspace\'')
+        .all(principalId, workspaceId) as Array<{ id: string }>).map((row) => row.id);
+      const res = this.database.prepare('DELETE FROM memories WHERE principal_id = ? AND workspace_id = ? AND scope = \'workspace\'')
+        .run(principalId, workspaceId);
+      // The knowledge copies of reaped memories are retired with them.
+      this.knowledge.retireMemoryMirrorsInTransaction(principalId, ids, Date.now());
+      this.database.prepare('DELETE FROM hook_activations WHERE principal_id = ? AND workspace_id = ?')
+        .run(principalId, workspaceId);
+      this.database.prepare('DELETE FROM repository_hook_activations WHERE principal_id = ? AND workspace_id = ?')
+        .run(principalId, workspaceId);
+      return Number(res.changes);
+    };
+    if (this.database.isTransaction) return reap();
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const reaped = reap();
+      this.database.exec('COMMIT');
+      return reaped;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   /**

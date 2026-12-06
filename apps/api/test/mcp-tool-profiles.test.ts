@@ -198,4 +198,4 @@ describe('profile selection', () => {
   });
 });
 
-const FULL_TOOLS_LIST_SHA256 = '38d1ddd984e4883b89a2d820e7da1273b0e6ec341c0a2f5bd1412b702cd2891a';
+const FULL_TOOLS_LIST_SHA256 = '3f128855fdc12fb83f8cb273a765b98f5f7e0a8cc17289df4148620760df63f7';

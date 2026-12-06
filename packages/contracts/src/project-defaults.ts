@@ -25,6 +25,8 @@ import {
 export const PROJECT_DEFAULTS_LIMITS = Object.freeze({
   knowledgeMaxBytes: { min: 512, max: 32_768, default: 8_192 },
   knowledgeItems: 20,
+  /** Repository-scoped knowledge items of the guided checkout considered after the project's own. */
+  repositoryKnowledgeItems: 10,
   suggestionTitleBytes: 120,
   suggestionContentBytes: 4_096,
   pendingSuggestionsPerProject: 50,
@@ -154,7 +156,8 @@ export const ProjectKnowledgeSuggestionListInputSchema = z.object({
 export const ProjectKnowledgeSuggestionReviewInputSchema = z.object({
   suggestionId: ProjectKnowledgeSuggestionIdSchema,
   decision: z.enum(['accept', 'dismiss']),
-  kind: z.enum(['memory', 'journal']).optional(),
+  /** Accepted suggestions are saved as `note` unless the owner picks another kind. */
+  kind: z.enum(['note', 'runbook', 'memory', 'journal']).optional(),
   title: boundedUtf8(PROJECT_DEFAULTS_LIMITS.suggestionTitleBytes).optional(),
   content: boundedUtf8(PROJECT_DEFAULTS_LIMITS.suggestionContentBytes).optional(),
   idempotencyKey: IdempotencyKeySchema.optional()

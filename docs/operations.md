@@ -635,6 +635,18 @@ which refuses while durable agents exist unless data loss is allowed; the
 older runner would treat them as coding agents. Delete `agent-sessions/` after
 such a downgrade.
 
+State schema v18 adds the `note` and `runbook` kinds, the `repository` scope
+and the link from a knowledge copy to its legacy memory note
+([knowledge kinds](mcp-api.md#knowledge-kinds-repository-scope-and-the-memories_-aliases)).
+The upgrade links the memory copies schema v10 made and moves repository ones
+out of their synthetic project; it never deletes a memory. A rollback to a v17
+runner needs `downgradeStateSchemaToV17` (also reached from
+`downgradeStateSchemaToV16`), which refuses while note, runbook or repository
+items not copied from a memory exist unless data loss is allowed. Copies of
+memories return to the synthetic project schema v10 used. After an upgrade,
+preview the memory copy on the Dashboard Knowledge page and run it until no
+batch is left, so every repository note reaches agent launches.
+
 ## MCP Events deployment verification
 
 Automated tests prove [MCP Events](mcp-api.md#mcp-events-webhook-delivery)

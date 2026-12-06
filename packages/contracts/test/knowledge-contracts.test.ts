@@ -5,7 +5,10 @@ import {
   KnowledgeGraphResultSchema,
   KnowledgeSearchResultItemSchema,
   TOOL_SCHEMA_BY_NAME,
-  MetadataRunnerRequestSchema
+  MetadataRunnerRequestSchema,
+  KnowledgeMemoryMigrationInputSchema,
+  KnowledgeMemoryMigrationResultSchema,
+  KNOWLEDGE_MEMORY_MIGRATION_LIMITS
 } from '../src/index.js';
 
 describe('Knowledge Contracts & Schemas', () => {
@@ -246,5 +249,62 @@ describe('Knowledge Contracts & Schemas', () => {
       input: { query: 'hybrid search' }
     });
     expect(searchReq.operation).toBe('knowledge_dashboard_search');
+  });
+  describe('note and runbook kinds, repository scope and the memory migration', () => {
+    const base = {
+      id: 'kn_mem1234567890', principalId: 'p_owner1', title: 'Release', content: 'Steps', contentSha256: 'a'.repeat(64),
+      generation: 1, createdAt: 1725177600000, updatedAt: 1725177600000
+    };
+
+    it('accepts note and runbook items, and repository items with a repository key', () => {
+      expect(KnowledgeItemSchema.parse({ ...base, kind: 'note', scope: 'owner' }).kind).toBe('note');
+      const runbook = KnowledgeItemSchema.parse({ ...base, kind: 'runbook', scope: 'repository', repositoryKey: 'b'.repeat(64), sourceMemoryId: 'mem_abcdefghijklmnop' });
+      expect(runbook).toMatchObject({ kind: 'runbook', scope: 'repository', repositoryKey: 'b'.repeat(64) });
+    });
+
+    it('rejects repository items without a valid key, keys on other scopes, and journal fields on notes', () => {
+      expect(KnowledgeItemSchema.safeParse({ ...base, kind: 'note', scope: 'repository' }).success).toBe(false);
+      expect(KnowledgeItemSchema.safeParse({ ...base, kind: 'note', scope: 'repository', repositoryKey: 'XYZ' }).success).toBe(false);
+      expect(KnowledgeItemSchema.safeParse({ ...base, kind: 'note', scope: 'repository', repositoryKey: 'b'.repeat(64), projectId: 'prj_1' }).success).toBe(false);
+      expect(KnowledgeItemSchema.safeParse({ ...base, kind: 'note', scope: 'owner', repositoryKey: 'b'.repeat(64) }).success).toBe(false);
+      expect(KnowledgeItemSchema.safeParse({ ...base, kind: 'runbook', scope: 'owner', journalType: 'engineering-log' }).success).toBe(false);
+      expect(KnowledgeItemSchema.safeParse({ ...base, kind: 'playbook', scope: 'owner' }).success).toBe(false);
+    });
+
+    it('lets knowledge tools select the repository scope and the new kinds', () => {
+      const workspaceId = 'ws_' + 'a'.repeat(24);
+      expect(TOOL_SCHEMA_BY_NAME.knowledge_create.safeParse({ workspaceId, kind: 'runbook', scope: 'repository', title: 'Deploy', content: 'x' }).success).toBe(true);
+      expect(TOOL_SCHEMA_BY_NAME.knowledge_search.safeParse({ workspaceId, query: 'deploy', kinds: ['memory', 'journal', 'note', 'runbook'] }).success).toBe(true);
+      expect(TOOL_SCHEMA_BY_NAME.knowledge_list.safeParse({ workspaceId, kind: 'note', scope: 'repository' }).success).toBe(true);
+    });
+
+    it('defaults the migration to a bounded preview and refuses unknown or oversized input', () => {
+      expect(KnowledgeMemoryMigrationInputSchema.parse({})).toEqual({ dryRun: true, limit: KNOWLEDGE_MEMORY_MIGRATION_LIMITS.defaultBatch });
+      expect(KnowledgeMemoryMigrationInputSchema.safeParse({ limit: KNOWLEDGE_MEMORY_MIGRATION_LIMITS.maxBatch + 1 }).success).toBe(false);
+      expect(KnowledgeMemoryMigrationInputSchema.safeParse({ cursor: 'kn_notamemoryid1' }).success).toBe(false);
+      expect(KnowledgeMemoryMigrationInputSchema.safeParse({ deleteSource: true }).success).toBe(false);
+    });
+
+    it('reports conflicts by memory id and reason only', () => {
+      const result = { dryRun: false, scanned: 1, copied: 0, updated: 0, unchanged: 0, skipped: 0, redacted: 0, pendingBefore: 1 };
+      expect(KnowledgeMemoryMigrationResultSchema.safeParse({ ...result, conflicts: [{ memoryId: 'mem_abcdefghijklmnop', scope: 'owner', reason: 'title_in_use' }] }).success).toBe(true);
+      expect(KnowledgeMemoryMigrationResultSchema.safeParse({ ...result, conflicts: [{ memoryId: 'mem_abcdefghijklmnop', scope: 'owner', reason: 'title_in_use', title: 'leak' }] }).success).toBe(false);
+    });
+
+    it('accepts the Dashboard migration operation', () => {
+      const request = MetadataRunnerRequestSchema.parse({
+        version: 2, principal: { kind: 'owner', ownerId: 'p_owner1' }, operation: 'knowledge_dashboard_migrate_memories', input: { dryRun: true }
+      });
+      expect(request.operation).toBe('knowledge_dashboard_migrate_memories');
+      // The Dashboard has no checkout to derive a repository key from, so it cannot create repository items.
+      expect(MetadataRunnerRequestSchema.safeParse({
+        version: 2, principal: { kind: 'owner', ownerId: 'p_owner1' }, operation: 'knowledge_dashboard_create',
+        input: { kind: 'runbook', scope: 'repository', title: 'Deploy', content: 'x', expectedGeneration: 0 }
+      }).success).toBe(false);
+      expect(MetadataRunnerRequestSchema.safeParse({
+        version: 2, principal: { kind: 'owner', ownerId: 'p_owner1' }, operation: 'knowledge_dashboard_create',
+        input: { kind: 'runbook', scope: 'owner', title: 'Deploy', content: 'x', expectedGeneration: 0 }
+      }).success).toBe(true);
+    });
   });
 });

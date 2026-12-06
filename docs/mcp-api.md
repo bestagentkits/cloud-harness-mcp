@@ -256,7 +256,8 @@ secret).
 An agent of a workspace opened from a Project receives, before its task and
 within the repository guidance budget, a `<project-knowledge>` block: the
 project's `knowledge_*` items (scope `project`) newest first, then the
-repository-scope `memories_*` notes of the guided checkout. The block is
+knowledge items (scope `repository`) of the guided checkout's repository. It
+reads one store, `knowledge_items`. The block is
 bounded by the project's `knowledge.maxBytes` (512 to 32768 bytes, default
 8192), truncates or skips what does not fit, passes every note through the
 workspace secret redactor before measuring it, and labels itself
@@ -266,8 +267,43 @@ permissions. Each item carries its id, kind and scope, and the
 what was sent, never the text. It is skipped when the spawn sets
 `repositoryContext: "none"` or the project turns `knowledge.inject` off.
 
-The `memories_*` and `knowledge_*` tools keep working unchanged; `memories_*`
-stays the legacy notes family, and both feed the block.
+### Knowledge kinds, repository scope and the memories_* aliases
+
+Knowledge items have four kinds: `memory` (a fact), `note` (free-form
+reference; an accepted "Save as Project Knowledge" suggestion is saved as a
+note unless the reviewer picks another kind), `runbook` (a step-by-step
+procedure) and `journal` (a dated entry). Titles stay unique per scope only for
+`memory`; notes, runbooks and journals may share a title. Scope `repository`
+belongs to one repository: `knowledge_create`, `knowledge_list` and
+`knowledge_search` derive its key from the workspace's primary checkout, or
+from `repositoryId`, as the SHA-256 of the lower-cased repository URL (the key
+repository memories already use). The URL is never stored. `knowledge_list`
+and `knowledge_search` return repository items only for the workspace's own
+repository. The Dashboard cannot create repository items, because it has no
+checkout to name.
+
+The `memories_*` tools are deprecated aliases with unchanged answers: they read
+and write the legacy memories store, return the same `mem_` records and
+errors, and keep their schemas. Each `memories_write` also copies the note into
+knowledge (kind `memory`, the same scope, id `kn_` plus the memory id's
+suffix, `sourceMemoryId` set) after removing owner and workspace secret values.
+A later write of the note replaces the copy, including an owner's edits to it.
+`memories_delete` and workspace reaping retire the copy in the same
+transaction. A copy that cannot be written (another active memory holds the
+title) leaves the alias's answer unchanged.
+
+Notes written before state schema v18 need one owner-initiated copy before
+admission sees them. Schema v18 links and rescopes the copies schema v10 made
+automatically; anything else is copied with the Dashboard Knowledge page's
+"Copy memory notes into knowledge" panel (`POST /api/v1/knowledge/memory-migration`,
+schemas `KnowledgeMemoryMigrationInputSchema` and
+`KnowledgeMemoryMigrationResultSchema` in
+[`packages/contracts/src/knowledge-schemas.ts`](../packages/contracts/src/knowledge-schemas.ts)).
+It previews by default (`dryRun: true`), works in batches of at most 500 in
+memory-id order resumed with `nextCursor`, is idempotent, never edits or deletes
+a memory, never revives a copy the owner deleted, removes secret values first,
+and reports conflicts by memory id and reason only. There is no MCP tool for it.
+
 
 ### "Save as Project Knowledge" suggestions
 
@@ -2536,7 +2572,7 @@ idempotency rules above.
   Execution runs exclusively inside the workspace's own executor container, so a hook inherits the
   workspace's `networkProfile`: `dependency-access` is the shipped default and `network-none` is the
   isolation opt-out.
-- Knowledge (Memories & Journals) is stored in principal-isolated SQLite `StateStore` (schema v10) supporting `owner`, `project`, and `workspace` scopes for memories, and chronological journals (`engineering-log`, `decision-record`, `session-reflection`). Operations (`knowledge_create`, `knowledge_read`, `knowledge_update`, `knowledge_delete`, `knowledge_list`, `knowledge_search`, `knowledge_link`, `knowledge_unlink`, `knowledge_graph`) provide CAS concurrency (`expectedGeneration`), RRF hybrid search (FTS5 + vector similarity), and bidirectional graph relations with wikilink extraction.
+- Knowledge (memories, notes, runbooks and journals) is stored in principal-isolated SQLite `StateStore` (schema v18) supporting `owner`, `project`, `workspace` and `repository` scopes, and chronological journals (`engineering-log`, `decision-record`, `session-reflection`). Operations (`knowledge_create`, `knowledge_read`, `knowledge_update`, `knowledge_delete`, `knowledge_list`, `knowledge_search`, `knowledge_link`, `knowledge_unlink`, `knowledge_graph`) provide CAS concurrency (`expectedGeneration`), RRF hybrid search (FTS5 + vector similarity), and bidirectional graph relations with wikilink extraction.
 - Named deployments come from the repository's `.cloud-harness/deployments.json` and execute inside the
   existing executor; they do not receive deployment secrets or host credentials from the harness.
 - Treat all repository-derived instruction, skill, hook, and memory text as untrusted data.

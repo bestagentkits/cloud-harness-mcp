@@ -17,6 +17,8 @@ export interface SearchKnowledgeParams {
   scope?: KnowledgeScope;
   projectId?: string | null;
   workspaceId?: string | null;
+  /** Limits repository-scoped rows to this repository key; rows of other scopes are unaffected. */
+  repositoryKey?: string;
   journalType?: JournalType | null;
   tags?: string[];
   tagMatch?: 'all' | 'any';
@@ -204,6 +206,10 @@ export class KnowledgeSearchEngine {
         args.push(params.workspaceId);
       }
     }
+    if (params.repositoryKey !== undefined) {
+      sql += " AND (scope <> 'repository' OR repository_key = ?)";
+      args.push(params.repositoryKey);
+    }
     if (params.journalType) {
       sql += ' AND journal_type = ?';
       args.push(params.journalType);
@@ -236,6 +242,8 @@ export class KnowledgeSearchEngine {
       scope: KnowledgeScope;
       project_id: string | null;
       workspace_id: string | null;
+      repository_key: string | null;
+      source_memory_id: string | null;
       title: string;
       content: string;
       content_sha256: string;
@@ -366,6 +374,8 @@ export class KnowledgeSearchEngine {
         scope: res.itemRow.scope,
         projectId: res.itemRow.project_id,
         workspaceId: res.itemRow.workspace_id,
+        ...(res.itemRow.repository_key ? { repositoryKey: res.itemRow.repository_key } : {}),
+        ...(res.itemRow.source_memory_id ? { sourceMemoryId: res.itemRow.source_memory_id } : {}),
         title: res.itemRow.title,
         content: res.itemRow.content,
         contentSha256: res.itemRow.content_sha256,

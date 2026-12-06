@@ -202,6 +202,51 @@ describe('Project knowledge injection and suggestions', () => {
     expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 100 })).toBeUndefined();
   });
 
+  it('keeps memories_* answers unchanged while mirroring them into repository knowledge that admission reads', async () => {
+    const { service, store, ownerId, workspaceId } = await boundWorkspace();
+    mkdirSync(join(store.byId(workspaceId)!.workspacePath, 'repo', 'repos', 'api'), { recursive: true });
+    const written = await service.execute(owner, 'memories_write', { workspaceId, scope: 'repository', name: 'release', content: 'Tag from dev. Token tok_live_project_secret_42.' });
+    expect(written.ok).toBe(true);
+    const memory = written.data as { id: string; name: string; scope: string; generation: number };
+    expect(memory.id).toMatch(/^mem_/);
+    const read = await service.execute(owner, 'memories_read', { workspaceId, scope: 'repository', memoryId: memory.id });
+    expect(read.data).toMatchObject({ id: memory.id, name: 'release', scope: 'repository', content: 'Tag from dev. Token tok_live_project_secret_42.' });
+
+    const copy = store.knowledge.listItems({ principalId: ownerId, scope: 'repository', limit: 10 }).items.find((entry) => entry.sourceMemoryId === memory.id)!;
+    expect(copy).toMatchObject({ id: `kn_${memory.id.slice(4)}`, kind: 'memory', scope: 'repository', repositoryKey: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(copy.content).not.toContain('tok_live_project_secret_42');
+
+    const created = await service.execute(owner, 'knowledge_create', { workspaceId, kind: 'runbook', scope: 'repository', title: 'Deploy', content: 'Run the deploy workflow.' });
+    const runbook = created.data as { id: string; kind: string; repositoryKey?: string };
+    expect(runbook).toMatchObject({ kind: 'runbook', repositoryKey: copy.repositoryKey });
+    const listed = await service.execute(owner, 'knowledge_list', { workspaceId, scope: 'repository', kind: 'runbook' });
+    expect((listed.data as { items: Array<{ id: string }> }).items.map((entry) => entry.id)).toEqual([runbook.id]);
+    const block = service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!;
+    expect(block.text).toContain('trust="untrusted-context"');
+    expect(block.text).toContain(`<item id="${runbook.id}" kind="runbook" scope="repository">`);
+    expect(block.text).toContain(`<item id="${copy.id}" kind="memory" scope="repository">`);
+    expect(block.text).not.toContain('tok_live_project_secret_42');
+    expect(block.text).not.toContain(memory.id);
+
+    const deleted = await service.execute(owner, 'memories_delete', { workspaceId, scope: 'repository', memoryId: memory.id, expectedGeneration: memory.generation });
+    expect(deleted.ok).toBe(true);
+    expect(store.knowledge.readItem({ principalId: ownerId, id: copy.id })).toBeNull();
+    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).not.toContain(copy.id);
+  });
+
+  it('previews the owner-initiated memory migration by default and copies only the caller\'s memories', async () => {
+    const { service, call, store, ownerId, workspaceId } = await boundWorkspace();
+    await service.execute(owner, 'memories_write', { workspaceId, scope: 'owner', name: 'pre-existing', content: 'kept' });
+    store.database.prepare('DELETE FROM knowledge_items WHERE source_memory_id IS NOT NULL').run();
+    const preview = await call('knowledge_dashboard_migrate_memories', {});
+    expect(preview.data).toMatchObject({ dryRun: true, scanned: 1, copied: 1, pendingBefore: 1 });
+    expect(store.knowledge.listItems({ principalId: ownerId, limit: 10 }).items.filter((entry) => entry.sourceMemoryId)).toEqual([]);
+    const run = await call('knowledge_dashboard_migrate_memories', { dryRun: false });
+    expect(run.data).toMatchObject({ dryRun: false, copied: 1 });
+    const foreign = await call('knowledge_dashboard_migrate_memories', { dryRun: false }, intruder);
+    expect(foreign.data).toMatchObject({ scanned: 0, copied: 0 });
+  });
+
   it('skips workspaces not opened from a project and projects that turned injection off', async () => {
     const { service, call, ownerId, project, workspaceId, store } = await boundWorkspace();
     store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title: 'Note', content: 'Some note.' });
@@ -233,7 +278,7 @@ describe('Project knowledge injection and suggestions', () => {
     expect(accepted.data).toMatchObject({ status: 'accepted', knowledgeItemId: expect.stringMatching(/^kn_/) });
     const itemId = (accepted.data as ProjectKnowledgeSuggestion).knowledgeItemId!;
     expect(store.knowledge.listItems({ principalId: ownerId, scope: 'project', projectId: project.id, limit: 10 }).items)
-      .toEqual([expect.objectContaining({ id: itemId, title: 'Runbook: flaky tests', content: 'Re-run with --runInBand.', tags: expect.arrayContaining(['runbook']) })]);
+      .toEqual([expect.objectContaining({ id: itemId, kind: 'note', title: 'Runbook: flaky tests', content: 'Re-run with --runInBand.', tags: expect.arrayContaining(['runbook']) })]);
     expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).toContain('Re-run with --runInBand.');
 
     await expect(call('project_knowledge_suggestion_review', { suggestionId: failed.suggestionId, decision: 'dismiss' })).rejects.toMatchObject({ code: 'CONFLICT' });
