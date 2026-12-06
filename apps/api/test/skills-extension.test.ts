@@ -193,16 +193,16 @@ describe('Skills over MCP extension', () => {
     }
   });
 
-  it('lists only the MCP App views in resources/list and answers resources/templates/list empty without calling the runner', async () => {
+  it('lists only the MCP App views in resources/list and lists only the workspace context templates in resources/templates/list, without calling the runner', async () => {
     const { client: runner, internalCalls, toolCalls } = fakeRunner();
     const client = await connect(runner);
     const resources = await client.request({ method: 'resources/list', params: {} }, z.looseObject({ resources: z.array(z.looseObject({ uri: z.string(), mimeType: z.string() })), ttlMs: z.number(), cacheScope: z.string() }));
     expect(resources).toMatchObject({ resources: [{ uri: WORKSPACE_EXPLORER_RESOURCE_URI, mimeType: MCP_APP_MIME_TYPE }], ttlMs: 30_000, cacheScope: 'private' });
     expect(resources.nextCursor).toBeUndefined();
     const templates = await client.request({ method: 'resources/templates/list', params: {} }, z.looseObject({ resourceTemplates: z.array(z.unknown()), ttlMs: z.number(), cacheScope: z.string() }));
-    expect(templates).toMatchObject({ resourceTemplates: [], ttlMs: 30_000, cacheScope: 'private' });
+    expect(templates).toMatchObject({ ttlMs: 30_000, cacheScope: 'private' });
     expect((await client.listResources()).resources.map((resource) => resource.uri)).toEqual([WORKSPACE_EXPLORER_RESOURCE_URI]);
-    expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
+    expect((await client.listResourceTemplates()).resourceTemplates.map((template) => template.uriTemplate)).toEqual(['cloudharness://workspaces/{workspaceId}/summary', 'cloudharness://workspaces/{workspaceId}/git-status', 'cloudharness://workspaces/{workspaceId}/agents']);
     const view = await client.readResource({ uri: WORKSPACE_EXPLORER_RESOURCE_URI });
     expect(view.contents).toEqual([expect.objectContaining({ uri: WORKSPACE_EXPLORER_RESOURCE_URI, mimeType: MCP_APP_MIME_TYPE })]);
     expect(internalCalls).toEqual([]);

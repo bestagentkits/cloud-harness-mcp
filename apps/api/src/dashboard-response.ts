@@ -320,7 +320,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'package_overview', 'package_plan_list', 'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',
   'model_credential_list', 'model_credential_create', 'model_credential_rotate', 'model_credential_delete',
   'model_profile_list', 'model_profile_create', 'model_profile_update', 'model_profile_activate', 'model_profile_disable', 'model_profile_delete',
-  'model_profile_validate',
+  'model_profile_validate', 'model_default_profile_get', 'model_default_profile_set',
   'model_config_status', 'model_provider_list',
   'model_catalog_search', 'model_catalog_refresh',
   'model_connection_verify',
@@ -827,6 +827,8 @@ const descriptiveOperations = new Set<string>([
   // Spend policy refusals say whether the profile or the policy is missing, or that the policy changed
   // or was replaced; they carry no credential.
   'model_spend_policy_set', 'model_spend_policy_delete',
+  // Default profile refusals say the default moved, or the named profile is missing or not active.
+  'model_default_profile_set',
   // Package decisions answer with the store's plain refusal (digest mismatch, expired, rollback target gone,
   // stale generation, apply in flight).
   'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',

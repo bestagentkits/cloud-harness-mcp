@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { generateIdempotencyKey, withGeneratedIdempotencyKey } from './generated-idempotency-key.js';
 import {
   assertRepositoryWritable,
   checkoutContainerPath,
@@ -1869,7 +1870,8 @@ export class WorkspaceService {
   }
 
   async open(ownerId: string, input: Record<string, unknown>): Promise<RunnerResponse> {
-    const request = TOOL_SCHEMA_BY_NAME.workspace_open.parse(input);
+    const validatedRequest = TOOL_SCHEMA_BY_NAME.workspace_open.parse(input);
+    const request = { ...validatedRequest, idempotencyKey: validatedRequest.idempotencyKey ?? generateIdempotencyKey() };
     // Lock-derived kits join the explicit toolkits before fingerprinting, so a replay with a different
     // lock is a different request and every later step sees one toolkit list.
     const kitLockPlan = planKitLockToolkits(request.kitLocks, {
@@ -4827,7 +4829,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
   ): Promise<RunnerResponse> {
     const ownerId = this.store.resolvePrincipal(typeof principal === 'string' ? { kind: 'owner', ownerId: principal } : principal);
     RunnerOperationSchema.parse(operation);
-    const validated = TOOL_SCHEMA_BY_NAME[operation].parse(input) as Record<string, unknown>;
+    const validated = withGeneratedIdempotencyKey(operation, TOOL_SCHEMA_BY_NAME[operation].parse(input) as Record<string, unknown>);
     if (operation === 'workspace_open') return await this.open(ownerId, validated);
     if (operation === 'workspace_list') return this.list(ownerId, validated);
     // Repository creation is not bound to a workspace: the repository does not exist yet.

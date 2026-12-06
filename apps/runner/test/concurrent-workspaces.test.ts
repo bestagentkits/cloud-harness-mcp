@@ -447,3 +447,20 @@ describe('Concurrent workspaces per owner (Issue #216)', () => {
     expect(store.list(ownerId).filter((entry) => ['ACTIVE', 'CREATING', 'REAPING', 'NETWORK_QUARANTINED'].includes(entry.status))).toHaveLength(2);
   });
 });
+
+describe('workspace_open without an idempotency key', () => {
+  it('records a server-generated key, so a retry without a key is a new workspace and a keyed retry replays', async () => {
+    const { service, store, ownerId } = createService(4);
+    const repositoryUrl = 'https://github.com/example/repo.git';
+    const first = (await service.execute(ownerId, 'workspace_open', { repositoryUrl })).data as { workspaceId: string };
+    const second = (await service.execute(ownerId, 'workspace_open', { repositoryUrl })).data as { workspaceId: string };
+    expect(second.workspaceId).not.toBe(first.workspaceId);
+    for (const id of [first.workspaceId, second.workspaceId]) {
+      expect(store.byId(id)?.idempotencyKey).toMatch(/^gen\.[0-9a-f-]{36}$/u);
+    }
+    expect(store.byId(first.workspaceId)?.idempotencyKey).not.toBe(store.byId(second.workspaceId)?.idempotencyKey);
+
+    const keyed = await openWorkspace(service, ownerId, 'caller-key-1');
+    expect(await openWorkspace(service, ownerId, 'caller-key-1')).toBe(keyed);
+  });
+});

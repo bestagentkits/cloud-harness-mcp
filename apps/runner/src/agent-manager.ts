@@ -550,9 +550,10 @@ export class AgentManager {
     if (continueFrom !== undefined && runtime === 'pi-coding' && !this.config.sessionPersistenceEnabled) {
       throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
-    const profile = continueFrom === undefined
-      ? this.profile(input.profileId as string, ownerId)
-      : this.continuationProfile(ownerId, workspace.id, continueFrom, input.profileId as string | undefined);
+    const requestedProfileId = input.profileId as string | undefined;
+    const profile = continueFrom !== undefined
+      ? this.continuationProfile(ownerId, workspace.id, continueFrom, requestedProfileId)
+      : requestedProfileId !== undefined ? this.profile(requestedProfileId, ownerId) : this.defaultProfile(ownerId);
     const dashboardManaged = this.modelProfiles !== undefined
       && (profile.id.startsWith('rev_') || this.config.profiles.every((p) => p.id !== profile.id));
     if (dashboardManaged) await this.ensureGatewaySynced();
@@ -2008,6 +2009,25 @@ export class AgentManager {
       throw new HarnessError('INVALID_INPUT', 'a continuation runs on the model profile of the agent it continues; omit profileId or pass that profile');
     }
     return inherited;
+  }
+
+  /**
+   * The owner's default profile for a spawn that names none. Without a usable default the spawn fails
+   * closed and points the caller at the Dashboard Models page; it never falls back to another profile.
+   */
+  private defaultProfile(ownerId: string): PricedAgentModelProfile {
+    const configure = (reason: string) => new HarnessError(
+      'INVALID_INPUT',
+      `profileId was omitted and ${reason}; pass profileId, or ask the owner to set an active default model profile on the Dashboard Models page`,
+      400,
+      false,
+      { resumeAction: 'dashboard:models' }
+    );
+    const defaultProfileId = this.modelProfiles?.getDefaultProfile(ownerId).profileId ?? null;
+    if (defaultProfileId === null) throw configure('no default model profile is set');
+    const saved = this.modelProfiles?.listProfiles(ownerId).find((candidate) => candidate.id === defaultProfileId);
+    if (!saved || saved.status !== 'ACTIVE' || !saved.activeRevision) throw configure('the default model profile is not active');
+    return this.profile(defaultProfileId, ownerId);
   }
 
   private profile(id: string, ownerId?: string): PricedAgentModelProfile {

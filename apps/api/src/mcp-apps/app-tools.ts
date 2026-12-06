@@ -8,6 +8,7 @@ import {
 } from '@modelcontextprotocol/server';
 import { WORKSPACE_EXPLORER_LIMITS, WorkspaceShowUiInputSchema, type AppToolSpec, type ToolResult, type WorkspaceId } from '@cloud-harness/contracts';
 import type { OperationBackend } from '../operation-backend.js';
+import type { ContextResourceProvider } from '../mcp-context-resources.js';
 import { appResources } from './workspace-explorer-resource.js';
 
 /** Workspace record fields the render tool passes to the view; everything else stays out. */
@@ -79,17 +80,18 @@ export async function callAppTool(backend: OperationBackend, spec: AppToolSpec, 
 }
 
 /**
- * Resource handlers for a server that serves MCP App resources and nothing else. A server with the
- * Skills extension serves them through that extension's resource handlers instead, because the SDK
- * allows one handler per method.
+ * Resource handlers for a server that serves MCP App resources without the Skills extension, plus its
+ * `cloudharness://` context resources when given. A server with the Skills extension serves both
+ * through that extension's resource handlers instead, because the SDK allows one handler per method.
  */
-export function registerAppResources(server: McpServer): void {
+export function registerAppResources(server: McpServer, contextResources?: ContextResourceProvider): void {
   server.server.registerCapabilities({ resources: {} });
   server.server.setRequestHandler('resources/list', (): ListResourcesResult => ({ resources: appResources.list() }));
-  server.server.setRequestHandler('resources/templates/list', (): ListResourceTemplatesResult => ({ resourceTemplates: [] }));
-  server.server.setRequestHandler('resources/read', (request): ReadResourceResult => {
+  server.server.setRequestHandler('resources/templates/list', (): ListResourceTemplatesResult => ({ resourceTemplates: contextResources?.templates() ?? [] }));
+  server.server.setRequestHandler('resources/read', async (request, ctx): Promise<ReadResourceResult> => {
     const result = appResources.read(request.params.uri);
-    if (!result) throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Unknown resource URI');
-    return result;
+    if (result) return result;
+    if (contextResources?.handles(request.params.uri)) return await contextResources.read(request.params.uri, ctx.mcpReq.signal);
+    throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Unknown resource URI');
   });
 }

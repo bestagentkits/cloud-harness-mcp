@@ -558,9 +558,28 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 3. `RAISE_BUDGET` appears only when the agent's own budget ended the run; for provider throttling or a per-request bound the next action is `INSPECT_LOGS`.
 4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 39.
 
----
+### 44. `agent_spawn` fails with `INVALID_INPUT: profileId was omitted and no default model profile is set` (or `the default model profile is not active`)
+**Cause:** The call omitted `profileId`, and the owner has no usable default model profile: none is set, or the saved default was disabled. The spawn is refused rather than sent to another profile. The error's next step (`configure`) points to `/dashboard/models` and suggests `model_profile_list`.
 
-### 44. An agent ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` or `PROVIDER_TRANSIENT`
+**Fix:**
+1. Pass `profileId` explicitly; `model_profile_list` lists your profiles and shows `defaultProfileId`.
+2. Or, as the owner, pick an active profile under **Default for subagent spawns** on the Dashboard [Models page](/dashboard/models#default-for-subagent-spawns).
+
+### 45. Connecting with `?profile=` returns HTTP `400` `invalid_profile`, or a tool seems missing
+**Cause:** Only `profile=core` and `profile=full` are accepted, once and in lower case; anything else, such as `?profile=CORE`, `?profile=`, or the parameter twice, is refused before any MCP traffic. Under `profile=core` the client lists only the core tools, so a tool such as `git_status` does not appear in its list.
+
+**Fix:**
+1. Use exactly `?profile=core` or `?profile=full`, or drop the parameter for the full list.
+2. Under `core`, ask the model to call `tools_discover` (for example with `domain: "git"`), then call the tool by name; it works with the same permissions as under `full`. See [Tool profiles](/ai-tools/overview#tool-profiles).
+
+### 46. A retried `workspace_open` (or `shell_open`, `sessions_open`, `tasks_run`) created a second one
+**Cause:** On these four creates the `idempotencyKey` is optional, and when it is omitted the server generates a fresh one, so a retry without a key is a new operation. `agent_spawn` and `agent_message` always require a key, because they spend model budget.
+
+**Fix:**
+1. Close the duplicate (`workspace_close`, `shell_close`, `sessions_close`, `tasks_cancel`).
+2. When a lost response may be retried, pass your own `idempotencyKey` and reuse it on the retry; the same key and input return the original result.
+
+### 47. An agent ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` or `PROVIDER_TRANSIENT`
 **Cause:** The model provider kept throttling the agent (`PROVIDER_RATE_LIMITED`, reason `model provider rate limited: ...`) or kept failing before it answered (`PROVIDER_TRANSIENT`, reason `model provider unavailable: ...`: a 502 or 503, a dropped connection or a request timeout). The agent already retried each request a few times with backoff, honouring the provider's `Retry-After`; the waits for one request stay within half of the agent's deadline, a bound per request rather than for the whole run. A `Retry-After` longer than the retry limit fails the request at once rather than waiting out the deadline. Every attempt was charged to the agent's lease like any other request, and a failed attempt keeps its whole reservation, so retries use up budget even though they never pass the hard limit. This is not an exhausted budget: a lease refusal ends the run `LIMIT_EXCEEDED` with `GATEWAY_BUDGET_REFUSED` and is never retried.
 
 **Fix:**

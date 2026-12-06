@@ -20,6 +20,7 @@ import {
 import { z } from 'zod';
 import type { OperationBackend, SkillsExtensionOperation } from './operation-backend.js';
 import type { AppResourceProvider } from './mcp-apps/workspace-explorer-resource.js';
+import type { ContextResourceProvider } from './mcp-context-resources.js';
 
 /**
  * Skills over MCP extension adapter. The runner owns skill resolution,
@@ -117,9 +118,12 @@ async function invoke<T>(
  * answer empty so the advertised capability is complete;
  * `resources/directory/read` stays unimplemented. `appResources`, when given, are the server's MCP
  * App views: the SDK allows one handler per method, so they are listed and read here, ahead of
- * skill URIs, without reaching the runner.
+ * skill URIs, without reaching the runner. `contextResources`, when given, answer their own
+ * `cloudharness://` URIs and list their templates here for the same reason.
  */
-export function registerSkillsExtension(server: McpServer, backend: SkillsBackend, appResources?: AppResourceProvider): void {
+export function registerSkillsExtension(
+  server: McpServer, backend: SkillsBackend, appResources?: AppResourceProvider, contextResources?: ContextResourceProvider
+): void {
   server.server.registerCapabilities({ resources: {}, extensions: { [SKILLS_EXTENSION_ID]: {} } });
 
   server.server.setRequestHandler('skills/list', { params: ListParamsSchema, result: ListResultSchema }, async (params, ctx) => {
@@ -137,6 +141,7 @@ export function registerSkillsExtension(server: McpServer, backend: SkillsBacken
   server.server.setRequestHandler('resources/read', async (request, ctx): Promise<ReadResourceResult> => {
     const app = appResources?.read(request.params.uri);
     if (app) return app;
+    if (contextResources?.handles(request.params.uri)) return await contextResources.read(request.params.uri, ctx.mcpReq.signal);
     const uri = SkillUriSchema.safeParse(request.params.uri);
     if (!uri.success) throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Invalid resource URI');
     const { data } = await invoke(backend, 'skills_ext_read', { uri: uri.data }, SkillsExtReadDataSchema, readWithinFileLimit, ctx.mcpReq.signal);
@@ -147,5 +152,5 @@ export function registerSkillsExtension(server: McpServer, backend: SkillsBacken
 
   // Skills are discovered through skills/list, not resources/list; these answer generic resource clients.
   server.server.setRequestHandler('resources/list', (): ListResourcesResult => ({ resources: appResources?.list() ?? [], ...CACHE_HINT }));
-  server.server.setRequestHandler('resources/templates/list', (): ListResourceTemplatesResult => ({ resourceTemplates: [], ...CACHE_HINT }));
+  server.server.setRequestHandler('resources/templates/list', (): ListResourceTemplatesResult => ({ resourceTemplates: contextResources?.templates() ?? [], ...CACHE_HINT }));
 }
