@@ -1,3 +1,10 @@
+# [2.7.0-beta.27](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.26...v2.7.0-beta.27) (2026-12-06)
+
+
+### Features
+
+* **approvals:** defer held agent edits to one review bundle at finalize ([#807](https://github.com/bestagentkits/cloud-harness-mcp/issues/807)) ([b1001ca](https://github.com/bestagentkits/cloud-harness-mcp/commit/b1001caaabf9f2f09484bdee0ef770012c98508b)), closes [#788](https://github.com/bestagentkits/cloud-harness-mcp/issues/788)
+
 # [2.7.0-beta.26](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.25...v2.7.0-beta.26) (2026-12-06)
 
 
