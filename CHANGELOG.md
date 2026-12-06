@@ -1,3 +1,10 @@
+# [2.7.0-beta.23](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.22...v2.7.0-beta.23) (2026-12-06)
+
+
+### Features
+
+* **agents:** worktree-backed mission fan-out with a runner-side verifier ([#799](https://github.com/bestagentkits/cloud-harness-mcp/issues/799)) ([49d6879](https://github.com/bestagentkits/cloud-harness-mcp/commit/49d6879578c6c3fbdbd7d8a8ce421f1d2b65afe3))
+
 # [2.7.0-beta.22](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0-beta.21...v2.7.0-beta.22) (2026-12-06)
 
 

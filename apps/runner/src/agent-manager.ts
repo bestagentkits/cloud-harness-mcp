@@ -34,6 +34,7 @@ import {
   type CapabilityPreset,
   type CodingRemediateAction,
   type CodingShipAction,
+  type ProjectRecipe,
   type AgentGovernedRun,
   type GuidanceProfile,
   type ModelProviderKind,
@@ -317,6 +318,8 @@ export type AgentManagerDependencies = {
     ownerId: string; workspaceId: string; workspaceGeneration: number; agentId: string; agentGeneration: number; preset: CapabilityPreset;
     /** The runner-owned publish steps to run once the agent finishes; only with a preset that ships. */
     ship?: CodingShipAction;
+    /** The digest-pinned project recipes a project launch admits; absent when no project recipe applies. */
+    recipes?: ProjectRecipe[];
     /** The ship run whose pull request this run updates; only with a preset that ships, never with `ship`. */
     remediate?: CodingRemediateAction;
   }) => void) | undefined;
@@ -608,7 +611,9 @@ export class AgentManager {
     ownerId: string,
     workspace: WorkspaceRecord,
     operation: RunnerOperation,
-    input: Record<string, unknown>
+    input: Record<string, unknown>,
+    /** Runner-resolved launch facts that never come from the caller input: a project launch's recipes. */
+    launch: { projectRecipes?: ProjectRecipe[] } = {}
   ): Promise<RunnerResponse> {
     if (!AgentManager.isPublicOperation(operation)) {
       throw new HarnessError('INVALID_INPUT', 'operation is not an agent operation');
@@ -621,7 +626,7 @@ export class AgentManager {
       throw new HarnessError('NOT_FOUND', 'workspace was not found', 404, false);
     }
     switch (operation) {
-      case 'agent_spawn': return await this.spawn(ownerId, workspace, validated);
+      case 'agent_spawn': return await this.spawn(ownerId, workspace, validated, launch.projectRecipes ? { projectRecipes: launch.projectRecipes } : {});
       case 'agent_status': return this.status(ownerId, workspace.id, validated);
       case 'agent_result': return this.result(ownerId, workspace.id, validated);
       case 'agent_logs': return this.logs(ownerId, workspace.id, validated);
@@ -679,7 +684,7 @@ export class AgentManager {
     ownerId: string,
     workspace: WorkspaceRecord,
     input: Record<string, unknown>,
-    options: { remediationOf?: string; worktreeBase?: string } = {}
+    options: { remediationOf?: string; worktreeBase?: string; projectRecipes?: ProjectRecipe[] } = {}
   ): Promise<RunnerResponse> {
     if (!this.accepting || this.epoch !== this.repository.currentEpoch(this.store.instanceId())) {
       throw new HarnessError('UNAVAILABLE', 'agent mutation admission is closed', 503, true);
@@ -752,6 +757,10 @@ export class AgentManager {
     const preset = missionPlan?.kind === 'member' ? missionPlan.preset : requestedPreset;
     if (preset !== undefined && !admitPreset) {
       throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
+    }
+    const projectRecipes = options.projectRecipes;
+    if (projectRecipes !== undefined && preset === undefined) {
+      throw new HarnessError('INVALID_INPUT', 'project recipes apply to a preset agent', 400, false);
     }
     if (preset === undefined && tools.some((operation) => BROKERED_ONLY.has(operation)) && this.dependencies.permitsBrokeredOperations?.(ownerId, workspace.id) !== true) {
       throw new HarnessError('FORBIDDEN', `${BROKERED_ONLY_PROXY_OPERATIONS.join(', ')} are available only to a coding workflow agent`, 403, false);
@@ -832,7 +841,10 @@ export class AgentManager {
           if (options.remediationOf !== undefined) this.missions.recordRemediation(options.remediationOf, missionPlan.rootAgentId, agentId);
         }
         if (preset !== undefined && admitPreset) {
-          admitPreset({ ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset, ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}) });
+          admitPreset({
+            ownerId, workspaceId: workspace.id, workspaceGeneration: workspace.generation, agentId, agentGeneration: 1, preset,
+            ...(ship ? { ship } : {}), ...(remediate ? { remediate } : {}), ...(projectRecipes ? { recipes: projectRecipes } : {})
+          });
         }
         crossings = this.spendLedger.admit({
           leaseId: gatewayLeaseId,
