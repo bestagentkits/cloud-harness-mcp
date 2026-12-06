@@ -18,7 +18,7 @@ const MAX_BASE_ATTEMPTS = 6;
 const MAX_BUNDLE_ATTEMPTS = 6;
 /** The run code each terminal bundle request outcome ends the run with. */
 const BUNDLE_REQUEST_CODES: Partial<Record<BundleRequestOutcome, string>> = {
-  disabled: 'APPROVALS_DISABLED', stale: 'APPROVAL_STALE', oversized: 'BUNDLE_APPLY_FAILED'
+  disabled: 'APPROVALS_DISABLED', stale: 'APPROVAL_STALE', oversized: 'BUNDLE_REQUEST_FAILED'
 };
 /** Due runs one pass looks at. */
 const BATCH = 20;
@@ -216,8 +216,9 @@ export class InteractiveCodingDriver {
    * The review bundle of a run whose agent succeeded. True when the bundle decided the run's next state
    * (it now waits, retries, or failed); false when there is nothing staged, or the approved bundle was
    * applied and the run goes on as if the agent had written the files itself. A request or apply that
-   * throws is tried again a bounded number of times, like the other steps; the run then stops as
-   * EFFECT_UNKNOWN when the last write's outcome is unknown, otherwise as BUNDLE_APPLY_FAILED.
+   * throws is tried again a bounded number of times, like the other steps. The run then stops as
+   * BUNDLE_REQUEST_FAILED when the owner was never asked, as EFFECT_UNKNOWN when the last write's outcome
+   * is unknown, and as BUNDLE_APPLY_FAILED otherwise; an approval not yet spent is revoked as stale.
    */
   private async finalizeBundle(row: RunRow): Promise<boolean> {
     const bundles = this.bundles;
@@ -243,8 +244,9 @@ export class InteractiveCodingDriver {
         this.update(row.id, { step_failures: attempts, next_attempt_at: this.now() + BASE_RETRY_MS });
         return true;
       }
-      bundles.discard(row.id);
-      this.finish(row.id, 'FAILED', error instanceof BundleWriteUnknownError ? 'EFFECT_UNKNOWN' : 'BUNDLE_APPLY_FAILED', {});
+      bundles.abandon(row);
+      const code = !approval ? 'BUNDLE_REQUEST_FAILED' : error instanceof BundleWriteUnknownError ? 'EFFECT_UNKNOWN' : 'BUNDLE_APPLY_FAILED';
+      this.finish(row.id, 'FAILED', code, {});
       return true;
     }
     bundles.discard(row.id);

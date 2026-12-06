@@ -815,10 +815,12 @@ runner publishes":
   staged, and a ship or remediation run never stages. When the agent
   succeeds, the run waits on one bundle approval whose digest binds every
   entry's path, base hash, content hash, and the gate's input fingerprint and
-  reason code for that entry. Only the Dashboard decides it, and no agent call
+  reason code for that entry. The fingerprint covers the entry's descriptor
+  (action class, repository, path), not the policy revision. Only the Dashboard decides it, and no agent call
   can lift it. Approve checks that approvals are on and the workspace
   generation is unchanged, re-checks the digest, re-runs the live gate per
-  entry (lifting only the bound fingerprint and reason code) and checks each
+  entry (an `ALLOW` permits it; a hold is lifted only for the bound
+  fingerprint and reason code) and checks each
   file is still at its base, then spends the approval once and writes exactly
   those bytes in one atomic batch; any drift writes nothing
   (`APPROVAL_STALE`). Deny discards the entries. The owner sees paths and line

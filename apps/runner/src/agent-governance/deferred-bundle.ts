@@ -532,7 +532,7 @@ export class DeferredBundleService {
    * live gate is run on each entry's own descriptor first; its fingerprint and reason code are stored with
    * the entry and bound into the digest, and the strictest decision is the approval's gate.
    * `disabled`: approvals are off. `stale`: an entry is now denied, or the run lost its binding.
-   * `oversized`: the stored entries broke the bundle bounds. Each of those discards the entries.
+   * `oversized`: the stored entries broke the bundle bounds (the run fails as BUNDLE_REQUEST_FAILED). Each of those discards the entries.
    */
   async request(run: BundleRun, signal?: AbortSignal): Promise<BundleRequestOutcome> {
     const entries = this.store.list(run.id);
@@ -587,8 +587,11 @@ export class DeferredBundleService {
   /**
    * Applies an approved bundle: exactly the approved bytes, once. Approvals must still be on, the workspace
    * must be the generation the bundle was staged in, and the stored entries must still hash to the approved
-   * digest. The live gate is re-run for every entry, and the approval lifts an entry only when the gate's
-   * fingerprint and reason code are the ones bound into that digest; a DENY, or any other decision, is drift.
+   * digest. The live gate is re-run for every entry: an ALLOW permits it, and the approval lifts a hold only
+   * when the gate's fingerprint and reason code are the ones bound into that digest; a DENY, or a hold for
+   * another reason, is drift. The gate is decided again here rather than reusing the request-time decision
+   * (or its advisor answer): every brokered step is admitted on a live decision, so a revocation or a policy
+   * change since the owner was asked still wins.
    * Every file must still be the base it was staged on (or already hold the staged bytes, after a restart).
    * Only then is the approval spent and the entries written in one atomic batch fenced by each base hash.
    * Any drift spends nothing more, writes nothing and ends as APPROVAL_STALE. A write that throws has an
@@ -619,10 +622,9 @@ export class DeferredBundleService {
         approvedFor: (fingerprint) => (fingerprint === entry.gateFingerprint ? record.approvalId : null), signal
       });
       const decision = admission.decision;
-      if (admission.refusal !== null || !admission.allowed || decision === null
-        || decision.inputFingerprint !== entry.gateFingerprint || decision.reasonCode !== entry.gateReason) {
-        return this.stale(run, record, 'GATE_CHANGED');
-      }
+      const permitted = decision?.decision === 'ALLOW'
+        || (decision?.decision === 'REQUIRE_APPROVAL' && decision.inputFingerprint === entry.gateFingerprint && decision.reasonCode === entry.gateReason);
+      if (admission.refusal !== null || !admission.allowed || !permitted) return this.stale(run, record, 'GATE_CHANGED');
       admissions.push(admission);
     }
     const pending: DeferredEntry[] = [];
@@ -662,6 +664,16 @@ export class DeferredBundleService {
     for (const admission of admissions) this.options.broker.settle(binding, admission.record, 'APPLIED', {}, startedAt);
     this.store.discard(run.id);
     return { ok: true };
+  }
+
+  /**
+   * Ends a bundle the driver gave up on after repeated failures: an approval not yet spent is revoked as
+   * stale at once rather than left APPROVED until its deadline, and the staged entries are dropped.
+   */
+  abandon(run: Pick<BundleRun, 'id' | 'approval_id'>): void {
+    const record = this.approvalOf(run);
+    if (record && (record.state === 'APPROVED' || record.state === 'CONSUMED')) this.options.approvals.stale(record.approvalId, 'RETRIES_EXHAUSTED');
+    this.store.discard(run.id);
   }
 
   private async read(run: BundleRun, input: Record<string, unknown>): Promise<RunnerResponse> {

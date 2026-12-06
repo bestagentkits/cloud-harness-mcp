@@ -1710,6 +1710,7 @@ and states are owned by
   Dashboard. Approve applies the staged bytes once; deny, expiry or drift fail
   the run with `APPROVAL_DENIED`, `APPROVAL_EXPIRED` or `APPROVAL_STALE`, and
   approvals turned off before the apply with `APPROVALS_DISABLED`. A bundle
+  the runner could not ask for fails it with `BUNDLE_REQUEST_FAILED`; one
   that could not be written fails it with `BUNDLE_APPLY_FAILED`, or with
   `EFFECT_UNKNOWN` when the last attempt's write may or may not have landed
   ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md)).

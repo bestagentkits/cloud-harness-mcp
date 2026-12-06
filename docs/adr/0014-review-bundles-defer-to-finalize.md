@@ -50,11 +50,14 @@ once the agent is done.
    one savepoint. Its step key is `bundle:<runId>`, which no agent call's
    `agent:` key can match, and its digest is SHA-256 over the run id and every
    entry's path, base hash, content hash, gate input fingerprint and gate
-   reason code, sorted by path. The approval records the strictest entry
+   reason code, sorted by path. The fingerprint is the entry descriptor's
+   (action class, repository and path), not the policy revision, as for a
+   per-call approval: a policy change that still holds the path for the same
+   reason code still lifts it. The approval records the strictest entry
    decision as its gate. The tools write regular files only, so there is no
    mode to bind. An entry the gate now denies fails the run as
    `APPROVAL_STALE`, and stored entries beyond the bundle bounds fail it as
-   `BUNDLE_APPLY_FAILED`; both discard the entries without asking.
+   `BUNDLE_REQUEST_FAILED`; both discard the entries without asking.
    The feed shows one item with the entry count and line counts. The
    owner-only detail lists each path, whether it creates the file, and its
    added and removed lines, never content. A bundle is never rememberable.
@@ -68,10 +71,12 @@ once the agent is done.
    - checks that the workspace is still the generation the bundle was staged
      in;
    - checks that the stored entries still hash to the approved digest;
-   - re-runs the live gate for every entry as a runner step. The approval
-     lifts an entry only when the gate's input fingerprint and reason code
-     are the ones bound into the digest; a `DENY` or any other decision is
-     drift;
+   - re-runs the live gate for every entry as a runner step. An `ALLOW`
+     permits the entry; the approval lifts a hold only when the gate's input
+     fingerprint and reason code are the ones bound into the digest; a `DENY`
+     or a hold for another reason is drift. The gate (and, for a discretionary
+     edit, the advisor) is consulted again rather than reusing the request-time
+     answer, because every brokered step is admitted on a live decision;
    - checks that every file is still at its base, or already holds the staged
      bytes after a restart.
    Only then does it consume the approval (`APPROVED` to `CONSUMED`, before
@@ -85,8 +90,10 @@ once the agent is done.
    that throws has an unknown outcome: the next pass observes the files again
    and writes only what is still missing. Asking for or applying a bundle is
    tried a bounded number of times, like the other driver steps; the run then
-   fails as `EFFECT_UNKNOWN` when the last write's outcome is unknown, and as
-   `BUNDLE_APPLY_FAILED` otherwise. A run that applied its bundle completes as
+   fails as `BUNDLE_REQUEST_FAILED` when the owner was never asked, as
+   `EFFECT_UNKNOWN` when the last write's outcome is unknown, and as
+   `BUNDLE_APPLY_FAILED` otherwise, and an approval not yet spent is revoked
+   as stale at once. A run that applied its bundle completes as
    if the agent had written the files.
 6. **Deny, expiry and ending.** A deny discards the entries and fails the run
    with `APPROVAL_DENIED`. An expiry fails it with `APPROVAL_EXPIRED`, and a

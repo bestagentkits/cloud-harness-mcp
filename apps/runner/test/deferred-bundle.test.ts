@@ -553,6 +553,29 @@ describe('review bundles: gate binding at request and apply', () => {
   });
 });
 
+describe('review bundles: an ALLOW at apply', () => {
+  it('applies an entry the live gate now allows, but not one held for another reason', async () => {
+    const context = setup();
+    await context.call('files_write', { path: 'src/app.ts', content: 'staged' });
+    const record = await approveAndResume(context);
+    const decide = context.policies.service.decide.bind(context.policies.service);
+    vi.spyOn(context.policies.service, 'decide').mockImplementation(async (...args) => ({ ...await decide(...args), decision: 'ALLOW', reasonCode: 'POLICY_ALLOWED' }));
+    await context.driver.tick();
+    expect(context.run()).toMatchObject({ state: 'COMPLETED' });
+    expect(context.disk.files.get('src/app.ts')).toBe('staged');
+    expect(context.approvals.store.get(record.approvalId)!.state).toBe('CONSUMED');
+
+    const held = setup();
+    await held.call('files_write', { path: 'src/app.ts', content: 'staged' });
+    await approveAndResume(held);
+    const heldDecide = held.policies.service.decide.bind(held.policies.service);
+    vi.spyOn(held.policies.service, 'decide').mockImplementation(async (...args) => ({ ...await heldDecide(...args), reasonCode: 'ANOTHER_HOLD' }));
+    await held.driver.tick();
+    expect(held.run()).toMatchObject({ state: 'FAILED', error_code: 'APPROVAL_STALE' });
+    expect(held.disk.writes).toEqual([]);
+  });
+});
+
 describe('review bundles: ship runs', () => {
   it('parks a held edit of a run that ships and asks for it, instead of staging it', async () => {
     const context = setup({ ship: { verifyCommand: VERIFY_COMMAND, baseBranch: 'main' } });
@@ -663,9 +686,26 @@ describe('review bundles: failure handling at apply', () => {
     }
     expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'EFFECT_UNKNOWN' });
     expect(context.bundles.hasEntries(context.binding.workflowId)).toBe(false);
+    expect(context.auditDetails).toContainEqual({ action: 'agent.approval.stale', details: expect.objectContaining({ reason: 'CONSUMED_RETRIES_EXHAUSTED' }) });
   });
 
-  it('stops as BUNDLE_APPLY_FAILED after repeated failures to ask for the bundle', async () => {
+  it('stops as BUNDLE_APPLY_FAILED after repeated failures before the approval is spent, and revokes it at once', async () => {
+    const context = setup();
+    await context.call('files_write', { path: 'src/app.ts', content: 'staged' });
+    const record = await approveAndResume(context);
+    vi.spyOn(context.broker, 'begin').mockRejectedValue(new Error('receipt store unavailable'));
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await context.driver.tick();
+      context.clock.now += RETRY_MS;
+    }
+    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'BUNDLE_APPLY_FAILED' });
+    expect(context.approvals.store.get(record.approvalId)!.state).toBe('EXPIRED');
+    expect(context.auditDetails).toContainEqual({ action: 'agent.approval.stale', details: expect.objectContaining({ reason: 'RETRIES_EXHAUSTED' }) });
+    expect(context.disk.writes).toEqual([]);
+    expect(context.bundles.hasEntries(context.binding.workflowId)).toBe(false);
+  });
+
+  it('stops as BUNDLE_REQUEST_FAILED after repeated failures to ask for the bundle', async () => {
     const context = setup();
     await context.call('files_write', { path: 'src/app.ts', content: 'staged' });
     vi.spyOn(context.broker, 'evaluate').mockRejectedValue(new Error('advisor unavailable'));
@@ -674,7 +714,7 @@ describe('review bundles: failure handling at apply', () => {
       await context.driver.tick();
       context.clock.now += RETRY_MS;
     }
-    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'BUNDLE_APPLY_FAILED' });
+    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'BUNDLE_REQUEST_FAILED' });
     expect(context.database.prepare('SELECT COUNT(*) AS count FROM agent_action_approvals').get()).toEqual({ count: 0 });
     expect(context.bundles.hasEntries(context.binding.workflowId)).toBe(false);
   });
@@ -689,7 +729,7 @@ describe('review bundles: failure handling at apply', () => {
     for (let index = 0; index < BUNDLE_LIMITS.maxEntries; index += 1) insert.run(index + 1, `src/extra${index}.ts`);
     context.agentEnds();
     await context.driver.tick();
-    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'BUNDLE_APPLY_FAILED' });
+    expect(context.run()).toMatchObject({ state: 'FAILED', error_code: 'BUNDLE_REQUEST_FAILED' });
     expect(context.database.prepare('SELECT COUNT(*) AS count FROM agent_action_approvals').get()).toEqual({ count: 0 });
     expect(context.bundles.hasEntries(context.binding.workflowId)).toBe(false);
   });

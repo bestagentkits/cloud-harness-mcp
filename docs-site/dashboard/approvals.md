@@ -77,7 +77,8 @@ after the agent finishes, so their held edits ask and wait one at a time as desc
   under your approval, and that every file is still as the agent found it. If anything
   moved, nothing is written and the run fails with `APPROVAL_STALE`. If approvals are
   turned off before the edits are written, the run fails with `APPROVALS_DISABLED`.
-- If the runner cannot write the approved edits, the run fails with
+- If the runner cannot ask you for the bundle, the run fails with `BUNDLE_REQUEST_FAILED`
+  and nothing is written. If it cannot write the approved edits, the run fails with
   `BUNDLE_APPLY_FAILED`. `EFFECT_UNKNOWN` means the last write attempt may or may not
   have landed: check the listed paths in the workspace before asking again.
 - **Deny** discards the staged edits and the run fails with `APPROVAL_DENIED`. Letting it
