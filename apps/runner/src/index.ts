@@ -37,6 +37,9 @@ import { NotificationService } from './notifications/notification-service.js';
 import { NotificationStore } from './notifications/notification-store.js';
 import { OAuthClientRegistrar } from './oauth-client-registrar.js';
 import { isCloudflareAccess } from '@cloud-harness/contracts';
+import { ApprovalFeedService } from './approval-feed/feed-service.js';
+import { activationSource, agentActionSource, packagePlanSource, privilegeGrantSource, reauthorizationSource } from './approval-feed/feed-sources.js';
+import { activationSubjectState } from './approval-feed/activation-requests.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? 'info' });
 const loaded = loadRunnerConfigWithReadiness();
@@ -221,6 +224,34 @@ const automations = new AutomationService({
   }
 });
 automations.start();
+// One principal-scoped feed over every decision that waits on the owner. Each source keeps its own state and
+// compare-and-set decision; the feed reads them at request time, so nothing is mirrored.
+const approvalFeed = new ApprovalFeedService({
+  resolvePrincipal: (principal) => store.resolvePrincipal(principal),
+  sources: [
+    privilegeGrantSource({
+      list: (principalId, limit) => store.listPrivilegeGrants(principalId, undefined, limit),
+      get: (grantId) => store.getPrivilegeGrant(grantId),
+      approve: (principalId, grantId) => controls.decidePrivilegeGrant(principalId, grantId, 'approve') !== undefined,
+      reject: (principalId, grantId) => controls.decidePrivilegeGrant(principalId, grantId, 'deny') !== undefined
+    }),
+    packagePlanSource({
+      enabled: () => controls.packagesEnabled,
+      list: (principalId, limit) => controls.listPackagePlans(principalId, limit),
+      get: (principalId, planId) => controls.getPackagePlan(principalId, planId),
+      approve: (principalId, planId, digest) => controls.decidePackagePlan(principalId, planId, 'approve', digest),
+      reject: (principalId, planId) => controls.decidePackagePlan(principalId, planId, 'deny')
+    }),
+    agentActionSource({
+      list: (principalId, limit) => automations.approvals.store.list(principalId, { limit }),
+      get: (approvalId) => automations.approvals.store.get(approvalId),
+      decide: (principalId, approvalId, decision, digest) => automations.approvals.decideFromFeed(principalId, approvalId, decision, digest),
+      rememberable: () => false
+    }),
+    activationSource(store.database, (principalId, type, id) => activationSubjectState(store.database, principalId, type, id)),
+    reauthorizationSource(metadata.database)
+  ]
+});
 // Interactive runs admitted under a capability preset: watched while their agent works, and published
 // through the same runner-owned coding steps when the caller asked the run to ship.
 const interactiveCoding = new InteractiveCodingDriver({
@@ -270,7 +301,7 @@ const server = createServer(createRunnerApp(config, service, controls, apiKeys, 
   settings: oauthGrantSettings,
   clients: oauthClients,
   resolvePrincipal: (principal) => store.resolvePrincipal(principal)
-}, events, automations, agentPolicies, notifications));
+}, events, automations, agentPolicies, notifications, approvalFeed));
 // Turned off, the loop sends nothing but keeps applying retention to stored notifications.
 if (config.notificationsEnabled) notificationDispatcher.start();
 else notificationDispatcher.start(60_000, { purgeOnly: true });

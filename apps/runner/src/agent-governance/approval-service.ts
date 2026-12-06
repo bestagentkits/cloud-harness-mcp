@@ -146,19 +146,35 @@ export class AgentApprovalService {
     const principalId = this.options.resolvePrincipal(request.principal);
     switch (request.operation) {
       case 'approvals_list':
-        return { enabled: this.enabled, approvals: this.store.list(principalId, request.input).map(approvalSummary) };
+        return {
+          enabled: this.enabled,
+          approvals: this.store.list(principalId, { ...request.input, subjectKind: 'workflow' }).map(approvalSummary)
+        };
       case 'approval_get':
-        return { approval: approvalSummary(this.owned(principalId, request.input.approvalId)) };
+        return { approval: approvalSummary(this.ownedWorkflow(principalId, request.input.approvalId).record) };
       case 'approval_decide':
         return this.decide(principalId, request.input.approvalId, request.input.decision, request.input.expectedDigest);
     }
   }
 
-  private owned(principalId: string, approvalId: string): AgentApprovalRecord {
+  /**
+   * The unified approval feed's decision of a workflow approval: the same single-use, digest-bound
+   * compare-and-set as the workflow channel. An approval of another principal is reported as not found,
+   * so the feed never confirms that an id exists.
+   */
+  decideFromFeed(principalId: string, approvalId: string, decision: 'approve' | 'deny', digest: string): AgentApprovalRecord {
     const record = this.store.get(approvalId);
-    if (!record) throw new AgentApprovalError('APPROVAL_NOT_FOUND', 'approval not found');
+    if (!record || record.principalId !== principalId) throw new AgentApprovalError('APPROVAL_NOT_FOUND', 'approval not found');
+    this.decide(principalId, approvalId, decision, digest);
+    return this.store.get(approvalId)!;
+  }
+
+  /** A workflow approval of this principal; agent approvals are not part of the workflow channel. */
+  private ownedWorkflow(principalId: string, approvalId: string): { record: AgentApprovalRecord; workflowId: string } {
+    const record = this.store.get(approvalId);
+    if (!record || record.workflowId === null) throw new AgentApprovalError('APPROVAL_NOT_FOUND', 'approval not found');
     if (record.principalId !== principalId) throw new AgentApprovalError('APPROVAL_FORBIDDEN', 'the approval belongs to another principal');
-    return record;
+    return { record, workflowId: record.workflowId };
   }
 
   /**
@@ -167,7 +183,7 @@ export class AgentApprovalService {
    */
   private decide(principalId: string, approvalId: string, decision: 'approve' | 'deny', expectedDigest: string) {
     if (!this.enabled) throw new AgentApprovalError('FEATURE_DISABLED', 'approvals are disabled on this instance');
-    const record = this.owned(principalId, approvalId);
+    const { record, workflowId } = this.ownedWorkflow(principalId, approvalId);
     if (record.state === 'EXPIRED') throw new AgentApprovalError('APPROVAL_EXPIRED', 'the approval expired');
     if (record.state !== 'PENDING') throw new AgentApprovalError('APPROVAL_ALREADY_DECIDED', 'the approval was already decided');
     const now = this.now();
@@ -176,7 +192,7 @@ export class AgentApprovalService {
       throw new AgentApprovalError('APPROVAL_EXPIRED', 'the approval expired');
     }
     if (record.descriptorDigest !== expectedDigest) throw new AgentApprovalError('APPROVAL_STALE', 'the action changed since it was shown');
-    const workflow = this.waiting(record.workflowId);
+    const workflow = this.waiting(workflowId);
     if (!workflow || workflow.state !== 'WAITING_FOR_HUMAN' || workflow.approval_id !== record.approvalId || workflow.approval_generation !== record.generation) {
       throw new AgentApprovalError('APPROVAL_STALE', 'the workflow is no longer waiting for this approval');
     }
@@ -191,15 +207,15 @@ export class AgentApprovalService {
       workflowState = withEventSavepoint(this.database, () => {
         if (!this.store.decide(record.approvalId, principalId, expectedDigest, approved ? 'APPROVED' : 'DENIED', now)) throw new TransitionLost();
         const moved = approved
-          ? this.options.workflows.resume(record.workflowId, record.approvalId, now)
-          : this.options.workflows.fail(record.workflowId, 'APPROVAL_DENIED', 'owner');
+          ? this.options.workflows.resume(workflowId, record.approvalId, now)
+          : this.options.workflows.fail(workflowId, 'APPROVAL_DENIED', 'owner');
         if (!moved) throw new TransitionLost();
         emitApprovalDecidedNotification(this.database, {
-          principalId, approvalId: record.approvalId, decision: approved ? 'approved' : 'denied', workflowId: record.workflowId,
-          title: `${approved ? 'Approved' : 'Denied'}: ${this.stepLabel(record)}`, link: automationNotificationLink(record.workflowId)
+          principalId, approvalId: record.approvalId, decision: approved ? 'approved' : 'denied', workflowId: workflowId,
+          title: `${approved ? 'Approved' : 'Denied'}: ${this.stepLabel(record)}`, link: automationNotificationLink(workflowId)
         }, now);
         this.audit(this.database, principalId, approved ? 'agent.approval.approved' : 'agent.approval.denied', 'agent_approval', record.approvalId,
-          record.generation, { workflowId: record.workflowId, step: record.step, descriptorDigest: record.descriptorDigest });
+          record.generation, { workflowId: workflowId, step: record.step, descriptorDigest: record.descriptorDigest });
         return approved ? 'RUNNING' : 'FAILED';
       });
     } catch (error) {
@@ -209,7 +225,7 @@ export class AgentApprovalService {
       if (current?.state !== 'PENDING') throw new AgentApprovalError('APPROVAL_ALREADY_DECIDED', 'the approval was already decided');
       throw new AgentApprovalError('APPROVAL_STALE', 'the workflow is no longer waiting for this approval');
     }
-    this.span(record, workflowSpanKey(this.waiting(record.workflowId)), 'decided', approved ? 'approved' : 'denied', now);
+    this.span(record, workflowSpanKey(this.waiting(workflowId)), 'decided', approved ? 'approved' : 'denied', now);
     return { approval: approvalSummary(this.store.get(record.approvalId)!), workflowState };
   }
 
@@ -224,7 +240,7 @@ export class AgentApprovalService {
     try {
       created = withEventSavepoint(this.database, () => {
         const approval = this.store.create({
-          principalId: input.principalId, workflowId: input.workflowId, actionId: input.record.actionId, step: input.record.step,
+          principalId: input.principalId, subject: { kind: 'workflow', workflowId: input.workflowId }, actionId: input.record.actionId, step: input.record.step,
           stepKey: input.record.idempotencyKey, descriptor: input.record.descriptor, gate: input.decision,
           generation: input.generation, diff: input.diff, contentDigest: input.contentDigest, expiresAt: input.expiresAt
         }, now);
@@ -300,7 +316,7 @@ export class AgentApprovalService {
     withEventSavepoint(this.database, () => {
       const revoked = this.store.revoke(record.approvalId);
       this.audit(this.database, record.principalId, 'agent.approval.stale', 'agent_approval', record.approvalId, record.generation,
-        { workflowId: record.workflowId, step: record.step, reason: 'CONTENT_CHANGED', revoked });
+        { workflowId: record.workflowId ?? '', step: record.step, reason: 'CONTENT_CHANGED', revoked });
     });
   }
 
@@ -353,26 +369,29 @@ export class AgentApprovalService {
   /** Expires a pending approval and, when its workflow still waits for it, fails the workflow with the code. */
   private expire(record: AgentApprovalRecord, code: 'APPROVAL_EXPIRED' | 'APPROVALS_DISABLED' | 'APPROVAL_STALE'): void {
     const now = this.now();
-    const workflow = this.waiting(record.workflowId);
+    // Only workflow approvals are expired here; the sweep never selects another subject.
+    const workflowId = record.workflowId;
+    if (workflowId === null) return;
+    const workflow = this.waiting(workflowId);
     let failed = false;
     try {
       withEventSavepoint(this.database, () => {
         const expired = this.store.expire(record.approvalId, now);
         const waits = workflow?.state === 'WAITING_FOR_HUMAN' && workflow.approval_id === record.approvalId;
         if (waits) {
-          failed = this.options.workflows.fail(record.workflowId, code, 'system');
+          failed = this.options.workflows.fail(workflowId, code, 'system');
           if (!failed) throw new TransitionLost();
         }
         if (!expired && !failed) return;
         if (failed) {
           emitApprovalDecidedNotification(this.database, {
-            principalId: record.principalId, approvalId: record.approvalId, decision: 'expired', workflowId: record.workflowId,
+            principalId: record.principalId, approvalId: record.approvalId, decision: 'expired', workflowId: workflowId,
             title: `${EXPIRY_TITLES[code]}: ${this.stepLabel(record)}`,
-            link: automationNotificationLink(record.workflowId)
+            link: automationNotificationLink(workflowId)
           }, now);
         }
         this.audit(this.database, record.principalId, 'agent.approval.expired', 'agent_approval', record.approvalId, record.generation,
-          { workflowId: record.workflowId, step: record.step, reason: failed ? code : 'WORKFLOW_NOT_WAITING' });
+          { workflowId: workflowId, step: record.step, reason: failed ? code : 'WORKFLOW_NOT_WAITING' });
       });
     } catch (error) {
       if (error instanceof TransitionLost) return;
