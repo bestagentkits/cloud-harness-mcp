@@ -57,6 +57,8 @@ export function initializeDeferredBundleSchema(database: DatabaseSync): void {
       content_sha256 TEXT NOT NULL,
       action_id TEXT NOT NULL,
       decision_json TEXT NOT NULL,
+      gate_fingerprint TEXT,
+      gate_reason TEXT,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY(run_id, path)
@@ -78,17 +80,22 @@ export type DeferredEntry = {
   contentSha256: string;
   actionId: string;
   decision: GateDecision;
+  /** The live gate's input fingerprint for this entry's own descriptor when the owner was asked; null before. */
+  gateFingerprint: string | null;
+  /** The live gate's reason code for this entry when the owner was asked; null before. */
+  gateReason: string | null;
 };
 
 type EntryRow = {
   run_id: string; owner_id: string; seq: number; path: string; base_sha256: string | null; base_content: string | null; content: string;
-  content_sha256: string; action_id: string; decision_json: string;
+  content_sha256: string; action_id: string; decision_json: string; gate_fingerprint: string | null; gate_reason: string | null;
 };
 
 function entryOf(row: EntryRow): DeferredEntry {
   return {
     runId: row.run_id, ownerId: row.owner_id, seq: row.seq, path: row.path, baseSha256: row.base_sha256, baseContent: row.base_content, content: row.content,
-    contentSha256: row.content_sha256, actionId: row.action_id, decision: JSON.parse(row.decision_json) as GateDecision
+    contentSha256: row.content_sha256, actionId: row.action_id, decision: JSON.parse(row.decision_json) as GateDecision,
+    gateFingerprint: row.gate_fingerprint, gateReason: row.gate_reason
   };
 }
 
@@ -97,14 +104,48 @@ export function sha256Text(value: string): string {
 }
 
 /**
- * The digest an owner decides a bundle under: SHA-256 over the run and every entry's path, base hash and
- * content hash, ordered by path. The tools stage regular-file writes only and never set a mode, so there is
- * no mode to bind. Any added, removed or changed byte, or a moved base, is a different digest.
+ * The digest an owner decides a bundle under: SHA-256 over the run and every entry's path, base hash,
+ * content hash, and the gate's input fingerprint and reason code for that entry when the owner was asked,
+ * ordered by path. The tools stage regular-file writes only and never set a mode, so there is no mode to
+ * bind. Any added, removed or changed byte, a moved base, or a gate that decides an entry differently is a
+ * different digest.
  */
-export function bundleDigest(runId: string, entries: readonly Pick<DeferredEntry, 'path' | 'baseSha256' | 'contentSha256'>[]): string {
+export function bundleDigest(
+  runId: string, entries: readonly Pick<DeferredEntry, 'path' | 'baseSha256' | 'contentSha256' | 'gateFingerprint' | 'gateReason'>[]
+): string {
   const ordered = [...entries].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
-    .map((entry) => [entry.path, entry.baseSha256, entry.contentSha256]);
-  return createHash('sha256').update(JSON.stringify({ version: 1, runId, entries: ordered })).digest('hex');
+    .map((entry) => [entry.path, entry.baseSha256, entry.contentSha256, entry.gateFingerprint, entry.gateReason]);
+  return createHash('sha256').update(JSON.stringify({ version: 2, runId, entries: ordered })).digest('hex');
+}
+
+const GATE_SEVERITY: Record<GateDecision['decision'], number> = { ALLOW: 0, REQUIRE_APPROVAL: 1, DENY: 2 };
+
+/** The strictest of a bundle's entry decisions (the first one on a tie), which the approval records as its gate. */
+export function strictestDecision(decisions: readonly GateDecision[]): GateDecision | undefined {
+  let strictest: GateDecision | undefined;
+  for (const decision of decisions) {
+    if (!strictest || GATE_SEVERITY[decision.decision] > GATE_SEVERITY[strictest.decision]) strictest = decision;
+  }
+  return strictest;
+}
+
+/** The descriptor each entry is gated under, at request time and again at apply. */
+export function entryDescriptor(repository: string, path: string): AgentActionDescriptor {
+  return { version: 1, actionClass: editActionClass([path]), repository, paths: [path] } as AgentActionDescriptor;
+}
+
+type BoundedEntry = { baseContent: string | null; content: string };
+
+/** Whether a set of entries is inside the bundle bounds: entry count, and staged plus base bytes. */
+export function withinBundleLimits(entries: Iterable<BoundedEntry>): boolean {
+  let count = 0;
+  let bytes = 0;
+  for (const entry of entries) {
+    count += 1;
+    bytes += Buffer.byteLength(entry.content) + (entry.baseContent === null ? 0 : Buffer.byteLength(entry.baseContent));
+    if (count > BUNDLE_LIMITS.maxEntries || bytes > BUNDLE_LIMITS.maxTotalBytes) return false;
+  }
+  return true;
 }
 
 /** Lines added and removed between two texts, counted as multisets of lines; never content. */
@@ -219,17 +260,29 @@ export class DeferredBundleStore {
   /**
    * Stages one held edit call. Each path is applied on top of what the run already staged for it (or the
    * file on disk), with the tool's own fences: `expectedSha256` must name that content, and a patch needs
-   * exactly one occurrence of its old text. The whole call stages or none of it does.
+   * exactly one occurrence of its old text. The whole call stages or none of it does. The bounds are checked
+   * before the checkout is read and again where the rows are written; each row is written only if the entry
+   * it was computed from is still the staged one, so two concurrent calls on a path never lose an edit.
    */
   async stage(request: StageRequest): Promise<StageResult> {
     const writes = plannedWrites(request.operation, request.toolInput);
     if (!writes) return { kind: 'unavailable' };
     const runId = request.binding.workflowId;
     const staged = new Map(this.list(runId).map((entry) => [entry.path, entry]));
-    const next = new Map<string, { baseSha256: string | null; baseContent: string | null; content: string }>();
+    // A lower bound of the result (a base not yet read and a patch's output count as empty), so a call that
+    // cannot fit is refused before anything is read from the checkout.
+    const preliminary = new Map<string, BoundedEntry>(
+      [...staged.entries()].map(([path, entry]) => [path, { baseContent: entry.baseContent, content: entry.content }])
+    );
     for (const write of writes) {
       const path = bundlePath(write.path);
       if (path === null) return { kind: 'unavailable' };
+      preliminary.set(path, { baseContent: preliminary.get(path)?.baseContent ?? null, content: 'content' in write ? write.content : '' });
+    }
+    if (!withinBundleLimits(preliminary.values())) return { kind: 'unavailable' };
+    const next = new Map<string, { baseSha256: string | null; baseContent: string | null; content: string }>();
+    for (const write of writes) {
+      const path = bundlePath(write.path)!;
       const earlier = next.get(path) ?? staged.get(path);
       let base: { sha256: string | null; content: string | null };
       let current: { sha256: string | null; text: string | null };
@@ -260,31 +313,41 @@ export class DeferredBundleStore {
       }
       next.set(path, { baseSha256: base.sha256, baseContent: base.content, content });
     }
-    const merged = new Map<string, { baseContent: string | null; content: string }>(
-      [...staged.entries()].map(([path, entry]) => [path, { baseContent: entry.baseContent, content: entry.content }])
-    );
-    for (const [path, entry] of next) merged.set(path, entry);
-    let bytes = 0;
-    for (const entry of merged.values()) bytes += Buffer.byteLength(entry.content) + (entry.baseContent === null ? 0 : Buffer.byteLength(entry.baseContent));
-    if (merged.size > BUNDLE_LIMITS.maxEntries || bytes > BUNDLE_LIMITS.maxTotalBytes) return { kind: 'unavailable' };
     const now = this.now();
     const decision = JSON.stringify(request.decision);
+    let entryCount = 0;
+    let outcome: StageResult | undefined;
     this.database.exec('SAVEPOINT deferred_bundle_stage');
     try {
+      // The rows as they are now: another call of the same run may have staged while the checkout was read.
+      const current = new Map(this.list(runId).map((entry) => [entry.path, { baseContent: entry.baseContent, content: entry.content }]));
+      for (const [path, entry] of next) current.set(path, entry);
+      entryCount = current.size;
+      if (!withinBundleLimits(current.values())) outcome = { kind: 'unavailable' };
       let seq = (this.database.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM agent_deferred_entries WHERE run_id = ?').get(runId) as { seq: number }).seq;
-      for (const [path, entry] of next) {
-        if (staged.has(path)) {
-          this.database.prepare(`UPDATE agent_deferred_entries SET content = ?, content_sha256 = ?, action_id = ?, decision_json = ?, updated_at = ?
-            WHERE run_id = ? AND path = ?`).run(entry.content, sha256Text(entry.content), request.actionId, decision, now, runId, path);
+      for (const [path, entry] of outcome ? [] : next) {
+        const prior = staged.get(path);
+        let changes: number;
+        if (prior) {
+          changes = Number(this.database.prepare(`UPDATE agent_deferred_entries SET content = ?, content_sha256 = ?, action_id = ?, decision_json = ?,
+            gate_fingerprint = NULL, gate_reason = NULL, updated_at = ? WHERE run_id = ? AND path = ? AND content_sha256 = ?`).run(
+            entry.content, sha256Text(entry.content), request.actionId, decision, now, runId, path, prior.contentSha256
+          ).changes);
         } else {
           seq += 1;
-          this.database.prepare(`INSERT INTO agent_deferred_entries (run_id, owner_id, workspace_id, seq, path, base_sha256, base_content, content,
-            content_sha256, action_id, decision_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          changes = Number(this.database.prepare(`INSERT INTO agent_deferred_entries (run_id, owner_id, workspace_id, seq, path, base_sha256, base_content, content,
+            content_sha256, action_id, decision_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, path) DO NOTHING`).run(
             runId, request.binding.principalId, request.binding.workspaceId ?? '', seq, path, entry.baseSha256, entry.baseContent, entry.content,
             sha256Text(entry.content), request.actionId, decision, now, now
-          );
+          ).changes);
+        }
+        if (changes !== 1) {
+          outcome = { kind: 'conflict', message: `another edit of ${path} was staged at the same time; read the file again and retry` };
+          break;
         }
       }
+      if (outcome) this.database.exec('ROLLBACK TO deferred_bundle_stage');
       this.database.exec('RELEASE deferred_bundle_stage');
     } catch (error) {
       if (this.database.isTransaction) {
@@ -293,11 +356,18 @@ export class DeferredBundleStore {
       }
       throw error;
     }
+    if (outcome) return outcome;
     return {
       kind: 'staged',
       entries: [...next.entries()].map(([path, entry]) => ({ path, contentSha256: sha256Text(entry.content) })),
-      entryCount: merged.size
+      entryCount
     };
+  }
+
+  /** Records the live gate's fingerprint and reason code of each entry, which the bundle digest then binds. */
+  bindGates(runId: string, gates: ReadonlyMap<string, { fingerprint: string; reason: string }>): void {
+    const update = this.database.prepare('UPDATE agent_deferred_entries SET gate_fingerprint = ?, gate_reason = ? WHERE run_id = ? AND path = ?');
+    for (const [path, gate] of gates) update.run(gate.fingerprint, gate.reason, runId, path);
   }
 
   /**
@@ -362,7 +432,21 @@ export type BundleRun = {
 };
 
 /** What applying an approved bundle came to. */
-export type BundleApplyResult = { ok: true } | { ok: false; code: 'APPROVAL_STALE' | 'BUNDLE_APPLY_FAILED' };
+export type BundleApplyResult = { ok: true } | { ok: false; code: 'APPROVAL_STALE' | 'APPROVAL_EXPIRED' | 'APPROVALS_DISABLED' | 'BUNDLE_APPLY_FAILED' };
+
+/** What asking the owner for a bundle came to; anything but `waiting` and `lost` ends the run. */
+export type BundleRequestOutcome = 'waiting' | 'lost' | 'disabled' | 'stale' | 'oversized';
+
+/**
+ * The batch write of an approved bundle threw: whether it changed the checkout is unknown. The approval is
+ * spent; the next attempt observes the files again and writes only what is still missing.
+ */
+export class BundleWriteUnknownError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super('the review bundle write has an unknown outcome', options);
+    this.name = 'BundleWriteUnknownError';
+  }
+}
 
 /** The approval service as review bundles use it. */
 export type BundleApprovalPort = {
@@ -394,13 +478,13 @@ export type BundleApprovalRequest = {
 
 export type DeferredBundleServiceOptions = {
   database: DatabaseSync;
-  broker: Pick<CodingActionBroker, 'begin' | 'binding' | 'dispatched' | 'settle' | 'holdInteractiveRun'>;
+  broker: Pick<CodingActionBroker, 'begin' | 'evaluate' | 'binding' | 'dispatched' | 'settle' | 'holdInteractiveRun'>;
   approvals: BundleApprovalPort;
   /** AGENT_APPROVAL_DEFER_ENABLED, read on every staging decision. */
   enabled: () => boolean;
   /** Owner-scoped runner operations: `files_read` to check drift and `files_write_batch` to apply. */
   execute(ownerId: string, operation: 'files_read' | 'files_write_batch', input: Record<string, unknown>): Promise<RunnerResponse>;
-  /** The workspace's current generation, to tell a stale expiry from a plain one. */
+  /** The workspace's current generation: a bundle applies only to the workspace generation it was staged in. */
   workspaceGeneration?: ((workspaceId: string) => number | null) | undefined;
   now?: () => number;
 };
@@ -425,9 +509,9 @@ export class DeferredBundleService {
     return this.options.enabled() && this.options.approvals.enabled();
   }
 
-  /** Stages a held edit of an interactive run; anything outside the allowlist is never staged. */
+  /** Stages a held edit of an interactive run that does not ship; anything outside the allowlist is never staged. */
   async stage(request: StageRequest): Promise<StageResult> {
-    if (!this.stagingEnabled || request.binding.kind !== 'interactive' || !DEFERRABLE_OPERATIONS.has(request.operation)
+    if (!this.stagingEnabled || request.binding.kind !== 'interactive' || request.binding.coding !== null || !DEFERRABLE_OPERATIONS.has(request.operation)
       || request.decision.decision !== 'REQUIRE_APPROVAL') return { kind: 'unavailable' };
     return await this.store.stage(request);
   }
@@ -444,21 +528,38 @@ export class DeferredBundleService {
   }
 
   /**
-   * Asks the owner for the run's staged entries as one bundle and holds the run as WAITING_FOR_HUMAN.
-   * `disabled`: approvals are off, so the entries are discarded and the run cannot finish as asked.
+   * Asks the owner for the run's staged entries as one bundle and holds the run as WAITING_FOR_HUMAN. The
+   * live gate is run on each entry's own descriptor first; its fingerprint and reason code are stored with
+   * the entry and bound into the digest, and the strictest decision is the approval's gate.
+   * `disabled`: approvals are off. `stale`: an entry is now denied, or the run lost its binding.
+   * `oversized`: the stored entries broke the bundle bounds. Each of those discards the entries.
    */
-  request(run: BundleRun): 'waiting' | 'disabled' | 'lost' {
+  async request(run: BundleRun, signal?: AbortSignal): Promise<BundleRequestOutcome> {
     const entries = this.store.list(run.id);
-    if (!this.options.approvals.enabled()) {
+    const refuse = (outcome: Exclude<BundleRequestOutcome, 'waiting' | 'lost'>): BundleRequestOutcome => {
       this.store.discard(run.id);
-      return 'disabled';
-    }
+      return outcome;
+    };
+    if (!this.options.approvals.enabled()) return refuse('disabled');
     const first = entries[0];
     if (!first) return 'lost';
+    if (!withinBundleLimits(entries)) return refuse('oversized');
+    const binding = this.options.broker.binding(run.owner_id, run.id);
+    if (!binding) return refuse('stale');
+    const gates = new Map<string, { fingerprint: string; reason: string }>();
+    const decisions: GateDecision[] = [];
+    for (const entry of entries) {
+      const decision = await this.options.broker.evaluate(binding, entryDescriptor(binding.repository, entry.path), signal);
+      if (decision.decision === 'DENY') return refuse('stale');
+      decisions.push(decision);
+      gates.set(entry.path, { fingerprint: decision.inputFingerprint, reason: decision.reasonCode });
+    }
+    this.store.bindGates(run.id, gates);
+    const bound = entries.map((entry) => ({ ...entry, gateFingerprint: gates.get(entry.path)!.fingerprint, gateReason: gates.get(entry.path)!.reason }));
     const record = this.options.approvals.request({
       principalId: run.owner_id, agentId: run.agent_id, agentGeneration: run.agent_generation, workspaceId: run.workspace_id,
       workspaceGeneration: run.workspace_generation, actionId: first.actionId, stepKey: bundleStepKey(run.id),
-      descriptor: bundleDescriptor(run.repository, entries), gate: first.decision, diff: bundleDiff(entries), digest: bundleDigest(run.id, entries)
+      descriptor: bundleDescriptor(run.repository, entries), gate: strictestDecision(decisions)!, diff: bundleDiff(entries), digest: bundleDigest(run.id, bound)
     }, (approvalId) => this.options.broker.holdInteractiveRun(run.owner_id, run.workspace_id, run.agent_id, run.agent_generation, approvalId));
     return record ? 'waiting' : 'lost';
   }
@@ -484,13 +585,24 @@ export class DeferredBundleService {
   }
 
   /**
-   * Applies an approved bundle: exactly the approved bytes, once. The stored entries must still hash to the
-   * approved digest, the live gate is re-run for every entry (a DENY, or a hold the approval does not lift,
-   * is drift), and every file must still be the base it was staged on (or already hold the staged bytes,
-   * after a restart). Only then is the approval spent and the entries written in one atomic batch fenced by
-   * each base hash. Any drift spends nothing more, writes nothing and ends as APPROVAL_STALE.
+   * Applies an approved bundle: exactly the approved bytes, once. Approvals must still be on, the workspace
+   * must be the generation the bundle was staged in, and the stored entries must still hash to the approved
+   * digest. The live gate is re-run for every entry, and the approval lifts an entry only when the gate's
+   * fingerprint and reason code are the ones bound into that digest; a DENY, or any other decision, is drift.
+   * Every file must still be the base it was staged on (or already hold the staged bytes, after a restart).
+   * Only then is the approval spent and the entries written in one atomic batch fenced by each base hash.
+   * Any drift spends nothing more, writes nothing and ends as APPROVAL_STALE. A write that throws has an
+   * unknown outcome and is reported as BundleWriteUnknownError; the caller decides whether to try again.
    */
   async apply(run: BundleRun, record: AgentApprovalRecord, signal?: AbortSignal): Promise<BundleApplyResult> {
+    if (!this.options.approvals.enabled()) {
+      this.store.discard(run.id);
+      return { ok: false, code: 'APPROVALS_DISABLED' };
+    }
+    const generation = this.options.workspaceGeneration?.(run.workspace_id);
+    if (generation !== undefined && (generation !== run.workspace_generation || generation !== record.workspaceGeneration)) {
+      return this.stale(run, record, 'WORKSPACE_CHANGED');
+    }
     const entries = this.store.list(run.id);
     if (entries.length === 0) return record.state === 'CONSUMED' ? { ok: true } : this.stale(run, record, 'ENTRIES_MISSING');
     const digest = bundleDigest(run.id, entries);
@@ -503,10 +615,14 @@ export class DeferredBundleService {
     for (const entry of entries) {
       const admission = await this.options.broker.begin({
         binding, origin: 'runner', step: 'files_write', idempotencyKey: `bundle:${record.approvalId}:${entry.seq}`,
-        descriptor: { version: 1, actionClass: editActionClass([entry.path]), repository: binding.repository, paths: [entry.path] },
-        approvedFor: () => record.approvalId, signal
+        descriptor: entryDescriptor(binding.repository, entry.path),
+        approvedFor: (fingerprint) => (fingerprint === entry.gateFingerprint ? record.approvalId : null), signal
       });
-      if (admission.refusal !== null || !admission.allowed) return this.stale(run, record, 'GATE_CHANGED');
+      const decision = admission.decision;
+      if (admission.refusal !== null || !admission.allowed || decision === null
+        || decision.inputFingerprint !== entry.gateFingerprint || decision.reasonCode !== entry.gateReason) {
+        return this.stale(run, record, 'GATE_CHANGED');
+      }
       admissions.push(admission);
     }
     const pending: DeferredEntry[] = [];
@@ -517,7 +633,10 @@ export class DeferredBundleService {
       if (!atBase) return this.stale(run, record, 'BASE_MOVED');
       pending.push(entry);
     }
-    if (record.state === 'APPROVED' && !this.options.approvals.consume(record.approvalId)) return this.stale(run, record, 'NOT_LIVE');
+    if (record.state === 'APPROVED' && !this.options.approvals.consume(record.approvalId)) {
+      // The approval reached its deadline (or was withdrawn) before it could be spent.
+      return this.stale(run, record, 'NOT_LIVE', 'APPROVAL_EXPIRED');
+    }
     if (record.state !== 'APPROVED' && record.state !== 'CONSUMED') return this.stale(run, record, 'NOT_APPROVED');
     const startedAt = this.now();
     for (const admission of admissions) this.options.broker.dispatched(admission.record);
@@ -529,9 +648,8 @@ export class DeferredBundleService {
           files: pending.map((entry) => ({ path: entry.path, content: entry.content, ...(entry.baseSha256 === null ? {} : { expectedSha256: entry.baseSha256 }) }))
         });
       } catch (error) {
-        // The outcome is unknown; the next pass observes the files again and writes only what is missing.
         for (const admission of admissions) this.options.broker.settle(binding, admission.record, 'UNKNOWN', { errorCode: 'UNKNOWN' }, startedAt);
-        throw error;
+        throw new BundleWriteUnknownError({ cause: error });
       }
       if (!result.ok) {
         for (const admission of admissions) {
@@ -550,10 +668,10 @@ export class DeferredBundleService {
     return await this.options.execute(run.owner_id, 'files_read', { ...input, workspaceId: run.workspace_id });
   }
 
-  private stale(run: BundleRun, record: AgentApprovalRecord, reason: string): BundleApplyResult {
+  private stale(run: BundleRun, record: AgentApprovalRecord, reason: string, code: 'APPROVAL_STALE' | 'APPROVAL_EXPIRED' = 'APPROVAL_STALE'): BundleApplyResult {
     this.options.approvals.stale(record.approvalId, reason);
     this.store.discard(run.id);
-    return { ok: false, code: 'APPROVAL_STALE' };
+    return { ok: false, code };
   }
 
   /**

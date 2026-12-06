@@ -20,9 +20,12 @@ once the agent is done.
 
 1. **What is deferred.** When the live gate decides `REQUIRE_APPROVAL` for a
    `files_write`, `files_write_batch` or `files_apply_patch` call of a preset
-   agent's interactive run, and the call would otherwise ask the owner, the
-   broker stages it in a review bundle instead and the call is refused with
-   `ACTION_DEFERRED`. The agent is not parked and carries on. A `DENY` (a hard
+   agent's interactive run that does not ship, and the call would otherwise
+   ask the owner, the broker stages it in a review bundle instead and the call
+   is refused with `ACTION_DEFERRED`. The agent is not parked and carries on.
+   A run admitted with `ship` or `remediate` never stages: it verifies,
+   commits and pushes right after its agent, before a bundle could be decided
+   and applied, so its held edits ask and park per call as in ADR 0013. A `DENY` (a hard
    deny, a preset-protected path such as a CI definition or a secret file, a
    dependency manifest under a preset), a command, a Git or GitHub operation,
    a delete, a move, a mission member's worktree call, and a call that a recipe
@@ -37,13 +40,21 @@ once the agent is done.
    content, with the tool's own `expectedSha256` and unique-`oldText` fences.
    The agent does not see staged edits on disk. A bundle holds at most the
    gate's per-action path bound and 8 MiB; beyond that, the call asks and
-   parks per call as before.
+   parks per call as before. The bounds are checked before the checkout is
+   read and again where the rows are written. Each row is written by
+   compare-and-set on the entry it was computed from, so two concurrent calls
+   on one path never lose an edit: the later one gets `CONFLICT`.
 3. **One bundle at finalize.** When the agent succeeds, the interactive
-   driver opens one agent approval for the bundle and holds the run as
-   `WAITING_FOR_HUMAN`, in one savepoint. Its step key is `bundle:<runId>`,
-   which no agent call's `agent:` key can match, and its digest is SHA-256
-   over the run id and every entry's path, base hash and content hash, sorted
-   by path. The tools write regular files only, so there is no mode to bind.
+   driver runs the live gate on each entry's own descriptor, then opens one
+   agent approval for the bundle and holds the run as `WAITING_FOR_HUMAN`, in
+   one savepoint. Its step key is `bundle:<runId>`, which no agent call's
+   `agent:` key can match, and its digest is SHA-256 over the run id and every
+   entry's path, base hash, content hash, gate input fingerprint and gate
+   reason code, sorted by path. The approval records the strictest entry
+   decision as its gate. The tools write regular files only, so there is no
+   mode to bind. An entry the gate now denies fails the run as
+   `APPROVAL_STALE`, and stored entries beyond the bundle bounds fail it as
+   `BUNDLE_APPLY_FAILED`; both discard the entries without asking.
    The feed shows one item with the entry count and line counts. The
    owner-only detail lists each path, whether it creates the file, and its
    added and removed lines, never content. A bundle is never rememberable.
@@ -52,16 +63,30 @@ once the agent is done.
    lift a bundle.
 5. **Approve applies exactly the approved bytes, once.** The driver resumes
    the run and, before writing anything:
+   - checks that approvals are still on (`APPROVALS_DISABLED` otherwise,
+     with nothing spent);
+   - checks that the workspace is still the generation the bundle was staged
+     in;
    - checks that the stored entries still hash to the approved digest;
-   - re-runs the live gate for every entry as a runner step (a `DENY`, or a
-     hold the bundle approval does not lift, is drift);
+   - re-runs the live gate for every entry as a runner step. The approval
+     lifts an entry only when the gate's input fingerprint and reason code
+     are the ones bound into the digest; a `DENY` or any other decision is
+     drift;
    - checks that every file is still at its base, or already holds the staged
      bytes after a restart.
    Only then does it consume the approval (`APPROVED` to `CONSUMED`, before
    its deadline) and write all pending entries in one atomic
    `files_write_batch`, fenced by each existing file's base hash. Any drift
    writes nothing, revokes the approval as stale and fails the run with
-   `APPROVAL_STALE`. A ship run then continues with verify, commit and push as
+   `APPROVAL_STALE`; drift found after the approval was spent is audited with
+   a `CONSUMED_` reason. An approval whose deadline passed before it could be
+   spent fails the run with `APPROVAL_EXPIRED`. A write the executor refuses
+   other than by a base conflict fails it with `BUNDLE_APPLY_FAILED`. A write
+   that throws has an unknown outcome: the next pass observes the files again
+   and writes only what is still missing. Asking for or applying a bundle is
+   tried a bounded number of times, like the other driver steps; the run then
+   fails as `EFFECT_UNKNOWN` when the last write's outcome is unknown, and as
+   `BUNDLE_APPLY_FAILED` otherwise. A run that applied its bundle completes as
    if the agent had written the files.
 6. **Deny, expiry and ending.** A deny discards the entries and fails the run
    with `APPROVAL_DENIED`. An expiry fails it with `APPROVAL_EXPIRED`, and a
@@ -72,23 +97,34 @@ once the agent is done.
 7. **Kill switches.** `AGENT_APPROVAL_DEFER_ENABLED=false` stops staging: held
    edits ask and park per call again (ADR 0013), and bundles already staged
    are still decided. `AGENT_APPROVALS_ENABLED=false` stages nothing and fails
-   a run that reaches finalize with staged entries as `APPROVALS_DISABLED`.
+   a run that reaches finalize or apply with staged entries as
+   `APPROVALS_DISABLED`, even after an approve.
    `AGENT_CODING_ENABLED=false` fails every run and so withdraws its bundle.
 
 ## Consequences
 
 - The owner decides a run's held edits once, with every path and line count
   in view, and the agent never waits in between.
+- The owner sees paths and added and removed line counts only, never the
+  staged contents or a diff of them. Staged bytes stay in the runner's state
+  database and no artifact carries them; an owner who needs to read a change
+  denies the bundle and asks for it again under a policy that lets it run, or
+  reviews it in the pull request of a later run.
 - The agent works on a checkout without its own held edits. A later step that
   depends on them on disk (a test of the changed code) sees the old files; the
   agent is told so in the refusal.
 - A conflict at apply is a refusal, never a merge: a file changed under the
   bundle fails the run as `APPROVAL_STALE`.
 - A file that was absent at staging is fenced only by the observation just
-  before the atomic write, so a create racing in that window can be
-  overwritten. Existing files are fenced by their base hash.
-- A runner step of a ship run that the gate holds (path check, commit, push)
-  still fails closed; only agent edits are deferred.
+  before the atomic write, so a file created in that window (the agent has
+  already finished; another writer such as a terminal or a background process
+  in the workspace) can be overwritten. Existing files are fenced by their
+  base hash. Closing it needs a create-only option on `files_write_batch`,
+  which is a public tool schema change; pausing the executor does not help,
+  because the batch write itself runs in the executor.
+- Ship and remediation runs get no bundles: their held edits park the agent
+  per call, and a runner step the gate holds (path check, commit, push) still
+  fails closed.
 
 ## Executable owners
 

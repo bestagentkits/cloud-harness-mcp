@@ -401,6 +401,14 @@ export class CodingActionBroker implements ActionBroker {
   }
 
   /**
+   * The live gate decision for a descriptor under a run's pinned policy and context, with no receipt. A
+   * review bundle binds these decisions when the owner is asked, so its apply can tell a changed gate.
+   */
+  evaluate(binding: CodingBinding, descriptor: AgentActionDescriptorInput, signal?: AbortSignal): Promise<GateDecision> {
+    return this.decide(binding, AgentActionDescriptorSchema.parse(descriptor), binding.usage, signal);
+  }
+
+  /**
    * The policy decision a run is admitted under; the caller pins its revisions on the workflow. The run
    * budget's concurrency limit is enforced here, against the coding runs already admitted, so a run that
    * is already working is never stopped because another one started after it.
@@ -1052,8 +1060,10 @@ export class CodingActionBroker implements ActionBroker {
         && hintFor({ refusalCode: code, reasonCode: decision?.reasonCode ?? null, step, actionClass: descriptor.actionClass }).code === 'not_available';
       // A held file edit of a top-level preset agent is staged for the owner's review bundle instead of
       // asked for: the bytes stay in runner state, the checkout is untouched, and the agent carries on with
-      // its task. A DENY, a command and every other operation never reach this branch's staging.
-      if (askable && decision && approvals && this.agentDeferrals && binding.kind === 'interactive'
+      // its task. A DENY, a command and every other operation never reach this branch's staging. A ship run
+      // (one that verifies, commits and pushes after the agent) never stages: it would publish before the
+      // bundle could be applied, so its held edits park the agent and ask, as without bundles.
+      if (askable && decision && approvals && this.agentDeferrals && binding.kind === 'interactive' && binding.coding === null
         && request.worktree === undefined) {
         const staged = await this.agentDeferrals.stage({
           binding, operation: request.operation, toolInput: request.toolInput, actionId: admission.record.actionId, decision,

@@ -343,22 +343,29 @@ export class AgentApprovalService {
   /**
    * Spends an approved bundle once, before its deadline. The driver calls it only after the stored entries
    * matched the digest and the live gate was re-run for each, so the single use is the apply itself.
+   * Nothing is spent while approvals are off.
    */
   consumeBundle(approvalId: string): boolean {
+    if (!this.enabled) return false;
     const record = this.store.get(approvalId);
     return record?.subjectKind === 'agent' && record.stepKey.startsWith('bundle:') && this.store.consumeLive(approvalId, this.now());
   }
 
-  /** Ends a bundle whose staged content, base or gate drifted after the owner approved it; nothing was applied. */
+  /**
+   * Ends a bundle whose staged content, base or gate drifted after the owner approved it; nothing more is
+   * applied. An approval that was already spent (the apply was interrupted after the consume) cannot be
+   * revoked, so its audit reason says it was spent, to tell it from one that never wrote.
+   */
   staleBundle(approvalId: string, reason: string): void {
     const record = this.store.get(approvalId);
     if (!record?.stepKey.startsWith('bundle:')) return;
     const now = this.now();
+    const audited = record.state === 'CONSUMED' ? `CONSUMED_${reason}` : reason;
     withEventSavepoint(this.database, () => {
       const revoked = this.store.revoke(approvalId);
       if (revoked) emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, 'EXPIRED'), now, now);
       this.audit(this.database, record.principalId, 'agent.approval.stale', 'agent_approval', approvalId, record.generation,
-        { agentId: record.agentId ?? '', step: record.step, reason: reason.slice(0, 64), revoked });
+        { agentId: record.agentId ?? '', step: record.step, reason: audited.slice(0, 64), revoked });
     });
   }
 

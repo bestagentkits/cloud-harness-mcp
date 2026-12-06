@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CodingPhase, RunnerOperation } from '@cloud-harness/contracts';
 import type { CodingActionBroker } from './agent-governance/action-broker.js';
 import type { CodingGitPort } from './agent-governance/coding-git.js';
-import type { BundleRun, DeferredBundleService } from './agent-governance/deferred-bundle.js';
+import { BundleWriteUnknownError, type BundleRequestOutcome, type BundleRun, type DeferredBundleService } from './agent-governance/deferred-bundle.js';
 import { CodingWorkflowEngine, type CodingPublishPort, type CodingWorkflowRow } from './automation-coding.js';
 import type { AutomationOperationResult } from './automation-service.js';
 import { InteractiveMergeStep } from './interactive-merge.js';
@@ -14,6 +14,12 @@ const AGENT_POLL_MS = 5_000;
 const BASE_RETRY_MS = 5_000;
 /** Base checks in a row that could not read the remote before the run stops as BASE_UNVERIFIED. */
 const MAX_BASE_ATTEMPTS = 6;
+/** Review bundle requests or applies in a row that threw before the run stops. */
+const MAX_BUNDLE_ATTEMPTS = 6;
+/** The run code each terminal bundle request outcome ends the run with. */
+const BUNDLE_REQUEST_CODES: Partial<Record<BundleRequestOutcome, string>> = {
+  disabled: 'APPROVALS_DISABLED', stale: 'APPROVAL_STALE', oversized: 'BUNDLE_APPLY_FAILED'
+};
 /** Due runs one pass looks at. */
 const BATCH = 20;
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
@@ -198,7 +204,7 @@ export class InteractiveCodingDriver {
     if (approval.state === 'APPROVED' || approval.state === 'CONSUMED') {
       const now = this.now();
       this.database.prepare(`UPDATE interactive_coding_runs SET state = 'RUNNING',
-        paused_ms = paused_ms + MAX(0, ? - COALESCE(waiting_since, ?)), waiting_since = NULL, next_attempt_at = ?, updated_at = ?
+        paused_ms = paused_ms + MAX(0, ? - COALESCE(waiting_since, ?)), waiting_since = NULL, next_attempt_at = ?, step_failures = 0, updated_at = ?
         WHERE id = ? AND state = 'WAITING_FOR_HUMAN' AND approval_id = ?`).run(now, now, now, now, run.id, approval.approvalId);
       return;
     }
@@ -208,22 +214,37 @@ export class InteractiveCodingDriver {
 
   /**
    * The review bundle of a run whose agent succeeded. True when the bundle decided the run's next state
-   * (it now waits, or it failed); false when there is nothing staged, or the approved bundle was applied
-   * and the run goes on as if the agent had written the files itself.
+   * (it now waits, retries, or failed); false when there is nothing staged, or the approved bundle was
+   * applied and the run goes on as if the agent had written the files itself. A request or apply that
+   * throws is tried again a bounded number of times, like the other steps; the run then stops as
+   * EFFECT_UNKNOWN when the last write's outcome is unknown, otherwise as BUNDLE_APPLY_FAILED.
    */
   private async finalizeBundle(row: RunRow): Promise<boolean> {
     const bundles = this.bundles;
     if (!bundles?.hasEntries(row.id)) return false;
     const approval = bundles.approvalOf(row);
-    if (!approval) {
-      const outcome = bundles.request(row);
-      if (outcome === 'disabled') this.finish(row.id, 'FAILED', 'APPROVALS_DISABLED', {});
-      return true;
-    }
-    if (approval.state === 'APPROVED' || approval.state === 'CONSUMED') {
-      const result = await bundles.apply(row, approval);
-      if (result.ok) return false;
-      this.finish(row.id, 'FAILED', result.code, {});
+    try {
+      if (!approval) {
+        const outcome = await bundles.request(row);
+        const code = BUNDLE_REQUEST_CODES[outcome];
+        if (code !== undefined) this.finish(row.id, 'FAILED', code, {});
+        return true;
+      }
+      if (approval.state === 'APPROVED' || approval.state === 'CONSUMED') {
+        const result = await bundles.apply(row, approval);
+        if (result.ok) return false;
+        this.finish(row.id, 'FAILED', result.code, {});
+        return true;
+      }
+    } catch (error) {
+      this.log({ event: 'interactive_bundle_step_failed', error: error instanceof Error ? error.name : 'unknown' });
+      const attempts = row.step_failures + 1;
+      if (attempts < MAX_BUNDLE_ATTEMPTS) {
+        this.update(row.id, { step_failures: attempts, next_attempt_at: this.now() + BASE_RETRY_MS });
+        return true;
+      }
+      bundles.discard(row.id);
+      this.finish(row.id, 'FAILED', error instanceof BundleWriteUnknownError ? 'EFFECT_UNKNOWN' : 'BUNDLE_APPLY_FAILED', {});
       return true;
     }
     bundles.discard(row.id);

@@ -65,12 +65,21 @@ runner, outside the workspace, and the agent carries on with the rest of its tas
 seeing it on disk. When the agent finishes successfully, one **Review bundle** request
 appears here, for example *Review bundle: 3 deferred edits (+42 -7)*. **Details** lists
 every staged path, whether it is a new or a modified file, and its added and removed
-lines. File contents are never shown here.
+lines. File contents and diffs are never shown here, so you decide on the paths and the size
+of each change. If you need to read a change before it lands, deny the bundle and have the
+agent make the change where you can review it, for example in a pull request.
+
+Agents started with `ship` or `remediate` do not get a review bundle: they publish right
+after the agent finishes, so their held edits ask and wait one at a time as described above.
 
 - **Approve** applies exactly the staged bytes, once. Before writing, the runner checks
   that nothing staged changed since you saw it, that the policy still allows each edit
   under your approval, and that every file is still as the agent found it. If anything
-  moved, nothing is written and the run fails with `APPROVAL_STALE`.
+  moved, nothing is written and the run fails with `APPROVAL_STALE`. If approvals are
+  turned off before the edits are written, the run fails with `APPROVALS_DISABLED`.
+- If the runner cannot write the approved edits, the run fails with
+  `BUNDLE_APPLY_FAILED`. `EFFECT_UNKNOWN` means the last write attempt may or may not
+  have landed: check the listed paths in the workspace before asking again.
 - **Deny** discards the staged edits and the run fails with `APPROVAL_DENIED`. Letting it
   expire does the same with `APPROVAL_EXPIRED`.
 - A bundle never offers **Approve & remember**. Only you decide it, here: no MCP tool or
