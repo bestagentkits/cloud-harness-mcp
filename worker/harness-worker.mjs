@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { chmod, copyFile, cp, link, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { TextDecoder } from 'node:util';
 
@@ -1346,7 +1346,13 @@ const handlers = {
       return fail('INVALID_INPUT', 'createOnly requires atomic and cannot be combined with expectedSha256');
     }
     const prepared = [];
-    const normalizedPaths = input.files.map((f) => f.path.replaceAll('\\', '/'));
+    const normalizedPaths = input.files.map((f) => posix.normalize(f.path.replaceAll('\\', '/')).replace(/\/+$/, ''));
+    const seenPaths = new Set();
+    for (const path of normalizedPaths) {
+      // Two entries for one path would let the later one silently replace the earlier.
+      if (seenPaths.has(path)) return fail('INVALID_INPUT', `duplicate path in batch: ${path}`);
+      seenPaths.add(path);
+    }
     for (let i = 0; i < normalizedPaths.length; i++) {
       for (let j = 0; j < normalizedPaths.length; j++) {
         if (i !== j && normalizedPaths[j].startsWith(`${normalizedPaths[i]}/`)) {
@@ -1397,6 +1403,7 @@ const handlers = {
 
     const tempFiles = [];
     const placed = [];
+    const createdDirs = new Set();
     const writtenResults = [];
     let createdCount = 0;
     let updatedCount = 0;
@@ -1405,10 +1412,17 @@ const handlers = {
       for (let i = 0; i < prepared.length; i++) {
         const item = prepared[i];
         if (createParents) {
+          let firstCreated;
           try {
-            await mkdir(item.parentDir, { recursive: true, mode: 0o700 });
+            firstCreated = await mkdir(item.parentDir, { recursive: true, mode: 0o700 });
           } catch (err) {
             if (err?.code !== 'EEXIST') throw err;
+          }
+          // mkdir reports the outermost directory it created; every directory from there down to the
+          // parent is this call's, and a rollback removes them again.
+          for (let dir = item.parentDir; firstCreated && dir.length >= firstCreated.length; dir = dirname(dir)) {
+            createdDirs.add(dir);
+            if (dir === firstCreated) break;
           }
         }
         const batchId = randomBytes(8).toString('hex');
@@ -1445,7 +1459,9 @@ const handlers = {
           path: item.path,
           sha256: sha256(item.content),
           bytes: Buffer.byteLength(item.content),
-          status
+          status,
+          // Lets a caller tell a create-only write from a worker that predates the flag and ignored it.
+          ...(item.createOnly ? { createOnly: true } : {})
         });
       }
     } catch (error) {
@@ -1465,6 +1481,10 @@ const handlers = {
               await rm(item.target, { force: true });
             }
           } catch { /* rollback error ignore */ }
+        }
+        // Innermost first, and rmdir only: a directory another writer put anything into is kept.
+        for (const dir of [...createdDirs].sort((a, b) => b.length - a.length)) {
+          try { await rmdir(dir); } catch { /* not empty or already gone */ }
         }
       }
       if (error instanceof BatchCreateOnlyConflict) return fail('CONFLICT', error.message);

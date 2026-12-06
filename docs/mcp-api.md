@@ -2591,9 +2591,14 @@ idempotency rules above.
   prior to modifying any file. If any file fails validation or write, original files
   are restored. An entry marked `createOnly` must not exist yet: when its path
   already exists, or appears while the batch is being written, the whole batch
-  returns `CONFLICT` and writes nothing. The worker places those entries with an
-  exclusive link before any existing file is replaced. `createOnly` requires
-  `atomic` and cannot be combined with that entry's `expectedSha256`.
+  returns `CONFLICT` and writes nothing; parent directories the call created are
+  removed again when empty. The worker places those entries with an exclusive
+  link before any existing file is replaced. `createOnly` requires `atomic` and
+  cannot be combined with that entry's `expectedSha256`, which is checked only
+  before the write starts. Each result entry written create-only carries
+  `createOnly: true`; an executor started before the flag existed ignores it and
+  omits the echo, so a caller that relies on the fence checks for it. Two
+  entries that name the same path are refused with `INVALID_INPUT`.
 - `workspace_finalize` provides a single transactional endpoint to stage changes,
   run diff preflight checks, commit with workspace/owner default Git identity, and
   push to remote. When supplied with an `idempotencyKey`, finalize is crash-durable:
