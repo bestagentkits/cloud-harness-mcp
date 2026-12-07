@@ -168,8 +168,6 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   // end in a credential word, so `"keywords"` and `"primaryKey"` stay visible.
   /(?<=["'])\b([A-Za-z0-9_]{0,64}?(?:token|secret|password|passwd|credentials?|apikey|(?:api|access|secret|private|signing|encryption|client|auth|master|license|session|account|ssh)[_-]?key)|key)(["'][ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;&]+)/giu
 ];
-/** Index in SECRET_PATTERNS before which JWTs are redacted. */
-const JWT_STEP = SECRET_PATTERNS.length - 2;
 /** A run of characters a JWT can be made of. */
 const JWT_RUN = /[A-Za-z0-9_.-]+/gu;
 const JWT_MIN_SEGMENT = 8;
@@ -274,10 +272,10 @@ export function redactTraceText(text: string): string {
  * the length of the input (see SECRET_PATTERNS); callers bound that length themselves.
  */
 export function redactSecretPatterns(text: string): string {
-  let output = text;
-  for (const [index, pattern] of SECRET_PATTERNS.entries()) {
-    // JWTs are redacted in the same place the JWT pattern held, after the vendor tokens.
-    if (index === JWT_STEP) output = redactJwts(output);
+  // JWTs go first: a vendor-token shape inside a segment (`-sk-…`, `-AKIA…`) would otherwise be
+  // replaced first and break the JWT match, leaving its other segments in clear.
+  let output = redactJwts(text);
+  for (const pattern of SECRET_PATTERNS) {
     output = output.replace(pattern, (match: string, prefix: unknown, separator: unknown, value: unknown) => {
       if (typeof prefix === 'string' && typeof separator === 'string' && typeof value === 'string') {
         const quote = value[0] === '"' || value[0] === "'" ? value[0] : '';

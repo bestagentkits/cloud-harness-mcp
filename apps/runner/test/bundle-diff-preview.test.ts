@@ -131,6 +131,17 @@ describe('review bundle diff previews', () => {
     expect(bundleEntryPreview(edit('notes/deploy.txt', padded(ppk), padded(changed)), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
   });
 
+  it('withholds a base64-encoded PuTTY key at any alignment, wrapped or not', () => {
+    const ppk = 'PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nAAAAIBq2\n';
+    for (const lead of ['', 'a', 'ab']) {
+      const encoded = Buffer.from(`${lead}${ppk}`, 'utf8').toString('base64');
+      const wrapped = encoded.match(/.{1,12}/gu)!.join('\n');
+      for (const value of [encoded, wrapped]) {
+        expect(bundleEntryPreview(edit('config/secret.yaml', '', `key: |\n${value}\n`, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+      }
+    }
+  });
+
   it('shares one budget across the bundle and withholds entries past it', () => {
     const big = Array.from({ length: 1_000 }, (_, index) => `row ${index}`).join('\n');
     const entries = Array.from({ length: 12 }, (_, index) => edit(`src/f${index}.ts`, '', big, false));

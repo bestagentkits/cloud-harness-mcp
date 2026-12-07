@@ -26,6 +26,8 @@ const PRIVATE_KEY_MARKER = /-{4,5} ?(?:BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: 
 const BASE64_PEM_MARKER = /LS0tLS1CRUdJT|0tLS0tQkVHSU|tLS0tLUJFR0lO/u;
 /** A PuTTY key file (`PuTTY-User-Key-File-3: ssh-ed25519`), whose private lines carry no marker of their own. */
 const PUTTY_KEY_MARKER = /PuTTY-User-Key-File-\d+[ \t]*:/u;
+/** `PuTTY-User-Key-File-` in base64 at each of the three byte alignments, only the characters it fixes. */
+const BASE64_PUTTY_MARKER = /UHVUVFktVXNlci1LZXktRmls|B1VFRZLVVzZXItS2V5LUZpbGUt|QdVRUWS1Vc2VyLUtleS1GaWxl/u;
 /**
  * A JSON Web Key with a private member: `kty` together with `d`, as JSON, as an escaped JSON string
  * (`\"kty\"`) or as YAML (`kty:`).
@@ -77,7 +79,9 @@ function holdsPrivateKey(text: string): boolean {
     || PUTTY_KEY_MARKER.test(text)
     || BASE64_PEM_MARKER.test(text)
     // A base64 key wrapped at a fixed width may split the marker across lines.
+    || BASE64_PUTTY_MARKER.test(text)
     || BASE64_PEM_MARKER.test(text.replace(/\s+/gu, ''))
+    || BASE64_PUTTY_MARKER.test(text.replace(/\s+/gu, ''))
     || (JWK_TYPE.test(text) && JWK_PRIVATE.test(text));
 }
 

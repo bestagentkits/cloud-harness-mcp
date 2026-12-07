@@ -459,6 +459,16 @@ describe('whole-token redaction of long vendor tokens and JWTs', () => {
     expect(redacted.endsWith(' after')).toBe(true);
   });
 
+  it('redacts a JWT whole when one of its segments holds a vendor-token shape', () => {
+    for (const inner of ['-sk-abcdefghijkl', '-AKIAABCDEFGHIJKLMNOP', '-ghp_abcdefghijklmnopqrst']) {
+      const header = 'eyJhbGciOiJIUzI1NiJ9';
+      const payload = `eyJzdWIiOiIxIn0${inner}zz`;
+      const signature = 'c2lnbmF0dXJlLXZhbHVl';
+      const redacted = redactSecretPatterns(`auth ${header}.${payload}.${signature} done`);
+      expect(redacted).toBe('auth [REDACTED] done');
+    }
+  });
+
   it('finds exactly what the unbounded JWT pattern finds', () => {
     const reference = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu;
     let seed = 0x1f2e3d4c;
