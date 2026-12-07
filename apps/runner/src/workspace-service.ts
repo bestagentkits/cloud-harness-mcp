@@ -155,6 +155,7 @@ import {
   githubUserPermissionRefusal, isGitHubCredentialRejection, isGitHubSamlRefusal, redactCredentials
 } from './github-user-lane.js';
 import { FailureIntelligence } from './decision-plane/failure-intelligence.js';
+import { applyContextOrdering, selectContext } from './decision-plane/context-selector.js';
 import type { DecisionPlane } from './decision-plane/decision-plane.js';
 import {
   hasGitHubFallbackCredential,
@@ -840,6 +841,7 @@ export class WorkspaceService {
   private taskRecipes: TaskRecipeStore | undefined;
   private readonly metadata?: MetadataStore | undefined;
   private failureIntelligence?: FailureIntelligence | undefined;
+  private decisionPlane?: DecisionPlane | undefined;
   /** Workspace-independent organization repository creation through the principal's App installation. */
   readonly repositoryCreator: GitHubRepositoryCreator;
   /** Workspace-independent listing of the GitHub repositories the principal can open. */
@@ -1071,6 +1073,7 @@ export class WorkspaceService {
 
   /** Attaches the Decision Plane. Without it every failure keeps only its deterministic classification. */
   useDecisionPlane(plane: DecisionPlane): void {
+    this.decisionPlane = plane;
     this.failureIntelligence = new FailureIntelligence(plane);
   }
 
@@ -1295,8 +1298,13 @@ export class WorkspaceService {
    * knowledge store: the project's own items, newest first, then the repository-scoped items of the
    * guided checkout (including copies of legacy repository memories). Each item passes the
    * workspace secret redactor before it is measured or placed.
+   *
+   * With the `context-selection` Decision Plane purpose and a task, the items are first ranked by
+   * relevance to the task and the guided repository's name; the byte bound is applied to that order.
+   * Any Decision Plane failure, or the purpose being off, keeps the recency order. Ranking only
+   * reorders: it never adds or drops an item, and the bound, redaction and labels are unchanged.
    */
-  projectKnowledgeBlock(request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number }): { text: string; report: ProjectKnowledgeReport } | undefined {
+  async projectKnowledgeBlock(request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number; task?: string }): Promise<{ text: string; report: ProjectKnowledgeReport } | undefined> {
     const metadata = this.metadata;
     if (!metadata) return undefined;
     const record = this.store.byId(request.workspaceId);
@@ -1318,8 +1326,41 @@ export class WorkspaceService {
     }).items) {
       snippets.push({ id: item.id, kind: item.kind, scope: 'repository', title: item.title, content: item.content });
     }
+    const ranked = await this.rankProjectKnowledge(request.ownerId, record.id, snippets, request.task, guided?.repositoryUrl ?? record.repositoryUrl);
     const redactor = this.getRedactor(record.id);
-    return composeProjectKnowledgeBlock(projectId, snippets, limit, (value) => redactor.sanitizeString(value));
+    const block = composeProjectKnowledgeBlock(projectId, ranked.snippets, limit, (value) => redactor.sanitizeString(value));
+    return block ? { text: block.text, report: { ...block.report, ...ranked.order } } : undefined;
+  }
+
+  /**
+   * Orders knowledge snippets by relevance to the task through the Decision Plane, or keeps them in
+   * recency order. The provider sees the task, the repository's name (not its owner or host) and a
+   * short text per snippet, each redacted whole with the workspace's secrets; snippet ids stay here.
+   * Never throws, and waits at most the plane's own bounded call timeout.
+   */
+  private async rankProjectKnowledge(
+    ownerId: string,
+    workspaceId: string,
+    snippets: ProjectKnowledgeSnippet[],
+    task: string | undefined,
+    repositoryUrl: string | null | undefined
+  ): Promise<{ snippets: ProjectKnowledgeSnippet[]; order: Pick<ProjectKnowledgeReport, 'order' | 'decisionId' | 'orderFallback'> }> {
+    const recency = { snippets, order: { order: 'recency' as const } };
+    const plane = this.decisionPlane;
+    if (!plane || snippets.length < 2 || !task?.trim()) return recency;
+    try {
+      const repositoryName = repositoryUrl ? (repositoryUrl.replace(/\.git$/u, '').split('/').filter(Boolean).pop() ?? '') : '';
+      const result = await selectContext(plane, {
+        ownerId,
+        task: `${repositoryName ? `Repository: ${repositoryName}\n` : ''}Task: ${task}`,
+        candidates: snippets.map((snippet) => ({ id: snippet.id, text: `${snippet.scope} ${snippet.kind}: ${snippet.title}\n${snippet.content}` })),
+        secrets: () => this.redactionSecrets(workspaceId)
+      });
+      if (!result.applied) return { snippets, order: { order: 'recency', ...(result.reason ? { orderFallback: result.reason } : {}) } };
+      return { snippets: applyContextOrdering(snippets, (snippet) => snippet.id, result.ordering), order: { order: 'relevance', ...(result.decisionId ? { decisionId: result.decisionId } : {}) } };
+    } catch {
+      return { snippets, order: { order: 'recency', orderFallback: 'unexpected_response' } };
+    }
   }
 
   /**
