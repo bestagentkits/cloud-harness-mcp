@@ -388,7 +388,7 @@ export type AgentManagerDependencies = {
    * project-bound workspace, within `maxBytes`; undefined when the workspace has no project, the
    * project turned injection off, or nothing fits. Never throws for a missing project.
    */
-  projectKnowledge?: ((request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number }) => { text: string; report: ProjectKnowledgeReport } | undefined) | undefined;
+  projectKnowledge?: ((request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number; task?: string; signal?: AbortSignal }) => Promise<{ text: string; report: ProjectKnowledgeReport } | undefined> | { text: string; report: ProjectKnowledgeReport } | undefined) | undefined;
   /**
    * Runs once an agent generation reached a terminal status and its trace is finished, to offer an
    * owner-reviewable knowledge suggestion. Its failures never affect the agent.
@@ -1115,7 +1115,8 @@ export class AgentManager {
     repositoryId?: string
   ): Promise<string> {
     if (repositoryContext === 'none') return prompt;
-    prompt = this.withProjectKnowledge(record, prompt, session, repositoryId);
+    // Only awaited when a knowledge source is wired, so admission without one keeps its timing.
+    if (this.dependencies.projectKnowledge) prompt = await this.withProjectKnowledge(record, prompt, session, repositoryId);
     if (!this.dependencies.repositoryGuidance) return prompt;
     let resolved: Awaited<ReturnType<AgentRepositoryGuidance>>;
     try {
@@ -1169,7 +1170,7 @@ export class AgentManager {
    * guidance budget leaves for the task (so guidance keeps the rest), capped by the project's own
    * byte limit. A `project_knowledge` log event records item ids, kinds, scopes and digests only.
    */
-  private withProjectKnowledge(record: AgentRecord, prompt: string, session?: { bytes: number; messages: unknown[] }, repositoryId?: string): string {
+  private async withProjectKnowledge(record: AgentRecord, prompt: string, session?: { bytes: number; messages: unknown[] }, repositoryId?: string): Promise<string> {
     if (!this.dependencies.projectKnowledge) return prompt;
     const promptBytes = Buffer.byteLength(prompt, 'utf8');
     const room = Math.max(0, Math.floor(Math.min(
@@ -1177,17 +1178,23 @@ export class AgentManager {
       AGENT_START_PROMPT_MAX_BYTES - promptBytes - 2_048,
       session ? Math.floor(startRecordHeadroom({ bytes: session.bytes, messageCount: session.messages.length }, prompt) / 6) : Infinity
     ) / 2));
-    const block = this.dependencies.projectKnowledge({
+    // The task is offered for relevance ranking; the block keeps its bound whatever the order. A
+    // cancelled spawn aborts this signal, so it makes no ranking call.
+    const signal = this.launchAborts.get(record.id)?.signal;
+    const block = await this.dependencies.projectKnowledge({
       ownerId: record.ownerId,
       workspaceId: record.workspaceId,
       ...(repositoryId ? { repositoryId } : {}),
-      maxBytes: room
+      maxBytes: room,
+      task: prompt,
+      ...(signal ? { signal } : {})
     });
     if (!block) return prompt;
     const eventLimit = Math.min(this.config.limits.maxLogEventBytes, Math.floor(record.budget.maxOutputBytes / 4));
     let serialized = JSON.stringify(block.report);
     if (Buffer.byteLength(serialized, 'utf8') > eventLimit) {
-      serialized = JSON.stringify({ projectId: block.report.projectId, injected: block.report.injected.length, skipped: block.report.skipped, bytes: block.report.bytes, listsOmitted: true });
+      const { projectId, skipped, bytes, order, decisionId, orderFallback } = block.report;
+      serialized = JSON.stringify({ projectId, injected: block.report.injected.length, skipped, bytes, order, decisionId, orderFallback, listsOmitted: true });
     }
     if (Buffer.byteLength(serialized, 'utf8') <= eventLimit) {
       try {

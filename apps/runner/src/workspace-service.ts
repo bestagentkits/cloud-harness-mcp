@@ -155,6 +155,7 @@ import {
   githubUserPermissionRefusal, isGitHubCredentialRejection, isGitHubSamlRefusal, redactCredentials
 } from './github-user-lane.js';
 import { FailureIntelligence } from './decision-plane/failure-intelligence.js';
+import { applyContextOrdering, selectContext } from './decision-plane/context-selector.js';
 import type { DecisionPlane } from './decision-plane/decision-plane.js';
 import {
   hasGitHubFallbackCredential,
@@ -840,6 +841,7 @@ export class WorkspaceService {
   private taskRecipes: TaskRecipeStore | undefined;
   private readonly metadata?: MetadataStore | undefined;
   private failureIntelligence?: FailureIntelligence | undefined;
+  private decisionPlane?: DecisionPlane | undefined;
   /** Workspace-independent organization repository creation through the principal's App installation. */
   readonly repositoryCreator: GitHubRepositoryCreator;
   /** Workspace-independent listing of the GitHub repositories the principal can open. */
@@ -1071,6 +1073,7 @@ export class WorkspaceService {
 
   /** Attaches the Decision Plane. Without it every failure keeps only its deterministic classification. */
   useDecisionPlane(plane: DecisionPlane): void {
+    this.decisionPlane = plane;
     this.failureIntelligence = new FailureIntelligence(plane);
   }
 
@@ -1295,8 +1298,15 @@ export class WorkspaceService {
    * knowledge store: the project's own items, newest first, then the repository-scoped items of the
    * guided checkout (including copies of legacy repository memories). Each item passes the
    * workspace secret redactor before it is measured or placed.
+   *
+   * The block is composed in recency order first. Only when that order skipped or truncated an item,
+   * so that a different order could change what fits, and with the `context-selection` Decision Plane
+   * purpose and a task, are the items ranked by relevance to the task and the guided repository's
+   * name and the block composed again in that order. Any Decision Plane failure, a cancelled spawn,
+   * or the purpose being off keeps the recency order. Ranking only reorders: it never adds or drops
+   * an item, and the bound, redaction and labels are unchanged.
    */
-  projectKnowledgeBlock(request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number }): { text: string; report: ProjectKnowledgeReport } | undefined {
+  async projectKnowledgeBlock(request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number; task?: string; signal?: AbortSignal }): Promise<{ text: string; report: ProjectKnowledgeReport } | undefined> {
     const metadata = this.metadata;
     if (!metadata) return undefined;
     const record = this.store.byId(request.workspaceId);
@@ -1319,7 +1329,51 @@ export class WorkspaceService {
       snippets.push({ id: item.id, kind: item.kind, scope: 'repository', title: item.title, content: item.content });
     }
     const redactor = this.getRedactor(record.id);
-    return composeProjectKnowledgeBlock(projectId, snippets, limit, (value) => redactor.sanitizeString(value));
+    const compose = (ordered: readonly ProjectKnowledgeSnippet[]) => composeProjectKnowledgeBlock(projectId, ordered, limit, (value) => redactor.sanitizeString(value));
+    const recency = compose(snippets);
+    // Everything fits whole (or nothing fits at all): no order can change the block, so nothing is sent.
+    if (!recency || (recency.report.skipped === 0 && recency.report.injected.every((entry) => !entry.truncated))) {
+      return recency ? { text: recency.text, report: { ...recency.report, order: 'recency' } } : undefined;
+    }
+    const ranked = await this.rankProjectKnowledge(request.ownerId, record.id, snippets, request.task, guided?.repositoryUrl ?? record.repositoryUrl, request.signal);
+    if (ranked.order.order !== 'relevance') return { text: recency.text, report: { ...recency.report, ...ranked.order } };
+    const block = compose(ranked.snippets);
+    return block ? { text: block.text, report: { ...block.report, ...ranked.order } } : { text: recency.text, report: { ...recency.report, order: 'recency' } };
+  }
+
+  /**
+   * Orders knowledge snippets by relevance to the task through the Decision Plane, or keeps them in
+   * recency order. The provider sees the task, the repository's name (not its owner or host) and a
+   * short text per snippet, each redacted whole with the workspace's secrets; snippet ids stay here.
+   * Never throws, makes no call for a cancelled spawn, and waits at most the plane's own bounded call
+   * timeout; the plane's per-owner rate limit applies, and a limited call keeps the recency order.
+   */
+  private async rankProjectKnowledge(
+    ownerId: string,
+    workspaceId: string,
+    snippets: ProjectKnowledgeSnippet[],
+    task: string | undefined,
+    repositoryUrl: string | null | undefined,
+    signal: AbortSignal | undefined
+  ): Promise<{ snippets: ProjectKnowledgeSnippet[]; order: Pick<ProjectKnowledgeReport, 'order' | 'decisionId' | 'orderFallback'> }> {
+    const recency = { snippets, order: { order: 'recency' as const } };
+    const plane = this.decisionPlane;
+    if (!plane || snippets.length < 2 || !task?.trim()) return recency;
+    if (signal?.aborted) return { snippets, order: { order: 'recency', orderFallback: 'cancelled' } };
+    try {
+      const repositoryName = repositoryNameOf(repositoryUrl);
+      const result = await selectContext(plane, {
+        ownerId,
+        task: `${repositoryName ? `Repository: ${repositoryName}\n` : ''}Task: ${task}`,
+        candidates: snippets.map((snippet) => ({ id: snippet.id, text: `${snippet.scope} ${snippet.kind}: ${snippet.title}\n${snippet.content}` })),
+        secrets: () => this.redactionSecrets(workspaceId),
+        ...(signal ? { signal } : {})
+      });
+      if (!result.applied) return { snippets, order: { order: 'recency', ...(result.reason ? { orderFallback: result.reason } : {}) } };
+      return { snippets: applyContextOrdering(snippets, (snippet) => snippet.id, result.ordering), order: { order: 'relevance', ...(result.decisionId ? { decisionId: result.decisionId } : {}) } };
+    } catch {
+      return { snippets, order: { order: 'recency', orderFallback: 'unexpected_response' } };
+    }
   }
 
   /**
@@ -9032,4 +9086,17 @@ function normalizePushRefspec(refspec: string | undefined, defaultBranch: string
     ? destination
     : `refs/heads/${destination}`;
   return `${source}:${normalizedDestination}`;
+}
+
+/**
+ * The last path segment of a repository URL without `.git`, or '' when there is none or the URL does
+ * not parse. Only this leaves the runner for relevance ranking: never the host, owner, query or hash.
+ */
+export function repositoryNameOf(repositoryUrl: string | null | undefined): string {
+  if (!repositoryUrl) return '';
+  try {
+    return (new URL(repositoryUrl).pathname.split('/').filter(Boolean).pop() ?? '').replace(/\.git$/u, '');
+  } catch {
+    return '';
+  }
 }

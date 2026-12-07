@@ -907,8 +907,12 @@ or count bound. It only reorders what the caller offered, and any failure keeps
 the caller's deterministic order. It ranks at most 24 candidates and sends
 each candidate text once, cut to 300 bytes, with the task cut to 2,000 bytes,
 so the largest request stays under the provider's 16,384-byte body limit. The
-`autonomous` profile does not enable it. No runner path consults it yet: the
-project knowledge block of issue #795 is its first caller. It is built by
+`autonomous` profile does not enable it. Its caller is the
+[project knowledge block](mcp-api.md#project-knowledge-at-admission), which it
+ranks against the agent's task when the newest-first block does not fit
+whole. Its calls count against the shared per-owner Decision Plane rate limit
+(120 a minute across all purposes); a limited call keeps the caller's order.
+It is built by
 [`apps/runner/src/decision-plane/context-selector.ts`](../apps/runner/src/decision-plane/context-selector.ts).
 Before rolling back to a release that predates `execution-risk` or
 `context-selection`, remove it from `DECISION_PLANE_PURPOSES`: older runners
