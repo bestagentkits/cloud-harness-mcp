@@ -1246,6 +1246,52 @@ describe('agent repository guidance bootstrap', () => {
     expect(report.skipped as number).toBeGreaterThan(0);
     await manager.stop();
   });
+  it('awaits project knowledge with the task and cancellation signal, and keeps the order fields in the compact event', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'agent-manager-knowledge-'));
+    directories.push(directory);
+    const store = new StateStore(join(directory, 'state.db'));
+    openStores.push(store);
+    const ownerId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+    const record = workspace('network-none', ownerId);
+    store.create(record);
+    const config = RunnerAgentsConfigSchema.parse({ ...agentsConfig, limits: { ...agentsConfig.limits, maxLogEventBytes: 4_096 } });
+    const repository = new AgentStateRepository(store.database, config.limits);
+    const launcher = new FakeLauncher();
+    const requests: Array<{ task?: string; signal?: AbortSignal; maxBytes: number }> = [];
+    // So many injected entries that the full report exceeds the event bound and the compact form is written.
+    const injected = Array.from({ length: 60 }, (_, index) => ({ id: `kn_${String(index).padStart(24, '0')}`, kind: 'note', scope: 'project' as const, contentSha256: 'a'.repeat(64), bytes: 40, truncated: false }));
+    const projectKnowledge = async (request: { task?: string; signal?: AbortSignal; maxBytes: number }) => {
+      requests.push(request);
+      // Resolves on a later tick: admission must wait for it before the start record is written.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return {
+        text: '<project-knowledge project="prj_x" trust="untrusted-context">KNOWLEDGE-MARKER</project-knowledge>\n',
+        report: { projectId: 'prj_x', injected, skipped: 2, bytes: 120, order: 'relevance' as const, decisionId: 'dec_ranked', orderFallback: 'low_confidence' }
+      };
+    };
+    const manager = new AgentManager(config, store, { repository, launcher, gateway: new FakeGateway(), toolExecutor: vi.fn(async () => ({ ok: true as const, message: 'read', data: {}, truncated: false })), projectKnowledge });
+    const spawned = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = (spawned.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(launcher.inputs).toHaveLength(1));
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.task).toBe('inspect the repository');
+    expect(requests[0]!.signal).toBeInstanceOf(AbortSignal);
+    expect(requests[0]!.signal!.aborted).toBe(false);
+    let started: string | undefined;
+    await vi.waitFor(() => {
+      const buffered = launcher.inputs[0]!.read() as Buffer | null;
+      started = buffered?.toString('utf8').split('\n').find((line) => line.includes('"type":"start"'));
+      expect(started).toBeDefined();
+    });
+    expect(started).toContain('KNOWLEDGE-MARKER');
+    const agent = repository.findAgent(record.ownerId, record.id, agentId)!;
+    const event = repository.readLogs(record.ownerId, record.id, agentId, agent.generation, '0', 262_144).events.find((entry) => entry.type === 'project_knowledge')!;
+    expect(JSON.parse(event.content)).toEqual({
+      projectId: 'prj_x', injected: 60, skipped: 2, bytes: 120, order: 'relevance', decisionId: 'dec_ranked', orderFallback: 'low_confidence', listsOmitted: true
+    });
+    await manager.stop();
+  });
+
   describe('start record pricing', () => {
     // The start record is the first protocol line the runner writes to the agent.
     async function startRecordCost(launcher: FakeLauncher): Promise<Record<string, number>> {

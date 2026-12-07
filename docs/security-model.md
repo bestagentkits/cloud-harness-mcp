@@ -2056,8 +2056,11 @@ the owner has stored a TypeSafe integration key.
   caller's task text (at most 2,000 bytes) and a short text per candidate (at
   most 300 bytes, up to 24 candidates, each sent once); candidate ids stay in
   the runner and candidates are addressed by position, so the largest request
-  stays under the provider's 16,384-byte body limit.
-  For `supervision`: counters of the
+  stays under the provider's 16,384-byte body limit. Its caller, the project
+  knowledge block, sends the agent's task, the repository URL's last path
+  segment (never its host, owner, query or fragment) and each knowledge
+  item's scope, kind, title and the start of its content, and only when the
+  newest-first block does not fit whole. For `supervision`: counters of the
   run (tool calls, failures, the failure streak, successful mutations,
   distinct recent calls, elapsed seconds, the stuck-loop guard's state) and,
   for each of the last twelve calls, a fixed operation name and a runner error
