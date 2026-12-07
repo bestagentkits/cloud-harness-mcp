@@ -2044,10 +2044,11 @@ the owner has stored a TypeSafe integration key.
   package ecosystem from a fixed list (anything else is `other`), diff size
   and test result). Paths, arguments, branch, repository and package names and the
   action's free-text reason are not sent. For `context-selection`: the
-  caller's task text (at most 2,000 characters) and a short text per candidate
-  (at most 300 characters, up to 24 candidates); candidate ids stay in the
-  runner and candidates are addressed by position. Repository contents are
-  never sent.
+  caller's task text (at most 2,000 bytes) and a short text per candidate (at
+  most 300 bytes, up to 24 candidates, each sent once); candidate ids stay in
+  the runner and candidates are addressed by position, so the largest request
+  stays under the provider's 16,384-byte body limit. Repository contents are
+  never sent. The `autonomous` deployment profile does not enable this purpose.
 - **Redaction fails closed, and comes before any cut.** Output and
   descriptions are redacted whole and only then shortened, so a secret that
   straddles the cut is replaced, never left as an unrecognised fragment. Every
@@ -2055,7 +2056,8 @@ the owner has stored a TypeSafe integration key.
   credential patterns (bearer tokens, prefixed API keys, JWTs).
   `failure-classification` also removes the workspace secret snapshot and the
   transient GitHub action token, and a `context-selection` caller passes the
-  secrets of the workspace it ranks for. If any of those cannot be read, nothing is
+  secrets of the workspace it ranks for. The provider redacts every caller
+  text a second time before egress, question wording included. If any of those cannot be read, nothing is
   sent. The key and endpoint allowlist stay in
   [`apps/runner/src/decision-plane/jev-provider.ts`](../apps/runner/src/decision-plane/jev-provider.ts),
   inside the runner.

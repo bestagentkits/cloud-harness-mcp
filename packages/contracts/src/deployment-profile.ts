@@ -34,6 +34,13 @@ const STANDARD_FLAGS: readonly ProfileFlag[] = [
   { name: 'AGENT_EVENTS_V2', value: 'true' }
 ];
 
+/**
+ * The Decision Plane purposes the autonomous profile turns on. `context-selection` stays out until it
+ * has an owner-level switch of its own: an owner who stored a TypeSafe key only for skill suggestions
+ * must take a step of their own before project-knowledge text is sent to the provider.
+ */
+export const AUTONOMOUS_DECISION_PURPOSES: readonly string[] = IMPLEMENTED_DECISION_PURPOSES.filter((purpose) => purpose !== 'context-selection');
+
 const AUTONOMOUS_FLAGS: readonly ProfileFlag[] = [
   ...STANDARD_FLAGS,
   { name: 'AGENT_POLICIES_ENABLED', value: 'true' },
@@ -44,7 +51,7 @@ const AUTONOMOUS_FLAGS: readonly ProfileFlag[] = [
   { name: 'AGENT_MISSIONS_ENABLED', value: 'true' },
   // Each purpose still runs only for an owner who stored a TypeSafe key, and `TYPESAFE_EGRESS=off`
   // stops every call; `execution-risk` also needs the owner to enable the advisor in policy.
-  { name: 'DECISION_PLANE_PURPOSES', value: IMPLEMENTED_DECISION_PURPOSES.join(',') }
+  { name: 'DECISION_PLANE_PURPOSES', value: AUTONOMOUS_DECISION_PURPOSES.join(',') }
 ];
 
 const PROFILE_FLAGS: Readonly<Record<DeploymentProfile, readonly ProfileFlag[]>> = {
