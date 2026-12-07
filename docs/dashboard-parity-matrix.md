@@ -988,6 +988,7 @@ parity:
 | No Playwright case for partial or binary file reads | add | [#706](https://github.com/bestagentkits/cloud-harness-mcp/issues/706) |
 | Agent runtime settings (#681), event subscriptions and decision-plane status (#494), agent spawn (#393) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
 | Artifact restore (#512) | not a Classic gap (Classic has no UI); added to React only | `features/artifacts/restore-dialog.tsx` |
+| Supervision advice (#333): `agent_status.supervision.advice`, projected by `supervisionProjection` in `apps/api/src/dashboard-response.ts` | not a Classic gap (Classic has no UI); added to React only as an advisory label with no action | `features/agents/agent-mission.tsx` |
 
 Server-produced Dashboard links (`SERVER_DEEP_LINKS` in
 `classic-parity.test.ts`): runner notifications link to agents, approvals,

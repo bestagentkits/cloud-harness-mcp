@@ -59,7 +59,17 @@ export type AgentMission = {
   definitionOfDone?: { recipes?: string[]; allowCiChanges?: boolean; timeoutMs?: number } | null;
 };
 export type AgentWorktree = { name?: string; branch?: string; baseSha?: string | null; state?: string };
-export type AgentSupervision = { repeatedFailures?: number; steered?: boolean };
+/** An advisory Decision Plane suggestion: it never cancels or steers the run. */
+export type AgentSupervisionAdvice = {
+  advisory?: true;
+  decisionId?: string;
+  action?: 'continue' | 'steer' | 'cancel';
+  confidence?: number;
+  looping?: number;
+  toolCalls?: number;
+  evaluatedAt?: string;
+};
+export type AgentSupervision = { repeatedFailures?: number; steered?: boolean; advice?: AgentSupervisionAdvice };
 
 export type AgentRecipeEvidence = { name?: string; ok?: boolean; exitCode?: number | null; errorCode?: string | null; durationMs?: number; outputTail?: string };
 export type AgentVerification = {
