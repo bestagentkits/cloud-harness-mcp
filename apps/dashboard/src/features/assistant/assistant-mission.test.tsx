@@ -82,8 +82,8 @@ describe('mission page actions', () => {
       expect(setup(pageId).actions.map((action) => action.name)).not.toContain('prepare_mission_start');
     }
     expect(setup('overview').action('prepare_mission_start').sensitivity).toBe('mutate');
-    expect(setup('overview').action('prepare_mission_start').parameters.required).toEqual(expect.arrayContaining(['prompt', 'workspaceId']));
-    expect(setup('workspace', { workspaceId: WORKSPACE }).action('prepare_mission_start').parameters.properties).not.toHaveProperty('workspaceId');
+    expect(setup('overview').action('prepare_mission_start').parameters?.required).toEqual(expect.arrayContaining(['prompt', 'workspaceId']));
+    expect(setup('workspace', { workspaceId: WORKSPACE }).action('prepare_mission_start').parameters?.properties).not.toHaveProperty('workspaceId');
   });
 
   it('sends nothing before the owner confirms, then tracks the started mission', async () => {
