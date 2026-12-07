@@ -70,6 +70,13 @@ items of the workspace's repository (scope **Repository**), before their task. T
 redacted, and it is labelled as reference data: it never grants a permission
 or overrides the task or your policy.
 
+Newest items come first. If the operator lists `context-selection` in
+`DECISION_PLANE_PURPOSES` and you stored a TypeSafe key, the items are first
+ranked by relevance to the agent's task, so the most relevant ones fit within
+the size limit. Only the task, the repository's name and a short redacted text
+per item are sent for that; item ids, repository owner and host stay on your
+server. If ranking is off or fails, agents get the newest-first order.
+
 ## Knowledge suggestions
 
 When an agent run in a project workspace fails, times out, hits a limit, is

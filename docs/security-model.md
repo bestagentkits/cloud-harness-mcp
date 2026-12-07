@@ -2049,6 +2049,9 @@ the owner has stored a TypeSafe integration key.
   the runner and candidates are addressed by position, so the largest request
   stays under the provider's 16,384-byte body limit. Repository contents are
   never sent. The `autonomous` deployment profile does not enable this purpose.
+  Its caller, the project knowledge block, sends the agent's task, the
+  repository's last path segment (not its owner or host) and each knowledge
+  item's scope, kind, title and the start of its content.
 - **Redaction fails closed, and comes before any cut.** Output and
   descriptions are redacted whole and only then shortened, so a secret that
   straddles the cut is replaced, never left as an unrecognised fragment. Every

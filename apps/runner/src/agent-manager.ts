@@ -1190,7 +1190,8 @@ export class AgentManager {
     const eventLimit = Math.min(this.config.limits.maxLogEventBytes, Math.floor(record.budget.maxOutputBytes / 4));
     let serialized = JSON.stringify(block.report);
     if (Buffer.byteLength(serialized, 'utf8') > eventLimit) {
-      serialized = JSON.stringify({ projectId: block.report.projectId, injected: block.report.injected.length, skipped: block.report.skipped, bytes: block.report.bytes, listsOmitted: true });
+      const { projectId, skipped, bytes, order, decisionId, orderFallback } = block.report;
+      serialized = JSON.stringify({ projectId, injected: block.report.injected.length, skipped, bytes, order, decisionId, orderFallback, listsOmitted: true });
     }
     if (Buffer.byteLength(serialized, 'utf8') <= eventLimit) {
       try {

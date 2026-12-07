@@ -285,6 +285,18 @@ permissions. Each item carries its id, kind and scope, and the
 what was sent, never the text. It is skipped when the spawn sets
 `repositoryContext: "none"` or the project turns `knowledge.inject` off.
 
+When the operator enables the `context-selection` Decision Plane purpose and the
+owner stored a TypeSafe key, the runner first ranks the items by relevance to
+the agent's task and the repository's name, and only then applies the byte
+bound, so the most relevant notes are the ones that fit. Ranking only
+reorders: it never adds or drops an item, and the bound, redaction, provenance
+and label stay the same. The purpose off, a missing key or task, or any
+Decision Plane failure keeps the newest-first order, and admission waits at
+most the plane's bounded call timeout. The `project_knowledge` event records
+`order` (`relevance` or `recency`), the `decisionId` of the ranking decision,
+and `orderFallback`, the reason the runner kept recency when a ranking was
+attempted.
+
 ### Knowledge kinds, repository scope and the memories_* aliases
 
 Knowledge items have four kinds: `memory` (a fact), `note` (free-form
