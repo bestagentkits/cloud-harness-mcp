@@ -1,3 +1,10 @@
+# [2.8.0-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0...v2.8.0-beta.1) (2026-12-07)
+
+
+### Features
+
+* **decision-plane:** add the context-selection purpose ([#812](https://github.com/bestagentkits/cloud-harness-mcp/issues/812)) ([e83540b](https://github.com/bestagentkits/cloud-harness-mcp/commit/e83540b4fe995bca91a121d73828fa9416aaf591))
+
 # [2.7.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.6.0...v2.7.0) (2026-12-07)
 
 
