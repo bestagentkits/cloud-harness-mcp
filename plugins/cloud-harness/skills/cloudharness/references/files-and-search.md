@@ -138,6 +138,8 @@ Move or rename one entry below the workspace root.
   check both paths before retrying (remove an empty leftover directory first
   with `files_delete` and `recursive: true`).
 - Moving an entry to the same path succeeds without changing it.
+- A case-only rename (`Foo.txt` to `foo.txt`) renames the entry in place, also
+  on a case-insensitive file system where both names resolve to it.
 
 <!-- cloudharness-tool:files_mkdir -->
 ### `files_mkdir`
