@@ -458,13 +458,53 @@ export type ApprovalAgentDetail = {
   payloadHash: string | null;
   diff: { files: number | null; additions: number | null; deletions: number | null } | null;
   /**
-   * A review bundle's staged entries: path, whether the edit creates the file and its line counts, never
-   * content. Present only on a bundle approval while its entries are kept.
+   * A review bundle's staged entries: path, whether the edit creates the file, its line counts and the
+   * runner's bounded, redacted diff preview. Present only on a bundle approval while its entries are kept.
    */
   bundle?: { entryCount: number; entries: ApprovalBundleEntry[] };
 };
 
-export type ApprovalBundleEntry = { path: string; created: boolean; additions: number | null; deletions: number | null };
+export type ApprovalBundleEntry = {
+  path: string; created: boolean; additions: number | null; deletions: number | null;
+  /** Absent when the runner sent none (an older runner) or an unrecognized shape. */
+  preview?: ApprovalDiffPreview;
+};
+
+/** Why a staged edit shows no diff; the runner's reasons, in words for the owner. */
+export const APPROVAL_PREVIEW_WITHHELD_TEXT = {
+  credential_path: 'Diff hidden: the path looks like a credential file.',
+  credential_content: 'Diff hidden: the change contains a private key block.',
+  binary: 'Diff hidden: binary content.',
+  unavailable: 'Diff unavailable: the original file was too large to keep.',
+  budget: 'Diff not shown: the preview limit for this bundle is used up.'
+} as const;
+
+export type ApprovalDiffPreview =
+  | { state: 'shown'; text: string; truncated: boolean }
+  | { state: 'withheld'; reason: keyof typeof APPROVAL_PREVIEW_WITHHELD_TEXT };
+
+/** The contract's bound on one preview; a longer text is refused rather than rendered. */
+const MAX_PREVIEW_CHARS = 4_000;
+
+function previewFrom(value: unknown): ApprovalDiffPreview | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  if (raw.state === 'shown' && typeof raw.text === 'string' && raw.text.length <= MAX_PREVIEW_CHARS) {
+    return { state: 'shown', text: raw.text, truncated: raw.truncated === true };
+  }
+  if (raw.state === 'withheld' && typeof raw.reason === 'string' && Object.hasOwn(APPROVAL_PREVIEW_WITHHELD_TEXT, raw.reason)) {
+    return { state: 'withheld', reason: raw.reason as keyof typeof APPROVAL_PREVIEW_WITHHELD_TEXT };
+  }
+  return undefined;
+}
+
+/** How one preview line reads: a hunk header, an added, a removed or a context line. */
+export function approvalPreviewLineKind(line: string): 'hunk' | 'add' | 'remove' | 'context' {
+  if (line.startsWith('@@')) return 'hunk';
+  if (line.startsWith('+')) return 'add';
+  if (line.startsWith('-')) return 'remove';
+  return 'context';
+}
 
 const count = (value: unknown, fallback: number): number => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback);
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []);
@@ -498,7 +538,11 @@ function bundleFrom(value: unknown): Pick<ApprovalAgentDetail, 'bundle'> {
     if (!entry || typeof entry !== 'object') return [];
     const fields = entry as Record<string, unknown>;
     if (typeof fields.path !== 'string') return [];
-    return [{ path: fields.path, created: fields.created === true, additions: nullableCount(fields.additions), deletions: nullableCount(fields.deletions) }];
+    const preview = previewFrom(fields.preview);
+    return [{
+      path: fields.path, created: fields.created === true, additions: nullableCount(fields.additions), deletions: nullableCount(fields.deletions),
+      ...(preview ? { preview } : {})
+    }];
   });
   return { bundle: { entryCount: Math.max(count(raw.entryCount, entries.length), entries.length), entries } };
 }
@@ -548,3 +592,21 @@ export const approvalFeedApi = {
       expectedVersion: preview.expectedVersion, scopeWarning: String(preview.scopeWarning ?? '') };
   }
 };
+
+export type AdvisoryRisk = { level: 'low' | 'medium' | 'high' | 'critical'; confidence: number | null };
+
+const RISK_LEVELS: ReadonlySet<string> = new Set(['low', 'medium', 'high', 'critical']);
+
+/**
+ * The Decision Plane's advisory risk for an approval, as the scalar projection the feed carries (a level
+ * and a confidence, never prompt or answer text). Undefined when the item has none or an unknown shape:
+ * a missing assessment is shown as nothing, never as a default level.
+ */
+export function advisoryRiskOf(value: unknown): AdvisoryRisk | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as { level?: unknown; confidence?: unknown };
+  if (typeof raw.level !== 'string' || !RISK_LEVELS.has(raw.level)) return undefined;
+  const confidence = typeof raw.confidence === 'number' && Number.isFinite(raw.confidence) && raw.confidence >= 0 && raw.confidence <= 1
+    ? raw.confidence : null;
+  return { level: raw.level as AdvisoryRisk['level'], confidence };
+}

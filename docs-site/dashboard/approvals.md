@@ -28,7 +28,10 @@ for your decision.
 The **Waiting on you** section comes first. It lists every pending request from all
 sources in one place, grouped by kind (**Agent actions**, **Privilege requests**,
 **Package plans**, **Activation requests**, **Reconnect requests**), with the workspace,
-when it was requested and expires, and the shortened digest. The detailed sections for
+when it was requested and expires, and the shortened digest. When the execution-risk
+advisor assessed an agent action, its card also shows an advisory badge such as
+*Risk: high · advisory*; it is information only, the policy gate decides, and a card
+without an assessment shows no badge. The detailed sections for
 each kind follow below it. It shows the 50 newest pending requests; decide some to see
 older ones. The section tells *could not be loaded* (requests may still be waiting) apart
 from *nothing is waiting*.
@@ -64,10 +67,15 @@ A file edit the policy holds for approval does not stop the agent. The edit is s
 runner, outside the workspace, and the agent carries on with the rest of its task without
 seeing it on disk. When the agent finishes successfully, one **Review bundle** request
 appears here, for example *Review bundle: 3 deferred edits (+42 -7)*. **Details** lists
-every staged path, whether it is a new or a modified file, and its added and removed
-lines. File contents and diffs are never shown here, so you decide on the paths and the size
-of each change. If you need to read a change before it lands, deny the bundle and have the
-agent make the change where you can review it, for example in a pull request.
+every staged path, whether it is a new or a modified file, its added and removed lines, and
+a short diff preview of the changed lines with a few lines of context. Credential-like text
+in a preview is replaced by `[REDACTED]` before it is shortened, and a long preview ends
+with a note that it was cut. No preview is shown for a credential file (such as `.env` or a
+key file), for content that still looks like a private key, for binary files, or once the
+bundle's preview space is used up; the card says why instead. Previews are shown as plain
+text and are not kept in browser storage. If you need to read more of a change before it
+lands, deny the bundle and have the agent make the change where you can review it, for
+example in a pull request.
 
 Agents started with `ship` or `remediate` do not get a review bundle: they publish right
 after the agent finishes, so their held edits ask and wait one at a time as described above.
