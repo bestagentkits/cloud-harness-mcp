@@ -31,7 +31,8 @@ const PATTERN_REDACTIONS: ReadonlyArray<{ pattern: RegExp; placeholder: string }
   { pattern: /\b(?:sk|pk|ts|rk|ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{16,}/g, placeholder: '[REDACTED_KEY]' }
 ];
 /**
- * JWTs run after the patterns above, as a linear scan equivalent to
+ * JWTs run before the patterns above, so a key shape inside a segment cannot break the JWT match and
+ * leave its other segments in clear. The scan is linear and equivalent to
  * `\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`, which backtracks quadratically
  * on a long `-eyJ` run.
  */
@@ -129,16 +130,15 @@ export function redactSecrets(input: {
       }
     }
 
-    let text = snapshot;
+    const jwt = redactJwtShapes(snapshot, JWT_REDACTION);
+    let text = jwt.text;
+    count += jwt.count;
     for (const rule of PATTERN_REDACTIONS) {
       text = text.replace(rule.pattern, () => {
         count += 1;
         return rule.placeholder;
       });
     }
-    const jwt = redactJwtShapes(text, JWT_REDACTION);
-    text = jwt.text;
-    count += jwt.count;
     return { ok: true, text, count };
   } catch {
     return { ok: false };

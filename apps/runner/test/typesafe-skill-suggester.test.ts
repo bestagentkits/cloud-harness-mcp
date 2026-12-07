@@ -102,6 +102,11 @@ describe('prompt redaction', () => {
       .toEqual({ ok: true, text: 'see -[REDACTED_JWT]-- and eyJabcdefghij.short.abcdefghijk', count: 1 });
   });
 
+  it('redacts a whole JWT whose segment contains a key shape', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIi-sk_ABCDEFGHIJKLMNOPQRS.c2lnbmF0dXJlLXZhbHVl';
+    expect(redactSecrets({ text: `x ${jwt} y` })).toEqual({ ok: true, text: 'x [REDACTED_JWT] y', count: 1 });
+  });
+
   it('redacts 1 MiB of JWT-shaped text in linear time', () => {
     const hostile = ['-eyJ'.repeat(262_144), `eyJ${'a'.repeat(9)}.`.repeat(80_660), `-eyJ${'a'.repeat(11)}.${'b'.repeat(11)}`.repeat(38_837)];
     for (const text of hostile) {
