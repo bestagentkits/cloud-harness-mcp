@@ -287,7 +287,7 @@ claim "nothing here" as an absolute.
 | POST | `/agents/:agentId/cancel` | router | bounded reason, confirm | yes | agent detail | `agents` | P3 |
 | GET | `/agents/:agentId/result` | router | — | — | React only: agent detail Mission section (`features/agents/agent-mission.tsx`) | `agents` | React-first |
 | POST | `/agents/:agentId/verify` | router | **idem** (R5), new key when the remediation choice changes | yes | React only: Verify mission on a mission root whose runner verdict asks for VERIFY or REMEDIATE | `agents` | React-first |
-| POST | `/workspaces/:workspaceId/missions` | router (`agent_spawn`, strict body: a root mission in the path workspace only; no parent, continuation, preset, ship, remediate, project or isolation) | **idem** (R5), one key per prepared request | — | React only: the assistant's `prepare_mission_start` on Home and the workspace cockpit, confirmed in the prepared-request dialog (`features/assistant/assistant-mission.ts`) | `agents` | React-first |
+| POST | `/workspaces/:workspaceId/missions` | router (`agent_spawn`, strict body: a root mission in the path workspace only, `proxyOperations` exactly the read or the edit set the assistant offers; no parent, continuation, preset, ship, remediate, project or isolation) | **idem** (R5), one key per prepared request | — | React only: the assistant's `prepare_mission_start` on Home and the workspace cockpit, confirmed in the prepared-request dialog (`features/assistant/assistant-mission.ts`) | `agents` | React-first |
 
 Idempotency (R5): React creates the key **once per intent** (when the form
 opens or on first input), keeps it across retries after a network failure,

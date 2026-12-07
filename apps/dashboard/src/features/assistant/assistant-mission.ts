@@ -16,7 +16,10 @@ import type { Agent } from '@/features/agents/agent-model';
  * nothing in browser storage.
  */
 
-/** Read-only tools a mission may use, plus spawning and reading its own members. */
+/**
+ * Read-only tools a mission may use, plus spawning and reading its own members. The BFF route accepts
+ * exactly this set or the edit set (`DASHBOARD_MISSION_*_OPERATIONS` in `apps/api/src/dashboard-router.ts`).
+ */
 export const MISSION_READ_OPERATIONS = ['files_list', 'files_read', 'grep_search', 'git_status', 'git_diff', 'git_log', 'mission_spawn', 'mission_status'] as const;
 /** Edit access adds file writes and commands; the policy gate still decides each call. */
 export const MISSION_EDIT_OPERATIONS = [...MISSION_READ_OPERATIONS, 'files_write', 'files_apply_patch', 'files_write_batch', 'files_mkdir', 'exec_run'] as const;

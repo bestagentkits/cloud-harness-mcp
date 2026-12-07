@@ -80,11 +80,25 @@ function principal(request: DashboardRequest, response: Response): RunnerPrincip
  * The fields a Dashboard mission start may set; `agent_spawn` validates their values. Anything else,
  * `workspaceId` aside (it must match the path), is refused.
  */
+/**
+ * The only tool sets the Dashboard's mission start offers (`apps/dashboard/src/features/assistant/assistant-mission.ts`):
+ * read-only, or read plus edit. Any other list is refused here, so "read-only unless you ask for edits"
+ * holds for every request this route takes, not only for the ones the UI builds.
+ */
+export const DASHBOARD_MISSION_READ_OPERATIONS = Object.freeze(['files_list', 'files_read', 'grep_search', 'git_status', 'git_diff', 'git_log', 'mission_spawn', 'mission_status'] as const);
+export const DASHBOARD_MISSION_EDIT_OPERATIONS = Object.freeze([...DASHBOARD_MISSION_READ_OPERATIONS, 'files_write', 'files_apply_patch', 'files_write_batch', 'files_mkdir', 'exec_run'] as const);
+
+function isMissionOperationSet(operations: readonly string[]): boolean {
+  if (new Set(operations).size !== operations.length) return false;
+  return [DASHBOARD_MISSION_READ_OPERATIONS, DASHBOARD_MISSION_EDIT_OPERATIONS].some((allowed: readonly string[]) =>
+    allowed.length === operations.length && operations.every((operation) => allowed.includes(operation)));
+}
+
 const MissionStartBodySchema = z.object({
   workspaceId: z.string(),
   prompt: z.unknown(),
   idempotencyKey: z.unknown(),
-  proxyOperations: z.unknown(),
+  proxyOperations: z.array(z.string().max(64)).max(32).refine(isMissionOperationSet, 'must be the read or the edit operation set'),
   mission: z.record(z.string(), z.unknown()),
   profileId: z.unknown().optional(),
   ttlSeconds: z.unknown().optional(),

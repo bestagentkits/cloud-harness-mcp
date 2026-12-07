@@ -2,7 +2,7 @@ import { createServer, request as httpRequest, type Server } from 'node:http';
 import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApiConfig, RunnerPrincipalSelector, RunnerResponse } from '@cloud-harness/contracts';
-import { createDashboardRouter } from '../src/dashboard-router.js';
+import { createDashboardRouter, DASHBOARD_MISSION_EDIT_OPERATIONS, DASHBOARD_MISSION_READ_OPERATIONS } from '../src/dashboard-router.js';
 import type { DashboardRunnerClient } from '../src/dashboard-types.js';
 
 // The Dashboard assistant starts a mission through one BFF route. It accepts only a root mission in
@@ -27,7 +27,7 @@ const budget = { maxCostMicros: 20_000_000, maxInputTokens: 2_000_000, maxOutput
 const body = {
   prompt: 'Fix the flaky test and explain the cause.',
   idempotencyKey: 'dashboard-mission-0001',
-  proxyOperations: ['files_list', 'files_read', 'mission_spawn', 'mission_status'],
+  proxyOperations: [...DASHBOARD_MISSION_READ_OPERATIONS],
   mission: { budget },
   ttlSeconds: 3_600,
   maxCostMicros: 5_000_000
@@ -128,6 +128,26 @@ describe('dashboard mission start route', () => {
     expect((await start(headers, { ...body, mission: { budget: { ...budget, maxConcurrentChildren: 99 } } })).status).toBe(400);
     expect((await start(headers, { ...body, proxyOperations: [] })).status).toBe(400);
     expect(calls).toEqual([]);
+  });
+
+  it('accepts only the read or the edit operation set the Dashboard offers', async () => {
+    const headers = await mutationHeaders();
+    const edit = [...DASHBOARD_MISSION_EDIT_OPERATIONS].reverse();
+    expect((await start(headers, { ...body, proxyOperations: edit })).status).toBe(200);
+    for (const operations of [
+      [...DASHBOARD_MISSION_READ_OPERATIONS, 'git_push'],
+      [...DASHBOARD_MISSION_READ_OPERATIONS, 'files_write'],
+      DASHBOARD_MISSION_READ_OPERATIONS.slice(1),
+      [...DASHBOARD_MISSION_READ_OPERATIONS.slice(1), 'files_list', 'files_list'],
+      [...DASHBOARD_MISSION_EDIT_OPERATIONS, 'github_action'],
+      'files_list'
+    ]) {
+      const reply = await start(headers, { ...body, proxyOperations: operations });
+      expect(reply.status).toBe(400);
+      expect(reply.json.error).toBe('invalid_request');
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.input.proxyOperations).toEqual(edit);
   });
 
   it('refuses a body that names another workspace', async () => {

@@ -71,7 +71,8 @@ every staged path, whether it is a new or a modified file, its added and removed
 a short diff preview of the changed lines with a few lines of context. Credential-like text
 in a preview is replaced by `[REDACTED]` before it is shortened, and a long preview ends
 with a note that it was cut. No preview is shown for a credential file (such as `.env` or a
-key file), for content that still looks like a private key, for binary files, or once the
+key file), for a file that contains a private key anywhere, even if the edit is elsewhere in it, for
+binary files, or once the
 bundle's preview space is used up; the card says why instead. Previews are shown as plain
 text and are not kept in browser storage. If you need to read more of a change before it
 lands, deny the bundle and have the agent make the change where you can review it, for

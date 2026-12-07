@@ -475,7 +475,7 @@ export const APPROVAL_PREVIEW_WITHHELD_TEXT = {
   credential_path: 'Diff hidden: the path looks like a credential file.',
   credential_content: 'Diff hidden: the change contains a private key block.',
   binary: 'Diff hidden: binary content.',
-  unavailable: 'Diff unavailable: the original file was too large to keep.',
+  unavailable: 'Diff unavailable for this edit.',
   budget: 'Diff not shown: the preview limit for this bundle is used up.'
 } as const;
 

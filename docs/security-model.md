@@ -832,8 +832,8 @@ runner publishes":
   counts and, in the owner-only approval detail, one bounded line diff per
   entry: the runner redacts credential-shaped text in the whole diff before
   cutting it at a line boundary, never previews a credential-like path, and
-  withholds a diff that is binary, still holds a private key block, has no
-  kept base, or exceeds the bundle's preview budget
+  withholds a diff that is binary, whose base or staged text holds a
+  private key marker anywhere, has no kept base, or exceeds the bundle's preview budget
   ([`bundle-diff-preview.ts`](../apps/runner/src/agent-governance/bundle-diff-preview.ts)).
   The Dashboard renders it as text from its in-memory query cache, never
   browser storage. `AGENT_APPROVAL_DEFER_ENABLED=false` returns to per-call approvals

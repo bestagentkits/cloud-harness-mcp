@@ -43,6 +43,20 @@ describe('review bundle diff previews', () => {
     expect(bundleEntryPreview(edit('src/huge.ts', null, 'x\n'), 10_000)).toEqual({ state: 'withheld', reason: 'unavailable' });
   });
 
+  it('withholds an edit inside a private key even when the hunk holds only key body lines', () => {
+    const body = Array.from({ length: 20 }, (_, index) => `MIIEvQIBADANBgkqhkiG9w0BAQEFAASC${String(index).padStart(4, '0')}abcdefghijklmnop`);
+    const key = (lines: string[]) => ['settings:', '  tls_key: |', '    -----BEGIN PRIVATE KEY-----', ...lines.map((line) => `    ${line}`), '    -----END PRIVATE KEY-----', 'port: 8080', ''].join('\n');
+    const changed = body.map((line, index) => (index === 10 ? line.replace('abc', 'XYZ') : line));
+    const preview = bundleEntryPreview(edit('config/app.yaml', key(body), key(changed)), 10_000);
+    expect(preview).toEqual({ state: 'withheld', reason: 'credential_content' });
+    expect(JSON.stringify(preview)).not.toContain('MIIEvQ');
+    // Either side is enough: a key the edit removes or adds, an END line alone, or a PGP block.
+    expect(bundleEntryPreview(edit('config/app.yaml', key(body), 'port: 8080\n'), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    expect(bundleEntryPreview(edit('notes.txt', 'a\n', 'a\nabc\n-----END RSA PRIVATE KEY-----\n'), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    expect(bundleEntryPreview(edit('notes.txt', '', '-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n', false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    expect(bundleEntryPreview(edit('notes.txt', 'a\n', 'b\n'), 10_000)).toMatchObject({ state: 'shown' });
+  });
+
   it('shares one budget across the bundle and withholds entries past it', () => {
     const big = Array.from({ length: 1_000 }, (_, index) => `row ${index}`).join('\n');
     const entries = Array.from({ length: 12 }, (_, index) => edit(`src/f${index}.ts`, '', big, false));

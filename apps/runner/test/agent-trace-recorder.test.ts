@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentProxyOperationSchema, AgentTracesListInputSchema, HarnessError, TRACE_SPAN_KINDS, TraceSpanSchema, type TraceSpan } from '@cloud-harness/contracts';
 import type { AgentLeaseSettlement } from '../src/agent-gateway-control.js';
-import { AgentTraceRecorder, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
+import { AgentTraceRecorder, redactSecretPatterns, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
 import { renderTraceExport } from '../src/agent-trace-export.js';
 import { AgentTraceStore, traceIdFor } from '../src/agent-trace-store.js';
 import { StateStore } from '../src/state-store.js';
@@ -349,6 +349,27 @@ describe('agent trace recorder failure matrix', () => {
     // Two writes per turn (open, close) plus a constant: the root's open and close and the budget and
     // gateway settlement spans.
     expect(few).toBeLessThanOrEqual(3 * 2 + 4);
+  });
+});
+
+describe('secret pattern redaction of credential-named fields', () => {
+  const secret = 'Zq7xVb2Lp9Wm4Kc8';
+  it.each([
+    ['double-quoted JSON key', `{"apiKey": "${secret}", "name": "app"}`],
+    ['compact JSON key', `{"password":"${secret}"}`],
+    ['single-quoted key', `{'client_secret': '${secret}'}`],
+    ['quoted key with an unquoted value', `"db_password" = ${secret}`],
+    ['YAML key', `auth:\n  api_key: ${secret}\n`],
+    ['quoted YAML key', `'access_token': "${secret}"`],
+    ['unquoted assignment', `API_TOKEN=${secret}`]
+  ])('redacts the value of a %s', (_name, text) => {
+    const redacted = redactSecretPatterns(text);
+    expect(redacted).not.toContain(secret);
+    expect(redacted).toContain('[REDACTED]');
+  });
+
+  it('leaves fields with ordinary names alone', () => {
+    expect(redactSecretPatterns('{"name": "app", "port": 8080}')).toBe('{"name": "app", "port": 8080}');
   });
 });
 
