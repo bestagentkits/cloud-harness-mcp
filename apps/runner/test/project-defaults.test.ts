@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProjectDefaultsSchema, type MetadataRunnerRequest, type ProjectDefaultsInput, type ProjectKnowledgeSuggestion, type RunnerConfig } from '@cloud-harness/contracts';
+import { ProjectDefaultsSchema, type MetadataRunnerRequest, type ProjectDefaultsInput, type ProjectKnowledgeSuggestion, type RunnerConfig, type DecisionAnswer, type DecisionRequest } from '@cloud-harness/contracts';
 import type { ArtifactStore } from '../src/artifact-store.js';
 import type { AgentManager } from '../src/agent-manager.js';
 import type { AgentRecord } from '../src/agent-store.js';
@@ -30,7 +30,8 @@ const docker = vi.hoisted(() => ({
 vi.mock('../src/docker-engine.js', () => docker);
 vi.mock('../src/repository-policy.js', () => ({ validateRepositoryUrl: vi.fn(async (value: string) => new URL(value)) }));
 
-import { WorkspaceService } from '../src/workspace-service.js';
+import { WorkspaceService, repositoryNameOf } from '../src/workspace-service.js';
+import { DecisionPlane, type DecisionProvider, type DecisionTrace } from '../src/decision-plane/decision-plane.js';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -254,7 +255,7 @@ describe('Project knowledge injection and suggestions', () => {
     const item = store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title: 'Test command', content: 'Run npm ci, then npm test. Token tok_live_project_secret_42 is for staging.' });
     const written = await service.execute(owner, 'memories_write', { workspaceId, scope: 'repository', name: 'docs-layout', content: 'Docs live in docs/.' });
     expect(written.ok).toBe(true);
-    const block = service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!;
+    const block = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 }))!;
     expect(block).toBeDefined();
     expect(block.text).toContain(`<project-knowledge project="${project.id}" trust="untrusted-context">`);
     expect(block.text).toContain(`<item id="${item.id}" kind="memory" scope="project">`);
@@ -263,7 +264,136 @@ describe('Project knowledge injection and suggestions', () => {
     expect(block.text).not.toContain('tok_live_project_secret_42');
     expect(Buffer.byteLength(block.text, 'utf8')).toBeLessThanOrEqual(4_096);
     expect(block.report.injected.map((entry) => entry.id)).toContain(item.id);
-    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 100 })).toBeUndefined();
+    expect(await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 100 })).toBeUndefined();
+  });
+
+  /** A provider that finds the candidate whose text mentions `keyword` relevant, recording every request it gets. */
+  function keywordProvider(keyword: string, sent: DecisionRequest[]): DecisionProvider {
+    return {
+      name: 'keyword',
+      async evaluate(request) {
+        sent.push(request);
+        const choice = request.questions.find((question) => question.kind === 'choice');
+        const options = choice?.kind === 'choice' ? choice.options : {};
+        const keys = Object.keys(options);
+        const hit = keys.find((key) => options[key]!.includes(keyword)) ?? keys[0]!;
+        const answers: Record<string, DecisionAnswer> = {
+          most_relevant: { kind: 'choice', value: hit, confidence: 0.9, probabilities: Object.fromEntries(keys.map((key) => [key, key === hit ? 0.9 : 0.01])) }
+        };
+        for (const key of keys) answers[`fits_${key}`] = { kind: 'boolean', probability: key === hit ? 0.95 : 0.05 };
+        return { ok: true, model: 'keyword', answers, inputTokens: 1, outputTokens: 1, inputBytes: 1, redactionCount: 0 };
+      }
+    };
+  }
+
+  async function rankedKnowledgeWorkspace() {
+    const context = await boundWorkspace();
+    const { store, ownerId, project } = context;
+    // Each item gets its own creation millisecond: recency ties break on the random id, which would make the order flaky.
+    let clock = Date.now();
+    const create = (title: string, content: string) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(clock += 1_000);
+      try {
+        return store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title, content });
+      } finally {
+        now.mockRestore();
+      }
+    };
+    // Listed newest first, so the migration note is last in recency order.
+    // The secret opens the migration note, so it lies inside the text the provider would see.
+    const migration = create('Migrations', `Token tok_live_project_secret_42. Database migrations run with npm run migrate; never edit an applied one. ${'detail '.repeat(40)}`);
+    // Here the secret straddles the 300-byte cut of the candidate text (`project memory: Release ` + content),
+    // so only whole-text redaction before the cut keeps its first bytes out of the request.
+    const releaseLead = 'Merge into dev for a beta, promote to main for a release. ';
+    const release = create('Release', `${releaseLead}${'y'.repeat(290 - 'project memory: Release '.length - releaseLead.length)}tok_live_project_secret_42 ${'detail '.repeat(20)}`);
+    const styles = create('Styles', `Use the design tokens; never hard-code colours. ${'detail '.repeat(40)}`);
+    return { ...context, items: { migration, release, styles } };
+  }
+
+  it('ranks knowledge by relevance to the task before applying the byte bound', async () => {
+    const { service, ownerId, workspaceId, project, items } = await rankedKnowledgeWorkspace();
+    const sent: DecisionRequest[] = [];
+    const traces: DecisionTrace[] = [];
+    service.useDecisionPlane(new DecisionPlane({ purposes: ['context-selection'], providerFor: () => keywordProvider('migrations', sent), record: (_owner, trace) => traces.push(trace) }));
+    const maxBytes = 900;
+    const recency = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes }))!;
+    expect(recency.report).toMatchObject({ order: 'recency' });
+    expect(recency.report.injected[0]!.id).toBe(items.styles.id);
+    expect(sent).toHaveLength(0);
+
+    const block = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes, task: 'Add a due_date column to the invoices table with a migration' }))!;
+    expect(block.report).toMatchObject({ order: 'relevance', decisionId: expect.stringMatching(/^dec_/) });
+    expect(block.report.injected[0]!.id).toBe(items.migration.id);
+    expect(Buffer.byteLength(block.text, 'utf8')).toBeLessThanOrEqual(maxBytes);
+    expect(block.text).toContain(`<project-knowledge project="${project.id}" trust="untrusted-context">`);
+    expect(block.text).toContain(`<item id="${items.migration.id}" kind="memory" scope="project">`);
+    expect(block.text).not.toContain('tok_live_project_secret_42');
+    // Nothing secret, no item id and no repository owner or host leaves the runner.
+    expect(sent).toHaveLength(1);
+    const payload = JSON.stringify(sent);
+    for (const literal of ['tok_l', items.migration.id, items.release.id, 'acme', 'github.com']) expect(payload).not.toContain(literal);
+    // Both secret-bearing notes were offered in full: the release note reaches the cut marker.
+    expect(payload).toContain('Token ');
+    expect(payload).toContain('yyyy');
+    expect(payload).toContain('Repository: api');
+    expect(payload).toContain('invoices');
+    expect(JSON.stringify(traces)).not.toContain('invoices');
+  });
+
+  it('sends nothing to the Decision Plane when every item fits whole, since no order could change the block', async () => {
+    const { service, ownerId, workspaceId, items } = await rankedKnowledgeWorkspace();
+    const sent: DecisionRequest[] = [];
+    service.useDecisionPlane(new DecisionPlane({ purposes: ['context-selection'], providerFor: () => keywordProvider('migrations', sent) }));
+    const block = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 8_192, task: 'Write a migration' }))!;
+    expect(sent).toHaveLength(0);
+    expect(block.report).toEqual(expect.objectContaining({ order: 'recency', skipped: 0 }));
+    expect(block.report).not.toHaveProperty('orderFallback');
+    expect(block.report.injected.map((entry) => entry.id)).toEqual([items.styles.id, items.release.id, items.migration.id]);
+    expect(block.report.injected.every((entry) => !entry.truncated)).toBe(true);
+  });
+
+  it('makes no ranking call for a cancelled spawn', async () => {
+    const { service, ownerId, workspaceId, items } = await rankedKnowledgeWorkspace();
+    const sent: DecisionRequest[] = [];
+    service.useDecisionPlane(new DecisionPlane({ purposes: ['context-selection'], providerFor: () => keywordProvider('migrations', sent) }));
+    const cancelled = new AbortController();
+    cancelled.abort();
+    const block = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 900, task: 'Write a migration', signal: cancelled.signal }))!;
+    expect(sent).toHaveLength(0);
+    expect(block.report).toMatchObject({ order: 'recency', orderFallback: 'cancelled', injected: [expect.objectContaining({ id: items.styles.id })] });
+  });
+
+  it('sends only the last path segment of the repository URL', () => {
+    expect(repositoryNameOf('https://github.com/acme/api.git?token=x#frag')).toBe('api');
+    expect(repositoryNameOf('https://github.com/acme/api/')).toBe('api');
+    expect(repositoryNameOf('https://github.com')).toBe('');
+    expect(repositoryNameOf('not a url')).toBe('');
+    expect(repositoryNameOf(null)).toBe('');
+  });
+
+  it('keeps recency order when the Decision Plane is off, fails or times out, without delaying admission past its timeout', async () => {
+    const { service, ownerId, workspaceId, items } = await rankedKnowledgeWorkspace();
+    const task = 'Write a migration';
+    const recencyFirst = items.styles.id;
+
+    service.useDecisionPlane(new DecisionPlane({ purposes: [], providerFor: () => keywordProvider('migrations', []) }));
+    expect((await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 900, task }))!.report).toMatchObject({ order: 'recency', orderFallback: 'purpose_disabled', injected: [expect.objectContaining({ id: recencyFirst })] });
+
+    const throwing: DecisionProvider = { name: 'throwing', evaluate: async () => { throw new Error('boom'); } };
+    service.useDecisionPlane(new DecisionPlane({ purposes: ['context-selection'], providerFor: () => throwing }));
+    expect((await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 900, task }))!.report).toMatchObject({ order: 'recency', orderFallback: 'connection_error', injected: [expect.objectContaining({ id: recencyFirst })] });
+
+    const hanging: DecisionProvider = { name: 'hanging', evaluate: () => new Promise(() => undefined) };
+    service.useDecisionPlane(new DecisionPlane({ purposes: ['context-selection'], providerFor: () => hanging, timeoutMs: 50 }));
+    const started = Date.now();
+    const block = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 900, task }))!;
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(block.report).toMatchObject({ order: 'recency', orderFallback: 'timeout', injected: [expect.objectContaining({ id: recencyFirst })] });
+    expect(Buffer.byteLength(block.text, 'utf8')).toBeLessThanOrEqual(900);
+
+    const malformed: DecisionProvider = { name: 'malformed', evaluate: async () => ({ ok: true, model: 'm', answers: { most_relevant: { kind: 'choice', value: 'c99', confidence: 1, probabilities: {} } }, inputTokens: 0, outputTokens: 0, inputBytes: 0, redactionCount: 0 }) };
+    service.useDecisionPlane(new DecisionPlane({ purposes: ['context-selection'], providerFor: () => malformed }));
+    expect((await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 900, task }))!.report).toMatchObject({ order: 'recency', orderFallback: 'invalid_answer' });
   });
 
   it('keeps memories_* answers unchanged while mirroring them into repository knowledge that admission reads', async () => {
@@ -285,7 +415,7 @@ describe('Project knowledge injection and suggestions', () => {
     expect(runbook).toMatchObject({ kind: 'runbook', repositoryKey: copy.repositoryKey });
     const listed = await service.execute(owner, 'knowledge_list', { workspaceId, scope: 'repository', kind: 'runbook' });
     expect((listed.data as { items: Array<{ id: string }> }).items.map((entry) => entry.id)).toEqual([runbook.id]);
-    const block = service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!;
+    const block = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 }))!;
     expect(block.text).toContain('trust="untrusted-context"');
     expect(block.text).toContain(`<item id="${runbook.id}" kind="runbook" scope="repository">`);
     expect(block.text).toContain(`<item id="${copy.id}" kind="memory" scope="repository">`);
@@ -295,7 +425,7 @@ describe('Project knowledge injection and suggestions', () => {
     const deleted = await service.execute(owner, 'memories_delete', { workspaceId, scope: 'repository', memoryId: memory.id, expectedGeneration: memory.generation });
     expect(deleted.ok).toBe(true);
     expect(store.knowledge.readItem({ principalId: ownerId, id: copy.id })).toBeNull();
-    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).not.toContain(copy.id);
+    expect((await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 }))!.text).not.toContain(copy.id);
   });
 
   it('previews the owner-initiated memory migration by default and copies only the caller\'s memories', async () => {
@@ -323,7 +453,7 @@ describe('Project knowledge injection and suggestions', () => {
     const copy = store.knowledge.readItem({ principalId: ownerId, id: `kn_${legacy.id.slice(4)}` })!;
     expect(copy).toMatchObject({ scope: 'repository', repositoryKey: repositoryKey.repositoryKey, sourceMemoryId: legacy.id });
     expect(copy.content).not.toContain('tok_live_project_secret_42');
-    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).toContain(copy.id);
+    expect((await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 }))!.text).toContain(copy.id);
 
     const droppedCopy = store.knowledge.readItem({ principalId: ownerId, id: `kn_${dropped.id.slice(4)}` })!;
     store.knowledge.deleteItem({ principalId: ownerId, id: droppedCopy.id, expectedGeneration: droppedCopy.generation });
@@ -410,11 +540,11 @@ describe('Project knowledge injection and suggestions', () => {
     const { service, call, ownerId, project, workspaceId, store } = await boundWorkspace();
     store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title: 'Note', content: 'Some note.' });
     const plain = await service.execute(owner, 'workspace_open', { repositoryUrl: 'https://github.com/acme/api', idempotencyKey: 'plain-open' });
-    expect(service.projectKnowledgeBlock({ ownerId, workspaceId: (plain.data as { workspaceId: string }).workspaceId, maxBytes: 4_096 })).toBeUndefined();
+    expect(await service.projectKnowledgeBlock({ ownerId, workspaceId: (plain.data as { workspaceId: string }).workspaceId, maxBytes: 4_096 })).toBeUndefined();
     const current = (await call('project_defaults_get', { projectId: project.id })).data as { generation: number; defaults: ProjectDefaultsInput };
     const off = ProjectDefaultsSchema.parse({ ...current.defaults, knowledge: { inject: false } });
     expect((await call('project_defaults_set', { projectId: project.id, expectedGeneration: current.generation, defaults: off })).ok).toBe(true);
-    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })).toBeUndefined();
+    expect(await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })).toBeUndefined();
   });
 
   it('records one owner-reviewable suggestion per failed run and stores it as project knowledge only when accepted', async () => {
@@ -438,7 +568,7 @@ describe('Project knowledge injection and suggestions', () => {
     const itemId = (accepted.data as ProjectKnowledgeSuggestion).knowledgeItemId!;
     expect(store.knowledge.listItems({ principalId: ownerId, scope: 'project', projectId: project.id, limit: 10 }).items)
       .toEqual([expect.objectContaining({ id: itemId, kind: 'note', title: 'Runbook: flaky tests', content: 'Re-run with --runInBand.', tags: expect.arrayContaining(['runbook']) })]);
-    expect(service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 })!.text).toContain('Re-run with --runInBand.');
+    expect((await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 4_096 }))!.text).toContain('Re-run with --runInBand.');
 
     await expect(call('project_knowledge_suggestion_review', { suggestionId: failed.suggestionId, decision: 'dismiss' })).rejects.toMatchObject({ code: 'CONFLICT' });
     await expect(call('project_knowledge_suggestion_review', { suggestionId: timedOut.suggestionId, decision: 'dismiss' }, intruder)).rejects.toMatchObject({ code: 'NOT_FOUND' });

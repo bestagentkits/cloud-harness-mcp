@@ -828,8 +828,19 @@ runner publishes":
   trusts that fence only when the executor echoes `createOnly: true` for each
   created entry; an executor older than the flag ignores it, and the run then
   fails closed as `APPROVAL_STALE` (audited `CREATE_ONLY_UNVERIFIED`) before
-  anything is committed, although its write has landed. Deny discards the entries. The owner sees paths and line
-  counts, never staged contents. `AGENT_APPROVAL_DEFER_ENABLED=false` returns to per-call approvals
+  anything is committed, although its write has landed. Deny discards the entries. The owner sees paths, line
+  counts and, in the owner-only approval detail, one bounded line diff per
+  entry: the runner redacts credential-shaped text in the whole diff before
+  cutting it at a line boundary, never previews a credential-like path, and
+  withholds a diff that is binary, whose base or staged text holds a
+  private key anywhere (a PEM, OpenSSH, PGP or RFC 4716 marker line, a
+  PuTTY key file header, a base64-encoded PEM or PuTTY key under any field name, or a JWK with a private `d`
+  member), has no kept base, or exceeds the bundle's preview budget. A bare
+  base64 key body with no marker or encoding prefix cannot be recognised, so
+  such a file is previewed like any other
+  ([`bundle-diff-preview.ts`](../apps/runner/src/agent-governance/bundle-diff-preview.ts)).
+  The Dashboard renders it as text from its in-memory query cache, never
+  browser storage. `AGENT_APPROVAL_DEFER_ENABLED=false` returns to per-call approvals
   ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md),
   [`apps/runner/src/agent-governance/deferred-bundle.ts`](../apps/runner/src/agent-governance/deferred-bundle.ts)).
 - **Only the Dashboard decides.** The approval feed projects privilege grants,
@@ -2028,6 +2039,19 @@ the owner has stored a TypeSafe integration key.
   exact permutation of the candidates it sent. For `execution-risk` it can
   only keep or escalate an agent action the policy already marked
   discretionary; see [Agent execution policies](#agent-execution-policies).
+  For `context-selection` it can only reorder the candidates a caller
+  offered: the runner builds the order from typed per-candidate answers,
+  discards any order that is not an exact permutation of the offered ids, and
+  otherwise keeps the caller's deterministic order and bound.
+  With the separate `failure-diagnosis` purpose, the same `data.diagnosis` can sit beside a generic `exec_run` or `bash`
+  exit (`EXEC_NONZERO_EXIT`) and an `UNCLASSIFIED` agent terminal reason in
+  `agent_result`; the exit code, reason code and verdict do not change.
+  `supervision` only shows an `advisory: true` suggestion in
+  `agent_status.supervision.advice`: the runner never steers or cancels a run
+  on it, and the deterministic stuck-loop guard is unaffected.
+  `test-selection` can only reorder the tests a caller named and mark a subset;
+  every fallback keeps the caller's order, and it never replaces running the
+  tests.
 - **What leaves the runner.** For `mcp-routing`: the search query plus the
   names and shortened descriptions of the allowed candidate tools. For
   `failure-classification`: the action name, exit code, network profile, and a
@@ -2039,14 +2063,44 @@ the owner has stored a TypeSafe integration key.
   command runs `git push`, whether a branch or network host is named, the
   package ecosystem from a fixed list (anything else is `other`), diff size
   and test result). Paths, arguments, branch, repository and package names and the
-  action's free-text reason are not sent. Repository contents are never sent.
+  action's free-text reason are not sent. For `context-selection`: the
+  caller's task text (at most 2,000 bytes) and a short text per candidate (at
+  most 300 bytes, up to 24 candidates, each sent once); candidate ids stay in
+  the runner and candidates are addressed by position, so the largest request
+  stays under the provider's 16,384-byte body limit. Its caller, the project
+  knowledge block, sends the agent's task, the repository URL's last path
+  segment (never its host, owner, query or fragment) and each knowledge
+  item's scope, kind, title and the start of its content, and only when the
+  newest-first block does not fit whole. For `supervision`: counters of the
+  run (tool calls, failures, the failure streak, successful mutations,
+  distinct recent calls, elapsed seconds, the stuck-loop guard's state) and,
+  for each of the last twelve calls, a fixed operation name and a runner error
+  code; no output, argument, path, prompt or model text. For `test-selection`:
+  the changed paths (at most 1,200 bytes), diff hunks (each cut to 800 bytes,
+  at most 2,600 bytes in all) and candidate test names (up to 40, each cut to
+  120 bytes and sent once) the caller supplied; sizes are UTF-8 bytes after
+  JSON escaping, so the largest request stays under the provider's
+  16,384-byte body limit. For `failure-diagnosis`: the operation label, the
+  deterministic code and exit status, a count of recent failures of the same
+  command, the network profile, and the redacted last 1,500 characters of a
+  failed command's merged output; or, for an agent run, a fixed runtime label,
+  the terminal status and the redacted last 1,500 characters of the stored
+  terminal reason. The runner redacts a terminal reason whole before storing
+  it, cut to 2,000 UTF-8 bytes, and stores a fixed placeholder if redaction
+  fails. `failure-classification` alone sends neither.
+  Repository contents are never sent beyond the diff hunks a `test-selection`
+  caller chose to pass. The `autonomous` deployment profile enables none of
+  `context-selection`, `supervision`, `test-selection` or `failure-diagnosis`.
 - **Redaction fails closed, and comes before any cut.** Output and
   descriptions are redacted whole and only then shortened, so a secret that
   straddles the cut is replaced, never left as an unrecognised fragment. Every
   purpose removes the TypeSafe key, model-provider credentials, and known
   credential patterns (bearer tokens, prefixed API keys, JWTs).
-  `failure-classification` also removes the workspace secret snapshot and the
-  transient GitHub action token. If any of those cannot be read, nothing is
+  `failure-classification` and `failure-diagnosis` also remove the workspace
+  secret snapshot and the
+  transient GitHub action token, and a `context-selection` caller passes the
+  secrets of the workspace it ranks for. The provider redacts every caller
+  text a second time before egress, question wording included. If any of those cannot be read, nothing is
   sent. The key and endpoint allowlist stay in
   [`apps/runner/src/decision-plane/jev-provider.ts`](../apps/runner/src/decision-plane/jev-provider.ts),
   inside the runner.
@@ -2055,7 +2109,9 @@ the owner has stored a TypeSafe integration key.
   [`apps/runner/src/decision-plane/decision-plane.ts`](../apps/runner/src/decision-plane/decision-plane.ts).
   Each evaluation leaves one scalar-only `decision.evaluated` audit row; a
   burst refused by the rate limit is audited once per owner per minute and
-  counted in full in the metrics. Prompt text and answers are not stored. The
+  counted in full in the metrics. Prompt text and answers are not stored; a
+  `test-selection` row records only how many tests were marked, never a test
+  name. The
   metrics at `GET /api/v1/decision-plane/status` are in-memory, instance-wide
   aggregates, not per owner, and reset when the runner restarts.
 

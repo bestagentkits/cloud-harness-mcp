@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentProxyOperationSchema, AgentTracesListInputSchema, HarnessError, TRACE_SPAN_KINDS, TraceSpanSchema, type TraceSpan } from '@cloud-harness/contracts';
 import type { AgentLeaseSettlement } from '../src/agent-gateway-control.js';
-import { AgentTraceRecorder, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
+import { AgentTraceRecorder, redactJwts, redactSecretPatterns, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
 import { renderTraceExport } from '../src/agent-trace-export.js';
 import { AgentTraceStore, traceIdFor } from '../src/agent-trace-store.js';
 import { StateStore } from '../src/state-store.js';
@@ -349,6 +349,152 @@ describe('agent trace recorder failure matrix', () => {
     // Two writes per turn (open, close) plus a constant: the root's open and close and the budget and
     // gateway settlement spans.
     expect(few).toBeLessThanOrEqual(3 * 2 + 4);
+  });
+});
+
+describe('secret pattern redaction of credential-named fields', () => {
+  const secret = 'Zq7xVb2Lp9Wm4Kc8';
+  it.each([
+    ['double-quoted JSON key', `{"apiKey": "${secret}", "name": "app"}`],
+    ['compact JSON key', `{"password":"${secret}"}`],
+    ['single-quoted key', `{'client_secret': '${secret}'}`],
+    ['quoted key with an unquoted value', `"db_password" = ${secret}`],
+    ['YAML key', `auth:\n  api_key: ${secret}\n`],
+    ['quoted YAML key', `'access_token': "${secret}"`],
+    ['unquoted assignment', `API_TOKEN=${secret}`]
+  ])('redacts the value of a %s', (_name, text) => {
+    const redacted = redactSecretPatterns(text);
+    expect(redacted).not.toContain(secret);
+    expect(redacted).toContain('[REDACTED]');
+  });
+
+  it('leaves fields with ordinary names alone, including names that only contain a credential word', () => {
+    expect(redactSecretPatterns('{"name": "app", "port": 8080}')).toBe('{"name": "app", "port": 8080}');
+    const text = '{"keywords": "a, b", "primaryKey": "id", "monkey": 1, "tokens_used": 12, "passwordHint": "pet"}';
+    expect(redactSecretPatterns(text)).toBe(text);
+  });
+
+  it('keeps the key, its closing quote and the value quotes, and replaces only the value', () => {
+    expect(redactSecretPatterns(`{"apiKey": "${secret}", "name": "app"}`)).toBe('{"apiKey": "[REDACTED]", "name": "app"}');
+    expect(redactSecretPatterns(`{'client_secret':'${secret}'}`)).toBe(`{'client_secret':'[REDACTED]'}`);
+    expect(redactSecretPatterns(`API_TOKEN=${secret}\nname=app`)).toBe('API_TOKEN=[REDACTED]\nname=app');
+    expect(redactSecretPatterns(`{"token": "a\\"${secret}"}`)).toBe('{"token": "[REDACTED]"}');
+  });
+
+  it('never lets the separator of a quoted name cross a line', () => {
+    expect(redactSecretPatterns('{"password":\n"name": "app"}')).toBe('{"password":\n"name": "app"}');
+    expect(redactSecretPatterns(`tls.key: ${secret}\n`)).toBe('tls.key=[REDACTED]\n');
+  });
+
+  // The credential-field pattern as it shipped before quoted names were handled. Everything it redacted
+  // must still be redacted: the redactor guards traces, notifications, events and memory copies.
+  const PREVIOUS_FIELD_PATTERN = /\b([A-Za-z0-9_]{0,64}(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]{0,64})\s{0,8}[=:]\s{0,8}("[^"]{0,512}"|'[^']{0,512}'|[^\s,;&]{1,512})/giu;
+  const names = [
+    'api_key_id', 'access_key_id', 'aws_secret_access_key', 'keywords', 'primaryKey', 'monkey', 'tokens_used',
+    'passwordHint', 'secretary', 'key', 'apiKey', 'API_KEY', 'credential_file', 'credentials', 'tokenizer',
+    'refresh_token_expiry', 'passwd2', 'my_secret_name', 'keyring', 'publickey', 'name', 'port'
+  ];
+  const separators = ['=', ': ', ' = ', ':', ':\n  ', '=\t'];
+  const values = [
+    secret, `"${secret}"`, `'${secret}'`, `${secret}${'v'.repeat(600)}`, `"${secret} with spaces"`,
+    // A multi-line quoted value ending in an escaped quote, with no later unescaped quote.
+    `"line1\n${secret}\\"`, `'line1\n${secret}\\'`
+  ];
+  // Seeded values mixing newlines, both quotes, backslashes and separators around the secret.
+  let seed = 0x2545f491;
+  const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed / 2_147_483_648; };
+  const alphabet = ['a', 'b', ' ', '\n', '"', "'", '\\', '\\"', "\\'", '=', ':', ',', ';'];
+  const noise = (length: number) => Array.from({ length }, () => alphabet[Math.floor(random() * alphabet.length)]).join('');
+  for (let index = 0; index < 120; index += 1) {
+    const quote = ['"', "'", ''][index % 3]!;
+    values.push(`${quote}${noise(Math.floor(random() * 12))}${secret}${noise(Math.floor(random() * 12))}`);
+  }
+  const cases = names.flatMap((name) => separators.flatMap((separator) => values.map((value) => `${name}${separator}${value}`)));
+  /** What the previous field pattern alone left of a text. */
+  const previousOutput = (text: string) => text.replace(new RegExp(PREVIOUS_FIELD_PATTERN.source, 'giu'), (_match, name: string) => `${name}=[REDACTED]`);
+
+  it('still redacts every field the previous pattern redacted', () => {
+    const previouslyRedacted = cases.filter((text) => new RegExp(PREVIOUS_FIELD_PATTERN.source, 'iu').test(text));
+    // The table must exercise names the quoted-name rule would leave visible.
+    for (const name of ['api_key_id', 'access_key_id', 'keywords', 'primaryKey', 'monkey']) {
+      expect(previouslyRedacted.some((text) => text.startsWith(name))).toBe(true);
+    }
+    for (const text of previouslyRedacted) expect(redactSecretPatterns(text), text).toContain('[REDACTED]');
+    // Wherever the previous pattern hid the secret, the redactor still hides it.
+    const hiddenBefore = cases.filter((text) => !previousOutput(text).includes(secret));
+    expect(hiddenBefore.some((text) => text.includes('line1\n'))).toBe(true);
+    expect(hiddenBefore.length).toBeGreaterThan(1_000);
+    for (const text of hiddenBefore) expect(redactSecretPatterns(text), JSON.stringify(text)).not.toContain(secret);
+    for (const text of cases.filter((candidate) => !previouslyRedacted.includes(candidate) && /^(?:name|port)\b/u.test(candidate))) {
+      expect(redactSecretPatterns(text)).toBe(text);
+    }
+  });
+
+  it('redacts a long value whole, quoted or not, with no tail in clear', () => {
+    for (const text of [`token=${'A'.repeat(5_000)}TAIL`, `"secret": "${'B'.repeat(5_000)} TAIL"`, `password: '${'C'.repeat(5_000)}TAIL'`]) {
+      const redacted = redactSecretPatterns(text);
+      expect(redacted).toContain('[REDACTED]');
+      expect(redacted).not.toContain('TAIL');
+    }
+  });
+});
+
+describe('whole-token redaction of long vendor tokens and JWTs', () => {
+  const tail = 'TAILMARK9';
+  it.each([
+    ['sk- token', `sk-${'a'.repeat(2_500)}${tail}`],
+    ['pk- token after a hyphen', `id-pk-${'b'.repeat(3_000)}${tail}`],
+    ['GitHub token', `ghp_${'c'.repeat(2_000)}${tail}`],
+    ['fine-grained GitHub token', `github_pat_${'d'.repeat(2_000)}${tail}`],
+    ['Slack token', `xoxb-${'e'.repeat(2_000)}${tail}`],
+    ['bearer token', `Authorization: Bearer ${'f'.repeat(2_000)}${tail}`],
+    ['JWT with a long payload', `jwt eyJhbGciOiJIUzI1NiJ9.${'g'.repeat(3_000)}${tail}.${'h'.repeat(43)} end`],
+    ['JWT with a long signature', `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.${'i'.repeat(3_000)}${tail}`],
+    ['private key over 4,096 characters', `-----BEGIN RSA PRIVATE KEY-----\n${'J'.repeat(6_000)}${tail}\n-----END RSA PRIVATE KEY-----`]
+  ])('redacts a %s whole, leaving no tail in clear', (_name, text) => {
+    const redacted = redactSecretPatterns(`before ${text} after`);
+    expect(redacted).toContain('[REDACTED]');
+    expect(redacted).not.toContain(tail);
+    expect(redacted.startsWith('before ')).toBe(true);
+    expect(redacted.endsWith(' after')).toBe(true);
+  });
+
+  it('redacts a JWT whole when one of its segments holds a vendor-token shape', () => {
+    for (const inner of ['-sk-abcdefghijkl', '-AKIAABCDEFGHIJKLMNOP', '-ghp_abcdefghijklmnopqrst']) {
+      const header = 'eyJhbGciOiJIUzI1NiJ9';
+      const payload = `eyJzdWIiOiIxIn0${inner}zz`;
+      const signature = 'c2lnbmF0dXJlLXZhbHVl';
+      const redacted = redactSecretPatterns(`auth ${header}.${payload}.${signature} done`);
+      expect(redacted).toBe('auth [REDACTED] done');
+    }
+  });
+
+  it('finds exactly what the unbounded JWT pattern finds', () => {
+    const reference = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu;
+    let seed = 0x1f2e3d4c;
+    const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed / 2_147_483_648; };
+    const pieces = ['eyJ', 'eyJ', '.', '.', '-', '_', 'a', 'ab', 'abcdefgh', 'abcd', ' ', 'x.y', '9'];
+    for (let round = 0; round < 3_000; round += 1) {
+      const text = Array.from({ length: 1 + Math.floor(random() * 14) }, () => pieces[Math.floor(random() * pieces.length)]).join('');
+      expect(redactJwts(text), JSON.stringify(text)).toBe(text.replace(reference, '[REDACTED]'));
+    }
+  });
+
+  it.each([
+    ['-eyJ runs', '-eyJ'.repeat(250_000)],
+    ['dotted eyJ segments', `eyJ${'a'.repeat(7)}.`.repeat(90_000)],
+    ['sk- runs', 'sk-'.repeat(340_000)],
+    ['short sk- tokens', '-sk-1234567'.repeat(90_000)],
+    ['bearer runs', 'bearer '.repeat(143_000)],
+    ['BEGIN markers without an END', '-----BEGIN PRIVATE KEY-----'.repeat(37_000)],
+    ['a single long token', `sk-${'z'.repeat(1_000_000)}`],
+    ['unclosed quoted field values', 'token="'.repeat(150_000)],
+    ['quoted names with escaped quotes', '"token": "\\'.repeat(100_000)]
+  ])('redacts 1 MB of %s in linear time', (_name, text) => {
+    expect(text.length).toBeGreaterThanOrEqual(990_000);
+    const started = performance.now();
+    redactSecretPatterns(text);
+    expect(performance.now() - started).toBeLessThan(1_500);
   });
 });
 

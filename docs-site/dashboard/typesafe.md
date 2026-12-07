@@ -10,7 +10,9 @@ workspace's roster for each user prompt. The suggestion is **advisory**: it name
 loads one, and an agent may ignore it.
 
 The same key also powers the optional Decision Plane, which an operator turns on with
-`DECISION_PLANE_PURPOSES` (see [Environment Variables](/reference/environment-variables)).
+`DECISION_PLANE_PURPOSES` (see [Environment Variables](/reference/environment-variables)). Its
+purposes are all advisory: semantic MCP tool search, failure diagnosis hints, the agent policy's
+risk advisor, supervision suggestions for stalled agent runs, and test ranking.
 
 ## Where the panel is
 

@@ -352,12 +352,16 @@ describe('review bundles: the owner decides once at finalize', () => {
     expect(detail.bundle).toEqual({
       entryCount: 2,
       entries: [
-        { path: 'src/app.ts', created: false, additions: 2, deletions: 1 },
-        { path: 'src/new.ts', created: true, additions: 2, deletions: 0 }
+        {
+          path: 'src/app.ts', created: false, additions: 2, deletions: 1,
+          preview: { state: 'shown', truncated: false, text: '@@ -1,1 +1,2 @@\n-export const a = 1;\n+export const a = 2;\n+export const b = 3;' }
+        },
+        {
+          path: 'src/new.ts', created: true, additions: 2, deletions: 0,
+          preview: { state: 'shown', truncated: false, text: '@@ -0,0 +1,2 @@\n+one\n+two' }
+        }
       ]
     });
-    // The detail never carries staged content.
-    expect(JSON.stringify(detail)).not.toMatch(/export const/u);
     // Another principal sees nothing.
     expect(context.feed.detail!('someone-else', record.approvalId)).toBeNull();
 

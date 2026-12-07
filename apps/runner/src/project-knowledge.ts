@@ -14,6 +14,12 @@ export type ProjectKnowledgeReport = {
   injected: Array<{ id: string; kind: string; scope: 'project' | 'repository'; contentSha256: string; bytes: number; truncated: boolean }>;
   skipped: number;
   bytes: number;
+  /** `relevance` when the Decision Plane ranked the items before the bound was applied, `recency` otherwise. */
+  order?: 'relevance' | 'recency';
+  /** The ranking decision, for joining with its `decision.evaluated` audit row. */
+  decisionId?: string;
+  /** Why the ranking fell back to recency, when it was attempted. */
+  orderFallback?: string;
 };
 
 /** Smallest room worth spending on one more item; below it the item is skipped, not cut to a stub. */

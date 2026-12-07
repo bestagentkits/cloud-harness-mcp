@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AUTONOMOUS_DECISION_PURPOSES,
   DEPLOYMENT_PROFILE_FLAG_NAMES,
   IMPLEMENTED_DECISION_PURPOSES,
   deploymentProfileDefaults,
@@ -43,9 +44,15 @@ describe('deployment capability profiles', () => {
       AGENT_APPROVALS_ENABLED: 'true',
       AGENT_AUTONOMY_ENABLED: 'true',
       AGENT_MISSIONS_ENABLED: 'true',
-      DECISION_PLANE_PURPOSES: IMPLEMENTED_DECISION_PURPOSES.join(',')
+      DECISION_PLANE_PURPOSES: AUTONOMOUS_DECISION_PURPOSES.join(',')
     });
     expect(resolved.applied).toHaveLength(DEPLOYMENT_PROFILE_FLAG_NAMES.length);
+  });
+
+  it('enables an explicit allowlist of purposes: any purpose that sends new data stays an operator opt-in', () => {
+    expect(AUTONOMOUS_DECISION_PURPOSES).toEqual(['failure-classification', 'mcp-routing', 'execution-risk']);
+    for (const optIn of ['context-selection', 'supervision', 'test-selection', 'failure-diagnosis']) expect(AUTONOMOUS_DECISION_PURPOSES).not.toContain(optIn);
+    for (const purpose of AUTONOMOUS_DECISION_PURPOSES) expect(IMPLEMENTED_DECISION_PURPOSES).toContain(purpose);
   });
 
   it('never defaults the lockfile install executor or any network or security setting', () => {

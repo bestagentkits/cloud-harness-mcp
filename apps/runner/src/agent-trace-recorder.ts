@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
+  redactJwtShapes,
   TraceErrorClassSchema,
   type TraceAttributes,
   type TraceErrorClass,
@@ -144,19 +145,38 @@ const MAX_SPAN_NAME = 128;
 const REDACTED = '[REDACTED]';
 const SENSITIVE_KEY = /authorization|api[-_]?key|token|lease|secret|credential|cookie|password|passwd|private[-_]?key|session|header|env/iu;
 /**
- * Every quantifier is bounded, so each pattern does bounded work per start position and a string is
- * matched in linear time. Strings are also cut to REDACT_MAX_CHARS before matching.
+ * A matched secret is redacted whole: no pattern caps the length of what it consumes, so no tail of a
+ * long token stays in clear. Each pattern either does bounded work per start position before it
+ * commits to a match, or can only start where an earlier match could not have reached, and a long run
+ * is consumed once, so a string is matched in linear time. JWTs are found by `redactJwts` instead of a
+ * pattern, because three unbounded segments would make a run of `-eyJ` starts quadratic. Trace
+ * strings are also cut to REDACT_MAX_CHARS before matching.
  */
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,4096}?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/gu,
-  /\b(bearer|basic)\s{1,8}[A-Za-z0-9._~+/=-]{6,1024}/giu,
-  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,512}/gu,
-  /\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,255}/gu,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,255}/gu,
+  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/gu,
+  /\b(bearer|basic)\s{1,8}[A-Za-z0-9._~+/=-]{6,}/giu,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/gu,
+  /\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}/gu,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/gu,
   /\bAKIA[0-9A-Z]{16}\b/gu,
-  /\beyJ[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}/gu,
-  /\b([A-Za-z0-9_]{0,64}(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]{0,64})\s{0,8}[=:]\s{0,8}("[^"]{0,512}"|'[^']{0,512}'|[^\s,;&]{1,512})/giu
+  // A credential-named field: any name containing a credential word, directly followed by `=` or `:`.
+  // The value is consumed whole, never cut at a length: a quoted value up to its closing quote (an
+  // escaped one first, then the next quote of any kind, as before; unclosed, the end of the line), an
+  // unquoted one up to a delimiter.
+  /\b([A-Za-z0-9_]{0,64}(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]{0,64})\s{0,8}[=:]\s{0,8}("(?:[^"\\]|\\[\s\S])*"|"[^"]*"|"[^"\r\n]*|'(?:[^'\\]|\\[\s\S])*'|'[^']*'|'[^'\r\n]*|[^\s,;&]+)/giu,
+  // A quoted credential-named field (`"apiKey": "…"`, `'password': …`), which the pattern above cannot
+  // reach. Only the value is replaced, and the separator never crosses a line. The whole name must
+  // end in a credential word, so `"keywords"` and `"primaryKey"` stay visible.
+  /(?<=["'])\b([A-Za-z0-9_]{0,64}?(?:token|secret|password|passwd|credentials?|apikey|(?:api|access|secret|private|signing|encryption|client|auth|master|license|session|account|ssh)[_-]?key)|key)(["'][ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;&]+)/giu
 ];
+/**
+ * Redacts what `\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}` would match, in linear
+ * time, through the scan shared with the API.
+ */
+export function redactJwts(text: string): string {
+  return redactJwtShapes(text, { minSegment: 8, placeholder: REDACTED }).text;
+}
+
 /**
  * Longest string prefix the redactor matches. Redaction feeds only the preview, which is at most 512
  * bytes of the serialized input, so a cut at this length always falls outside what can be stored.
@@ -212,13 +232,19 @@ export function redactTraceText(text: string): string {
 }
 
 /**
- * Replaces credential-shaped substrings without cutting the text. Every pattern is bounded, so the
- * cost stays linear in the length of the input; callers bound that length themselves.
+ * Replaces credential-shaped substrings, each whole, without cutting the text. The cost stays linear in
+ * the length of the input (see SECRET_PATTERNS); callers bound that length themselves.
  */
 export function redactSecretPatterns(text: string): string {
-  let output = text;
+  // JWTs go first: a vendor-token shape inside a segment (`-sk-…`, `-AKIA…`) would otherwise be
+  // replaced first and break the JWT match, leaving its other segments in clear.
+  let output = redactJwts(text);
   for (const pattern of SECRET_PATTERNS) {
-    output = output.replace(pattern, (match: string, prefix: unknown) => {
+    output = output.replace(pattern, (match: string, prefix: unknown, separator: unknown, value: unknown) => {
+      if (typeof prefix === 'string' && typeof separator === 'string' && typeof value === 'string') {
+        const quote = value[0] === '"' || value[0] === "'" ? value[0] : '';
+        return `${prefix}${separator}${quote}${REDACTED}${quote}`;
+      }
       if (typeof prefix === 'string' && /^(?:bearer|basic)$/iu.test(prefix)) return `${prefix} ${REDACTED}`;
       if (typeof prefix === 'string' && prefix.length > 0 && match.startsWith(prefix)) return `${prefix}=${REDACTED}`;
       return REDACTED;

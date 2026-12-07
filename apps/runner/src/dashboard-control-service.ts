@@ -77,6 +77,7 @@ import { TypesafeSkillSuggester, type RosterEntry } from './typesafe-skill-sugge
 import type { DecisionPlane } from './decision-plane/decision-plane.js';
 import { providerCredentialSecrets } from './decision-plane/runner-decision-plane.js';
 import { rerankTools } from './decision-plane/tool-router.js';
+import { selectTests } from './decision-plane/test-selection.js';
 import { TOOLKIT_CATALOG } from './toolkit-service.js';
 import { diffRevisionText, formatRevisionDiff } from './revision-diff.js';
 import { fetchRegistrySearch } from './adapters/registry-search.js';
@@ -1377,6 +1378,16 @@ export class DashboardControlService {
           }
           const reranked = await rerankTools(this.decisionPlane, principalId, parsed.input);
           return ok(reranked.applied ? 'Semantic ranking applied' : 'Lexical ranking kept', reranked);
+        }
+        case 'decision_select_tests': {
+          // The plane can only order the tests it was given; every fallback keeps the caller's order,
+          // and the ranking never replaces running the full test gate.
+          const candidates = parsed.input.candidates;
+          if (!this.decisionPlane) {
+            return ok('Caller test order kept', { applied: false, decisionId: null, ordering: [...candidates], likelyAffected: [], relevance: {}, reason: 'purpose_disabled' });
+          }
+          const selected = await selectTests(this.decisionPlane, principalId, parsed.input);
+          return ok(selected.applied ? 'Test ranking applied' : 'Caller test order kept', selected);
         }
         case 'decision_plane_status': {
           // Counters and latency only: no state text, answer, or credential is ever part of status.

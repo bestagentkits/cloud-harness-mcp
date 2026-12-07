@@ -61,6 +61,7 @@ const ROUTES: Array<[string, string, string, string]> = [
   ['DELETE', `/workspaces/${ws}/worktrees/feature`, 'workspaceId', otherWs],
   ['DELETE', `/workspaces/${ws}/worktrees/feature`, 'name', 'other'],
   ['POST', `/workspaces/${ws}/sessions`, 'workspaceId', otherWs],
+  ['POST', `/workspaces/${ws}/missions`, 'workspaceId', otherWs],
   ['POST', `/agents/${agent}/messages`, 'agentId', id('agent', 'b')],
   ['POST', `/agents/${agent}/cancel`, 'agentId', id('agent', 'b')],
   ['POST', `/agents/${agent}/verify`, 'agentId', id('agent', 'b')],

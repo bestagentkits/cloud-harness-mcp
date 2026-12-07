@@ -175,7 +175,22 @@ function agentProjection(value: unknown): Record<string, unknown> {
     ...(source.mission ? { mission: missionProjection(source.mission) } : {}),
     // The worktree path stays in the runner; the cockpit names the worktree and its branch.
     ...(source.worktree ? { worktree: pick(source.worktree, ['name', 'branch', 'baseSha', 'state']) } : {}),
-    ...(source.supervision ? { supervision: pick(source.supervision, ['repeatedFailures', 'steered']) } : {})
+    ...(source.supervision ? { supervision: supervisionProjection(source.supervision) } : {})
+  };
+}
+
+/**
+ * The stuck-loop counters and the advisory Decision Plane suggestion. The advice holds only typed
+ * scores and counters (no prompt, tool output or argument text) and never acts on the run.
+ */
+function supervisionProjection(value: unknown): Record<string, unknown> {
+  const source = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const advice = source.advice && typeof source.advice === 'object' ? source.advice as Record<string, unknown> : undefined;
+  return {
+    ...pick(source, ['repeatedFailures', 'steered']),
+    ...(advice && advice.advisory === true
+      ? { advice: pick(advice, ['advisory', 'decisionId', 'action', 'confidence', 'looping', 'toolCalls', 'evaluatedAt']) }
+      : {})
   };
 }
 
@@ -330,6 +345,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'agent_status',
   'agent_result',
   'agent_logs',
+  'agent_spawn',
   'agent_message',
   'agent_cancel',
   'agent_verify',
@@ -637,6 +653,7 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
       truncated: data.truncated === true, hasMore: data.hasMore === true, events: agentLogEvents(data.events)
     };
   }
+  if (operation === 'agent_spawn') return pick(data, ['agentId', 'status', 'generation', 'replayed']);
   if (operation === 'agent_message' || operation === 'agent_cancel') {
     return pick(data, ['agentId', 'status', 'state', 'replayed', 'affectedAgentIds']);
   }

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { IMPLEMENTED_DECISION_PURPOSES } from './decision-plane.js';
+import type { ImplementedDecisionPurpose } from './decision-plane.js';
 
 /**
  * Deployment capability profiles (`CLOUD_HARNESS_PROFILE`). A profile is only a bundle of defaults
@@ -34,6 +34,15 @@ const STANDARD_FLAGS: readonly ProfileFlag[] = [
   { name: 'AGENT_EVENTS_V2', value: 'true' }
 ];
 
+/**
+ * The Decision Plane purposes the autonomous profile turns on: an explicit allowlist, so a purpose added
+ * later is never enabled by an upgrade. Each listed purpose sends only data the owner already accepted
+ * when they stored a TypeSafe key for these three. Every other purpose (`context-selection`,
+ * `supervision`, `test-selection`, `failure-diagnosis` and any later one) sends new data and stays an
+ * explicit operator opt-in in `DECISION_PLANE_PURPOSES`.
+ */
+export const AUTONOMOUS_DECISION_PURPOSES = ['failure-classification', 'mcp-routing', 'execution-risk'] as const satisfies readonly ImplementedDecisionPurpose[];
+
 const AUTONOMOUS_FLAGS: readonly ProfileFlag[] = [
   ...STANDARD_FLAGS,
   { name: 'AGENT_POLICIES_ENABLED', value: 'true' },
@@ -44,7 +53,7 @@ const AUTONOMOUS_FLAGS: readonly ProfileFlag[] = [
   { name: 'AGENT_MISSIONS_ENABLED', value: 'true' },
   // Each purpose still runs only for an owner who stored a TypeSafe key, and `TYPESAFE_EGRESS=off`
   // stops every call; `execution-risk` also needs the owner to enable the advisor in policy.
-  { name: 'DECISION_PLANE_PURPOSES', value: IMPLEMENTED_DECISION_PURPOSES.join(',') }
+  { name: 'DECISION_PLANE_PURPOSES', value: AUTONOMOUS_DECISION_PURPOSES.join(',') }
 ];
 
 const PROFILE_FLAGS: Readonly<Record<DeploymentProfile, readonly ProfileFlag[]>> = {

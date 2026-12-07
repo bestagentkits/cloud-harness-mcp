@@ -113,6 +113,11 @@ export class DecisionPlane {
     this.now = options.now ?? (() => Date.now());
   }
 
+  /** The longest one provider call may take before it is abandoned as a `timeout`. */
+  get callTimeoutMs(): number {
+    return this.options.timeoutMs ?? DECISION_CALL_TIMEOUT_MS;
+  }
+
   enabled(purpose: DecisionPurpose): boolean {
     return (this.options.purposes as readonly string[]).includes(purpose);
   }
@@ -212,7 +217,7 @@ export class DecisionPlane {
       };
       options.signal.addEventListener('abort', cancel, { once: true });
     });
-    const timeoutMs = this.options.timeoutMs ?? DECISION_CALL_TIMEOUT_MS;
+    const timeoutMs = this.callTimeoutMs;
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<ProviderEvaluation>((resolve) => {
       timer = setTimeout(() => {

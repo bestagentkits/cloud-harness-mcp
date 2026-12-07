@@ -36,9 +36,14 @@ mean coordinating a dozen variables. Set it once in the env file that the
   installs: `PACKAGES_APPROVAL_MODE` keeps its own `required` default, so every
   toolbox install still waits for an owner decision before it is applied.
 - `autonomous` adds policies, automations, coding automations, approvals,
-  autonomy, missions and every implemented Decision Plane purpose. Setting the
+  autonomy, missions and a fixed allowlist of Decision Plane purposes:
+  `failure-classification`, `mcp-routing` and `execution-risk`. Setting the
   purposes makes no call by itself: a purpose runs only for an owner who
-  stored a TypeSafe key, and `TYPESAFE_EGRESS=off` stops every call.
+  stored a TypeSafe key, and `TYPESAFE_EGRESS=off` stops every call. Every
+  other purpose (`context-selection`, `supervision`, `test-selection`,
+  `failure-diagnosis`) sends data the first three never send, so an operator
+  lists it in `DECISION_PLANE_PURPOSES` explicitly; an upgrade never turns a
+  new purpose on.
 
 The executable list is `deploymentProfileDefaults()` in
 [`packages/contracts/src/deployment-profile.ts`](../packages/contracts/src/deployment-profile.ts).
@@ -878,12 +883,30 @@ An example file is in the
 
 | Variable | Default | Decision |
 |---|---|---|
-| `DECISION_PLANE_PURPOSES` | empty (off) | Runner flag. A comma-separated subset of `mcp-routing`, `failure-classification` and `execution-risk`. A listed purpose is evaluated only for owners who stored a TypeSafe integration key. Any other value fails startup. |
+| `DECISION_PLANE_PURPOSES` | empty (off) | Runner flag. A comma-separated subset of `mcp-routing`, `failure-classification`, `execution-risk`, `context-selection`, `supervision`, `test-selection` and `failure-diagnosis`. A listed purpose is evaluated only for owners who stored a TypeSafe integration key. Any other value fails startup. |
 | `TYPESAFE_EGRESS` | `on` | Runner flag. `off` stops every TypeSafe call, both skill suggestions and the Decision Plane, even for owners with a stored key. `typesafe_status` then reports `enabled: false`. |
 
 `mcp-routing` reranks MCP gateway `search` results. `failure-classification`
 adds an advisory `data.diagnosis` to GitHub actions that end in the generic
-`GITHUB_ACTION_FAILED`. Both fall back to the deterministic result on any error.
+`GITHUB_ACTION_FAILED`. `failure-diagnosis`, a separate opt-in, adds the same
+advisory `data.diagnosis` to synchronous `exec_run` and `bash` workspace
+commands whose exit status is a generic non-zero one (`EXEC_NONZERO_EXIT`) and
+to `agent_result` for an `UNCLASSIFIED` terminal reason; it sends the redacted
+tail of the command output or the agent's terminal reason. Such a failed command
+waits for at most one bounded provider call before it returns, and skips the
+diagnosis when less than that call plus five seconds is left of the API's
+request timeout. Both fall back to the deterministic result on any error.
+Routine non-zero exits are common, so `failure-diagnosis` spends the shared
+per-owner Decision Plane call budget that every other purpose draws from too.
+`supervision` asks, in the background, for an advisory `continue`, `steer` or
+`cancel` suggestion when an agent run shows a stall pattern, and shows it in
+`agent_status.supervision.advice`; nothing acts on it, and the stuck-loop
+thresholds below are unaffected. `test-selection` ranks caller-named tests
+against a diff through the runner internal operation `decision_select_tests`,
+which no shipped path calls yet; it sends at most 40 test names (each cut to
+120 bytes, each sent once) and keeps changed paths and hunks within 3,800
+bytes, so the largest request stays under the provider's 16,384-byte body
+limit.
 `execution-risk` lets the agent policy gate ask Jev about an action whose effect
 is `advisor_or_approval`. It also needs the owner to enable the advisor in the
 global agent policy (see [Agent execution policies](security-model.md#agent-execution-policies));
@@ -898,8 +921,23 @@ summary. Its fields are listed under
 paths, arguments, branch and repository names, and agent or issue text are not
 sent, and the command digest is an unsalted truncated SHA-256, so a guessed
 low-entropy command can be confirmed against it.
-Before rolling back to a release that predates `execution-risk`, remove it from
-`DECISION_PLANE_PURPOSES`: older runners reject the value and fail startup.
+`context-selection` ranks a bounded list of candidate context items (such as
+project knowledge notes) against a task before the caller applies its own byte
+or count bound. It only reorders what the caller offered, and any failure keeps
+the caller's deterministic order. It ranks at most 24 candidates and sends
+each candidate text once, cut to 300 bytes, with the task cut to 2,000 bytes,
+so the largest request stays under the provider's 16,384-byte body limit. The
+`autonomous` profile does not enable it. Its caller is the
+[project knowledge block](mcp-api.md#project-knowledge-at-admission), which it
+ranks against the agent's task when the newest-first block does not fit
+whole. Its calls count against the shared per-owner Decision Plane rate limit
+(120 a minute across all purposes); a limited call keeps the caller's order.
+It is built by
+[`apps/runner/src/decision-plane/context-selector.ts`](../apps/runner/src/decision-plane/context-selector.ts).
+Before rolling back to a release that predates `execution-risk`,
+`context-selection`, `supervision`, `test-selection` or `failure-diagnosis`,
+remove that purpose from `DECISION_PLANE_PURPOSES`: older runners reject the
+value and fail startup.
 The purpose list is owned by
 [`packages/contracts/src/decision-plane.ts`](../packages/contracts/src/decision-plane.ts),
 the call bounds by

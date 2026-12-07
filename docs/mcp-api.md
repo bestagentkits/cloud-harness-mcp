@@ -285,6 +285,22 @@ permissions. Each item carries its id, kind and scope, and the
 what was sent, never the text. It is skipped when the spawn sets
 `repositoryContext: "none"` or the project turns `knowledge.inject` off.
 
+When the newest-first block had to skip or truncate an item, the operator
+enables the `context-selection` Decision Plane purpose, and the owner stored a
+TypeSafe key, the runner ranks the items by relevance to the agent's task and
+the repository's name (the last path segment of its URL), and composes the
+block again in that order under the same byte bound, so the most relevant
+notes are the ones that fit. When every item fits whole, nothing is sent.
+Ranking only reorders: it never adds or drops an item, and the bound,
+redaction, provenance and label stay the same. The purpose off, a missing key
+or task, a cancelled spawn, the shared per-owner Decision Plane rate limit
+(120 calls a minute across all purposes), or any Decision Plane failure keeps
+the newest-first order, and admission waits at most the plane's bounded call
+timeout. The `project_knowledge` event records
+`order` (`relevance` or `recency`), the `decisionId` of the ranking decision,
+and `orderFallback`, the reason the runner kept recency when a ranking was
+attempted.
+
 ### Knowledge kinds, repository scope and the memories_* aliases
 
 Knowledge items have four kinds: `memory` (a fact), `note` (free-form
@@ -936,7 +952,19 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   ends the run `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP`
   ([configuration](configuration.md)). A different failure or a successful
   mutation resets the count; a successful read does not. `agent_status.supervision`
-  reports the count and whether the agent was steered.
+  reports the count and whether the agent was steered. When the `supervision`
+  Decision Plane purpose is on, it may also carry `advice` (`advisory: true`,
+  `action` of `continue`, `steer` or `cancel`, `confidence`, `looping`,
+  `toolCalls` at evaluation, `evaluatedAt`, `decisionId`; schema
+  `SupervisionAdviceSchema`). The runner never steers or cancels on it; a
+  client may show it to the owner or act on it through `agent_message` or
+  `agent_cancel` itself. A later evaluation that yields no advice (a fallback
+  or a low-confidence answer) clears the earlier one, so `advice` never
+  describes an older state of the run; `toolCalls` shows when it was made.
+- When the `failure-diagnosis` purpose is on and the terminal reason is
+  `UNCLASSIFIED`, `agent_result` may carry an advisory `diagnosis` with the
+  same shape as a GitHub failure's. It never changes `terminalReasonCode`,
+  `outcome` or `nextAction`.
 - `agent_result` takes the same lookup as `agent_status` and is refused with
   `NOT_SUPPORTED` unless the owner set `AGENT_AUTONOMY_ENABLED`. It reports
   the runner's verdict, derived from the persisted terminal state and the
@@ -2067,6 +2095,16 @@ idempotency rules above.
   If its API request disconnects or reaches the API deadline, the
   runner terminates and verifies the operation's process groups; the workspace
   remains active for later calls.
+- A finished synchronous `exec_run`, or `bash` with `target: "workspace"`,
+  whose exit status is a generic non-zero one may carry an advisory
+  `data.diagnosis` when the `failure-diagnosis` Decision Plane purpose is
+  on (the same `FailureDiagnosisSchema` as a GitHub failure). The diagnosis is
+  skipped when too little of the API's request timeout is left for one
+  bounded provider call, so it never delays the reply past that timeout. Statuses with a
+  conventional meaning (124 timeout, 126 not executable, 127 not found, and
+  signal exits 129 to 192) are never sent. The exit code and output stay
+  authoritative; the diagnosis is a hint for a client, and its absence means
+  nothing. Agent tool calls are not diagnosed.
 - `task_recipe` lists or runs the checkout's project recipes: `test`, `lint`,
   `typecheck` and `build`, detected from `package.json` scripts as
   `npm run <name>` and from `Makefile` targets as `make <name>`

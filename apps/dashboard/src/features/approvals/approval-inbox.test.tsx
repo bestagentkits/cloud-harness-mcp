@@ -142,6 +142,55 @@ describe('approval inbox', () => {
     expect(within(shown).queryByTestId('approval-detail-paths')).not.toBeInTheDocument();
   });
 
+  it('shows each staged edit\'s redacted diff as text, says why one is withheld, and stores none of it', async () => {
+    const bundleItem = { ...agentItem, title: 'Review bundle: 3 deferred edits', rememberable: false };
+    const { user } = setup([bundleItem]);
+    const markup = '<img src=x onerror="alert(1)">';
+    const detail = {
+      kind: 'agent_action', actionClass: 'edit', repository: 'acme/widgets', branch: null, command: [], commandTokenCount: 0,
+      paths: [], pathCount: 3, payloadHash: DIGEST, diff: null,
+      bundle: { entryCount: 4, entries: [
+        { path: 'src/view.html', created: false, additions: 1, deletions: 1, preview: { state: 'shown', truncated: true, text: `@@ -1,2 +1,2 @@\n keep\n-old\n+${markup} token=[REDACTED]` } },
+        { path: '.env', created: false, additions: 1, deletions: 1, preview: { state: 'withheld', reason: 'credential_path' } },
+        { path: 'src/huge.ts', created: false, additions: 1, deletions: null, preview: { state: 'withheld', reason: 'unavailable' } },
+        { path: 'src/odd.ts', created: false, additions: 1, deletions: 0, preview: { state: 'shown', truncated: false, text: 'x'.repeat(4_001) } }
+      ] }
+    };
+    const list = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, options: unknown) => (path === `/approvals/${ID}` ? Promise.resolve({ data: { item: bundleItem, detail } }) : list(path, options)));
+    await user.click(await screen.findByRole('button', { name: `Show details: ${bundleItem.title}` }));
+    const shown = await screen.findByTestId('approval-detail');
+    const previews = within(shown).getAllByTestId('approval-diff-preview');
+    // An over-long preview breaks the contract and is not rendered at all.
+    expect(previews).toHaveLength(1);
+    expect(previews[0]).toHaveAccessibleName('Diff preview: src/view.html');
+    expect(previews[0]!.textContent).toContain(markup);
+    expect(previews[0]!.querySelector('img')).toBeNull();
+    expect(document.querySelector('img[src="x"]')).toBeNull();
+    expect(within(shown).getByTestId('approval-diff-truncated')).toBeInTheDocument();
+    expect(within(shown).getAllByTestId('approval-diff-withheld').map((node) => node.getAttribute('data-reason'))).toEqual(['credential_path', 'unavailable']);
+    expect(shown).toHaveTextContent('Diff hidden: the path looks like a credential file.');
+    const stored = [localStorage, sessionStorage].flatMap((storage) => Array.from({ length: storage.length }, (_, index) => `${storage.key(index)}=${storage.getItem(storage.key(index) ?? '')}`)).join('\n');
+    expect(stored).not.toContain('onerror');
+    expect(stored).not.toContain('[REDACTED]');
+  });
+
+  it('shows the advisory risk level only when the item carries one, never a default', async () => {
+    const risky = { ...agentItem, risk: { level: 'high', confidence: 0.82 } };
+    const plain = { ...agentItem, approvalId: `apv_${'b'.repeat(32)}`, title: 'Lint', risk: null };
+    const odd = { ...agentItem, approvalId: `apv_${'c'.repeat(32)}`, title: 'Odd', risk: { level: 'extreme', confidence: 2 } };
+    setup([risky, plain, odd]);
+    const cards = await screen.findAllByTestId('approval-item');
+    expect(cards).toHaveLength(3);
+    const badge = within(cards[0]!).getByTestId('advisory-risk');
+    expect(badge).toHaveTextContent('Risk: high · advisory');
+    expect(badge).toHaveAttribute('data-level', 'high');
+    expect(badge.getAttribute('title')).toContain('confidence 82%');
+    expect(within(cards[1]!).queryByTestId('advisory-risk')).not.toBeInTheDocument();
+    expect(within(cards[2]!).queryByTestId('advisory-risk')).not.toBeInTheDocument();
+    expect(cards[1]).not.toHaveTextContent(/risk/iu);
+  });
+
   it('says the detail is unavailable when the read carries none', async () => {
     const { user } = setup();
     const list = api.get.getMockImplementation()!;
