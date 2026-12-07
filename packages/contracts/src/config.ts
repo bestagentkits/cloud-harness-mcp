@@ -3,7 +3,7 @@ import { ExecutorNetworkProfileSchema } from './identifiers.js';
 import { AgentProxyOperationSchema } from './runner-api.js';
 import { BUILDABLE_PACKAGE_ECOSYSTEMS, BuildablePackageEcosystemSchema } from './package-schemas.js';
 import { SecretNameSchema } from './secret-policy.js';
-import { ImplementedDecisionPurposeSchema } from './decision-plane.js';
+import { IMPLEMENTED_DECISION_PURPOSES, ImplementedDecisionPurposeSchema } from './decision-plane.js';
 import { DEFAULT_RECOVERABLE_GRACE_SECONDS, WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { MODEL_SPEND_LIMIT_MAX_MICROS } from './model-spend-schemas.js';
 import { AgentThinkingLevelSchema } from './model-profile-schemas.js';
@@ -493,7 +493,7 @@ export const RunnerConfigSchema = z.object({
   typesafeEgress: z.enum(['on', 'off']).default('on'),
   // Decision Plane purposes the operator opted into. Empty (the default) keeps every path on its
   // deterministic behaviour; an enabled purpose still needs the owner's TypeSafe credential.
-  decisionPlanePurposes: z.array(ImplementedDecisionPurposeSchema).max(3)
+  decisionPlanePurposes: z.array(ImplementedDecisionPurposeSchema).max(IMPLEMENTED_DECISION_PURPOSES.length)
     .refine((values) => new Set(values).size === values.length, 'decision plane purposes must be unique')
     .default([]),
   // Concurrent toolbox containers per runner. Each one holds the executor memory, CPU, and pid bounds, so

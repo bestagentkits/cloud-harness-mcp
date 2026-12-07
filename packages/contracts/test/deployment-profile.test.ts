@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AUTONOMOUS_DECISION_PURPOSES,
   DEPLOYMENT_PROFILE_FLAG_NAMES,
   IMPLEMENTED_DECISION_PURPOSES,
   deploymentProfileDefaults,
@@ -43,9 +44,14 @@ describe('deployment capability profiles', () => {
       AGENT_APPROVALS_ENABLED: 'true',
       AGENT_AUTONOMY_ENABLED: 'true',
       AGENT_MISSIONS_ENABLED: 'true',
-      DECISION_PLANE_PURPOSES: IMPLEMENTED_DECISION_PURPOSES.join(',')
+      DECISION_PLANE_PURPOSES: AUTONOMOUS_DECISION_PURPOSES.join(',')
     });
     expect(resolved.applied).toHaveLength(DEPLOYMENT_PROFILE_FLAG_NAMES.length);
+  });
+
+  it('leaves context-selection out of the autonomous purposes: sending project knowledge needs its own step', () => {
+    expect(AUTONOMOUS_DECISION_PURPOSES).not.toContain('context-selection');
+    expect(AUTONOMOUS_DECISION_PURPOSES).toEqual(IMPLEMENTED_DECISION_PURPOSES.filter((purpose) => purpose !== 'context-selection'));
   });
 
   it('never defaults the lockfile install executor or any network or security setting', () => {

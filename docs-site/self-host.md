@@ -30,7 +30,7 @@ Instead of turning features on one flag at a time, set `CLOUD_HARNESS_PROFILE` i
 |---|---|
 | `minimal` (default) | Nothing beyond the core workspaces, files, git and exec. An instance that never sets the variable behaves exactly as before. |
 | `standard` | Agent traces, notifications, packages, agent session persistence and Agent Events v2. |
-| `autonomous` | Everything in `standard`, plus agent policies, automations, coding automations, approvals, autonomy, missions and the Decision Plane purposes (each still needs a stored TypeSafe key). |
+| `autonomous` | Everything in `standard`, plus agent policies, automations, coding automations, approvals, autonomy, missions and the Decision Plane purposes except `context-selection`, which sends project knowledge text and must be listed in `DECISION_PLANE_PURPOSES` explicitly (each purpose still needs a stored TypeSafe key). |
 
 A profile only supplies defaults. Any flag you set yourself wins, so `AGENT_CODING_ENABLED=false` still switches coding automations off under `autonomous`, and turning off a prerequisite such as `AUTOMATIONS_ENABLED=false` also keeps the flags that depend on it off. A profile never changes the network profile, egress attestation, authentication, CSP or CSRF checks, and it does not configure managed agents, which still need their image, gateway and model profiles. The [configuration guide](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/configuration.md#deployment-capability-profiles) has the details.
 
