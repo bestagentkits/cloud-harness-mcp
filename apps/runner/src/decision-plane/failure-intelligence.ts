@@ -145,3 +145,63 @@ export function diagnosisFromAnswers(answers: Record<string, DecisionAnswer>, pr
     priorFailures
   };
 }
+
+/** The deterministic label of a generic non-zero exit: the only exec failure the plane is asked about. */
+export const EXEC_GENERIC_EXIT = 'EXEC_NONZERO_EXIT';
+
+/**
+ * The deterministic classification of a command's non-zero exit status. Statuses with a conventional
+ * meaning (timeout, not executable, not found, killed by a signal) are named; every other non-zero
+ * status is the generic `EXEC_NONZERO_EXIT`. Zero is not a failure.
+ */
+export function classifyExecExit(exitCode: number): string | null {
+  if (exitCode === 0) return null;
+  if (exitCode === 124) return 'EXEC_TIMEOUT';
+  if (exitCode === 126) return 'EXEC_NOT_EXECUTABLE';
+  if (exitCode === 127) return 'EXEC_COMMAND_NOT_FOUND';
+  if (exitCode > 128 && exitCode <= 128 + 64) return 'EXEC_KILLED_BY_SIGNAL';
+  return EXEC_GENERIC_EXIT;
+}
+
+/**
+ * Advisory diagnoses of agent runs the deterministic terminal classifier called `UNCLASSIFIED`, made on
+ * the first `agent_result` read and kept per agent generation in a bounded process-local cache (a miss,
+ * including a fallback, is cached too, so a polling client causes one evaluation per run at most).
+ */
+export class AgentFailureDiagnoses {
+  private readonly entries = new Map<string, Promise<FailureDiagnosis | undefined>>();
+
+  constructor(private readonly intelligence: FailureIntelligence, private readonly limit = 500) {}
+
+  diagnose(input: {
+    ownerId: string;
+    workspaceId: string;
+    agentId: string;
+    generation: number;
+    runtime: string;
+    status: string;
+    terminalReason: string;
+    secrets?: () => Record<string, string>;
+  }): Promise<FailureDiagnosis | undefined> {
+    const key = `${input.ownerId}\u0000${input.agentId}\u0000${input.generation}`;
+    const cached = this.entries.get(key);
+    if (cached) return cached;
+    const pending = this.intelligence.diagnose({
+      ownerId: input.ownerId,
+      workspaceId: input.workspaceId,
+      operation: `agent ${/^[a-z][a-z0-9-]{0,40}$/u.test(input.runtime) ? input.runtime : 'runtime'} ${/^[A-Z_]{1,40}$/u.test(input.status) ? input.status : 'FAILED'}`,
+      deterministicCode: 'UNCLASSIFIED',
+      exitCode: null,
+      stderr: input.terminalReason,
+      stdout: '',
+      ...(input.secrets ? { secrets: input.secrets } : {})
+    }).catch(() => undefined);
+    this.entries.set(key, pending);
+    while (this.entries.size > this.limit) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+    return pending;
+  }
+}

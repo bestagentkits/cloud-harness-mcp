@@ -15,16 +15,16 @@ import { McpGatewayQualifiedToolNameSchema } from './mcp-gateway-schemas.js';
 export const DECISION_PURPOSES = [
   'failure-classification',
   'mcp-routing',
-  'agent-supervision',
+  'supervision',
   'execution-risk',
   'context-relevance',
-  'task-selection'
+  'test-selection'
 ] as const;
 export const DecisionPurposeSchema = z.enum(DECISION_PURPOSES);
 export type DecisionPurpose = z.infer<typeof DecisionPurposeSchema>;
 
 /** The purposes this release integrates. Configuration refuses any other value. */
-export const IMPLEMENTED_DECISION_PURPOSES = ['failure-classification', 'mcp-routing', 'execution-risk'] as const;
+export const IMPLEMENTED_DECISION_PURPOSES = ['failure-classification', 'mcp-routing', 'execution-risk', 'supervision', 'test-selection'] as const;
 export const ImplementedDecisionPurposeSchema = z.enum(IMPLEMENTED_DECISION_PURPOSES);
 export type ImplementedDecisionPurpose = z.infer<typeof ImplementedDecisionPurposeSchema>;
 
@@ -162,6 +162,58 @@ export type DecisionRerankToolsResult = {
   applied: boolean;
   decisionId: string | null;
   ordering: string[];
+  relevance: Record<string, number>;
+  reason?: DecisionFallbackReason;
+};
+
+/** What a `supervision` decision may suggest for a running agent. The runner never acts on it. */
+export const SUPERVISION_ACTIONS = ['continue', 'steer', 'cancel'] as const;
+export const SupervisionActionSchema = z.enum(SUPERVISION_ACTIONS);
+export type SupervisionAction = z.infer<typeof SupervisionActionSchema>;
+
+/**
+ * The advisory supervision suggestion an agent's status carries in `supervision.advice`. It is computed
+ * from bounded progress counters only (no tool output, prompt or argument text) and never cancels or
+ * steers the run: the owner, a client or the deterministic stuck-loop guard does that.
+ */
+export const SupervisionAdviceSchema = z.object({
+  advisory: z.literal(true),
+  source: z.literal('decision-plane'),
+  decisionId: z.string().min(1).max(64),
+  action: SupervisionActionSchema,
+  confidence: z.number().min(0).max(1),
+  /** Probability that the run repeats actions without progress. */
+  looping: z.number().min(0).max(1),
+  /** The tool-call count of the run when the advice was computed, so a stale suggestion is recognisable. */
+  toolCalls: z.number().int().nonnegative(),
+  evaluatedAt: z.iso.datetime({ offset: true })
+}).strict();
+export type SupervisionAdvice = z.infer<typeof SupervisionAdviceSchema>;
+
+const testIdentifier = z.string().trim().min(1).max(512);
+
+/** Runner decision API: rank candidate tests by how likely a diff affects them. */
+export const DecisionSelectTestsInputSchema = z.object({
+  /** Paths the diff changed, repository-relative. */
+  changedPaths: z.array(z.string().trim().min(1).max(512)).min(1).max(500),
+  /** Bounded diff hunks. The runner redacts each one whole before it shortens any of them. */
+  hunks: z.array(z.string().max(16_384)).max(100).default([]),
+  /** Test files or test names in the caller's own order, which is kept whenever the plane does not answer. */
+  candidates: z.array(testIdentifier).min(2).max(40)
+    .refine((candidates) => new Set(candidates).size === candidates.length, 'candidate tests must be unique')
+}).strict();
+export type DecisionSelectTestsInput = z.input<typeof DecisionSelectTestsInputSchema>;
+
+/**
+ * The test-selection answer. `ordering` is always a permutation of the candidates: the caller's order
+ * when `applied` is false. `likelyAffected` is a subset of the candidates, empty when not applied. A
+ * ranking never replaces the full test gate; it only says what to run first.
+ */
+export type DecisionSelectTestsResult = {
+  applied: boolean;
+  decisionId: string | null;
+  ordering: string[];
+  likelyAffected: string[];
   relevance: Record<string, number>;
   reason?: DecisionFallbackReason;
 };

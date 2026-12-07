@@ -936,7 +936,18 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   ends the run `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP`
   ([configuration](configuration.md)). A different failure or a successful
   mutation resets the count; a successful read does not. `agent_status.supervision`
-  reports the count and whether the agent was steered.
+  reports the count and whether the agent was steered. When the `supervision`
+  Decision Plane purpose is on, it may also carry `advice` (`advisory: true`,
+  `action` of `continue`, `steer` or `cancel`, `confidence`, `looping`,
+  `toolCalls` at evaluation, `evaluatedAt`, `decisionId`; schema
+  `SupervisionAdviceSchema`). The runner never steers or cancels on it; a
+  client may show it to the owner or act on it through `agent_message` or
+  `agent_cancel` itself. A later fallback keeps the previous advice, and
+  `toolCalls` shows how old it is.
+- When the `failure-classification` purpose is on and the terminal reason is
+  `UNCLASSIFIED`, `agent_result` may carry an advisory `diagnosis` with the
+  same shape as a GitHub failure's. It never changes `terminalReasonCode`,
+  `outcome` or `nextAction`.
 - `agent_result` takes the same lookup as `agent_status` and is refused with
   `NOT_SUPPORTED` unless the owner set `AGENT_AUTONOMY_ENABLED`. It reports
   the runner's verdict, derived from the persisted terminal state and the
@@ -2067,6 +2078,14 @@ idempotency rules above.
   If its API request disconnects or reaches the API deadline, the
   runner terminates and verifies the operation's process groups; the workspace
   remains active for later calls.
+- A finished synchronous `exec_run`, or `bash` with `target: "workspace"`,
+  whose exit status is a generic non-zero one may carry an advisory
+  `data.diagnosis` when the `failure-classification` Decision Plane purpose is
+  on (the same `FailureDiagnosisSchema` as a GitHub failure). Statuses with a
+  conventional meaning (124 timeout, 126 not executable, 127 not found, and
+  signal exits 129 to 192) are never sent. The exit code and output stay
+  authoritative; the diagnosis is a hint for a client, and its absence means
+  nothing. Agent tool calls are not diagnosed.
 - `task_recipe` lists or runs the checkout's project recipes: `test`, `lint`,
   `typecheck` and `build`, detected from `package.json` scripts as
   `npm run <name>` and from `Makefile` targets as `make <name>`

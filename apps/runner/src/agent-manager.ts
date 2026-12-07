@@ -42,7 +42,9 @@ import {
   type RunnerAgentsConfig,
   type RunnerOperation,
   type RunnerResponse,
-  type ProjectKnowledgeSuggestionCard
+  type ProjectKnowledgeSuggestionCard,
+  type FailureDiagnosis,
+  type SupervisionAdvice
 } from '@cloud-harness/contracts';
 import type { z } from 'zod';
 import type { ProjectKnowledgeReport } from './project-knowledge.js';
@@ -111,6 +113,7 @@ import { AgentParkStore, type AgentParkErrorCode, type AgentParkRecord } from '.
 import { AgentMissionStore, type AgentMissionMember } from './agent-missions.js';
 import { remediationPrompt, runMissionVerification, type MissionGitPort, type MissionRecipeRunner } from './agent-mission-verifier.js';
 import { STUCK_LOOP_STEER_MESSAGE, STUCK_LOOP_TERMINAL_REASON, StuckLoopGuard } from './agent-stuck-loop.js';
+import { SupervisionTracker, type SupervisionAdviceRequest } from './decision-plane/supervision-advisor.js';
 
 /** A profile whose cache prices are resolved to the concrete prices the agent reports. */
 type PricedAgentModelProfile = AgentModelProfile & {
@@ -235,6 +238,8 @@ type RuntimeContext = {
   parking?: { approvalId: string; requestId: string } | undefined;
   /** Bounded, deterministic supervision of repeated identical failing tool calls. */
   stuckLoop: StuckLoopGuard;
+  /** Bounded progress counters and the latest advisory Decision Plane suggestion; nothing acts on it. */
+  supervision: SupervisionTracker;
 };
 
 /** One proxied tool call, as the effect ledger and its reconciliation see it. */
@@ -394,6 +399,16 @@ export type AgentManagerDependencies = {
    * owner-reviewable knowledge suggestion. Its failures never affect the agent.
    */
   onAgentTerminal?: ((record: AgentRecord) => void) | undefined;
+  /**
+   * The advisory `supervision` Decision Plane suggestion for a run that shows a stall pattern. Absent, or
+   * an undefined answer, leaves only the deterministic stuck-loop guard. The runner never acts on it.
+   */
+  supervisionAdvice?: ((request: SupervisionAdviceRequest) => Promise<SupervisionAdvice | undefined>) | undefined;
+  /**
+   * An advisory diagnosis of a run whose terminal reason the deterministic classifier called UNCLASSIFIED,
+   * for `agent_result`. Absent, or an undefined answer, leaves the result unchanged.
+   */
+  diagnoseAgentFailure?: ((record: AgentRecord) => Promise<FailureDiagnosis | undefined>) | undefined;
   /** The knowledge suggestion card a finished agent generation produced, for `agent_result`. */
   knowledgeSuggestionCard?: ((ownerId: string, agentId: string, generation: number) => ProjectKnowledgeSuggestionCard | undefined) | undefined;
   /**
@@ -681,7 +696,7 @@ export class AgentManager {
     switch (operation) {
       case 'agent_spawn': return await this.spawn(ownerId, workspace, validated, launch.projectRecipes ? { projectRecipes: launch.projectRecipes } : {});
       case 'agent_status': return this.status(ownerId, workspace.id, validated);
-      case 'agent_result': return this.result(ownerId, workspace.id, validated);
+      case 'agent_result': return await this.result(ownerId, workspace.id, validated);
       case 'agent_logs': return this.logs(ownerId, workspace.id, validated);
       case 'agent_events': return this.events(ownerId, workspace.id, validated);
       case 'agent_message': return await this.message(ownerId, workspace.id, validated);
@@ -1318,7 +1333,8 @@ export class AgentManager {
         messageChain: Promise.resolve(),
         pendingMessages: 0,
         pendingMessageBytes: 0,
-        stuckLoop: new StuckLoopGuard(this.config.limits.stuckLoopSteerAfter, this.config.limits.stuckLoopStopAfter)
+        stuckLoop: new StuckLoopGuard(this.config.limits.stuckLoopSteerAfter, this.config.limits.stuckLoopStopAfter),
+        supervision: new SupervisionTracker()
       };
       contextRef.current = context;
       this.runtimes.set(record.id, context);
@@ -1508,7 +1524,7 @@ export class AgentManager {
    * A successful run is UNVERIFIED: nothing here checks the task's Definition of Done, and the
    * model's own claim never makes it VERIFIED.
    */
-  private result(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
+  private async result(ownerId: string, workspaceId: string, input: Record<string, unknown>): Promise<RunnerResponse> {
     if (!this.config.autonomyEnabled) {
       throw new HarnessError('NOT_SUPPORTED', 'agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance', 400, false);
     }
@@ -1537,6 +1553,11 @@ export class AgentManager {
       ? this.missionVerdict(record, { outcome: baseVerdict.outcome, nextAction: baseVerdict.nextAction }, verification ?? null)
       : baseVerdict;
     const missionSummary = member ? this.missions.summary(member.rootAgentId) : undefined;
+    const terminalReasonCode = classifyTerminalReason(record);
+    // Only the classifier's generic fallback gains an advisory diagnosis; the code and verdict stay as they are.
+    const diagnosis = terminalReasonCode === 'UNCLASSIFIED' && this.dependencies.diagnoseAgentFailure
+      ? await this.dependencies.diagnoseAgentFailure(record).catch(() => undefined)
+      : undefined;
     return success('Agent result', {
       agentId: record.id,
       workspaceId: record.workspaceId,
@@ -1545,7 +1566,7 @@ export class AgentManager {
       ready: terminal,
       ...verdict,
       terminalReason: record.terminalReason,
-      terminalReasonCode: classifyTerminalReason(record),
+      terminalReasonCode,
       // True when the record or the effect ledger leaves a mutation's outcome unknown.
       outcomeUnknown: record.outcomeUnknown || verdict.outcome === 'UNKNOWN_EFFECTS',
       startedAt: record.startedAt === null ? null : new Date(record.startedAt).toISOString(),
@@ -1569,7 +1590,8 @@ export class AgentManager {
       } : {}),
       ...(missionSummary ? { mission: missionSummary } : {}),
       ...(member?.isRoot ? { verification: verification ?? null } : {}),
-      ...this.knowledgeSuggestionField(record)
+      ...this.knowledgeSuggestionField(record),
+      ...(diagnosis ? { diagnosis } : {})
     });
   }
 
@@ -2561,7 +2583,8 @@ export class AgentManager {
    */
   private superviseToolCall(context: RuntimeContext, operation: AgentProxyOperation, toolInput: Record<string, unknown>, result: RunnerResponse | undefined): void {
     const guard = context.stuckLoop;
-    if (!guard.enabled) return;
+    const advisor = this.dependencies.supervisionAdvice;
+    if (!guard.enabled && !advisor) return;
     const data = result?.ok === true && result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined;
     const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : null;
     const failed = result === undefined || !result.ok || (exitCode !== null && exitCode !== 0);
@@ -2570,15 +2593,11 @@ export class AgentManager {
     const output = result === undefined ? 'executor failed'
       : !result.ok ? `${result.error?.message ?? result.message}`
         : typeof data?.output === 'string' ? data.output : '';
-    const decision = guard.observe({
-      operation,
-      inputDigest: digest(callInput),
-      ok: !failed,
-      errorCode: result?.ok === false ? result.error?.code ?? null : null,
-      exitCode,
-      output,
-      mutation: AGENT_PROXY_REPLAY_CLASS[operation] !== 'read-safe'
-    });
+    const inputDigest = digest(callInput);
+    const errorCode = result?.ok === false ? result.error?.code ?? null : null;
+    const mutation = AGENT_PROXY_REPLAY_CLASS[operation] !== 'read-safe';
+    const decision = guard.observe({ operation, inputDigest, ok: !failed, errorCode, exitCode, output, mutation });
+    if (advisor) this.adviseSupervision(context, advisor, { operation, inputDigest, ok: !failed, errorCode, mutation });
     if (decision === 'steer' && !context.channel.isClosed) {
       context.messageChain = context.messageChain.then(async () => {
         await context.channel.send({ type: 'message', requestId: randomUUID(), behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE });
@@ -2587,6 +2606,28 @@ export class AgentManager {
     } else if (decision === 'stop') {
       void this.cancelOne(context.record, STUCK_LOOP_TERMINAL_REASON, 'LIMIT_EXCEEDED').catch(() => undefined);
     }
+  }
+
+  /**
+   * Feeds the run's bounded progress counters and, when they show a stall pattern, asks the Decision
+   * Plane for an advisory suggestion in the background. The suggestion is only stored for
+   * `agent_status`: it never steers or cancels the run, and the tool path never waits on it.
+   */
+  private adviseSupervision(
+    context: RuntimeContext,
+    advisor: NonNullable<AgentManagerDependencies['supervisionAdvice']>,
+    observation: Parameters<SupervisionTracker['observe']>[0]
+  ): void {
+    const tracker = context.supervision;
+    tracker.observe(observation);
+    const now = this.now();
+    const guardState = context.stuckLoop.state();
+    if (!tracker.claimEvaluation(now, guardState.repeatedFailures)) return;
+    const startedAt = context.record.startedAt ?? context.record.createdAt;
+    const signals = tracker.signals(now - startedAt, guardState);
+    void advisor({ ownerId: context.record.ownerId, signals })
+      .catch(() => undefined)
+      .then((advice) => { tracker.settle(advice); });
   }
 
   /** The run's ledger usage handed to the executor, for budget re-checks at execution. */
@@ -3446,15 +3487,19 @@ export class AgentManager {
     };
   }
 
-  /** Mission fields appear only for a mission member; supervision only once the guard saw a failure. */
+  /** Mission fields appear only for a mission member; supervision once the guard saw a failure or the Decision Plane advised. */
   private missionStatus(record: AgentRecord) {
     const member = this.missions.member(record.id);
     const summary = member ? this.missions.summary(member.rootAgentId) : undefined;
-    const supervision = this.runtimes.get(record.id)?.stuckLoop.state();
+    const runtime = this.runtimes.get(record.id);
+    const supervision = runtime?.stuckLoop.state();
+    const advice = runtime?.supervision.advice;
     return {
       ...(summary ? { mission: summary } : {}),
       ...(member?.worktree ? { worktree: member.worktree } : {}),
-      ...(supervision && (supervision.repeatedFailures > 0 || supervision.steered) ? { supervision } : {})
+      ...(supervision && (supervision.repeatedFailures > 0 || supervision.steered || advice)
+        ? { supervision: { ...supervision, ...(advice ? { advice } : {}) } }
+        : {})
     };
   }
 

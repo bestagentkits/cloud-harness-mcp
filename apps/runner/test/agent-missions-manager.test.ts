@@ -539,6 +539,94 @@ describe('stuck-loop supervision', () => {
   });
 });
 
+describe('advisory Decision Plane supervision', () => {
+  const advice = {
+    advisory: true as const, source: 'decision-plane' as const, decisionId: 'dec_supervision', action: 'cancel' as const,
+    confidence: 0.92, looping: 0.88, toolCalls: 8, evaluatedAt: '2026-12-07T10:00:00.000Z'
+  };
+
+  it('shows a stalled run\'s suggestion in agent_status and never steers or cancels on it', async () => {
+    const failing = async (): Promise<RunnerResponse> => ({
+      ok: false, message: 'failed', error: { code: 'CONFLICT', message: 'did not apply', retryable: false }, truncated: false
+    });
+    const supervisionAdvice = vi.fn(async () => advice);
+    // The deterministic guard is off, so only the advisor sees the calls.
+    const { harness } = setup({ limits: { stuckLoopSteerAfter: 0, stuckLoopStopAfter: 0 }, toolExecutor: failing, dependencies: { supervisionAdvice } });
+    const agentId = await harness.spawn();
+    await harness.waitForStatus(agentId, 'RUNNING');
+    const chunks: Buffer[] = [];
+    harness.launcher.processFor(agentId).stdin.on('data', (chunk: Buffer) => chunks.push(chunk));
+    for (let index = 0; index < 9; index += 1) await writeFrom(harness, agentId, `call-${index}`);
+    await vi.waitFor(() => expect(supervisionAdvice).toHaveBeenCalledTimes(1), { timeout: 5_000, interval: 5 });
+    const request = supervisionAdvice.mock.calls[0]![0] as { ownerId: string; signals: Record<string, unknown> };
+    expect(request.ownerId).toBe(harness.ownerId);
+    expect(request.signals).toMatchObject({ toolCalls: 8, failedCalls: 8, consecutiveFailures: 8 });
+    // Counters and labels only: no tool output reaches the advisor.
+    expect(JSON.stringify(request)).not.toContain('did not apply');
+
+    const status = await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_status', { workspaceId: harness.workspace.id, agentId });
+    expect(AgentStatusDataSchema.parse(status.data)).toMatchObject({ supervision: { repeatedFailures: 0, steered: false, advice } });
+    expect(harness.status(agentId)).toBe('RUNNING');
+    const messages = Buffer.concat(chunks).toString('utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((record) => record.type === 'message' || record.type === 'cancel');
+    expect(messages).toEqual([]);
+  });
+
+  it('keeps the run untouched when the advisor fails', async () => {
+    const failing = async (): Promise<RunnerResponse> => ({
+      ok: false, message: 'failed', error: { code: 'CONFLICT', message: 'did not apply', retryable: false }, truncated: false
+    });
+    const supervisionAdvice = vi.fn(async () => { throw new Error('provider down'); });
+    const { harness } = setup({ limits: { stuckLoopSteerAfter: 0, stuckLoopStopAfter: 0 }, toolExecutor: failing, dependencies: { supervisionAdvice } });
+    const agentId = await harness.spawn();
+    await harness.waitForStatus(agentId, 'RUNNING');
+    for (let index = 0; index < 9; index += 1) await writeFrom(harness, agentId, `call-${index}`);
+    await vi.waitFor(() => expect(supervisionAdvice).toHaveBeenCalledTimes(1), { timeout: 5_000, interval: 5 });
+    const status = await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_status', { workspaceId: harness.workspace.id, agentId });
+    expect((status.data as Record<string, unknown>).supervision).toBeUndefined();
+    expect(harness.status(agentId)).toBe('RUNNING');
+  });
+});
+
+describe('advisory diagnosis of an unclassified agent failure', () => {
+  const diagnosis = {
+    advisory: true as const, source: 'decision-plane' as const, decisionId: 'dec_failure', failureType: 'code_error' as const, confidence: 0.8,
+    retryLikelyToSucceed: 0.2, credentialRefreshNeeded: false, workspaceRecreateNeeded: false, agentNeeded: true, humanNeeded: false, priorFailures: 0
+  };
+
+  it('adds a diagnosis only to an UNCLASSIFIED terminal reason and keeps the code', async () => {
+    const diagnoseAgentFailure = vi.fn(async () => diagnosis);
+    const { harness } = setup({ dependencies: { diagnoseAgentFailure } });
+    const agentId = await harness.spawn();
+    await harness.waitForStatus(agentId, 'RUNNING');
+    harness.send(agentId, new RecordScript().terminal('FAILED', 'gave up'));
+    await harness.waitForStatus(agentId, 'FAILED');
+    const data = await result(harness, agentId);
+    expect(data).toMatchObject({ terminalReasonCode: 'UNCLASSIFIED', diagnosis });
+    expect(diagnoseAgentFailure).toHaveBeenCalledTimes(1);
+
+    const classified = await harness.spawn();
+    await harness.waitForStatus(classified, 'RUNNING');
+    harness.send(classified, new RecordScript().terminal('FAILED', 'model provider unavailable: 503'));
+    await harness.waitForStatus(classified, 'FAILED');
+    const known = await result(harness, classified);
+    expect(known.terminalReasonCode).toBe('PROVIDER_TRANSIENT');
+    expect(known.diagnosis).toBeUndefined();
+    expect(diagnoseAgentFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns the deterministic result when the diagnosis fails', async () => {
+    const { harness } = setup({ dependencies: { diagnoseAgentFailure: async () => { throw new Error('boom'); } } });
+    const agentId = await harness.spawn();
+    await harness.waitForStatus(agentId, 'RUNNING');
+    harness.send(agentId, new RecordScript().terminal('FAILED', 'gave up'));
+    await harness.waitForStatus(agentId, 'FAILED');
+    const data = await result(harness, agentId);
+    expect(data.terminalReasonCode).toBe('UNCLASSIFIED');
+    expect(data.diagnosis).toBeUndefined();
+  });
+});
+
 /** Preset admission doubles: every admitted agent runs under a governed run of the preset it was admitted with. */
 function presetDependencies() {
   const presets = new Map<string, CapabilityPreset>();

@@ -48,8 +48,9 @@ with confidence back, or a deterministic fallback.
 the TypeSafe key and endpoint with the skill suggester.
 A call is also made only for an owner who has stored a TypeSafe integration key,
 which is the same key the skill suggester uses. Only implemented purposes are
-accepted. The purposes reserved in the contract for later phases (supervision,
-risk, context selection, test selection) are rejected by configuration.
+accepted. A purpose reserved in the contract but not yet implemented is
+rejected by configuration; the amendments below list each purpose as it is
+accepted.
 
 ### Credentials and data stay in the runner
 
@@ -129,3 +130,69 @@ The offline benchmark replays `test/fixtures/decision-plane/execution-risk.json`
 and checks that an undecided provider never clears an action. The live run
 reports agreement with the owner's expected outcome and the count of missed
 escalations; no live numbers are recorded yet.
+
+## Amendment: supervision, test selection and wider failure scope (2026-12-07)
+
+Issue #333 adds two purposes and widens `failure-classification`. Each follows
+every rule above: off unless named in `DECISION_PLANE_PURPOSES`, a call only
+for an owner with a TypeSafe key, fail-closed whole-text redaction, a
+deterministic result on every failure path, and one scalar-only
+`decision.evaluated` row per evaluation. The context-selection purpose lands
+separately.
+
+- **`supervision`** suggests `continue`, `steer` or `cancel`, with a confidence
+  and a looping probability, for an agent run. The provider sees only counters
+  the runner computes (tool calls, failures, the failure streak, successful
+  mutations, distinct calls among the last twelve, elapsed seconds, the
+  stuck-loop guard's repeat count and whether it already steered) and, per
+  recent call, a fixed operation name and a runner error code. No tool output,
+  argument, path, prompt or model text is part of the state. A run is judged
+  only when the runner's own deterministic rule sees a stall pattern (a failure
+  streak, a repeated identical failure, or a window of repeated calls), at most
+  ten times per run and spaced in calls and time, in the background so no tool
+  call waits on it. The suggestion is shown as `advisory: true` in
+  `agent_status.supervision.advice`. **Nothing acts on it**: the runner never
+  steers or cancels a run because of it, and the deterministic stuck-loop guard
+  keeps its thresholds whatever the plane says. An answer below the confidence
+  floor is recorded as an abstention and shown nowhere.
+- **`test-selection`** ranks the tests a caller names (2 to 40 candidates) by
+  how likely a diff affects them, from changed paths and redacted, shortened
+  hunks. Candidates are addressed by position, so a test name is never a key
+  or an audit value. The result must be an exact permutation of the candidates
+  with the likely-affected tests a subset of them, ties keep the caller's
+  order, and every fallback (including an answer where no candidate reaches
+  the relevance floor) returns the caller's own order. It orders work; it never
+  replaces the full test gate. No shipped path calls it yet: it is the runner
+  internal operation `decision_select_tests`, not an MCP tool or a Dashboard
+  action, for a later verifier or client to adopt.
+- **`failure-classification`** now also covers a finished synchronous
+  `exec_run` or `bash` workspace command whose exit status the deterministic
+  exit classification can only call `EXEC_NONZERO_EXIT` (124, 126, 127 and
+  signal exits keep their own names and are never sent), and an agent run whose
+  terminal reason the deterministic classifier calls `UNCLASSIFIED`. The exit
+  code, `terminalReasonCode`, verdict and next action stay authoritative; the
+  plane only adds `data.diagnosis` beside them. An agent diagnosis is made on
+  the first `agent_result` read of that generation and cached in a bounded
+  process-local map, a fallback included, so polling causes one evaluation per
+  run. Agent tool calls that go through the agent proxy are not diagnosed.
+
+The offline benchmark replays `supervision.json`, `test-selection.json` and
+`failure-scope.json` and checks that an unjudged run is never sent, that a
+low-confidence answer leaves no advice, that a ranking is always a permutation
+of the caller's tests, and that an indifferent or unreachable provider keeps
+the caller's order. The live run recorded on 2026-12-07 against the TypeSafe
+Jev provider:
+
+| Measure | Result |
+| --- | --- |
+| Exec and agent failures named correctly (10 cases) | 100% (the one genuinely unknown case answered `unknown`) |
+| Supervision agreement with the owner's choice (4 judged cases) | 1 agreed, 3 abstained below the confidence floor, none disagreed |
+| Test selection: hand-picked tests in the first k places (3 cases) | 2 of 3 cases at or above 50% |
+| Test selection: tests marked likely affected | none (top relevance about 0.35 in every case) |
+| Latency p50 / p95 (these purposes) | ~80 ms / ~100 ms |
+
+Supervision and test selection are therefore mechanisms, not yet useful
+signals: the provider commits rarely and calibrates test relevance low. Both
+are safe in that state, because supervision only shows advice and abstains
+otherwise, and test selection only reorders. The autonomous deployment profile
+enables every implemented purpose, these two included.

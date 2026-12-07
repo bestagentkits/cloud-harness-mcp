@@ -6,6 +6,7 @@ import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
 import { MAX_PROJECT_RECIPES, TaskRecipeNameSchema, TaskRecipeRepositorySchema } from './task-recipes.js';
 import { AgentMissionSummarySchema, AgentSupervisionSchema, AgentVerificationSchema, AgentWorktreeSchema } from './agent-missions-api.js';
+import { FailureDiagnosisSchema } from './decision-plane.js';
 
 /**
  * The API tells the runner how long it waits for one request (its `requestTimeoutMs`), so work that answers with
@@ -793,6 +794,9 @@ export const AgentResultDataSchema = z.object({
   verification: AgentVerificationSchema.nullable().optional(),
   // Present only when this generation of a project-bound workspace produced a knowledge suggestion.
   knowledgeSuggestion: ProjectKnowledgeSuggestionCardSchema.optional(),
+  // Present only for a run whose terminalReasonCode is UNCLASSIFIED, when the `failure-classification`
+  // Decision Plane purpose diagnosed it. Advisory: it never changes the code, outcome or nextAction.
+  diagnosis: FailureDiagnosisSchema.optional(),
   compacted: z.literal(true).optional()
 }).strict();
 

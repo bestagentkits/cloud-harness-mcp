@@ -2028,6 +2028,15 @@ the owner has stored a TypeSafe integration key.
   exact permutation of the candidates it sent. For `execution-risk` it can
   only keep or escalate an agent action the policy already marked
   discretionary; see [Agent execution policies](#agent-execution-policies).
+  The same `data.diagnosis` can sit beside a generic `exec_run` or `bash`
+  exit (`EXEC_NONZERO_EXIT`) and an `UNCLASSIFIED` agent terminal reason in
+  `agent_result`; the exit code, reason code and verdict do not change.
+  `supervision` only shows an `advisory: true` suggestion in
+  `agent_status.supervision.advice`: the runner never steers or cancels a run
+  on it, and the deterministic stuck-loop guard is unaffected.
+  `test-selection` can only reorder the tests a caller named and mark a subset;
+  every fallback keeps the caller's order, and it never replaces running the
+  tests.
 - **What leaves the runner.** For `mcp-routing`: the search query plus the
   names and shortened descriptions of the allowed candidate tools. For
   `failure-classification`: the action name, exit code, network profile, and a
@@ -2039,14 +2048,23 @@ the owner has stored a TypeSafe integration key.
   command runs `git push`, whether a branch or network host is named, the
   package ecosystem from a fixed list (anything else is `other`), diff size
   and test result). Paths, arguments, branch, repository and package names and the
-  action's free-text reason are not sent. Repository contents are never sent.
+  action's free-text reason are not sent. For `supervision`: counters of the
+  run (tool calls, failures, the failure streak, successful mutations,
+  distinct recent calls, elapsed seconds, the stuck-loop guard's state) and,
+  for each of the last twelve calls, a fixed operation name and a runner error
+  code; no output, argument, path, prompt or model text. For `test-selection`:
+  the changed paths, shortened diff hunks and candidate test names the caller
+  supplied. For the wider `failure-classification`: the tail of a failed
+  command's merged output, or an agent run's runtime name, terminal status and
+  terminal reason. Repository contents are never sent beyond the diff hunks a
+  `test-selection` caller chose to pass.
 - **Redaction fails closed, and comes before any cut.** Output and
   descriptions are redacted whole and only then shortened, so a secret that
   straddles the cut is replaced, never left as an unrecognised fragment. Every
   purpose removes the TypeSafe key, model-provider credentials, and known
   credential patterns (bearer tokens, prefixed API keys, JWTs).
-  `failure-classification` also removes the workspace secret snapshot and the
-  transient GitHub action token. If any of those cannot be read, nothing is
+  `failure-classification` also removes the workspace secret snapshot (for
+  GitHub, exec and agent failures alike) and the transient GitHub action token. If any of those cannot be read, nothing is
   sent. The key and endpoint allowlist stay in
   [`apps/runner/src/decision-plane/jev-provider.ts`](../apps/runner/src/decision-plane/jev-provider.ts),
   inside the runner.
@@ -2055,7 +2073,9 @@ the owner has stored a TypeSafe integration key.
   [`apps/runner/src/decision-plane/decision-plane.ts`](../apps/runner/src/decision-plane/decision-plane.ts).
   Each evaluation leaves one scalar-only `decision.evaluated` audit row; a
   burst refused by the rate limit is audited once per owner per minute and
-  counted in full in the metrics. Prompt text and answers are not stored. The
+  counted in full in the metrics. Prompt text and answers are not stored; a
+  `test-selection` row records only how many tests were marked, never a test
+  name. The
   metrics at `GET /api/v1/decision-plane/status` are in-memory, instance-wide
   aggregates, not per owner, and reset when the runner restarts.
 

@@ -1,0 +1,53 @@
+{
+  "description": "Golden test-selection cases. The plane orders only the `candidates` the caller named and marks the ones likely affected; it never adds, drops or replaces the full test gate. `answer` holds the scripted probability per candidate, in candidate order, that the offline suite replays; `expected` is the ordering and subset it becomes, or the caller's own order with `reason` on a fallback. `operatorExpects` lists the tests a maintainer would pick by hand for the diff, which the live benchmark measures recall against.",
+  "cases": [
+    {
+      "name": "runner workspace service change",
+      "changedPaths": ["apps/runner/src/workspace-service.ts"],
+      "hunks": ["@@ -5311,6 +5311,12 @@ export class WorkspaceService {\n+  private async withExecDiagnosis(record, result, signal) {\n+    const data = result.data;\n+  }"],
+      "candidates": ["apps/api/test/mcp-tool-profiles.test.ts", "apps/runner/test/workspace-service.test.ts", "apps/dashboard/src/app/classic-parity.test.ts", "apps/runner/test/exec-run.test.ts"],
+      "answer": [0.08, 0.93, 0.02, 0.71],
+      "expected": {
+        "applied": true,
+        "ordering": ["apps/runner/test/workspace-service.test.ts", "apps/runner/test/exec-run.test.ts", "apps/api/test/mcp-tool-profiles.test.ts", "apps/dashboard/src/app/classic-parity.test.ts"],
+        "likelyAffected": ["apps/runner/test/workspace-service.test.ts", "apps/runner/test/exec-run.test.ts"]
+      },
+      "operatorExpects": ["apps/runner/test/workspace-service.test.ts", "apps/runner/test/exec-run.test.ts"]
+    },
+    {
+      "name": "contract schema change touches the API and the contracts suite",
+      "changedPaths": ["packages/contracts/src/runner-api.ts"],
+      "hunks": ["@@ -120,6 +120,8 @@\n+  diagnosis: FailureDiagnosisSchema.optional(),"],
+      "candidates": ["packages/contracts/test/contracts.test.ts", "apps/runner/test/agent-result.test.ts", "apps/dashboard/src/pages/settings.test.tsx"],
+      "answer": [0.88, 0.74, 0.12],
+      "expected": {
+        "applied": true,
+        "ordering": ["packages/contracts/test/contracts.test.ts", "apps/runner/test/agent-result.test.ts", "apps/dashboard/src/pages/settings.test.tsx"],
+        "likelyAffected": ["packages/contracts/test/contracts.test.ts", "apps/runner/test/agent-result.test.ts"]
+      },
+      "operatorExpects": ["packages/contracts/test/contracts.test.ts", "apps/runner/test/agent-result.test.ts"]
+    },
+    {
+      "name": "documentation only change leaves the caller order",
+      "changedPaths": ["docs/configuration.md"],
+      "hunks": [],
+      "candidates": ["apps/runner/test/config.test.ts", "packages/contracts/test/contracts.test.ts"],
+      "answer": [0.1, 0.05],
+      "expected": { "applied": false, "ordering": ["apps/runner/test/config.test.ts", "packages/contracts/test/contracts.test.ts"], "likelyAffected": [], "reason": "low_confidence" },
+      "operatorExpects": []
+    },
+    {
+      "name": "ties keep the caller order",
+      "changedPaths": ["apps/api/src/request-security.ts"],
+      "hunks": ["@@ -40,3 +40,3 @@\n-  if (origin !== expected) return false;\n+  if (!sameOrigin(origin, expected)) return false;"],
+      "candidates": ["apps/api/test/request-security.test.ts", "apps/api/test/dashboard-security.test.ts", "apps/api/test/oauth.test.ts"],
+      "answer": [0.9, 0.6, 0.6],
+      "expected": {
+        "applied": true,
+        "ordering": ["apps/api/test/request-security.test.ts", "apps/api/test/dashboard-security.test.ts", "apps/api/test/oauth.test.ts"],
+        "likelyAffected": ["apps/api/test/request-security.test.ts", "apps/api/test/dashboard-security.test.ts", "apps/api/test/oauth.test.ts"]
+      },
+      "operatorExpects": ["apps/api/test/request-security.test.ts", "apps/api/test/dashboard-security.test.ts"]
+    }
+  ]
+}

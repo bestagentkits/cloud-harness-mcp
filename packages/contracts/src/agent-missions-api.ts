@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { AgentIdSchema } from './identifiers.js';
 import { TaskRecipeNameSchema } from './task-recipes.js';
+import { SupervisionAdviceSchema } from './decision-plane.js';
 
 /**
  * A mission is a root agent spawned with `agent_spawn.mission`, keyed by that root agent's id. Every
@@ -177,9 +178,13 @@ export const AgentVerifyDataSchema = z.object({
 }).strict();
 export type AgentVerifyData = z.infer<typeof AgentVerifyDataSchema>;
 
-/** The stuck-loop supervision state of one agent run. */
+/**
+ * The supervision state of one agent run: the deterministic stuck-loop guard's counters and, when the
+ * `supervision` Decision Plane purpose is on, the latest advisory suggestion, which nothing acts on.
+ */
 export const AgentSupervisionSchema = z.object({
   repeatedFailures: z.number().int().nonnegative(),
-  steered: z.boolean()
+  steered: z.boolean(),
+  advice: SupervisionAdviceSchema.optional()
 }).strict();
 export type AgentSupervision = z.infer<typeof AgentSupervisionSchema>;

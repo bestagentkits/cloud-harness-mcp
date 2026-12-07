@@ -878,12 +878,22 @@ An example file is in the
 
 | Variable | Default | Decision |
 |---|---|---|
-| `DECISION_PLANE_PURPOSES` | empty (off) | Runner flag. A comma-separated subset of `mcp-routing`, `failure-classification` and `execution-risk`. A listed purpose is evaluated only for owners who stored a TypeSafe integration key. Any other value fails startup. |
+| `DECISION_PLANE_PURPOSES` | empty (off) | Runner flag. A comma-separated subset of `mcp-routing`, `failure-classification`, `execution-risk`, `supervision` and `test-selection`. A listed purpose is evaluated only for owners who stored a TypeSafe integration key. Any other value fails startup. |
 | `TYPESAFE_EGRESS` | `on` | Runner flag. `off` stops every TypeSafe call, both skill suggestions and the Decision Plane, even for owners with a stored key. `typesafe_status` then reports `enabled: false`. |
 
 `mcp-routing` reranks MCP gateway `search` results. `failure-classification`
 adds an advisory `data.diagnosis` to GitHub actions that end in the generic
-`GITHUB_ACTION_FAILED`. Both fall back to the deterministic result on any error.
+`GITHUB_ACTION_FAILED`, to synchronous `exec_run` and `bash` workspace commands
+whose exit status is a generic non-zero one (`EXEC_NONZERO_EXIT`; such a failed
+command then waits for one bounded provider call before it returns), and to
+`agent_result` for an `UNCLASSIFIED` terminal reason. Both fall back to the
+deterministic result on any error.
+`supervision` asks, in the background, for an advisory `continue`, `steer` or
+`cancel` suggestion when an agent run shows a stall pattern, and shows it in
+`agent_status.supervision.advice`; nothing acts on it, and the stuck-loop
+thresholds below are unaffected. `test-selection` ranks caller-named tests
+against a diff through the runner internal operation `decision_select_tests`,
+which no shipped path calls yet.
 `execution-risk` lets the agent policy gate ask Jev about an action whose effect
 is `advisor_or_approval`. It also needs the owner to enable the advisor in the
 global agent policy (see [Agent execution policies](security-model.md#agent-execution-policies));
@@ -898,8 +908,9 @@ summary. Its fields are listed under
 paths, arguments, branch and repository names, and agent or issue text are not
 sent, and the command digest is an unsalted truncated SHA-256, so a guessed
 low-entropy command can be confirmed against it.
-Before rolling back to a release that predates `execution-risk`, remove it from
-`DECISION_PLANE_PURPOSES`: older runners reject the value and fail startup.
+Before rolling back to a release that predates `execution-risk`, `supervision`
+or `test-selection`, remove that purpose from `DECISION_PLANE_PURPOSES`: older
+runners reject the value and fail startup.
 The purpose list is owned by
 [`packages/contracts/src/decision-plane.ts`](../packages/contracts/src/decision-plane.ts),
 the call bounds by
