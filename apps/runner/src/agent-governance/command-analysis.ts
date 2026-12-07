@@ -78,6 +78,44 @@ function runsAnotherProgram(program: string, token: string): boolean {
   return false;
 }
 
+/** `uniq` options that take a separate value (`-f 2`); its operands are the rest. */
+const UNIQ_VALUE_OPTIONS = /^-(?:[A-Za-z]*[fsw])$/u;
+
+/**
+ * Whether a data-only program's argv writes a file: `sort -o FILE` or `--output=FILE` (any unique
+ * prefix, or `o` anywhere in a short option cluster, matched conservatively), and `uniq INPUT OUTPUT`.
+ * Such a command is not read-only even though it runs no other program. The other data-only programs
+ * have no option that writes a file; `tee` and `split` write by design and are not data-only.
+ */
+export function dataOnlyWritesFiles(segment: readonly string[]): boolean {
+  const program = programName(segment[0] ?? '');
+  const args = segment.slice(1);
+  if (program === 'sort') {
+    let operands = false;
+    return args.some((token) => {
+      if (operands) return false;
+      if (token === '--') operands = true;
+      const name = token.includes('=') ? token.slice(0, token.indexOf('=')) : token;
+      return longPrefix(name, '--output', 3) || /^-[A-Za-z0-9]*o/u.test(token);
+    });
+  }
+  if (program === 'uniq') {
+    let count = 0;
+    let operands = false;
+    for (let index = 0; index < args.length; index += 1) {
+      const token = args[index] as string;
+      if (!operands && token === '--') { operands = true; continue; }
+      if (!operands && token.startsWith('-') && token !== '-') {
+        if (UNIQ_VALUE_OPTIONS.test(token)) index += 1;
+        continue;
+      }
+      count += 1;
+    }
+    return count >= 2;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------- script strings
 
 /** The first word of each command in a script string: after its start or a separator, glued redirections cut off. */
@@ -94,6 +132,20 @@ function scriptPlatformPrograms(source: string): string[] {
 // ---------------------------------------------------------------- command words
 
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/u;
+
+/**
+ * The names a plain command assigns before its program (`CI=1 npm test` sets `CI`). The broker adds them
+ * to the descriptor's `envKeys`, so a policy that narrows `envKeys` governs them like `env` entries.
+ */
+export function leadingAssignmentNames(argv: readonly string[]): string[] {
+  const names: string[] = [];
+  for (const token of argv) {
+    const assignment = ASSIGNMENT.exec(token);
+    if (!assignment) break;
+    names.push(assignment[1] as string);
+  }
+  return names;
+}
 const SAFE_VARIABLES = new Set(['CI', 'NODE_ENV', 'FORCE_COLOR', 'NO_COLOR', 'TZ', 'LANG', 'LC_ALL', 'DEBUG']);
 /** npm settings that only change output or prompts; any other one can name a program, script or config. */
 const NPM_SAFE_SETTINGS = new Set(['loglevel', 'color', 'progress', 'fund', 'audit', 'update_notifier', 'yes']);

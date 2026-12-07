@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   AgentModelPriceProvenanceSchema,
   AgentProxyOperationSchema,
+  AgentThinkingLevelSchema,
   DEFAULT_USER_PRICE_PROVENANCE,
   HarnessError,
   MAX_MODEL_PRICE_TIERS,
@@ -18,11 +19,13 @@ import {
   resolveEffectivePricing,
   resolveProviderUpstreamUrl,
   type AgentModelApiMode,
+  type AgentModelDefaultProfile,
   type AgentModelPriceProvenance,
   type AgentModelPricing,
   type AgentModelProfileInput,
   type AgentModelProfileMetadata,
   type AgentModelProfileRevision,
+  type AgentThinkingLevel,
   type AgentModelProfileStatus,
   type AgentModelProfileUpdateInput,
   type ModelLastVerification,
@@ -119,6 +122,8 @@ interface RevisionRow {
   max_output_tokens: number;
   max_cost_micros: number;
   max_proxy_operations_json: string;
+  thinking_level: string | null;
+  image_input: number | null;
   digest: string;
   created_at: number;
 }
@@ -126,7 +131,7 @@ interface RevisionRow {
 const REVISION_COLUMNS = `id, profile_id, principal_id, credential_id, model, api_mode, downstream_path, upstream_url,
   input_micros_per_million, output_micros_per_million, cache_read_micros_per_million, cache_write_micros_per_million,
   price_tiers_json, price_source, price_source_model_id, price_retrieved_at, price_confidence, price_is_override,
-  max_input_tokens, max_output_tokens, max_cost_micros, max_proxy_operations_json, digest, created_at`;
+  max_input_tokens, max_output_tokens, max_cost_micros, max_proxy_operations_json, thinking_level, image_input, digest, created_at`;
 
 function pricingFromRow(row: RevisionRow): AgentModelPricing {
   const pricing: AgentModelPricing = {
@@ -170,8 +175,24 @@ function revisionFromRow(row: RevisionRow): AgentModelProfileRevision {
       maxCostMicros: row.max_cost_micros
     },
     maxProxyOperations: AgentProxyOperationSchema.array().parse(JSON.parse(row.max_proxy_operations_json)),
+    ...modelOptions(thinkingLevelFromRow(row), row.image_input === 1),
     digest: row.digest,
     createdAt: row.created_at
+  };
+}
+
+function thinkingLevelFromRow(row: RevisionRow): AgentThinkingLevel {
+  return row.thinking_level === null ? 'off' : AgentThinkingLevelSchema.parse(row.thinking_level);
+}
+
+/**
+ * The opt-in model options as revision fields: present only when opted in, so a revision
+ * without them keeps its earlier shape and digest.
+ */
+function modelOptions(thinkingLevel: AgentThinkingLevel, imageInput: boolean): Pick<AgentModelProfileRevision, 'thinkingLevel' | 'imageInput'> {
+  return {
+    ...(thinkingLevel === 'off' ? {} : { thinkingLevel }),
+    ...(imageInput ? { imageInput: true as const } : {})
   };
 }
 
@@ -286,7 +307,10 @@ const PRICING_COLUMNS: ReadonlyArray<readonly [name: string, definition: string]
   ['price_source_model_id', 'TEXT'],
   ['price_retrieved_at', 'INTEGER'],
   ['price_confidence', "TEXT NOT NULL DEFAULT 'unknown' CHECK(price_confidence IN ('exact', 'estimate', 'unknown'))"],
-  ['price_is_override', 'INTEGER NOT NULL DEFAULT 1 CHECK(price_is_override IN (0, 1))']
+  ['price_is_override', 'INTEGER NOT NULL DEFAULT 1 CHECK(price_is_override IN (0, 1))'],
+  // Opt-in model options; NULL is off.
+  ['thinking_level', "TEXT CHECK(thinking_level IS NULL OR thinking_level IN ('minimal', 'low', 'medium', 'high'))"],
+  ['image_input', 'INTEGER CHECK(image_input IS NULL OR image_input = 1)']
 ];
 
 /**
@@ -354,6 +378,21 @@ function lastProfileVerification(
   };
 }
 
+/** Records a default model profile change inside the transaction that makes it. */
+export type DefaultProfileChangeRecorder = (database: DatabaseSync, change: AgentModelDefaultProfile, previousProfileId: string | null) => void;
+
+/** One row per principal; the row stays when the default is cleared so its generation keeps rising. */
+export function initializeDefaultModelProfileSchema(database: DatabaseSync): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS agent_model_default_profiles (
+      principal_id TEXT PRIMARY KEY,
+      profile_id TEXT,
+      generation INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+}
+
 export class ModelProfileStateRepository {
   constructor(
     private readonly database: DatabaseSync,
@@ -361,6 +400,54 @@ export class ModelProfileStateRepository {
   ) {
     initializeModelVerificationSchema(database);
     initializeModelProfilePricingColumns(database);
+    initializeDefaultModelProfileSchema(database);
+  }
+
+  getDefaultProfile(principalId: string): AgentModelDefaultProfile {
+    const row = this.database.prepare(
+      'SELECT profile_id, generation, updated_at FROM agent_model_default_profiles WHERE principal_id = ?'
+    ).get(principalId) as { profile_id: string | null; generation: number; updated_at: number } | undefined;
+    if (!row) return { profileId: null, generation: 0, updatedAt: null };
+    return {
+      profileId: row.profile_id === null ? null : ModelProfileIdSchema.parse(row.profile_id),
+      generation: row.generation,
+      updatedAt: row.updated_at
+    };
+  }
+
+  /**
+   * Sets or clears the default profile, guarded by its generation. The default may name only one of
+   * the principal's saved profiles while it is active, so it never points at a static or foreign one.
+   */
+  setDefaultProfile(
+    principalId: string,
+    profileId: string | null,
+    expectedGeneration: number,
+    record?: DefaultProfileChangeRecorder
+  ): AgentModelDefaultProfile {
+    return this.inTransaction(() => {
+      const current = this.getDefaultProfile(principalId);
+      if (current.generation !== expectedGeneration) {
+        throw new HarnessError('CONFLICT', 'default model profile generation conflict: it changed since you read it; re-read it and retry', 409, false);
+      }
+      if (profileId !== null) {
+        const profile = this.database.prepare(
+          'SELECT status FROM agent_model_profiles WHERE id = ? AND principal_id = ?'
+        ).get(profileId, principalId) as { status: string } | undefined;
+        if (!profile) throw new HarnessError('NOT_FOUND', 'model profile was not found', 404, false);
+        if (profile.status !== 'ACTIVE') {
+          throw new HarnessError('INVALID_INPUT', 'only an active model profile can be the default; activate it first', 400, false);
+        }
+      }
+      const now = Date.now();
+      this.database.prepare(`
+        INSERT INTO agent_model_default_profiles (principal_id, profile_id, generation, updated_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(principal_id) DO UPDATE SET profile_id = excluded.profile_id, generation = excluded.generation, updated_at = excluded.updated_at
+      `).run(principalId, profileId, current.generation + 1, now);
+      const updated = this.getDefaultProfile(principalId);
+      record?.(this.database, updated, current.profileId);
+      return updated;
+    });
   }
 
   private inTransaction<T>(write: () => T): T {
@@ -379,7 +466,7 @@ export class ModelProfileStateRepository {
     const { pricing, priceProvenance: provenance, limits } = revision;
     this.database.prepare(`
       INSERT INTO agent_model_profile_revisions (${REVISION_COLUMNS})
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       revision.id,
       revision.profileId,
@@ -403,6 +490,8 @@ export class ModelProfileStateRepository {
       limits.maxOutputTokens,
       limits.maxCostMicros,
       JSON.stringify(revision.maxProxyOperations),
+      revision.thinkingLevel ?? null,
+      revision.imageInput ? 1 : null,
       revision.digest,
       revision.createdAt
     );
@@ -555,6 +644,7 @@ export class ModelProfileStateRepository {
       provider: input.provider,
       authMode,
       activeVersion: 1,
+      generation: 1,
       status: 'ACTIVE',
       syncStatus: 'SYNCED',
       createdAt: now,
@@ -564,7 +654,7 @@ export class ModelProfileStateRepository {
 
   listCredentials(principalId: string): ProviderCredentialMetadata[] {
     const rows = this.database.prepare(`
-      SELECT id, principal_id, label, provider, auth_mode, active_version, status, created_at, updated_at
+      SELECT id, principal_id, label, provider, auth_mode, active_version, generation, status, created_at, updated_at
       FROM model_provider_credentials
       WHERE principal_id = ?
       ORDER BY created_at DESC
@@ -575,6 +665,7 @@ export class ModelProfileStateRepository {
       provider: ModelProviderKind;
       auth_mode: ProviderAuthMode;
       active_version: number;
+      generation: number;
       status: 'ACTIVE' | 'DISABLED' | 'REVOKED';
       created_at: number;
       updated_at: number;
@@ -594,6 +685,7 @@ export class ModelProfileStateRepository {
         provider: row.provider,
         authMode: row.auth_mode,
         activeVersion: row.active_version,
+        generation: row.generation,
         status: row.status,
         syncStatus: 'SYNCED' as const,
         createdAt: row.created_at,
@@ -671,6 +763,7 @@ export class ModelProfileStateRepository {
       provider: cred.provider,
       authMode: cred.auth_mode,
       activeVersion: nextVersion,
+      generation: cred.generation + 1,
       status: cred.status,
       syncStatus: 'SYNCED',
       createdAt: cred.created_at,
@@ -744,6 +837,7 @@ export class ModelProfileStateRepository {
     assertResolvedPriceTiers(pricing, cred.provider);
     const priceProvenance = AgentModelPriceProvenanceSchema.parse(options.priceProvenance ?? DEFAULT_USER_PRICE_PROVENANCE);
 
+    const modelOptionFields = modelOptions(input.thinkingLevel ?? 'off', input.imageInput ?? false);
     const digest = computeRevisionDigest({
       profileId: input.profileId,
       credentialId: input.credentialId,
@@ -754,7 +848,8 @@ export class ModelProfileStateRepository {
       pricing,
       priceProvenance,
       limits: input.limits,
-      maxProxyOperations: input.maxProxyOperations
+      maxProxyOperations: input.maxProxyOperations,
+      ...modelOptionFields
     });
 
     const revision: AgentModelProfileRevision = {
@@ -770,6 +865,7 @@ export class ModelProfileStateRepository {
       priceProvenance,
       limits: input.limits,
       maxProxyOperations: input.maxProxyOperations,
+      ...modelOptionFields,
       digest,
       createdAt: now
     };
@@ -970,6 +1066,10 @@ export class ModelProfileStateRepository {
     const revId = ModelRevisionIdSchema.parse(`rev_${randomBytes(16).toString('hex')}`);
     const now = Date.now();
 
+    const modelOptionFields = modelOptions(
+      input.thinkingLevel ?? (currentRev ? thinkingLevelFromRow(currentRev) : 'off'),
+      input.imageInput ?? currentRev?.image_input === 1
+    );
     const digest = computeRevisionDigest({
       profileId,
       credentialId,
@@ -980,7 +1080,8 @@ export class ModelProfileStateRepository {
       pricing,
       priceProvenance,
       limits,
-      maxProxyOperations
+      maxProxyOperations,
+      ...modelOptionFields
     });
 
     const revision: AgentModelProfileRevision = {
@@ -996,6 +1097,7 @@ export class ModelProfileStateRepository {
       priceProvenance,
       limits,
       maxProxyOperations,
+      ...modelOptionFields,
       digest,
       createdAt: now
     };
@@ -1091,7 +1193,13 @@ export class ModelProfileStateRepository {
     });
   }
 
-  deleteProfile(principalId: string, profileId: string, expectedGeneration: number, record?: ProfileChangeRecorder): void {
+  deleteProfile(
+    principalId: string,
+    profileId: string,
+    expectedGeneration: number,
+    record?: ProfileChangeRecorder,
+    recordDefault?: DefaultProfileChangeRecorder
+  ): void {
     const profile = this.database.prepare(`
       SELECT id, generation FROM agent_model_profiles WHERE id = ? AND principal_id = ?
     `).get(profileId, principalId) as { id: string; generation: number } | undefined;
@@ -1120,8 +1228,15 @@ export class ModelProfileStateRepository {
       // The profile as it was, so the record names what was deleted.
       const deleted = record ? this.listProfiles(principalId).find((p) => p.id === profileId) : undefined;
       this.database.prepare('DELETE FROM agent_model_profiles WHERE id = ? AND principal_id = ?').run(profileId, principalId);
+      // A deleted profile stops being the default; a spawn without profileId then fails closed.
+      const cleared = this.database.prepare(`
+        UPDATE agent_model_default_profiles SET profile_id = NULL, generation = generation + 1, updated_at = ?
+        WHERE principal_id = ? AND profile_id = ?
+      `).run(Date.now(), principalId, profileId);
       this.deleteVerification(principalId, 'profile', profileId);
       if (deleted) record?.(this.database, deleted);
+      // The cleared default is audited as its own change, in the same transaction as the delete.
+      if (Number(cleared.changes) > 0) recordDefault?.(this.database, this.getDefaultProfile(principalId), profileId);
     });
   }
 

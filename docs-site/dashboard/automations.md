@@ -57,8 +57,10 @@ answers back.
 
 The dialog shows the **Payload URL** and the signing **Secret** once; copy both before
 choosing **I saved the secret**. The secret cannot be shown again; **Rotate secret**
-issues a new one. Every provider uses the secret Cloud Harness generated, so you paste
-it into the provider rather than the other way round.
+issues a new one. GitHub, Jira and custom senders use the secret Cloud Harness
+generated, so you paste it into the provider rather than the other way round. A Linear
+connection can instead store the secret Linear issued (see
+[Linear](#_2-register-the-webhook-with-the-provider) below).
 
 ### 2. Register the webhook with the provider
 
@@ -68,8 +70,23 @@ webhook**, paste the payload URL and secret, set the content type to
 first `ping` should appear on **Deliveries** as ignored.
 
 **Linear.** A webhook created on Linear's settings page signs with a secret Linear
-issues, which Cloud Harness cannot verify. Create the webhook through
-[Linear's GraphQL API](https://linear.app/developers/webhooks) instead, which accepts
+generates; the page has no field to set your own. A Linear connection can store that
+secret instead of the generated one, as a write-only `signingSecret` (16 to 256
+printable ASCII characters, no spaces) on the Dashboard API routes
+`POST /dashboard/api/v1/automations/connections` (create, with `"provider": "linear"`)
+and `POST /dashboard/api/v1/automations/connections/<connection id>/rotate-secret`
+(with `expectedGeneration`). Both need a signed-in Dashboard session and its CSRF
+header, like every Dashboard change. The value is sealed like the generated secret and
+never shown again, and the call returns no secret, because Linear already shows it to
+you. The connection then reports `secretSource: "supplied"`; the generated secret stops
+working, and rotating without a value goes back to a new generated secret
+(`secretSource: "generated"`).
+
+The Dashboard's connection form does not offer this field yet; it arrives with the
+Dashboard 2.0 Automations page
+([#556](https://github.com/bestagentkits/cloud-harness-mcp/issues/556)). Until then, the
+practical path without the Dashboard API is to create the webhook through
+[Linear's GraphQL API](https://linear.app/developers/webhooks), which accepts
 the connection's secret. Only a workspace
 admin (or an OAuth app with the `admin` scope) can create webhooks. With an admin's
 personal API key:
@@ -84,7 +101,10 @@ curl https://api.linear.app/graphql \
 
 Use `"teamId": "<team id>"` instead of `allPublicTeams` to watch one team. Keep the
 returned webhook id: after **Rotate secret**, set the new secret with
-`webhookUpdate(id: "<webhook id>", input: { secret: "<new secret>" })`.
+`webhookUpdate(id: "<webhook id>", input: { secret: "<new secret>" })`. The same call
+works for a webhook created on Linear's settings page. If you would rather keep a
+secret Linear generates, call `webhookRotateSecret(id: "<webhook id>")` and store the
+returned secret on the connection as `signingSecret` through the rotate route.
 
 **Jira.** As a Jira administrator, open **Settings → System → WebHooks** and choose
 **Create a WebHook**. Paste the payload URL, paste the secret into the **Secret** field
@@ -332,7 +352,11 @@ needs [Agent Policies](/dashboard/agent-policies) and automations to be on.
    commands, and see the Git status and diff. Each write or command is checked against
    the policy before it happens. A refused call never reaches the workspace, and the
    agent sees why. Editing a lockfile or `package.json` counts as installing a
-   package, not as an edit.
+   package, not as an edit. The agent runs a command either as plain words or as a
+   list of arguments that runs with no shell. The policy's command list is matched
+   word by word, so an argument containing a space or a quote never counts as
+   several words, and Cloud Harness runs exactly the list it checked. Shell syntax
+   such as pipes, `&&` or `sh -c` is refused.
 3. When the agent ends, Cloud Harness runs your verify command. If it fails, nothing
    is committed, the run fails with `CODING_VERIFY_FAILED`, and the diff is kept as a
    workspace artifact.
@@ -374,7 +398,7 @@ short-lived container with install scripts off. Only lockfiles that pin every pa
 to a registry tarball with a sha512 integrity are accepted.
 
 The rule's model profile must allow the coding tools, including the policy-gated
-`exec_run`, `git_status`, and `git_diff`; see
+`exec_run`, `git_status`, `git_diff`, `files_write_batch`, `git_log`, and `github_read`; see
 [Models](/dashboard/models) for how to add them.
 
 ## Not yet supported

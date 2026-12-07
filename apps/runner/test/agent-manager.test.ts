@@ -6,7 +6,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { ModelProfileIdSchema, RunnerAgentsConfigSchema, buildRepositoryGuidanceSnapshot, type RunnerOperation } from '@cloud-harness/contracts';
 import { createHash, randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentManager } from '../src/agent-manager.js';
+import { AgentManager, type AgentManagerDependencies } from '../src/agent-manager.js';
 import { DurableCleanupError, DurableSessionStore } from '../src/durable-session-store.js';
 import { DockerAgentGatewayControl, type AgentGatewayControl, type AgentLeaseGrant, type AgentLeaseRevocation, type AgentLeaseSettlement } from '../src/agent-gateway-control.js';
 import * as dockerEngine from '../src/docker-engine.js';
@@ -19,7 +19,14 @@ import { StateStore, type WorkspaceRecord } from '../src/state-store.js';
 
 const directories: string[] = [];
 const openStores: StateStore[] = [];
-afterEach(() => {
+const openManagers: AgentManager[] = [];
+// A spawned agent arms a TTL deadline timer that only `stop()` clears. Closing the store while that
+// timer is still armed leaks it into the next test and lets it write against a closed database, so
+// managers are stopped before their stores are closed.
+afterEach(async () => {
+  for (const manager of openManagers.splice(0)) {
+    try { await manager.stop(); } catch { /* ignore */ }
+  }
   for (const store of openStores.splice(0)) {
     try { store.close(); } catch { /* ignore */ }
   }
@@ -70,6 +77,7 @@ function setup(
   const spendLog = vi.fn();
   const spendLedger = new ModelSpendLedger(store.database, { log: spendLog });
   const manager = new AgentManager(config, store, { repository, launcher, gateway, toolExecutor, spendLedger, ...(now ? { now } : {}) });
+  openManagers.push(manager);
   return { store, record, repository, launcher, gateway, toolExecutor, manager, spendLedger, spendLog };
 }
 
@@ -187,7 +195,7 @@ async function waitForRunning(manager: AgentManager, record: WorkspaceRecord): P
 }
 
 /** Saves the profile `cached` for the store's owner, priced like an OpenAI model. */
-function createCachedProfile(store: StateStore, ownerId: string): ModelProfileStateRepository {
+function createCachedProfile(store: StateStore, ownerId: string, options: { thinkingLevel?: 'high'; imageInput?: boolean } = {}): ModelProfileStateRepository {
   const modelProfiles = new ModelProfileStateRepository(store.database, new SecretKeyring(1, [{ version: 1, key: randomBytes(32) }]));
   const credential = modelProfiles.createCredential(ownerId, { label: 'OpenAI', provider: 'openai', apiKey: 'sk-openai-test' });
   modelProfiles.createProfile(ownerId, {
@@ -198,7 +206,8 @@ function createCachedProfile(store: StateStore, ownerId: string): ModelProfileSt
     apiMode: 'chat-completions',
     pricing: { inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000, cacheReadMicrosPerMillionTokens: 300_000 },
     limits: { maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
-    maxProxyOperations: ['files_read']
+    maxProxyOperations: ['files_read'],
+    ...options
   });
   return modelProfiles;
 }
@@ -213,7 +222,7 @@ describe('AgentManager', () => {
   });
 
   it('atomically replays concurrent spawn admission with one runtime launch (32-way fan-out)', async () => {
-    const { manager, record, launcher, gateway, store } = setup();
+    const { manager, record, launcher, gateway } = setup();
     const concurrentCount = 32;
     const requests = Array.from({ length: concurrentCount }, () =>
       manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record))
@@ -229,7 +238,6 @@ describe('AgentManager', () => {
     expect(replayed).toHaveLength(concurrentCount - 1);
     expect(launcher.launches).toHaveLength(1);
     expect(gateway.issued).toHaveLength(1);
-    store.close();
   });
 
   it('stops counting an agent as running once its TTL has passed', async () => {
@@ -245,11 +253,10 @@ describe('AgentManager', () => {
   });
 
   it('rejects network-enabled workspaces before launcher or gateway effects', async () => {
-    const { manager, record, launcher, gateway, store } = setup('dependency-access');
+    const { manager, record, launcher, gateway } = setup('dependency-access');
     await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record))).rejects.toMatchObject({ code: 'CONFLICT' });
     expect(launcher.launches).toHaveLength(0);
     expect(gateway.issued).toHaveLength(0);
-    store.close();
   });
 
   it('skips agent admission for an ACTIVE dependency-access workspace instead of aborting startup', async () => {
@@ -279,7 +286,6 @@ describe('AgentManager', () => {
     const foreignOwner = store.resolvePrincipal({ kind: 'owner', ownerId: 'foreign' });
     expect(() => repository.openWorkspaceAdmission(foreignOwner, record.id, record.generation, Date.now()))
       .toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
-    store.close();
   });
 
   it('reports a non-ACTIVE network-none workspace as CONFLICT to its owner and NOT_FOUND to others', () => {
@@ -290,7 +296,6 @@ describe('AgentManager', () => {
     const foreignOwner = store.resolvePrincipal({ kind: 'owner', ownerId: 'foreign' });
     expect(() => repository.openWorkspaceAdmission(foreignOwner, record.id, record.generation, Date.now()))
       .toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
-    store.close();
   });
 
   it('makes foreign ownership indistinguishable from a missing workspace', async () => {
@@ -300,11 +305,10 @@ describe('AgentManager', () => {
     await expect(manager.dispatch(foreignOwner, record, 'agent_status', {
       workspaceId: record.id, idempotencyKey: 'spawn-key'
     })).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    store.close();
   });
 
   it('persists message delivery and replays without writing a second protocol record (32-way fan-out)', async () => {
-    const { manager, record, launcher, store } = setup();
+    const { manager, record, launcher } = setup();
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     const agentId = await waitForRunning(manager, record);
     const chunks: Buffer[] = [];
@@ -324,11 +328,10 @@ describe('AgentManager', () => {
     });
     const followUpReplay = await manager.dispatch(record.ownerId, record, 'agent_message', input);
     expect(followUpReplay.data).toMatchObject({ state: 'SENT', replayed: true });
-    store.close();
   });
 
   it('executes only granted proxy tools and appends bounded protocol events', async () => {
-    const { manager, record, launcher, toolExecutor, store } = setup();
+    const { manager, record, launcher, toolExecutor } = setup();
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     const agentId = await waitForRunning(manager, record);
     launcher.outputs[0]!.write(`${JSON.stringify({ type: 'event', sequence: 1, event: { kind: 'notice', message: 'hello' } })}\n`);
@@ -344,11 +347,10 @@ describe('AgentManager', () => {
       workspaceId: record.id, agentId, cursor: '0', limitBytes: 65_536
     });
     expect(logs.data).toMatchObject({ events: [expect.objectContaining({ type: 'event' })] });
-    store.close();
   });
 
   it('returns a maximum files_read payload without protocol truncation', async () => {
-    const { manager, record, launcher, toolExecutor, store } = setup();
+    const { manager, record, launcher, toolExecutor } = setup();
     const content = '\0'.repeat(262_144);
     toolExecutor.mockResolvedValueOnce({ ok: true, message: 'read', data: { content }, truncated: false });
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
@@ -369,11 +371,10 @@ describe('AgentManager', () => {
     });
     const result = records.find((item) => item.type === 'tool_result');
     expect(JSON.parse(result?.content?.[0]?.text ?? '{}')).toMatchObject({ data: { content } });
-    store.close();
   });
 
   it('fences a settled parent and cancels descendants post-order before terminal persistence', async () => {
-    const { manager, record, launcher, repository, store } = setup();
+    const { manager, record, launcher, repository } = setup();
     const parentSpawn = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     const parentId = (parentSpawn.data as { agentId: string }).agentId;
     await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, parentId)?.status).toBe('RUNNING'));
@@ -394,19 +395,84 @@ describe('AgentManager', () => {
       repository.findAgent(record.ownerId, record.id, childId)?.containerName,
       repository.findAgent(record.ownerId, record.id, parentId)?.containerName
     ]);
-    store.close();
   });
 
+  it('keeps a runner-imposed limit when the worker reports its own terminal state meanwhile', async () => {
+    const { manager, record, launcher, gateway, repository } = setup();
+    const parentSpawn = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const parentId = (parentSpawn.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, parentId)?.status).toBe('RUNNING'));
+    const childSpawn = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, {
+      idempotencyKey: 'child-key',
+      parentAgentId: parentId
+    }));
+    const childId = (childSpawn.data as { agentId: string }).agentId;
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, childId)?.status).toBe('RUNNING'));
+    const parentLeaseId = repository.findAgent(record.ownerId, record.id, parentId)!.gatewayLeaseId;
+
+    // Holding the lease drain keeps the runner's cancellation inside its descendant cascade, which is
+    // exactly the window in which the worker's own terminal record used to win the settlement. The
+    // gate is released in a finally, so a failed assertion reports itself instead of hanging afterEach.
+    const drain = Promise.withResolvers<void>();
+    gateway.revokeGate = drain.promise;
+    try {
+      // The output byte cap makes the runner decide LIMIT_EXCEEDED for the parent.
+      for (let sequence = 1; sequence <= 8; sequence++) {
+        launcher.outputs[0]!.write(`${JSON.stringify({ type: 'event', sequence, event: { kind: 'notice', message: 'x'.repeat(60_000) } })}\n`);
+      }
+      await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, parentId)?.status).toBe('CANCELLING'));
+
+      // The worker now claims it succeeded, while the runner's cancellation is still in flight.
+      launcher.outputs[0]!.write(`${JSON.stringify({
+        type: 'terminal',
+        state: 'SUCCEEDED',
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2, cost: 0 }
+      })}\n`);
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+    } finally {
+      drain.resolve();
+    }
+
+    await vi.waitFor(
+      () => expect(repository.findAgent(record.ownerId, record.id, parentId)?.status).toBe('LIMIT_EXCEEDED'),
+      { timeout: 5_000 }
+    );
+    expect(repository.findAgent(record.ownerId, record.id, childId)?.status).toBe('CANCELLED');
+    // One settlement, so the parent's lease is drained once and not once per settler.
+    expect(gateway.revoked.filter((leaseId) => leaseId === parentLeaseId)).toHaveLength(1);
+  }, 30_000);
+
   it('keeps cleanup failures nonterminal with durable retry metadata', async () => {
-    const { manager, record, launcher, repository, store } = setup();
+    const { manager, record, launcher, repository } = setup();
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     const agentId = await waitForRunning(manager, record);
     launcher.failCleanup = true;
     await expect(manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId })).rejects.toThrow('injected cleanup failure');
     expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('CANCELLING');
     expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toMatchObject({ attempts: 1 });
-    store.close();
   });
+
+  it('ends an agent that reports more usage records than its record budget allows', async () => {
+    const config = RunnerAgentsConfigSchema.parse({
+      ...agentsConfig,
+      limits: { ...agentsConfig.limits, maxLogEventsPerAgent: 3 }
+    });
+    const { manager, record, launcher, repository } = setup('network-none', config);
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+
+    // An honest worker reports usage once per turn, so it can never reach this budget. An executor
+    // that streams usage records without bound would otherwise hold the state database's write lock.
+    for (let sequence = 1; sequence <= 6; sequence++) {
+      launcher.outputs[0]!.write(`${JSON.stringify({
+        type: 'usage', sequence,
+        usage: { input: sequence, output: 0, cacheRead: 0, cacheWrite: 0, total: sequence, cost: 0 }
+      })}\n`);
+    }
+    await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('LIMIT_EXCEEDED'));
+    // The first three records were counted, so the run's totals still reconcile to them.
+    expect(repository.usage(record.ownerId, record.id, agentId, 1).inputTokens).toBe(3);
+  }, 30_000);
 
   it('keeps backing off cleanup retries once the retry limit is reached', async () => {
     let now = Date.now();
@@ -414,7 +480,7 @@ describe('AgentManager', () => {
       ...agentsConfig,
       limits: { ...agentsConfig.limits, cleanupRetryLimit: 2, cleanupRetryMaxDelayMs: 60_000 }
     });
-    const { manager, record, launcher, repository, store } = setup('network-none', config, () => now);
+    const { manager, record, launcher, repository } = setup('network-none', config, () => now);
     const reap = () => (manager as unknown as { reap(): Promise<void> }).reap();
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     const agentId = await waitForRunning(manager, record);
@@ -447,11 +513,10 @@ describe('AgentManager', () => {
     await reap();
     expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('CANCELLED');
     expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toBeUndefined();
-    store.close();
   });
 
   it('records a multibyte cleanup error within the retry error byte bound', async () => {
-    const { manager, record, launcher, repository, store } = setup();
+    const { manager, record, launcher, repository } = setup();
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     const agentId = await waitForRunning(manager, record);
     launcher.failCleanup = true;
@@ -460,22 +525,20 @@ describe('AgentManager', () => {
     const retry = repository.cleanupRetry(record.ownerId, record.id, agentId, 1);
     expect(retry).toMatchObject({ attempts: 1, lastError: expect.stringContaining('cleanup failed at é') });
     expect(Buffer.byteLength(retry!.lastError, 'utf8')).toBeLessThanOrEqual(2_000);
-    store.close();
   });
 
   it('removes launched resources when lease issue fails', async () => {
-    const { manager, record, launcher, gateway, repository, store } = setup();
+    const { manager, record, launcher, gateway, repository } = setup();
     gateway.failIssue = true;
     const spawned = await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     const agentId = (spawned.data as { agentId: string }).agentId;
     await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('FAILED'));
     expect(launcher.launches).toHaveLength(0);
     expect(launcher.cleanups).toHaveLength(1);
-    store.close();
   });
 
   it('attempts local resource removal when gateway drain fails', async () => {
-    const { manager, record, launcher, gateway, repository, store } = setup();
+    const { manager, record, launcher, gateway, repository } = setup();
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     const agentId = await waitForRunning(manager, record);
     gateway.failRevoke = true;
@@ -486,7 +549,30 @@ describe('AgentManager', () => {
     expect(launcher.cleanups).toHaveLength(1);
     expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('CANCELLING');
     expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toBeDefined();
-    store.close();
+  });
+
+  it('leaves no unobserved rejection when an output-limit cancel fails cleanup', async () => {
+    const { manager, record, launcher, repository } = setup();
+    const rejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { rejections.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+      const agentId = await waitForRunning(manager, record);
+      // The output byte cap trips inside appendLogOrLimit, which cancels with no awaiting caller, so
+      // a cleanup failure there used to surface as an unhandled rejection.
+      launcher.failCleanup = true;
+      for (let sequence = 1; sequence <= 8; sequence++) {
+        launcher.outputs[0]!.write(`${JSON.stringify({ type: 'event', sequence, event: { kind: 'notice', message: 'x'.repeat(60_000) } })}\n`);
+      }
+      await vi.waitFor(() => expect(repository.findAgent(record.ownerId, record.id, agentId)?.status).toBe('CANCELLING'));
+      // A rejected promise with no handler is reported on a later macrotask.
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      expect(rejections).toEqual([]);
+      expect(repository.cleanupRetry(record.ownerId, record.id, agentId, 1)).toBeDefined();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it('reconciles durable nonterminal rows only after resource and lease drain', async () => {
@@ -706,6 +792,46 @@ describe('agent spend ledger enforcement', () => {
     await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
     expect(spendLedger.find(leaseId)).toMatchObject({ state: 'settled', chargedMicros: 1_200_000 });
     await manager.stop();
+  });
+
+  it('projects the enforced gateway lease accounting on agent_status and agent_result', async () => {
+    const config = RunnerAgentsConfigSchema.parse({ ...agentsConfig, autonomyEnabled: true });
+    const { manager, record, repository, gateway } = setup('network-none', config);
+    gateway.bootId = 'boot-1';
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    const leaseId = leaseOf(repository, record, agentId);
+
+    // While the run is live the lease is admitted but unsettled, so its token dimensions are null.
+    // This is the bound a gateway refusal actually compares against, which provider usage alone
+    // cannot show.
+    const running = await manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId });
+    expect((running.data as { lease: unknown }).lease).toMatchObject({
+      state: 'issuing',
+      reservedMicros: 1_000_000,
+      chargedMicros: null,
+      settledAt: null,
+      tokens: { prompt: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null }
+    });
+
+    gateway.settlements.set(leaseId, {
+      costMicros: 1_200_000, overrunCostMicros: 200_000, requests: 2,
+      promptTokens: 900, cacheReadTokens: 40, cacheWriteTokens: 10, outputTokens: 120, reasoningTokens: 30
+    });
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
+
+    const settled = await manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId });
+    const lease = (settled.data as { lease: { settledAt: string | null } }).lease;
+    expect(lease).toMatchObject({
+      state: 'settled',
+      reservedMicros: 1_000_000,
+      chargedMicros: 1_200_000,
+      tokens: { prompt: 900, cacheRead: 40, cacheWrite: 10, output: 120, reasoning: 30 }
+    });
+    expect(lease.settledAt).not.toBeNull();
+
+    const result = await manager.dispatch(record.ownerId, record, 'agent_result', { workspaceId: record.id, agentId });
+    expect((result.data as { lease: unknown }).lease).toMatchObject({ state: 'settled', chargedMicros: 1_200_000 });
   });
 
   it('charges the reservation when a request reported no usage', async () => {
@@ -1173,6 +1299,106 @@ describe('agent repository guidance bootstrap', () => {
       // that missed the credential would resolve as custom and report twice that.
       expect(await startRecordCost(launcher)).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 });
       await manager.stop();
+    });
+  });
+
+  describe('start record model window', () => {
+    type StartModel = { contextWindow: number; maxTokens: number; reasoning: boolean; thinkingLevel?: string; input?: string[] };
+    async function startRecordModel(launcher: FakeLauncher): Promise<StartModel> {
+      await vi.waitFor(() => expect(launcher.inputs).toHaveLength(1));
+      let line: string | undefined;
+      await vi.waitFor(() => {
+        const buffered = launcher.inputs[0]!.read() as Buffer | null;
+        line = buffered?.toString('utf8').split('\n').find((candidate) => candidate.includes('"type":"start"'));
+        expect(line).toBeDefined();
+      });
+      return (JSON.parse(line!) as { model: StartModel }).model;
+    }
+
+    function savedProfileManager(
+      modelCapabilities?: AgentManagerDependencies['modelCapabilities'],
+      options: { thinkingLevel?: 'high'; imageInput?: boolean } = {}
+    ) {
+      const directory = mkdtempSync(join(tmpdir(), 'agent-manager-window-'));
+      directories.push(directory);
+      const store = new StateStore(join(directory, 'state.db'));
+      openStores.push(store);
+      const ownerId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+      const record = workspace('network-none', ownerId);
+      store.create(record);
+      const launcher = new FakeLauncher();
+      const manager = new AgentManager(agentsConfig, store, {
+        repository: new AgentStateRepository(store.database, agentsConfig.limits),
+        launcher,
+        gateway: new FakeGateway(),
+        toolExecutor: vi.fn(async () => ({ ok: true as const, message: 'read', data: {}, truncated: false })),
+        modelProfiles: createCachedProfile(store, ownerId, options),
+        modelCapabilities
+      });
+      return { manager, record, launcher };
+    }
+
+    it('sizes the window by what the gateway accepts for one request when the catalog does not know the model', async () => {
+      const { manager, record, launcher } = savedProfileManager(() => undefined);
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
+      // The gateway counts one input token per request byte, about four bytes per real token.
+      expect(await startRecordModel(launcher)).toMatchObject({ contextWindow: 2_500 + 2_000, maxTokens: 2_000, reasoning: false });
+      await manager.stop();
+    });
+
+    it('narrows the window to the cached catalog limits of the routed model', async () => {
+      const lookup = vi.fn(() => ({ contextWindow: 3_000, maxOutputTokens: 1_000, reasoning: true, vision: true }));
+      const { manager, record, launcher } = savedProfileManager(lookup);
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
+      expect(await startRecordModel(launcher)).toMatchObject({ contextWindow: 3_000, maxTokens: 1_000 });
+      expect(lookup).toHaveBeenCalledWith('openai', 'openai/gpt-5');
+      await manager.stop();
+    });
+
+    it('sends no thinking level and text-only input unless the profile opts in', async () => {
+      const { manager, record, launcher } = savedProfileManager(() => ({ contextWindow: null, maxOutputTokens: null, reasoning: true, vision: true }));
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { profileId: 'cached' }));
+      const model = await startRecordModel(launcher);
+      expect(model.reasoning).toBe(false);
+      expect(model).not.toHaveProperty('thinkingLevel');
+      expect(model).not.toHaveProperty('input');
+      await manager.stop();
+    });
+
+    it('carries an opted-in thinking level and allows images only when the catalog reports vision', async () => {
+      const vision = savedProfileManager(() => ({ contextWindow: null, maxOutputTokens: null, reasoning: true, vision: true }), { thinkingLevel: 'high', imageInput: true });
+      await vision.manager.dispatch(vision.record.ownerId, vision.record, 'agent_spawn', spawnInput(vision.record, { profileId: 'cached' }));
+      expect(await startRecordModel(vision.launcher)).toMatchObject({ reasoning: true, thinkingLevel: 'high', input: ['text', 'image'] });
+      await vision.manager.stop();
+
+      for (const lookup of [() => ({ contextWindow: null, maxOutputTokens: null, reasoning: true, vision: false }), () => undefined]) {
+        const blind = savedProfileManager(lookup, { imageInput: true });
+        await blind.manager.dispatch(blind.record.ownerId, blind.record, 'agent_spawn', spawnInput(blind.record, { profileId: 'cached' }));
+        expect(await startRecordModel(blind.launcher)).not.toHaveProperty('input');
+        await blind.manager.stop();
+      }
+    });
+
+    it('carries a static profile\'s thinking level', async () => {
+      const config = RunnerAgentsConfigSchema.parse({ ...agentsConfig, profiles: [{ ...agentsConfig.profiles[0]!, thinkingLevel: 'low' }] });
+      const { manager, record, launcher } = setup('network-none', config);
+      await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+      const model = await startRecordModel(launcher);
+      expect(model).toMatchObject({ reasoning: true, thinkingLevel: 'low' });
+      expect(model).not.toHaveProperty('input');
+      await manager.stop();
+    });
+
+    it('never widens the window past the gateway bound, and falls back when the catalog lookup fails', async () => {
+      const wide = savedProfileManager(() => ({ contextWindow: 1_000_000, maxOutputTokens: 100_000, reasoning: false, vision: false }));
+      await wide.manager.dispatch(wide.record.ownerId, wide.record, 'agent_spawn', spawnInput(wide.record, { profileId: 'cached' }));
+      expect(await startRecordModel(wide.launcher)).toMatchObject({ contextWindow: 4_500, maxTokens: 2_000 });
+      await wide.manager.stop();
+
+      const failing = savedProfileManager(() => { throw new Error('catalog snapshot unreadable'); });
+      await failing.manager.dispatch(failing.record.ownerId, failing.record, 'agent_spawn', spawnInput(failing.record, { profileId: 'cached' }));
+      expect(await startRecordModel(failing.launcher)).toMatchObject({ contextWindow: 4_500, maxTokens: 2_000 });
+      await failing.manager.stop();
     });
   });
 });
@@ -1669,5 +1895,58 @@ describe('AgentManager persisted sessions', () => {
     await expect(restarted.stopWorkspace(record.ownerId, record.id, 'workspace closed')).rejects.toBeInstanceOf(DurableCleanupError);
     expect(repository.durableLineageRoots(record.ownerId, record.id)).toEqual(lineageRoots);
     expect(repository.findSession(predecessorId)).toMatchObject({ state: 'SEALED' });
+  });
+});
+
+describe('AgentManager default model profile', () => {
+  function withSavedProfiles() {
+    const context = setup();
+    const modelProfiles = createCachedProfile(context.store, context.record.ownerId);
+    const manager = new AgentManager(agentsConfig, context.store, {
+      repository: context.repository, launcher: context.launcher, gateway: context.gateway, toolExecutor: context.toolExecutor,
+      spendLedger: context.spendLedger, modelProfiles
+    });
+    openManagers.push(manager);
+    const withoutProfile = (overrides: Record<string, unknown> = {}) => {
+      const input: Record<string, unknown> = spawnInput(context.record, overrides);
+      delete input.profileId;
+      return input;
+    };
+    return { ...context, manager, modelProfiles, withoutProfile };
+  }
+
+  it('fails closed with a Dashboard Models resume action when no default is set', async () => {
+    const { manager, record, repository, launcher, gateway, withoutProfile } = withSavedProfiles();
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', withoutProfile()))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT', resumeAction: 'dashboard:models', message: expect.stringContaining('no default model profile is set') });
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'spawn-key')).toBeUndefined();
+    expect(gateway.issued).toHaveLength(0);
+    expect(launcher.launches).toHaveLength(0);
+  });
+
+  it('runs a spawn without profileId on the owner\'s default, and an explicit profileId still wins', async () => {
+    const { manager, record, repository, modelProfiles, withoutProfile } = withSavedProfiles();
+    modelProfiles.setDefaultProfile(record.ownerId, 'cached', 0);
+    const cached = modelProfiles.listProfiles(record.ownerId).find((profile) => profile.id === 'cached')!;
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', withoutProfile());
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'spawn-key')?.profileId).toBe(cached.activeRevisionId);
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { idempotencyKey: 'explicit-key', profileId: 'default' }));
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'explicit-key')?.profileId).toBe('default');
+  });
+
+  it('refuses rather than falls back when the default profile is disabled', async () => {
+    const { manager, record, modelProfiles, launcher, withoutProfile } = withSavedProfiles();
+    modelProfiles.setDefaultProfile(record.ownerId, 'cached', 0);
+    modelProfiles.disableProfile(record.ownerId, 'cached', 1);
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', withoutProfile()))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT', resumeAction: 'dashboard:models', message: expect.stringContaining('not active') });
+    expect(launcher.launches).toHaveLength(0);
+  });
+
+  it('fails closed on an instance without saved profiles', async () => {
+    const { manager, record } = setup();
+    const input: Record<string, unknown> = spawnInput(record);
+    delete input.profileId;
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', input)).rejects.toMatchObject({ code: 'INVALID_INPUT', resumeAction: 'dashboard:models' });
   });
 });

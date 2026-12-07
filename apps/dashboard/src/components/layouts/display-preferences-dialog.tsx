@@ -2,6 +2,7 @@ import { type RefObject, useId } from 'react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import {
+  ASSISTANT_LAYOUTS,
   CONTRASTS,
   DEFAULT_PREFERENCES,
   DENSITIES,
@@ -13,7 +14,8 @@ import {
 const LABELS: Record<string, string> = {
   sm: 'Small', md: 'Default', lg: 'Large', xl: 'Extra large',
   comfortable: 'Comfortable', compact: 'Compact',
-  standard: 'Standard', high: 'High'
+  standard: 'Standard', high: 'High',
+  floating: 'Floating', docked: 'Docked pane'
 };
 
 function Choice<K extends keyof Preferences>({ field, legend, options }: { field: K; legend: string; options: readonly Preferences[K][] }) {
@@ -44,7 +46,7 @@ function Choice<K extends keyof Preferences>({ field, legend, options }: { field
   );
 }
 
-/** Text size, density and contrast, loaded the first time the dialog opens. Changes apply immediately and persist per browser. */
+/** Text size, density, contrast and the assistant layout, loaded the first time the dialog opens. Changes apply immediately and persist per browser. */
 export default function DisplayPreferencesDialog({ open, onOpenChange, returnFocus }: { open: boolean; onOpenChange: (open: boolean) => void; returnFocus: RefObject<HTMLButtonElement | null> }) {
   const [, update] = usePreferences();
   return (
@@ -58,11 +60,12 @@ export default function DisplayPreferencesDialog({ open, onOpenChange, returnFoc
           <Choice field="fontScale" legend="Text size" options={FONT_SCALES} />
           <Choice field="density" legend="Density" options={DENSITIES} />
           <Choice field="contrast" legend="Contrast" options={CONTRASTS} />
+          <Choice field="assistantLayout" legend="Assistant" options={ASSISTANT_LAYOUTS} />
         </div>
         <DialogFooter>
           <Button
             variant="outline"
-            onClick={() => update({ fontScale: DEFAULT_PREFERENCES.fontScale, density: DEFAULT_PREFERENCES.density, contrast: DEFAULT_PREFERENCES.contrast })}
+            onClick={() => update({ fontScale: DEFAULT_PREFERENCES.fontScale, density: DEFAULT_PREFERENCES.density, contrast: DEFAULT_PREFERENCES.contrast, assistantLayout: DEFAULT_PREFERENCES.assistantLayout })}
           >
             Reset
           </Button>

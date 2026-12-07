@@ -22,6 +22,72 @@ Use those files when an exact default or allowed range matters; this document
 records the decisions behind the settings rather than copying a second mutable
 inventory.
 
+## Deployment capability profiles
+
+`CLOUD_HARNESS_PROFILE` (`minimal`, `standard` or `autonomous`) bundles
+defaults for feature flags that already exist, so turning on a tier does not
+mean coordinating a dozen variables. Set it once in the env file that the
+`api` and `runner` share.
+
+- `minimal` (the default when unset) applies nothing. A deployment that never
+  sets the variable reads exactly the flags it did before.
+- `standard` defaults traces, notifications, packages, agent session
+  persistence and Agent Events v2 on. Turning packages on does not approve
+  installs: `PACKAGES_APPROVAL_MODE` keeps its own `required` default, so every
+  toolbox install still waits for an owner decision before it is applied.
+- `autonomous` adds policies, automations, coding automations, approvals,
+  autonomy, missions and every implemented Decision Plane purpose. Setting the
+  purposes makes no call by itself: a purpose runs only for an owner who
+  stored a TypeSafe key, and `TYPESAFE_EGRESS=off` stops every call.
+
+The executable list is `deploymentProfileDefaults()` in
+[`packages/contracts/src/deployment-profile.ts`](../packages/contracts/src/deployment-profile.ts).
+
+Precedence is deliberate:
+
+- A variable you set always wins, including an empty value. `FLAG=false`
+  stays the kill switch under every profile.
+- A profile never defaults a dependent flag on when you explicitly turned off
+  its prerequisite. With `AUTOMATIONS_ENABLED=false`, `autonomous` leaves
+  `AGENT_CODING_ENABLED` and `AGENT_APPROVALS_ENABLED` off instead of failing
+  startup, so rolling back one flag never needs a second edit.
+- A profile never sets anything else: network profile, egress attestation,
+  `AGENT_CODING_PACKAGE_INSTALL_ENABLED`, authentication, CSP and the CSRF
+  and Origin checks keep their own defaults. It does not configure managed
+  agents either; those still need `AGENT_IMAGE`, `AGENT_GATEWAY_URL` and the
+  model profiles.
+- The merged result goes through the same schema validation as before, so an
+  explicit flag without its prerequisites still fails startup.
+- An unknown value fails startup on both services.
+
+The runner logs which flags the profile defaulted (names only) to stderr at startup.
+`cloudharness doctor` (or `cloud-harness doctor` inside the runner) prints the
+effective profile, the flags it defaulted and the flags set explicitly.
+
+### `doctor` and `connect`
+
+The runner image ships a small operator CLI,
+[`apps/runner/src/cli/cloud-harness.ts`](../apps/runner/src/cli/cloud-harness.ts).
+`cloudharness doctor` and `cloudharness connect <client>` run it in the
+running runner container, which holds the Docker authority it checks.
+
+- `doctor` checks the deployment profile, runner configuration, Docker
+  authority, dependency-access egress attestation, GitHub authorization, the
+  authentication mode and OAuth redirect settings, and the agent model
+  profiles. It exits non-zero when a check fails. `--json` prints the same
+  report as JSON.
+- `connect <claude|codex|cursor|gemini|chatgpt>` prints the client
+  configuration for this instance, on `/mcp?profile=core` by default
+  (`--full` for every tool). It picks the lane from `AUTH_MODE` and
+  `API_KEY_AUTH_ENABLED`; `--lane oauth|api-key|bearer` and `--url <origin>`
+  override it.
+
+Both print whether a secret is present, never its value. `connect` never
+reads a token: every credential appears as a reference to
+`CLOUD_HARNESS_MCP_TOKEN`, which the user exports on their own machine, and
+`doctor` passes every line through a redaction of the configured secret
+values in case an error message quotes one.
+
 ## Authentication and request policy
 
 `AUTH_MODE` selects one mutually exclusive deployment contract:
@@ -207,6 +273,11 @@ owners are
 [`packages/contracts/src/config.ts`](../packages/contracts/src/config.ts) and
 [`apps/api/src/dashboard-dewee-router.ts`](../apps/api/src/dashboard-dewee-router.ts).
 
+The owner chooses where the assistant opens under Display preferences: the
+floating popup (the default) or a pane docked beside every page. The choice is
+a browser-local display preference like text size; nothing about the
+conversation is stored with it.
+
 ### Dashboard-managed API-key gateway
 
 The static-client lane is an opt-in extension of `cloudflare-access`, not a
@@ -357,6 +428,11 @@ and
 the persisted default and its reset semantics by
 [`apps/runner/src/state-store.ts`](../apps/runner/src/state-store.ts) and
 [`apps/api/src/dashboard-router.ts`](../apps/api/src/dashboard-router.ts).
+Managed agents run on either profile without a separate setting: on a
+`dependency-access` workspace the runner installs the npm lockfile through the
+same attested path and then runs every agent tool call in a network-disabled
+sandbox, so the profile never gives an agent egress
+([ADR 0012](adr/0012-two-phase-dependency-bootstrap.md)).
 Runner-owned remote Git helpers do not depend on the executor network profile.
 
 `WORKSPACE_WALL_TTL_SECONDS`, `WORKSPACE_MAX_WALL_TTL_SECONDS`,
@@ -938,8 +1014,12 @@ them on every action a coding workflow takes.
 |---|---|---|
 | `AGENT_CODING_ENABLED` | off | Runner only. Lets an automation rule with a `coding` action edit, test, commit, push an `agent/` branch and open a pull request, each action decided by the execution policy. Needs `AGENT_POLICIES_ENABLED` and `AUTOMATIONS_ENABLED`; the runner refuses to start otherwise. It is also the kill switch: setting it back to off fails running coding workflows with `CODING_DISABLED` at their next step, before anything else is published. |
 | `AGENT_CODING_PACKAGE_INSTALL_ENABLED` | off | Runner only. Lets a coding workflow install the checkout's npm lockfile once, before the agent starts, in a one-shot `dependency-access` container with lifecycle scripts off. Needs `AGENT_CODING_ENABLED`. Each locked package is still a `package_install` action the policy must allow; with the flag off, a lockfile is ignored and the agent works without installed dependencies. |
-| `AGENT_APPROVALS_ENABLED` | off | Runner only. Lets a runner step of a coding workflow (verify, path checks, commit, push, opening the pull request) that the execution policy holds for approval pause the run as `WAITING_FOR_HUMAN` until the owner approves or denies it once on the Dashboard Approvals page. Off: such a step fails as `ACTION_DENIED:APPROVALS_DISABLED`, and the sweeper fails runs still waiting with `APPROVALS_DISABLED`. Agent tool calls are never paused; one that needs approval is refused as before. It has no effect while `AGENT_CODING_ENABLED` is off. |
+| `AGENT_APPROVALS_ENABLED` | off | Runner only. Lets a runner step of a coding workflow (verify, path checks, commit, push, opening the pull request) that the execution policy holds for approval pause the run as `WAITING_FOR_HUMAN` until the owner approves or denies it once on the Dashboard Approvals page. Off: such a step fails as `ACTION_DENIED:APPROVALS_DISABLED`, and the sweeper fails runs still waiting with `APPROVALS_DISABLED`. It also lets a preset agent's tool call that the policy holds for approval open one agent approval, which the refusal names (see `AGENT_APPROVAL_PARK_ENABLED`); off, such a call is only refused. The coding-workflow pause has no effect while `AGENT_CODING_ENABLED` is off. |
+| `AGENT_APPROVAL_PARK_ENABLED` | on | Runner only, kill switch. While `AGENT_APPROVALS_ENABLED` is on, a top-level preset agent whose tool call waits on an owner approval is parked: its container and model lease are released, the workspace stays until the approval's deadline, and an approve starts a continuation that retries the call ([ADR 0013](adr/0013-agent-approval-park-and-resume.md)). Needs agent session persistence; agents without a recorded session are not parked. `false`: the call is refused with the pending approval and the same agent retries it once the owner decided. |
+| `AGENT_APPROVAL_DEFER_ENABLED` | on | Runner only, kill switch. While `AGENT_APPROVALS_ENABLED` is on, a file write or patch of a preset agent's interactive run that the policy holds for approval is staged in runner state instead of asked for per call, and the owner decides one review bundle when the agent succeeds ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md)). A `DENY`, a command or any other operation is never staged. `false`: held edits ask and park per call again; bundles already staged are still decided. |
 | `AGENT_APPROVAL_TTL_MINUTES` | 60 | Runner only, 1 to 10080. The longest a run waits for a decision. The policy's `approval.ttlSeconds` and the workspace lease (renewed for the wait) can only shorten it; an undecided approval then expires and the run fails with `APPROVAL_EXPIRED`. |
+| `AGENT_REMEDIATION_ENABLED` | off | Runner only. Lets `agent_spawn` take `remediate: {runId}` under `ship-pr` or `full-autonomy`: the run fixes failed checks or requested changes on the pull request that ship run opened, re-runs the ship run's verify command, and updates the run's own `agent/` branch with a compare-and-swap push from the commit the runner last pushed there (the `update_branch` class, which the policy must allow). Needs `AGENT_CODING_ENABLED`; the runner refuses to start otherwise. It is also the kill switch: setting it back to off refuses new remediation spawns with `REMEDIATION_DISABLED` and fails running remediation runs with the same code before they push. |
+| `AGENT_REMEDIATION_MAX_ATTEMPTS` | 3 | Runner only, 1 to 10. Remediation runs one ship run's pull request may admit. Each is counted durably when it is admitted, failed attempts included, and makes at most one update push; the next spawn is refused with `REMEDIATION_LIMIT`. |
 
 Rule fields (`coding.projectId`, `verifyCommand`, `baseBranch`) and receipt
 shapes are owned by
@@ -959,7 +1039,17 @@ and are purged with their workflow. No table is dropped, so turning the flag on
 again needs no migration. To stop only the pauses, set
 `AGENT_APPROVALS_ENABLED=false`: waiting runs fail with `APPROVALS_DISABLED` on
 the next sweep, their approvals expire, and later held steps fail instead of
-waiting. Approval records stay readable until their workflow is purged.
+waiting. Approval records stay readable until their workflow is purged. To
+stop only agent parking, set `AGENT_APPROVAL_PARK_ENABLED=false`: agents
+already parked still continue or fail on the owner's decision, and later held
+calls are refused with their approval instead. To stop only review bundles,
+set `AGENT_APPROVAL_DEFER_ENABLED=false`: bundles already staged are still
+decided, and later held edits ask and park per call.
+To stop only pull request remediation, set `AGENT_REMEDIATION_ENABLED=false`:
+remediation runs fail with `REMEDIATION_DISABLED` before their next push, new
+remediation spawns are refused, and the branch leases (with their attempt
+counts) stay in the runner database, so turning it on again resumes the same
+bounds.
 
 ## Managed agents
 
@@ -980,8 +1070,13 @@ Session persistence is an opt-in:
 | `AGENT_GLOBAL_SESSION_BYTES` | `1073741824` (1 GiB) | The same budget across the instance. The three must satisfy workspace ≤ principal ≤ global, and `AGENT_MAX_SESSION_BYTES` may not exceed the workspace budget. |
 | `AGENT_DURABLE_RUNTIME_ENABLED` | `false` | Runner flag for the opt-in durable engine. On, `agent_spawn.runtime: "pi-durable"` runs an agent on pi-durable, whose session store the runner keeps per lineage under `agent-sessions/` beside the state database, and a continuation resumes the lineage's unfinished work. Off, durable spawns and durable continuations are refused with `NOT_SUPPORTED`, and nothing resumes on its own. The runner reads it only at start, so changing it needs a runner restart, which stops running agents like any restart. The runner loads the engine only while it is on. It needs an agent image built with the durable engine; see [operations](operations.md#durable-agent-engine). |
 | `AGENT_AUTONOMY_ENABLED` | `false` | Runner owner switch for the autonomous-agent surface of [ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md). On, `agent_result` reports the runner's verdict on an agent. Off, it is refused with `NOT_SUPPORTED`, and nothing else changes. The runner reads it only at start, so changing it needs a runner restart. |
+| `AGENT_EVENTS_V2` | `false` | Runner owner switch for the canonical typed agent event stream (`agent_events`, Issue #416). On, `agent_events` projects typed, principal-scoped `AgentEvent` records over the existing `agent_log_watermarks` byte-offset cursor without forking `AgentTraceStore`. Off, `agent_events` is refused with `NOT_SUPPORTED` while `agent_logs` and existing MCP Events webhook names remain unchanged. Read at runner start. |
+| `AGENT_MISSIONS_ENABLED` | `false` | Runner owner switch for Track A durable agent checkpoints and Phase 4 mission continuity (Issue #682, [ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md)). On, `AgentCheckpointStore` seals redacted, SHA-256 content-addressed dirty-work manifests in `ArtifactStore` bound to #416's `AgentExecutionIdentity` and `agent_result` projects `latestCheckpoint`. Retention reuses `AGENT_SESSION_RETENTION_MS` (clamped to `ArtifactStore`'s maximum retention; no separate retention key). Off, sealing/restore returns `NOT_SUPPORTED` and `agent_result` omits `latestCheckpoint`. Read at runner start. |
 | `AGENT_DURABLE_MAX_LINEAGE_BYTES` | `268435456` (256 MiB) | The most bytes one durable lineage's session database may hold on disk, write-ahead log included; bounded between 1 MiB and 4 GiB. A commit that leaves it over the cap ends the run as `LIMIT_EXCEEDED` and the runner refuses further commits to it. When the run ends, the runner measures the closed database (its write-ahead log checkpointed) against the cap configured then; still over it, the agent is not continuable. The database also counts toward the `AGENT_*_SESSION_BYTES` budgets, so with the defaults the 64 MiB workspace budget, shared with the workspace's other stored sessions, binds before this cap. |
 | `AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE` | `33554432` (32 MiB) | The most tool-result bytes (receipts) one agent lineage keeps for replay. Only an agent spawned with session persistence or on the durable engine stores result text at all; past the cap, and for every other agent, the effect ledger keeps the payload and result hashes only, and a repeated call behaves as if its receipt had expired. |
+| `AGENT_MAX_COST_MICROS_PER_LINEAGE` | unset (none) | Optional cumulative estimated spend ceiling (micros) across an agent lineage — the root agent, its `continueFrom` continuations, and its delegated `parentAgentId` children. Enforced atomically inside spawn admission via `ModelSpendLedger.admit()`; continuations and children never reset cumulative spend. Unset leaves per-run `maxCostMicros` and principal/profile spend policies unchanged. |
+| `AGENT_STUCK_LOOP_STEER_AFTER` | `3` | Identical failing tool calls (same operation, input digest, error code, exit code and output head) after which the runner sends the agent one steer message. `0` turns steering off. Owner: `RunnerAgentLimitsSchema` in `packages/contracts/src/config.ts`. |
+| `AGENT_STUCK_LOOP_STOP_AFTER` | `6` | Identical failing tool calls after which the runner ends the agent `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP`. Must be above the steer threshold; `0` turns stopping off. A successful mutation resets the count. |
 
 The [security model](security-model.md#persisted-agent-sessions) describes
 what the session store holds and who can read it. The

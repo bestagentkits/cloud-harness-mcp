@@ -88,6 +88,15 @@ beforeEach(async () => {
       if (operation === 'model_spend_policy_delete' && input.expectedGeneration === 9) {
         return { ok: false, message: 'gone', truncated: false, error: { code: 'NOT_FOUND', message: 'model spend policy was not found', retryable: false } };
       }
+      if (operation === 'model_default_profile_get') {
+        return { ok: true, message: 'read', truncated: false, data: { profileId: 'coding-fast', generation: 3, updatedAt: 1 } };
+      }
+      if (operation === 'model_default_profile_set' && input.expectedGeneration === 9) {
+        return { ok: false, message: 'stale', truncated: false, error: { code: 'CONFLICT', message: 'default model profile generation conflict: it changed since you read it; re-read it and retry', retryable: false } };
+      }
+      if (operation === 'model_default_profile_set') {
+        return { ok: true, message: 'set', truncated: false, data: { profileId: input.profileId, generation: 4, updatedAt: 2 } };
+      }
       if (operation === 'model_config_status') {
         return { ok: true, message: 'status', truncated: false, data: { status: { gatewaySynced: true } } };
       }
@@ -178,6 +187,31 @@ describe('Dashboard Models & Credentials Router', () => {
     const status = await request('/agent-model-config-status');
     expect(status.status).toBe(200);
     expect(calls[1]?.operation).toBe('model_config_status');
+  });
+
+  it('reads and sets the default model profile through the BFF with the session principal', async () => {
+    const read = await request('/agent-model-default-profile');
+    expect(read.status).toBe(200);
+    expect(read.json.data).toEqual({ profileId: 'coding-fast', generation: 3, updatedAt: 1 });
+    expect(calls[0]).toMatchObject({ operation: 'model_default_profile_get', input: {}, principal });
+
+    const set = await request('/agent-model-default-profile', { method: 'PUT', body: { profileId: 'coding-deep', expectedGeneration: 3 } });
+    expect(set.status).toBe(200);
+    expect(calls[1]).toMatchObject({ operation: 'model_default_profile_set', input: { profileId: 'coding-deep', expectedGeneration: 3 }, principal });
+
+    const cleared = await request('/agent-model-default-profile', { method: 'PUT', body: { profileId: null, expectedGeneration: 4 } });
+    expect(cleared.status).toBe(200);
+    expect(calls[2]?.input).toEqual({ profileId: null, expectedGeneration: 4 });
+
+    const stale = await request('/agent-model-default-profile', { method: 'PUT', body: { profileId: null, expectedGeneration: 9 } });
+    expect(stale.status).toBe(409);
+    expect(stale.text).toContain('changed since you read it');
+  });
+
+  it('refuses a default model profile change without the CSRF header', async () => {
+    const reply = await request('/agent-model-default-profile', { method: 'PUT', body: { profileId: null, expectedGeneration: 0 }, headers: { 'x-csrf-token': 'wrong' } });
+    expect(reply.status).toBe(403);
+    expect(calls.some((call) => call.operation === 'model_default_profile_set')).toBe(false);
   });
 
   it('lists the provider registry through GET /model-providers', async () => {

@@ -1,7 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { KnowledgeSearchEngine, type SearchKnowledgeParams } from './knowledge-search-engine.js';
 import { KnowledgeGraphService, type KnowledgeGraphQueryParams } from './knowledge-graph-service.js';
-import type { KnowledgeSearchResultItem, KnowledgeGraphResult } from '@cloud-harness/contracts';
+import type {
+  KnowledgeGraphResult,
+  KnowledgeMemoryMigrationConflict,
+  KnowledgeMemoryMigrationResult,
+  KnowledgeSearchResultItem
+} from '@cloud-harness/contracts';
+import { KNOWLEDGE_MEMORY_MIGRATION_LIMITS } from '@cloud-harness/contracts';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   JournalType,
@@ -19,6 +25,8 @@ export interface CreateKnowledgeItemParams {
   scope?: KnowledgeScope;
   projectId?: string | null;
   workspaceId?: string | null;
+  /** The normalized repository key of a repository-scoped item, as for repository memories. */
+  repositoryKey?: string | null;
   title: string;
   content: string;
   journalType?: JournalType | null;
@@ -55,6 +63,11 @@ export interface ListKnowledgeItemsParams {
   scope?: KnowledgeScope;
   projectId?: string | null;
   workspaceId?: string | null;
+  /**
+   * Limits repository-scoped rows to this repository key; rows of other scopes are unaffected.
+   * Without it, repository-scoped rows of every repository are listed.
+   */
+  repositoryKey?: string;
   journalType?: JournalType | null;
   tags?: string[];
   tagMatch?: 'all' | 'any';
@@ -85,6 +98,94 @@ export interface DeleteKnowledgeLinkParams {
 export interface KnowledgeItemWithLinks extends KnowledgeItem {
   outboundLinks: KnowledgeLink[];
   backlinks: KnowledgeLink[];
+}
+
+interface KnowledgeItemRow {
+  id: string;
+  principal_id: string;
+  kind: KnowledgeKind;
+  scope: KnowledgeScope;
+  project_id: string | null;
+  workspace_id: string | null;
+  repository_key: string | null;
+  source_memory_id: string | null;
+  title: string;
+  content: string;
+  content_sha256: string;
+  journal_type: JournalType | null;
+  occurred_at: number | null;
+  generation: number;
+  created_at: number;
+  updated_at: number;
+  expires_at: number | null;
+  deleted_at: number | null;
+  provenance_json: string;
+}
+
+/**
+ * The repository key and source memory id appear only when set, so items of the scopes and kinds
+ * that existed before them keep their exact shape.
+ */
+function knowledgeOrigin(repositoryKey: string | null, sourceMemoryId: string | null): Pick<KnowledgeItem, 'repositoryKey' | 'sourceMemoryId'> {
+  return { ...(repositoryKey ? { repositoryKey } : {}), ...(sourceMemoryId ? { sourceMemoryId } : {}) };
+}
+
+function knowledgeItemFromRow(row: KnowledgeItemRow, tags: string[]): KnowledgeItem {
+  return {
+    id: row.id,
+    principalId: row.principal_id,
+    kind: row.kind,
+    scope: row.scope,
+    projectId: row.project_id,
+    workspaceId: row.workspace_id,
+    ...knowledgeOrigin(row.repository_key, row.source_memory_id),
+    title: row.title,
+    content: row.content,
+    contentSha256: row.content_sha256,
+    journalType: row.journal_type,
+    occurredAt: row.occurred_at,
+    generation: row.generation,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    expiresAt: row.expires_at,
+    deletedAt: row.deleted_at,
+    tags,
+    provenance: JSON.parse(row.provenance_json) as Provenance
+  };
+}
+
+const REPOSITORY_KEY_PATTERN = /^[a-f0-9]{64}$/;
+const KNOWLEDGE_TAG_PATTERN = /^[a-z0-9._/-]{1,50}$/;
+const KNOWLEDGE_TITLE_MAX = 120;
+const KNOWLEDGE_CONTENT_MAX = 262_144;
+const KNOWLEDGE_TAGS_MAX = 16;
+
+/** One legacy memory, as the memory migration and the memories_* alias copy it. */
+export interface MemoryMirrorSource {
+  id: string;
+  principalId: string;
+  scope: 'owner' | 'repository' | 'workspace';
+  repositoryKey: string | null;
+  workspaceId: string | null;
+  name: string;
+  content: string;
+  tags: string[];
+  expiresAt: number;
+  provenance: Provenance;
+  /** The memory's last write, when known: a copy older than it is rewritten even if its text matches. */
+  updatedAt?: number;
+}
+
+/** Removes secrets from one text of a memory before it is copied; only the scope and workspace pick the redactor. */
+export type MemoryMirrorCleaner = (memory: Pick<MemoryMirrorSource, 'scope' | 'workspaceId'>) => (text: string) => string;
+
+export type MemoryMirrorOutcome =
+  | { outcome: 'copied' | 'updated' | 'unchanged' | 'skipped'; redacted: boolean; index?: { id: string; generation: number; title: string; content: string } }
+  | { outcome: 'conflict'; redacted: boolean; reason: KnowledgeMemoryMigrationConflict['reason'] };
+
+/** The knowledge id a legacy memory is copied to: stable, so a repeated copy finds its row. */
+export function knowledgeIdForMemory(memoryId: string): string {
+  return `kn_${memoryId.startsWith('mem_') ? memoryId.slice(4) : memoryId}`;
 }
 
 export class KnowledgeStore {
@@ -128,14 +229,22 @@ export class KnowledgeStore {
     // Scope validation
     let projectId = params.projectId ?? null;
     let workspaceId = params.workspaceId ?? null;
+    let repositoryKey = params.repositoryKey ?? null;
     if (scope === 'owner') {
       projectId = null;
       workspaceId = null;
+      repositoryKey = null;
     } else if (scope === 'project') {
       if (!projectId) throw new Error('projectId is required for project-scoped knowledge');
       workspaceId = null;
+      repositoryKey = null;
     } else if (scope === 'workspace') {
       if (!workspaceId) throw new Error('workspaceId is required for workspace-scoped knowledge');
+      repositoryKey = null;
+    } else {
+      if (!repositoryKey || !REPOSITORY_KEY_PATTERN.test(repositoryKey)) throw new Error('repositoryKey is required for repository-scoped knowledge');
+      projectId = null;
+      workspaceId = null;
     }
 
     const cleanTags = Array.from(new Set((params.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)));
@@ -144,10 +253,10 @@ export class KnowledgeStore {
     try {
       this.database.prepare(`
         INSERT INTO knowledge_items
-        (id, principal_id, kind, scope, project_id, workspace_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, ?)
+        (id, principal_id, kind, scope, project_id, workspace_id, repository_key, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, ?)
       `).run(
-        id, params.principalId, kind, scope, projectId, workspaceId, params.title.trim(), content, contentSha256,
+        id, params.principalId, kind, scope, projectId, workspaceId, repositoryKey, params.title.trim(), content, contentSha256,
         journalType, occurredAt, now, now, expiresAt, JSON.stringify(provenance)
       );
 
@@ -202,6 +311,7 @@ export class KnowledgeStore {
         scope,
         projectId,
         workspaceId,
+        ...knowledgeOrigin(repositoryKey, null),
         title: params.title.trim(),
         content,
         contentSha256,
@@ -223,30 +333,10 @@ export class KnowledgeStore {
 
   readItem(params: { principalId: string; id: string; includeLinks?: boolean }): KnowledgeItemWithLinks | null {
     const now = Date.now();
-    interface ItemRow {
-      id: string;
-      principal_id: string;
-      kind: KnowledgeKind;
-      scope: KnowledgeScope;
-      project_id: string | null;
-      workspace_id: string | null;
-      title: string;
-      content: string;
-      content_sha256: string;
-      journal_type: JournalType | null;
-      occurred_at: number | null;
-      generation: number;
-      created_at: number;
-      updated_at: number;
-      expires_at: number | null;
-      deleted_at: number | null;
-      provenance_json: string;
-    }
-
     const row = this.database.prepare(`
       SELECT * FROM knowledge_items
       WHERE id = ? AND principal_id = ? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-    `).get(params.id, params.principalId, now) as unknown as ItemRow | undefined;
+    `).get(params.id, params.principalId, now) as unknown as KnowledgeItemRow | undefined;
 
     if (!row) return null;
 
@@ -299,24 +389,7 @@ export class KnowledgeStore {
     }));
 
     return {
-      id: row.id,
-      principalId: row.principal_id,
-      kind: row.kind,
-      scope: row.scope,
-      projectId: row.project_id,
-      workspaceId: row.workspace_id,
-      title: row.title,
-      content: row.content,
-      contentSha256: row.content_sha256,
-      journalType: row.journal_type,
-      occurredAt: row.occurred_at,
-      generation: row.generation,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      expiresAt: row.expires_at,
-      deletedAt: row.deleted_at,
-      tags: tagRows.map((t) => t.tag),
-      provenance: JSON.parse(row.provenance_json) as Provenance,
+      ...knowledgeItemFromRow(row, tagRows.map((t) => t.tag)),
       outboundLinks,
       backlinks
     };
@@ -326,29 +399,10 @@ export class KnowledgeStore {
     const now = Date.now();
     this.database.exec('BEGIN IMMEDIATE');
     try {
-      interface ExistingRow {
-        id: string;
-        principal_id: string;
-        kind: KnowledgeKind;
-        scope: KnowledgeScope;
-        project_id: string | null;
-        workspace_id: string | null;
-        title: string;
-        content: string;
-        content_sha256: string;
-        journal_type: JournalType | null;
-        occurred_at: number | null;
-        generation: number;
-        created_at: number;
-        updated_at: number;
-        expires_at: number | null;
-        provenance_json: string;
-      }
-
       const existing = this.database.prepare(`
         SELECT * FROM knowledge_items
         WHERE id = ? AND principal_id = ? AND deleted_at IS NULL
-      `).get(params.id, params.principalId) as unknown as ExistingRow | undefined;
+      `).get(params.id, params.principalId) as unknown as KnowledgeItemRow | undefined;
 
       if (!existing) {
         this.database.exec('ROLLBACK');
@@ -440,6 +494,7 @@ export class KnowledgeStore {
           scope: existing.scope,
           projectId: existing.project_id,
           workspaceId: existing.workspace_id,
+          ...knowledgeOrigin(existing.repository_key, existing.source_memory_id),
           title,
           content,
           contentSha256,
@@ -545,6 +600,10 @@ export class KnowledgeStore {
         args.push(params.workspaceId);
       }
     }
+    if (params.repositoryKey !== undefined) {
+      sql += " AND (scope <> 'repository' OR repository_key = ?)";
+      args.push(params.repositoryKey);
+    }
     if (params.journalType) {
       sql += ' AND journal_type = ?';
       args.push(params.journalType);
@@ -574,27 +633,7 @@ export class KnowledgeStore {
     sql += ' ORDER BY COALESCE(occurred_at, updated_at) DESC, id DESC LIMIT ? OFFSET ?';
     args.push(limit + 1, offset);
 
-    interface ItemRow {
-      id: string;
-      principal_id: string;
-      kind: KnowledgeKind;
-      scope: KnowledgeScope;
-      project_id: string | null;
-      workspace_id: string | null;
-      title: string;
-      content: string;
-      content_sha256: string;
-      journal_type: JournalType | null;
-      occurred_at: number | null;
-      generation: number;
-      created_at: number;
-      updated_at: number;
-      expires_at: number | null;
-      deleted_at: number | null;
-      provenance_json: string;
-    }
-
-    const rows = this.database.prepare(sql).all(...args) as unknown as ItemRow[];
+    const rows = this.database.prepare(sql).all(...args) as unknown as KnowledgeItemRow[];
     const page = rows.slice(0, limit);
     const nextCursor = rows.length > limit ? String(offset + limit) : undefined;
 
@@ -602,29 +641,277 @@ export class KnowledgeStore {
       const tagRows = this.database.prepare(`
         SELECT tag FROM knowledge_tags WHERE principal_id = ? AND item_id = ?
       `).all(params.principalId, row.id) as unknown as { tag: string }[];
-      return {
-        id: row.id,
-        principalId: row.principal_id,
-        kind: row.kind,
-        scope: row.scope,
-        projectId: row.project_id,
-        workspaceId: row.workspace_id,
-        title: row.title,
-        content: row.content,
-        contentSha256: row.content_sha256,
-        journalType: row.journal_type,
-        occurredAt: row.occurred_at,
-        generation: row.generation,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-        expiresAt: row.expires_at,
-        deletedAt: row.deleted_at,
-        tags: tagRows.map((t) => t.tag),
-        provenance: JSON.parse(row.provenance_json) as Provenance
-      };
+      return knowledgeItemFromRow(row, tagRows.map((t) => t.tag));
     });
 
     return { items, ...(nextCursor ? { nextCursor } : {}) };
+  }
+
+  /**
+   * Copies one legacy memory into knowledge, or brings an earlier copy up to date. It never
+   * touches the memory itself. Title and content pass `clean` first, tags that knowledge cannot
+   * hold are dropped, and the copy keeps the memory's expiry and trust labels. A copy the owner
+   * deleted stays deleted unless `revive` is set (a later write of the memory itself). A copy the
+   * schema v18 repair marked as an unredacted v10 copy (`updated_at = 0`) that cannot be rewritten
+   * (conflict or skip) is retired instead of being left readable. Runs inside the caller's
+   * transaction; `dryRun` reports the outcome without writing.
+   */
+  mirrorMemoryInTransaction(memory: MemoryMirrorSource, clean: (text: string) => string, options: { dryRun: boolean; revive: boolean; now: number }): MemoryMirrorOutcome {
+    const id = knowledgeIdForMemory(memory.id);
+    const existing = this.database.prepare(`
+      SELECT * FROM knowledge_items WHERE principal_id = ? AND (id = ? OR source_memory_id = ?) ORDER BY id = ? DESC LIMIT 1
+    `).get(memory.principalId, id, memory.id, id) as unknown as KnowledgeItemRow | undefined;
+    const failClosed = (outcome: MemoryMirrorOutcome): MemoryMirrorOutcome => {
+      if (!options.dryRun && existing && existing.deleted_at === null && existing.updated_at === 0) {
+        this.retireItemInTransaction(memory.principalId, existing.id, options.now);
+      }
+      return outcome;
+    };
+    const cleanName = clean(memory.name);
+    const cleanContent = clean(memory.content);
+    // Only a change the cleaner made counts as a redaction, not trimming or truncation.
+    const redacted = cleanName !== memory.name || cleanContent !== memory.content;
+    const title = cleanName.trim().slice(0, KNOWLEDGE_TITLE_MAX);
+    const content = cleanContent.slice(0, KNOWLEDGE_CONTENT_MAX);
+    if (title.length === 0) return failClosed({ outcome: 'conflict', redacted, reason: 'invalid_title' });
+    const tags = Array.from(new Set(memory.tags.map((tag) => tag.trim().toLowerCase()).filter((tag) => KNOWLEDGE_TAG_PATTERN.test(tag)))).slice(0, KNOWLEDGE_TAGS_MAX).sort();
+    const repositoryKey = memory.scope === 'repository' ? memory.repositoryKey : null;
+    const workspaceId = memory.scope === 'workspace' ? memory.workspaceId : null;
+    if (memory.scope === 'repository' && (!repositoryKey || !REPOSITORY_KEY_PATTERN.test(repositoryKey))) {
+      return failClosed({ outcome: 'skipped', redacted });
+    }
+    if (memory.scope === 'workspace') {
+      const workspace = workspaceId ? this.database.prepare('SELECT 1 AS present FROM workspaces WHERE id = ?').get(workspaceId) : undefined;
+      if (!workspace) return failClosed({ outcome: 'conflict', redacted, reason: 'workspace_gone' });
+    }
+    // An id taken by another principal can only be a collision; it is never read or changed.
+    const owner = this.database.prepare('SELECT principal_id FROM knowledge_items WHERE id = ?').get(id) as { principal_id: string } | undefined;
+    if (owner && owner.principal_id !== memory.principalId) return failClosed({ outcome: 'skipped', redacted });
+    if (existing && existing.deleted_at !== null && !options.revive) return { outcome: 'skipped', redacted };
+    const sameTitle = `
+      FROM knowledge_items
+      WHERE principal_id = ? AND kind = 'memory' AND scope = ? AND deleted_at IS NULL AND title = ? AND id <> ?
+        AND (scope = 'owner' OR (scope = 'repository' AND repository_key = ?) OR (scope = 'workspace' AND workspace_id = ?))`;
+    const sameTitleArgs = [memory.principalId, memory.scope, title, existing?.id ?? id, repositoryKey ?? '', workspaceId ?? ''] as const;
+    const titleTaken = this.database.prepare(`SELECT 1 AS taken ${sameTitle} AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`).get(...sameTitleArgs, options.now);
+    if (titleTaken) return failClosed({ outcome: 'conflict', redacted, reason: 'title_in_use' });
+
+    const contentSha256 = createHash('sha256').update(content).digest('hex');
+    const provenance = JSON.stringify({ ...memory.provenance, contentSha256 });
+    if (existing && existing.deleted_at === null) {
+      const currentTags = (this.database.prepare('SELECT tag FROM knowledge_tags WHERE principal_id = ? AND item_id = ? ORDER BY tag').all(memory.principalId, existing.id) as unknown as { tag: string }[]).map((row) => row.tag);
+      const same = existing.kind === 'memory' && existing.scope === memory.scope && existing.title === title
+        && existing.content_sha256 === contentSha256 && existing.expires_at === memory.expiresAt
+        && existing.repository_key === repositoryKey && existing.workspace_id === workspaceId
+        && existing.source_memory_id === memory.id && currentTags.join('\n') === tags.join('\n')
+        && (memory.updatedAt === undefined || existing.updated_at >= memory.updatedAt);
+      if (same) return { outcome: 'unchanged', redacted };
+    }
+    const outcome = existing ? 'updated' as const : 'copied' as const;
+    if (options.dryRun) return { outcome, redacted };
+
+    // An expired item is already unreadable; retiring it frees its title for the copy.
+    const expired = (this.database.prepare(`SELECT id ${sameTitle} AND expires_at IS NOT NULL AND expires_at <= ?`).all(...sameTitleArgs, options.now) as Array<{ id: string }>).map((row) => row.id);
+    for (const expiredId of expired) {
+      this.database.prepare('UPDATE knowledge_items SET deleted_at = ?, generation = generation + 1, updated_at = ? WHERE id = ? AND principal_id = ?').run(options.now, options.now, expiredId, memory.principalId);
+      this.database.prepare('DELETE FROM knowledge_fts WHERE item_id = ?').run(expiredId);
+      this.database.prepare('DELETE FROM knowledge_index_jobs WHERE principal_id = ? AND item_id = ?').run(memory.principalId, expiredId);
+    }
+    const targetId = existing?.id ?? id;
+    const generation = existing ? existing.generation + 1 : 1;
+    // Never older than the memory, so a copy settles even after the clock steps back.
+    const stamp = Math.max(options.now, memory.updatedAt ?? 0);
+    if (existing) {
+      this.database.prepare(`
+        UPDATE knowledge_items
+        SET kind = 'memory', scope = ?, project_id = NULL, workspace_id = ?, repository_key = ?, source_memory_id = ?, title = ?, content = ?,
+          content_sha256 = ?, journal_type = NULL, occurred_at = NULL, generation = ?, updated_at = ?, expires_at = ?, deleted_at = NULL, provenance_json = ?
+        WHERE id = ? AND principal_id = ?
+      `).run(memory.scope, workspaceId, repositoryKey, memory.id, title, content, contentSha256, generation, stamp, memory.expiresAt, provenance, targetId, memory.principalId);
+    } else {
+      this.database.prepare(`
+        INSERT INTO knowledge_items
+        (id, principal_id, kind, scope, project_id, workspace_id, repository_key, source_memory_id, title, content, content_sha256, journal_type, occurred_at, generation, created_at, updated_at, expires_at, deleted_at, provenance_json)
+        VALUES (?, ?, 'memory', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, NULL, ?)
+      `).run(targetId, memory.principalId, memory.scope, workspaceId, repositoryKey, memory.id, title, content, contentSha256, options.now, stamp, memory.expiresAt, provenance);
+    }
+    this.database.prepare('DELETE FROM knowledge_tags WHERE principal_id = ? AND item_id = ?').run(memory.principalId, targetId);
+    for (const tag of tags) {
+      this.database.prepare('INSERT INTO knowledge_tags (principal_id, item_id, tag) VALUES (?, ?, ?)').run(memory.principalId, targetId, tag);
+    }
+    this.database.prepare('DELETE FROM knowledge_fts WHERE item_id = ?').run(targetId);
+    this.database.prepare('INSERT INTO knowledge_fts (item_id, title, tags, content) VALUES (?, ?, ?, ?)').run(targetId, title, tags.join(' '), content);
+    this.database.prepare(`
+      INSERT OR REPLACE INTO knowledge_index_jobs
+      (principal_id, item_id, target_generation, content_sha256, state, attempts, error_message, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'PENDING', 0, NULL, ?, ?)
+    `).run(memory.principalId, targetId, generation, contentSha256, options.now, options.now);
+    return { outcome, redacted, index: { id: targetId, generation, title, content } };
+  }
+
+  /** mirrorMemoryInTransaction in its own transaction, followed by the copy's search indexing. */
+  mirrorMemory(memory: MemoryMirrorSource, clean: (text: string) => string, options: { revive: boolean }): MemoryMirrorOutcome {
+    this.database.exec('BEGIN IMMEDIATE');
+    let outcome: MemoryMirrorOutcome;
+    try {
+      outcome = this.mirrorMemoryInTransaction(memory, clean, { dryRun: false, revive: options.revive, now: Date.now() });
+      this.database.exec('COMMIT');
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+    if (outcome.outcome !== 'conflict' && outcome.index) this.indexMirrors(memory.principalId, [outcome.index]);
+    return outcome;
+  }
+
+  /** Builds the search chunks of copies written by mirrorMemoryInTransaction, after its commit. */
+  indexMirrors(principalId: string, mirrors: Array<{ id: string; generation: number; title: string; content: string }>): void {
+    for (const mirror of mirrors) {
+      try {
+        this.searchEngine.indexItemChunks(principalId, mirror.id, mirror.generation, mirror.title, mirror.content);
+      } catch {
+        // Non-blocking index error, as for every other knowledge write.
+      }
+    }
+  }
+
+  /**
+   * Retires the knowledge copy of a memory that was deleted or reaped, inside the caller's
+   * transaction, so the copy never outlives its source. Returns how many copies it retired.
+   */
+  retireMemoryMirrorsInTransaction(principalId: string, memoryIds: readonly string[], now: number): number {
+    let retired = 0;
+    for (const memoryId of memoryIds) {
+      const row = this.database.prepare('SELECT id FROM knowledge_items WHERE principal_id = ? AND source_memory_id = ? AND deleted_at IS NULL').get(principalId, memoryId) as { id: string } | undefined;
+      if (!row) continue;
+      this.retireItemInTransaction(principalId, row.id, now);
+      retired += 1;
+    }
+    return retired;
+  }
+
+  /**
+   * Retires every copy the schema v18 repair marked as an unredacted v10 copy (`updated_at = 0`)
+   * that is still live, for a principal whose redactor cannot be built, so no unredacted copy stays
+   * readable. Returns how many copies it retired.
+   */
+  retireUnrewrittenImportedCopies(principalId: string, now: number): number {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.database.prepare('SELECT id FROM knowledge_items WHERE principal_id = ? AND source_memory_id IS NOT NULL AND updated_at = 0 AND deleted_at IS NULL')
+        .all(principalId) as unknown as { id: string }[];
+      for (const row of rows) this.retireItemInTransaction(principalId, row.id, now);
+      this.database.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** Soft-deletes one item of a principal and drops its search entry, index job and links. */
+  private retireItemInTransaction(principalId: string, itemId: string, now: number): void {
+    this.database.prepare('UPDATE knowledge_items SET deleted_at = ?, generation = generation + 1, updated_at = ? WHERE id = ? AND principal_id = ?').run(now, now, itemId, principalId);
+    this.database.prepare('DELETE FROM knowledge_fts WHERE item_id = ?').run(itemId);
+    this.database.prepare('DELETE FROM knowledge_index_jobs WHERE principal_id = ? AND item_id = ?').run(principalId, itemId);
+    this.database.prepare('DELETE FROM knowledge_links WHERE principal_id = ? AND (source_id = ? OR target_id = ?)').run(principalId, itemId, itemId);
+  }
+
+  /**
+   * Active memories of a principal with no up-to-date knowledge copy: none at all, or one that is
+   * older than the memory or still filed where schema v10 put it. A copy the owner deleted counts
+   * as settled.
+   */
+  pendingMemoryCopies(principalId: string, now: number): number {
+    return (this.database.prepare(`
+      SELECT count(*) AS count FROM memories m
+      LEFT JOIN knowledge_items k ON k.principal_id = m.principal_id AND k.source_memory_id = m.id
+      WHERE m.principal_id = ? AND m.deleted_at IS NULL AND m.expires_at > ?
+        AND (k.id IS NULL OR (k.deleted_at IS NULL AND (k.updated_at < m.updated_at OR k.scope <> m.scope OR k.repository_key IS NOT m.repository_key)))
+    `).get(principalId, now) as { count: number }).count;
+  }
+
+  /** Principals that own at least one active memory, for the memory copy at runner start. */
+  principalsWithMemories(now: number): string[] {
+    return (this.database.prepare('SELECT DISTINCT principal_id FROM memories WHERE deleted_at IS NULL AND expires_at > ? ORDER BY principal_id')
+      .all(now) as unknown as { principal_id: string }[]).map((row) => row.principal_id);
+  }
+
+  /**
+   * The repository key of a principal's item when it is repository-scoped (`repositoryKey` set),
+   * `null` for every other scope, and undefined for an id the principal does not own.
+   */
+  itemRepositoryScope(principalId: string, id: string): { repositoryKey: string | null } | undefined {
+    const row = this.database.prepare('SELECT scope, repository_key FROM knowledge_items WHERE id = ? AND principal_id = ?')
+      .get(id, principalId) as { scope: string; repository_key: string | null } | undefined;
+    if (!row) return undefined;
+    return { repositoryKey: row.scope === 'repository' ? row.repository_key : null };
+  }
+
+  /** The endpoints of one link of a principal, for the repository check of knowledge_unlink. */
+  linkEndpoints(principalId: string, linkId: string): { sourceId: string; targetId: string } | undefined {
+    const row = this.database.prepare('SELECT source_id, target_id FROM knowledge_links WHERE id = ? AND principal_id = ?')
+      .get(linkId, principalId) as { source_id: string; target_id: string } | undefined;
+    return row ? { sourceId: row.source_id, targetId: row.target_id } : undefined;
+  }
+
+  /**
+   * The owner-initiated copy of legacy memories into knowledge: one bounded batch in memory-id
+   * order, resumed with `cursor`. Idempotent (each memory has one deterministic copy), it never
+   * deletes or edits a memory, and every title and content passes the cleaner first. Conflicts are
+   * reported by memory id and reason only, never by title or content.
+   */
+  migrateMemories(params: { principalId: string; dryRun: boolean; limit: number; cursor?: string; cleaner: MemoryMirrorCleaner }): KnowledgeMemoryMigrationResult {
+    const now = Date.now();
+    const limit = Math.min(Math.max(params.limit, 1), KNOWLEDGE_MEMORY_MIGRATION_LIMITS.maxBatch);
+    const pendingBefore = this.pendingMemoryCopies(params.principalId, now);
+    const rows = this.database.prepare(`
+      SELECT id, principal_id, scope, repository_key, workspace_id, name, content, expires_at, updated_at, provenance_json FROM memories
+      WHERE principal_id = ? AND deleted_at IS NULL AND expires_at > ? AND id > ?
+      ORDER BY id LIMIT ?
+    `).all(params.principalId, now, params.cursor ?? '', limit + 1) as unknown as Array<{
+      id: string; principal_id: string; scope: MemoryMirrorSource['scope']; repository_key: string | null; workspace_id: string | null;
+      name: string; content: string; expires_at: number; updated_at: number; provenance_json: string;
+    }>;
+    const batch = rows.slice(0, limit);
+    const result: KnowledgeMemoryMigrationResult = {
+      dryRun: params.dryRun, scanned: batch.length, copied: 0, updated: 0, unchanged: 0, skipped: 0, redacted: 0, conflicts: [], pendingBefore,
+      ...(rows.length > limit && batch.length > 0 ? { nextCursor: batch[batch.length - 1]!.id } : {})
+    };
+    const toIndex: Array<{ id: string; generation: number; title: string; content: string }> = [];
+    const run = (): void => {
+      for (const row of batch) {
+        const tags = (this.database.prepare('SELECT tag FROM memory_tags WHERE principal_id = ? AND memory_id = ?').all(params.principalId, row.id) as unknown as { tag: string }[]).map((tag) => tag.tag);
+        const memory: MemoryMirrorSource = {
+          id: row.id, principalId: row.principal_id, scope: row.scope, repositoryKey: row.repository_key, workspaceId: row.workspace_id,
+          name: row.name, content: row.content, tags, expiresAt: row.expires_at, updatedAt: row.updated_at, provenance: JSON.parse(row.provenance_json) as Provenance
+        };
+        const outcome = this.mirrorMemoryInTransaction(memory, params.cleaner(memory), { dryRun: params.dryRun, revive: false, now });
+        if (outcome.redacted && outcome.outcome !== 'unchanged' && outcome.outcome !== 'skipped') result.redacted += 1;
+        if (outcome.outcome === 'conflict') {
+          if (result.conflicts.length < KNOWLEDGE_MEMORY_MIGRATION_LIMITS.maxReportedConflicts) {
+            result.conflicts.push({ memoryId: row.id, scope: row.scope, reason: outcome.reason });
+          }
+          continue;
+        }
+        result[outcome.outcome] += 1;
+        if (outcome.outcome !== 'unchanged' && outcome.outcome !== 'skipped' && outcome.index) toIndex.push(outcome.index);
+      }
+    };
+    if (params.dryRun) {
+      run();
+      return result;
+    }
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      run();
+      this.database.exec('COMMIT');
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+    this.indexMirrors(params.principalId, toIndex);
+    return result;
   }
 
   createLink(params: CreateKnowledgeLinkParams): KnowledgeLink {

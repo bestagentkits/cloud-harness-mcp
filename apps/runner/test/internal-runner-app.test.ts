@@ -88,7 +88,7 @@ describe('internal runner HTTP boundary', () => {
     });
     expect(internal.status).toBe(200);
     expect(await internal.json()).toMatchObject({ ok: true, data: { projects: [] } });
-    expect(controls.execute).toHaveBeenCalledWith(body);
+    expect(controls.execute).toHaveBeenCalledWith(body, { budgetMs: undefined });
 
     const publicResponse = await fetch(`${url}/v1/operations`, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body)
@@ -165,8 +165,25 @@ describe('public model tool routing', () => {
 
     const workspace = await post(url, token, 'workspace_list', {});
     expect(workspace.status).toBe(200);
-    expect(execute).toHaveBeenCalledWith(principal, 'workspace_list', {}, expect.any(AbortSignal));
+    expect(execute).toHaveBeenCalledWith(principal, 'workspace_list', {}, expect.any(AbortSignal), { budgetMs: undefined });
     expect(executeModelTool).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands the API request budget to both entry points, and ignores a malformed one', async () => {
+    const execute = vi.fn(async () => ({ ok: true, message: 'ok', truncated: false }));
+    const controls = { execute: vi.fn(async () => ({ ok: true, message: 'ok', truncated: false })) };
+    const { url, token } = await start({ execute, executeInternal: vi.fn() } as unknown as Pick<WorkspaceService, 'execute' | 'executeInternal'>, controls);
+    const send = async (path: string, operation: string, budget: string) => await fetch(`${url}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-cloud-harness-request-budget-ms': budget },
+      body: JSON.stringify({ version: 2, principal, operation, input: {} })
+    });
+    await send('/v1/operations', 'github_repositories_list', '20000');
+    expect(execute).toHaveBeenLastCalledWith(principal, 'github_repositories_list', {}, expect.any(AbortSignal), { budgetMs: 20_000 });
+    await send('/v1/internal/dashboard-operations', 'github_repository_list', '20000');
+    expect(controls.execute).toHaveBeenLastCalledWith(expect.objectContaining({ operation: 'github_repository_list' }), { budgetMs: 20_000 });
+    await send('/v1/operations', 'github_repositories_list', '-5');
+    expect(execute).toHaveBeenLastCalledWith(principal, 'github_repositories_list', {}, expect.any(AbortSignal), { budgetMs: undefined });
   });
 
   it('answers UNAVAILABLE for a model tool on a runner without the control service', async () => {

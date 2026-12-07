@@ -28,6 +28,8 @@ import {
 } from '../src/automation-providers.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
+import { activationSubjectState } from '../src/approval-feed/activation-requests.js';
+import { activationSource } from '../src/approval-feed/feed-sources.js';
 
 const directories: string[] = [];
 const closers: (() => void)[] = [];
@@ -296,6 +298,7 @@ describe('AutomationService ingest', () => {
     const context = setup();
     const created = createConnection(context);
     expect(created.secret).toMatch(/^whsec_/u);
+    expect(created.connection).toMatchObject({ secretSource: 'generated' });
     expect(created.connection.webhookPath).toBe(`/integrations/webhooks/github/${created.connection.id}`);
     const listed = JSON.stringify(context.service.execute({ version: 1, principal: context.owner, operation: 'connections_list', input: {} }));
     expect(listed).not.toContain(created.secret);
@@ -361,6 +364,23 @@ describe('AutomationService rules', () => {
     });
     expect(foreignRule).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
     expect(ok<{ connections: unknown[] }>(context.service.execute({ version: 1, principal: context.other, operation: 'connections_list', input: {} })).connections).toEqual([]);
+  });
+
+  it('records an activation request only for a rule an MCP client saved disabled, resolved once the owner enables it', () => {
+    const context = setup();
+    const { connection } = createConnection(context);
+    const input = { connectionId: connection.id, match: { repository: REPO, events: ['issues'], label: 'claude' }, action: { profileId: 'p', instructions: 'i' } };
+    const viaMcp = ok<{ rule: { id: string; generation: number } }>(context.service.execute({
+      version: 1, principal: context.owner, operation: 'rule_create', input: { ...input, name: 'from mcp', enabled: false, requestedVia: 'mcp' }
+    })).rule;
+    ok(context.service.execute({ version: 1, principal: context.owner, operation: 'rule_create', input: { ...input, name: 'from dashboard', enabled: false } }));
+    const principalId = context.store.resolvePrincipal(context.owner);
+    const feed = activationSource(context.store.database, (principal, type, id) => activationSubjectState(context.store.database, principal, type, id));
+    expect(feed.list(principalId, context.clock.now)).toEqual([expect.objectContaining({
+      state: 'PENDING', title: 'Enable automation rule from mcp', subject: { type: 'automation_rule', id: viaMcp.id }, dashboardUrl: '/dashboard/automations'
+    })]);
+    ok(context.service.execute({ version: 1, principal: context.owner, operation: 'rule_update', input: { id: viaMcp.id, expectedGeneration: viaMcp.generation, enabled: true } }));
+    expect(feed.list(principalId, context.clock.now)).toEqual([expect.objectContaining({ state: 'RESOLVED' })]);
   });
 
   it('applies read-only defaults, guards generations and previews matches', () => {

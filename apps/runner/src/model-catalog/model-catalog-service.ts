@@ -211,6 +211,21 @@ function price(
   };
 }
 
+/** What the cached catalog says about a model's limits and capabilities; null or false when it does not say. */
+export interface CachedModelCapabilities {
+  readonly contextWindow: number | null;
+  readonly maxOutputTokens: number | null;
+  readonly reasoning: boolean;
+  readonly vision: boolean;
+}
+
+interface CachedMetadata {
+  readonly metadata: OpenRouterModel;
+  readonly confidence: ModelCatalogPriceConfidence;
+  readonly fetchedAt: number | null;
+  readonly source: MetadataSource;
+}
+
 // OpenRouter's parameter list describes OpenRouter's route, so for a direct vendor
 // it can confirm a capability but cannot prove its absence.
 function vendorCapabilities(model: OpenRouterModel | undefined): ModelCatalogCapabilities {
@@ -366,6 +381,34 @@ export class ModelCatalogService {
 
   /** A lookup over one peek at each snapshot, for pricing many revisions at once. */
   cachedPrices(): (provider: ModelProviderKind, model: string) => ModelCatalogPrice | undefined {
+    const lookup = this.cachedMetadata();
+    return (provider, model) => {
+      const found = lookup(provider, model);
+      return found ? price(found.metadata, provider, found.confidence, found.fetchedAt, found.source) : undefined;
+    };
+  }
+
+  /**
+   * The cached catalog limits and capabilities of the model a revision routes to, matched exactly
+   * as `cachedPrices` matches it. Never makes a network call. A direct vendor matched through
+   * OpenRouter only confirms a capability OpenRouter reports, never proves one.
+   */
+  cachedModelCapabilities(): (provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined {
+    const lookup = this.cachedMetadata();
+    return (provider, model) => {
+      const found = lookup(provider, model);
+      if (!found) return undefined;
+      const capabilities = found.confidence === 'exact' ? found.metadata.capabilities : vendorCapabilities(found.metadata);
+      return {
+        contextWindow: found.metadata.contextLength,
+        maxOutputTokens: found.metadata.maxCompletionTokens,
+        reasoning: capabilities.reasoning === 'reported',
+        vision: capabilities.vision === 'reported'
+      };
+    };
+  }
+
+  private cachedMetadata(): (provider: ModelProviderKind, model: string) => CachedMetadata | undefined {
     const openRouter = this.openRouterCache.peek(this.openRouterRequest(false));
     const modelsDev = new Map<string, CatalogSnapshot<OpenRouterModel> | undefined>();
     return (provider, model) => {
@@ -378,7 +421,7 @@ export class ModelCatalogService {
         }
         const snapshot = modelsDev.get(modelsDevProvider);
         const metadata = snapshot ? this.vendorIndex(snapshot, modelsDevProvider).match(model) : undefined;
-        return snapshot && metadata ? price(metadata, provider, 'estimate', snapshot.fetchedAt, 'models_dev') : undefined;
+        return snapshot && metadata ? { metadata, confidence: 'estimate', fetchedAt: snapshot.fetchedAt, source: 'models_dev' } : undefined;
       }
       if (!openRouter) return undefined;
       if (definition.catalogStrategy === 'openrouter') {
@@ -388,10 +431,10 @@ export class ModelCatalogService {
           this.modelsById.set(openRouter, byId);
         }
         const metadata = byId.get(model);
-        return metadata ? price(metadata, provider, 'exact', openRouter.fetchedAt) : undefined;
+        return metadata ? { metadata, confidence: 'exact', fetchedAt: openRouter.fetchedAt, source: 'openrouter' } : undefined;
       }
       const metadata = this.vendorIndex(openRouter, definition.openRouterVendor ?? provider).match(model);
-      return metadata ? price(metadata, provider, 'estimate', openRouter.fetchedAt) : undefined;
+      return metadata ? { metadata, confidence: 'estimate', fetchedAt: openRouter.fetchedAt, source: 'openrouter' } : undefined;
     };
   }
 

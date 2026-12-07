@@ -13,6 +13,7 @@ import {
   type AgentRuntimeKind,
   type AgentStatus,
   type AgentUsage,
+  type ExecutorNetworkProfile,
   type RunnerAgentLimits
 } from '@cloud-harness/contracts';
 import { emitAgentTerminalEvent, withEventSavepoint } from './event-outbox.js';
@@ -31,7 +32,10 @@ const STATUS_TRANSITIONS: Record<AgentStatus, readonly AgentStatus[]> = {
   CANCELLED: [],
   TIMED_OUT: [],
   LIMIT_EXCEEDED: [],
-  INTERRUPTED: []
+  INTERRUPTED: [],
+  // Projected from an agent's park record for reads; never stored on the agent row.
+  WAITING_FOR_HUMAN: [],
+  CONTINUED: []
 };
 
 /** The on-disk sizes of the durable runtime's per-lineage session databases, as the runner last measured them. */
@@ -218,7 +222,18 @@ export type AgentSpawnReservation = {
    * concurrent spawns are serialised. Throwing refuses the spawn and rolls back
    * whatever it wrote.
    */
-  admit?: () => void;
+  /**
+   * Optional O(1) lookup of an ancestor agent's persisted spend lineage root by its gateway lease
+   * ID, used inside `reserveSpawn` so arbitrarily deep chains resolve in one primary-key lookup
+   * rather than walking historical rows.
+   */
+  lookupSpendLineageRoot?: (leaseId: string) => string | null;
+  admit?: (context: { lineageRootId: string }) => void;
+  /**
+   * Also admits a parent that has SUCCEEDED, for the runner's own remediation child of a verified
+   * mission root. Never set from caller input: a caller-supplied spawn still needs a RUNNING parent.
+   */
+  admitSucceededParent?: boolean;
 };
 export type AgentStatusTransition = {
   ownerId: string;
@@ -601,22 +616,35 @@ function nonnegativeInteger(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value < 0) throw new HarnessError('INVALID_INPUT', `${name} must be a nonnegative safe integer`);
 }
 
+const MAX_LOG_TIMESTAMP_MS = 8_640_000_000_000_000;
+
 function redactLogContent(content: string): string {
   return content
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gi, '$1[REDACTED]')
-    .replace(/\b((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;]{8,}/gi, '$1[REDACTED]');
+    .replace(/("(?:api[_-]?key|token|secret|password)"\s*:\s*")[^"\\]{8,}(")/gi, '$1[REDACTED]$2')
+    .replace(/\b((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;'"}\]]{8,}/gi, '$1[REDACTED]');
 }
 
 export class AgentStateRepository {
   /** Sizes of the runner-side durable session stores; without it they count toward no budget. */
   private durableStorage?: DurableStorageUsage | undefined;
 
+  /**
+   * Network profiles whose workspaces may host agents. Only `network-none` unless the runner wires the
+   * two-phase dependency bootstrap, which runs a dependency-access workspace's agent tools in a
+   * network-disabled sandbox (docs/adr/0012).
+   */
+  private readonly agentNetworkProfiles: ReadonlySet<string>;
+
   constructor(
     private readonly database: DatabaseSync,
     private readonly limits: RunnerAgentLimits,
-    private readonly instanceId?: string
-  ) {}
+    private readonly instanceId?: string,
+    options: { agentNetworkProfiles?: readonly ExecutorNetworkProfile[] } = {}
+  ) {
+    this.agentNetworkProfiles = new Set(options.agentNetworkProfiles ?? ['network-none']);
+  }
 
   /** Counts the durable runtime's lineage databases toward the aggregate session byte budgets. */
   countDurableStorage(usage: DurableStorageUsage): void {
@@ -645,6 +673,20 @@ export class AgentStateRepository {
     return row ? agentFromRow(row) : undefined;
   }
 
+  /** Principal-scoped lookup by agent ID when the caller (e.g. governance EventStore) has no workspace handle. */
+  findAgentForPrincipal(ownerId: string, agentId: string): AgentRecord | undefined {
+    const row = this.database.prepare('SELECT * FROM agents WHERE owner_id=? AND id=?')
+      .get(ownerId, agentId) as AgentRow | undefined;
+    return row ? agentFromRow(row) : undefined;
+  }
+
+  logWatermark(ownerId: string, workspaceId: string, agentId: string, generation: number): { retainedBaseCursor: number; nextCursor: number } | undefined {
+    const row = this.database.prepare(`SELECT retained_base_cursor, next_cursor FROM agent_log_watermarks
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=?`)
+      .get(ownerId, workspaceId, agentId, generation) as { retained_base_cursor: number; next_cursor: number } | undefined;
+    return row ? { retainedBaseCursor: row.retained_base_cursor, nextCursor: row.next_cursor } : undefined;
+  }
+
   findByIdempotency(ownerId: string, workspaceId: string, idempotencyKey: string): AgentRecord | undefined {
     const row = this.database.prepare('SELECT * FROM agents WHERE owner_id=? AND workspace_id=? AND idempotency_key=?')
       .get(ownerId, workspaceId, idempotencyKey) as AgentRow | undefined;
@@ -654,6 +696,12 @@ export class AgentStateRepository {
   findTombstone(ownerId: string, workspaceId: string, agentId: string, now = Date.now()): AgentTombstone | undefined {
     const row = this.database.prepare('SELECT * FROM agent_tombstones WHERE owner_id=? AND workspace_id=? AND agent_id=? AND expires_at>?')
       .get(ownerId, workspaceId, agentId, now) as TombstoneRow | undefined;
+    return row ? tombstoneFromRow(row) : undefined;
+  }
+  /** Principal-scoped tombstone lookup by agent ID, for a caller that has no workspace handle. */
+  findTombstoneForPrincipal(ownerId: string, agentId: string, now = Date.now()): AgentTombstone | undefined {
+    const row = this.database.prepare('SELECT * FROM agent_tombstones WHERE owner_id=? AND agent_id=? AND expires_at>?')
+      .get(ownerId, agentId, now) as TombstoneRow | undefined;
     return row ? tombstoneFromRow(row) : undefined;
   }
   findTombstoneByIdempotency(ownerId: string, workspaceId: string, idempotencyKey: string, now = Date.now()): AgentTombstone | undefined {
@@ -719,7 +767,7 @@ export class AgentStateRepository {
           id: string; generation: number; status: string; network_profile: string; expires_at: number;
         } | undefined;
       if (!workspace) throw new HarnessError('NOT_FOUND', 'workspace was not found', 404, false);
-      if (workspace.status !== 'ACTIVE' || workspace.network_profile !== 'network-none') {
+      if (workspace.status !== 'ACTIVE' || !this.agentNetworkProfiles.has(workspace.network_profile)) {
         throw notEligibleForAgents();
       }
 
@@ -773,9 +821,10 @@ export class AgentStateRepository {
       let parentGeneration: number | null = null;
       if (input.parentAgentId) {
         const parent = this.database.prepare(`SELECT generation FROM agents
-          WHERE owner_id=? AND workspace_id=? AND id=? AND status='RUNNING'
-            AND spawn_admission_open=1 AND workspace_generation=?`)
-          .get(input.ownerId, input.workspaceId, input.parentAgentId, input.workspaceGeneration) as { generation: number } | undefined;
+          WHERE owner_id=? AND workspace_id=? AND id=?
+            AND ((status='RUNNING' AND spawn_admission_open=1) OR (?=1 AND status='SUCCEEDED'))
+            AND workspace_generation=?`)
+          .get(input.ownerId, input.workspaceId, input.parentAgentId, input.admitSucceededParent === true ? 1 : 0, input.workspaceGeneration) as { generation: number } | undefined;
         if (!parent) throw notFound();
         parentGeneration = parent.generation;
       }
@@ -829,7 +878,17 @@ export class AgentStateRepository {
           );
         }
       }
-      input.admit?.();
+      const continuationRoot = predecessor
+        ? this.spendLineageRoot(input.ownerId, input.workspaceId, predecessor.predecessor.id, input.lookupSpendLineageRoot)
+        : undefined;
+      const parentRoot = input.parentAgentId !== undefined
+        ? this.spendLineageRoot(input.ownerId, input.workspaceId, input.parentAgentId, input.lookupSpendLineageRoot)
+        : undefined;
+      if (continuationRoot !== undefined && parentRoot !== undefined && continuationRoot !== parentRoot) {
+        throw new HarnessError('INVALID_INPUT', 'agent parent and continued session belong to different lineages');
+      }
+      const lineageRootId = continuationRoot ?? parentRoot ?? input.id;
+      input.admit?.({ lineageRootId });
 
       this.database.prepare(`INSERT INTO agents
         (id, owner_id, workspace_id, workspace_generation, parent_agent_id, parent_generation,
@@ -929,7 +988,7 @@ export class AgentStateRepository {
       if (!workspace) throw new HarnessError('NOT_FOUND', 'workspace was not found', 404, false);
       // A workspace that exists but cannot host agents is a precondition failure, not a missing
       // workspace; report it the same way reserveSpawn does.
-      if (workspace.status !== 'ACTIVE' || workspace.network_profile !== 'network-none') {
+      if (workspace.status !== 'ACTIVE' || !this.agentNetworkProfiles.has(workspace.network_profile)) {
         throw notEligibleForAgents();
       }
       const active = this.database.prepare(`SELECT COUNT(*) AS count FROM agents
@@ -967,14 +1026,14 @@ export class AgentStateRepository {
     now: number;
   }): { replayed: boolean; message: AgentMessageRecord } {
     return immediate(this.database, () => {
-      const agent = this.database.prepare(`SELECT agents.generation, agents.status, agents.message_admission_open FROM agents
+      const agent = this.database.prepare(`SELECT agents.generation, agents.status, agents.message_admission_open, workspaces.network_profile FROM agents
         JOIN workspaces ON workspaces.id=agents.workspace_id AND workspaces.owner_id=agents.owner_id
         WHERE agents.owner_id=? AND agents.workspace_id=? AND agents.id=? AND agents.generation=?
-          AND workspaces.status='ACTIVE' AND workspaces.generation=agents.workspace_generation AND workspaces.network_profile='network-none'`)
+          AND workspaces.status='ACTIVE' AND workspaces.generation=agents.workspace_generation`)
         .get(input.ownerId, input.workspaceId, input.agentId, input.generation) as {
-          generation: number; status: AgentStatus; message_admission_open: number;
+          generation: number; status: AgentStatus; message_admission_open: number; network_profile: string;
         } | undefined;
-      if (!agent) throw notFound();
+      if (!agent || !this.agentNetworkProfiles.has(agent.network_profile)) throw notFound();
       const replay = this.database.prepare(`SELECT * FROM agent_messages
         WHERE owner_id=? AND workspace_id=? AND agent_id=? AND idempotency_key=?`)
         .get(input.ownerId, input.workspaceId, input.agentId, input.idempotencyKey) as MessageRow | undefined;
@@ -1122,6 +1181,59 @@ export class AgentStateRepository {
   lineageRoot(agentId: string): string {
     const row = this.database.prepare('SELECT root_agent_id FROM agent_sessions WHERE agent_id=?').get(agentId) as { root_agent_id: string } | undefined;
     return row?.root_agent_id ?? agentId;
+  }
+
+  /**
+   * The cumulative spend lineage root of an agent, scoped to `(ownerId, workspaceId)`.
+   *
+   * When `lookupPersistedRoot` is supplied (backed by `model_spend_ledger`'s `lease_id` primary
+   * key), an ancestor with a persisted `lineage_root_id` resolves in O(1) regardless of chain
+   * depth. Otherwise it walks both continuation chains (`agent_sessions.root_agent_id`) and
+   * delegation trees (`agents.parent_agent_id`), failing closed if the walk cannot reach a root
+   * within the safety bound rather than silently returning an intermediate node that would reset
+   * cumulative spend. Kept separate from `lineageRoot` so durable session-store paths remain scoped
+   * strictly to session chains.
+   */
+  spendLineageRoot(
+    ownerId: string,
+    workspaceId: string,
+    agentId: string,
+    lookupPersistedRoot?: (leaseId: string) => string | null
+  ): string {
+    let current = agentId;
+    const visited = new Set<string>([current]);
+    for (let depth = 0; depth < 256; depth += 1) {
+      const agent = this.database.prepare(
+        'SELECT parent_agent_id, gateway_lease_id FROM agents WHERE owner_id=? AND workspace_id=? AND id=?'
+      ).get(ownerId, workspaceId, current) as { parent_agent_id: string | null; gateway_lease_id: string } | undefined;
+      if (agent && lookupPersistedRoot) {
+        const persisted = lookupPersistedRoot(agent.gateway_lease_id);
+        if (persisted) return persisted;
+      }
+      const session = this.database.prepare(
+        'SELECT root_agent_id FROM agent_sessions WHERE owner_id=? AND workspace_id=? AND agent_id=?'
+      ).get(ownerId, workspaceId, current) as { root_agent_id: string } | undefined;
+      const nextFromSession = session?.root_agent_id;
+      if (nextFromSession && nextFromSession !== current) {
+        if (visited.has(nextFromSession)) {
+          throw new HarnessError('CONFLICT', 'agent spend lineage contains a cycle', 409, false);
+        }
+        visited.add(nextFromSession);
+        current = nextFromSession;
+        continue;
+      }
+      const nextFromParent = agent?.parent_agent_id ?? undefined;
+      if (nextFromParent && nextFromParent !== current) {
+        if (visited.has(nextFromParent)) {
+          throw new HarnessError('CONFLICT', 'agent spend lineage contains a cycle', 409, false);
+        }
+        visited.add(nextFromParent);
+        current = nextFromParent;
+        continue;
+      }
+      return current;
+    }
+    throw new HarnessError('LIMIT_EXCEEDED', 'agent spend lineage depth limit exceeded', 429, false);
   }
 
   findEffect(key: AgentEffectKey): AgentEffectRecord | undefined {
@@ -1353,6 +1465,101 @@ export class AgentStateRepository {
       this.enforceLogCaps(ownerId, workspaceId, agentId, generation);
       return { cursor: String(watermark.next_cursor), nextCursor: String(cursorEnd), timestamp: now, type: eventType, content: redacted };
     });
+  }
+
+  /**
+   * Appends a runner- or governance-originated event into `agent_log_chunks` on the shared
+   * `agent_log_watermarks` cursor stream, applying redaction, per-event size bounds, and retention
+   * eviction without checking or charging `agent.max_output_bytes` (ADR 0007: observation events
+   * never terminate otherwise valid work).
+   */
+  appendSystemEvent(ownerId: string, workspaceId: string, agentId: string, generation: number, eventType: string, content: string, now: number): AgentLogEvent {
+    if (!/^[a-z][a-z0-9._-]{0,63}$/.test(eventType)) throw new HarnessError('INVALID_INPUT', 'invalid agent log event type');
+    if (!Number.isSafeInteger(now) || now < 0 || now > MAX_LOG_TIMESTAMP_MS) {
+      throw new HarnessError('INVALID_INPUT', 'agent log event timestamp is out of bounds');
+    }
+    const redacted = redactLogContent(content);
+    const byteLength = Buffer.byteLength(redacted, 'utf8');
+    if (byteLength === 0) throw new HarnessError('INVALID_INPUT', 'agent log event content cannot be empty');
+    if (byteLength > this.limits.maxLogEventBytes) throw new HarnessError('LIMIT_EXCEEDED', 'agent log event exceeds configured size', 413, false);
+    return immediate(this.database, () => {
+      const agent = this.database.prepare(`SELECT id FROM agents WHERE owner_id=? AND workspace_id=? AND id=? AND generation=?`)
+        .get(ownerId, workspaceId, agentId, generation);
+      if (!agent) throw notFound();
+      const watermark = this.database.prepare(`SELECT retained_base_cursor, next_cursor, retained_bytes, retained_events
+        FROM agent_log_watermarks WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=?`)
+        .get(ownerId, workspaceId, agentId, generation) as {
+          retained_base_cursor: number; next_cursor: number; retained_bytes: number; retained_events: number;
+        } | undefined;
+      if (!watermark) throw new HarnessError('NOT_FOUND', 'agent event stream is no longer retained', 404, false);
+      const cursorEnd = watermark.next_cursor + byteLength;
+      if (!Number.isSafeInteger(cursorEnd)) throw new HarnessError('LIMIT_EXCEEDED', 'agent log cursor capacity is exhausted', 429, false);
+      this.database.prepare(`INSERT INTO agent_log_chunks
+        (owner_id, workspace_id, agent_id, agent_generation, cursor_start, cursor_end, created_at, event_type, content, byte_length)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(ownerId, workspaceId, agentId, generation, watermark.next_cursor, cursorEnd, now, eventType, redacted, byteLength);
+      this.database.prepare(`UPDATE agent_log_watermarks SET next_cursor=?, retained_bytes=retained_bytes+?, retained_events=retained_events+1
+        WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=?`)
+        .run(cursorEnd, byteLength, ownerId, workspaceId, agentId, generation);
+      this.enforceLogCaps(ownerId, workspaceId, agentId, generation);
+      return { cursor: String(watermark.next_cursor), nextCursor: String(cursorEnd), timestamp: now, type: eventType, content: redacted };
+    });
+  }
+
+  /**
+   * Reads a bounded window of raw chunks from `agent_log_chunks` using the `agent_log_watermarks`
+   * cursor, scoped strictly to `(ownerId, workspaceId, agentId, generation)`. Used by `AgentEventStore`
+   * for typed event projection and filtered pagination without duplicating table ownership.
+   */
+  readLogChunkWindow(
+    ownerId: string,
+    workspaceId: string,
+    agentId: string,
+    generation: number,
+    cursor: string,
+    maxRows: number
+  ): {
+    requested: number;
+    start: number;
+    retainedBaseCursor: number;
+    watermarkNextCursor: number;
+    rows: Array<{ cursorStart: number; cursorEnd: number; createdAt: number; eventType: string; content: string; byteLength: number }>;
+  } {
+    if (!/^(?:0|[1-9]\d*)$/.test(cursor) || Number(cursor) > Number.MAX_SAFE_INTEGER) {
+      throw new HarnessError('INVALID_INPUT', 'agent event cursor is invalid');
+    }
+    if (!Number.isInteger(maxRows) || maxRows < 1 || maxRows > 1_000) {
+      throw new HarnessError('INVALID_INPUT', 'agent event scan bound is out of range');
+    }
+    const agent = this.database.prepare(`SELECT id FROM agents WHERE owner_id=? AND workspace_id=? AND id=? AND generation=?`)
+      .get(ownerId, workspaceId, agentId, generation);
+    if (!agent) throw notFound();
+    const watermark = this.database.prepare(`SELECT retained_base_cursor, next_cursor FROM agent_log_watermarks
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=?`)
+      .get(ownerId, workspaceId, agentId, generation) as { retained_base_cursor: number; next_cursor: number } | undefined;
+    if (!watermark) throw new HarnessError('NOT_FOUND', 'agent event stream is no longer retained', 404, false);
+    const requested = Number(cursor);
+    const start = Math.max(requested, watermark.retained_base_cursor);
+    const rows = this.database.prepare(`SELECT cursor_start, cursor_end, created_at, event_type, content, byte_length
+      FROM agent_log_chunks WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? AND cursor_end>?
+      ORDER BY cursor_start ASC LIMIT ?`)
+      .all(ownerId, workspaceId, agentId, generation, start, maxRows) as Array<{
+        cursor_start: number; cursor_end: number; created_at: number; event_type: string; content: string; byte_length: number;
+      }>;
+    return {
+      requested,
+      start,
+      retainedBaseCursor: watermark.retained_base_cursor,
+      watermarkNextCursor: watermark.next_cursor,
+      rows: rows.map((row) => ({
+        cursorStart: row.cursor_start,
+        cursorEnd: row.cursor_end,
+        createdAt: row.created_at,
+        eventType: row.event_type,
+        content: row.content,
+        byteLength: row.byte_length
+      }))
+    };
   }
 
   readLogs(ownerId: string, workspaceId: string, agentId: string, generation: number, cursor: string, limitBytes: number): AgentLogPage {

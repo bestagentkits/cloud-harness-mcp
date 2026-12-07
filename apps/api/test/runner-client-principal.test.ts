@@ -31,3 +31,17 @@ describe('RunnerClient principal forwarding', () => {
     expect(new Set(bodies.map((body) => body.version === 2 && body.principal.kind === 'external' ? body.principal.subject : 'legacy'))).toEqual(new Set(['first', 'second']));
   });
 });
+
+describe('RunnerClient request budget', () => {
+  it('tells the runner how long it waits, so partial results can come back inside that wait', async () => {
+    const budgets: Array<string | null> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: URL, init?: RequestInit) => {
+      budgets.push(new Headers(init?.headers).get('x-cloud-harness-request-budget-ms'));
+      return new Response(JSON.stringify({ ok: true, message: 'ok', truncated: false }), { status: 200 });
+    }));
+    const client = new RunnerClient(config);
+    await client.call('github_repositories_list', {}, { kind: 'owner', ownerId: 'owner' });
+    await client.callInternal('github_repository_list', {}, { kind: 'owner', ownerId: 'owner' });
+    expect(budgets).toEqual(['2000', '2000']);
+  });
+});

@@ -6,6 +6,7 @@
  * a selection carries the set's generation, and launch stays blocked while any preview
  * conflict has no override.
  */
+import { durationLabel, readLifecycleView } from '@/features/settings/lifecycle-model';
 import { arr, rec, text } from '@/lib/format';
 
 export const OPEN_WORKSPACE_STEPS = ['repository', 'automation', 'review'] as const;
@@ -19,6 +20,23 @@ export const NETWORK_PROFILES = [
   { value: 'network-none', label: 'No network (air-gapped isolation)' }
 ] as const;
 export type NetworkProfile = (typeof NETWORK_PROFILES)[number]['value'];
+
+/** Lifetimes are typed in whole minutes or hours and sent as `workspace_open` seconds. */
+export const LIFETIME_UNITS = [
+  { value: 'minutes', label: 'minutes', seconds: 60 },
+  { value: 'hours', label: 'hours', seconds: 3_600 }
+] as const;
+export type LifetimeUnit = (typeof LIFETIME_UNITS)[number]['value'];
+
+/**
+ * The `workspace_open` bounds for `ttlSeconds` and `idleTtlSeconds`
+ * (`WORKSPACE_LIFECYCLE_BOUNDS` in `packages/contracts/src/workspace-lifecycle.ts`). The
+ * runner rejects a value outside them and clamps one inside them to the instance ceiling.
+ */
+export const REQUESTED_LIFETIME_BOUNDS = {
+  ttlSeconds: { min: 60, max: 86_400 },
+  idleTtlSeconds: { min: 60, max: 43_200 }
+} as const;
 
 export const PRESET_TOOLKIT_IDS = ['mattpocock/skills', 'obra/superpowers'] as const;
 export type PresetToolkitId = (typeof PRESET_TOOLKIT_IDS)[number];
@@ -41,12 +59,18 @@ export type OpenWorkspaceDraft = {
   skillOverrides: Record<string, string>;
   presets: PresetToolkitId[];
   agentkits: AgentkitId[];
+  /** Requested hard lifetime as typed; empty keeps the instance default. */
+  ttl: string;
+  ttlUnit: LifetimeUnit;
+  /** Requested idle timeout as typed; empty keeps the instance default. */
+  idleTtl: string;
+  idleTtlUnit: LifetimeUnit;
   launch?: { key: string; intent: string } | undefined;
 };
 
 export const initialOpenWorkspaceDraft = (): OpenWorkspaceDraft => ({
   open: false, step: 'repository', repositoryUrl: '', ref: '', networkProfile: 'dependency-access',
-  skillSetIds: [], skillOverrides: {}, presets: [], agentkits: []
+  skillSetIds: [], skillOverrides: {}, presets: [], agentkits: [], ttl: '', ttlUnit: 'hours', idleTtl: '', idleTtlUnit: 'minutes'
 });
 
 const ID = /^[A-Za-z0-9._:-]{1,120}$/;
@@ -74,6 +98,10 @@ export function serializeOpenWorkspaceDraft(draft: OpenWorkspaceDraft): unknown 
   return { ...draft, repositoryUrl: restorableRepositoryUrl(draft.repositoryUrl) };
 }
 
+const lifetimeText = (value: unknown): string => text(value).slice(0, 12);
+const lifetimeUnit = (value: unknown, fallback: LifetimeUnit): LifetimeUnit =>
+  typeof value === 'string' && oneOf(LIFETIME_UNITS.map((unit) => unit.value))(value) ? value : fallback;
+
 /** The allowlist parser for a stored draft: unknown fields and malformed values are dropped. */
 export function parseOpenWorkspaceDraft(raw: unknown): OpenWorkspaceDraft | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -100,6 +128,10 @@ export function parseOpenWorkspaceDraft(raw: unknown): OpenWorkspaceDraft | unde
     skillOverrides: overrides,
     presets: strings(record.presets, oneOf(PRESET_TOOLKIT_IDS), PRESET_TOOLKIT_IDS.length),
     agentkits: strings(record.agentkits, oneOf(AGENTKIT_IDS), AGENTKIT_IDS.length),
+    ttl: lifetimeText(record.ttl),
+    ttlUnit: lifetimeUnit(record.ttlUnit, base.ttlUnit),
+    idleTtl: lifetimeText(record.idleTtl),
+    idleTtlUnit: lifetimeUnit(record.idleTtlUnit, base.idleTtlUnit),
     ...(launch ? { launch } : {})
   };
 }
@@ -212,17 +244,102 @@ export function toolkitSelections(draft: OpenWorkspaceDraft, licensed: LicensedK
   ];
 }
 
+/**
+ * The instance lifetimes the wizard hints with, from the lifecycle settings the Settings page
+ * reads (`/settings` → `workspaceLifecycle`). `undefined` when that read is missing or
+ * malformed: the wizard then checks only the contract bounds and the runner clamps the rest.
+ */
+export type InstanceLifetimes = { defaultSeconds: number; maxSeconds: number; defaultIdleSeconds: number };
+
+export function instanceLifetimesOf(data: unknown): InstanceLifetimes | undefined {
+  const view = readLifecycleView(rec(data).workspaceLifecycle);
+  if (!view) return undefined;
+  const { wallTtlSeconds, maxWallTtlSeconds, idleTtlSeconds } = view.settings;
+  // The runner never treats the ceiling as below the default lifetime.
+  return { defaultSeconds: wallTtlSeconds.value, maxSeconds: Math.max(maxWallTtlSeconds.value, wallTtlSeconds.value), defaultIdleSeconds: idleTtlSeconds.value };
+}
+
+const unitSeconds = (unit: LifetimeUnit): number => LIFETIME_UNITS.find((candidate) => candidate.value === unit)?.seconds ?? 60;
+
+/** A typed lifetime in seconds: `undefined` when empty, `NaN` when it is not a positive whole number. */
+export function lifetimeSeconds(raw: string, unit: LifetimeUnit): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return /^\d{1,6}$/.test(trimmed) && Number(trimmed) > 0 ? Number(trimmed) * unitSeconds(unit) : Number.NaN;
+}
+
+export type LifetimeErrors = { ttl?: string; idleTtl?: string };
+
+const outside = (seconds: number, bounds: { min: number; max: number }) => !Number.isInteger(seconds) || seconds < bounds.min || seconds > bounds.max;
+const range = (bounds: { min: number; max: number }) => `Enter whole minutes or hours from ${durationLabel(bounds.min)} to ${durationLabel(bounds.max)}.`;
+
+/**
+ * The client-side check of the requested lifetimes. The contract bounds are always checked;
+ * the instance ceiling and default lifetime only when the lifecycle settings were readable.
+ * The runner stays the authority: it re-validates and clamps, and its answer is final.
+ */
+export function lifetimeErrors(draft: OpenWorkspaceDraft, instance: InstanceLifetimes | undefined): LifetimeErrors {
+  const errors: LifetimeErrors = {};
+  const ttl = lifetimeSeconds(draft.ttl, draft.ttlUnit);
+  const idle = lifetimeSeconds(draft.idleTtl, draft.idleTtlUnit);
+  if (ttl !== undefined) {
+    if (outside(ttl, REQUESTED_LIFETIME_BOUNDS.ttlSeconds)) errors.ttl = range(REQUESTED_LIFETIME_BOUNDS.ttlSeconds);
+    else if (instance && ttl > instance.maxSeconds) errors.ttl = `This instance grants at most ${durationLabel(instance.maxSeconds)}. Enter a shorter lifetime or leave it empty for the default.`;
+  }
+  if (idle !== undefined) {
+    const lifetime = ttl ?? instance?.defaultSeconds;
+    if (outside(idle, REQUESTED_LIFETIME_BOUNDS.idleTtlSeconds)) errors.idleTtl = range(REQUESTED_LIFETIME_BOUNDS.idleTtlSeconds);
+    else if (!errors.ttl && lifetime !== undefined && Number.isFinite(lifetime) && idle > lifetime) {
+      errors.idleTtl = `The idle timeout cannot exceed the workspace lifetime (${durationLabel(lifetime)}).`;
+    }
+  }
+  return errors;
+}
+
+/**
+ * The idle timeout the runner grants when none is requested: the instance default, never longer
+ * than the requested lifetime or, without one, the instance default lifetime.
+ */
+export function defaultIdleSeconds(draft: OpenWorkspaceDraft, instance: InstanceLifetimes | undefined): number | undefined {
+  if (!instance) return undefined;
+  const ttl = lifetimeSeconds(draft.ttl, draft.ttlUnit);
+  const lifetime = ttl !== undefined && Number.isFinite(ttl) ? ttl : instance.defaultSeconds;
+  return Math.min(instance.defaultIdleSeconds, lifetime);
+}
+
+/** The lifetime as the review step reads it. */
+export function lifetimeLabel(raw: string, unit: LifetimeUnit, instanceDefault: number | undefined): string {
+  const seconds = lifetimeSeconds(raw, unit);
+  if (seconds !== undefined) return durationLabel(seconds);
+  return instanceDefault === undefined ? 'Instance default' : `Instance default (${durationLabel(instanceDefault)})`;
+}
+
 /** The `workspace_open` body without its idempotency key; its JSON is the launch intent. */
 export function openWorkspaceRequest(draft: OpenWorkspaceDraft, sets: SkillSet[], conflicts: SkillConflict[], licensed: LicensedKit[]) {
   const ref = draft.ref.trim();
+  const ttlSeconds = lifetimeSeconds(draft.ttl, draft.ttlUnit);
+  const idleTtlSeconds = lifetimeSeconds(draft.idleTtl, draft.idleTtlUnit);
   return {
     repositoryUrl: draft.repositoryUrl.trim(),
     ...(ref ? { ref } : {}),
     networkProfile: draft.networkProfile,
     skillSets: skillSetSelections(draft, sets),
     skillOverrides: activeOverrides(draft, conflicts),
-    toolkits: toolkitSelections(draft, licensed)
+    toolkits: toolkitSelections(draft, licensed),
+    ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+    ...(idleTtlSeconds !== undefined ? { idleTtlSeconds } : {})
   };
+}
+
+/**
+ * The runner's lifetime answer when it granted less than was requested, for the launch toast.
+ * The result `lifetime` block reports `requestedSeconds`, `grantedSeconds` and `capped`.
+ */
+export function cappedLifetimeNotice(data: unknown): string | undefined {
+  const lifetime = rec(rec(data).lifetime);
+  const granted = lifetime.grantedSeconds;
+  if (lifetime.capped !== true || typeof granted !== 'number') return undefined;
+  return `The runner capped the lifetime at ${durationLabel(granted)}, the instance ceiling.`;
 }
 
 export function openedWorkspaceId(data: unknown): string | undefined {

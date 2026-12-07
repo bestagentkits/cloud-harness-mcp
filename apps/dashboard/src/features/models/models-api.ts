@@ -1,6 +1,6 @@
 import { apiClient } from '@/lib/api-client';
 import type {
-  CatalogSearchResult, GatewayStatus, ModelProfile, ModelProvider, ProviderCredential, SpendPolicy, SpendSummary, VerifyResult
+  CatalogSearchResult, DefaultModelProfile, GatewayStatus, ModelProfile, ModelProvider, ProviderCredential, SpendPolicy, SpendSummary, VerifyResult
 } from './models-types';
 
 /**
@@ -13,15 +13,16 @@ const unwrap = <T>(body: unknown) => (body as { data: T }).data;
 const enc = encodeURIComponent;
 
 /**
- * The credential fence. The runner's list and rotate responses omit `generation` today, so
- * this falls back to 1 exactly as the classic Dashboard does; after a rotation the runner
- * refuses rotate and delete with 409 until the contract carries the field.
+ * The credential fence. The runner's list and rotate responses carry `generation` since #493; the
+ * fallback keeps a Dashboard pointed at an older runner working.
  */
 export const credentialGeneration = (credential: ProviderCredential) => credential.generation ?? 1;
 
 export type CredentialCreateInput = { label: string; provider: string; authMode: string; apiKey: string };
 
-export const MODELS_READS = ['/provider-credentials', '/agent-model-profiles', '/agent-model-config-status'] as const;
+export const DEFAULT_PROFILE_READ = '/agent-model-default-profile';
+// Every profile change can move the default (deleting a profile clears it), so it refreshes with them.
+export const MODELS_READS = ['/provider-credentials', '/agent-model-profiles', '/agent-model-config-status', DEFAULT_PROFILE_READ] as const;
 export const SPEND_READ = '/model-spend';
 
 export const modelsApi = {
@@ -48,6 +49,10 @@ export const modelsApi = {
     unwrap<ModelProfile>(await apiClient.request(`/agent-model-profiles/${enc(profile.id)}/${active ? 'activate' : 'disable'}`, {
       method: 'POST', body: { expectedGeneration: profile.generation }
     })),
+  defaultProfile: async () => unwrap<DefaultModelProfile>(await apiClient.request(DEFAULT_PROFILE_READ)),
+  /** Sets (or, with null, clears) the profile agent_spawn uses when it names none, fenced on its generation. */
+  setDefaultProfile: async (profileId: string | null, expectedGeneration: number) =>
+    unwrap<DefaultModelProfile>(await apiClient.request(DEFAULT_PROFILE_READ, { method: 'PUT', body: { profileId, expectedGeneration } })),
   deleteProfile: (profile: ModelProfile) =>
     apiClient.request(`/agent-model-profiles/${enc(profile.id)}`, { method: 'DELETE', body: { expectedGeneration: profile.generation } }),
 

@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  GatewayControlApplySnapshotSchema,
   HarnessError,
   ModelProfileIdSchema,
   ModelVerificationRefSchema,
@@ -62,10 +63,14 @@ describe('ModelProfileStateRepository', () => {
     expect(cred1.label).toBe('OpenAI Prod');
     expect(cred1.provider).toBe('openai');
     expect(cred1.activeVersion).toBe(1);
+    expect(cred1.generation).toBe(1);
 
     // List credentials for p1
     const list1 = repo.listCredentials(p1);
     expect('apiKey' in (list1[0] ?? {})).toBe(false);
+    // The fence rotate and delete check has to be readable from the projection, or a client that
+    // never reloads guesses 1 and is refused as a conflict after the first rotation.
+    expect(list1[0]?.generation).toBe(1);
 
     // Principal isolation: p2 sees zero credentials
     expect(repo.listCredentials(p2)).toHaveLength(0);
@@ -76,6 +81,8 @@ describe('ModelProfileStateRepository', () => {
       expectedGeneration: 1
     });
     expect(rotated.activeVersion).toBe(2);
+    expect(rotated.generation).toBe(2);
+    expect(repo.listCredentials(p1)[0]?.generation).toBe(2);
 
     // Generation conflict
     expect(() => repo.rotateCredential(p1, cred1.id, {
@@ -148,6 +155,40 @@ describe('ModelProfileStateRepository', () => {
     repo.deleteProfile(p1, profile.id, 4);
     expect(repo.listProfiles(p1)).toHaveLength(0);
   });
+  it('stores opt-in thinking and image input on a revision, keeps them across edits, and clears them on request', () => {
+    const { repo, p1 } = setup();
+    const cred = repo.createCredential(p1, { label: 'OpenAI', provider: 'openai', apiKey: 'sk-options' });
+    const base = {
+      credentialId: cred.id, model: 'gpt-5', apiMode: 'chat-completions' as const,
+      pricing: { inputMicrosPerMillionTokens: 1000, outputMicrosPerMillionTokens: 2000 },
+      limits: { maxInputTokens: 10000, maxOutputTokens: 2000, maxCostMicros: 50000 },
+      maxProxyOperations: ['files_read' as const]
+    };
+    const plain = repo.createProfile(p1, { ...base, profileId: ModelProfileIdSchema.parse('plain'), displayName: 'Plain' });
+    expect(plain.activeRevision).not.toHaveProperty('thinkingLevel');
+    expect(plain.activeRevision).not.toHaveProperty('imageInput');
+
+    const opted = repo.createProfile(p1, { ...base, profileId: ModelProfileIdSchema.parse('opted'), displayName: 'Opted', thinkingLevel: 'high', imageInput: true });
+    expect(opted.activeRevision).toMatchObject({ thinkingLevel: 'high', imageInput: true });
+
+    // Off and false are stored as absent, so they plan the same digest as a plain profile would.
+    const explicitOff = repo.planCreateRevision(p1, { ...base, profileId: ModelProfileIdSchema.parse('off'), displayName: 'Off', thinkingLevel: 'off', imageInput: false });
+    const implicitOff = repo.planCreateRevision(p1, { ...base, profileId: ModelProfileIdSchema.parse('off'), displayName: 'Off' });
+    expect(explicitOff.revision.digest).toBe(implicitOff.revision.digest);
+    const thinking = repo.planCreateRevision(p1, { ...base, profileId: ModelProfileIdSchema.parse('off'), displayName: 'Off', thinkingLevel: 'low' });
+    expect(thinking.revision.digest).not.toBe(implicitOff.revision.digest);
+
+    const kept = repo.updateProfile(p1, opted.id, { displayName: 'Opted v2', expectedGeneration: 1 });
+    expect(kept.activeRevision).toMatchObject({ thinkingLevel: 'high', imageInput: true });
+    // The gateway snapshot carries them and still parses under the shared contract.
+    const snapshot = repo.getExportSnapshot(p1);
+    expect(GatewayControlApplySnapshotSchema.parse({ type: 'apply_snapshot', sequence: 1, generation: 1, ...snapshot }).profiles[kept.activeRevisionId!])
+      .toMatchObject({ thinkingLevel: 'high', imageInput: true });
+    const cleared = repo.updateProfile(p1, opted.id, { thinkingLevel: 'off', imageInput: false, expectedGeneration: 2 });
+    expect(cleared.activeRevision).not.toHaveProperty('thinkingLevel');
+    expect(cleared.activeRevision).not.toHaveProperty('imageInput');
+  });
+
   it('exports the gateway snapshot in id order, so the same state always yields the same record', () => {
     const { repo, p1, p2 } = setup();
     const profiles: Array<{ id: string; activeRevisionId: string | null }> = [];

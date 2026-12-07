@@ -38,6 +38,10 @@ export class ArtifactStore {
     this.paths = new ArtifactStoragePaths(options.root, database);
   }
 
+  get maxRetentionMs(): number {
+    return this.options.maxRetentionMs;
+  }
+
   create(principalId: string, input: {
     logicalName: string;
     content: Uint8Array;
@@ -184,6 +188,21 @@ export class ArtifactStore {
       throw new ArtifactStoreError('NOT_FOUND', 'artifact payload verification failed');
     }
     return { metadata: artifactMetadata(row), content };
+  }
+
+  /**
+   * The principal's newest unexpired artifact for one workspace (and repository, or none) whose logical
+   * name starts with `logicalNamePrefix`, compared literally rather than as a LIKE pattern.
+   */
+  latestForWorkspace(principalId: string, input: { workspaceId: string; repositoryId?: string | undefined; logicalNamePrefix: string; now?: number }): ArtifactMetadata | undefined {
+    this.validatePrincipal(principalId);
+    const row = this.database.prepare(`SELECT * FROM artifacts
+      WHERE principal_id = ? AND workspace_id = ? AND repository_id IS ? AND expires_at > ?
+        AND substr(logical_name, 1, length(?)) = ?
+      ORDER BY created_at DESC, id DESC LIMIT 1`).get(
+      principalId, input.workspaceId, input.repositoryId ?? null, input.now ?? Date.now(), input.logicalNamePrefix, input.logicalNamePrefix
+    ) as ArtifactRow | undefined;
+    return row ? artifactMetadata(row) : undefined;
   }
 
   list(principalId: string, input: { limit: number; cursor?: string; now?: number }): { artifacts: ArtifactMetadata[]; cursor?: string } {

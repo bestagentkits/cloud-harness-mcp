@@ -82,7 +82,7 @@ after a failed default-profile open needs its own key.
 
 Clone an approved repository and start its bounded executor.
 
-- Required: `repositoryUrl` (credential-free HTTPS URL), `idempotencyKey`.
+- Required: `repositoryUrl` (credential-free HTTPS URL). Pass an `idempotencyKey` you can reuse on a retry; omitted, a retry opens a second workspace.
   To open several repositories in one workspace, pass `repositories` instead;
   see [multi-repository workspaces](multi-repository-workspaces.md).
 - Optional: `ref` (1–255 characters, cannot start with `-`), `fetchDepth`
@@ -179,6 +179,8 @@ Explicitly renew the active workspace idle lease or reactivate a recoverable exp
   `ok: true` but sets `leaseCapped: true`, `requestedExpiresAt`, and a
   `leaseWarnings` entry; check `leaseCapped` before a long step and plan to
   push, finalize, or open a fresh workspace before `hardExpiresAt`.
+- Live agents, tasks, terminals and recently used shells or sessions refresh
+  the idle lease up to `hardExpiresAt`; see [checkpoints](artifacts.md#emergency-checkpoints).
 
 <!-- cloudharness-example:workspace_lease_renew
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","extensionSeconds":3600}
@@ -262,10 +264,10 @@ List available global and environment secret names and descriptions without reve
 <!-- cloudharness-tool:agent_result -->
 ### `agent_result`
 
-Read the runner verdict on one coding agent (spawned from [execution and tasks](execution-and-tasks.md)).
+Read the runner verdict on one coding agent (spawned as in [subagents](subagents.md)).
 
 - Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`. `NOT_SUPPORTED` unless the owner enabled `AGENT_AUTONOMY_ENABLED`; then use `agent_status`.
-- `ready: false` while running (`nextAction: "WAIT"`). A success is `UNVERIFIED`, never `VERIFIED`: check the Definition of Done yourself. `UNKNOWN_EFFECTS` means a mutation's outcome is unknown: inspect the workspace before any retry. `PARTIAL` changed the workspace; `FAILED` did not (reads never count, see `evidence.reads`). A compacted agent has `outcome: null`: its evidence is gone. Follow `nextAction` (`RAISE_BUDGET`, `CONTINUE` with `continueFrom`, `INSPECT_LOGS`, `RECONCILE_EFFECTS`, `NONE`).
+- `ready: false` while running (`nextAction: "WAIT"`). A success is `UNVERIFIED`: check the Definition of Done yourself. `VERIFIED` comes only from a passing, current `agent_verify` on a mission root (see [subagents](subagents.md)). On a mission root, `mission` is the shared pool, `verification` holds the latest verification, and `nextAction` may be `VERIFY` or `REMEDIATE`. `UNKNOWN_EFFECTS` means a mutation's outcome is unknown: inspect the workspace before any retry. `PARTIAL` changed the workspace; `FAILED` did not (reads never count, see `evidence.reads`). A compacted agent has `outcome: null`, `lineageSpend: null`, and `terminalReasonCode: null`: its evidence is gone. When `AGENT_MISSIONS_ENABLED` is on, `latestCheckpoint` summarizes the latest verified dirty-work checkpoint. Branch on `terminalReasonCode` and `lineageSpend`, and follow `nextAction` (`RAISE_BUDGET`, `CONTINUE` with `continueFrom`, `INSPECT_LOGS`, `RECONCILE_EFFECTS`, `VERIFY`, `REMEDIATE`, `NONE`).
 
 <!-- cloudharness-example:agent_result
 {"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}

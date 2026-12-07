@@ -9,8 +9,10 @@ import { WORKSPACE_ID } from './fixtures/workspaces';
 
 const API = '/dashboard/api/v1';
 const ws = `/workspaces/${WORKSPACE_ID}`;
+// A well-formed id, so these writes pass the route's own validation and reach the runner.
+const ARTIFACT_ID = `art_${'a'.repeat(24)}`;
 
-const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body: unknown }> = [
+const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body: unknown; reachesRunner?: true }> = [
   { area: 'files', method: 'PUT', path: `${ws}/files/content`, body: { path: 'a.txt', content: 'x', expectedSha256: 'a'.repeat(64) } },
   { area: 'git', method: 'POST', path: `${ws}/git/fetch`, body: { remote: 'origin' } },
   { area: 'worktrees', method: 'POST', path: `${ws}/worktrees`, body: { name: 'wt', ref: 'main' } },
@@ -21,8 +23,14 @@ const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; 
   { area: 'close', method: 'POST', path: `${ws}/close`, body: { expectedGeneration: 1 } },
   { area: 'open workspace', method: 'POST', path: '/workspaces', body: { repositoryUrl: 'https://github.com/acme/rocket', idempotencyKey: 'k'.repeat(16) } },
   { area: 'artifacts create', method: 'POST', path: '/artifacts', body: { workspaceId: WORKSPACE_ID, path: 'a', logicalName: 'a', expectedGeneration: 0 } },
-  { area: 'artifacts delete', method: 'DELETE', path: '/artifacts/art_1', body: { expectedGeneration: 1 } },
-  { area: 'packages', method: 'POST', path: '/packages/rollback', body: { bindingId: 'pkb_1', releaseId: 'pkr_1', expectedGeneration: 1 } }
+  { area: 'artifacts restore', method: 'POST', path: `/artifacts/${ARTIFACT_ID}/restore`, body: { workspaceId: WORKSPACE_ID, path: 'a.txt', overwrite: false }, reachesRunner: true },
+  { area: 'artifacts delete', method: 'DELETE', path: `/artifacts/${ARTIFACT_ID}`, body: { expectedGeneration: 1 }, reachesRunner: true },
+  { area: 'packages', method: 'POST', path: '/packages/rollback', body: { bindingId: 'pkb_1', releaseId: 'pkr_1', expectedGeneration: 1 } },
+  { area: 'agent policy save', method: 'PUT', path: '/agent-policies/global', body: { document: { version: 1 }, expectedVersion: 0, confirmWeakening: false } },
+  { area: 'agent policy check', method: 'POST', path: '/agent-policies/global/validate', body: { document: { version: 1 }, intent: 'save' } },
+  { area: 'agent policy remove', method: 'DELETE', path: `/agent-policies/projects/prj_${'a'.repeat(24)}`, body: { expectedVersion: 1, confirmWeakening: false } },
+  { area: 'agent policy rollback', method: 'POST', path: '/agent-policies/revisions/apr_11111111111111111111111111111111/rollback', body: { expectedVersion: 1, confirmWeakening: false } },
+  { area: 'agent policy simulate', method: 'POST', path: '/agent-policies/simulate', body: { action: { version: 1, actionClass: 'read', repository: 'acme/rocket' } } }
 ];
 
 /** Reads answer empty so the page renders; writes and the session go to the real BFF. */
@@ -78,5 +86,7 @@ test('a write with the session token passes the checks and fails only at the run
   for (const area of AREAS) {
     const result = await pageWrite(page, area, { 'x-csrf-token': token });
     expect([401, 403], area.area).not.toContain(result.status);
+    // The e2e runner is unreachable, so a write that got past validation answers "unavailable".
+    if (area.reachesRunner) expect(result.json, area.area).toMatchObject({ error: 'unavailable' });
   }
 });

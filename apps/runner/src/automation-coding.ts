@@ -16,7 +16,7 @@ import {
   type BrokeredAdmission,
   type BrokeredStep,
   type CodingActionBroker,
-  type CodingBinding
+  type PublishableBinding
 } from './agent-governance/action-broker.js';
 import type { CodingActionRecord } from './agent-governance/action-store.js';
 import { resumeKey, type ApprovalRequest } from './agent-governance/approval-service.js';
@@ -74,6 +74,16 @@ export type CodingWorkflowRow = {
   push_unverified_attempts?: number | null;
   /** How many times the workflow paused for an owner decision. */
   approval_generation?: number | null;
+  /**
+   * `interactive`: a run an `agent_spawn` under a capability preset admitted, which resolves no issue,
+   * so its branch, commit message and pull request name the run instead of an issue number.
+   */
+  run_kind?: 'interactive' | undefined;
+  /**
+   * For an interactive remediation run: the ship run whose leased branch it updates. Its commit goes on
+   * top of the leased commit (its base) on the existing branch, and its push is an update push.
+   */
+  remediates_run_id?: string | null | undefined;
 };
 
 /** What the automation engine lends the coding engine: owner-scoped operations and guarded workflow updates. */
@@ -127,7 +137,8 @@ export type CodingInstallPort = {
   enabled(): boolean;
   /** The registry `npm ci` uses; every locked package must resolve below it. */
   registry: string;
-  run(ownerId: string, workspaceId: string, signal: AbortSignal): Promise<InstallResult>;
+  /** Installs the lockfile whose bytes hash to `lockfileSha256`, the ones admitted here, and no other. */
+  run(ownerId: string, workspaceId: string, lockfileSha256: string, signal: AbortSignal): Promise<InstallResult>;
 };
 
 /** How admission of a coding run ended. `waiting`: the concurrency limit holds it back for now. */
@@ -215,6 +226,33 @@ function instant(value: unknown): number | null {
  */
 export function codingBranch(resourceNumber: number, workflowId: string): string {
   return `${CODING_LIMITS.branchPrefix}${resourceNumber}-${workflowId.slice(4, 12)}`;
+}
+
+/** The branch an interactive run publishes, derived only from its run id. */
+export function interactiveBranch(workflowId: string): string {
+  return `${CODING_LIMITS.branchPrefix}preset-${workflowId.slice(4, 16)}`;
+}
+
+/** The message an interactive run commits with, in the form Git stores it (see `codingCommitMessage`). */
+export function interactiveCommitMessage(workflowId: string): string {
+  return [
+    'feat: apply an interactive agent change',
+    '',
+    'Automated change by a Cloud Harness agent under a capability preset, verified by the runner before it was committed.',
+    '',
+    workflowTrailer(workflowId)
+  ].join('\n');
+}
+
+/** The message a remediation run commits with: it updates the pull request of an earlier ship run. */
+export function remediationCommitMessage(workflowId: string): string {
+  return [
+    'fix: address pull request feedback',
+    '',
+    'Automated update by a Cloud Harness agent remediation run, verified by the runner before it was committed.',
+    '',
+    workflowTrailer(workflowId)
+  ].join('\n');
 }
 
 /** The trailer that marks a commit as this workflow's own. */
@@ -360,6 +398,8 @@ export class CodingWorkflowEngine {
     if (typeof content !== 'string' || typeof totalBytes !== 'number' || totalBytes > MAX_LOCKFILE_BYTES) return { ok: false, code: 'LOCKFILE_REJECTED', retry: false };
     const lockfile = admitNpmLockfile(content, [install.registry]);
     if (!lockfile.ok) return { ok: false, code: 'LOCKFILE_REJECTED', retry: false };
+    // The install reads the lockfile again; it must install these admitted bytes and refuses any others.
+    const lockfileSha256 = createHash('sha256').update(content, 'utf8').digest('hex');
     if (lockfile.packages.length === 0) return { ok: true };
     const digest = packagesDigest(lockfile.packages);
     const packageCount = lockfile.packages.length;
@@ -392,7 +432,7 @@ export class CodingWorkflowEngine {
     if (!this.broker.dispatched(record)) return { ok: false, code: 'CODING_INSTALL_FAILED', retry: true };
     let result: InstallResult;
     try {
-      result = await install.run(row.owner_id, workspaceId, AbortSignal.timeout(INSTALL_TIMEOUT_MS + 60_000));
+      result = await install.run(row.owner_id, workspaceId, lockfileSha256, AbortSignal.timeout(INSTALL_TIMEOUT_MS + 60_000));
     } catch (error) {
       const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : 'CODING_INSTALL_FAILED';
       this.broker.settle(binding, record, 'REJECTED', { errorCode: bounded(code), packageCount, packagesDigest: digest }, startedAt);
@@ -420,7 +460,8 @@ export class CodingWorkflowEngine {
 
   /** Runs the current runner-owned phase once. */
   async advance(row: CodingWorkflowRow): Promise<void> {
-    const binding = this.broker.binding(row.owner_id, row.id);
+    const found = this.broker.binding(row.owner_id, row.id);
+    const binding: PublishableBinding | undefined = found && found.coding ? { ...found, coding: found.coding } : undefined;
     if (!binding) {
       this.host.fail(row.id, 'CODING_RULE_INVALID');
       return;
@@ -429,7 +470,7 @@ export class CodingWorkflowEngine {
     switch (row.coding_phase) {
       case 'VERIFY': return await this.verify(row, binding);
       case 'COMMIT': return await this.commit(row, binding);
-      case 'PUSH': return await this.push(row, binding);
+      case 'PUSH': return row.remediates_run_id ? await this.updatePush(row, binding) : await this.push(row, binding);
       case 'PR': return await this.openPullRequest(row, binding);
       default: return;
     }
@@ -437,7 +478,7 @@ export class CodingWorkflowEngine {
 
   // ---------------------------------------------------------------- steps
 
-  private async verify(row: CodingWorkflowRow, binding: CodingBinding): Promise<void> {
+  private async verify(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
     const workspaceId = binding.workspaceId;
     const argv = plainArgv(binding.coding.verifyCommand);
     if (!workspaceId || !argv) {
@@ -475,7 +516,7 @@ export class CodingWorkflowEngine {
   }
 
   /** Nothing is committed when verification fails; the diff is kept as an artifact for the owner instead. */
-  private async verifyFailed(row: CodingWorkflowRow, binding: CodingBinding, workspaceId: string): Promise<void> {
+  private async verifyFailed(row: CodingWorkflowRow, binding: PublishableBinding, workspaceId: string): Promise<void> {
     const admission = await this.broker.begin({
       binding, origin: 'runner', step: 'diff_artifact', idempotencyKey: `automation:${row.id}:diff`,
       descriptor: { version: 1, actionClass: 'read', repository: binding.repository }, signal: gateSignal()
@@ -503,7 +544,7 @@ export class CodingWorkflowEngine {
     return snapshot.ok && typeof artifactId === 'string' ? { artifactId: artifactId.slice(0, 200) } : { errorCode: bounded(snapshot.error?.code ?? 'ARTIFACT_FAILED') };
   }
 
-  private async commit(row: CodingWorkflowRow, binding: CodingBinding): Promise<void> {
+  private async commit(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
     const workspaceId = binding.workspaceId;
     const base = row.base_oid;
     if (!workspaceId || !base) {
@@ -515,7 +556,7 @@ export class CodingWorkflowEngine {
       this.host.fail(row.id, 'COMMIT_UNVERIFIED');
       return;
     }
-    const branch = row.branch ?? codingBranch(row.resource_number, row.id);
+    const branch = row.branch ?? (row.run_kind === 'interactive' ? interactiveBranch(row.id) : codingBranch(row.resource_number, row.id));
     if (!row.branch && !this.host.update(row.id, { branch })) return;
     const stepKey = `automation:${row.id}:commit`;
     // A commit the owner approved runs under its resume key; its first receipt holds the refusal.
@@ -554,7 +595,10 @@ export class CodingWorkflowEngine {
     // attempt; on a first attempt either one was made by someone else and is never adopted.
     const replay = record.state !== 'INTENT';
     if (!this.broker.dispatched(record)) return;
-    const created = await this.host.call(row.owner_id, 'git_checkout', { workspaceId, ref: branch, create: true });
+    // A remediation run commits on the leased branch it is already on (HEAD is the leased commit, checked
+    // above); only a run that publishes a new branch creates it.
+    const created = row.remediates_run_id ? { ok: true } as AutomationOperationResult
+      : await this.host.call(row.owner_id, 'git_checkout', { workspaceId, ref: branch, create: true });
     if (!created.ok) {
       if (!replay) {
         if (retryable(created)) {
@@ -606,7 +650,7 @@ export class CodingWorkflowEngine {
     this.phase(row, 'PUSH', { commit_sha: own.sha });
   }
 
-  private async push(row: CodingWorkflowRow, binding: CodingBinding): Promise<void> {
+  private async push(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
     const workspaceId = binding.workspaceId;
     const branch = row.branch;
     const commitSha = row.commit_sha;
@@ -691,7 +735,118 @@ export class CodingWorkflowEngine {
     this.stepFailed(row, binding, record, pushed, startedAt);
   }
 
-  private async openPullRequest(row: CodingWorkflowRow, binding: CodingBinding): Promise<void> {
+  /**
+   * The update push of a remediation run: its own verified commit, whose only parent is the leased
+   * commit, moves the leased `agent/` branch from exactly that commit. It is decided by the gate as
+   * `update_branch` (which the run's preset and the owner's policy must admit, re-evaluated against the
+   * pinned revisions here, so a policy or preset narrowed mid-run refuses it), and it is a
+   * compare-and-swap (`expectedRemoteOid`), never a force push: whatever moved the branch since the
+   * runner last pushed it makes it fail as LEASE_STALE. The expected commit comes from the runner's lease,
+   * never from a fresh remote read, a caller or the agent. A replay after a lost answer is recognised by
+   * the push's idempotency key (or the branch already at this commit) and never pushes twice.
+   */
+  private async updatePush(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
+    const workspaceId = binding.workspaceId;
+    const branch = row.branch;
+    const commitSha = row.commit_sha;
+    const base = row.base_oid;
+    if (!workspaceId || !branch || !commitSha || !SHA.test(commitSha) || !base) {
+      this.host.fail(row.id, 'WORKSPACE_LOST');
+      return;
+    }
+    const publish = this.host.publish;
+    if (!publish) {
+      this.host.fail(row.id, 'COMMIT_UNVERIFIED');
+      return;
+    }
+    const key = `automation:${row.id}:update-push`;
+    const descriptor: AgentActionDescriptorInput = { version: 1, actionClass: 'update_branch', repository: binding.repository, branch };
+    const lease = this.broker.heldLease(row.owner_id, row.id);
+    const admission = await this.gate(row, binding, 'update_push', key, descriptor);
+    if (!admission) return;
+    const { record } = admission;
+    if (record.state === 'APPLIED') return this.updated(row, base, commitSha);
+    if (record.state !== 'INTENT' && record.state !== 'DISPATCHED' && record.state !== 'UNKNOWN') {
+      this.host.fail(row.id, 'CODING_PUBLISH_FAILED');
+      return;
+    }
+    // Checked before every attempt that may send: the kill switch, and the lease still held by this run
+    // on the branch and at the commit this run's commit was made on top of.
+    if (!this.broker.remediationEnabled) return this.refuseUpdate(row, binding, record, 'REMEDIATION_DISABLED');
+    if (!lease || lease.branch !== branch) return this.refuseUpdate(row, binding, record, 'LEASE_NOT_OWNED');
+    if (lease.headSha !== base && !(record.state !== 'INTENT' && lease.headSha === commitSha)) return this.refuseUpdate(row, binding, record, 'LEASE_STALE');
+    const startedAt = this.host.now();
+    if (!this.broker.dispatched(record)) return;
+    const decided: { inspected: boolean; stagingFailed: boolean; refusal: string | null } = { inspected: false, stagingFailed: false, refusal: null };
+    const pushed = await publish(row.owner_id, {
+      workspaceId, refspec: `${commitSha}:refs/heads/${branch}`, forceWithLease: true, expectedRemoteOid: base, idempotencyKey: record.idempotencyKey
+    }, {
+      sha: commitSha,
+      base,
+      // The commit must be this run's own with the leased commit as its only parent, so the update is a
+      // fast-forward of the branch; every path it changes is gated again.
+      verify: async (commit) => {
+        decided.inspected = true;
+        try {
+          decided.refusal = await this.verifyPublished(row, binding, key, branch, commitSha, commit);
+        } catch {
+          decided.refusal = 'COMMIT_UNVERIFIED';
+        }
+        return decided.refusal;
+      },
+      stagingFailed: () => { decided.stagingFailed = true; }
+    });
+    if (decided.inspected && (row.push_unverified_attempts ?? 0) > 0) this.host.update(row.id, { push_unverified_attempts: 0 });
+    if (decided.refusal !== null) return this.refused(row, binding, record, decided.refusal, startedAt);
+    if (pushed.ok) {
+      this.broker.settle(binding, record, 'APPLIED', { branch, commitSha }, startedAt);
+      return this.updated(row, base, commitSha);
+    }
+    // The remote is read only to reconcile this push's own outcome, never to choose what to move from.
+    const remote = await this.remoteBranch(row.owner_id, workspaceId, branch);
+    if (remote.readable && remote.oid === commitSha) {
+      this.broker.settle(binding, record, 'APPLIED', { branch, commitSha }, startedAt);
+      return this.updated(row, base, commitSha);
+    }
+    const ambiguous = retryable(pushed) || pushed.error?.code === 'CONFLICT';
+    if (!remote.readable) {
+      if (ambiguous) return this.blocked(row, binding, record, startedAt);
+      return this.stepFailed(row, binding, record, pushed, startedAt);
+    }
+    // Someone else moved or deleted the branch since the runner pushed it: never overwritten.
+    if (remote.oid !== base) return this.refused(row, binding, record, 'LEASE_STALE', startedAt);
+    if (ambiguous) {
+      if (decided.stagingFailed) {
+        const attempts = (row.push_unverified_attempts ?? 0) + 1;
+        if (attempts >= MAX_UNVERIFIED_PUSH_ATTEMPTS) return this.refused(row, binding, record, 'COMMIT_UNVERIFIED', startedAt);
+        this.host.update(row.id, { push_unverified_attempts: attempts });
+      }
+      // The branch provably still holds the leased commit: nothing was published, so try again.
+      this.broker.settle(binding, record, 'UNKNOWN', { errorCode: bounded(pushed.error?.code ?? 'UNKNOWN') }, startedAt);
+      this.retryLater(row);
+      return;
+    }
+    this.stepFailed(row, binding, record, pushed, startedAt);
+  }
+
+  /** The update push landed: the lease moves to the pushed commit and the run completes on its pull request. */
+  private updated(row: CodingWorkflowRow, base: string, commitSha: string): void {
+    const lease = this.broker.heldLease(row.owner_id, row.id);
+    if (!lease || !this.broker.advanceLease(row.owner_id, row.id, base, commitSha)) {
+      // The push is the run's own, but the lease no longer follows it; the next remediation must not trust it.
+      this.host.fail(row.id, 'LEASE_STALE');
+      return;
+    }
+    this.done(row, lease.prNumber, lease.prUrl);
+  }
+
+  /** An update push the runner refused before dispatch: recorded on its receipt, and the run fails with the code. */
+  private refuseUpdate(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, code: CodingErrorCode): void {
+    this.broker.settle(binding, record, 'REJECTED', { errorCode: code }, this.host.now());
+    this.host.fail(row.id, code);
+  }
+
+  private async openPullRequest(row: CodingWorkflowRow, binding: PublishableBinding): Promise<void> {
     const workspaceId = binding.workspaceId;
     const branch = row.branch;
     if (!workspaceId || !branch) {
@@ -717,12 +872,7 @@ export class CodingWorkflowEngine {
     const created = await this.host.call(row.owner_id, 'github_action', {
       workspaceId,
       action: 'pr_create',
-      title: bounded(`Resolve #${row.resource_number}: ${this.snapshotOf(row).name}`, 256),
-      body: [
-        `Closes #${row.resource_number}`,
-        '',
-        `Opened by the Cloud Harness coding automation for workflow \`${row.id}\`. The change was verified with \`${binding.coding.verifyCommand}\` before it was committed. Review it before merging; the automation never merges.`
-      ].join('\n'),
+      ...this.pullRequestText(row, binding),
       head: branch,
       // Always explicit: the provider's default base is never relied on.
       base: baseBranch
@@ -750,7 +900,7 @@ export class CodingWorkflowEngine {
    * right before it commits and on the commit it made (see `commitChangeApproved`). False when the step
    * must not run on this pass.
    */
-  private async approvedChangeHolds(row: CodingWorkflowRow, binding: CodingBinding): Promise<boolean> {
+  private async approvedChangeHolds(row: CodingWorkflowRow, binding: PublishableBinding): Promise<boolean> {
     const approvals = this.host.approvals;
     if (!approvals?.enabled()) return true;
     const approval = approvals.latestApproved(binding.principalId, binding.workflowId);
@@ -787,7 +937,7 @@ export class CodingWorkflowEngine {
    * approved refuses the step as APPROVAL_STALE. False when the step must not go on.
    */
   private async commitChangeApproved(
-    row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, workspaceId: string, base: string, commit: string | null, startedAt: number
+    row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, workspaceId: string, base: string, commit: string | null, startedAt: number
   ): Promise<boolean> {
     const approvals = this.host.approvals;
     if (!approvals?.enabled()) return true;
@@ -812,12 +962,12 @@ export class CodingWorkflowEngine {
   }
 
   /** The key a runner step runs under: its own, or the resume key of an owner approval of it. */
-  private runKey(binding: CodingBinding, key: string): string {
+  private runKey(binding: PublishableBinding, key: string): string {
     return this.host.approvals?.stepKey(binding.principalId, binding.workflowId, key) ?? key;
   }
 
   /** A runner step for the broker, under its run key and with the owner approvals that can lift a REQUIRE_APPROVAL. */
-  private runnerStep(binding: CodingBinding, step: CodingActionStep, key: string, descriptor: AgentActionDescriptorInput): BrokeredStep {
+  private runnerStep(binding: PublishableBinding, step: CodingActionStep, key: string, descriptor: AgentActionDescriptorInput): BrokeredStep {
     const approvals = this.host.approvals;
     return {
       binding, origin: 'runner', step, idempotencyKey: this.runKey(binding, key), descriptor, signal: gateSignal(),
@@ -829,7 +979,7 @@ export class CodingWorkflowEngine {
    * Records and decides a step; nothing is dispatched unless it is allowed. A step the gate holds for
    * approval pauses the workflow for the owner; any other refusal fails it.
    */
-  private async gate(row: CodingWorkflowRow, binding: CodingBinding, step: CodingActionStep, idempotencyKey: string, descriptor: AgentActionDescriptorInput): Promise<BrokeredAdmission | null> {
+  private async gate(row: CodingWorkflowRow, binding: PublishableBinding, step: CodingActionStep, idempotencyKey: string, descriptor: AgentActionDescriptorInput): Promise<BrokeredAdmission | null> {
     const admission = await this.broker.begin(this.runnerStep(binding, step, idempotencyKey, descriptor));
     if (admission.allowed) {
       this.host.approvals?.consume(binding.principalId, binding.workflowId, idempotencyKey);
@@ -845,7 +995,7 @@ export class CodingWorkflowEngine {
   }
 
   /** Gates changed paths as edits, in chunks of the gate's per-action limit; false when one is refused or held for approval. */
-  private async checkPaths(row: CodingWorkflowRow, binding: CodingBinding, keyPrefix: string, branch: string, paths: readonly string[]): Promise<boolean> {
+  private async checkPaths(row: CodingWorkflowRow, binding: PublishableBinding, keyPrefix: string, branch: string, paths: readonly string[]): Promise<boolean> {
     const checked = await this.gatePaths(binding, keyPrefix, branch, paths);
     if (checked === null) return true;
     if (typeof checked === 'string') this.host.fail(row.id, checked);
@@ -857,7 +1007,7 @@ export class CodingWorkflowEngine {
    * Gates changed paths as edits, in chunks of the gate's per-action limit: null when every chunk is
    * allowed, the refusal code of the first refused chunk, or the admission of a chunk held for approval.
    */
-  private async gatePaths(binding: CodingBinding, keyPrefix: string, branch: string, paths: readonly string[]): Promise<string | BrokeredAdmission | null> {
+  private async gatePaths(binding: PublishableBinding, keyPrefix: string, branch: string, paths: readonly string[]): Promise<string | BrokeredAdmission | null> {
     const size = AGENT_POLICY_LIMITS.maxPathsPerAction;
     for (let index = 0; index * size < paths.length; index += 1) {
       const chunk = paths.slice(index * size, (index + 1) * size);
@@ -881,7 +1031,7 @@ export class CodingWorkflowEngine {
    * workspace lease is renewed for the wait, and the workflow waits as WAITING_FOR_HUMAN with one pending
    * approval for exactly this step's input. Nothing of the step runs until the owner approves it.
    */
-  private async hold(row: CodingWorkflowRow, binding: CodingBinding, admission: BrokeredAdmission): Promise<void> {
+  private async hold(row: CodingWorkflowRow, binding: PublishableBinding, admission: BrokeredAdmission): Promise<void> {
     this.broker.traceRefusal(binding, admission.record);
     const approvals = this.host.approvals;
     const decision = admission.decision;
@@ -919,7 +1069,7 @@ export class CodingWorkflowEngine {
    * snapshotted from is removed again before the workflow waits, so it can never be committed; when that
    * fails the workflow does not wait (null): it retries a transient failure and fails otherwise.
    */
-  private async approvalDiff(row: CodingWorkflowRow, binding: CodingBinding, workspaceId: string, generation: number, text: string, counts: ChangeStats): Promise<AgentApprovalDiff | null> {
+  private async approvalDiff(row: CodingWorkflowRow, binding: PublishableBinding, workspaceId: string, generation: number, text: string, counts: ChangeStats): Promise<AgentApprovalDiff | null> {
     const none: AgentApprovalDiff = { artifactId: null, files: null, additions: null, deletions: null };
     const stats = text.length > 0 ? counts : {};
     const admission = await this.broker.begin({
@@ -1038,7 +1188,35 @@ export class CodingWorkflowEngine {
   }
 
   private commitMessage(row: CodingWorkflowRow): string {
+    if (row.remediates_run_id) return remediationCommitMessage(row.id);
+    if (row.run_kind === 'interactive') return interactiveCommitMessage(row.id);
     return codingCommitMessage(row.resource_number, this.snapshotOf(row).name, row.id);
+  }
+
+  /**
+   * The pull request's title and body; an interactive run resolves no issue, so it closes none. A
+   * full-autonomy run says it may merge itself, so a reviewer knows the pull request will not wait for them.
+   */
+  private pullRequestText(row: CodingWorkflowRow, binding: PublishableBinding): { title: string; body: string } {
+    const verified = `The change was verified with \`${binding.coding.verifyCommand}\` before it was committed.`;
+    if (row.run_kind === 'interactive') {
+      return {
+        title: `Agent change from preset run ${row.id.slice(4, 16)}`,
+        body: `Opened by a Cloud Harness agent run under the \`${binding.preset ?? 'unknown'}\` capability preset (\`${row.id}\`). ${verified} ${
+          binding.preset === 'full-autonomy'
+            ? 'This run may merge it itself once the merge gate passes: the project\'s auto-merge opt-in, base-branch protection, its required checks and reviews. Request changes or close it to stop that.'
+            : 'Review it before merging; this run never merges.'
+        }`
+      };
+    }
+    return {
+      title: bounded(`Resolve #${row.resource_number}: ${this.snapshotOf(row).name}`, 256),
+      body: [
+        `Closes #${row.resource_number}`,
+        '',
+        `Opened by the Cloud Harness coding automation for workflow \`${row.id}\`. ${verified} Review it before merging; the automation never merges.`
+      ].join('\n')
+    };
   }
 
   /**
@@ -1071,7 +1249,7 @@ export class CodingWorkflowEngine {
    * The push verifier: the commit read from the staged transfer clone must be the recorded commit and
    * this workflow's own, and every path it changes against the base is gated again. Null allows the push.
    */
-  private async verifyPublished(row: CodingWorkflowRow, binding: CodingBinding, keyPrefix: string, branch: string, commitSha: string, commit: CodingGitCommit | null): Promise<string | null> {
+  private async verifyPublished(row: CodingWorkflowRow, binding: PublishableBinding, keyPrefix: string, branch: string, commitSha: string, commit: CodingGitCommit | null): Promise<string | null> {
     const base = row.base_oid;
     if (!commit || !base || commit.sha !== commitSha) return 'COMMIT_UNVERIFIED';
     const refusal = this.ownCommitRefusal(row, base, commit);
@@ -1084,13 +1262,13 @@ export class CodingWorkflowEngine {
   }
 
   /** A dispatched step the runner refused itself: recorded with the code, and the workflow fails with it. */
-  private refused(row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, code: string, startedAt: number): void {
+  private refused(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, code: string, startedAt: number): void {
     this.broker.settle(binding, record, 'REJECTED', { errorCode: bounded(code) }, startedAt);
     this.host.fail(row.id, bounded(code));
   }
 
   /** Records a refusal decided by the runner itself (not the gate) on the step's receipt and fails the workflow. */
-  private refuseStep(row: CodingWorkflowRow, binding: CodingBinding, step: CodingActionStep, idempotencyKey: string, descriptor: AgentActionDescriptorInput, code: string): void {
+  private refuseStep(row: CodingWorkflowRow, binding: PublishableBinding, step: CodingActionStep, idempotencyKey: string, descriptor: AgentActionDescriptorInput, code: string): void {
     const reason = (['HEAD_MOVED', 'PATHS_UNVERIFIABLE', 'COMMIT_UNVERIFIED'] as const).find((known) => known === code);
     if (reason) this.broker.refuse({ binding, origin: 'runner', step, idempotencyKey, descriptor }, reason satisfies CodingErrorCode);
     this.host.fail(row.id, bounded(code));
@@ -1104,18 +1282,18 @@ export class CodingWorkflowEngine {
     this.host.update(row.id, { next_attempt_at: this.host.now() + STEP_RETRY_MS });
   }
 
-  private stepFailed(row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, result: AutomationOperationResult, startedAt: number): void {
+  private stepFailed(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, result: AutomationOperationResult, startedAt: number): void {
     this.broker.settle(binding, record, 'REJECTED', { errorCode: bounded(result.error?.code ?? 'UNKNOWN') }, startedAt);
     this.host.fail(row.id, 'CODING_PUBLISH_FAILED');
   }
 
   /** The effect may or may not have happened and nothing can tell: stop and say so. */
-  private blocked(row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, startedAt: number): void {
+  private blocked(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, startedAt: number): void {
     this.broker.settle(binding, record, 'BLOCKED', { errorCode: 'EFFECT_UNKNOWN' }, startedAt);
     this.host.fail(row.id, 'EFFECT_UNKNOWN', { coding_phase: 'BLOCKED' });
   }
 
-  private prApplied(row: CodingWorkflowRow, binding: CodingBinding, record: CodingActionRecord, pr: { number: number; url: string }, branch: string, startedAt: number): void {
+  private prApplied(row: CodingWorkflowRow, binding: PublishableBinding, record: CodingActionRecord, pr: { number: number; url: string }, branch: string, startedAt: number): void {
     this.broker.settle(binding, record, 'APPLIED', { prNumber: pr.number, prUrl: pr.url.slice(0, 2_048), branch }, startedAt);
     this.done(row, pr.number, pr.url);
   }

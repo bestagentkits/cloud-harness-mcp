@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import getLastRelease from 'semantic-release/lib/get-last-release.js';
 import { template } from 'lodash-es';
 import { afterEach, describe, expect, it } from 'vitest';
 import { findTagsMissingChannelNotes, prereleaseLane, repairReleaseChannelNotes } from '../scripts/repair-release-channel-notes.mjs';
+import { runFixture } from './fixture-process.js';
 
 const releaseConfig = {
   branches: ['main', { name: 'dev', prerelease: 'beta', channel: 'beta' }],
@@ -110,7 +111,7 @@ describe('release channel note repair', () => {
   it('stops the release run that restored a note and lets the next one through', () => {
     const { clone } = createLane();
     const script = join(process.cwd(), 'scripts/repair-release-channel-notes.mjs');
-    const verify = (...args: string[]) => spawnSync(process.execPath, [script, ...args], { cwd: clone, encoding: 'utf8' });
+    const verify = (...args: string[]) => runFixture(process.execPath, [script, ...args], { cwd: clone, encoding: 'utf8' });
 
     expect(verify('dev', 'true').status).toBe(0);
     // lodash renders an unset dryRun as an empty string, so a real run passes no flag.

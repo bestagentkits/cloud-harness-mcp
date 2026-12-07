@@ -27,19 +27,45 @@ export const CODING_LIMITS = {
 
 /**
  * Tools a coding agent is granted. Deleting files stays off, as in the dashboard code-editing preset;
- * `exec_run`, `git_status` and `git_diff` exist only behind the coding broker.
+ * the brokered-only operations exist only behind the coding broker.
  */
 export const CODING_PROXY_OPERATIONS = [
   'files_list', 'files_read', 'files_write', 'files_apply_patch', 'files_move', 'files_mkdir',
-  'grep_search', 'symbols_search', 'symbols_references', 'exec_run', 'git_status', 'git_diff'
+  'grep_search', 'symbols_search', 'symbols_references', 'exec_run', 'git_status', 'git_diff',
+  'files_write_batch', 'git_log', 'github_read'
 ] as const satisfies readonly AgentProxyOperation[];
 
-/** Proxy operations only a coding broker may execute. Without a coding binding the runner refuses them. */
-export const BROKERED_ONLY_PROXY_OPERATIONS = ['exec_run', 'git_status', 'git_diff'] as const satisfies readonly AgentProxyOperation[];
+/**
+ * Proxy operations only a coding broker may execute: each one is decided by the policy gate and leaves a
+ * receipt. Without a coding binding the runner refuses them. The mission operations are not part of the
+ * coding tool set: only an agent admitted under a capability preset may be granted them.
+ */
+export const BROKERED_ONLY_PROXY_OPERATIONS = [
+  'exec_run', 'git_status', 'git_diff', 'files_write_batch', 'git_log', 'github_read', 'mission_spawn', 'mission_status'
+] as const satisfies readonly AgentProxyOperation[];
 
 export const CodingActionIdSchema = z.string().regex(/^act_[a-f0-9]{32}$/u);
 /** An owner approval of one runner step of a coding workflow. */
 export const AgentApprovalIdSchema = z.string().regex(/^apv_[a-f0-9]{32}$/u);
+
+/**
+ * What an agent can do instead after the broker refuses a tool call. The code is chosen by the server from
+ * the refusal's reason code and the operation; the summary is fixed server text, never caller input.
+ * `wait_for_approval` names the approval the owner decides on the Dashboard; the agent stops and is continued
+ * after an approve, or is told to retry once the owner decided.
+ */
+export const ALTERNATIVE_HINT_CODES = [
+  'use_argv', 'use_recipe', 'use_package_plan', 'request_privilege', 'wait_for_approval', 'not_available'
+] as const;
+export const AlternativeHintCodeSchema = z.enum(ALTERNATIVE_HINT_CODES);
+export const AlternativeHintSchema = z.object({
+  code: AlternativeHintCodeSchema,
+  summary: z.string().min(1).max(300),
+  approvalId: z.string().regex(/^(apv|pvg)_[a-f0-9]{32}$|^pkp_[A-Za-z0-9_-]{20,80}$/u).optional(),
+  dashboardUrl: z.enum(['/dashboard/approvals']).optional(),
+  suggestedTool: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u).optional()
+}).strict();
+export type AlternativeHint = z.infer<typeof AlternativeHintSchema>;
 
 /**
  * INTENT: recorded, not yet attempted. DISPATCHED: handed to the executor. APPLIED / REJECTED: the
@@ -53,17 +79,19 @@ export const CodingActionOriginSchema = z.enum(['agent', 'runner']);
 
 export const CodingActionStepSchema = z.enum([
   'files_write', 'files_apply_patch', 'files_move', 'files_mkdir', 'exec_run', 'git_status', 'git_diff',
-  'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr'
+  'install', 'verify', 'diff_artifact', 'path_check', 'commit', 'push', 'open_pr',
+  'files_write_batch', 'git_log', 'github_read', 'merge', 'update_push', 'mission_spawn', 'mission_status'
 ]);
 
 /** Phases of the runner-owned part of a coding workflow, after the agent has finished editing. */
-export const CodingPhaseSchema = z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'DONE', 'BLOCKED']);
+export const CodingPhaseSchema = z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'MERGE', 'DONE', 'BLOCKED']);
 
 export const CODING_ERROR_CODES = [
   'CODING_DISABLED', 'ACTION_DENIED', 'ACTION_REQUIRES_APPROVAL', 'EFFECT_UNKNOWN', 'COMMAND_UNSUPPORTED',
   'REPOSITORY_AMBIGUOUS', 'CODING_RULE_INVALID', 'CODING_VERIFY_FAILED', 'CODING_NO_CHANGES', 'CODING_AGENT_FAILED',
   'CODING_PUBLISH_FAILED', 'CODING_INSTALL_FAILED', 'LOCKFILE_REJECTED', 'HEAD_MOVED', 'PATHS_UNVERIFIABLE', 'COMMIT_UNVERIFIED',
-  'APPROVALS_DISABLED', 'APPROVAL_DENIED', 'APPROVAL_EXPIRED'
+  'APPROVALS_DISABLED', 'APPROVAL_DENIED', 'APPROVAL_EXPIRED',
+  'REMEDIATION_DISABLED', 'REMEDIATION_LIMIT', 'REMEDIATION_BUSY', 'LEASE_NOT_OWNED', 'LEASE_STALE'
 ] as const;
 export const CodingErrorCodeSchema = z.enum(CODING_ERROR_CODES);
 
@@ -143,6 +171,21 @@ export const CodingRuleActionSchema = z.object({
     .refine((value) => value.split('/').every((part) => part.length > 0 && !part.startsWith('.') && !part.endsWith('.lock')) && !value.endsWith('.'), 'invalid base branch')
 }).strict();
 
+/**
+ * What an interactive `ship-pr` run publishes: the rule fields without a project, which an interactive run
+ * takes from its workspace environment, never from the caller.
+ */
+export const CodingShipActionSchema = CodingRuleActionSchema.omit({ projectId: true });
+
+/**
+ * What an interactive remediation run names: only the `ship-pr` or `full-autonomy` run whose pull request
+ * it updates. The branch, the commit it must move from, the verify command, the base branch and the pull
+ * request all come from the runner's branch lease for that run, never from the caller.
+ */
+export const CodingRemediateActionSchema = z.object({
+  runId: z.string().regex(/^wfl_[a-f0-9]{32}$/u)
+}).strict();
+
 export const CodingWorkflowSummarySchema = z.object({
   projectId: AgentPolicyProjectIdSchema,
   phase: CodingPhaseSchema,
@@ -159,6 +202,8 @@ export type CodingActionStep = z.infer<typeof CodingActionStepSchema>;
 export type CodingPhase = z.infer<typeof CodingPhaseSchema>;
 export type CodingErrorCode = z.infer<typeof CodingErrorCodeSchema>;
 export type CodingActionOutcome = z.infer<typeof CodingActionOutcomeSchema>;
+export type CodingShipAction = z.infer<typeof CodingShipActionSchema>;
+export type CodingRemediateAction = z.infer<typeof CodingRemediateActionSchema>;
 export type CodingActionRequest = z.infer<typeof CodingActionRequestSchema>;
 export type CodingActionReceipt = z.infer<typeof CodingActionReceiptSchema>;
 export type CodingRuleAction = z.infer<typeof CodingRuleActionSchema>;

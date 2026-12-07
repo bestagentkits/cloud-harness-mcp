@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { generateIdempotencyKey, withGeneratedIdempotencyKey } from './generated-idempotency-key.js';
 import {
   assertRepositoryWritable,
   checkoutContainerPath,
@@ -22,6 +23,8 @@ import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import {
   AgentProxyOperationSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
+  isMissionProxyOperation,
+  type MissionProxyOperation,
   COMMAND_MAX_TIMEOUT_MS,
   DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER,
   DEFAULT_MAX_WORKSPACE_REPOSITORIES,
@@ -34,6 +37,9 @@ import {
   InternalRunnerRequestSchema,
   RunnerOperationSchema,
   RunnerResponseSchema,
+  TASK_RECIPE_LIMITS,
+  TaskRecipeNameSchema,
+  type TaskRecipeName,
   TOOL_SCHEMA_BY_NAME,
   applyGuidanceActivity,
   normalizedRepositoryUrlKey,
@@ -47,28 +53,42 @@ import {
   type GitHubUserAuthorizationStatus,
   type GuidanceProfile,
   type RepositoryGuidanceSnapshot,
+  type AgentDependencyBootstrap,
   type AgentProxyOperation,
+  type ApprovalItem,
   type RunnerConfig,
   type InternalRunnerOperation,
   type RunnerOperation,
   type RunnerResponse,
   type WorkspaceCapabilityResult,
   type GitHubRepositoryCreateInput,
+  type GitHubRepositoriesListInput,
   type PrincipalCapabilityResult,
   type WorkspaceLifetimeCapability,
   type ToolkitSelection,
   type WorkspaceLifecycleSettingName,
   type WorkspaceLifecycleSettingsUpdate,
   type WorkspaceLifecycleSettingsView,
+  type ProjectLaunchSummary,
+  type ProjectKnowledgeSuggestionCard,
+  type ProjectCapabilitySummary,
+  type ProjectDefaults,
+  PROJECT_DEFAULTS_LIMITS,
+  type KnowledgeKind,
+  type KnowledgeMemoryMigrationInput,
+  KNOWLEDGE_MEMORY_MIGRATION_LIMITS,
+  type KnowledgeMemoryMigrationResult,
+  type KnowledgeScope,
   TERMINAL_MAX_INPUT_BYTES,
   isAgentTraceOperation
 } from '@cloud-harness/contracts';
-import { inspectContainer, removeContainer, runDocker, terminateContainerProcessGroup } from './docker-engine.js';
+import { inspectContainer, removeContainer, runDocker, terminateContainerProcessGroup, type CommandResult } from './docker-engine.js';
 import { EXECUTOR_HARDENING_ARGS, EXECUTOR_RESOURCE_CEILINGS, TOOLBOX_STALE_AFTER_MS, managedPathEnvArgs, reapStaleToolboxContainers, runToolboxCommand, toolboxContainerName, withManagedBins, type ToolboxRunResult } from './toolbox-runner.js';
 import { DEFAULT_NPM_REGISTRY, PackageBuilder } from './package-builder.js';
 import { PACKAGE_OPERATIONS, PackageService, databaseWorkspaceDirectory, type PackageOperation } from './package-service.js';
 import { PackageStore } from './package-store.js';
-import { readVerifiedWorkspaceFile } from './bounded-workspace-file-reader.js';
+import { isRunnerPermissionDenied, readVerifiedWorkspaceFile } from './bounded-workspace-file-reader.js';
+import { ExecutorFileReader, executorFileReadError } from './executor-file-reader.js';
 import { mintPrincipalRepositoryScopedToken, mintPrincipalRepositoryToken, mintRepositoryToken, requiredGitHubPermissions, type GitHubPermissionScope } from './github-app-broker.js';
 import {
   FILE_READ_MAX_BYTES,
@@ -86,6 +106,10 @@ import {
 } from './github-pull-request-diff-and-file-pages.js';
 import type { GitHubBindingService } from './github-binding-service.js';
 import { ArtifactStoreError, type ArtifactMetadata, type ArtifactStore } from './artifact-store.js';
+import {
+  CHECKPOINT_MAX_FILE_BYTES, CHECKPOINT_TIME_BUDGET_MS, DRAIN_CHECKPOINT_BUDGET_MS, DRAIN_CHECKPOINT_CONCURRENCY, WorkerCheckpointSchema,
+  checkpointArtifact, checkpointNamePrefix, checkpointPatchBudget, checkpointPatchDigest, emergencyCheckpointDue, patchDigest, type CheckpointTrigger
+} from './workspace-checkpoint.js';
 import { CONTENTS_PERMISSION_MISSING_REASON, type GitHubInstallationRecord, type GitHubInstallationStore } from './github-installation-store.js';
 import type { MetadataStore } from './metadata-store.js';
 import { OperationManager, type TrackedOperation } from './operation-manager.js';
@@ -101,6 +125,7 @@ import {
   type GitOperationStatus,
   type PrincipalSelector,
   type HookActivationRecord,
+  type MemoryCopyOption,
   type StateStore,
   type WorkspaceRecord,
   type WorkspaceRepositoryRecord,
@@ -114,11 +139,15 @@ import { ToolkitService } from './toolkit-service.js';
 import { assertKitLockSatisfied, planKitLockToolkits } from './kit-lock-planner.js';
 import { assertSkillSetGenerations, resolveWorkspaceSkills, SkillSetGenerationError, type SkillCandidate } from './skill-resolver.js';
 import { NetworkProfileManager } from './network-profile-manager.js';
+import type { FirewallAttestationResult } from './host-firewall-attestor.js';
 import { SecretSnapshotRedactor } from './output-redactor.js';
+import type { MemoryMirrorCleaner, MemoryMirrorSource } from './knowledge-store.js';
 import type { EncryptedSecret } from './secret-keyring.js';
 import { opaqueId } from './metadata-records.js';
+import { ProjectLaunchInputError, ProjectWideningError, resolveProjectAgentDefaults, resolveProjectWorkspaceOpen } from './project-launch.js';
 import { classifyGitHubFailure } from './github-error-classifier.js';
 import { GitHubRepositoryCreator } from './github-repository-creator.js';
+import { GitHubRepositoryLister } from './github-repository-lister.js';
 import type { GitHubUserAuthorizationService, GitHubUserLane } from './github-user-authorization-service.js';
 import { readGitHubUserAuthorization, type GitHubUserAuthorizationRecord } from './github-user-authorization-store.js';
 import {
@@ -132,11 +161,21 @@ import {
   resolveGitHubFallbackCredential,
   resolveGitHubFallbackToken
 } from './github-credential-fallback.js';
-import { AgentManager, type AgentManagerDependencies } from './agent-manager.js';
-import { AgentTraceStore, executeAgentTraceOperation } from './agent-trace-store.js';
-import { AgentTraceRecorder, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
-import type { CodingActionBroker } from './agent-governance/action-broker.js';
-import { LockfileInstallExecutor, type InstallResult } from './agent-governance/install-executor.js';
+import { AgentManager, type AgentDependencyBootstrapReport, type AgentManagerDependencies } from './agent-manager.js';
+import type { MissionGitPort, MissionRecipeRunner, MissionTarget } from './agent-mission-verifier.js';
+import { AgentCheckpointStore } from './agent-checkpoints.js';
+import { AgentStateRepository, type AgentRecord } from './agent-state-repository.js';
+import { ModelSpendLedger } from './model-spend-ledger.js';
+import { AgentTraceStore, executeAgentTraceOperation, traceIdFor } from './agent-trace-store.js';
+import { AgentTraceRecorder, redactSecretPatterns, redactTraceText, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
+import { composeProjectKnowledgeBlock, truncateUtf8Bytes, type ProjectKnowledgeReport, type ProjectKnowledgeSnippet } from './project-knowledge.js';
+import { githubRepositoryOf, type CodingActionBroker, type CodingRecipes, type CodingWorkspaceFacts } from './agent-governance/action-broker.js';
+import {
+  TASK_RECIPE_MANIFEST_FILES, UNREADABLE_MANIFEST, detectTaskRecipes, parseCommittedManifests, taskRecipeRepository, uncommittedManifests,
+  type TaskRecipeManifests, type TaskRecipeStore
+} from './agent-governance/task-recipes.js';
+import { admitNpmLockfile, LockfileInstallExecutor, NPM_LOCKFILE, NPM_SHRINKWRAP, type InstallResult } from './agent-governance/install-executor.js';
+import { AgentToolSandboxes, type AgentSandboxSpec } from './agent-tool-sandbox.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
 import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
 import { computeFullTreeDigest, computeFullTreeDigestAsync } from './adapters/mattpocock-adapter.js';
@@ -152,6 +191,30 @@ interface RepositoryCredentialDecision {
 
 /** Where a repository Git credential came from; reported in clone failures, never the token itself. */
 type RepositoryCredentialSource = Exclude<GitHubCredentialSource, 'none'>;
+
+/** The owner approvals a parked agent waits for, as the agent manager reads and ends them. */
+export type AgentParkApprovals = {
+  approval(approvalId: string): { state: string; expiresAt: number } | undefined;
+  expireApproval(approvalId: string, code: 'APPROVAL_STALE' | 'AGENT_CANCELLED'): void;
+};
+
+/** The principal-scoped approval feed `operation_wait({approvalId})` observes; it never decides. */
+export type ApprovalWaitFeed = {
+  get(principalId: string, approvalId: string): ApprovalItem | null;
+};
+const OPERATION_WAIT_POLL_MS = 250;
+
+/** A retryable wait timeout that keeps the last observed state, so the caller can wait again. */
+function waitTimeout(message: string, detail: string, startTime: number, timeoutMs: number, data: Record<string, unknown>): RunnerResponse {
+  return {
+    ok: false,
+    message,
+    data,
+    error: { code: 'TIMEOUT', message: detail, retryable: true, retryAfterMs: 2000, deadline: new Date(startTime + timeoutMs).toISOString() },
+    truncated: false
+  };
+}
+
 interface RepositoryCredential {
   token: string;
   source: RepositoryCredentialSource;
@@ -359,6 +422,7 @@ export function computeWorkspaceOpenFingerprint(input: {
   shallowSince?: string | undefined;
   ttlSeconds?: number | undefined;
   idleTtlSeconds?: number | undefined;
+  projectId?: string | undefined;
 }): string {
   const canonicalToolkits = [...(input.toolkits ?? [])].sort((a, b) =>
     toolkitSelectionIdentity(a).localeCompare(toolkitSelectionIdentity(b)));
@@ -386,6 +450,8 @@ export function computeWorkspaceOpenFingerprint(input: {
     // Lifetime requests join only when set, so replays of requests without them keep matching.
     ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}),
     ...(input.idleTtlSeconds !== undefined ? { idleTtlSeconds: input.idleTtlSeconds } : {}),
+    // A project launch joins only when made, so a replay through another project is a different request.
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     // A repository set joins only multi-repository requests, so single-repository replays keep matching.
     ...(input.repositories !== undefined ? {
       repositories: input.repositories.map((entry) => ({ url: entry.url, alias: entry.alias, ref: entry.ref ?? null, access: entry.access })),
@@ -402,6 +468,15 @@ export function computeWorkspaceOpenFingerprint(input: {
  * answer it with a workspace opened under another profile. An omitted profile accepts whatever the
  * instance default resolved to at open time, so it is never compared with the current default.
  */
+type WorkspaceOpenRequest = ReturnType<typeof TOOL_SCHEMA_BY_NAME.workspace_open.parse>;
+
+/** Maps a project resolution refusal to the public error envelope; other errors pass through. */
+function projectLaunchHarnessError(error: unknown): unknown {
+  if (error instanceof ProjectWideningError) return new HarnessError('FORBIDDEN', `${error.message}; per-call overrides may only narrow the project defaults`, 403, false);
+  if (error instanceof ProjectLaunchInputError) return new HarnessError('INVALID_INPUT', error.message, 400, false);
+  return error;
+}
+
 function workspaceOpenReplayMatches(
   prior: Pick<WorkspaceRecord, 'requestFingerprint' | 'networkProfile'>,
   parsed: { networkProfile?: string | undefined },
@@ -444,7 +519,7 @@ const REPOSITORY_SELECTOR_REQUIRED = new Set<RunnerOperation>([
   'workspace_finalize', 'github_read', 'github_action',
   // Execution and activation run repository-provided code, so they never fall back to a repository
   // the caller did not name.
-  'skills_run', 'hooks_run', 'hooks_activate'
+  'skills_run', 'hooks_run', 'hooks_activate', 'task_recipe'
 ]);
 /**
  * Read-only discovery and memories: without a selector a multi-repository workspace answers from its
@@ -453,10 +528,13 @@ const REPOSITORY_SELECTOR_REQUIRED = new Set<RunnerOperation>([
  */
 const REPOSITORY_PRIMARY_DEFAULT = new Set<RunnerOperation>([
   'workspace_context', 'skills_list', 'skills_read', 'hooks_list',
-  'memories_list', 'memories_read', 'memories_write', 'memories_search', 'memories_delete'
+  'memories_list', 'memories_read', 'memories_write', 'memories_search', 'memories_delete',
+  'knowledge_create', 'knowledge_list', 'knowledge_search'
 ]);
+/** Memory and knowledge calls that fall back to the primary repository only for `scope: "repository"`. */
 const MEMORY_OPERATIONS = new Set<RunnerOperation>([
-  'memories_list', 'memories_read', 'memories_write', 'memories_search', 'memories_delete'
+  'memories_list', 'memories_read', 'memories_write', 'memories_search', 'memories_delete',
+  'knowledge_create', 'knowledge_list', 'knowledge_search'
 ]);
 /** Operations whose result names the repository that answered, in a multi-repository workspace. */
 const REPOSITORY_PROVENANCE_OPERATIONS = new Set<RunnerOperation>([
@@ -680,12 +758,27 @@ function internalWorkspaceDetail(record: WorkspaceRecord) {
   return { ...publicRecord(record), generation: record.generation };
 }
 
+/** A recipe manifest the runner may not open on the host; it is then read as the workspace user. */
+const DENIED_TO_RUNNER = Symbol('denied-to-runner');
+
 export class WorkspaceService {
   private readonly operations: OperationManager;
   private readonly repoCacheManager: RepositoryCacheManager;
   private readonly instanceId: string;
+  /** Reads checkout files the runner may not open (owner-only files the workspace tools wrote). */
+  private executorFilesReader: ExecutorFileReader | undefined;
+  /** The network-disabled tool sandboxes of dependency-access workspaces' agents (see agent-tool-sandbox.ts). */
+  private readonly agentSandboxes: AgentToolSandboxes;
+  /** The phase-one npm install running now per workspace, shared by concurrent agent spawns. */
+  private readonly agentInstalls = new Map<string, Promise<AgentDependencyBootstrapReport>>();
   private readonly bootId: string = randomBytes(16).toString('hex');
   private readonly redactorCache = new Map<string, SecretSnapshotRedactor>();
+  private readonly ownerMemoryRedactorCache = new Map<string, { fingerprint: string; redactor: SecretSnapshotRedactor }>();
+  /** Workspaces whose emergency checkpoint ran or is running, so each gets one. */
+  private readonly checkpointed = new Set<string>();
+  private readonly checkpointTasks = new Set<Promise<void>>();
+  /** Aborts every checkpoint capture still running when a graceful stop's checkpoint budget runs out. */
+  private readonly checkpointShutdown = new AbortController();
   /**
    * Repository-guidance snapshots by workspace. A snapshot is reused only for the same workspace
    * generation and only while the worker reports an unchanged candidate fingerprint; a runner
@@ -715,6 +808,8 @@ export class WorkspaceService {
   private readonly repairingExecutors = new Set<string>();
   private reaper?: NodeJS.Timeout | undefined;
   private reaperRunning = false;
+  /** While true the periodic reaper tick is skipped; an in-flight pass still finishes. Test seam only. */
+  private reaperPaused = false;
   /** Toolbox containers this runner is running now; the semaphore count and the sweep's exclusion list. */
   private readonly liveToolboxContainers = new Set<string>();
   /** With DOCKER_ON_DEMAND, when a reaper pass last saw Docker activity; startup reconciliation counts as activity. */
@@ -731,6 +826,7 @@ export class WorkspaceService {
 
   public readonly networkProfileManager: NetworkProfileManager;
   private readonly agentManager?: AgentManager | undefined;
+  private readonly agentCheckpoints?: AgentCheckpointStore | undefined;
   /** Present only when agent traces are enabled; the trace tools report FEATURE_DISABLED otherwise. */
   private readonly traceStore: AgentTraceStore | undefined;
   private readonly tracePurger: AgentTraceStore;
@@ -738,10 +834,16 @@ export class WorkspaceService {
   readonly actionTraces: (AgentActionTraceSink & AgentApprovalTraceSink) | undefined;
   /** The coding action broker, attached only when coding automations are enabled. */
   private codingBroker: CodingActionBroker | undefined;
+  /** Owner approvals parked agents wait for; wired once the approval service exists. */
+  private agentApprovals: AgentParkApprovals | undefined;
+  private approvalFeed: ApprovalWaitFeed | undefined;
+  private taskRecipes: TaskRecipeStore | undefined;
   private readonly metadata?: MetadataStore | undefined;
   private failureIntelligence?: FailureIntelligence | undefined;
   /** Workspace-independent organization repository creation through the principal's App installation. */
   readonly repositoryCreator: GitHubRepositoryCreator;
+  /** Workspace-independent listing of the GitHub repositories the principal can open. */
+  readonly repositoryLister: GitHubRepositoryLister;
   constructor(
     private readonly config: RunnerConfig,
     private readonly store: StateStore,
@@ -760,6 +862,7 @@ export class WorkspaceService {
     }
     this.metadata = metadata;
     this.instanceId = store.instanceId();
+    this.agentSandboxes = new AgentToolSandboxes(this.instanceId);
     const { manager, ...managerDependencies } = agentDeps ?? {};
     const traceConfig = config.agentTraces;
     this.traceStore = traceConfig?.enabled === true
@@ -774,11 +877,59 @@ export class WorkspaceService {
       ? new AgentTraceRecorder(this.traceStore, { maxSpansPerTrace: traceConfig.maxSpansPerTrace, previewBytes: traceConfig.previewBytes })
       : undefined);
     this.actionTraces = traceRecorder instanceof AgentTraceRecorder ? traceRecorder : undefined;
+    const agentRepository = managerDependencies.repository ?? (config.agents
+      ? new AgentStateRepository(store.database, config.agents.limits, store.instanceId(), {
+        agentNetworkProfiles: ['network-none', 'dependency-access']
+      })
+      : undefined);
+    const agentSpendLedger = managerDependencies.spendLedger ?? (config.agents
+      ? new ModelSpendLedger(store.database)
+      : undefined);
+    this.agentCheckpoints = managerDependencies.checkpoints ?? (config.agents && this.artifacts && agentRepository && agentSpendLedger
+      ? new AgentCheckpointStore(store.database, this.artifacts, agentRepository, agentSpendLedger, {
+          missionsEnabled: config.agents.missionsEnabled,
+          sessionRetentionMs: config.agents.limits.sessionRetentionMs
+        })
+      : undefined);
     this.agentManager = manager ?? (config.agents
       ? new AgentManager(config.agents, store, {
-          workflowFor: (ownerId, workspaceId) => this.codingBroker?.workflowFor(ownerId, workspaceId) ?? null,
+          workflowFor: (ownerId, workspaceId, agentId) => this.codingBroker?.workflowFor(ownerId, workspaceId, agentId) ?? null,
           permitsBrokeredOperations: (ownerId, workspaceId) => this.codingBroker?.permitsBrokeredSpawn(ownerId, workspaceId) === true,
+          dependencyBootstrap: {
+            prepare: async (request) => await this.prepareAgentDependencies(request),
+            release: async (request) => await this.releaseAgentSandbox(request)
+          },
+          governedRunFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.governedRun(ownerId, workspaceId, agentId, generation),
+          presetAdmissionFor: (ownerId, workspaceId, agentId, generation) => this.codingBroker?.presetAdmission(ownerId, workspaceId, agentId, generation) ?? { state: 'none' },
+          missionGit: this.missionGitPort(),
+          missionRecipes: async (target, name, timeoutMs, signal) => await this.runMissionRecipe(target, name, timeoutMs, signal),
+          admitPresetSpawn: (request) => {
+            if (!this.codingBroker) throw new HarnessError('FORBIDDEN', 'capability presets are not available on this instance', 403, false);
+            this.codingBroker.admitInteractive(request);
+          },
+          // A preset agent whose tool call waits on the owner parks under its interactive run.
+          approvalPark: {
+            parkable: (ownerId, workspaceId, agentId, generation) => {
+              const run = this.agentApprovals ? this.codingBroker?.governedRun(ownerId, workspaceId, agentId, generation) : undefined;
+              return run?.state === 'RUNNING' && run.phase === 'AGENT';
+            },
+            holdRun: (ownerId, workspaceId, agentId, generation, approvalId) =>
+              this.codingBroker?.holdInteractiveRun(ownerId, workspaceId, agentId, generation, approvalId) === true,
+            resumeRun: (ownerId, workspaceId, agentId, generation, successorId, successorGeneration) =>
+              this.codingBroker?.resumeInteractiveRun(ownerId, workspaceId, agentId, generation, successorId, successorGeneration) === true,
+            failRun: (ownerId, workspaceId, agentId, generation, code) => {
+              this.codingBroker?.failInteractiveRun(ownerId, workspaceId, agentId, generation, code);
+            },
+            approval: (approvalId) => this.agentApprovals?.approval(approvalId),
+            expireApproval: (approvalId, code) => this.agentApprovals?.expireApproval(approvalId, code)
+          },
+          projectKnowledge: (request) => this.projectKnowledgeBlock(request),
+          onAgentTerminal: (record) => this.recordKnowledgeSuggestion(record),
+          knowledgeSuggestionCard: (ownerId, agentId, generation) => this.knowledgeSuggestionCard(ownerId, agentId, generation),
           ...managerDependencies,
+          repository: agentRepository,
+          spendLedger: agentSpendLedger,
+          checkpoints: this.agentCheckpoints,
           traceRecorder,
           // Durable-runtime session stores sit beside the state database. The store loads the
           // experimental storage code only while the durable runtime is enabled; with it off it
@@ -791,7 +942,12 @@ export class WorkspaceService {
           // Every agent tool call passes the coding broker when one is attached; without it the
           // brokered-only operations are refused here as well as at spawn.
           toolExecutor: async (request) => {
-            if (this.codingBroker) return await this.codingBroker.executeAgentTool(request, async (brokered) => await this.executeAgentProxy(brokered));
+            // A mission operation runs in the runner, never the executor, and only after the broker decided it.
+            if (this.codingBroker) {
+              return await this.codingBroker.executeAgentTool(request, async (brokered) => request.runInRunner && isMissionProxyOperation(brokered.operation)
+                ? await request.runInRunner(brokered)
+                : await this.executeAgentProxy(brokered));
+            }
             if ((BROKERED_ONLY_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
               throw new HarnessError('FORBIDDEN', `${request.operation} is available only to a coding workflow agent`, 403, false);
             }
@@ -836,6 +992,24 @@ export class WorkspaceService {
         ? async (principalId, installationId) => {
             await this.githubBinding!.reconcile(principalId, this.installationReconcileAudit(principalId), installationId);
           }
+        : undefined
+    });
+    this.repositoryLister = new GitHubRepositoryLister({
+      config: this.config,
+      installations: this.githubInstallations,
+      reconcileInstallation: this.githubBinding
+        ? async (principalId, installationId, deadline) => {
+            await this.githubBinding!.reconcile(principalId, this.installationReconcileAudit(principalId), installationId, { deadline });
+          }
+        : undefined,
+      discoverInstallation: this.githubBinding ? async (installationId, limits) => await this.githubBinding!.discoverInstallation(installationId, limits) : undefined,
+      userAuthorization: (principalId) => {
+        const record = readGitHubUserAuthorization(this.store.database, principalId);
+        return record ? { status: record.status, generation: record.generation } : undefined;
+      },
+      bindingLifetime: this.githubBinding ? (installationId) => this.githubBinding!.bindingLifetime(installationId) : undefined,
+      userRepositories: this.githubBinding?.userAuthorizations
+        ? async (principalId, options) => await this.githubBinding!.userAuthorizations!.accessibleRepositories(principalId, options)
         : undefined
     });
     // A running terminal is active work: reads, input, and resizes refresh the lease (throttled by the
@@ -905,23 +1079,436 @@ export class WorkspaceService {
     this.codingBroker = broker;
   }
 
-  /** Workspace facts the coding broker re-checks before each action: the live generation and the checkout count. */
-  codingWorkspaceFacts(): { generation(workspaceId: string): number | null; repositoryCount(workspaceId: string): number } {
+  /** Attaches the owner approvals agents park on; without them a held agent tool call is only refused. */
+  useAgentApprovals(approvals: AgentParkApprovals): void {
+    this.agentApprovals = approvals;
+  }
+
+  /** Binds the approval feed `operation_wait({approvalId})` reads; it is built after this service. */
+  useApprovalFeed(feed: ApprovalWaitFeed): void {
+    this.approvalFeed = feed;
+  }
+
+  /**
+   * Waits until the principal's approval leaves PENDING. Observes only: it never decides and never
+   * extends the approval's deadline, and the result carries no digest, command or diff.
+   */
+  private async waitForApproval(ownerId: string, approvalId: string, timeoutMs: number): Promise<RunnerResponse> {
+    const feed = this.approvalFeed;
+    if (!feed) throw new HarnessError('UNAVAILABLE', 'approvals are not available on this instance', 503, false);
+    const startTime = Date.now();
+    for (;;) {
+      const item = feed.get(ownerId, approvalId);
+      if (!item) throw new HarnessError('NOT_FOUND', 'approval not found', 404, false);
+      const data = {
+        approvalId: item.approvalId,
+        kind: item.kind,
+        status: item.state,
+        terminal: item.state !== 'PENDING',
+        workspaceId: item.workspaceId,
+        dashboardUrl: item.dashboardUrl,
+        expiresAt: item.expiresAt,
+        decidedAt: item.decidedAt
+      };
+      if (data.terminal) return { ok: true, message: `Approval ${item.state.toLowerCase()}`, data, truncated: false };
+      if (Date.now() - startTime >= timeoutMs) return waitTimeout('Approval wait timed out', 'The approval is still waiting for an owner decision', startTime, timeoutMs, data);
+      await new Promise((resolve) => setTimeout(resolve, OPERATION_WAIT_POLL_MS));
+    }
+  }
+
+  /**
+   * Waits until the principal's agent is terminal or parked on an owner approval, following a
+   * continuation to the agent that carries the work on.
+   */
+  private async waitForAgent(ownerId: string, agentId: string, timeoutMs: number): Promise<RunnerResponse> {
+    const manager = this.agentManager;
+    if (!manager) throw new HarnessError('UNAVAILABLE', 'agent execution is not configured', 503, false);
+    const startTime = Date.now();
+    for (;;) {
+      const view = manager.waitView(ownerId, agentId);
+      const data = {
+        agentId: view.agentId,
+        requestedAgentId: agentId,
+        workspaceId: view.workspaceId,
+        status: view.status,
+        terminal: view.settled && view.status !== 'WAITING_FOR_HUMAN',
+        ...(view.followed.length > 0 ? { followed: view.followed } : {}),
+        ...(view.terminalReasonCode ? { terminalReasonCode: view.terminalReasonCode } : {}),
+        ...(view.continuedBy ? { continuedBy: view.continuedBy } : {}),
+        ...(view.pendingApprovalId ? { approvalId: view.pendingApprovalId, dashboardUrl: '/dashboard/approvals' as const } : {})
+      };
+      if (view.settled) {
+        const message = view.status === 'WAITING_FOR_HUMAN' ? 'Agent is waiting for an owner approval' : `Agent ${view.status.toLowerCase()}`;
+        return { ok: true, message, data, truncated: false };
+      }
+      if (Date.now() - startTime >= timeoutMs) return waitTimeout('Agent wait timed out', 'The agent is still working', startTime, timeoutMs, data);
+      await new Promise((resolve) => setTimeout(resolve, OPERATION_WAIT_POLL_MS));
+    }
+  }
+
+  /** Continues or fails the agent parked on an approval the owner decided or that expired. */
+  async onAgentApprovalSettled(approvalId: string, state: string, expiry: string | null): Promise<void> {
+    await this.agentManager?.onApprovalSettled(approvalId, state, expiry);
+  }
+
+  /** Attaches the recipe store (owned by the policy service); without it task_recipe is unavailable. */
+  useTaskRecipes(store: TaskRecipeStore): void {
+    this.taskRecipes = store;
+  }
+
+  /**
+   * Whether the owner's approval of a task recipe pins exactly this manifest digest now; the Dashboard
+   * may list a recipe in Project defaults only then. False when recipes are unavailable on this runner.
+   */
+  taskRecipeApproved(ownerId: string, repository: string, name: TaskRecipeName, manifestDigest: string): boolean {
+    return this.taskRecipes?.pin(ownerId, repository, name)?.manifestDigest === manifestDigest;
+  }
+
+  /** Recipe pins and detection for the coding broker: detection reads the workspace's checkout root now. */
+  codingRecipes(store: TaskRecipeStore): CodingRecipes {
+    return {
+      pins: store,
+      detect: async (ownerId, workspaceId, signal) => {
+        const record = this.store.byId(workspaceId);
+        if (!record || record.ownerId !== ownerId || record.status !== 'ACTIVE') throw new HarnessError('NOT_FOUND', 'workspace not found', 404, false);
+        return detectTaskRecipes(await this.readTaskRecipeManifests(record, signal));
+      }
+    };
+  }
+
+  /**
+   * Reads the recipe manifests from a checkout root on the host, never following a link, and requires
+   * them to match the checkout's HEAD commit. A manifest that exists but is a link, not a regular file or
+   * over the size cap is unreadable and offers no recipe from its source (npm would still read such a
+   * `.npmrc`). An uncommitted change to any readable manifest refuses detection with CONFLICT, so an owner
+   * only ever reviews committed content.
+   */
+  private async readTaskRecipeManifests(record: WorkspaceRecord, signal?: AbortSignal): Promise<TaskRecipeManifests> {
+    const root = await this.verifiedCheckoutPath(record);
+    const read = async (name: string): Promise<Buffer | null | typeof UNREADABLE_MANIFEST | typeof DENIED_TO_RUNNER> => {
+      const present = await lstat(join(root, name)).then(() => true, (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return false;
+        throw new HarnessError('UNAVAILABLE', `${name} could not be inspected`, 503, true);
+      });
+      if (!present) return null;
+      try {
+        return await readVerifiedWorkspaceFile(root, name, TASK_RECIPE_LIMITS.maxManifestBytes);
+      } catch (error) {
+        if (isRunnerPermissionDenied(error)) return DENIED_TO_RUNNER;
+        if (error instanceof HarnessError) return UNREADABLE_MANIFEST;
+        throw error;
+      }
+    };
+    const names = [TASK_RECIPE_MANIFEST_FILES.packageJson, TASK_RECIPE_MANIFEST_FILES.npmrc, TASK_RECIPE_MANIFEST_FILES.makefile];
+    const hostReads = await Promise.all(names.map(read));
+    // A manifest the runner may not open (one the workspace tools wrote owner-only) is read as the
+    // workspace user, under the same checks; anything that helper refuses stays unreadable.
+    const denied = names.filter((_, index) => hostReads[index] === DENIED_TO_RUNNER);
+    const helperReads = denied.length > 0
+      ? await this.executorFiles().read({ workspaceId: record.id, workspacePath: record.workspacePath, checkoutPath: root, paths: denied, maxBytes: TASK_RECIPE_LIMITS.maxManifestBytes }, signal)
+      : [];
+    const [packageJson, npmrc, makefile] = hostReads.map((content, index) => {
+      if (content !== DENIED_TO_RUNNER) return content;
+      const read = helperReads.find((entry) => entry.path === names[index]);
+      if (read?.status === 'ok' && read.content) return read.content;
+      return read?.status === 'missing' ? null : UNREADABLE_MANIFEST;
+    });
+    const entries = new Set(await readdir(root));
+    const working = new Map<string, Buffer | null>();
+    names.forEach((name, index) => {
+      const content = [packageJson, npmrc, makefile][index];
+      if (content === null || Buffer.isBuffer(content)) working.set(name, content ?? null);
+    });
+    const head = await this.runCheckoutGit(record, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], 8_192, signal);
+    const commit = head.exitCode === 0 ? head.stdout.trim() : '';
+    let committed = new Map<string, { mode: string; oid: string }>();
+    if (commit !== '') {
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(commit)) throw new HarnessError('UNAVAILABLE', 'the checkout HEAD could not be read', 503, true);
+      const tree = await this.runCheckoutGit(record, ['ls-tree', '-z', commit, '--', ...names], 65_536, signal);
+      if (tree.exitCode !== 0 || tree.truncated) throw new HarnessError('UNAVAILABLE', 'the committed recipe manifests could not be read', 503, true);
+      committed = parseCommittedManifests(tree.stdout);
+    }
+    const dirty = uncommittedManifests(working, committed);
+    if (dirty.length > 0) {
+      throw new HarnessError('CONFLICT', `project recipes read committed manifests only, and ${dirty.join(', ')} ${dirty.length === 1 ? 'has' : 'have'} uncommitted changes; commit or discard them first`, 409, false);
+    }
+    const text = (content: Buffer | null | typeof UNREADABLE_MANIFEST) => (Buffer.isBuffer(content) ? content.toString('utf8') : content);
+    return {
+      packageJson: text(packageJson ?? null),
+      npmrc: text(npmrc ?? null),
+      makefile: text(makefile ?? null),
+      otherMakefile: TASK_RECIPE_MANIFEST_FILES.otherMakefiles.some((name) => entries.has(name)),
+      ...(commit !== '' ? { commit } : {})
+    };
+  }
+
+  /**
+   * `task_recipe`: detects the checkout's recipes, records them as suggestions, and lists them or runs
+   * one. A recipe runs only when the owner's approval pin matches the argv and manifest digest detected
+   * now; anything else is OWNER_APPROVAL_REQUIRED and runs nothing. Approving happens on the Dashboard.
+   */
+  private async handleTaskRecipe(record: WorkspaceRecord, validated: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
+    const store = this.taskRecipes;
+    if (!store) throw new HarnessError('UNAVAILABLE', 'project recipes are not available on this runner', 503, false);
+    const repository = taskRecipeRepository(record.repositoryUrl);
+    if (!repository) throw new HarnessError('NOT_SUPPORTED', 'project recipes are available for GitHub repositories only', 400, false);
+    const candidates = detectTaskRecipes(await this.readTaskRecipeManifests(record, signal));
+    store.observe(record.ownerId, repository, candidates);
+    if (validated.action === 'list') {
+      const { recipes, truncated } = store.list(record.ownerId, repository);
+      return { ok: true, message: `Listed ${recipes.length} project recipe(s)`, data: { repository, recipes }, truncated };
+    }
+    const name = TaskRecipeNameSchema.parse(validated.name);
+    const candidate = candidates.find((entry) => entry.name === name);
+    if (!candidate) throw new HarnessError('NOT_FOUND', `the repository does not define a ${name} recipe`, 404, false);
+    const pin = store.pin(record.ownerId, repository, name);
+    const view = store.get(record.ownerId, repository, name);
+    if (!pin || pin.manifestDigest !== candidate.manifestDigest || pin.argv.join('\0') !== candidate.argv.join('\0')) {
+      const message = pin
+        ? `the ${name} recipe changed since the owner approved it; the owner approves the new manifest on the Dashboard`
+        : `the ${name} recipe has no owner approval; the owner approves it on the Dashboard`;
+      return { ok: false, message, data: { repository, recipe: view }, error: { code: 'OWNER_APPROVAL_REQUIRED', message, retryable: false }, truncated: false };
+    }
+    // The recipe runs at the root of the checkout its manifests were read from (a scoped record roots the
+    // executor at `repos/<alias>`), never at a directory the caller picks.
+    const input = TOOL_SCHEMA_BY_NAME.exec_run.parse({
+      argv: [...candidate.argv], cwd: '.', timeoutMs: validated.timeoutMs, maxOutputBytes: Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes)
+    }) as Record<string, unknown>;
+    const result = await this.handleExecRun(record, input, signal);
+    await this.enforceActiveLimits(record);
+    return { ...result, data: { ...(result.data as Record<string, unknown> | undefined), repository, recipe: { name, argv: candidate.argv, manifestDigest: candidate.manifestDigest } } };
+  }
+
+  /**
+   * The active project a workspace belongs to: the project it was opened from, else the project of
+   * its environment. Both come from runner state, never from a caller.
+   */
+  workspaceProject(ownerId: string, record: Pick<WorkspaceRecord, 'id' | 'environmentId'>): string | null {
+    const bound = this.metadata?.projectDefaults.projectOfWorkspace(ownerId, record.id) ?? null;
+    if (bound !== null) return bound;
+    if (this.metadata?.projectDefaults.hasWorkspaceBinding(ownerId, record.id)) return null;
+    return record.environmentId ? this.metadata?.activeProjectOfEnvironment(ownerId, record.environmentId) ?? null : null;
+  }
+
+  /**
+   * The knowledge block for an agent of a workspace opened from a Project, read from the one
+   * knowledge store: the project's own items, newest first, then the repository-scoped items of the
+   * guided checkout (including copies of legacy repository memories). Each item passes the
+   * workspace secret redactor before it is measured or placed.
+   */
+  projectKnowledgeBlock(request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number }): { text: string; report: ProjectKnowledgeReport } | undefined {
+    const metadata = this.metadata;
+    if (!metadata) return undefined;
+    const record = this.store.byId(request.workspaceId);
+    if (!record || record.ownerId !== request.ownerId) return undefined;
+    const projectId = metadata.projectDefaults.projectOfWorkspace(request.ownerId, record.id);
+    if (projectId === null) return undefined;
+    const settings = metadata.projectDefaults.get(request.ownerId, projectId)?.defaults?.knowledge
+      ?? { inject: true, maxBytes: PROJECT_DEFAULTS_LIMITS.knowledgeMaxBytes.default, suggestAfterRuns: true };
+    if (!settings.inject) return undefined;
+    const limit = Math.min(request.maxBytes, settings.maxBytes);
+    const snippets: ProjectKnowledgeSnippet[] = this.store.knowledge.listItems({
+      principalId: request.ownerId, scope: 'project', projectId, limit: PROJECT_DEFAULTS_LIMITS.knowledgeItems
+    }).items.map((item) => ({ id: item.id, kind: item.kind, scope: 'project' as const, title: item.title, content: item.content }));
+    const repositories = this.store.workspaceRepositories(record.id);
+    const guided = request.repositoryId ? repositories.find((entry) => entry.id === request.repositoryId) : repositories.find((entry) => entry.primary);
+    const repositoryKey = memoryRepositoryKey({ repositoryUrl: guided?.repositoryUrl ?? record.repositoryUrl });
+    for (const item of this.store.knowledge.listItems({
+      principalId: request.ownerId, scope: 'repository', repositoryKey, limit: PROJECT_DEFAULTS_LIMITS.repositoryKnowledgeItems
+    }).items) {
+      snippets.push({ id: item.id, kind: item.kind, scope: 'repository', title: item.title, content: item.content });
+    }
+    const redactor = this.getRedactor(record.id);
+    return composeProjectKnowledgeBlock(projectId, snippets, limit, (value) => redactor.sanitizeString(value));
+  }
+
+  /**
+   * Offers an owner-reviewable "Save as Project Knowledge" suggestion after a notable run of a
+   * project-bound workspace: a failed, timed-out, over-limit or interrupted run, or a run that
+   * succeeded after failing tool calls. The text is built only from runner-recorded facts (the
+   * terminal status and reason, failing tool names and error classes from the Agent Trace), with
+   * secrets redacted; it never contains model output, and it becomes knowledge only when the owner
+   * accepts it on the Dashboard.
+   */
+  recordKnowledgeSuggestion(record: AgentRecord): void {
+    const metadata = this.metadata;
+    if (!metadata) return;
+    const projectId = metadata.projectDefaults.projectOfWorkspace(record.ownerId, record.workspaceId);
+    if (projectId === null) return;
+    if (metadata.projectDefaults.get(record.ownerId, projectId)?.defaults?.knowledge.suggestAfterRuns === false) return;
+    const failedSpans = (this.traceStore?.spanRows(traceIdFor(record.id, record.generation), 2_000) ?? [])
+      .filter((span) => span.kind === 'tool_call' && span.state === 'ERROR');
+    const failure = ['FAILED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED'].includes(record.status);
+    if (!failure && !(record.status === 'SUCCEEDED' && failedSpans.length > 0)) return;
+    const redactor = this.getRedactor(record.workspaceId);
+    const clean = (value: string, max: number): string => truncateUtf8Bytes(redactor.sanitizeString(redactTraceText(value)), max);
+    const tools = new Map<string, { count: number; classes: Set<string> }>();
+    for (const span of failedSpans) {
+      const entry = tools.get(span.name) ?? { count: 0, classes: new Set<string>() };
+      entry.count += 1;
+      if (span.errorClass) entry.classes.add(span.errorClass);
+      tools.set(span.name, entry);
+    }
+    const toolLines = [...tools.entries()].slice(0, 12)
+      .map(([name, entry]) => `- ${name}: ${entry.count} failed call${entry.count === 1 ? '' : 's'}${entry.classes.size ? ` (${[...entry.classes].join(', ')})` : ''}`);
+    const trigger = failure ? 'failure' as const : 'recovered' as const;
+    const title = clean(failure
+      ? `Runbook: agent run ended ${record.status}${toolLines.length ? ` after failing ${[...tools.keys()][0]}` : ''}`
+      : `Runbook: recovered from failing ${[...tools.keys()].slice(0, 3).join(', ')}`, PROJECT_DEFAULTS_LIMITS.suggestionTitleBytes);
+    const content = clean([
+      `Agent ${record.id} generation ${record.generation} in workspace ${record.workspaceId} ended ${record.status}.`,
+      record.terminalReason ? `Terminal reason: ${record.terminalReason}` : '',
+      toolLines.length ? `Failing tool calls from the Agent Trace:\n${toolLines.join('\n')}` : '',
+      'Edit this into the fix or the known workaround before saving it, so the next agent of this project starts with it.'
+    ].filter(Boolean).join('\n\n'), PROJECT_DEFAULTS_LIMITS.suggestionContentBytes);
+    metadata.projectDefaults.addSuggestion(record.ownerId, {
+      projectId, workspaceId: record.workspaceId, agentId: record.id, generation: record.generation, trigger, title, content
+    });
+  }
+
+  /** Launchable projects for `workspace_capabilities`: names, counts and the bound preset, never secrets. */
+  private projectCapabilities(ownerId: string): ProjectCapabilitySummary[] | undefined {
+    const metadata = this.metadata;
+    if (!metadata) return undefined;
+    return metadata.listProjects(ownerId).slice(0, PROJECT_DEFAULTS_LIMITS.capabilityProjects).map((project) => {
+      let defaults: ProjectDefaults | null = null;
+      try {
+        defaults = metadata.projectDefaults.get(ownerId, project.id)?.defaults ?? null;
+      } catch {
+        defaults = null;
+      }
+      return {
+        projectId: project.id,
+        name: project.name,
+        hasDefaults: defaults !== null,
+        repositoryCount: defaults?.repositories?.length ?? (defaults?.repositoryUrl ? 1 : 0),
+        environmentPinned: defaults?.environmentId !== undefined,
+        preset: defaults?.preset ?? null,
+        profileId: defaults?.profileId ?? null,
+        ...(defaults?.recipes.length ? { recipes: defaults.recipes.map(({ repository, name }) => ({ repository, name })) } : {})
+      };
+    });
+  }
+
+  private projectCapabilityField(ownerId: string): { projects?: ProjectCapabilitySummary[] } {
+    const projects = this.projectCapabilities(ownerId);
+    return projects ? { projects } : {};
+  }
+
+  private knowledgeSuggestionCard(ownerId: string, agentId: string, generation: number): ProjectKnowledgeSuggestionCard | undefined {
+    const suggestion = this.metadata?.projectDefaults.suggestionForAgent(ownerId, agentId, generation);
+    if (!suggestion) return undefined;
+    return {
+      suggestionId: suggestion.suggestionId,
+      projectId: suggestion.projectId,
+      status: suggestion.status,
+      trigger: suggestion.trigger,
+      title: suggestion.title,
+      reviewPath: `/dashboard/projects/${suggestion.projectId}`
+    };
+  }
+
+  /**
+   * `agent_spawn({projectId, ...})`: without a workspaceId it opens a workspace from the Project
+   * defaults under a key derived from the spawn key (so a retried spawn reuses it); with one, the workspace must
+   * belong to that project. The project preset, model profile and ship recipe
+   * fill the fields the call omits, a caller field may only narrow them, and the preset is still
+   * admitted against the owner policy by the coding broker. The workspace keeps the project network
+   * profile only when agents can run on it: a `dependency-access` workspace hosts agents only when
+   * the dependency bootstrap is wired, so otherwise it is narrowed to `network-none`.
+   */
+  private async spawnFromProject(ownerId: string, validated: Record<string, unknown>): Promise<RunnerResponse> {
+    const projectId = validated.projectId as string;
+    const record = this.metadata?.projectDefaults.get(ownerId, projectId);
+    if (!record) throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
+    let targetWorkspace: WorkspaceRecord;
+    let opened: ProjectLaunchSummary | undefined;
+    if (validated.workspaceId !== undefined) {
+      targetWorkspace = this.requireWorkspace(ownerId, validated.workspaceId as string, false, true);
+      if (this.workspaceProject(ownerId, targetWorkspace) !== projectId) {
+        throw new HarnessError('CONFLICT', 'the workspace does not belong to this project', 409, false);
+      }
+    } else {
+      const openKey = `prj.${createHash('sha256').update(`${projectId}\0${String(validated.idempotencyKey)}`).digest('hex').slice(0, 48)}`;
+      const network = this.agentManager?.hostsDependencyAccessAgents() === true ? {} : { networkProfile: 'network-none' };
+      const result = await this.open(ownerId, { projectId, ...network, idempotencyKey: openKey });
+      const workspace = this.store.byIdempotency(ownerId, openKey);
+      if (workspace && (workspace.status === 'FAILED' || workspace.status === 'CLOSED')) {
+        // The derived key replays this workspace, so retrying the same spawn key can never succeed.
+        throw new HarnessError('CONFLICT', `the project workspace for this idempotency key is ${workspace.status}; retry with a new idempotencyKey`, 409, false);
+      }
+      if (!result.ok) {
+        const error = result.error ?? { code: 'UNAVAILABLE' as const, message: 'the project workspace could not be opened', retryable: true };
+        return { ...result, error };
+      }
+      if (!workspace || workspace.status !== 'ACTIVE') {
+        throw new HarnessError('UNAVAILABLE', `the project workspace is ${workspace?.status ?? 'not ready'}`, 503, true);
+      }
+      targetWorkspace = workspace;
+      opened = (result.data as { project?: ProjectLaunchSummary } | undefined)?.project;
+    }
+    let agentDefaults: ReturnType<typeof resolveProjectAgentDefaults>;
+    try {
+      agentDefaults = resolveProjectAgentDefaults(
+        record.defaults, validated as Parameters<typeof resolveProjectAgentDefaults>[1], taskRecipeRepository(targetWorkspace.repositoryUrl)
+      );
+    } catch (error) {
+      throw projectLaunchHarnessError(error);
+    }
+    const { applied, narrowed, recipes, ...fields } = agentDefaults;
+    const spawnInput: Record<string, unknown> = { ...validated, ...fields, workspaceId: targetWorkspace.id };
+    if (spawnInput.repositoryId !== undefined) this.resolveRepositoryView(targetWorkspace, spawnInput, 'optional', 'agent_spawn');
+    // The digest-pinned recipes travel beside the caller input, never in it: a caller names recipes only.
+    const response = await this.agentManager!.dispatch(ownerId, targetWorkspace, 'agent_spawn', spawnInput, recipes === undefined ? {} : { projectRecipes: recipes });
+    const summary: ProjectLaunchSummary = {
+      projectId,
+      generation: record.generation,
+      applied: [...new Set([...(opened?.applied ?? []), ...applied])],
+      narrowed: [...new Set([...(opened?.narrowed ?? []), ...narrowed])],
+      ...(recipes === undefined ? {} : { recipes: recipes.map((recipe) => recipe.name) })
+    };
+    return { ...response, data: { ...(response.data as Record<string, unknown> | undefined ?? {}), project: summary } };
+  }
+
+  /**
+   * Workspace facts the coding broker reads: the live generation and the checkout count before each
+   * action, and, when it admits a preset agent, the checkout's GitHub repository and the project the
+   * workspace was opened from or the project of its environment. All of them come from the state and metadata stores, never from a caller.
+   */
+  codingWorkspaceFacts(): CodingWorkspaceFacts {
     return {
       generation: (workspaceId) => {
         const record = this.store.byId(workspaceId);
         return record && record.status === 'ACTIVE' ? record.generation : null;
       },
-      repositoryCount: (workspaceId) => Math.max(1, this.store.workspaceRepositories(workspaceId).length)
+      repositoryCount: (workspaceId) => Math.max(1, this.store.workspaceRepositories(workspaceId).length),
+      repository: (workspaceId) => {
+        const record = this.store.byId(workspaceId);
+        if (!record || record.status !== 'ACTIVE' || this.store.workspaceRepositories(workspaceId).length > 1) return null;
+        return githubRepositoryOf(record.repositoryUrl);
+      },
+      project: (ownerId, workspaceId) => {
+        const record = this.store.byId(workspaceId);
+        if (!record || record.ownerId !== ownerId) return { state: 'unknown' };
+        // A workspace opened from a Project is governed by that project's policy even without an
+        // environment; a bound project that is gone is unknown, never "none".
+        const bound = this.metadata?.projectDefaults.projectOfWorkspace(ownerId, record.id) ?? null;
+        if (bound !== null) return { state: 'active', projectId: bound };
+        if (this.metadata?.projectDefaults.hasWorkspaceBinding(ownerId, record.id)) return { state: 'unknown' };
+        if (!record.environmentId) return { state: 'none' };
+        const projectId = this.metadata?.activeProjectOfEnvironment(ownerId, record.environmentId) ?? null;
+        return projectId === null ? { state: 'unknown' } : { state: 'active', projectId };
+      }
     };
   }
 
   /**
    * Installs a coding workspace's admitted npm lockfile in a one-shot `dependency-access` container (see
    * `agent-governance/install-executor.ts`). Only the coding engine calls this, after the gate allowed
-   * every locked package; the workspace's own network profile is not touched.
+   * every locked package of the lockfile whose SHA-256 it passes; the install refuses any other bytes.
+   * The workspace's own network profile is not touched.
    */
-  async installCodingDependencies(ownerId: string, workspaceId: string, signal?: AbortSignal): Promise<InstallResult> {
+  async installCodingDependencies(ownerId: string, workspaceId: string, lockfileSha256: string, signal?: AbortSignal): Promise<InstallResult> {
     if (!this.config.agentCodingPackageInstallEnabled) {
       throw new HarnessError('FORBIDDEN', 'coding package installs are disabled on this instance', 403, false);
     }
@@ -930,13 +1517,200 @@ export class WorkspaceService {
     if (record.repositoryScope || this.store.workspaceRepositories(workspaceId).length > 1) {
       return { ok: false, code: 'CODING_INSTALL_FAILED', exitCode: null, output: 'installs need a single, unscoped checkout' };
     }
-    const executor = new LockfileInstallExecutor({
+    if (!/^[a-f0-9]{64}$/u.test(lockfileSha256)) throw new HarnessError('INVALID_INPUT', 'the admitted lockfile digest is invalid', 400, false);
+    return await this.lockfileInstaller().install({
+      workspaceId: record.id, workspacePath: record.workspacePath,
+      admit: (lockfile) => {
+        if (createHash('sha256').update(lockfile).digest('hex') !== lockfileSha256) {
+          throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} changed after it was admitted`, 409, false);
+        }
+      }
+    }, signal);
+  }
+
+  private lockfileInstaller(): LockfileInstallExecutor {
+    return new LockfileInstallExecutor({
       image: this.config.executorImage,
       instanceId: this.instanceId,
       network: this.networkProfileManager,
       registry: DEFAULT_NPM_REGISTRY
     });
-    return await executor.install({ workspaceId: record.id, workspacePath: record.workspacePath }, signal);
+  }
+
+  /**
+   * Both phases of an agent's dependency bootstrap on a dependency-access workspace (docs/adr/0012).
+   *
+   * Phase one installs the checkout's npm lockfile, admitted first (registry tarballs with sha512 integrity
+   * only), with `npm ci --ignore-scripts` in a one-shot helper on the attested dependency-access path. The
+   * helper gets the checkout and nothing else: no secret, token or env file. An unattested egress path
+   * fails with DEPENDENCY_EGRESS_UNAVAILABLE; a refused lockfile or a failed install fails the agent, also
+   * in `auto` mode, which skips only a checkout with no lockfile at all.
+   *
+   * Phase two hands the checkout to the network-disabled tool sandbox and starts it now, so an agent never
+   * begins without one.
+   */
+  private async prepareAgentDependencies(request: {
+    ownerId: string; workspaceId: string; workspaceGeneration: number; mode: AgentDependencyBootstrap;
+    reuseInstall: boolean; signal: AbortSignal;
+  }): Promise<AgentDependencyBootstrapReport> {
+    const record = this.requireAgentBootstrapFence(request);
+    if (record.networkProfile !== 'dependency-access') {
+      throw new HarnessError('CONFLICT', 'the dependency bootstrap runs only on a dependency-access workspace', 409, false);
+    }
+    // Attested before anything else, so an unattested egress path always fails closed with
+    // DEPENDENCY_EGRESS_UNAVAILABLE and never reaches the lockfile, a helper or the sandbox.
+    await this.networkProfileManager.ensureProfileReady('dependency-access');
+    const report = await this.sharedAgentInstall(record, request.mode, request.reuseInstall, request.signal);
+    const current = this.requireAgentBootstrapFence(request);
+    await this.ensureAgentSandbox(current);
+    return report;
+  }
+
+  /**
+   * Phase one, at most once at a time per workspace. A running agent's install is reused rather than
+   * replaced under its tool calls, and a spawn that arrives while another spawn installs waits for it and
+   * reuses its result; it installs itself only when that install failed.
+   */
+  private async sharedAgentInstall(
+    record: WorkspaceRecord, mode: AgentDependencyBootstrap, reuseInstall: boolean, signal: AbortSignal
+  ): Promise<AgentDependencyBootstrapReport> {
+    if (mode === 'none') return { outcome: 'skipped', reason: 'not requested' };
+    if (reuseInstall) return { outcome: 'skipped', reason: 'another agent of this workspace is running; reusing its install' };
+    const inFlight = this.agentInstalls.get(record.id);
+    if (inFlight) {
+      const reused = await inFlight.then(() => true, () => false);
+      if (reused) return { outcome: 'skipped', reason: 'reused the install of a concurrent agent spawn' };
+      if (signal.aborted) throw new HarnessError('UNAVAILABLE', 'dependency install was aborted', 503, true);
+      return await this.sharedAgentInstall(record, mode, false, signal);
+    }
+    const task = this.installAgentLockfile(record, mode, signal);
+    const tracked = task.finally(() => {
+      if (this.agentInstalls.get(record.id) === tracked) this.agentInstalls.delete(record.id);
+    });
+    this.agentInstalls.set(record.id, tracked);
+    return await tracked;
+  }
+
+  /**
+   * Removes an idle dependency-access workspace's tool sandbox. A spawn that is creating one keeps it, and
+   * `stillIdle` is asked again right before the removal, so an agent that became active meanwhile keeps it.
+   */
+  private async releaseAgentSandbox(request: { ownerId: string; workspaceId: string; workspaceGeneration: number; stillIdle?: () => boolean }): Promise<void> {
+    const record = this.store.byId(request.workspaceId);
+    if (!record || record.ownerId !== request.ownerId || record.generation !== request.workspaceGeneration) return;
+    if (record.networkProfile !== 'dependency-access' || this.agentSandboxes.creating(record.id)) return;
+    await this.agentSandboxes.release(record.id, request.stillIdle ?? (() => true));
+  }
+
+  private requireAgentBootstrapFence(request: { ownerId: string; workspaceId: string; workspaceGeneration: number }): WorkspaceRecord {
+    const record = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
+    if (record.generation !== request.workspaceGeneration) {
+      throw new HarnessError('EXPIRED', 'agent bootstrap lost its workspace fence', 410, false);
+    }
+    return record;
+  }
+
+  private async installAgentLockfile(record: WorkspaceRecord, mode: AgentDependencyBootstrap, signal: AbortSignal): Promise<AgentDependencyBootstrapReport> {
+    if (mode === 'none') return { outcome: 'skipped', reason: 'not requested' };
+    if (record.repositoryScope || this.store.workspaceRepositories(record.id).length > 1) {
+      if (mode === 'lockfile') throw new HarnessError('CONFLICT', 'the lockfile bootstrap needs a workspace with a single checkout', 409, false);
+      return { outcome: 'skipped', reason: 'multi-repository workspace' };
+    }
+    const root = await this.verifiedCheckoutPath(record);
+    // npm prefers a shrinkwrap over package-lock.json, so its entries would bypass the lockfile admission.
+    const shrinkwrap = await lstat(join(root, NPM_SHRINKWRAP)).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return false;
+      throw new HarnessError('UNAVAILABLE', `${NPM_SHRINKWRAP} could not be inspected`, 503, true);
+    });
+    if (shrinkwrap) {
+      throw new HarnessError('CONFLICT', `${NPM_SHRINKWRAP} is not supported by the dependency bootstrap; remove it or pass dependencyBootstrap "none"`, 409, false);
+    }
+    const present = await lstat(join(root, NPM_LOCKFILE)).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return false;
+      throw new HarnessError('UNAVAILABLE', `${NPM_LOCKFILE} could not be inspected`, 503, true);
+    });
+    if (!present) {
+      if (mode === 'lockfile') throw new HarnessError('CONFLICT', `dependencyBootstrap "lockfile" needs ${NPM_LOCKFILE} at the checkout root`, 409, false);
+      return { outcome: 'skipped', reason: `no ${NPM_LOCKFILE}` };
+    }
+    // The install helper copies the lockfile out of the checkout as the executor user (files the workspace
+    // tools wrote are owner-only, so the runner may not read them in place) into a stage only the helpers
+    // mount, and installs exactly the bytes admitted here.
+    let packages = 0;
+    const admit = (lockfile: Buffer) => {
+      const admission = admitNpmLockfile(lockfile.toString('utf8'), [DEFAULT_NPM_REGISTRY]);
+      if (!admission.ok) throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${admission.reason}`, 409, false);
+      packages = admission.packages.length;
+    };
+    // The helper mounts the tree read-write, so a repository change may neither run nor start meanwhile.
+    const releaseTreeWriter = this.claimTreeWriter(record);
+    let result: InstallResult;
+    try {
+      result = await this.lockfileInstaller().install({ workspaceId: record.id, workspacePath: record.workspacePath, admit }, signal);
+    } catch (error) {
+      if (error instanceof HarnessError && error.code !== 'CONFLICT' && error.code !== 'DEPENDENCY_EGRESS_UNAVAILABLE' && error.code !== 'UNAVAILABLE') {
+        throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${error.message}`, 409, false);
+      }
+      throw error;
+    } finally {
+      releaseTreeWriter();
+    }
+    if (!result.ok) {
+      const output = this.getRedactor(record.id).sanitizeString(result.output).slice(-1_000);
+      if (result.code === 'LOCKFILE_REFUSED') throw new HarnessError('CONFLICT', `${NPM_LOCKFILE} was refused: ${output.trim() || 'it could not be copied'}`, 409, false);
+      throw new HarnessError('UNAVAILABLE', `npm ci exited with ${result.exitCode ?? 'no status'}${output ? `: ${output}` : ''}`, 502, false);
+    }
+    return { outcome: 'installed', packages };
+  }
+
+  /**
+   * The running network-disabled tool sandbox of a dependency-access workspace, created on first use and
+   * whenever the generation changed. Refused while the workspace tree is paused or frozen for a change.
+   */
+  private async ensureAgentSandbox(record: WorkspaceRecord): Promise<string> {
+    if (this.pausedExecutors.has(record.id) || this.frozenTrees.has(record.id)) {
+      throw new HarnessError('CONFLICT', 'the workspace tree is paused for a repository change or Git transfer; retry shortly', 409, true);
+    }
+    return await this.agentSandboxes.ensure(record.id, record.generation, async () => await this.agentSandboxSpec(record));
+  }
+
+  private async agentSandboxSpec(record: WorkspaceRecord): Promise<AgentSandboxSpec> {
+    const repositoryPath = join(record.workspacePath, 'repo');
+    if (!(await stat(repositoryPath).then((entry) => entry.isDirectory(), () => false))) {
+      throw new HarnessError('EXPIRED', 'workspace repository data is no longer retained on disk', 410, false);
+    }
+    const { toolsPath, ownerSkillsPath } = await this.provisionMountDirectories(record);
+    const packageProfile = this.config.packagesEnabled === true
+      ? this.packages.profileFor(record.ownerId, record.id)
+      : { mounts: [], binDirs: [] };
+    return {
+      workspaceId: record.id,
+      generation: record.generation,
+      image: this.config.executorImage,
+      repositoryPath,
+      toolsPath,
+      ownerSkillsPath,
+      readOnlyMounts: [
+        ...(this.config.builtinSkillsRoot ? [{ source: this.config.builtinSkillsRoot, target: '/opt/cloud-harness/skills' }] : []),
+        ...packageProfile.mounts
+      ],
+      // The executor's fixed environment, without its env file: no runtime secret reaches an agent command.
+      env: [
+        'HOME=/tmp/cloud-harness-home',
+        'GIT_CONFIG_NOSYSTEM=1',
+        'XDG_CONFIG_HOME=/tmp/cloud-harness-home/.config',
+        'XDG_CACHE_HOME=/var/cache/harness',
+        'XDG_DATA_HOME=/opt/user-tools/data',
+        'NPM_CONFIG_PREFIX=/opt/user-tools',
+        'NPM_CONFIG_CACHE=/var/cache/harness/npm',
+        'UV_CACHE_DIR=/var/cache/harness/uv',
+        'BUN_INSTALL=/opt/user-tools/bun',
+        'PNPM_HOME=/opt/user-tools/pnpm',
+        'UV_TOOL_BIN_DIR=/opt/user-tools/bin',
+        `PATH=${withManagedBins(EXECUTOR_PATH, packageProfile.binDirs)}`,
+        ...(packageProfile.binDirs.length > 0 ? [`CLOUD_HARNESS_MANAGED_PATH=${packageProfile.binDirs.join(':')}`] : [])
+      ]
+    };
   }
 
   /**
@@ -977,6 +1751,22 @@ export class WorkspaceService {
   }
 
   /**
+   * The base-branch protection an auto-merge of a policy-governed run is checked against: whether the
+   * branch is protected and which status checks it requires, from classic protection and rulesets. It is
+   * runner-internal (no tool serves it) and read with the same brokered GitHub App credentials as
+   * github_read; nothing reaches the executor.
+   */
+  async readBranchProtection(ownerId: string, workspaceId: string, branch: string, signal?: AbortSignal): Promise<RunnerResponse> {
+    if (!/^[A-Za-z0-9._/-]{1,255}$/u.test(branch) || branch.startsWith('-') || branch.startsWith('/') || branch.endsWith('/') || branch.includes('..')) {
+      throw new HarnessError('INVALID_INPUT', 'branch must be a branch name', 400, false);
+    }
+    const record = this.store.byId(workspaceId);
+    if (!record || record.ownerId !== ownerId || record.status !== 'ACTIVE') throw new HarnessError('NOT_FOUND', 'workspace not found', 404, false);
+    const { result } = await this.runBrokeredGitHubAction(record, 'branch_protection_get', [branch], signal);
+    return result;
+  }
+
+  /**
    * The workspace and owner secret values. It is named separately from the redactor because the
    * suggestion engine has to name both value sources explicitly: these are the workspace secrets, and a
    * provider credential does not travel through this path.
@@ -1013,6 +1803,143 @@ export class WorkspaceService {
     const redactor = new SecretSnapshotRedactor(this.redactionSecrets(workspaceId));
     this.redactorCache.set(workspaceId, redactor);
     return redactor;
+  }
+
+  /**
+   * Removes secrets from memory text before it is copied into knowledge: every secret value of the
+   * owner's active environments, every active global secret value, the GitHub fallback credential,
+   * the workspace's own snapshot for a workspace memory, and credential-shaped patterns. The owner
+   * redactor is cached and rebuilt only when an environment, environment secret or global secret
+   * reference changes (its id, version, generation or state) or the fallback credential changes, so
+   * a memories_* write does not decrypt every secret again.
+   */
+  private memoryCopyCleaner(ownerId: string): MemoryMirrorCleaner {
+    const ownerRedactor = this.ownerMemoryRedactor(ownerId);
+    return (memory) => {
+      const workspace = memory.scope === 'workspace' && memory.workspaceId && this.store.byId(memory.workspaceId)?.ownerId === ownerId
+        ? this.getRedactor(memory.workspaceId)
+        : undefined;
+      return (text) => redactSecretPatterns(workspace ? workspace.sanitizeString(ownerRedactor.sanitizeString(text)) : ownerRedactor.sanitizeString(text));
+    };
+  }
+
+  private ownerMemoryRedactor(ownerId: string): SecretSnapshotRedactor {
+    const metadata = this.metadata;
+    const environments = metadata
+      ? metadata.listProjects(ownerId).flatMap((project) => metadata.listEnvironments(ownerId, project.id))
+      : [];
+    const globals = metadata?.listGlobalSecrets(ownerId) ?? [];
+    const fallbackToken = resolveGitHubFallbackToken({ config: this.config, principalId: ownerId, metadata });
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      environments.map((environment) => [
+        environment.id, environment.generation,
+        (metadata?.listSecretReferences(ownerId, environment.id) ?? []).map((secret) => [secret.id, secret.version, secret.generation, secret.state])
+      ]),
+      globals.map((secret) => [secret.id, secret.version, secret.generation, secret.state]),
+      fallbackToken ? createHash('sha256').update(fallbackToken).digest('hex') : null
+    ])).digest('hex');
+    const cached = this.ownerMemoryRedactorCache.get(ownerId);
+    if (cached?.fingerprint === fingerprint) return cached.redactor;
+    const values: Record<string, string> = {};
+    for (const environment of environments) {
+      for (const [name, value] of Object.entries(metadata?.environmentValues(ownerId, environment.id) ?? {})) {
+        values[`${environment.id}:${name}`] = value;
+      }
+    }
+    for (const secret of globals) {
+      const value = metadata?.globalSecretValue(ownerId, secret.name);
+      if (value) values[`global:${secret.name}`] = value;
+    }
+    if (fallbackToken) values['CLOUD_HARNESS_GITHUB_FALLBACK_TOKEN'] = fallbackToken;
+    const redactor = new SecretSnapshotRedactor(values);
+    this.ownerMemoryRedactorCache.set(ownerId, { fingerprint, redactor });
+    return redactor;
+  }
+
+  /**
+   * The memories_* alias's request to keep the knowledge copy current inside the memory write's
+   * transaction. A cleaner that cannot be built retires the copy rather than copying unredacted text.
+   */
+  private memoryCopyOption(ownerId: string, memory: Pick<MemoryMirrorSource, 'scope' | 'workspaceId'>): MemoryCopyOption {
+    try {
+      return { clean: this.memoryCopyCleaner(ownerId)(memory) };
+    } catch {
+      return { clean: null };
+    }
+  }
+
+  /**
+   * Copies every principal's legacy memories that have no current knowledge copy, in bounded
+   * batches, once at runner start, so agent admission (which reads only knowledge) keeps every
+   * repository note after the upgrade without waiting for the owner. Each copy goes through the same
+   * redaction as the Dashboard copy, copies the owner deleted stay deleted, and a failure never
+   * stops startup: the Dashboard copy reports what is left. An unredacted schema v10 copy that
+   * cannot be rewritten (a conflict, a skip, or a redactor that cannot be built) is retired.
+   */
+  copyPendingMemoriesToKnowledge(): void {
+    const now = Date.now();
+    let principals: string[];
+    try {
+      principals = this.store.knowledge.principalsWithMemories(now);
+    } catch {
+      return;
+    }
+    for (const principalId of principals) {
+      try {
+        if (this.store.knowledge.pendingMemoryCopies(principalId, now) === 0) continue;
+        const cleaner = this.memoryCopyCleaner(principalId);
+        let cursor: string | undefined;
+        do {
+          const result = this.store.knowledge.migrateMemories({
+            principalId, dryRun: false, limit: KNOWLEDGE_MEMORY_MIGRATION_LIMITS.maxBatch, ...(cursor ? { cursor } : {}), cleaner
+          });
+          cursor = result.nextCursor;
+        } while (cursor);
+      } catch {
+        // Left for the owner's Dashboard copy, which reports the notes it cannot copy. An unredacted
+        // v10 copy is not left readable meanwhile: it is retired, failing closed.
+        try {
+          this.store.knowledge.retireUnrewrittenImportedCopies(principalId, Date.now());
+        } catch {
+          // Startup never stops on the copy.
+        }
+      }
+    }
+  }
+
+  /**
+   * The owner-initiated, bounded and idempotent copy of legacy memories into knowledge, from the
+   * Dashboard. Source memories are never deleted or changed.
+   */
+  migrateMemoriesToKnowledge(ownerId: string, input: KnowledgeMemoryMigrationInput): KnowledgeMemoryMigrationResult {
+    return this.store.knowledge.migrateMemories({
+      principalId: ownerId,
+      dryRun: input.dryRun,
+      limit: input.limit,
+      ...(input.cursor ? { cursor: input.cursor } : {}),
+      cleaner: this.memoryCopyCleaner(ownerId)
+    });
+  }
+
+  /**
+   * A workspace reaches repository-scoped knowledge only of its own checkouts (the primary and any
+   * added repository), as list and search already do: an item of another repository answers
+   * NOT_FOUND, the same as an unknown id. Unknown ids are left to the store, which answers as before.
+   */
+  private requireKnowledgeFromRepository(ownerId: string, record: WorkspaceRecord, ids: readonly string[]): void {
+    const keys = this.workspaceRepositoryKeys(record);
+    for (const id of ids) {
+      const scope = this.store.knowledge.itemRepositoryScope(ownerId, id);
+      if (scope && scope.repositoryKey !== null && !keys.has(scope.repositoryKey)) {
+        throw new HarnessError('NOT_FOUND', 'knowledge item not found', 404, false);
+      }
+    }
+  }
+
+  private workspaceRepositoryKeys(record: WorkspaceRecord): Set<string> {
+    return new Set([record.repositoryUrl, ...this.store.workspaceRepositories(record.id).map((entry) => entry.repositoryUrl)]
+      .filter((url): url is string => typeof url === 'string' && url.length > 0)
+      .map((repositoryUrl) => memoryRepositoryKey({ repositoryUrl })));
   }
 
   private requireArtifacts(): ArtifactStore {
@@ -1109,9 +2036,11 @@ export class WorkspaceService {
     // After leftover containers are gone, so no builder can still be writing below the packages root.
     if (this.config.packagesEnabled === true) await this.packages.reconcileStartup();
     await this.reconcileJobDirectories();
+    // Before any agent launches, so admission finds the knowledge copies of older memories.
+    this.copyPendingMemoriesToKnowledge();
     await this.agentManager?.start();
     this.reaper = setInterval(() => {
-      if (this.reaperRunning) return;
+      if (this.reaperRunning || this.reaperPaused) return;
       this.reaperRunning = true;
       void this.reapExpired().catch(() => undefined).finally(() => { this.reaperRunning = false; });
     }, this.config.reaperIntervalSeconds * 1_000);
@@ -1144,7 +2073,7 @@ export class WorkspaceService {
       if (hostConfig?.NetworkMode !== expectedNetwork) {
         await removeContainer(record.containerName).catch(() => undefined);
         if (record.networkProfile === 'dependency-access') {
-          const readiness = await this.networkProfileManager.checkAttestation().catch(() => ({ ok: false, reason: 'attestation probe failed' }));
+          const readiness = await this.confirmedFirewallAttestation(Date.now());
           if (!readiness.ok) {
             this.store.update(record.id, { containerName: null, status: 'NETWORK_QUARANTINED', error: `dependency-access network unavailable: ${readiness.reason}` });
             return;
@@ -1154,7 +2083,7 @@ export class WorkspaceService {
         return;
       }
       if (record.networkProfile === 'dependency-access') {
-        const readiness = await this.networkProfileManager.checkAttestation().catch(() => ({ ok: false, reason: 'attestation probe failed' }));
+        const readiness = await this.confirmedFirewallAttestation(Date.now());
         if (!readiness.ok) {
           await removeContainer(record.containerName).catch(() => undefined);
           this.store.update(record.id, { containerName: null, status: 'NETWORK_QUARANTINED', error: `dependency-access network unavailable: ${readiness.reason}` });
@@ -1215,10 +2144,22 @@ export class WorkspaceService {
     this.agentManager?.fence();
   }
 
+  /**
+   * Suspends or resumes the periodic reaper tick. A host-side test that mutates iptables directly
+   * cannot otherwise keep the reaper from attesting a half-applied ruleset and fencing a healthy
+   * workspace for drift it is about to repair itself. Attestation inside `workspace_open` and every
+   * other call path stays active, so quarantine on genuine drift is unchanged; only the background
+   * tick is held. A pass already running is allowed to finish.
+   */
+  setReaperPaused(paused: boolean): void {
+    this.reaperPaused = paused;
+  }
+
   async stop(): Promise<void> {
     this.beginShutdown();
     clearInterval(this.reaper);
-    await this.agentManager?.stop();
+    // Running wall-TTL captures and the drain captures share one bounded phase beside the agent stop.
+    await Promise.all([this.shutdownCheckpoints(), this.agentManager?.stop()]);
     await this.packageService?.shutdown();
   }
   /**
@@ -1353,6 +2294,9 @@ export class WorkspaceService {
    * and the recoverable window opens from the expiry itself rather than from the last tool activity.
    */
   private markExpiredRecoverable(claimed: WorkspaceRecord, now: number, error?: string): WorkspaceRecord | undefined {
+    // An expired workspace hosts no agent; its tool sandbox goes with the executor (startup reconciliation
+    // removes one this misses).
+    void this.agentSandboxes.remove(claimed.id).catch(() => undefined);
     return this.store.updateFenced(claimed.id, claimed.generation, ['REAPING'], {
       status: 'EXPIRED_RECOVERABLE',
       containerName: null,
@@ -1383,6 +2327,7 @@ export class WorkspaceService {
   }
 
   private async ensureCapacity(ownerId: string): Promise<void> {
+    this.heartbeatLiveWork(this.store.list(ownerId));
     const list = this.store.list(ownerId);
     const active = list.filter((record) => activeStatus.has(record.status));
     const now = Date.now();
@@ -1395,6 +2340,7 @@ export class WorkspaceService {
             await removeContainer(claimed.containerName).catch(() => undefined);
           }
           this.markExpiredRecoverable(claimed, now);
+          if (claimed.hardExpiresAt <= now) this.startCheckpoint({ ...claimed, containerName: null }, 'expiry');
         }
       }
     }
@@ -1802,8 +2748,31 @@ export class WorkspaceService {
     return updated;
   }
 
+  /**
+   * Expands `workspace_open({projectId})` from the owner's Project defaults. Another principal's
+   * project, or one that is gone, is NOT_FOUND; a field that would widen a default is FORBIDDEN.
+   * The expanded request is validated again with the public schema.
+   */
+  private resolveProjectOpen(ownerId: string, input: WorkspaceOpenRequest): { request: WorkspaceOpenRequest; summary: ProjectLaunchSummary } {
+    const metadata = this.metadata;
+    if (!metadata || input.projectId === undefined) throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
+    const record = metadata.projectDefaults.get(ownerId, input.projectId);
+    if (!record) throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
+    try {
+      const resolution = resolveProjectWorkspaceOpen(record, input, (environmentId) => metadata.activeProjectOfEnvironment(ownerId, environmentId));
+      return { request: TOOL_SCHEMA_BY_NAME.workspace_open.parse(resolution.request), summary: resolution.summary };
+    } catch (error) {
+      throw projectLaunchHarnessError(error);
+    }
+  }
+
   async open(ownerId: string, input: Record<string, unknown>): Promise<RunnerResponse> {
-    const request = TOOL_SCHEMA_BY_NAME.workspace_open.parse(input);
+    const callerRequest = TOOL_SCHEMA_BY_NAME.workspace_open.parse(input);
+    // A project launch expands into an ordinary request first, so every later step (fingerprint,
+    // skill-set plan, environment injection, clone) sees the same validated shape as a direct open.
+    const project = callerRequest.projectId === undefined ? undefined : this.resolveProjectOpen(ownerId, callerRequest);
+    const validatedRequest = project ? project.request : callerRequest;
+    const request = { ...validatedRequest, idempotencyKey: validatedRequest.idempotencyKey ?? generateIdempotencyKey() };
     // Lock-derived kits join the explicit toolkits before fingerprinting, so a replay with a different
     // lock is a different request and every later step sees one toolkit list.
     const kitLockPlan = planKitLockToolkits(request.kitLocks, {
@@ -1813,13 +2782,14 @@ export class WorkspaceService {
     const parsed = kitLockPlan.toolkits.length > 0
       ? { ...request, toolkits: [...request.toolkits, ...kitLockPlan.toolkits] }
       : request;
-    const requestFingerprint = computeWorkspaceOpenFingerprint(parsed);
+    const requestFingerprint = computeWorkspaceOpenFingerprint({ ...parsed, projectId: project?.summary.projectId });
+    const projectData = project ? { project: project.summary } : {};
     const prior = this.store.byIdempotency(ownerId, parsed.idempotencyKey);
     if (prior) {
       if (!workspaceOpenReplayMatches(prior, parsed, requestFingerprint)) {
         throw new HarnessError('CONFLICT', 'idempotency key reused with mismatched request parameters', 409, true);
       }
-      return { ok: prior.status === 'ACTIVE', message: 'Idempotent workspace result', data: this.openedWorkspaceData(prior, parsed), truncated: false };
+      return { ok: prior.status === 'ACTIVE', message: 'Idempotent workspace result', data: { ...this.openedWorkspaceData(prior, parsed), ...projectData }, truncated: false };
     }
     // Skill sets are resolved before a record, clone, or container exists, so an unknown set, a stale
     // generation, or an unusable member refuses the launch instead of dropping the selection.
@@ -1856,13 +2826,14 @@ export class WorkspaceService {
         if (!workspaceOpenReplayMatches(replay, parsed, requestFingerprint)) {
           throw new HarnessError('CONFLICT', 'idempotency key reused with mismatched request parameters', 409, true);
         }
-        return { ok: replay.status === 'ACTIVE', message: 'Idempotent workspace result', data: this.openedWorkspaceData(replay, parsed), truncated: false };
+        return { ok: replay.status === 'ACTIVE', message: 'Idempotent workspace result', data: { ...this.openedWorkspaceData(replay, parsed), ...projectData }, truncated: false };
       }
       if (error instanceof ActiveWorkspaceLimitReachedError) {
         throw this.activeWorkspaceLimitError(error.active, error.limit);
       }
       throw error;
     }
+    if (project) this.metadata?.projectDefaults.bindWorkspace(ownerId, project.summary.projectId, workspaceId, now);
     try {
       let environment: Record<string, string> = {};
       const hasGlobals = Boolean(this.metadata?.hasActiveGlobalSecrets(ownerId));
@@ -1957,7 +2928,8 @@ export class WorkspaceService {
         message: 'Workspace opened',
         data: {
           ...this.withOpenedLifetime(this.publicWorkspaceRecord(active), active, parsed),
-          ...(guidance ? { repositoryContext: repositoryGuidanceSummary(guidance.snapshot) } : {})
+          ...(guidance ? { repositoryContext: repositoryGuidanceSummary(guidance.snapshot) } : {}),
+          ...projectData
         },
         truncated: false
       };
@@ -2643,6 +3615,183 @@ export class WorkspaceService {
     return record;
   }
 
+  /**
+   * Starts the workspace's emergency checkpoint unless it already has one. It runs beside the reaper, so
+   * a slow capture never delays enforcing another workspace's wall TTL. A pre-expiry capture that fails
+   * (the executor may be removed under it at the deadline) frees the slot, so the expiry trigger retries
+   * it from the retained checkout. The hard wall TTL triggers it here, and a graceful drain takes its own
+   * bounded pass (`shutdownCheckpoints`); an idle expiry and an explicit close keep or discard the checkout as before.
+   */
+  private startCheckpoint(record: WorkspaceRecord, trigger: CheckpointTrigger): void {
+    if (!this.artifacts || this.checkpointed.has(record.id)) return;
+    this.checkpointed.add(record.id);
+    const retryAfterExpiry = () => {
+      if (trigger !== 'pre-expiry' || this.checkpointShutdown.signal.aborted) return;
+      this.checkpointed.delete(record.id);
+      // The deadline may have passed while this capture ran; the expiry trigger then already saw the slot taken.
+      const current = this.store.byId(record.id);
+      if (current?.status === 'EXPIRED_RECOVERABLE' && current.hardExpiresAt <= Date.now()) this.startCheckpoint({ ...current, containerName: null }, 'expiry');
+    };
+    const task: Promise<void> = this.emergencyCheckpoint(record, trigger, { signal: this.checkpointShutdown.signal })
+      .then((captured) => { if (!captured) retryAfterExpiry(); }, () => { retryAfterExpiry(); })
+      .finally(() => { this.checkpointTasks.delete(task); });
+    this.checkpointTasks.add(task);
+  }
+
+  /**
+   * The checkpoint phase of a graceful stop. It waits for wall-TTL captures already running and takes a
+   * best-effort `drain` checkpoint of every workspace with a running executor that has none yet: the
+   * workspace and its checkout outlive the stop, so this only adds a restore point for uncommitted work (a
+   * clean or unchanged checkout stores nothing). Drain captures take the same safe path and audit events as
+   * the wall-TTL checkpoint, at most `DRAIN_CHECKPOINT_CONCURRENCY` at once. After
+   * `DRAIN_CHECKPOINT_BUDGET_MS` one shared signal aborts every capture still running, each audited as
+   * failed, and the phase never waits past that budget plus a short ceiling, so the stop stays within the
+   * container's shutdown grace.
+   */
+  private async shutdownCheckpoints(): Promise<void> {
+    const controller = this.checkpointShutdown;
+    const queue = this.artifacts
+      ? this.store.active().filter((record) => record.status === 'ACTIVE' && record.containerName && !this.checkpointed.has(record.id))
+      : [];
+    if (queue.length === 0 && this.checkpointTasks.size === 0) return;
+    const deadline = Date.now() + DRAIN_CHECKPOINT_BUDGET_MS;
+    const abort = setTimeout(() => controller.abort(), DRAIN_CHECKPOINT_BUDGET_MS);
+    const capture = async () => {
+      for (let next = queue.shift(); next && !controller.signal.aborted; next = queue.shift()) {
+        this.checkpointed.add(next.id);
+        await this.emergencyCheckpoint(next, 'drain', { signal: controller.signal, timeBudgetMs: deadline - Date.now() - 1_000 }).catch(() => false);
+      }
+    };
+    let release: () => void = () => undefined;
+    const ceiling = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, DRAIN_CHECKPOINT_BUDGET_MS + 500);
+      release = () => { clearTimeout(timer); resolve(); };
+    });
+    const work = Promise.allSettled([
+      this.settleCheckpoints(),
+      ...Array.from({ length: Math.min(DRAIN_CHECKPOINT_CONCURRENCY, queue.length) }, capture)
+    ]);
+    try {
+      // An aborted Docker call may be slow to return; the stop does not wait for it.
+      await Promise.race([work, ceiling]);
+    } finally {
+      clearTimeout(abort);
+      release();
+    }
+  }
+
+  /** The ID of the workspace's latest stored checkpoint when it carries exactly `patch`, compared by digest. */
+  private unchangedCheckpoint(artifacts: ArtifactStore, record: WorkspaceRecord, view: WorkspaceRecord, patch: string): string | undefined {
+    try {
+      const latest = artifacts.latestForWorkspace(record.ownerId, {
+        workspaceId: record.id, repositoryId: view.repositoryScope?.id, logicalNamePrefix: checkpointNamePrefix(record.id, view.repositoryScope?.alias)
+      });
+      if (!latest) return undefined;
+      return checkpointPatchDigest(artifacts.readPayload(record.ownerId, latest.artifactId).content) === patchDigest(patch) ? latest.artifactId : undefined;
+    } catch {
+      // An unreadable earlier checkpoint is no reason to skip this one.
+      return undefined;
+    }
+  }
+
+  /** Waits for running checkpoints; shutdown and tests use it so no capture helper outlives its caller. */
+  private async settleCheckpoints(): Promise<void> {
+    while (this.checkpointTasks.size > 0) await Promise.allSettled([...this.checkpointTasks]);
+  }
+
+  /**
+   * Captures every checkout of the workspace into a retained artifact: tracked changes and untracked
+   * files Git does not ignore, as a patch built by the worker in the executor or an offline read-only
+   * helper. Git metadata, credential-shaped files, binary and oversized files are skipped and listed,
+   * the environment is never read, and the patch passes the workspace secret redactor before it is
+   * stored. Returns whether every checkout was captured (an empty change set counts as captured).
+   */
+  private async emergencyCheckpoint(
+    record: WorkspaceRecord,
+    trigger: CheckpointTrigger,
+    options: { signal?: AbortSignal; timeBudgetMs?: number } = {}
+  ): Promise<boolean> {
+    const artifacts = this.requireArtifacts();
+    const repositories = this.store.workspaceRepositories(record.id);
+    const views = repositories.length === 0 ? [record] : repositories.map((entry) => scopedRecordView(record, entry));
+    let complete = true;
+    for (const view of views) {
+      try {
+        if (options.signal?.aborted) throw new Error('the runner stopped before the checkpoint finished');
+        const response = await this.runRecoveryWorker(view, 'workspace_recover', {
+          mode: 'checkpoint',
+          maxFileBytes: CHECKPOINT_MAX_FILE_BYTES,
+          maxTotalBytes: checkpointPatchBudget(this.config.maxArtifactBytes, this.workerResponseMaxBytes()),
+          timeBudgetMs: Math.max(1_000, Math.min(CHECKPOINT_TIME_BUDGET_MS, options.timeBudgetMs ?? CHECKPOINT_TIME_BUDGET_MS))
+        }, options.signal);
+        if (!response.ok) throw new Error(response.error?.message ?? response.message);
+        const redactor = this.getRedactor(record.id);
+        const parsed = WorkerCheckpointSchema.parse(response.data);
+        const checkpoint = {
+          ...parsed,
+          patch: redactor.sanitizeString(parsed.patch),
+          skipped: parsed.skipped.map((entry) => ({ path: redactor.sanitizeString(entry.path), reason: entry.reason }))
+        };
+        if (!checkpoint.patch && checkpoint.skippedCount === 0) continue;
+        if (trigger === 'drain') {
+          // A graceful stop repeats on every restart; an unchanged checkout already has this restore point.
+          const unchanged = this.unchangedCheckpoint(artifacts, record, view, checkpoint.patch);
+          if (unchanged) {
+            this.auditWorkspaceOutcome(record.ownerId, 'workspace.checkpoint_unchanged', view, { trigger, artifactId: unchanged });
+            continue;
+          }
+        }
+        const capturedAt = Date.now();
+        const rendered = checkpointArtifact({
+          workspaceId: record.id, repositoryAlias: view.repositoryScope?.alias, trigger, capturedAt, hardExpiresAt: record.hardExpiresAt, checkpoint
+        });
+        const artifact = artifacts.create(record.ownerId, {
+          logicalName: rendered.logicalName,
+          content: rendered.content,
+          workspaceId: record.id,
+          ...(view.repositoryScope ? { repositoryId: view.repositoryScope.id, repositoryAlias: view.repositoryScope.alias } : {})
+        }, (database, _owner, created) => {
+          this.metadata?.recordAuditInTransaction(
+            database, record.ownerId, 'artifact.created', 'artifact', created.artifactId,
+            created.generation, { sizeBytes: created.sizeBytes, ...(created.repositoryId ? { repositoryId: created.repositoryId } : {}) }
+          );
+        });
+        this.auditWorkspaceOutcome(record.ownerId, 'workspace.checkpoint_created', view, {
+          trigger, artifactId: artifact.artifactId, files: checkpoint.files, skippedFiles: checkpoint.skippedCount
+        });
+      } catch (error) {
+        complete = false;
+        const reason = this.getRedactor(record.id).sanitizeString(error instanceof Error ? error.message : String(error)).slice(0, 500);
+        this.auditWorkspaceOutcome(record.ownerId, 'workspace.checkpoint_failed', view, { trigger, reason });
+      }
+    }
+    return complete;
+  }
+
+  /**
+   * Refreshes the idle lease of every active workspace with live work: a running agent, task, operation or
+   * terminal, or a shell or session used within the idle TTL. It is the same activity refresh a tool call makes, so it only moves
+   * `expiresAt` and `lastActivityAt`, keeps the generation, and never passes `hardExpiresAt`; the wall TTL
+   * still ends the workspace. A workspace whose work has stopped idles out from its last refresh.
+   */
+  private heartbeatLiveWork(records: readonly WorkspaceRecord[]): void {
+    const now = Date.now();
+    for (const record of records) {
+      if (record.status !== 'ACTIVE' || record.hardExpiresAt <= now) continue;
+      const idleWindowMs = (record.idleTtlSeconds ?? this.config.idleTtlSeconds) * 1_000;
+      // A parked agent keeps its workspace until its approval's deadline, so an approve can continue it there.
+      const live = this.agentManager?.hasActiveAgents(record.ownerId, record.id) === true
+        || this.agentManager?.hasParkedAgents(record.ownerId, record.id) === true
+        || this.operations.hasLiveWork(record.id, idleWindowMs, now);
+      if (!live) continue;
+      try {
+        this.touch(record);
+      } catch {
+        // The lifecycle moved since the read; the next pass sees the new record.
+      }
+    }
+  }
+
   private touch(record: WorkspaceRecord): WorkspaceRecord {
     if (record.status === 'EXPIRED_RECOVERABLE' || record.status === 'NETWORK_QUARANTINED') return record;
     const now = Date.now();
@@ -2809,13 +3958,18 @@ export class WorkspaceService {
     return { snapshot, reused: false };
   }
 
+  /** The stdout cap a worker call is read under; a response past it is cut and fails to parse. */
+  private workerResponseMaxBytes(): number {
+    return Math.min(67_108_864, Math.max(this.config.maxOutputBytes, 262_144) * 6 + 8_192);
+  }
+
   private async runWorker(
     record: WorkspaceRecord,
     /**
      * `skills_roster` is executed by the worker but is not a public operation: it feeds the suggestion
      * engine rather than a caller, so it stays out of the shared operation enum and is named here.
      */
-    operation: RunnerOperation | 'skills_roster' | 'workspace_bootstrap_context',
+    operation: RunnerOperation | 'skills_roster' | 'workspace_bootstrap_context' | 'mission_git',
     input: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<RunnerResponse> {
@@ -2831,7 +3985,7 @@ export class WorkspaceService {
       : (operation === 'hooks_run' ? COMMAND_MAX_TIMEOUT_MS : 60_000) + 5_000;
     const operationId = (typeof input.operationId === 'string' && input.operationId) || opaqueId('op');
     const pidFile = `/tmp/cloud-harness-operations/${operationId}.pid`;
-    const jsonMaxBytes = Math.min(67_108_864, Math.max(this.config.maxOutputBytes, 262_144) * 6 + 8_192);
+    const jsonMaxBytes = this.workerResponseMaxBytes();
     this.operations.registerGenericOperation({
       id: operationId,
       workspaceId: record.id,
@@ -2907,7 +4061,7 @@ export class WorkspaceService {
     }
     const helperName = `chm-rec-${record.id.slice(3, 15)}-${randomBytes(4).toString('hex')}`;
     const mode = writable ? 'rw' : 'ro';
-    const jsonMaxBytes = Math.min(67_108_864, Math.max(this.config.maxOutputBytes, 262_144) * 6 + 8_192);
+    const jsonMaxBytes = this.workerResponseMaxBytes();
     try {
       const result = await runDocker([
         'run', '-i', '--rm', '--name', helperName,
@@ -3045,12 +4199,23 @@ export class WorkspaceService {
     if (this.repairingExecutors.has(record.id)) {
       throw new HarnessError('UNAVAILABLE', `executor could not be paused for ${purpose}: it is being recovered; retry shortly`, 503, true);
     }
+    if (this.agentSandboxes.creating(record.id)) {
+      throw new HarnessError('UNAVAILABLE', `executor could not be paused for ${purpose}: the agent tool sandbox is starting; retry shortly`, 503, true);
+    }
     this.pausedExecutors.add(record.id);
     try {
       const paused = await runDocker(['pause', containerName], { timeoutMs: 30_000, maxBytes: 8_192 }).catch(() => undefined);
       if (paused?.exitCode !== 0) {
         await this.resumeExecutor(containerName);
         throw new HarnessError('UNAVAILABLE', `executor could not be paused for ${purpose}`, 503, true);
+      }
+      // The agent tool sandbox mounts the same tree, so it is removed rather than paused: nothing an agent
+      // started there can write meanwhile, and the next agent tool call recreates it.
+      try {
+        await this.agentSandboxes.remove(record.id);
+      } catch {
+        await this.resumeExecutor(containerName);
+        throw new HarnessError('UNAVAILABLE', `the agent tool sandbox could not be stopped for ${purpose}`, 503, true);
       }
       let value: T | undefined;
       let actionError: unknown;
@@ -3192,16 +4357,25 @@ export class WorkspaceService {
   private async currentHead(record: WorkspaceRecord, signal?: AbortSignal, revision = 'HEAD'): Promise<string> {
     const revParse = revision === 'HEAD' ? ['rev-parse', 'HEAD'] : ['rev-parse', '--verify', '--quiet', `${revision}^{commit}`];
     const unresolved = revision === 'HEAD' ? 'current Git HEAD could not be determined' : `Git revision ${revision} could not be resolved`;
+    const result = await this.runCheckoutGit(record, revParse, 8_192, signal);
+    if (result.exitCode !== 0) throw new HarnessError('CONFLICT', unresolved, 409, false);
+    return result.stdout.trim();
+  }
+
+  /**
+   * Runs a read-only Git command in the checkout: in the executor when it runs, else in a one-shot
+   * network-disabled helper that mounts the checkout read-only. Hooks and pagers are off.
+   */
+  private async runCheckoutGit(record: WorkspaceRecord, gitArgs: string[], maxBytes: number, signal?: AbortSignal): Promise<CommandResult> {
+    const options = { timeoutMs: 30_000, maxBytes, ...(signal ? { signal } : {}) };
     if (record.containerName) {
-      const result = await runDocker([
-        'exec', ...scopedWorkdirArgs(record), record.containerName, 'git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', ...revParse
-      ], { timeoutMs: 30_000, maxBytes: 8_192, ...(signal ? { signal } : {}) });
-      if (result.exitCode !== 0) throw new HarnessError('CONFLICT', unresolved, 409, false);
-      return result.stdout.trim();
+      return await runDocker([
+        'exec', ...scopedWorkdirArgs(record), record.containerName, 'git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', ...gitArgs
+      ], options);
     }
     const helperName = `chm-hd-${record.id.slice(3, 15)}-${randomBytes(4).toString('hex')}`;
     try {
-      const result = await runDocker([
+      return await runDocker([
         'run', '--rm', '--name', helperName,
         '--label', 'cloud-harness.ephemeral=true',
         '--network', 'none', '--user', '10001:10001', '--read-only',
@@ -3209,10 +4383,8 @@ export class WorkspaceService {
         '--workdir', checkoutContainerPath(record),
         '--entrypoint', 'git',
         this.config.executorImage,
-        '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', ...revParse
-      ], { timeoutMs: 30_000, maxBytes: 8_192, ...(signal ? { signal } : {}) });
-      if (result.exitCode !== 0) throw new HarnessError('CONFLICT', unresolved, 409, false);
-      return result.stdout.trim();
+        '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', ...gitArgs
+      ], options);
     } finally {
       await removeContainer(helperName);
     }
@@ -3322,8 +4494,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
    * exists), and command tools that take a `cwd` are rebased onto the chosen checkout.
    */
   private scopeRecordForOperation(record: WorkspaceRecord, operation: RunnerOperation, validated: Record<string, unknown>): WorkspaceRecord {
-    // Owner- and workspace-scoped memories do not belong to a checkout, so only a repository-scoped
-    // memory call falls back to the primary repository.
+    // Owner-, project- and workspace-scoped memories and knowledge do not belong to a checkout, so only
+    // a repository-scoped call falls back to the primary repository.
     const primaryDefault = REPOSITORY_PRIMARY_DEFAULT.has(operation)
       && (!MEMORY_OPERATIONS.has(operation) || validated.scope === 'repository');
     const mode = REPOSITORY_SELECTOR_REQUIRED.has(operation) ? 'required' : primaryDefault ? 'primary' : 'optional';
@@ -3997,7 +5169,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
 
   /** `resultTarget` labels the stored async result for the `bash` workspace target, as its sync result is. */
   private async handleExecRun(record: WorkspaceRecord, validated: Record<string, unknown>, signal?: AbortSignal, resultTarget?: 'workspace'): Promise<RunnerResponse> {
-    const command = validated.command as string;
+    // A structured argv (validated.argv) carries no shell command; only the shell form may be privileged.
+    const command = typeof validated.command === 'string' ? validated.command : undefined;
     const cwd = ((validated.cwd as string) || '.').replaceAll('\\', '/').replace(/^\/+/, '').replace(/\/+$/, '') || '.';
     const timeoutMs = (validated.timeoutMs as number) || 60_000;
     const maxOutputBytes = (validated.maxOutputBytes as number) || this.config.maxOutputBytes;
@@ -4007,6 +5180,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     const grantCwd = record.repositoryScope ? (cwd === '.' ? record.repositoryScope.subpath : `${record.repositoryScope.subpath}/${cwd}`) : cwd;
 
     if (privileged) {
+      if (command === undefined) throw new HarnessError('INVALID_INPUT', 'privileged commands take a shell command, not argv', 400, false);
       if (!hasOperatorDashboard(this.config.authMode)) {
         throw new HarnessError('FORBIDDEN', `Privileged execution requires Cloudflare Access operator dashboard approval and is disabled in ${this.config.authMode ?? 'owner-bearer'} mode`, 403, false);
       }
@@ -4596,24 +5770,29 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
   }
 
   /**
-   * `internal` is never reachable from the public API: only in-process callers (the coding engine) pass
-   * it. `pushVerifier` makes a `git_push` decide the staged commit before anything is sent.
+   * `pushVerifier` is never reachable from the public API: only in-process callers (the coding engine) pass
+   * it, and it makes a `git_push` decide the staged commit before anything is sent. `budgetMs` is how long the
+   * API waits for this request (the only field the HTTP route sets), so work that answers with partial results,
+   * such as repository listing, can finish inside it.
    */
   async execute(
     principal: PrincipalSelector | string,
     operation: RunnerOperation,
     input: Record<string, unknown>,
     signal?: AbortSignal,
-    internal: { pushVerifier?: PushVerifier } = {}
+    internal: { pushVerifier?: PushVerifier; budgetMs?: number | undefined } = {}
   ): Promise<RunnerResponse> {
     const ownerId = this.store.resolvePrincipal(typeof principal === 'string' ? { kind: 'owner', ownerId: principal } : principal);
     RunnerOperationSchema.parse(operation);
-    const validated = TOOL_SCHEMA_BY_NAME[operation].parse(input) as Record<string, unknown>;
+    const validated = withGeneratedIdempotencyKey(operation, TOOL_SCHEMA_BY_NAME[operation].parse(input) as Record<string, unknown>);
     if (operation === 'workspace_open') return await this.open(ownerId, validated);
     if (operation === 'workspace_list') return this.list(ownerId, validated);
     // Repository creation is not bound to a workspace: the repository does not exist yet.
     if (operation === 'github_repository_create') {
       return await this.repositoryCreator.create(ownerId, validated as GitHubRepositoryCreateInput, signal);
+    }
+    if (operation === 'github_repositories_list') {
+      return await this.repositoryLister.list(ownerId, validated as GitHubRepositoriesListInput, { budgetMs: internal.budgetMs });
     }
     if (operation === 'secrets_list') return this.secretsList(ownerId, validated);
     if (operation === 'bash' && validated.target === 'toolbox') return await this.runToolbox(ownerId, validated, signal);
@@ -4667,8 +5846,13 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       };
     }
     if (operation === 'operation_wait') {
-      const opId = this.ownedOperation(ownerId, validated.operationId as string).id;
       const timeoutMs = (validated.timeoutMs as number) || 60_000;
+      if (validated.missionId !== undefined) {
+        throw new HarnessError('NOT_SUPPORTED', 'missions are not available on this instance', 400, false);
+      }
+      if (validated.approvalId !== undefined) return await this.waitForApproval(ownerId, validated.approvalId as string, timeoutMs);
+      if (validated.agentId !== undefined) return await this.waitForAgent(ownerId, validated.agentId as string, timeoutMs);
+      const opId = this.ownedOperation(ownerId, validated.operationId as string).id;
       const startTime = Date.now();
       while (Date.now() - startTime < timeoutMs) {
         const op = this.operations.getGenericOperation(opId);
@@ -4813,14 +5997,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         rec = this.requireWorkspace(ownerId, workspaceId, false, true);
       } catch (error) {
         if (workspaceId !== undefined || !(error instanceof HarnessError) || error.code !== 'NOT_FOUND') throw error;
-        const data: PrincipalCapabilityResult = { workspaceId: null, repository: null, githubRepositoryCreate, workspaceLifetime: this.workspaceLifetimeCapability() };
+        const projects = this.projectCapabilities(ownerId);
+        const data: PrincipalCapabilityResult = { workspaceId: null, repository: null, githubRepositoryCreate, workspaceLifetime: this.workspaceLifetimeCapability(), ...(projects ? { projects } : {}) };
         return { ok: true, message: 'Principal capabilities retrieved (no active workspace)', data, truncated: false };
       }
       const caps = this.computeWorkspaceCapabilities(this.resolveRepositoryView(rec, validated, 'primary', operation).scoped);
       return {
         ok: true,
         message: 'Workspace capabilities retrieved',
-        data: { ...caps, githubRepositoryCreate, workspaceLifetime: this.workspaceLifetimeCapability() },
+        data: { ...caps, githubRepositoryCreate, workspaceLifetime: this.workspaceLifetimeCapability(), ...this.projectCapabilityField(ownerId) },
         truncated: false
       };
     }
@@ -5077,7 +6262,22 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
     if (AgentManager.isPublicOperation(operation)) {
       if (!this.agentManager) throw new HarnessError('UNAVAILABLE', 'agent execution is not configured', 503, false);
+      if (operation === 'agent_spawn' && validated.projectId !== undefined) {
+        return await this.spawnFromProject(ownerId, validated);
+      }
       const targetWorkspace = this.requireWorkspace(ownerId, workspaceId, false, true);
+      // A workspace opened from a Project keeps that project's narrow-only agent defaults even when
+      // the call names only the workspace; one whose project is gone admits no new agent.
+      if (operation === 'agent_spawn' && this.metadata?.projectDefaults.hasWorkspaceBinding(ownerId, targetWorkspace.id)) {
+        const bound = this.metadata.projectDefaults.projectOfWorkspace(ownerId, targetWorkspace.id);
+        if (bound === null) {
+          throw new HarnessError('CONFLICT', 'the project this workspace was opened from no longer exists; open a new workspace to start an agent', 409, false);
+        }
+        return await this.spawnFromProject(ownerId, { ...validated, projectId: bound, workspaceId: targetWorkspace.id });
+      }
+      if (operation === 'agent_spawn' && validated.recipes !== undefined) {
+        throw new HarnessError('INVALID_INPUT', 'recipes select from the task recipes of a project; pass projectId or spawn in a workspace opened from a project', 400, false);
+      }
       // A spawn's guidance selector is normalized to the stable id (or dropped for a single repository,
       // keeping its idempotency payload unchanged) and an unknown repository is refused before admission.
       if (operation === 'agent_spawn' && validated.repositoryId !== undefined) {
@@ -5296,6 +6496,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       const expectedGen = typeof validated.expectedGeneration === 'number' ? validated.expectedGeneration : 0;
       let mem;
       try {
+        const copy = this.memoryCopyOption(ownerId, { scope, workspaceId: scope === 'workspace' ? record.id : null });
         if (expectedGen === 0) {
           mem = this.store.createMemory({
             principalId: ownerId,
@@ -5306,7 +6507,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
             content: validated.content as string,
             ...(Array.isArray(validated.tags) ? { tags: validated.tags as string[] } : {}),
             ...(typeof validated.retentionSeconds === 'number' ? { retentionSeconds: validated.retentionSeconds } : {})
-          });
+          }, copy);
         } else {
           mem = this.store.updateMemory({
             principalId: ownerId,
@@ -5318,7 +6519,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
             ...(Array.isArray(validated.tags) ? { tags: validated.tags as string[] } : {}),
             ...(typeof validated.retentionSeconds === 'number' ? { retentionSeconds: validated.retentionSeconds } : {}),
             expectedGeneration: expectedGen
-          });
+          }, copy);
         }
         this.auditWorkspaceMutation(ownerId, 'memory.written', record, { name: String(validated.name), scope, generation: mem.generation });
       } catch (err: unknown) {
@@ -5415,14 +6616,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Memory note deleted', data: { deleted: true }, truncated: false };
     }
     if (operation === 'knowledge_create') {
-      const scope = (validated.scope || 'workspace') as 'owner' | 'project' | 'workspace';
-      const kind = (validated.kind || 'memory') as 'memory' | 'journal';
+      const scope = (validated.scope || 'workspace') as KnowledgeScope;
+      const kind = (validated.kind || 'memory') as KnowledgeKind;
       const item = this.store.knowledge.createItem({
         principalId: ownerId,
         kind,
         scope,
         projectId: scope === 'project' ? (validated.projectId as string ?? null) : null,
         workspaceId: scope === 'workspace' ? record.id : null,
+        repositoryKey: scope === 'repository' ? memoryRepositoryKey(record) : null,
         title: validated.title as string,
         content: validated.content as string,
         journalType: validated.journalType as any,
@@ -5436,6 +6638,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge item created', data: item, truncated: false };
     }
     if (operation === 'knowledge_read') {
+      this.requireKnowledgeFromRepository(ownerId, record, [validated.id as string]);
       const item = this.store.knowledge.readItem({ principalId: ownerId, id: validated.id as string });
       if (!item) {
         throw new HarnessError('NOT_FOUND', 'knowledge item not found', 404, false);
@@ -5443,6 +6646,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge item read', data: item, truncated: false };
     }
     if (operation === 'knowledge_update') {
+      this.requireKnowledgeFromRepository(ownerId, record, [validated.id as string]);
       const res = this.store.knowledge.updateItem({
         principalId: ownerId,
         id: validated.id as string,
@@ -5461,6 +6665,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge item updated', data: res.item, truncated: false };
     }
     if (operation === 'knowledge_delete') {
+      this.requireKnowledgeFromRepository(ownerId, record, [validated.id as string]);
       const res = this.store.knowledge.deleteItem({
         principalId: ownerId,
         id: validated.id as string,
@@ -5473,13 +6678,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge item deleted', data: { deleted: true }, truncated: false };
     }
     if (operation === 'knowledge_list') {
-      const scope = validated.scope as 'owner' | 'project' | 'workspace' | undefined;
+      const scope = validated.scope as KnowledgeScope | undefined;
       const { items, nextCursor } = this.store.knowledge.listItems({
         principalId: ownerId,
         ...(validated.kind ? { kind: validated.kind as any } : {}),
         ...(scope ? { scope } : {}),
         ...(validated.projectId ? { projectId: validated.projectId as string } : {}),
         workspaceId: scope === 'workspace' ? record.id : null,
+        // Repository-scoped knowledge of other repositories stays out of a workspace's answers.
+        repositoryKey: memoryRepositoryKey(record),
         ...(validated.journalType ? { journalType: validated.journalType as any } : {}),
         ...(Array.isArray(validated.tags) ? { tags: validated.tags as string[] } : {}),
         ...(validated.tagMatch ? { tagMatch: validated.tagMatch as any } : {}),
@@ -5495,7 +6702,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       };
     }
     if (operation === 'knowledge_search') {
-      const scope = validated.scope as 'owner' | 'project' | 'workspace' | undefined;
+      const scope = validated.scope as KnowledgeScope | undefined;
       const { results, nextCursor } = this.store.knowledge.searchItems({
         principalId: ownerId,
         query: validated.query as string,
@@ -5503,6 +6710,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         ...(scope ? { scope } : {}),
         ...(validated.projectId ? { projectId: validated.projectId as string } : {}),
         workspaceId: scope === 'workspace' ? record.id : null,
+        repositoryKey: memoryRepositoryKey(record),
         ...(validated.journalType ? { journalType: validated.journalType as any } : {}),
         ...(Array.isArray(validated.tags) ? { tags: validated.tags as string[] } : {}),
         ...(validated.tagMatch ? { tagMatch: validated.tagMatch as any } : {}),
@@ -5518,6 +6726,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       };
     }
     if (operation === 'knowledge_link') {
+      this.requireKnowledgeFromRepository(ownerId, record, [validated.sourceId as string, validated.targetId as string]);
       const link = this.store.knowledge.createLink({
         principalId: ownerId,
         sourceId: validated.sourceId as string,
@@ -5528,6 +6737,12 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { ok: true, message: 'Knowledge link created', data: link, truncated: false };
     }
     if (operation === 'knowledge_unlink') {
+      const endpoints = typeof validated.linkId === 'string' ? this.store.knowledge.linkEndpoints(ownerId, validated.linkId) : undefined;
+      this.requireKnowledgeFromRepository(ownerId, record, [
+        ...(endpoints ? [endpoints.sourceId, endpoints.targetId] : []),
+        ...(typeof validated.sourceId === 'string' ? [validated.sourceId] : []),
+        ...(typeof validated.targetId === 'string' ? [validated.targetId] : [])
+      ]);
       const unlinked = this.store.knowledge.deleteLink({
         principalId: ownerId,
         ...(typeof validated.linkId === 'string' ? { linkId: validated.linkId } : {}),
@@ -5545,7 +6760,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         ...(typeof validated.depth === 'number' ? { depth: validated.depth } : {}),
         ...(typeof validated.maxNodes === 'number' ? { maxNodes: validated.maxNodes } : {}),
         ...(Array.isArray(validated.kinds) ? { kinds: validated.kinds as any } : {}),
-        ...(typeof validated.projectId === 'string' ? { projectId: validated.projectId } : {})
+        ...(typeof validated.projectId === 'string' ? { projectId: validated.projectId } : {}),
+        repositoryKeys: [...this.workspaceRepositoryKeys(record)]
       });
       return {
         ok: true,
@@ -5909,6 +7125,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         }
       }
       return response;
+    }
+    if (operation === 'task_recipe') {
+      return await this.handleTaskRecipe(record, validated, signal);
     }
     if (operation === 'exec_run' || operation === 'bash') {
       validated.maxOutputBytes = Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes);
@@ -6596,8 +7815,30 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     // A selected checkout is the read root, with the same confinement the file tools get from the worker.
     const view = this.resolveRepositoryView(record, { repositoryId: input.repositoryId }, 'optional', 'artifacts_snapshot').scoped;
     const repositoryRoot = await this.verifiedCheckoutPath(view);
-    const content = await readVerifiedWorkspaceFile(repositoryRoot, input.path, this.config.maxArtifactBytes);
+    const content = await this.readCheckoutFile(view, repositoryRoot, input.path, this.config.maxArtifactBytes);
     return { ownerId, content, ...(view.repositoryScope ? { repository: view.repositoryScope } : {}) };
+  }
+
+  /**
+   * Reads one checkout file on the host. A file the runner may not open (the workspace tools write
+   * owner-only files as the executor user) is read as that user by the no-network helper instead, under
+   * the same link, file-type, size and confinement checks. A file neither can read is FORBIDDEN.
+   */
+  private async readCheckoutFile(view: WorkspaceRecord, checkoutPath: string, path: string, maxBytes: number): Promise<Buffer> {
+    try {
+      return await readVerifiedWorkspaceFile(checkoutPath, path, maxBytes);
+    } catch (error) {
+      if (!isRunnerPermissionDenied(error)) throw error;
+    }
+    const relativePath = relative(checkoutPath, resolve(checkoutPath, path));
+    const [read] = await this.executorFiles().read({ workspaceId: view.id, workspacePath: view.workspacePath, checkoutPath, paths: [relativePath], maxBytes });
+    if (read?.status === 'ok' && read.content) return read.content;
+    throw executorFileReadError(read && read.status !== 'ok' ? read.status : 'missing');
+  }
+
+  private executorFiles(): ExecutorFileReader {
+    this.executorFilesReader ??= new ExecutorFileReader({ image: this.config.executorImage, instanceId: this.instanceId });
+    return this.executorFilesReader;
   }
 
   async snapshotArtifact(
@@ -7040,10 +8281,12 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
     }
     if (claimed.containerName) await removeContainer(claimed.containerName);
+    await this.agentSandboxes.remove(claimed.id);
     await this.safeRemovePath(claimed.workspacePath);
     this.store.deleteSecretSnapshot(claimed.id);
     this.store.reapWorkspaceMemories(claimed.ownerId, claimed.id);
     this.redactorCache.delete(claimed.id);
+    this.checkpointed.delete(claimed.id);
     this.guidanceCache.delete(claimed.id);
     for (const key of this.guidanceCache.keys()) {
       if (key.startsWith(`${claimed.id}:`)) this.guidanceCache.delete(key);
@@ -7063,6 +8306,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
    */
   private async autoCloseBlocker(record: WorkspaceRecord): Promise<string | undefined> {
     if (this.agentManager?.hasActiveAgents(record.ownerId, record.id)) return 'agents are still running';
+    if (this.agentManager?.hasParkedAgents(record.ownerId, record.id)) return 'an agent is waiting for an owner approval';
     const repositories = this.store.workspaceRepositories(record.id);
     if (repositories.length === 0) return await this.checkoutCloseBlocker(record);
     // Every checkout of a multi-repository workspace is checked; the reasons name each blocked repository.
@@ -7274,12 +8518,39 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     if (idle && swept && this.idleDockerSweepsOwed > 0) this.idleDockerSweepsOwed -= 1;
   }
 
+  /**
+   * The firewall verdict the reaper and startup reconciliation quarantine on. An observed violation is returned at once, so real drift is fenced on
+   * the first probe. A result that could not observe the host (probe timeout, Docker unavailable) is
+   * re-attested once, immediately and through the same serialized attestation queue, and only a second
+   * failure fences; its reason then names both attempts. One transient Docker failure therefore never
+   * quarantines healthy workspaces, while a persistent one still fails closed within one extra probe.
+   */
+  private async confirmedFirewallAttestation(now: number): Promise<{ ok: boolean; reason?: string }> {
+    const attest = async (): Promise<FirewallAttestationResult> =>
+      await this.networkProfileManager.checkAttestation().catch((err: unknown) => ({
+        ok: false,
+        reason: `attestation probe failed: ${err instanceof Error ? err.message : String(err)}`,
+        observed: false
+      }));
+    const first = await attest();
+    if (first.ok || first.observed !== false) return first;
+    process.stderr.write(`${JSON.stringify({
+      level: 'warn',
+      time: now,
+      msg: 'host firewall attestation could not observe the host; re-attesting before any quarantine',
+      reason: first.reason
+    })}\n`);
+    const second = await attest();
+    if (second.ok) return second;
+    return { ok: false, reason: `${second.reason ?? 'verification failed'} (confirmation attestation; first attempt: ${first.reason ?? 'verification failed'})` };
+  }
+
   private async reapExpired(): Promise<void> {
     const now = Date.now();
     await this.sweepDocker(now);
     const hasDependencyWorkspaces = this.store.active().some((r) => r.status === 'ACTIVE' && r.networkProfile === 'dependency-access');
     if (hasDependencyWorkspaces) {
-      const attestation = await this.networkProfileManager.checkAttestation().catch(() => ({ ok: false, reason: 'attestation probe failed' }));
+      const attestation = await this.confirmedFirewallAttestation(now);
       if (!attestation.ok) {
         for (const record of this.store.active()) {
           if (record.status === 'ACTIVE' && record.networkProfile === 'dependency-access') {
@@ -7290,6 +8561,17 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
               error: `host firewall policy drift detected: ${attestation.reason}`
             });
             if (!fenced) continue;
+            // The reason decides whether this was real drift, a repair that did not converge, or an
+            // attestation that could not observe the host at all, so it has to reach the runner log
+            // and not only the workspace record.
+            process.stderr.write(`${JSON.stringify({
+              level: 'warn',
+              time: now,
+              msg: 'dependency-access workspace quarantined by the reaper',
+              workspaceId: fenced.id,
+              networkProfile: record.networkProfile,
+              reason: attestation.reason
+            })}\n`);
             this.operations.stopWorkspaceTerminals(fenced.id, 'workspace quarantined');
 
             // 2. Stop and remove all containers carrying this workspace's label, including privileged ephemerals
@@ -7349,6 +8631,17 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         }
       }
     }
+    this.heartbeatLiveWork(this.store.active());
+    // A workspace that is gone (closed or removed) never needs its checkpoint slot again.
+    for (const id of this.checkpointed) {
+      const status = this.store.byId(id)?.status;
+      if (status !== 'ACTIVE' && status !== 'EXPIRED_RECOVERABLE' && status !== 'REAPING') this.checkpointed.delete(id);
+    }
+    for (const record of this.store.active()) {
+      if (record.status === 'ACTIVE' && emergencyCheckpointDue(record.hardExpiresAt, now, this.config.reaperIntervalSeconds * 1_000)) {
+        this.startCheckpoint(record, 'pre-expiry');
+      }
+    }
     for (const record of this.store.active()) {
       if (record.status === 'ACTIVE' && (record.expiresAt <= now || record.hardExpiresAt <= now)) {
         const claimed = this.store.claimForExpiry(record.id, record.generation);
@@ -7358,6 +8651,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
             await removeContainer(claimed.containerName).catch(() => undefined);
           }
           this.markExpiredRecoverable(claimed, now);
+          if (claimed.hardExpiresAt <= now) this.startCheckpoint({ ...claimed, containerName: null }, 'expiry');
         }
       } else if (record.status === 'ACTIVE') {
         const violation = await this.resourceViolation(record).catch(() => undefined);
@@ -7374,6 +8668,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
             database, principalId, 'artifact.expired', 'artifact', artifact.artifactId, artifact.generation
           );
         });
+        this.agentCheckpoints?.reapExpired(now);
       } catch { /* ignore sweep error */ }
     }
     try {
@@ -7454,7 +8749,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     };
   }
   private async executeAgentProxy(request: Parameters<AgentManagerDependencies['toolExecutor']>[0]): Promise<RunnerResponse> {
-    const operation = AgentProxyOperationSchema.parse(request.operation) as AgentProxyOperation;
+    const parsed = AgentProxyOperationSchema.parse(request.operation) as AgentProxyOperation;
+    if (isMissionProxyOperation(parsed)) {
+      throw new HarnessError('FORBIDDEN', `${parsed} runs in the runner and never reaches the executor`, 403, false);
+    }
+    const operation: Exclude<AgentProxyOperation, MissionProxyOperation> = parsed;
     const validated = TOOL_SCHEMA_BY_NAME[operation].parse(request.toolInput) as Record<string, unknown>;
     if (operation === 'exec_run') {
       // An agent command is always foreground and unprivileged; there is no approval path through the proxy.
@@ -7463,17 +8762,36 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
       validated.maxOutputBytes = Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes);
     }
+    if (operation === 'files_write_batch') {
+      // An agent batch lands whole or not at all; the effect ledger, not a stored key, makes it idempotent.
+      validated.atomic = true;
+      delete validated.idempotencyKey;
+    }
+    if (operation === 'github_read' && requiredGitHubPermissions(validated.action as string)?.write !== false) {
+      throw new HarnessError('FORBIDDEN', 'agent GitHub access is read-only', 403, false);
+    }
     const before = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
-    if (before.generation !== request.workspaceGeneration || before.networkProfile !== 'network-none') {
+    if (before.generation !== request.workspaceGeneration) {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);
     }
-    // An agent's repositoryId confines its call to that checkout, exactly as the direct tool does.
-    const scoped = this.scopeRecordForOperation(before, operation, validated);
-    const result = prepareSearchInput(operation, validated)
-      ? await this.searchAllRepositories(scoped, operation as SearchOperation, validated, request.signal)
-      : await this.runWorker(scoped, operation, validated, request.signal);
+    // Agent tools never run in a networked container: a dependency-access workspace's agents use its
+    // network-disabled tool sandbox, which holds no runtime secret, instead of the executor.
+    const target = before.networkProfile === 'network-none'
+      ? before
+      : { ...before, containerName: await this.ensureAgentSandbox(before) };
+    // A mission worktree member's calls are rooted at its linked worktree, exactly as a repository scope
+    // roots a call at its checkout; an agent's repositoryId otherwise confines its call to that checkout.
+    const scoped = request.worktree === undefined
+      ? this.scopeRecordForOperation(target, operation, validated)
+      : this.missionWorktreeView(target, request.worktree, validated);
+    // GitHub reads run in the runner with its own brokered credential; nothing reaches the executor.
+    const result = operation === 'github_read'
+      ? await this.execute({ kind: 'owner', ownerId: request.ownerId }, 'github_read', { ...validated, workspaceId: request.workspaceId }, request.signal)
+      : prepareSearchInput(operation, validated)
+        ? await this.searchAllRepositories(scoped, operation as SearchOperation, validated, request.signal)
+        : await this.runWorker(scoped, operation, validated, request.signal);
     const after = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
-    if (after.generation !== request.workspaceGeneration || after.networkProfile !== 'network-none') {
+    if (after.generation !== request.workspaceGeneration || after.networkProfile !== before.networkProfile) {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);
     }
     const violation = await this.resourceViolation(after);
@@ -7483,6 +8801,106 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
     return result;
   }
+
+  /**
+   * The record view a mission worktree member's tool call runs against: the worker is rooted at
+   * `.worktrees/<name>`, so paths and symlinks resolve inside that worktree. Repository selection and
+   * an all-repository search are refused or narrowed, since either would leave the worktree.
+   */
+  private missionWorktreeView(record: WorkspaceRecord, worktree: string, validated: Record<string, unknown>): WorkspaceRecord {
+    if (!/^mission-[a-z0-9]{8,40}-[a-z0-9]{8,40}$/u.test(worktree)) {
+      throw new HarnessError('INVALID_INPUT', 'invalid mission worktree', 400, false);
+    }
+    if (validated.repositoryId !== undefined) {
+      throw new HarnessError('INVALID_INPUT', 'a mission worktree agent works in its worktree; repositoryId is not accepted', 400, false);
+    }
+    if (validated.scope === 'all') delete validated.scope;
+    return { ...record, repositoryScope: { id: worktree, alias: worktree, access: 'read-write', subpath: `.worktrees/${worktree}` } };
+  }
+
+  /** The record mission Git and recipe steps run against, fenced by generation; single-repository only. */
+  private async missionRecord(target: MissionTarget): Promise<WorkspaceRecord> {
+    const record = this.requireWorkspaceForAgent(target.ownerId, target.workspaceId);
+    if (record.generation !== target.workspaceGeneration) {
+      throw new HarnessError('EXPIRED', 'mission step lost its workspace fence', 410, false);
+    }
+    if (this.store.workspaceRepositories(record.id).length > 1) {
+      throw new HarnessError('NOT_SUPPORTED', 'mission worktrees and verification need a single-repository workspace', 400, false);
+    }
+    // Like agent tools, mission steps of a dependency-access workspace run in its network-disabled tool
+    // sandbox: they run over agent-written files, so they never run where the network is reachable.
+    return record.networkProfile === 'network-none' ? record : { ...record, containerName: await this.ensureAgentSandbox(record) };
+  }
+
+  private missionGitPort(): MissionGitPort {
+    const call = async (target: MissionTarget, input: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const record = await this.missionRecord(target);
+      const result = await this.runWorker(record, 'mission_git', { ...input, timeoutMs: 120_000 });
+      if (!result.ok) throw new HarnessError(result.error?.code ?? 'INTERNAL_ERROR', result.error?.message ?? result.message, 409, false);
+      return (result.data ?? {}) as Record<string, unknown>;
+    };
+    const sha = (value: unknown): string => {
+      if (typeof value !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value)) throw new HarnessError('INTERNAL_ERROR', 'mission Git step returned no commit', 500, false);
+      return value;
+    };
+    const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+    return {
+      prepareWorktree: async (target, name, baseSha) => ({ baseSha: sha((await call(target, { action: 'prepare', name, ...(baseSha ? { base: baseSha } : {}) })).baseSha) }),
+      commit: async (target, worktree, message) => {
+        const data = await call(target, { action: 'commit', worktree, message });
+        return { committed: data.committed === true, sha: sha(data.sha) };
+      },
+      merge: async (target, branch, message) => {
+        const data = await call(target, { action: 'merge', branch, message });
+        const conflicts = Array.isArray(data.conflicts) ? data.conflicts.filter((path): path is string => typeof path === 'string') : [];
+        return { merged: data.merged === true, sha: sha(data.sha), conflicts };
+      },
+      reset: async (target, commit, mode) => { await call(target, { action: 'reset', sha: sha(commit), mode }); },
+      head: async (target) => sha((await call(target, { action: 'head' })).sha),
+      changedPaths: async (target, base) => {
+        const data = await call(target, { action: 'changed_paths', base: sha(base) });
+        return { paths: strings(data.paths), truncated: data.truncated === true };
+      },
+      pendingPaths: async (target, worktree) => {
+        const data = await call(target, { action: 'pending_paths', worktree });
+        return { paths: strings(data.paths), truncated: data.truncated === true };
+      },
+      removeWorktrees: async (target, names) => {
+        const data = await call(target, { action: 'remove_worktrees', names });
+        return { removed: strings(data.removed), kept: strings(data.kept) };
+      }
+    };
+  }
+
+  /**
+   * Runs one Definition of Done recipe exactly as task_recipe does: only an owner pin that still matches
+   * the committed manifests runs; anything else is not approved and nothing runs.
+   */
+  private readonly runMissionRecipe: MissionRecipeRunner = async (target, name, timeoutMs, signal) => {
+    const started = Date.now();
+    let result: RunnerResponse;
+    try {
+      const record = await this.missionRecord(target);
+      result = await this.handleTaskRecipe(record, { action: 'run', name, timeoutMs: Math.min(timeoutMs, COMMAND_MAX_TIMEOUT_MS), maxOutputBytes: this.config.maxOutputBytes }, signal);
+    } catch (error) {
+      if (error instanceof HarnessError && (error.code === 'NOT_FOUND' || error.code === 'NOT_SUPPORTED' || error.code === 'UNAVAILABLE')) {
+        return { outcome: 'not-approved', exitCode: null, errorCode: error.code, output: error.message, durationMs: Date.now() - started };
+      }
+      throw error;
+    }
+    if (!result.ok) {
+      return {
+        outcome: result.error?.code === 'OWNER_APPROVAL_REQUIRED' ? 'not-approved' : 'failed',
+        exitCode: null, errorCode: result.error?.code ?? null, output: result.message, durationMs: Date.now() - started
+      };
+    }
+    const data = (result.data ?? {}) as Record<string, unknown>;
+    const exitCode = typeof data.exitCode === 'number' ? data.exitCode : null;
+    return {
+      outcome: exitCode === 0 ? 'passed' : 'failed',
+      exitCode, errorCode: null, output: typeof data.output === 'string' ? data.output : '', durationMs: Date.now() - started
+    };
+  };
 
   private requireWorkspaceForAgent(ownerId: string, workspaceId: string): WorkspaceRecord {
     const record = this.store.byId(workspaceId);
@@ -7533,6 +8951,9 @@ function isMutationOperation(operation: RunnerOperation, validated: Record<strin
   }
   if (operation === 'tasks_run') {
     return false;
+  }
+  if (operation === 'task_recipe') {
+    return validated.action === 'run';
   }
   if (['files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move', 'files_mkdir',
        'git_checkout', 'git_add', 'git_commit', 'git_fetch', 'git_pull', 'git_merge', 'git_rebase', 'git_push',

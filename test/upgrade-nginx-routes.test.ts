@@ -1,8 +1,8 @@
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
+import { runFixture } from './fixture-process.js';
 
 const upgradeScript = join(process.cwd(), 'deploy/scripts/upgrade-nginx-dashboard.sh');
 const legacyDashboardRoutes = `
@@ -127,8 +127,7 @@ if [[ -f $CLOUD_HARNESS_NGINX_TEST_ROOT/fail-systemctl-once && $count -eq 0 ]]; 
 }
 
 function runUpgrade(root: string) {
-  return spawnSync('bash', [upgradeScript], {
-    encoding: 'utf8',
+  return runFixture('bash', [upgradeScript], {
     env: { ...process.env, CLOUD_HARNESS_NGINX_TEST_ROOT: root }
   });
 }

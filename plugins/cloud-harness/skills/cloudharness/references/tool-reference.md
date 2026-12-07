@@ -29,19 +29,20 @@ See [files and search](files-and-search.md).
 
 See [execution and tasks](execution-and-tasks.md).
 
-`exec_run` `bash` `shell_open` `shell_io` `shell_close` `sessions_list`
+`exec_run` `task_recipe` `bash` `shell_open` `shell_io` `shell_close` `sessions_list`
 `sessions_open` `sessions_io` `sessions_close` `tasks_list` `tasks_run`
 `tasks_status` `tasks_cancel` `tasks_graph` `operation_status`
 `operation_cancel` `operation_wait`
 
 Coding agents: `agent_spawn` `agent_status` `agent_logs` `agent_message`
-`agent_cancel` `agent_list`.
+`agent_cancel` `agent_list` `agent_verify` (see [subagents](subagents.md); [workspace lifecycle](workspace-lifecycle-and-results.md) for `agent_result`).
 
-## Agent traces
+## Agent traces and events
 
 See [agent traces](agent-traces.md).
 
 `agent_traces_list` `agent_trace_get` `agent_trace_spans` `agent_trace_export`
+`agent_events`
 
 ## Managed toolbox packages
 
@@ -59,9 +60,9 @@ See [Git and worktrees](git-and-worktrees.md).
 `git_fetch` `git_pull` `git_push` `git_merge` `git_rebase` `worktrees_list`
 `worktrees_create` `worktrees_remove` `github_action` `github_read`
 
-Creating a new organization repository (not workspace-bound):
-[GitHub repository bootstrap](github-repository-bootstrap.md) —
-`github_repository_create`.
+Repositories not bound to a workspace (discover or create):
+[GitHub repository discovery and bootstrap](github-repository-bootstrap.md) —
+`github_repositories_list` `github_repository_create`.
 
 ## Repository automation and memory
 
@@ -105,6 +106,12 @@ See [retained artifacts](artifacts.md).
 
 `artifacts_snapshot` `artifacts_list` `artifacts_read` `artifacts_restore`
 `artifacts_delete`
+
+## Inline workspace explorer (MCP Apps)
+
+See [workspace explorer app](workspace-explorer-app.md). Remote endpoints only.
+
+`workspace_show_ui`
 
 ## Shared input rules
 

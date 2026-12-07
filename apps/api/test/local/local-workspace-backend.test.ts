@@ -179,6 +179,24 @@ describe('LocalWorkspaceBackend', () => {
     expect(execData.output).toContain('hello');
   });
 
+  it.skipIf(process.platform === 'win32')('runs an exec_run argv as one process with literal arguments', async () => {
+    const res = await backend.call('exec_run', {
+      workspaceId: backend.workspaceId,
+      argv: ['printf', '[%s]', 'a b', '$(id)']
+    });
+    expect(res.ok).toBe(true);
+    expect(ExecRunDataSchema.parse(res.data).output).toBe('[a b][$(id)]');
+  });
+
+  it.skipIf(process.platform === 'win32')('passes allowlisted env to a local exec_run and refuses a forbidden key', async () => {
+    const res = await backend.call('exec_run', { workspaceId: backend.workspaceId, argv: ['printenv', 'NODE_ENV'], env: { NODE_ENV: 'local-test' } });
+    expect(res.ok).toBe(true);
+    expect(ExecRunDataSchema.parse(res.data).output.trim()).toBe('local-test');
+    const refused = await backend.call('exec_run', { workspaceId: backend.workspaceId, argv: ['true'], env: { LD_PRELOAD: 'value-local-77' } });
+    expect(refused).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    expect(JSON.stringify(refused)).not.toContain('value-local-77');
+  });
+
   it('runs bash with the workspace target through exec_run and refuses the toolbox target', async () => {
     const res = await backend.call('bash', {
       workspaceId: backend.workspaceId,

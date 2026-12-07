@@ -50,12 +50,12 @@ describe('files_read text exactness', () => {
   });
 
   it('does not mark text as binary when a window splits a multi-byte character', async () => {
-    // '✓' is three bytes; a two-byte window ends inside it.
+    // '✓' is three bytes; a two-byte window would end inside it, so the page stops before it.
     workspaceWith('split.txt', Buffer.from('a✓b', 'utf8'));
     const first = await read({ path: 'split.txt', limit: 2 });
-    expect(first).toMatchObject({ eof: false, binary: false, bytesReturned: 2 });
-    const rest = await read({ path: 'split.txt', offset: 2 });
-    expect(rest).toMatchObject({ eof: true, binary: false });
+    expect(first).toMatchObject({ eof: false, binary: false, bytesReturned: 1, content: 'a' });
+    const rest = await read({ path: 'split.txt', offset: 1 });
+    expect(rest).toMatchObject({ eof: true, binary: false, content: '✓b' });
   });
 
   it('reports an empty file as text', async () => {

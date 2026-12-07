@@ -26,16 +26,20 @@ Read a byte range from one file.
 
 - Input: `workspaceId`, `path`; `offset` defaults to 0; `limit` defaults to
   65,536 bytes and permits 1–1,048,576. `readAll: true` returns up to
-  1,048,576 bytes in one call.
+  1,048,576 bytes in one call, from `offset` or `cursor` like any other page.
+  An offset past `totalBytes` fails with `INVALID_INPUT`; an offset equal to it
+  returns an empty page with `eof: true`.
 - Returns text `content`, `bytesReturned`, the file's `totalBytes`, `eof`,
   `binary`, and the lowercase `sha256` of the whole file, not of the returned
   window.
 - `binary: true` means the file holds a NUL byte or invalid UTF-8. Treat
   `content` as a preview. Invalid bytes become replacement characters, so
   writing the preview back can corrupt the file even if the digest matches.
-- When truncated (`eof` is false), use the returned byte-offset cursor with the
-  next call's `offset`. Text characters can occupy multiple bytes, so do not
-  derive the next offset from the displayed character count.
+- When truncated (`eof` is false), pass the returned `cursor` as the next
+  call's `cursor`; it carries the byte offset and fails with `CONFLICT` if the
+  file changed. Text characters can occupy multiple bytes, so do not
+  derive the next offset from the displayed character count. A text window never
+  splits a character, so `bytesReturned` may differ slightly from `limit`.
 - Never pass a partial window to `files_write`: the hash still matches, so the
   write is accepted and the file is cut short. Use `files_apply_patch`, or read
   every page first.
@@ -67,7 +71,16 @@ Atomically create or update multiple workspace files in one operation with paren
 
 - Required: `files` array of 1–100 path/content objects.
 - Optional: `workspaceId`, `createParents` (default true), `atomic` (default true), `idempotencyKey`.
-- Returns created/updated counts, hashes, and per-file write details.
+- Per file: optional `expectedSha256` (refuse unless the file has that hash) or
+  `createOnly: true` (refuse unless the path does not exist yet), not both.
+  Either refusal is a `CONFLICT` that writes nothing. `expectedSha256` is
+  checked before the write starts, so a change made after that check can still
+  be replaced; only `createOnly` also refuses a path that appears mid-write.
+  `createOnly` requires `atomic`.
+- Two entries for the same path are refused with `INVALID_INPUT`.
+- Returns created/updated counts, hashes, and per-file write details. An entry
+  written create-only carries `createOnly: true`; if it is missing, the
+  executor predates the flag and did not enforce it.
 - With `idempotencyKey`, a successful batch is cached and a same-key retry
   replays that stored result instead of writing again — use it only to recover a
   lost response. This replay is not fingerprint-checked: reusing the key with
@@ -115,7 +128,15 @@ Move or rename one entry below the workspace root.
 - Required: `workspaceId`, `source`, `destination`; `overwrite` defaults to
   `false`.
 - Existing destinations cause `CONFLICT` unless file overwrite is explicitly
-  allowed. Directory overwrite is not supported.
+  allowed. Directory overwrite is not supported. Without `overwrite`, an entry
+  that appears at the destination during the move is never replaced; for a
+  directory move this guard is POSIX-only (a worker on a Windows host renames
+  straight onto the destination found free).
+- A move without `overwrite` that is interrupted (for example by a runner
+  restart) can leave both names; for a directory move the leftover at the
+  destination can be an empty directory. A retry then returns `CONFLICT`, so
+  check both paths before retrying (remove an empty leftover directory first
+  with `files_delete` and `recursive: true`).
 - Moving an entry to the same path succeeds without changing it.
 
 <!-- cloudharness-tool:files_mkdir -->

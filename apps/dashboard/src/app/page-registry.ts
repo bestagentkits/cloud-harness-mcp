@@ -48,8 +48,8 @@ export type PageGroupId = (typeof PAGE_GROUPS)[number]['id'];
 
 export const PAGE_IDS = [
   'overview', 'workspaces', 'workspace', 'agents', 'agent', 'activity', 'approvals', 'packages', 'terminals', 'audit',
-  'projects', 'project', 'secrets', 'models', 'skills', 'integrations', 'github', 'mcp-servers', 'mcp-server',
-  'knowledge', 'knowledge-entry', 'artifacts', 'api-keys', 'settings', 'changelog', 'profile'
+  'projects', 'project', 'project-agent-policies', 'secrets', 'models', 'skills', 'integrations', 'github', 'mcp-servers', 'mcp-server',
+  'knowledge', 'knowledge-entry', 'artifacts', 'api-keys', 'settings', 'agent-policies', 'changelog', 'profile'
 ] as const;
 
 export type PageId = (typeof PAGE_IDS)[number];
@@ -143,6 +143,11 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
     read: { path: '/projects/:projectId/environments' }, detailParam: 'projectId'
   },
   {
+    id: 'project-agent-policies', path: '/projects/$projectId/agent-policies', label: 'Project agent policy', group: 'configure', title: 'Project agent policy', icon: ShieldCheckIcon, nav: false, navParent: 'projects', palette: false,
+    help: 'A project override that can only narrow the global agent execution policy.',
+    read: { path: '/agent-policies/projects/:projectId' }, detailParam: 'projectId'
+  },
+  {
     id: 'secrets', path: '/secrets', label: 'Secrets', group: 'configure', title: 'Secrets', icon: VaultIcon, nav: true, palette: true,
     help: 'Write-only global secret references available to workspaces.', paletteHint: 'Page',
     primaryAction: 'New secret', read: { path: '/secrets' }
@@ -201,6 +206,12 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
     id: 'settings', path: '/settings', label: 'Settings', group: 'admin', title: 'Settings', icon: SettingsIcon, nav: true, palette: true,
     help: 'Instance defaults for workspaces and network egress.', paletteHint: 'Instance defaults for workspaces and network egress',
     read: { path: '/settings' }
+  },
+  {
+    id: 'agent-policies', path: '/settings/agent-policies', label: 'Agent policies', group: 'admin', title: 'Agent policies', icon: ShieldCheckIcon, nav: false, navParent: 'settings', palette: true,
+    help: 'The global execution policy coding agents run under: allowed actions, hard denies, mandatory approvals, scope, and budgets.',
+    paletteHint: 'Execution policy for coding agents, with simulation and history',
+    read: { path: '/agent-policies/global' }
   },
   {
     id: 'changelog', path: '/changelog', label: 'Changelog', group: 'admin', title: 'Changelog', icon: HistoryIcon, nav: true, palette: true,

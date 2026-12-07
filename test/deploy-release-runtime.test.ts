@@ -1,8 +1,8 @@
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
+import { runFixture } from './fixture-process.js';
 
 const runtime = join(process.cwd(), 'deploy/scripts/release-runtime.sh');
 const deployScript = join(process.cwd(), 'deploy/scripts/deploy-release.sh');
@@ -35,7 +35,7 @@ record_release_config() { echo config >> "$trace_path"; ! fails config; }
 ( false; rollback )
 exit $?
 `;
-  const result = spawnSync('bash', ['-c', script, 'bash', runtime, directory, previousSha, trace, failureStep], { encoding: 'utf8' });
+  const result = runFixture('bash', ['-c', script, 'bash', runtime, directory, previousSha, trace, failureStep]);
   return { ...result, trace: readFileSync(trace, 'utf8').trim().split('\n') };
 }
 
@@ -69,7 +69,7 @@ kill -${signal} $$
 sleep 1
 echo reached-after-signal >> "$trace_path"
 `;
-  const result = spawnSync('bash', ['-c', script, 'bash', runtime, directory, previousSha, trace], { encoding: 'utf8' });
+  const result = runFixture('bash', ['-c', script, 'bash', runtime, directory, previousSha, trace]);
   return {
     ...result,
     trace: readFileSync(trace, 'utf8').trim().split('\n'),
@@ -93,7 +93,7 @@ compose() {
 }
 ${functionName}
 `;
-  return spawnSync('bash', ['-c', script, 'bash', runtime], { encoding: 'utf8' }).status;
+  return runFixture('bash', ['-c', script, 'bash', runtime]).status;
 }
 
 function runConfigRestore() {
@@ -112,7 +112,7 @@ printf '%s|' "$(cat "$config_root/mode")"
 record_release_config
 cat "$state/release-config-current/mode"
 `;
-  return spawnSync('bash', ['-c', script, 'bash', runtime, directory], { encoding: 'utf8' });
+  return runFixture('bash', ['-c', script, 'bash', runtime, directory]);
 }
 
 function runLauncher(releaseSha: string, unitStates: string[], unitExit = 0) {
@@ -121,13 +121,13 @@ function runLauncher(releaseSha: string, unitStates: string[], unitExit = 0) {
   writeFileSync(join(directory, 'states'), unitStates.join('\n') + '\n');
   const stubs: Record<string, string> = {
     systemctl: `if [[ $1 == is-active ]]; then
-  state=$(head -n 1 "$STUB_DIR/states"); sed -i 1d "$STUB_DIR/states"; echo "\${state:-inactive}"
+  state=$(head -n 1 "$STUB_DIR/states"); tail -n +2 "$STUB_DIR/states" > "$STUB_DIR/states.next"; mv "$STUB_DIR/states.next" "$STUB_DIR/states"; echo "\${state:-inactive}"
   [[ \${state:-inactive} == active ]]; exit
 fi
 echo "systemctl:$*" >> "$STUB_DIR/trace"`,
-    journalctl: 'echo "journalctl:$*" >> "$STUB_DIR/trace"; exec sleep 30',
+    journalctl: 'echo "journalctl:$*" >> "$STUB_DIR/trace"; exec sleep 300',
     'systemd-run': `echo "systemd-run:$*" >> "$STUB_DIR/trace"; exit ${unitExit}`,
-    sleep: '[[ $1 == 30 ]] && exec /bin/sleep 30; exit 0'
+    sleep: '[[ $1 == 300 ]] && exec /bin/sleep 300; exit 0'
   };
   for (const [name, body] of Object.entries(stubs)) {
     const path = join(directory, name);
@@ -136,7 +136,7 @@ echo "systemctl:$*" >> "$STUB_DIR/trace"`,
   }
   const env = { ...process.env, PATH: `${directory}:${process.env.PATH}`, STUB_DIR: directory };
   delete env.CLOUD_HARNESS_DEPLOY_DETACHED;
-  const result = spawnSync('bash', [deployScript, releaseSha], { encoding: 'utf8', env });
+  const result = runFixture('bash', [deployScript, releaseSha], { env });
   return { ...result, trace: existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [] };
 }
 
@@ -199,7 +199,7 @@ ${extractFunction('recover_interrupted_deploy')}
 recover_interrupted_deploy
 echo finished >> "$trace_path"
 `;
-  const result = spawnSync('bash', ['-c', script, 'bash', inProgress, directory, trace], { encoding: 'utf8' });
+  const result = runFixture('bash', ['-c', script, 'bash', inProgress, directory, trace]);
   return {
     ...result,
     trace: existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [],
@@ -223,7 +223,7 @@ ${extractFunction('install_deploy_tooling')}
 install_deploy_tooling
 `;
   const releaseSha = 'c'.repeat(40);
-  const result = spawnSync('bash', ['-c', script, 'bash', directory, record, trace, releaseSha], { encoding: 'utf8' });
+  const result = runFixture('bash', ['-c', script, 'bash', directory, record, trace, releaseSha]);
   return {
     ...result,
     trace: existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [],
@@ -285,7 +285,7 @@ trap 'rm -f "$in_progress"' EXIT
 ${extractFunction('rollback_on_signal')}
 rollback_on_signal TERM 143
 `;
-    const result = spawnSync('bash', ['-c', script, 'bash', directory, marker, trace], { encoding: 'utf8' });
+    const result = runFixture('bash', ['-c', script, 'bash', directory, marker, trace]);
     expect(result.status).toBe(143);
     expect(existsSync(trace)).toBe(false);
     expect(existsSync(marker)).toBe(true);
@@ -367,7 +367,7 @@ ${handler}
 ${traps}
 false
 `;
-    const result = spawnSync('bash', ['-c', script, 'bash', directory, trace], { encoding: 'utf8' });
+    const result = runFixture('bash', ['-c', script, 'bash', directory, trace]);
     expect(result.status).toBe(1);
     expect(readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['rollback', 'after-kill']);
   });
@@ -404,7 +404,7 @@ docker() { echo "docker:$*" >> "$trace_path"; }
 ${handler}
 abandon_prebuild ${code}
 `;
-    const result = spawnSync('bash', ['-c', script, 'bash', directory, previousSha, trace], { encoding: 'utf8' });
+    const result = runFixture('bash', ['-c', script, 'bash', directory, previousSha, trace]);
     expect(result.status).toBe(code);
     const lines = readFileSync(trace, 'utf8').trim().split('\n');
     expect(lines).not.toContain('stop');
@@ -488,5 +488,78 @@ abandon_prebuild ${code}
     const result = runRollback(step);
     expect(result.status).toBe(70);
     expect(result.trace).toEqual(expectedTrace);
+  });
+});
+
+function runFirewallInstall(options: { hasUnit: boolean; failOn?: string; masked?: boolean }) {
+  const directory = mkdtempSync(join(tmpdir(), 'cloud-harness-firewall-'));
+  const trace = join(directory, 'trace');
+  const script = `
+set -euo pipefail
+cd "$1"; trace_path="$2"
+mkdir -p deploy/scripts; touch deploy/scripts/setup-dependency-firewall.sh
+${options.hasUnit ? 'mkdir -p deploy/systemd; touch deploy/systemd/cloud-harness-dependency-firewall.service' : ''}
+install() { echo "install:\${@: -1}" >> "$trace_path"; }
+systemctl() {
+  echo "systemctl:$*" >> "$trace_path"
+  if [[ $1 == is-enabled ]]; then echo ${options.masked ? 'masked' : 'enabled'}; return 0; fi
+  [[ $1 != "${options.failOn ?? 'none'}" ]]
+}
+${extractFunction('install_dependency_firewall')}
+install_dependency_firewall
+echo finished >> "$trace_path"
+`;
+  const result = runFixture('bash', ['-c', script, 'bash', directory, trace]);
+  return { ...result, trace: existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [] };
+}
+
+describe.skipIf(process.platform === 'win32')('dependency-access firewall across reboots', () => {
+  it('installs, enables and re-applies the boot unit on every deploy', () => {
+    const result = runFirewallInstall({ hasUnit: true });
+    expect(result.status).toBe(0);
+    expect(result.trace).toEqual([
+      'systemctl:is-enabled cloud-harness-dependency-firewall.service',
+      'install:/usr/local/sbin/cloud-harness-dependency-firewall',
+      'install:/etc/systemd/system/cloud-harness-dependency-firewall.service',
+      'systemctl:daemon-reload',
+      'systemctl:enable cloud-harness-dependency-firewall.service',
+      'systemctl:restart cloud-harness-dependency-firewall.service',
+      'finished'
+    ]);
+  });
+
+  it.each(['restart', 'enable', 'daemon-reload'])('warns without failing the deploy when %s fails', (failOn) => {
+    const result = runFirewallInstall({ hasUnit: true, failOn });
+    expect(result.status).toBe(0);
+    expect(result.trace.at(-1)).toBe('finished');
+    expect(result.stderr).toContain('DEPENDENCY_EGRESS_UNAVAILABLE');
+    expect(result.stderr).toContain('journalctl -u cloud-harness-dependency-firewall.service');
+  });
+
+  it('leaves a masked unit and the host firewall alone', () => {
+    const result = runFirewallInstall({ hasUnit: true, masked: true });
+    expect(result.status).toBe(0);
+    expect(result.trace).toEqual(['systemctl:is-enabled cloud-harness-dependency-firewall.service', 'finished']);
+    expect(result.stderr).toContain('masked');
+  });
+
+  it('does nothing for a release that predates the unit', () => {
+    const result = runFirewallInstall({ hasUnit: false });
+    expect(result.status).toBe(0);
+    expect(result.trace).toEqual(['finished']);
+  });
+
+  it('provisions the firewall before the release starts, and the unit orders itself the same way at boot', () => {
+    const source = readFileSync(deployScript, 'utf8');
+    const call = source.indexOf('\ninstall_dependency_firewall\n');
+    expect(call).toBeGreaterThan(0);
+    expect(call).toBeLessThan(source.indexOf('\nsystemctl enable --now cloud-harness-mcp.service\n'));
+    const unit = readFileSync(join(process.cwd(), 'deploy/systemd/cloud-harness-dependency-firewall.service'), 'utf8');
+    expect(unit).toMatch(/^Before=cloud-harness-mcp\.service$/m);
+    expect(unit).toMatch(/^Requires=docker\.service$/m);
+    expect(unit).toMatch(/^After=.*\bdocker\.service\b.*\btailscaled\.service\b/m);
+    expect(unit).toMatch(/^RemainAfterExit=yes$/m);
+    expect(unit).toMatch(/^ExecStart=\/usr\/local\/sbin\/cloud-harness-dependency-firewall$/m);
+    expect(unit).toMatch(/^WantedBy=multi-user\.target$/m);
   });
 });

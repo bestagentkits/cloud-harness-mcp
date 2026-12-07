@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { RunnerConfigSchema, SecretKeyringConfigSchema, hasOperatorDashboard, isMultiPrincipal, type RunnerConfig } from '@cloud-harness/contracts';
+import { RunnerConfigSchema, SecretKeyringConfigSchema, hasOperatorDashboard, isMultiPrincipal, resolveDeploymentProfile, type RunnerConfig } from '@cloud-harness/contracts';
 
 function secret(name: string): string | undefined {
   const file = process.env[`${name}_FILE`];
@@ -80,9 +80,16 @@ function agentProfiles(value: string | undefined, file: string | undefined): Age
 export type RunnerConfigLoadResult = {
   config: RunnerConfig;
   secretReadinessError?: string;
+  /** Flag names whose value came from CLOUD_HARNESS_PROFILE rather than the environment. */
+  profileDefaults: readonly string[];
 };
 
 export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
+  // CLOUD_HARNESS_PROFILE only fills in flags the environment left unset; an explicit value always wins.
+  // Agent presence is still decided by the raw environment below, so a profile never turns the
+  // agent configuration on by itself.
+  const profile = resolveDeploymentProfile(process.env);
+  const flag = (name: string): string | undefined => profile.environment[name];
   let secretKeyring: RunnerConfig['secretKeyring'];
   let secretReadinessError: string | undefined;
   const encodedKeyring = secret('SECRET_KEYRING');
@@ -146,10 +153,16 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     'AGENT_WORKSPACE_SESSION_BYTES',
     'AGENT_DURABLE_RUNTIME_ENABLED',
     'AGENT_AUTONOMY_ENABLED',
+    'AGENT_EVENTS_V2',
+    'AGENT_MISSIONS_ENABLED',
     'AGENT_DURABLE_MAX_LINEAGE_BYTES',
-    'AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE'
+    'AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE',
+    'AGENT_MAX_COST_MICROS_PER_LINEAGE',
+    'AGENT_STUCK_LOOP_STEER_AFTER',
+    'AGENT_STUCK_LOOP_STOP_AFTER'
   ].some((name) => process.env[name] !== undefined);
   const config = RunnerConfigSchema.parse({
+    deploymentProfile: profile.profile,
     authMode: process.env.AUTH_MODE,
     host: process.env.RUNNER_HOST,
     port: process.env.RUNNER_PORT,
@@ -174,9 +187,9 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     terminalRetainedBytes: process.env.TERMINAL_RETAINED_BYTES,
     terminalIdleTimeoutMs: process.env.TERMINAL_IDLE_TIMEOUT_MS,
     terminalMaxLifetimeMs: process.env.TERMINAL_MAX_LIFETIME_MS,
-    packagesEnabled: process.env.PACKAGES_ENABLED,
+    packagesEnabled: flag('PACKAGES_ENABLED'),
     typesafeEgress: process.env.TYPESAFE_EGRESS,
-    decisionPlanePurposes: process.env.DECISION_PLANE_PURPOSES === undefined ? undefined : csv(process.env.DECISION_PLANE_PURPOSES, ''),
+    decisionPlanePurposes: flag('DECISION_PLANE_PURPOSES') === undefined ? undefined : csv(flag('DECISION_PLANE_PURPOSES'), ''),
     toolboxMaxConcurrent: process.env.TOOLBOX_MAX_CONCURRENT,
     packagesRoot: process.env.PACKAGES_ROOT,
     packagesEcosystems: process.env.PACKAGES_ECOSYSTEMS === undefined ? undefined : csv(process.env.PACKAGES_ECOSYSTEMS, ''),
@@ -230,10 +243,10 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
     // Read only in cloudflare-access mode, so a stale value cannot fail startup in other modes.
     accessIssuer: process.env.AUTH_MODE === 'cloudflare-access' ? process.env.CLOUDFLARE_ACCESS_ISSUER || undefined : undefined,
     cloudflareAccessOAuth: cloudflareAccessOAuth(),
-    automationsEnabled: process.env.AUTOMATIONS_ENABLED,
+    automationsEnabled: flag('AUTOMATIONS_ENABLED'),
     automationsMaxConcurrentWorkflows: process.env.AUTOMATIONS_MAX_CONCURRENT_WORKFLOWS,
     agentTraces: {
-      enabled: process.env.AGENT_TRACES_ENABLED,
+      enabled: flag('AGENT_TRACES_ENABLED'),
       retentionDays: process.env.AGENT_TRACE_RETENTION_DAYS,
       maxSpansPerTrace: process.env.AGENT_TRACE_MAX_SPANS,
       maxTracesPerPrincipal: process.env.AGENT_TRACE_MAX_PER_PRINCIPAL,
@@ -244,9 +257,12 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
       networkMode: process.env.AGENT_NETWORK_MODE,
       gatewayUrl: process.env.AGENT_GATEWAY_URL,
       profiles: agentProfiles(process.env.AGENT_PROFILES_JSON, process.env.AGENT_PROFILES_FILE),
-      sessionPersistenceEnabled: process.env.AGENT_SESSION_PERSISTENCE_ENABLED,
+      sessionPersistenceEnabled: flag('AGENT_SESSION_PERSISTENCE_ENABLED'),
       durableRuntimeEnabled: process.env.AGENT_DURABLE_RUNTIME_ENABLED,
-      autonomyEnabled: process.env.AGENT_AUTONOMY_ENABLED,
+      autonomyEnabled: flag('AGENT_AUTONOMY_ENABLED'),
+      eventsV2Enabled: flag('AGENT_EVENTS_V2'),
+      missionsEnabled: flag('AGENT_MISSIONS_ENABLED'),
+      approvalParkEnabled: flag('AGENT_APPROVAL_PARK_ENABLED'),
       limits: {
         globalActive: process.env.AGENT_GLOBAL_ACTIVE,
         principalActive: process.env.AGENT_PRINCIPAL_ACTIVE,
@@ -279,15 +295,22 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
         principalSessionBytes: process.env.AGENT_PRINCIPAL_SESSION_BYTES,
         workspaceSessionBytes: process.env.AGENT_WORKSPACE_SESSION_BYTES,
         maxDurableLineageBytes: process.env.AGENT_DURABLE_MAX_LINEAGE_BYTES,
-        maxReceiptBytesPerLineage: process.env.AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE
+        maxReceiptBytesPerLineage: process.env.AGENT_MAX_RECEIPT_BYTES_PER_LINEAGE,
+        // An empty or whitespace value must not coerce to 0, which would refuse every paid agent spawn.
+        maxCostMicrosPerLineage: process.env.AGENT_MAX_COST_MICROS_PER_LINEAGE?.trim() || undefined,
+        stuckLoopSteerAfter: process.env.AGENT_STUCK_LOOP_STEER_AFTER?.trim() || undefined,
+        stuckLoopStopAfter: process.env.AGENT_STUCK_LOOP_STOP_AFTER?.trim() || undefined
       }
     } : undefined,
-    agentPoliciesEnabled: process.env.AGENT_POLICIES_ENABLED,
-    agentCodingEnabled: process.env.AGENT_CODING_ENABLED,
+    agentPoliciesEnabled: flag('AGENT_POLICIES_ENABLED'),
+    agentCodingEnabled: flag('AGENT_CODING_ENABLED'),
     agentCodingPackageInstallEnabled: process.env.AGENT_CODING_PACKAGE_INSTALL_ENABLED,
-    agentApprovalsEnabled: process.env.AGENT_APPROVALS_ENABLED,
+    agentApprovalsEnabled: flag('AGENT_APPROVALS_ENABLED'),
+    agentApprovalDeferEnabled: flag('AGENT_APPROVAL_DEFER_ENABLED'),
     agentApprovalTtlMinutes: process.env.AGENT_APPROVAL_TTL_MINUTES,
-    notificationsEnabled: process.env.NOTIFICATIONS_ENABLED
+    agentRemediationEnabled: flag('AGENT_REMEDIATION_ENABLED'),
+    agentRemediationMaxAttempts: process.env.AGENT_REMEDIATION_MAX_ATTEMPTS,
+    notificationsEnabled: flag('NOTIFICATIONS_ENABLED')
   });
   if (packageApprovalUnavailable(config)) {
     console.warn(`[runner-config] PACKAGES_APPROVAL_MODE=required has no Dashboard approver in ${config.authMode ?? 'owner-bearer'} mode: packages_apply is refused until PACKAGES_APPROVAL_MODE=none`);
@@ -295,7 +318,11 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
   if (githubUserAuthorizationUnavailable(config)) {
     console.warn(`[runner-config] GITHUB_APP_ID is set in ${config.authMode} mode without GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET: the Dashboard cannot bind a GitHub App installation until both are set and the GitHub App Callback URL is <origin>/dashboard/integrations/github`);
   }
-  return { config, ...(secretReadinessError ? { secretReadinessError } : {}) };
+  if (profile.applied.length > 0) {
+    // stderr keeps machine-readable stdout (such as `cloud-harness doctor --json`) parseable.
+    console.warn(`[runner-config] CLOUD_HARNESS_PROFILE=${profile.profile} defaulted: ${profile.applied.join(', ')}`);
+  }
+  return { config, profileDefaults: profile.applied, ...(secretReadinessError ? { secretReadinessError } : {}) };
 }
 
 /**

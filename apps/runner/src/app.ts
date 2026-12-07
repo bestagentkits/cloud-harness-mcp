@@ -1,7 +1,7 @@
 import express, { type Express, type Request, type Response } from 'express';
 import pino from 'pino';
 import { ZodError } from 'zod';
-import { HarnessError, RunnerRequestSchema, isModelToolOperation, type RunnerConfig } from '@cloud-harness/contracts';
+import { HarnessError, RUNNER_REQUEST_BUDGET_HEADER, RunnerRequestSchema, isModelToolOperation, type RunnerConfig } from '@cloud-harness/contracts';
 import { serviceAuth } from './security.js';
 import { executeInternalRunnerOperation, type OAuthSettingsOperations } from './internal-runner-operations.js';
 import { executeModelToolOperation } from './model-tool-operations.js';
@@ -16,15 +16,23 @@ import { registerAgentPolicyRoutes } from './agent-governance/policy-router.js';
 import type { NotificationService } from './notifications/notification-service.js';
 import { registerNotificationRoutes } from './notifications/notification-router.js';
 import { registerAgentApprovalRoutes } from './agent-governance/approval-router.js';
+import { registerApprovalFeedRoutes } from './approval-feed/feed-router.js';
+import type { ApprovalFeedService } from './approval-feed/feed-service.js';
 
-const logger = pino({ level: process.env.LOG_LEVEL ?? 'info', redact: ['req.headers.authorization', 'authorization', '*.token', '*.content', '*.command'] });
+const logger = pino({ level: process.env.LOG_LEVEL ?? 'info', redact: ['req.headers.authorization', 'authorization', '*.token', '*.content', '*.command', '*.argv', '*.env'] });
 
 /** Holds the base64 form of an 8 MiB skills archive plus the operation envelope around it. */
 const DASHBOARD_OPERATION_BODY_LIMIT = '12mb';
 /** Holds the base64 form of a 1 MiB webhook body plus the operation envelope around it. */
 const AUTOMATIONS_BODY_LIMIT = '2mb';
 
-export function createRunnerApp(config: RunnerConfig, service: WorkspaceService, controls?: DashboardControlService, apiKeys?: ApiKeyService, oauth?: OAuthSettingsOperations, events?: McpEventService, automations?: AutomationService, agentPolicies?: AgentPolicyService, notifications?: NotificationService): Express {
+/** How long the API waits for this request, when it said so; anything malformed reads as unsaid. */
+function requestBudgetMs(request: Request): number | undefined {
+  const value = Number(request.header(RUNNER_REQUEST_BUDGET_HEADER));
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+export function createRunnerApp(config: RunnerConfig, service: WorkspaceService, controls?: DashboardControlService, apiKeys?: ApiKeyService, oauth?: OAuthSettingsOperations, events?: McpEventService, automations?: AutomationService, agentPolicies?: AgentPolicyService, notifications?: NotificationService, approvalFeed?: ApprovalFeedService): Express {
   const app = express();
   app.disable('x-powered-by');
   // A skills archive travels to the runner as base64 in this one route's envelope (up to ~10.7 MiB), so it
@@ -45,7 +53,7 @@ export function createRunnerApp(config: RunnerConfig, service: WorkspaceService,
       // Model tools are owner-scoped and live on the control service that serves the Dashboard.
       const result = isModelToolOperation(parsed.operation)
         ? await executeModelToolOperation(controls, principal, parsed.operation, parsed.input)
-        : await service.execute(principal, parsed.operation, parsed.input, controller.signal);
+        : await service.execute(principal, parsed.operation, parsed.input, controller.signal, { budgetMs: requestBudgetMs(request) });
       response.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
       sendRunnerError(response, error);
@@ -58,7 +66,7 @@ export function createRunnerApp(config: RunnerConfig, service: WorkspaceService,
     const cancelOnDisconnect = () => { if (!response.writableEnded) controller.abort(); };
     response.once('close', cancelOnDisconnect);
     try {
-      const result = await executeInternalRunnerOperation(service, request.body, controls, oauth, controller.signal);
+      const result = await executeInternalRunnerOperation(service, request.body, controls, oauth, controller.signal, { budgetMs: requestBudgetMs(request) });
       if (!response.writableEnded && !controller.signal.aborted) response.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
       if (!controller.signal.aborted) sendRunnerError(response, error);
@@ -117,6 +125,8 @@ export function createRunnerApp(config: RunnerConfig, service: WorkspaceService,
   registerNotificationRoutes(app, serviceAuth(config.serviceToken), notifications, logger);
   // Owner approvals of coding steps held for approval; owned by the automation engine.
   registerAgentApprovalRoutes(app, serviceAuth(config.serviceToken), automations?.approvals, logger);
+  // Every decision that waits on the owner, across the approval sources, in one principal-scoped feed.
+  registerApprovalFeedRoutes(app, serviceAuth(config.serviceToken), approvalFeed, logger);
   return app;
 }
 

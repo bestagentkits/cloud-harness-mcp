@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
-import { chmod, cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmod, copyFile, cp, link, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { TextDecoder } from 'node:util';
 
@@ -54,6 +54,76 @@ async function safePath(input, allowMissing = false) {
   }
   return candidate;
 }
+const LINK_UNSUPPORTED = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'];
+// Refusals where a fresh link from a temporary copy in the target's directory can still
+// succeed: a cross-device source, or a source this process may not link (protected
+// hard links). The other codes mean the file system has no hard links at all.
+const LINK_RETRY_FROM_COPY = ['EPERM', 'EXDEV'];
+
+// Creates target as a copy of a file or symlink source, failing with EEXIST when target
+// exists, and returns the identity (dev, ino) of the entry it placed. A symlink is
+// recreated from its text (link() follows symlinks on some platforms). A file gets a
+// second name with link(). Where that is refused for this source only, a copy is written
+// to a temporary name and linked into place, so target appears complete or not at all;
+// on a file system without hard links the copy is written exclusively straight to target.
+// Only a regular file is copied: reading a FIFO, socket, device or directory would block
+// or fail.
+async function placeEntryExclusively(source, target) {
+  const metadata = await lstat(source);
+  if (metadata.isSymbolicLink()) {
+    await symlink(await readlink(source), target);
+    return lstat(target);
+  }
+  let linkError;
+  try {
+    await link(source, target);
+    return metadata;
+  } catch (err) {
+    if (!LINK_UNSUPPORTED.includes(err?.code)) throw err;
+    linkError = err;
+  }
+  if (!metadata.isFile()) throw new Error('cannot copy a source that is not a regular file where hard links are refused');
+  if (!LINK_RETRY_FROM_COPY.includes(linkError.code)) {
+    await copyFile(source, target, fsConstants.COPYFILE_EXCL);
+    return lstat(target);
+  }
+  const temporary = join(dirname(target), `.cloud-harness-${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
+  try {
+    await copyFile(source, temporary, fsConstants.COPYFILE_EXCL);
+    try {
+      await link(temporary, target);
+      return await lstat(temporary);
+    } catch (err) {
+      // No hard links at all on this file system: an exclusive copy is the best left.
+      if (!LINK_UNSUPPORTED.includes(err?.code)) throw err;
+      await copyFile(temporary, target, fsConstants.COPYFILE_EXCL);
+      return await lstat(target);
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+const MOVE_REFUSED = ['EEXIST', 'ENOTEMPTY', 'ENOTDIR', 'EISDIR'];
+
+// Undoes a placement whose source could not be removed, but only while the destination
+// is still the entry that was placed.
+async function removePlacedEntry(destination, placed) {
+  try {
+    const current = await lstat(destination);
+    if (current.dev === placed.dev && current.ino === placed.ino) await rm(destination, { force: true });
+  } catch {
+    // Leave both names rather than hide the original error.
+  }
+}
+
+// A create-only batch entry whose path appeared between the batch's checks and its placement.
+class BatchCreateOnlyConflict extends Error {
+  constructor(path) {
+    super(`file ${path} already exists and createOnly refuses to replace it`);
+  }
+}
+
 async function safeBatchFilePath(input, allowMissingParent = false) {
   const normalized = input.replaceAll('\\', '/');
   if (normalized.startsWith('/') || normalized.split('/').includes('..') || /^[A-Za-z]:/.test(normalized) || normalized.includes('\0')) throw new Error('path escapes workspace');
@@ -124,6 +194,26 @@ async function safeRecursiveCreatePath(input) {
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
 /**
+ * The exclusive end of a byte page that never splits a UTF-8 character. Each page is decoded on its
+ * own, so a seam inside a multi-byte sequence yields U+FFFD on both sides and joining the pages no
+ * longer reproduces the source. A page ending at the buffer end is already a boundary.
+ *
+ * A limit smaller than one character would step back to the page start and never advance, so the
+ * page extends forward to the next boundary instead; a UTF-8 character is at most four bytes.
+ */
+function utf8PageEnd(buffer, offset, limit) {
+  const totalBytes = buffer.length;
+  const requested = Math.min(totalBytes, offset + limit);
+  if (requested >= totalBytes) return requested;
+  let boundary = requested;
+  while (boundary > offset && (buffer[boundary] & 0xc0) === 0x80) boundary -= 1;
+  if (boundary > offset) return boundary;
+  boundary = requested;
+  while (boundary < totalBytes && (buffer[boundary] & 0xc0) === 0x80) boundary += 1;
+  return boundary;
+}
+
+/**
  * Stops a command and everything it started by signalling its process group. Windows has no process
  * groups, so there only the direct child is stopped.
  */
@@ -166,7 +256,7 @@ async function command(program, args, { cwd = getWorkspaceRoot(), env = process.
     }, timeoutMs);
     child.on('close', (exitCode, signal) => {
       clearTimeout(timer);
-      resolvePromise({ output: output.toString('utf8'), exitCode: exitCode ?? 1, signal, truncated });
+      resolvePromise({ output: output.toString('utf8'), bytes: output, exitCode: exitCode ?? 1, signal, truncated });
     });
     child.on('error', (error) => {
       clearTimeout(timer);
@@ -176,9 +266,173 @@ async function command(program, args, { cwd = getWorkspaceRoot(), env = process.
   });
 }
 
+/** The harness wrapper directory the executor's login shell puts first on PATH. */
+const HARNESS_BIN = '/opt/harness/bin';
+function argvEnvironment() {
+  const path = process.env.PATH ?? '';
+  return { ...process.env, PATH: path.split(':').includes(HARNESS_BIN) ? path : `${HARNESS_BIN}:${path}` };
+}
+
+/** Caller env entries: string values under upper-case identifiers only, as a last line of defence. */
+function execEnvironment(env) {
+  if (env === undefined || env === null) return {};
+  if (typeof env !== 'object' || Array.isArray(env)) throw new Error('env must be an object');
+  const result = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (!/^[A-Z][A-Z0-9_]{0,63}$/u.test(key) || typeof value !== 'string' || value.includes('\0')) throw new Error('env entries must be upper-case keys with string values');
+    result[key] = value;
+  }
+  return result;
+}
+
+/** The fixed author of runner-made mission commits and merges. */
+const MISSION_GIT_AUTHOR = Object.freeze({ name: 'Cloud Harness Mission', email: 'mission@cloud-harness.invalid' });
+
+/** Paths of `git status --porcelain -z --no-renames` output: one `XY path` entry per NUL. */
+function statusPaths(output) {
+  return output.split('\0').filter((entry) => entry.length > 3).map((entry) => entry.slice(3));
+}
+
 const gitArgs = (args) => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', ...args];
 async function git(args, options = {}) {
   return await command('git', gitArgs(args), { ...options, env: { ...gitEnvironment, ...options.env } });
+}
+
+/**
+ * The emergency checkpoint keeps only changed, non-ignored files that are neither Git metadata nor
+ * named like a credential store. The names below are skipped and listed, never read into the patch.
+ */
+const CHECKPOINT_CREDENTIAL_NAME = /^(?:\.env(?:\..*)?|\.envrc|\.netrc|_netrc|\.git-credentials|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.pgpass|\.htpasswd|\.dockercfg|\.terraformrc|terraform\.rc|kubeconfig(?:\..*)?|.*\.kubeconfig|.*\.tfstate(?:\.backup)?|service-account.*\.json|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|asc|gpg))$/i;
+/** Credential stores known by their directory as well as their name, such as `~/.docker/config.json`. */
+const CHECKPOINT_CREDENTIAL_PATH = /(?:^|\/)(?:\.docker\/config\.json|\.kube\/config)$/i;
+const CHECKPOINT_MAX_FILES = 1_000;
+const CHECKPOINT_MAX_SKIPPED_LISTED = 200;
+/** JSON bytes the listed skipped files may take; the rest are counted but not named. */
+const CHECKPOINT_MAX_SKIPPED_LISTING_BYTES = 65_536;
+const CHECKPOINT_MAX_LISTED_PATH_CHARS = 300;
+
+function checkpointSkipReason(path) {
+  const segments = path.split('/');
+  if (segments.some((segment) => segment === '.git')) return 'git-metadata';
+  if (CHECKPOINT_CREDENTIAL_NAME.test(segments.at(-1) ?? '') || CHECKPOINT_CREDENTIAL_PATH.test(path)) return 'credential-like';
+  return undefined;
+}
+
+const boundedInteger = (value, fallback, min, max) => (Number.isSafeInteger(value) ? Math.min(max, Math.max(min, value)) : fallback);
+/** The size a string adds to the JSON response, escapes included, which is what the runner's output cap counts. */
+const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value));
+
+/**
+ * Configuration that keeps every repository-controlled program out of the checkpoint's Git calls. Hooks,
+ * fsmonitor, external diff and text conversion are off per call; here every configured filter driver gets
+ * empty clean, smudge and process commands and is no longer required, attributes come from the empty tree
+ * and no attributes file, so no clean filter runs when the work tree is diffed. It is passed through the
+ * environment, which takes a key and value apart and so carries any driver name unchanged.
+ */
+async function checkpointGitEnvironment(emptyTree) {
+  const listed = await git(['config', '--null', '--name-only', '--get-regexp', '^filter\\.']);
+  const drivers = new Set();
+  for (const key of listed.exitCode === 0 ? listed.output.split('\0') : []) {
+    const last = key.lastIndexOf('.');
+    if (key.startsWith('filter.') && last > 'filter.'.length) drivers.add(key.slice('filter.'.length, last));
+  }
+  const entries = [['core.attributesFile', '/dev/null']];
+  for (const driver of drivers) {
+    for (const field of ['clean', 'smudge', 'process']) entries.push([`filter.${driver}.${field}`, '']);
+    entries.push([`filter.${driver}.required`, 'false']);
+  }
+  const env = { ...gitEnvironment, GIT_ATTR_SOURCE: emptyTree, GIT_CONFIG_COUNT: String(entries.length) };
+  delete env.GIT_CONFIG_PARAMETERS;
+  entries.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  return env;
+}
+
+/**
+ * A unified diff of the tracked changes and the untracked files Git does not ignore, against HEAD (or
+ * the empty tree before the first commit), built on a throwaway index so the checkout and its index are
+ * never changed. No repository-controlled program runs: hooks, fsmonitor, external diff drivers, text
+ * conversion and filter drivers are all off. Binary and non-UTF-8 files, files over `maxFileBytes`, Git
+ * metadata, credential-shaped names and anything past the file count, the JSON byte budget
+ * (`maxTotalBytes`, counted as the patch adds to the response, escapes included) or the time budget are
+ * left out and returned in `skipped`.
+ */
+async function workspaceCheckpoint(input) {
+  const maxFileBytes = boundedInteger(input.maxFileBytes, 262_144, 1_024, 1_048_576);
+  const maxTotalBytes = boundedInteger(input.maxTotalBytes, 4_194_304, 4_096, 16_777_216);
+  const deadline = Date.now() + boundedInteger(input.timeBudgetMs, 45_000, 1_000, 300_000);
+  const tempIndex = resolve(tmpdir(), `cloud-harness-checkpoint-index-${process.pid}-${randomBytes(6).toString('hex')}`);
+  const root = getWorkspaceRoot();
+  try {
+    const inside = await git(['rev-parse', '--is-inside-work-tree']);
+    if (inside.exitCode !== 0 || inside.output.trim() !== 'true') return fail('INVALID_INPUT', 'checkpoint needs a Git checkout');
+    try {
+      await writeFile(tempIndex, await readFile(resolve(root, '.git/index')));
+    } catch { /* no index yet: the throwaway index starts empty */ }
+    const emptyTree = (await git(['hash-object', '-t', 'tree', '/dev/null'])).output.trim();
+    if (!/^[0-9a-f]{40,64}$/.test(emptyTree)) return fail('INTERNAL_ERROR', 'checkpoint could not name the empty tree');
+    const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+    const base = head.exitCode === 0 ? 'HEAD' : emptyTree;
+    const env = { ...(await checkpointGitEnvironment(emptyTree)), GIT_INDEX_FILE: tempIndex, GIT_LITERAL_PATHSPECS: '1' };
+    const added = await command('git', gitArgs(['add', '--intent-to-add', '--all']), { env, maxBytes: 65_536 });
+    if (added.exitCode !== 0) return fail('INTERNAL_ERROR', 'checkpoint could not list untracked files');
+    const listing = await command('git', gitArgs(['diff', base, '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv']), { env, maxBytes: 4_194_304, includeStderr: false });
+    if (listing.exitCode !== 0 && !listing.truncated) return fail('INTERNAL_ERROR', 'checkpoint could not list changed files');
+    const entries = listing.output.split('\0').filter(Boolean);
+    // A truncated listing may end inside an entry, so its last one is dropped and counted as skipped.
+    let unlisted = 0;
+    if (listing.truncated) { entries.pop(); unlisted = 1; }
+    const skipped = [];
+    let skippedListingBytes = 0;
+    const skip = (path, reason) => {
+      const shown = path.length > CHECKPOINT_MAX_LISTED_PATH_CHARS ? `${path.slice(0, CHECKPOINT_MAX_LISTED_PATH_CHARS)}…` : path;
+      const entry = { path: shown, reason };
+      const bytes = jsonBytes(entry) + 1;
+      if (skipped.length >= CHECKPOINT_MAX_SKIPPED_LISTED || skippedListingBytes + bytes > CHECKPOINT_MAX_SKIPPED_LISTING_BYTES) { unlisted += 1; return; }
+      skipped.push(entry);
+      skippedListingBytes += bytes;
+    };
+    const parts = [];
+    let totalBytes = 0;
+    let responseBytes = 0;
+    let fileCount = 0;
+    for (const entry of entries) {
+      const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(entry);
+      if (!match) continue;
+      const path = match[3];
+      if (fileCount >= CHECKPOINT_MAX_FILES) { skip(path, 'file-limit'); continue; }
+      if (Date.now() >= deadline) { skip(path, 'time-limit'); continue; }
+      const denied = checkpointSkipReason(path);
+      if (denied) { skip(path, denied); continue; }
+      if (match[1] === '-' || match[2] === '-') { skip(path, 'binary'); continue; }
+      const info = await lstat(resolve(root, path)).catch(() => undefined);
+      if (info?.isFile() && info.size > maxFileBytes) { skip(path, 'oversized'); continue; }
+      const diff = await command('git', gitArgs(['diff', base, '--no-ext-diff', '--no-textconv', '--no-renames', '--', path]), {
+        env, maxBytes: maxFileBytes * 2 + 4_096, includeStderr: false, timeoutMs: Math.max(1_000, deadline - Date.now())
+      });
+      if (diff.truncated) { skip(path, 'oversized'); continue; }
+      if (diff.exitCode !== 0) { skip(path, diff.signal ? 'time-limit' : 'unreadable'); continue; }
+      // A patch that is not valid UTF-8 would not survive the JSON response intact, so it cannot be applied.
+      try { strictUtf8.decode(diff.bytes); } catch { skip(path, 'binary'); continue; }
+      const escaped = jsonBytes(diff.output) - 2;
+      if (responseBytes + escaped > maxTotalBytes) { skip(path, 'total-limit'); continue; }
+      parts.push(diff.output);
+      totalBytes += diff.bytes.length;
+      responseBytes += escaped;
+      fileCount += 1;
+    }
+    return ok('Workspace checkpoint', {
+      patch: parts.join(''),
+      files: fileCount,
+      patchBytes: totalBytes,
+      skipped,
+      skippedCount: skipped.length + unlisted
+    });
+  } finally {
+    try { await rm(tempIndex, { force: true }); } catch { /* cleanup temp index */ }
+  }
 }
 
 const DEFAULT_GIT_NAME = 'Cloud Harness Agent';
@@ -985,6 +1239,10 @@ const handlers = {
     const fileSha = sha256(value);
     const fileTag = fileSha.slice(0, 16);
     const binary = isBinaryContent(value);
+    // Each page is decoded on its own, so a text page ends on a UTF-8 character boundary and joined
+    // pages reproduce the file. Binary content has no character boundaries and already decodes lossily,
+    // so its pages keep the exact requested byte length.
+    const pageEnd = (start, limit) => binary ? Math.min(totalBytes, start + limit) : utf8PageEnd(value, start, limit);
 
     let offset = input.offset ?? 0;
     if (input.cursor !== undefined) {
@@ -997,25 +1255,19 @@ const handlers = {
       }
     }
 
-    if (input.readAll) {
-      const maxReadAllBytes = 1_048_576;
-      const end = Math.min(totalBytes, maxReadAllBytes);
-      const isTruncated = totalBytes > maxReadAllBytes;
-      return ok(`Read ${end} bytes`, {
-        path: input.path,
-        content: value.subarray(0, end).toString('utf8'),
-        sha256: fileSha,
-        bytesReturned: end,
-        totalBytes,
-        eof: !isTruncated,
-        binary
-      }, isTruncated ? { truncated: true, cursor: `${end}:${fileTag}` } : { truncated: false });
+    // An offset at the end reads an empty final page; one past it names no byte of this file, so it is
+    // refused rather than reported as a negative length.
+    if (!Number.isSafeInteger(offset) || offset < 0) return fail('INVALID_INPUT', 'invalid offset');
+    if (offset > totalBytes) {
+      return fail('INVALID_INPUT', `offset ${offset} is beyond the end of the file (${totalBytes} bytes)`);
     }
 
-    const limit = input.limit ?? 65_536;
-    const end = Math.min(totalBytes, offset + limit);
+    // readAll is a 1 MiB page that honours offset and cursor like any other, so a truncated readAll
+    // continues from its cursor instead of returning the first page again.
+    const limit = input.readAll ? 1_048_576 : (input.limit ?? 65_536);
+    const end = pageEnd(offset, limit);
     const isTruncated = end < totalBytes;
-    return ok(`Read ${end - offset} bytes`, {
+    return ok(isTruncated ? `Read ${end - offset} of ${totalBytes} bytes (truncated; continue with the cursor)` : `Read ${end - offset} bytes`, {
       path: input.path,
       content: value.subarray(offset, end).toString('utf8'),
       sha256: fileSha,
@@ -1048,7 +1300,7 @@ const handlers = {
     }
     let exists = false;
     try {
-      const st = await stat(target);
+      const st = await lstat(target);
       exists = true;
       if (st.isDirectory()) return fail('INVALID_INPUT', 'destination path is a directory');
     } catch (err) {
@@ -1065,8 +1317,23 @@ const handlers = {
     const targetDir = dirname(target);
     await mkdir(targetDir, { recursive: true });
     const temporary = join(targetDir, `.cloud-harness-${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
-    await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });
-    await rename(temporary, target);
+    try {
+      await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });
+      if (input.overwrite) {
+        await rename(temporary, target);
+      } else {
+        // link() refuses an existing destination atomically, so a file created after the
+        // existence check above is never replaced when the caller did not ask to overwrite.
+        try {
+          await placeEntryExclusively(temporary, target);
+        } catch (err) {
+          if (err?.code === 'EEXIST') return fail('CONFLICT', 'destination file already exists');
+          throw err;
+        }
+      }
+    } finally {
+      await rm(temporary, { force: true });
+    }
     return ok('Artifact restored to workspace', { path: input.path, sizeBytes: content.length, sha256: contentSha });
   },
   async files_write_batch(input) {
@@ -1075,8 +1342,17 @@ const handlers = {
     }
     const createParents = input.createParents !== false;
     const atomic = input.atomic !== false;
+    if (input.files.some((f) => f?.createOnly === true && (!atomic || f.expectedSha256))) {
+      return fail('INVALID_INPUT', 'createOnly requires atomic and cannot be combined with expectedSha256');
+    }
     const prepared = [];
-    const normalizedPaths = input.files.map((f) => f.path.replaceAll('\\', '/'));
+    const normalizedPaths = input.files.map((f) => posix.normalize(f.path.replaceAll('\\', '/')).replace(/\/+$/, ''));
+    const seenPaths = new Set();
+    for (const path of normalizedPaths) {
+      // Two entries for one path would let the later one silently replace the earlier.
+      if (seenPaths.has(path)) return fail('INVALID_INPUT', `duplicate path in batch: ${path}`);
+      seenPaths.add(path);
+    }
     for (let i = 0; i < normalizedPaths.length; i++) {
       for (let j = 0; j < normalizedPaths.length; j++) {
         if (i !== j && normalizedPaths[j].startsWith(`${normalizedPaths[i]}/`)) {
@@ -1092,6 +1368,15 @@ const handlers = {
         target = await safeBatchFilePath(item.path, createParents);
       } catch {
         return fail('INVALID_INPUT', `path ${item.path} escapes workspace`);
+      }
+      const createOnly = item.createOnly === true;
+      if (createOnly) {
+        try {
+          await lstat(target);
+          return fail('CONFLICT', `file ${item.path} already exists and createOnly refuses to replace it`);
+        } catch (err) {
+          if (err?.code !== 'ENOENT') return fail('INTERNAL_ERROR', `failed to inspect ${item.path}`);
+        }
       }
       let existingContent = null;
       let exists = false;
@@ -1110,12 +1395,15 @@ const handlers = {
         target,
         content: item.content,
         exists,
+        createOnly,
         originalContent: existingContent,
         parentDir: dirname(target)
       });
     }
 
     const tempFiles = [];
+    const placed = [];
+    const createdDirs = new Set();
     const writtenResults = [];
     let createdCount = 0;
     let updatedCount = 0;
@@ -1124,10 +1412,17 @@ const handlers = {
       for (let i = 0; i < prepared.length; i++) {
         const item = prepared[i];
         if (createParents) {
+          let firstCreated;
           try {
-            await mkdir(item.parentDir, { recursive: true, mode: 0o700 });
+            firstCreated = await mkdir(item.parentDir, { recursive: true, mode: 0o700 });
           } catch (err) {
             if (err?.code !== 'EEXIST') throw err;
+          }
+          // mkdir reports the outermost directory it created; every directory from there down to the
+          // parent is this call's, and a rollback removes them again.
+          for (let dir = item.parentDir; firstCreated && dir.length >= firstCreated.length; dir = dirname(dir)) {
+            createdDirs.add(dir);
+            if (dir === firstCreated) break;
           }
         }
         const batchId = randomBytes(8).toString('hex');
@@ -1136,17 +1431,37 @@ const handlers = {
         await writeFile(tempPath, item.content, { mode: 0o600, flag: 'wx' });
       }
 
-      for (const { tempPath, target, item } of tempFiles) {
-        await rename(tempPath, target);
-        const fileHash = sha256(item.content);
+      // Create-only entries go first, placed with link(), which refuses an existing path atomically.
+      // A path that appeared after the checks above therefore aborts the batch before any existing
+      // file is replaced, and the rollback removes only the entries this call placed.
+      const ordered = [...tempFiles.filter((entry) => entry.item.createOnly), ...tempFiles.filter((entry) => !entry.item.createOnly)];
+      for (const { tempPath, target, item } of ordered) {
+        if (item.createOnly) {
+          let identity;
+          try {
+            identity = await placeEntryExclusively(tempPath, target);
+          } catch (err) {
+            if (err?.code === 'EEXIST') throw new BatchCreateOnlyConflict(item.path);
+            throw err;
+          }
+          placed.push({ item, identity });
+          await rm(tempPath, { force: true });
+        } else {
+          await rename(tempPath, target);
+          placed.push({ item });
+        }
+      }
+      for (const item of prepared) {
         const status = item.exists ? 'updated' : 'created';
         if (item.exists) updatedCount++;
         else createdCount++;
         writtenResults.push({
           path: item.path,
-          sha256: fileHash,
+          sha256: sha256(item.content),
           bytes: Buffer.byteLength(item.content),
-          status
+          status,
+          // Lets a caller tell a create-only write from a worker that predates the flag and ignored it.
+          ...(item.createOnly ? { createOnly: true } : {})
         });
       }
     } catch (error) {
@@ -1154,9 +1469,11 @@ const handlers = {
         try { await rm(tempPath, { force: true }); } catch { /* temporary file cleanup */ }
       }
       if (atomic) {
-        for (const item of prepared) {
+        for (const { item, identity } of placed.reverse()) {
           try {
-            if (item.exists) {
+            if (identity) {
+              await removePlacedEntry(item.target, identity);
+            } else if (item.exists) {
               const rollbackTemp = `${item.target}.cloud-harness-rollback-${process.pid}-${randomBytes(8).toString('hex')}.tmp`;
               await writeFile(rollbackTemp, item.originalContent, { mode: 0o600, flag: 'wx' });
               await rename(rollbackTemp, item.target);
@@ -1165,7 +1482,12 @@ const handlers = {
             }
           } catch { /* rollback error ignore */ }
         }
+        // Innermost first, and rmdir only: a directory another writer put anything into is kept.
+        for (const dir of [...createdDirs].sort((a, b) => b.length - a.length)) {
+          try { await rmdir(dir); } catch { /* not empty or already gone */ }
+        }
       }
+      if (error instanceof BatchCreateOnlyConflict) return fail('CONFLICT', error.message);
       return fail('INTERNAL_ERROR', error instanceof Error ? error.message : 'batch write failed');
     }
 
@@ -1216,7 +1538,50 @@ const handlers = {
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
     }
-    await rename(source, destination);
+    if (input.overwrite) {
+      await rename(source, destination);
+    } else if ((await lstat(source)).isDirectory()) {
+      // rename() replaces an empty directory, so claim the destination with an exclusive
+      // mkdir() first; rename() then replaces only that placeholder, and refuses it once
+      // anything was put inside. A worker stopped between the two calls leaves an empty
+      // directory. This relies on POSIX rename(2). Windows will not rename a directory onto
+      // another one, and this worker also runs on the host in win32 local stdio mode, so
+      // there the directory is renamed straight onto the name found free above: an entry
+      // created at the destination in between is not guarded against on that platform.
+      if (process.platform === 'win32') {
+        await rename(source, destination);
+        return ok('Path moved', { source: input.source, destination: input.destination });
+      }
+      try { await mkdir(destination, { mode: 0o700 }); }
+      catch (error) {
+        if (error?.code === 'EEXIST') return fail('CONFLICT', 'destination already exists');
+        throw error;
+      }
+      try { await rename(source, destination); }
+      catch (error) {
+        await rmdir(destination).catch(() => {});
+        if (MOVE_REFUSED.includes(error?.code)) return fail('CONFLICT', 'destination already exists');
+        throw error;
+      }
+    } else {
+      // rename() would replace a file created after the check above, so the source is
+      // placed exclusively and then removed. A worker stopped in between leaves both
+      // names; a retry then reports CONFLICT.
+      let placed;
+      try { placed = await placeEntryExclusively(source, destination); }
+      catch (error) {
+        if (error?.code === 'EEXIST') return fail('CONFLICT', 'destination already exists');
+        throw error;
+      }
+      try { await rm(source, { force: false }); }
+      catch (error) {
+        // The source already vanished: the destination is now the only copy, keep it.
+        if (error?.code !== 'ENOENT') {
+          await removePlacedEntry(destination, placed);
+          throw error;
+        }
+      }
+    }
     return ok('Path moved', { source: input.source, destination: input.destination });
   },
   async files_mkdir(input) {
@@ -1275,7 +1640,15 @@ const handlers = {
   },
   async exec_run(input) {
     const cwd = await safePath(input.cwd ?? '.');
-    const result = await command('/bin/bash', ['-lc', input.command], { cwd, timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes });
+    // A structured argv runs as exactly one process with exactly these arguments: no shell parses it,
+    // so it is the argv the runner's policy gate analyzed. The program resolves against the same PATH
+    // the login shell builds (/etc/profile.d/harness.sh puts the harness wrappers, such as npx, first).
+    // `env` was validated by the runner against the platform allowlist; it is layered over the
+    // executor environment and never logged.
+    const extra = execEnvironment(input.env);
+    const result = Array.isArray(input.argv)
+      ? await command(input.argv[0], input.argv.slice(1), { cwd, env: { ...argvEnvironment(), ...extra }, timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes })
+      : await command('/bin/bash', ['-lc', input.command], { cwd, env: { ...process.env, ...extra }, timeoutMs: input.timeoutMs, maxBytes: input.maxOutputBytes });
     return ok(`Command exited with ${result.exitCode}`, result, { truncated: result.truncated });
   },
   async git_status() {
@@ -1307,7 +1680,7 @@ const handlers = {
     }
 
     const effectiveLimit = input.readAll ? 1_048_576 : (input.limit ?? 65_536);
-    const end = Math.min(totalBytes, offset + effectiveLimit);
+    const end = utf8PageEnd(buffer, offset, effectiveLimit);
     const sliceBuffer = buffer.subarray(offset, end);
     const sliceText = sliceBuffer.toString('utf8');
     const isTruncated = end < totalBytes;
@@ -1751,6 +2124,7 @@ const handlers = {
         try { await rm(tempIndex, { force: true }); } catch { /* cleanup temp index */ }
       }
     }
+    if (mode === 'checkpoint') return await workspaceCheckpoint(input);
     if (mode === 'snapshot_commit') {
       const statusRes = await git(['status', '--short', '--untracked-files=all']);
       if (statusRes.exitCode !== 0) return fail('INTERNAL_ERROR', statusRes.output || 'git status failed');
@@ -1859,6 +2233,160 @@ const handlers = {
       return ok('Remote-tracking ref updated', { ref, commit });
     }
     return fail('INVALID_INPUT', `unsupported recovery mode ${mode}`);
+  },
+  /**
+   * Runner-internal Git steps of a mission: never an MCP tool. Every call names its Git directory and
+   * work tree explicitly, so a `.git` file an agent rewrote inside its worktree cannot redirect it, runs
+   * with hooks and fsmonitor off, and commits and merges under a fixed author.
+   */
+  async mission_git(input) {
+    const action = input?.action;
+    const root = getWorkspaceRoot();
+    const common = resolve(root, '.git');
+    const name = input?.name;
+    const validName = (value) => typeof value === 'string' && /^mission-[a-z0-9]{8,40}-[a-z0-9]{8,40}$/u.test(value);
+    const validSha = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value);
+    const identity = ['-c', `user.name=${MISSION_GIT_AUTHOR.name}`, '-c', `user.email=${MISSION_GIT_AUTHOR.email}`, '-c', 'commit.gpgsign=false'];
+    const main = (args, options = {}) => git([`--git-dir=${common}`, `--work-tree=${root}`, ...args], options);
+    const inWorktree = (worktree, args, options = {}) => git(
+      [`--git-dir=${resolve(common, 'worktrees', worktree)}`, `--work-tree=${resolve(root, '.worktrees', worktree)}`, ...args],
+      { ...options, cwd: resolve(root, '.worktrees', worktree) }
+    );
+    const head = async (run) => {
+      const result = await run(['rev-parse', '--verify', 'HEAD^{commit}']);
+      const sha = result.output.trim();
+      return result.exitCode === 0 && validSha(sha) ? sha : null;
+    };
+    if (action === 'head') {
+      const sha = await head(main);
+      return sha ? ok('Mission head', { sha }) : fail('CONFLICT', 'the checkout has no commit');
+    }
+    if (action === 'prepare') {
+      if (!validName(name)) return fail('INVALID_INPUT', 'invalid mission worktree name');
+      if (input.base !== undefined && !validSha(input.base)) return fail('INVALID_INPUT', 'invalid base commit');
+      // Linked worktrees are kept out of the checkout's own status and commits.
+      const exclude = resolve(common, 'info', 'exclude');
+      await mkdir(dirname(exclude), { recursive: true });
+      const existing = await readFile(exclude, 'utf8').catch(() => '');
+      if (!existing.split('\n').includes('/.worktrees/')) await writeFile(exclude, `${existing}${existing === '' || existing.endsWith('\n') ? '' : '\n'}/.worktrees/\n`);
+      const location = resolve(root, '.worktrees', name);
+      if (existsSync(resolve(common, 'worktrees', name)) && existsSync(location)) {
+        const sha = await head((args) => inWorktree(name, args));
+        return sha ? ok('Mission worktree ready', { name, path: `.worktrees/${name}`, branch: name, baseSha: sha, reused: true }) : fail('CONFLICT', 'mission worktree has no commit');
+      }
+      await safePath('.worktrees', true).then((path) => mkdir(path, { recursive: true }));
+      const base = input.base ?? await head(main);
+      if (!base) return fail('CONFLICT', 'the checkout has no commit to base a worktree on');
+      const created = await main(['worktree', 'add', '--quiet', '-b', name, `.worktrees/${name}`, base], { cwd: root });
+      if (created.exitCode !== 0) return fail('CONFLICT', created.output || 'mission worktree creation failed');
+      return ok('Mission worktree ready', { name, path: `.worktrees/${name}`, branch: name, baseSha: base, reused: false });
+    }
+    if (action === 'commit') {
+      const worktree = input.worktree ?? null;
+      if (worktree !== null && !validName(worktree)) return fail('INVALID_INPUT', 'invalid mission worktree name');
+      if (typeof input.message !== 'string' || input.message.length === 0 || input.message.length > 2_000) return fail('INVALID_INPUT', 'invalid commit message');
+      const run = worktree === null ? main : (args, options) => inWorktree(worktree, args, options);
+      const status = await run(['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], { includeStderr: false, maxBytes: 1_048_576 });
+      if (status.exitCode !== 0 || status.truncated) return fail('CONFLICT', 'git status failed');
+      if (status.output.length === 0) {
+        const sha = await head(run);
+        return sha ? ok('Nothing to commit', { committed: false, sha }) : fail('CONFLICT', 'no commit');
+      }
+      // The runner checks every pending path before it asks for a commit; worktree metadata is refused
+      // here as well, so no mission commit can ever carry another worktree's files.
+      if (statusPaths(status.output).some((path) => path === '.worktrees' || path.startsWith('.worktrees/'))) {
+        return fail('CONFLICT', 'refusing to commit worktree metadata');
+      }
+      const added = await run(['add', '--all']);
+      if (added.exitCode !== 0) return fail('CONFLICT', added.output || 'git add failed');
+      const committed = await run([...identity, 'commit', '--quiet', '--no-verify', '--no-gpg-sign', '-m', input.message]);
+      if (committed.exitCode !== 0) return fail('CONFLICT', committed.output || 'git commit failed');
+      const sha = await head(run);
+      return sha ? ok('Mission commit created', { committed: true, sha }) : fail('CONFLICT', 'commit not found');
+    }
+    if (action === 'merge') {
+      if (!validName(input.branch)) return fail('INVALID_INPUT', 'invalid mission branch');
+      if (typeof input.message !== 'string' || input.message.length === 0 || input.message.length > 2_000) return fail('INVALID_INPUT', 'invalid merge message');
+      const before = await head(main);
+      if (!before) return fail('CONFLICT', 'the checkout has no commit');
+      const merged = await main([...identity, 'merge', '--no-ff', '--no-edit', '--no-verify', '--no-gpg-sign', '-m', input.message, `refs/heads/${input.branch}`], { cwd: root, timeoutMs: 120_000 });
+      if (merged.exitCode === 0) {
+        const after = await head(main);
+        return after ? ok('Mission branch merged', { merged: true, sha: after, conflicts: [] }) : fail('CONFLICT', 'merge commit not found');
+      }
+      const unmerged = await main(['diff', '--name-only', '-z', '--diff-filter=U'], { includeStderr: false });
+      const conflicts = unmerged.output.split('\0').filter(Boolean).slice(0, 50);
+      await main(['merge', '--abort'], { cwd: root });
+      const reset = await main(['reset', '--hard', '--quiet', before], { cwd: root });
+      if (reset.exitCode !== 0) return fail('CONFLICT', 'merge failed and the checkout could not be reset');
+      return ok('Mission branch conflicts', { merged: false, sha: before, conflicts });
+    }
+    if (action === 'reset') {
+      if (!validSha(input.sha)) return fail('INVALID_INPUT', 'invalid commit');
+      // `mixed` moves the branch and index back but keeps every file in the working tree.
+      const mode = input.mode ?? 'hard';
+      if (mode !== 'hard' && mode !== 'mixed') return fail('INVALID_INPUT', 'invalid reset mode');
+      const reset = await main(['reset', `--${mode}`, '--quiet', input.sha], { cwd: root });
+      return reset.exitCode === 0 ? ok('Checkout reset', { sha: input.sha, mode }) : fail('CONFLICT', 'reset failed');
+    }
+    if (action === 'pending_paths') {
+      // What a commit and merge of this tree would bring in: its pending changes and, for a worktree,
+      // what its branch already holds beyond the checkout's head.
+      const worktree = input.worktree ?? null;
+      if (worktree !== null && !validName(worktree)) return fail('INVALID_INPUT', 'invalid mission worktree name');
+      const run = worktree === null ? main : (args, options) => inWorktree(worktree, args, options);
+      const status = await run(['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], { includeStderr: false, maxBytes: 1_048_576 });
+      if (status.exitCode !== 0) return fail('CONFLICT', 'git status failed');
+      const paths = statusPaths(status.output);
+      let truncated = status.truncated;
+      if (worktree !== null) {
+        const base = await head(main);
+        if (!base) return fail('CONFLICT', 'the checkout has no commit');
+        const diff = await main(['diff', '--name-only', '-z', '--no-renames', `${base}...refs/heads/${worktree}`], { includeStderr: false, maxBytes: 1_048_576 });
+        if (diff.exitCode !== 0) return fail('CONFLICT', 'git diff failed');
+        paths.push(...diff.output.split('\0').filter(Boolean));
+        truncated ||= diff.truncated;
+      }
+      const unique = [...new Set(paths)];
+      return ok('Pending paths', { paths: unique.slice(0, 5_000), truncated: truncated || unique.length > 5_000 });
+    }
+    if (action === 'remove_worktrees') {
+      // Removes finished mission worktrees whose work is already on the checkout's branch. A worktree
+      // with uncommitted files, or a branch the checkout does not contain, is kept for inspection.
+      const names = Array.isArray(input.names) ? input.names : null;
+      if (!names || names.length > 64 || !names.every(validName)) return fail('INVALID_INPUT', 'invalid mission worktree names');
+      const removed = [];
+      const kept = [];
+      for (const worktree of new Set(names)) {
+        const branchRef = `refs/heads/${worktree}`;
+        const branch = await main(['rev-parse', '--verify', '--quiet', `${branchRef}^{commit}`], { includeStderr: false });
+        if (branch.exitCode !== 0) {
+          if (!existsSync(resolve(common, 'worktrees', worktree))) continue;
+          kept.push(worktree);
+          continue;
+        }
+        const merged = await main(['merge-base', '--is-ancestor', branchRef, 'HEAD'], { includeStderr: false });
+        if (merged.exitCode !== 0) { kept.push(worktree); continue; }
+        if (existsSync(resolve(common, 'worktrees', worktree))) {
+          // Without --force Git refuses a worktree with modified or untracked files.
+          const removedTree = await main(['worktree', 'remove', `.worktrees/${worktree}`], { cwd: root });
+          if (removedTree.exitCode !== 0) { kept.push(worktree); continue; }
+        }
+        // `-d` refuses a branch that is not merged, so no commit is lost.
+        const deleted = await main(['branch', '--quiet', '-d', worktree], { cwd: root });
+        if (deleted.exitCode !== 0) { kept.push(worktree); continue; }
+        removed.push(worktree);
+      }
+      return ok('Mission worktrees removed', { removed, kept });
+    }
+    if (action === 'changed_paths') {
+      if (!validSha(input.base)) return fail('INVALID_INPUT', 'invalid base commit');
+      const diff = await main(['diff', '--name-only', '-z', '--no-renames', input.base, 'HEAD'], { includeStderr: false, maxBytes: 1_048_576 });
+      if (diff.exitCode !== 0) return fail('CONFLICT', 'git diff failed');
+      const paths = diff.output.split('\0').filter(Boolean);
+      return ok('Changed paths', { paths: paths.slice(0, 5_000), truncated: diff.truncated || paths.length > 5_000 });
+    }
+    return fail('INVALID_INPUT', 'unsupported mission git action');
   },
 };
 

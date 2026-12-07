@@ -200,11 +200,13 @@ export type AgentHarnessOptions = {
   /** Extra manager dependencies, or a factory over the harness state store for dependencies that need its database. */
   dependencies?: HarnessDependencies | ((store: StateStore) => HarnessDependencies);
   toolExecutor?: AgentManagerDependencies['toolExecutor'];
+  /** The workspace's profile; a dependency-access workspace also admits agents in the repository. */
+  networkProfile?: WorkspaceRecord['networkProfile'];
 };
 
 export type AgentHarness = ReturnType<typeof createAgentHarness>;
 
-/** A temporary state store with one network-disabled workspace and an AgentManager over the scripted doubles. */
+/** A temporary state store with one workspace (network-disabled unless asked) and an AgentManager over the scripted doubles. */
 export function createAgentHarness(options: AgentHarnessOptions = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-harness-'));
   const store = new StateStore(join(directory, 'state.db'));
@@ -214,12 +216,14 @@ export function createAgentHarness(options: AgentHarnessOptions = {}) {
   const workspace: WorkspaceRecord = {
     id: `ws_${'w'.repeat(24)}`, ownerId, idempotencyKey: 'workspace-key',
     repositoryUrl: 'https://github.com/example/repository.git', repositoryRef: null,
-    containerName: 'executor', workspacePath: '/tmp/workspace', environmentId: null, status: 'ACTIVE', networkProfile: 'network-none',
+    containerName: 'executor', workspacePath: '/tmp/workspace', environmentId: null, status: 'ACTIVE', networkProfile: options.networkProfile ?? 'network-none',
     createdAt: created, lastActivityAt: created, expiresAt: created + 600_000, hardExpiresAt: created + 3_600_000,
     gitAuthorName: null, gitAuthorEmail: null, mutationLockedUntil: null, generation: 1, error: null
   };
   store.create(workspace);
-  const repository = new AgentStateRepository(store.database, config.limits);
+  const repository = new AgentStateRepository(store.database, config.limits, undefined, {
+    agentNetworkProfiles: options.networkProfile === 'dependency-access' ? ['network-none', 'dependency-access'] : ['network-none']
+  });
   const launcher = new ScriptedLauncher();
   const gateway = new ScriptedGateway();
   const toolExecutor = vi.fn(options.toolExecutor ?? (async (): Promise<RunnerResponse> => ({ ok: true, message: 'done', data: { content: 'ok' }, truncated: false })));

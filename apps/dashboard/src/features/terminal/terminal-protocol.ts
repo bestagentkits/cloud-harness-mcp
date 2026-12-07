@@ -47,6 +47,8 @@ export type TerminalView = {
   createdAt?: string;
   idleExpiresAt?: string;
   endReason?: string;
+  /** The shell's start directory, relative to the workspace root (`repos/<alias>` for a checkout). */
+  cwd?: string;
 };
 
 export type TerminalState = {
@@ -63,7 +65,7 @@ export type TerminalPage = { data?: string; nextCursor?: string; missedBytes?: n
 
 /** The BFF calls for one workspace; `apps/dashboard/src/features/terminal/terminal-client.ts` binds them. */
 export type TerminalClient = {
-  open: (body: { cwd?: string; cols?: number; rows?: number }) => Promise<Envelope<{ terminal?: TerminalView }>>;
+  open: (body: { cwd?: string; repositoryId?: string; cols?: number; rows?: number }) => Promise<Envelope<{ terminal?: TerminalView }>>;
   read: (terminalId: string, cursor: string, waitMs: number, signal: AbortSignal) => Promise<Envelope<TerminalPage>>;
   input: (terminalId: string, data: string) => Promise<Envelope<{ terminal?: TerminalView }>>;
   resize: (terminalId: string, cols: number, rows: number) => Promise<Envelope<{ terminal?: TerminalView }>>;
@@ -297,10 +299,10 @@ export function createTerminalSession({ client, sink, onChange = () => {}, delay
     get terminalId() { return terminalId; },
     get paused() { return paused; },
     /** Open a new PTY, then stream its output. */
-    async open({ cols, rows, cwd }: { cols?: number; rows?: number; cwd?: string } = {}) {
+    async open({ cols, rows, cwd, repositoryId }: { cols?: number; rows?: number; cwd?: string; repositoryId?: string } = {}) {
       update({ phase: 'connecting', terminal: undefined, exitCode: undefined, message: undefined, interrupted: false });
       try {
-        const result = await client.open({ ...(cwd ? { cwd } : {}), ...(cols ? { cols } : {}), ...(rows ? { rows } : {}) });
+        const result = await client.open({ ...(cwd ? { cwd } : {}), ...(repositoryId ? { repositoryId } : {}), ...(cols ? { cols } : {}), ...(rows ? { rows } : {}) });
         const view = result?.data?.terminal;
         if (disposed) {
           // Nobody will ever see this shell: end it now rather than at its idle expiry.

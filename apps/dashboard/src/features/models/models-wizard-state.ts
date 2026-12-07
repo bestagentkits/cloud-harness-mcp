@@ -1,6 +1,6 @@
 import { dollarsFromMicros, microsFromDollars, profileVerification } from './models-pricing';
 import { restoreCatalogEntry, restoreProvenance, restoreVerifyResult } from './models-restore-shapes';
-import type { ApiMode, CatalogEntry, ModelProfile, ModelProvider, PriceProvenance, ProviderCredential, VerifyResult } from './models-types';
+import type { ApiMode, CatalogEntry, ModelProfile, ModelProvider, PriceProvenance, ProviderCredential, ThinkingLevel, VerifyResult } from './models-types';
 
 /**
  * The profile wizard's rules, ported from the classic Dashboard's pure helpers: slugs,
@@ -32,6 +32,13 @@ export const PERMISSION_PRESETS = {
     operations: [...READ_ONLY_OPERATIONS, 'files_write', 'files_apply_patch', 'files_move', 'files_mkdir']
   }
 } as const;
+
+/** The thinking levels a profile may opt in to, in increasing effort; `off` is the default. */
+export const THINKING_LEVELS: readonly ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high'];
+
+export function thinkingLevelOf(value: unknown): ThinkingLevel {
+  return THINKING_LEVELS.find((level) => level === value) ?? 'off';
+}
 
 export const WIZARD_STEPS = ['Provider', 'Connect', 'Model', 'Review', 'Verify and save'] as const;
 
@@ -70,6 +77,10 @@ export type WizardState = {
   maxCost: string;
   operations: string[];
   baseOperations: string[];
+  /** Model thinking opt-in; reasoning tokens are charged as output against the same limits. */
+  thinkingLevel: ThinkingLevel;
+  /** Image input opt-in; agents get it only when the model catalog reports vision for the model. */
+  imageInput: boolean;
   /** Fields the operator typed (or that came from a saved profile), so a later choice never overwrites them. */
   touched: string[];
   verification: { key: string; result?: VerifyResult; error?: string } | null;
@@ -263,7 +274,9 @@ export function buildProfileRequest(state: WizardState, provider: ModelProvider 
     ...(provider?.requiresCustomUpstream && typedUpstream ? { customUpstreamUrl: typedUpstream } : {}),
     ...profilePricing(state, inputMicros, outputMicros),
     limits: { maxInputTokens, maxOutputTokens, maxCostMicros },
-    maxProxyOperations
+    maxProxyOperations,
+    thinkingLevel: state.thinkingLevel,
+    imageInput: state.imageInput
   };
   if (state.mode === 'edit' && state.profile) return { errors: {}, request: { kind: 'update', profileId: state.profile.id, body: { ...body, expectedGeneration: state.profile.generation } } };
   return { errors: {}, request: { kind: 'create', body: { profileId, ...body } } };
@@ -299,6 +312,7 @@ export function initialWizardState({ mode = 'create', profile = null, profiles =
     pricingInput: '', pricingOutput: '', pricingProvenance: null,
     ...DEFAULT_LIMITS,
     operations: [...PERMISSION_PRESETS.read.operations], baseOperations: [],
+    thinkingLevel: 'off', imageInput: false,
     touched: [], verification: null, savedRoute: null, saveUnverifiedKey: null, mutatingAckKey: null, checkTools: false
   };
   if (!profile) return state;
@@ -322,7 +336,9 @@ export function initialWizardState({ mode = 'create', profile = null, profiles =
       maxOutputTokens: String(revision.limits.maxOutputTokens),
       maxCost: dollarsFromMicros(revision.limits.maxCostMicros),
       operations: normalizeOperations(revision.maxProxyOperations),
-      baseOperations: mode === 'edit' ? normalizeOperations(revision.maxProxyOperations) : []
+      baseOperations: mode === 'edit' ? normalizeOperations(revision.maxProxyOperations) : [],
+      thinkingLevel: thinkingLevelOf(revision.thinkingLevel),
+      imageInput: revision.imageInput === true
     });
     if (mode === 'edit') {
       state.savedRoute = {
@@ -486,6 +502,8 @@ export function parseStoredWizard(raw: unknown): StoredWizard | undefined {
   state.baseOperations = normalizeOperations(strings(input.baseOperations));
   state.touched = strings(input.touched);
   state.checkTools = input.checkTools === true;
+  state.thinkingLevel = thinkingLevelOf(input.thinkingLevel);
+  state.imageInput = input.imageInput === true;
   state.saveUnverifiedKey = isString(input.saveUnverifiedKey) ? input.saveUnverifiedKey : null;
   state.mutatingAckKey = isString(input.mutatingAckKey) ? input.mutatingAckKey : null;
   state.selectedEntry = restoreCatalogEntry(input.selectedEntry);

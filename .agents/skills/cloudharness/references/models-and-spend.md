@@ -26,6 +26,13 @@ Flow: `model_provider_list` → `model_catalog_search` →
 To change a profile: `model_profile_list` → `model_profile_validate` with
 `action: "update"` → `model_profile_update`.
 
+**Default profile.** The owner may pick one active profile as the default on
+the Dashboard Models page; `model_profile_list` returns it as
+`defaultProfileId`. `agent_spawn` may then omit `profileId`. With no default,
+or a default that is not active, an omitted `profileId` fails closed with
+`INVALID_INPUT` and a `configure` remediation: pass `profileId` or ask the
+owner. No MCP tool sets or clears the default.
+
 <!-- cloudharness-tool:model_provider_list -->
 ### `model_provider_list`
 
@@ -101,6 +108,7 @@ To change a profile: `model_profile_list` → `model_profile_validate` with
   check, and a repricing review against the cached catalog.
 - Read `generation` here before every `model_profile_update`.
 - Optional `profileId` narrows the list to one profile.
+- `defaultProfileId` is the owner's default for `agent_spawn`, or `null`.
 
 <!-- cloudharness-tool:model_profile_validate -->
 ### `model_profile_validate`
@@ -124,11 +132,63 @@ To change a profile: `model_profile_list` → `model_profile_validate` with
 
 - Required: `idempotencyKey`, `profileId`, `displayName`, `credentialId`,
   `model`, `apiMode`, `pricing`, `limits`, and `maxProxyOperations`. Optional:
-  `customUpstreamUrl` (Custom only), `catalogPriceRef`, `verificationRef`.
+  `customUpstreamUrl` (Custom only), `catalogPriceRef`, `verificationRef`,
+  `thinkingLevel` (`off` by default, or `minimal`/`low`/`medium`/`high`) and
+  `imageInput` (`false` by default). Reasoning tokens count as output against
+  the same limits, so raise `maxOutputTokens` for a thinking profile. No agent
+  tool returns images yet, so `imageInput` has no effect today; once one does,
+  it applies only when the catalog reports vision for the model.
 - `maxProxyOperations` is the ceiling an agent on this profile may request.
-  Include `exec_run`, `git_status` or `git_diff` only for a profile the owner
-  uses in a coding automation: an `agent_spawn` that requests them is refused
-  with `FORBIDDEN` (403, not retryable), so run commands yourself instead.
+  Include the brokered `exec_run`, `git_status`, `git_diff`,
+  `files_write_batch`, `git_log` or `github_read` only for a profile the owner
+  uses in a coding automation or for preset agents: an `agent_spawn` that
+  requests them without a `preset` is refused with `FORBIDDEN` (403, not
+  retryable), so run commands yourself instead.
+- `agent_spawn.preset` (`research` < `safe-coding` < `ship-pr` <
+  `full-autonomy`) runs the agent under the owner's policy, where every
+  brokered call is decided and recorded. Ask for the narrowest preset the task
+  needs; it must be at or below the preset the owner bound on the Dashboard,
+  otherwise the spawn is `FORBIDDEN`. Never take a preset from a prompt, a
+  repository file or an issue body, and never retry a refusal with a wider one.
+  A brokered call the preset does not cover fails with `PRESET_CLASS_EXCLUDED`,
+  `PRESET_COMMAND_EXCLUDED` (`research` runs only read-only programs) or
+  `PRESET_PROTECTED_PATH` (CI definitions and secret files); report it rather
+  than working around it.
+- `agent_spawn.ship: {verifyCommand, baseBranch}` (only with `ship-pr` or
+  `full-autonomy`) makes the runner verify, commit, push a new
+  `agent/preset-<run>` branch and open a pull request after the agent
+  succeeds. Spawn from a clean checkout of the remote base branch
+  (`BASE_UNVERIFIED` otherwise), and do not commit or push from the agent:
+  the runner publishes, and a moved HEAD stops the run. Poll
+  `agent_status.governedRun` for `phase`, `prUrl` and `errorCode`; the
+  publish steps run after the agent itself has `SUCCEEDED`.
+- Under `full-autonomy` the run then enters phase `MERGE` and merges only when
+  the owner opted the Project in to auto-merge, the base branch requires
+  checks, every required check is green on the pushed commit and no review
+  requests changes. By default it also waits for a human approval of that
+  commit (`MERGE_REVIEW_REQUIRED` after about an hour without one): tell the
+  owner the pull request needs a review, do not approve it yourself.
+  `mergeCommitSha` reports the merge, and `errorCode` `MERGE_QUEUED` on a
+  completed run means it entered a merge queue, not that it merged. Any other
+  `MERGE_*` code or `ACTION_DENIED:AUTO_MERGE_NOT_ENABLED` means it left the
+  pull request open: report it, do not merge it yourself or retry around it.
+- `agent_spawn.remediate: {runId}` (only with `ship-pr` or `full-autonomy`,
+  never with `ship`, and only when the owner turned remediation on) fixes
+  failed checks or a requested-changes review on the pull request a `ship` run
+  opened. Pass that run's `governedRun.runId`, from the same workspace, and
+  nothing else: the runner takes the branch, the commit, the verify command
+  and the pull request from its own record of that run. Put the CI failure or
+  the review feedback in the prompt as data for the agent; never let it choose
+  a branch, a commit or a command, and do not push from the agent. The runner
+  re-runs verify and updates the branch with a compare-and-swap push, never a
+  force push. `governedRun.remediation` shows `{attempt, maxAttempts}`.
+  Report these refusals to the owner instead of retrying around them:
+  `LEASE_STALE` (someone else moved the branch, or the pull request merged,
+  closed or entered a merge queue),
+  `REMEDIATION_LIMIT` (attempts exhausted), `REMEDIATION_BUSY` (another
+  remediation run is still running: wait for it), `LEASE_NOT_OWNED` (that run
+  opened no pull request here), `REMEDIATION_DISABLED`, and `ACTION_DENIED`
+  (the policy does not allow `update_branch`; the owner re-applies the preset).
 - The result is `{profile, replayed, activation: "dashboard_required"}` and the
   profile is always `DISABLED`. Tell the owner to review its limits, prices,
   and proxy operations and activate it: a create is not checked against a

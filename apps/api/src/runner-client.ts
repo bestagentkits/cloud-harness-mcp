@@ -2,6 +2,8 @@ import {
   AgentApprovalsRunnerRequestSchema,
   AgentApprovalsRunnerResponseSchema,
   AgentPoliciesRunnerRequestSchema,
+  ApprovalFeedRunnerRequestSchema,
+  ApprovalFeedRunnerResponseSchema,
   AgentPoliciesRunnerResponseSchema,
   AutomationsRunnerRequestSchema,
   AutomationsRunnerResponseSchema,
@@ -16,6 +18,7 @@ import {
   ApiKeyAuthenticationResponseSchema,
   ApiKeyManagementRequestSchema,
   ApiKeyManagementResponseSchema,
+  RUNNER_REQUEST_BUDGET_HEADER,
   RunnerRequestSchema,
   RunnerResponseSchema,
   type ApiConfig,
@@ -25,6 +28,8 @@ import {
   type AgentApprovalsRunnerRequest,
   type AgentApprovalsRunnerResponse,
   type AgentPoliciesRunnerRequest,
+  type ApprovalFeedRunnerRequest,
+  type ApprovalFeedRunnerResponse,
   type AgentPoliciesRunnerResponse,
   type AutomationsRunnerRequest,
   type AutomationsRunnerResponse,
@@ -102,6 +107,13 @@ export class RunnerClient {
     }), signal);
   }
 
+  /** The unified owner approval feed; principal scoping travels in the request. */
+  async callApprovalFeed(request: ApprovalFeedRunnerRequest, signal?: AbortSignal): Promise<ApprovalFeedRunnerResponse> {
+    return await this.requestJson('/v1/internal/approvals', ApprovalFeedRunnerRequestSchema.parse(request), ApprovalFeedRunnerResponseSchema, () => ({
+      ok: false, error: { code: 'UNAVAILABLE', message: 'Runner is unavailable' }
+    }), signal);
+  }
+
   async callNotifications(request: NotificationsRunnerRequest, signal?: AbortSignal): Promise<NotificationsRunnerResponse> {
     return await this.requestJson('/v1/internal/notifications', NotificationsRunnerRequestSchema.parse(request), NotificationsRunnerResponseSchema, () => ({
       ok: false, error: { code: 'UNAVAILABLE', message: 'Runner is unavailable' }
@@ -133,7 +145,12 @@ export class RunnerClient {
     try {
       const response = await fetch(new URL(path, this.config.runnerUrl), {
         method: 'POST',
-        headers: { authorization: `Bearer ${this.config.runnerToken}`, 'content-type': 'application/json' },
+        headers: {
+          authorization: `Bearer ${this.config.runnerToken}`,
+          'content-type': 'application/json',
+          // How long this request is waited for, so the runner can answer with partial results inside it.
+          [RUNNER_REQUEST_BUDGET_HEADER]: String(this.config.requestTimeoutMs)
+        },
         body: JSON.stringify(body),
         signal: combined
       });

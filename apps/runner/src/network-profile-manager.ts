@@ -1,5 +1,5 @@
 import { HarnessError, type ExecutorNetworkProfile, type RunnerConfig } from '@cloud-harness/contracts';
-import { HostFirewallAttestor } from './host-firewall-attestor.js';
+import { HostFirewallAttestor, type FirewallAttestationResult } from './host-firewall-attestor.js';
 
 export class NetworkProfileManager {
   public readonly attestor: HostFirewallAttestor;
@@ -56,7 +56,7 @@ export class NetworkProfileManager {
     ];
   }
 
-  public async checkAttestation(): Promise<{ ok: boolean; reason?: string }> {
+  public async checkAttestation(): Promise<FirewallAttestationResult> {
     return await this.attestor.verify();
   }
 }

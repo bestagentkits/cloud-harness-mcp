@@ -51,7 +51,9 @@ curl -s -X POST "$REGISTRATION" -H 'content-type: application/json' -d "{
 }" | jq '{client_id, client_secret}'
 ```
 
-Either way, two details matter:
+A public client also works and has no secret to lose: register with `"token_endpoint_auth_method": "none"`, paste only the client ID into Gemini, and leave **Client secret** empty. Gemini then completes the sign-in with PKCE.
+
+For a confidential client, two details matter:
 
 - **`client_secret_post`.** Gemini sends the secret in the request body, and Cloudflare enforces the method a client registered with. A `client_secret_basic` client completes the sign-in but fails the token exchange, and Gemini then reports that you must link the account. The Dashboard always registers `client_secret_post`.
 - **The secret is shown once.** Cloudflare returns it only in the registration response, and Cloud Harness does not keep it. If you lose it, create another client.
@@ -74,6 +76,8 @@ Add the server to Gemini CLI settings or pass it via command-line flags:
 
 ```bash
 gemini mcp add cloud-harness \
-  --url https://api.harness.zuey.me/mcp \
+  --url 'https://api.harness.zuey.me/mcp?profile=core' \
   --header "Authorization: Bearer $CLOUD_HARNESS_MCP_TOKEN"
 ```
+
+`?profile=core` lists a short core tool set plus `tools_discover`, which finds every other tool; drop it to list all tools. See [Tool profiles](/ai-tools/overview#tool-profiles).

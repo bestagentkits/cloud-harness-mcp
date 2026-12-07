@@ -71,6 +71,9 @@ export const ProviderCredentialMetadataSchema = z.object({
   provider: ModelProviderKindSchema,
   authMode: ProviderAuthModeSchema,
   activeVersion: z.number().int().positive(),
+  // The fence rotate and delete check. Clients must send the generation they last read, so a
+  // projection that omitted it made every fence compare against a guessed 1.
+  generation: z.number().int().positive(),
   status: ProviderCredentialStatusSchema,
   syncStatus: ProviderCredentialSyncStatusSchema,
   createdAt: z.number().int(),
@@ -98,6 +101,12 @@ export const AgentModelPricingSchema = z.object({
 });
 export type AgentModelPricing = z.infer<typeof AgentModelPricingSchema>;
 
+// How much the model reasons before it answers. Reasoning tokens are output tokens: the
+// gateway counts them against the request's reserved output cap and the lease's output and
+// cost budgets, so a level never raises a spend limit. Absent means `off`.
+export const AgentThinkingLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high']);
+export type AgentThinkingLevel = z.infer<typeof AgentThinkingLevelSchema>;
+
 export const AgentModelLimitsSchema = z.object({
   maxInputTokens: z.number().int().positive(),
   maxOutputTokens: z.number().int().positive(),
@@ -124,6 +133,11 @@ export const AgentModelProfileInputSchema = z.object({
   pricing: AgentModelPricingSchema,
   limits: AgentModelLimitsSchema,
   maxProxyOperations: z.array(AgentProxyOperationSchema).min(1).max(AgentProxyOperationSchema.options.length),
+  // Opt-in reasoning; absent is `off`.
+  thinkingLevel: AgentThinkingLevelSchema.optional(),
+  // Opt-in image input. It takes effect only while the cached model catalog reports that
+  // the model accepts images; each image part is reserved at a fixed token floor.
+  imageInput: z.boolean().optional(),
   // A draft connection check of this exact route; the runner attaches its stored
   // result to the new revision on a full match and otherwise ignores it.
   verificationRef: ModelVerificationRefSchema.optional(),
@@ -140,6 +154,9 @@ export const AgentModelProfileUpdateInputSchema = z.object({
   pricing: AgentModelPricingSchema.optional(),
   limits: AgentModelLimitsSchema.optional(),
   maxProxyOperations: z.array(AgentProxyOperationSchema).min(1).max(AgentProxyOperationSchema.options.length).optional(),
+  // Absent keeps the current revision's choice.
+  thinkingLevel: AgentThinkingLevelSchema.optional(),
+  imageInput: z.boolean().optional(),
   expectedGeneration: z.number().int().positive(),
   verificationRef: ModelVerificationRefSchema.optional(),
   catalogPriceRef: ModelCatalogPriceRefSchema.optional()
@@ -159,6 +176,9 @@ export const AgentModelProfileRevisionSchema = z.object({
   priceProvenance: AgentModelPriceProvenanceSchema,
   limits: AgentModelLimitsSchema,
   maxProxyOperations: z.array(AgentProxyOperationSchema),
+  // Present only when opted in, so a revision without them keeps its earlier shape and digest.
+  thinkingLevel: AgentThinkingLevelSchema.exclude(['off']).optional(),
+  imageInput: z.literal(true).optional(),
   digest: z.string(),
   createdAt: z.number().int()
 }).strict();
@@ -274,7 +294,9 @@ export const ModelProfileValidatedRevisionSchema = z.object({
   pricing: AgentModelPricingSchema,
   priceProvenance: AgentModelPriceProvenanceSchema,
   limits: AgentModelLimitsSchema,
-  maxProxyOperations: z.array(AgentProxyOperationSchema)
+  maxProxyOperations: z.array(AgentProxyOperationSchema),
+  thinkingLevel: AgentThinkingLevelSchema.exclude(['off']).optional(),
+  imageInput: z.literal(true).optional()
 }).strict();
 export type ModelProfileValidatedRevision = z.infer<typeof ModelProfileValidatedRevisionSchema>;
 
@@ -343,3 +365,23 @@ export const ModelConfigStatusSchema = z.object({
   error: z.string().nullable()
 }).strict();
 export type ModelConfigStatus = z.infer<typeof ModelConfigStatusSchema>;
+
+/**
+ * The owner's default model profile: what `agent_spawn` runs on when the caller names no profileId and
+ * continues no agent. Only a saved Dashboard profile can be the default; the owner sets or clears it on
+ * the Dashboard, guarded by `generation` (0 before it was ever set). A disabled or deleted default makes
+ * such a spawn fail closed rather than fall back to another profile.
+ */
+export const AgentModelDefaultProfileSchema = z.object({
+  profileId: ModelProfileIdSchema.nullable(),
+  generation: z.number().int().min(0),
+  updatedAt: z.number().int().min(0).nullable()
+}).strict();
+export type AgentModelDefaultProfile = z.infer<typeof AgentModelDefaultProfileSchema>;
+
+export const AgentModelDefaultProfileSetInputSchema = z.object({
+  profileId: ModelProfileIdSchema.nullable()
+    .describe('A saved, active model profile to use when agent_spawn names none; null clears the default.'),
+  expectedGeneration: z.number().int().min(0)
+}).strict();
+export type AgentModelDefaultProfileSetInput = z.infer<typeof AgentModelDefaultProfileSetInputSchema>;

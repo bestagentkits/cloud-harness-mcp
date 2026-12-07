@@ -126,6 +126,7 @@ bash deploy/scripts/setup-dependency-firewall.sh
 2. Confirm **Egress readiness** reports `Ready` on the dashboard [Settings](/dashboard/settings) page. If it still reports a rule-order reason that names a foreign chain, inspect `sudo iptables -S INPUT`, `sudo iptables -S FORWARD`, and `sudo iptables -S DOCKER-USER`; on a Tailscale host, `sudo tailscale set --netfilter-mode=nodivert` stops tailscaled from inserting its jumps at the head of those chains, but then you must add the `ts-input` and `ts-forward` jumps yourself, after the managed jumps, or Tailscale's own filtering stops applying.
 3. Open the workspace again with a fresh idempotency key. The failed attempt kept its key with a `FAILED` status, and replaying that key returns the failed record without retrying the attestation.
 Re-running the provisioning script is safe on every redeploy: it keeps exactly one copy of each managed jump at rule 1 and leaves other chains, such as `ts-input`, in place below it.
+The rules live only in the kernel, so a reboot drops them. Deploys install and enable `cloud-harness-dependency-firewall.service`, which re-runs the provisioning script at boot after Docker and Tailscale and before the harness starts, and re-applies it on every deploy. A reason that says a managed jump `is missing` (rather than that it `must be the first` rule) means the firewall was never provisioned on this boot: check `systemctl status cloud-harness-dependency-firewall.service` and its journal, or run the script above. Deploys run the previously installed deploy script, so an existing host gets the unit from the second deploy that includes it; until then, run the script above once after a reboot. To roll the egress profile back for good, make `network-none` the default and run `sudo systemctl mask cloud-harness-dependency-firewall.service` before removing the managed rules; deploys leave a masked unit alone.
 To work without egress meanwhile, reset the default to `network-none` on the Settings page or open the workspace with `networkProfile: "network-none"` under a new idempotency key. An omitted profile and an explicit `network-none` are different requests, so reusing the failed open's key with the explicit profile returns `CONFLICT`.
 
 ---
@@ -404,7 +405,7 @@ Nothing was saved or sent to the provider; the refusal is recorded in the audit 
 1. `404` or an nginx page: automations are off on the API (`AUTOMATIONS_ENABLED`), the provider segment of the URL is wrong (it must be `github`, `linear`, `jira`, or `custom`), or the server is missing the managed `/integrations/webhooks/` nginx route. A Cloudflare Access login page means Access is protecting the path; the operator must add an Access bypass for `/integrations/webhooks/` only.
 2. `401`: the connection id or provider in the URL is wrong, the connection is disabled or deleted, the secret does not match, or the timestamp is outside the allowed window. The response is the same for all of these on purpose. Then check:
    - After **Rotate secret**, update the provider at once; old signatures are refused immediately.
-   - **Linear:** a webhook created on Linear's settings page signs with Linear's own secret and is always refused. Create it through the API with this connection's secret ([setup](/dashboard/automations#_2-register-the-webhook-with-the-provider)). Linear signs `webhookTimestamp` as the time the webhook was sent, and its documentation does not say whether a retry (after 1 minute, 1 hour, 6 hours) carries a fresh one, so a late retry can be refused as stale; use the Linear issue change itself again, or **Test event** on the rule.
+   - **Linear:** a webhook created on Linear's settings page signs with Linear's own secret, which is refused unless the connection stores that secret as its `signingSecret`. Otherwise create the webhook through the API with this connection's secret ([setup](/dashboard/automations#_2-register-the-webhook-with-the-provider)). Linear signs `webhookTimestamp` as the time the webhook was sent, and its documentation does not say whether a retry (after 1 minute, 1 hour, 6 hours) carries a fresh one, so a late retry can be refused as stale; use the Linear issue change itself again, or **Test event** on the rule.
    - **Jira:** paste this connection's secret into the webhook's **Secret** field; a generated one never matches. Jira retries a failed delivery for up to about 30 minutes, and Cloud Harness accepts a Jira event up to 90 minutes after its timestamp, so retries are accepted once (the repeat of the same delivery is ignored). A delivery older than that, or from a host whose clock is far off, is refused.
    - **Custom:** sign `<timestamp>.<raw body>` exactly as sent, prefix the hex digest with `v1=`, and send the current Unix time in seconds; a clock more than five minutes off is refused.
 3. `400`: a required provider header is missing, such as `Linear-Delivery`, or `X-CloudHarness-Delivery` or `X-CloudHarness-Timestamp` for a custom sender.
@@ -418,7 +419,14 @@ Nothing was saved or sent to the provider; the refusal is recorded in the audit 
 11. **Publish failed:** the answer is still on the run page; the operator's runner log has the code. `OUTBOUND_NOT_CONFIGURED` means the Linear or Jira connection has no outbound credential; `LINEAR_UNAUTHORIZED` or `JIRA_HTTP_401`/`JIRA_HTTP_403` means the credential was refused; `JIRA_ADDRESS_FORBIDDEN` means the Jira site resolved to a private address. On GitHub, comments need the App's issue write access on that repository.
 12. No check run on a GitHub pull request: the rule does not post back, or the [GitHub App](/dashboard/github) lacks the **Checks** write permission, so only the comment is posted. Grant it and accept the new permission on the installation; runs that already started stay comment-only.
 13. A [coding run](/dashboard/automations#coding-runs) ends `FAILED`: the run page's **Coding** section shows which action stopped it and why. `CODING_DISABLED` means `AGENT_CODING_ENABLED` is off. `CODING_UNSUPPORTED` means the rule is not a GitHub rule; coding runs are GitHub-only. `ACTION_DENIED:<reason>` or `ACTION_REQUIRES_APPROVAL:<reason>` means the execution policy refused a step; simulate it on [Agent Policies](/dashboard/agent-policies). `ACTION_DENIED:APPROVALS_DISABLED` means a step needed your approval while agent approvals are off. `APPROVAL_DENIED` means you denied the held step, `APPROVAL_EXPIRED` that nobody decided in time, and `APPROVALS_DISABLED` that approvals were turned off while the run waited. `APPROVAL_STALE` means the run's workspace was closed or recreated while it waited, or the change in the workspace no longer matched the change you approved; nothing was committed or published, so label the issue again. `APPROVAL_LEASE_UNKNOWN` or `CODING_DIFF_FAILED:<code>` means the run could not safely wait for you, so it stopped instead. `CODING_VERIFY_FAILED` means the verify command failed and nothing was committed (the diff is kept as an artifact). `EFFECT_UNKNOWN` means GitHub could not confirm a push or pull request: check the repository for the run's `agent/` branch before labelling again, because the run is not retried. `BRANCH_EXISTS` means the run's `agent/` branch already existed and was left alone: delete it and label again. `HEAD_MOVED` means something in the workspace committed by itself, so nothing was committed on top. `COMMIT_UNVERIFIED` means the commit to publish was not exactly the one Cloud Harness made, or could not be read: check the repository for Git settings, replace refs or grafts that change how its history reads. `PATHS_UNVERIFIABLE` means the changed files could not be listed completely before the commit or the push: split the change. `CODING_PUBLISH_FAILED` means GitHub refused a push or pull request for another reason, such as a ruleset, a hook or a missing permission. Pushing and opening pull requests need the GitHub App to have contents and pull request write access on that repository.
-14. **Delete** on a connection is refused long after its runs ended: a finished run is still trying to close its workspace. Cancel any run that is still active. A close that keeps failing stops being retried 25 hours after the run ended, when the runner's own cleanup owns the workspace, and the delete then succeeds; ask the operator to check the runner log for `automation_cleanup_released` and the close error.
+14. An `agent_spawn` with `ship` does not open a pull request: read `governedRun` in `agent_status`. `BASE_UNVERIFIED` means the workspace checkout was not exactly the remote base branch's commit when the run started (or GitHub could not confirm it): spawn from a fresh checkout of that branch. `CODING_AGENT_FAILED:<status>` means the agent did not succeed, so nothing was published. `ACTION_DENIED:APPROVALS_DISABLED` means the policy holds a publish step for approval, which an interactive run cannot wait for: allow the step in the policy or use a coding automation. The other codes mean the same as for a coding run above.
+15. An `agent_spawn` with `remediate` is refused or does not update the pull request: the refusal message starts with the code. `REMEDIATION_DISABLED` means `AGENT_REMEDIATION_ENABLED` is off. `LEASE_NOT_OWNED` means the named run did not open a pull request from this workspace, so pass the ship run's `governedRun.runId` and spawn in the same workspace. `LEASE_STALE` means the pull request merged, was closed, entered a merge queue, or someone else pushed to its branch. The runner never overwrites it, so start a new `ship` run from the base branch. `REMEDIATION_BUSY` means another remediation run of that pull request is still running. `REMEDIATION_LIMIT` means the pull request used its `AGENT_REMEDIATION_MAX_ATTEMPTS`. `ACTION_DENIED` naming the update push means the policy does not allow **Update own pull request branch**: activate the preset again on the Agent policies page.
+16. A **Full autonomy** run opened its pull request but did not merge it: the pull request stays open and `governedRun.errorCode` says why. `ACTION_DENIED:AUTO_MERGE_NOT_ENABLED` means the project's policy has no **Auto-merge** opt-in (or you removed it). `MERGE_BASE_UNPROTECTED` means the base branch is not protected or requires no status check; add branch protection or a ruleset with required checks. `MERGE_CHECKS_FAILED` means a required check did not pass on the pushed commit (neutral and skipped count as not passed). `MERGE_CHECKS_PENDING` or `MERGE_STATE_PENDING` means the checks or GitHub's mergeability did not settle within about an hour. `MERGE_CHANGES_REQUESTED` means a review requests changes. `MERGE_REVIEW_REQUIRED` means nobody other than the harness approved the pushed commit within about an hour; approve it and merge it yourself (without a GitHub App the pull request is yours and GitHub will not let you approve it, so another collaborator must), or turn off **Require an approving review** only if you accept merges no human has read. `MERGE_CHECK_SOURCE_MISMATCH` means a required check bound to a GitHub App was reported by another App or as a commit status; find out who posted it before merging. `MERGE_HEAD_MOVED` means someone pushed to the run's branch. `MERGE_CONFLICT` and `MERGE_BRANCH_BEHIND` mean the branch must be updated first; `MERGE_PR_NOT_OPEN`, `MERGE_PR_DRAFT` and `MERGE_PR_MISMATCH` mean the pull request was closed, turned into a draft or retargeted. `MERGE_STATE_UNKNOWN` means the runner could not read or did not recognise GitHub's answer, so it did not merge. `MERGE_FAILED` means GitHub refused the merge or did not confirm it: check the pull request before merging it yourself. A run that completed with `MERGE_QUEUED` put the pull request in the base branch's merge queue; the queue merges it or drops it.
+17. **Delete** on a connection is refused long after its runs ended: a finished run is still trying to close its workspace. Cancel any run that is still active. A close that keeps failing stops being retried 25 hours after the run ended, when the runner's own cleanup owns the workspace, and the delete then succeeds; ask the operator to check the runner log for `automation_cleanup_released` and the close error.
+18. An agent reads **Waiting for approval** (`WAITING_FOR_HUMAN`): one of its tool calls needs your approval. Open [Approvals](/dashboard/approvals#waiting-on-you) and approve or deny it there; no AI tool can decide it. Approving continues the agent (it then reads `CONTINUED` and links the agent that carries on); denying or an expiry ends it `FAILED` with `APPROVAL_DENIED` or `APPROVAL_EXPIRED`. An AI tool waits with `operation_wait` and the approval id instead of retrying.
+   A held file edit does not stop the agent: it is staged and the agent reports `ACTION_DEFERRED` for it. When the agent finishes, a **Review bundle** request on [Approvals](/dashboard/approvals) lists every staged path with its line counts; nothing is written to the workspace until you approve it, and a file that changed meanwhile fails the run with `APPROVAL_STALE`. `BUNDLE_REQUEST_FAILED` means the bundle could not be put to you (nothing was written), `BUNDLE_APPLY_FAILED` that the approved edits could not be written, and `EFFECT_UNKNOWN` that they may or may not have landed: check the listed paths in the workspace before asking again. Agents started with `ship` or `remediate` never stage edits; they wait for each held edit instead.
+19. A decision is refused with `APPROVAL_STALE`: the action changed after you saw it, so nothing ran. Let the agent repeat the call; it asks again for the action as it is now.
+20. **Approve & remember** is refused with `CONFLICT` or `CONFIRMATION_REQUIRED`: the policy or the list of weakenings changed since the preview, nothing was written and the request is still pending. Open the preview again and confirm. `REMEMBER_NOT_ALLOWED` means this hold can never become a rule; use **Approve**.
 
 ---
 
@@ -549,10 +557,101 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 3. If it persists while the client is idle, look for a stuck or duplicated client using the same credential, or for a flood of unauthenticated requests against the shared budget.
 
 ### 43. `agent_result` returns `NOT_SUPPORTED`, or reports `UNVERIFIED` or `UNKNOWN_EFFECTS`
-**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
+**Cause:** `agent_result needs AGENT_AUTONOMY_ENABLED, which is off on this instance` means the owner has not turned on the autonomous-agent surface; it is off by default. A successful agent is reported as `UNVERIFIED` on purpose: nothing has checked its Definition of Done, and the runner never reports `VERIFIED` on the model's word. Only `agent_verify` on a mission root can produce `VERIFIED` (item 51). `UNKNOWN_EFFECTS` means a workspace change the agent made has an unknown outcome. Reads never count as changes. A compacted agent (its workspace closed past retention) reports `outcome: null`: its evidence is gone, so no verdict is given.
 
 **Fix:**
 1. Without the flag, read the agent with `agent_status`, or ask the operator to set `AGENT_AUTONOMY_ENABLED=true` and restart the runner; see [Environment Variables](/reference/environment-variables).
-2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it.
+2. For `UNVERIFIED`, check the result yourself (run the tests, read the diff) before relying on it, or spawn the work as a mission with a Definition of Done and call `agent_verify`.
 3. `RAISE_BUDGET` appears only when the agent's own budget ended the run; for provider throttling or a per-request bound the next action is `INSPECT_LOGS`.
 4. For `UNKNOWN_EFFECTS`, inspect the affected files and Git state before asking for the work again, as for `EFFECT_UNKNOWN` in item 39.
+
+### 44. `agent_spawn` fails with `INVALID_INPUT: profileId was omitted and no default model profile is set` (or `the default model profile is not active`)
+**Cause:** The call omitted `profileId`, and the owner has no usable default model profile: none is set, or the saved default was disabled. The spawn is refused rather than sent to another profile. The error's next step (`configure`) points to `/dashboard/models` and suggests `model_profile_list`.
+
+**Fix:**
+1. Pass `profileId` explicitly; `model_profile_list` lists your profiles and shows `defaultProfileId`.
+2. Or, as the owner, pick an active profile under **Default for subagent spawns** on the Dashboard [Models page](/dashboard/models#default-for-subagent-spawns).
+
+### 45. Connecting with `?profile=` returns HTTP `400` `invalid_profile`, or a tool seems missing
+**Cause:** Only `profile=core` and `profile=full` are accepted, once and in lower case; anything else, such as `?profile=CORE`, `?profile=`, or the parameter twice, is refused before any MCP traffic. Under `profile=core` the client lists only the core tools, so a tool such as `git_status` does not appear in its list.
+
+**Fix:**
+1. Use exactly `?profile=core` or `?profile=full`, or drop the parameter for the full list.
+2. Under `core`, ask the model to call `tools_discover` (for example with `domain: "git"`), then call the tool by name; it works with the same permissions as under `full`. See [Tool profiles](/ai-tools/overview#tool-profiles).
+
+### 46. A retried `workspace_open` (or `shell_open`, `sessions_open`, `tasks_run`) created a second one
+**Cause:** On these four creates the `idempotencyKey` is optional, and when it is omitted the server generates a fresh one, so a retry without a key is a new operation. `agent_spawn` and `agent_message` always require a key, because they spend model budget.
+
+**Fix:**
+1. Close the duplicate (`workspace_close`, `shell_close`, `sessions_close`, `tasks_cancel`).
+2. When a lost response may be retried, pass your own `idempotencyKey` and reuse it on the retry; the same key and input return the original result.
+
+### 47. An agent ends `FAILED` with `terminalReasonCode` `PROVIDER_RATE_LIMITED` or `PROVIDER_TRANSIENT`
+**Cause:** The model provider kept throttling the agent (`PROVIDER_RATE_LIMITED`, reason `model provider rate limited: ...`) or kept failing before it answered (`PROVIDER_TRANSIENT`, reason `model provider unavailable: ...`: a 502 or 503, a dropped connection or a request timeout). The agent already retried each request a few times with backoff, honouring the provider's `Retry-After`; the waits for one request stay within half of the agent's deadline, a bound per request rather than for the whole run. A `Retry-After` longer than the retry limit fails the request at once rather than waiting out the deadline. Every attempt was charged to the agent's lease like any other request, and a failed attempt keeps its whole reservation, so retries use up budget even though they never pass the hard limit. This is not an exhausted budget: a lease refusal ends the run `LIMIT_EXCEEDED` with `GATEWAY_BUDGET_REFUSED` and is never retried.
+
+**Fix:**
+1. Raising the agent's budget does not help. Wait for the provider's limit to reset, or pick another model profile.
+2. Continue the work with `continueFrom` when `agent_status` reports `session.continuable: true`, or spawn a new agent.
+3. If it happens on every run, check the provider account's rate limits and status page with the operator.
+
+### 48. An agent ends `FAILED` with `dependency bootstrap failed: ...`
+**Cause:** On a `dependency-access` workspace the runner installs the checkout's npm lockfile before the agent starts, then runs the agent's tools in a network-disabled sandbox. One of those steps failed, so the agent did not start and no model lease or agent container was created. The reason names the step:
+- `DEPENDENCY_EGRESS_UNAVAILABLE`: the host firewall attestation failed, so nothing was installed.
+- `package-lock.json was refused: ...`: the lockfile has an entry that is not a registry tarball with a sha512 integrity (for example a Git, file or link dependency), is a symlink, or is too large.
+- `npm ci exited with N: ...`: the install itself failed; the reason ends with the redacted tail of its output.
+- `npm-shrinkwrap.json is not supported by the dependency bootstrap`: npm would prefer the shrinkwrap over the admitted lockfile, so the install refuses it. Remove the shrinkwrap, or spawn with `dependencyBootstrap: "none"`.
+- `needs package-lock.json at the checkout root` or `needs a workspace with a single checkout`: `dependencyBootstrap: "lockfile"` was requested where it cannot run.
+- `the agent tool sandbox ...`: the sandbox could not be created, or Docker did not report it as network-disabled.
+
+**Fix:**
+1. For an egress failure, confirm the firewall from the Settings page (see [Settings](/dashboard/settings)).
+2. For a refused lockfile, fix the dependency, or spawn with `dependencyBootstrap: "none"` and a new idempotency key to start the agent without installing.
+3. For an install or sandbox failure, check `workspace_status`, then retry `agent_spawn` with a new idempotency key.
+
+The bootstrap never falls back to running agent tools with network access. Agent commands on a `dependency-access` workspace see no runtime secret, including `GH_TOKEN`, so use the brokered Git tools to publish.
+
+### 49. Startup fails with `CLOUD_HARNESS_PROFILE must be one of minimal, standard, autonomous`, or a profile does not turn a feature on
+**Cause:** The API and runner refuse an unknown profile name rather than starting a narrower or wider instance. A profile also never overrides a flag you set yourself, including an empty value, and it leaves a dependent flag off when you switched its prerequisite off (for example `AUTOMATIONS_ENABLED=false` keeps coding automations and approvals off under `autonomous`). Managed agents additionally need their image, gateway and model profiles, which no profile supplies.
+
+**Fix:**
+1. Use exactly `minimal`, `standard` or `autonomous`, or remove the variable for `minimal`.
+2. Run `cloudharness doctor`: its profile check lists the flags the profile defaulted and those set explicitly. Remove the explicit entry from the env file to let the profile decide, then recreate the API and runner.
+3. An explicit dependent flag without its prerequisites, such as `AGENT_CODING_ENABLED=true` with `AGENT_POLICIES_ENABLED=false`, still fails startup by design; turn the prerequisite on or the dependent off.
+
+### 50. `cloudharness connect` says `API_PUBLIC_HOSTS names no public host` or `needs the API-key gateway`
+**Cause:** `connect` builds the URL from `API_PUBLIC_HOSTS` (or `API_KEY_GATEWAY_PUBLIC_URL` for the API-key lane), ignoring loopback hosts. Cursor and Gemini can only send a static header, so on a Cloudflare Access instance they need the API-key gateway; ChatGPT supports only the OAuth lane.
+
+**Fix:**
+1. Pass the public origin with `--url https://your-host.example.com`.
+2. Enable the [API-key gateway](/dashboard/api-keys) for header-only clients, or choose another lane with `--lane`.
+
+### 51. `agent_verify` reports `BLOCKED`, `FAILED` or `CONFLICT`, or a mission spawn is refused
+**Cause:** The runner-side verifier checks a finished mission root. `BLOCKED` means it could not run, and its `code` says why:
+- `ROOT_NOT_SUCCEEDED`, `MEMBERS_ACTIVE` or `UNKNOWN_EFFECTS`: the root did not succeed, an agent of the mission is still running, or a change has an unknown outcome.
+- `NO_DEFINITION_OF_DONE`: the mission has no recipes.
+- `RECIPE_NOT_APPROVED`: a recipe is not owner-pinned, or it changed since the owner pinned it.
+- `WORKTREE_UNAVAILABLE`: the workspace is not a single repository, it moved to a new generation, or the runner already removed the mission's merged worktrees after the mission closed.
+- `FAILED_MEMBER_CHANGES`: an agent of the mission that did not succeed made changes (any mutation, `exec_run` included) in the checkout, or in the worktree of a child that succeeded. The runner cannot separate them from the work of the agents that succeeded.
+- `TOO_MANY_MEMBERS`: the mission has more agents than the verifier reconciles.
+- `GIT_FAILED`: a Git step failed, or there were too many changed paths to check.
+- `RUNNER_RESTART`: the runner restarted while the verification ran.
+
+`FAILED` means a recipe exited non-zero (`RECIPE_FAILED`) or a changed path was refused (`PATH_CHECK_FAILED`: credential-like files and worktree metadata always fail; CI configuration fails unless `allowCiChanges` is set). A path refused before reconciling means nothing was committed. `CONFLICT` means a child's worktree branch did not merge cleanly, and nothing was overwritten.
+
+Verification commits on the checkout's current branch, and only `PASSED` keeps those commits. After any other result the branch is back at the commit it held when verification started (`baseSha`), and the working tree still holds every change, uncommitted.
+
+A mission spawn fails for one of these reasons:
+- `LIMIT_EXCEEDED`: the shared pool, the concurrent-child limit (retryable) or the deadline cannot cover the agent.
+- `FORBIDDEN`: a child asked for more than its parent has.
+- `NOT_SUPPORTED`: missions need `AGENT_AUTONOMY_ENABLED`.
+
+An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated the same failing tool call past `AGENT_STUCK_LOOP_STOP_AFTER`. `MISSION_DEADLINE` means the mission's wall-clock limit ended it.
+
+**Fix:**
+1. Read `agent_result.verification` (or the agent's **Mission** section on the Dashboard) for the failing recipe's exit code and output tail, the refused paths or the conflicting paths.
+2. For `FAILED` with `nextAction` `REMEDIATE`, call `agent_verify` again with a new `idempotencyKey` and `remediate: true`, or spawn a fixing child yourself. Then verify again once it finishes; a member that joins after a verification makes that verification stale.
+3. For `RECIPE_NOT_APPROVED`, ask the owner to pin the recipe under **Agent policies** before you verify again.
+4. For `CONFLICT`, give the overlapping files to one child, or resolve them in the root checkout, then verify again.
+5. For `FAILED_MEMBER_CHANGES`, review the checkout's changes yourself. Verifying again cannot clear it, so start a new mission for the work, and give children that may fail `isolation: "worktree"`.
+6. For a refused spawn, lower the child's caps, wait for running children to settle, or start a mission with a larger pool.
+7. For `STUCK_LOOP`, read the agent's logs for the repeated error and change the instructions or the environment before you spawn again.

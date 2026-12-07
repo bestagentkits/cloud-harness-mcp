@@ -2,10 +2,10 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
-import { AUTOMATION_TOOL_SPECS, TOOL_SPECS as WORKSPACE_TOOL_SPECS } from '../packages/contracts/dist/index.js';
+import { APP_TOOL_SPECS, AUTOMATION_TOOL_SPECS, TOOL_SPECS as WORKSPACE_TOOL_SPECS } from '../packages/contracts/dist/index.js';
 
-// The remote endpoints list the automation tools next to the workspace tools.
-const TOOL_SPECS = [...WORKSPACE_TOOL_SPECS, ...AUTOMATION_TOOL_SPECS];
+// The remote endpoints list the automation and MCP Apps tools next to the workspace tools.
+const TOOL_SPECS = [...WORKSPACE_TOOL_SPECS, ...AUTOMATION_TOOL_SPECS, ...APP_TOOL_SPECS];
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -33,7 +33,7 @@ const CATEGORIES = [
   {
     title: 'Commands and Shells',
     description: 'Tools for running isolated non-root commands, operations, and persistent interactive pipe shell sessions.',
-    names: ['exec_run', 'bash', 'shell_open', 'shell_io', 'shell_close', 'operation_status', 'operation_cancel', 'operation_wait']
+    names: ['exec_run', 'task_recipe', 'bash', 'shell_open', 'shell_io', 'shell_close', 'operation_status', 'operation_cancel', 'operation_wait']
   },
   {
     title: 'Managed Packages',
@@ -48,7 +48,7 @@ const CATEGORIES = [
   {
     title: 'Git and Worktrees',
     description: 'Local repository version control, branch management, worktree isolation, Git identity, and credential-isolated origin transfer.',
-    names: ['git_status', 'git_diff', 'git_log', 'git_branch', 'git_checkout', 'git_add', 'git_commit', 'git_identity_status', 'git_identity_set', 'workspace_finalize', 'workspace_repos_finalize', 'git_fetch', 'git_pull', 'git_push', 'git_merge', 'git_rebase', 'worktrees_list', 'worktrees_create', 'worktrees_remove', 'github_action', 'github_repository_create']
+    names: ['git_status', 'git_diff', 'git_log', 'git_branch', 'git_checkout', 'git_add', 'git_commit', 'git_identity_status', 'git_identity_set', 'workspace_finalize', 'workspace_repos_finalize', 'git_fetch', 'git_pull', 'git_push', 'git_merge', 'git_rebase', 'worktrees_list', 'worktrees_create', 'worktrees_remove', 'github_action', 'github_repositories_list', 'github_repository_create']
   },
   {
     title: 'Repository Extensions',
@@ -74,6 +74,11 @@ const CATEGORIES = [
     title: 'Automations',
     description: 'List and create webhook automation rules (created disabled; the owner enables them on the Dashboard), disable rules, and list, read, and cancel automation runs. Remote endpoints only, off unless the operator enables automations. Connections and their secrets stay on the Dashboard.',
     names: AUTOMATION_TOOL_SPECS.map((spec) => spec.name)
+  },
+  {
+    title: 'MCP Apps',
+    description: 'Render the read-only inline workspace explorer in hosts that support MCP Apps; other clients get the workspace summary as text. Remote endpoints only.',
+    names: APP_TOOL_SPECS.map((spec) => spec.name)
   }
 ];
 
@@ -358,6 +363,7 @@ const llmsTxt = `# Cloud Harness MCP Documentation
 - [Gemini](https://docs.harness.agentkit.best/ai-tools/gemini.md): Gemini web app over Managed OAuth and Gemini CLI setup.
 - [Google Antigravity](https://docs.harness.agentkit.best/ai-tools/antigravity.md): IDE configuration.
 - [Grok / xAI](https://docs.harness.agentkit.best/ai-tools/grok.md): Responses API MCP integration.
+- [Inline Workspace Explorer](https://docs.harness.agentkit.best/ai-tools/mcp-apps.md): Read-only MCP Apps view in ChatGPT, Claude, and other hosts.
 
 ## Operator Dashboard
 - [Dashboard Overview](https://docs.harness.agentkit.best/dashboard/index.md): The Mission Control operator dashboard.

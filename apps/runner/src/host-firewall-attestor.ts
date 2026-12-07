@@ -1,10 +1,19 @@
 import { inspectNetwork, runDocker } from './docker-engine.js';
 
+/**
+ * `observed: false` marks a failure where the host could not be read at all: the probe container
+ * timed out or exited non-zero, Docker could not inspect the network, or the attestation threw. Nothing
+ * was seen, so nothing is known to be wrong. Every other failure is an observed violation, and a result
+ * without the field counts as observed, so a path that does not set it fails closed.
+ */
 export type FirewallAttestationResult = {
   ok: boolean;
   reason?: string;
+  observed?: boolean;
   details?: Record<string, unknown>;
 };
+
+type KernelAttestation = { ok: boolean; reason?: string; observed?: boolean; repaired?: FirewallOrderingRepair[] };
 
 export type FirewallOrderingRepair = { chain: string; rule: string };
 
@@ -68,6 +77,10 @@ export class HostFirewallAttestor {
     return { ok: true };
   }
 
+  private missingJumpReason(chain: 'INPUT' | 'DOCKER-USER'): string {
+    return `managed ${chain} jump for '${this.bridgeInterface}' is missing; the host firewall is not provisioned (run deploy/scripts/setup-dependency-firewall.sh)`;
+  }
+
   public parseFirewallRules(iptablesText: string): { ok: boolean; reason?: string } {
     if (!iptablesText || iptablesText.trim().length === 0) {
       return { ok: false, reason: 'empty firewall configuration' };
@@ -90,10 +103,13 @@ export class HostFirewallAttestor {
     // 2. Check INPUT jump
     const inputRules = filterLines.filter((l) => l.startsWith('-A INPUT'));
     if (inputRules.length === 0) {
-      return { ok: false, reason: `missing INPUT jump rule for interface '${this.bridgeInterface}'` };
+      return { ok: false, reason: this.missingJumpReason('INPUT') };
     }
     const firstInput = inputRules[0]!.replace(/\s+/g, ' ').trim();
     const inputPrefix = `-A INPUT -i ${this.bridgeInterface} -j `;
+    if (!hasRuleWithPrefix(inputRules, inputPrefix)) {
+      return { ok: false, reason: this.missingJumpReason('INPUT') };
+    }
     if (!firstInput.startsWith(inputPrefix)) {
       return { ok: false, reason: `managed INPUT jump for '${this.bridgeInterface}' must be the first INPUT rule, found '${firstInput}'` };
     }
@@ -126,10 +142,13 @@ export class HostFirewallAttestor {
     // 3. Check DOCKER-USER jump
     const dockerUserRules = filterLines.filter((l) => l.startsWith('-A DOCKER-USER'));
     if (dockerUserRules.length === 0) {
-      return { ok: false, reason: `missing DOCKER-USER jump rule for interface '${this.bridgeInterface}'` };
+      return { ok: false, reason: this.missingJumpReason('DOCKER-USER') };
     }
     const firstEgress = dockerUserRules[0]!.replace(/\s+/g, ' ').trim();
     const egressPrefix = `-A DOCKER-USER -i ${this.bridgeInterface} -j `;
+    if (!hasRuleWithPrefix(dockerUserRules, egressPrefix)) {
+      return { ok: false, reason: this.missingJumpReason('DOCKER-USER') };
+    }
     if (!firstEgress.startsWith(egressPrefix)) {
       return { ok: false, reason: `managed DOCKER-USER jump for '${this.bridgeInterface}' must be the first DOCKER-USER rule, found '${firstEgress}'` };
     }
@@ -324,17 +343,26 @@ export class HostFirewallAttestor {
     return this.parseFirewallRules(lines.join('\n')).ok ? repairs : undefined;
   }
 
-  private async probeFirewall(): Promise<{ ok: true; rules: string } | { ok: false; reason: string }> {
-    const result = await runDocker([
-      'run', '--rm', '--pull', 'never', '--network', 'host',
-      '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
-      '--security-opt', 'no-new-privileges',
-      '--user', '0:0',
-      this.networkGuardImage
-    ], { timeoutMs: 15_000 });
-    if (result.exitCode !== 0) {
-      return { ok: false, reason: `host firewall probe failed (exit code ${result.exitCode}): ${result.stderr || result.stdout}` };
+  private async probeFirewall(): Promise<{ ok: true; rules: string } | { ok: false; reason: string; observed: false }> {
+    let result: Awaited<ReturnType<typeof runDocker>>;
+    try {
+      result = await runDocker([
+        'run', '--rm', '--pull', 'never', '--network', 'host',
+        '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
+        '--security-opt', 'no-new-privileges',
+        '--user', '0:0',
+        this.networkGuardImage
+      ], { timeoutMs: 15_000 });
+    } catch (err) {
+      // A Docker timeout or spawn failure: the ruleset was never read.
+      return { ok: false, reason: `host firewall probe failed: ${err instanceof Error ? err.message : String(err)}`, observed: false };
     }
+    if (result.exitCode !== 0) {
+      return { ok: false, reason: `host firewall probe failed (exit code ${result.exitCode}): ${result.stderr || result.stdout}`, observed: false };
+    }
+    // Empty output on exit 0 is ambiguous: a probe that printed nothing, or a ruleset that really was
+    // flushed. It is treated as unobserved, so the reaper confirms it once and still fences if it repeats.
+    if (result.stdout.trim() === '') return { ok: false, reason: 'host firewall probe returned no output', observed: false };
     return { ok: true, rules: result.stdout };
   }
 
@@ -352,22 +380,28 @@ export class HostFirewallAttestor {
       lines.push(`-D ${chain} ${rule}`, `-I ${chain} 1 ${rule}`);
     }
     lines.push('COMMIT', '');
-    const result = await runDocker([
-      'run', '--rm', '-i', '--pull', 'never', '--network', 'host',
-      '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
-      '--security-opt', 'no-new-privileges',
-      '--user', '0:0',
-      '--entrypoint', '/sbin/iptables-restore',
-      this.networkGuardImage,
-      '-w', '10', '--noflush'
-    ], { stdin: lines.join('\n'), timeoutMs: 15_000 });
+    let result: Awaited<ReturnType<typeof runDocker>>;
+    try {
+      result = await runDocker([
+        'run', '--rm', '-i', '--pull', 'never', '--network', 'host',
+        '--cap-drop', 'ALL', '--cap-add', 'NET_ADMIN',
+        '--security-opt', 'no-new-privileges',
+        '--user', '0:0',
+        '--entrypoint', '/sbin/iptables-restore',
+        this.networkGuardImage,
+        '-w', '10', '--noflush'
+      ], { stdin: lines.join('\n'), timeoutMs: 15_000 });
+    } catch (err) {
+      // The drift was already observed; only the repair could not run, so this stays an observed failure.
+      return { ok: false, reason: `host firewall ordering repair failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
     if (result.exitCode !== 0) {
       return { ok: false, reason: `host firewall ordering repair failed (exit code ${result.exitCode}): ${result.stderr || result.stdout}` };
     }
     return { ok: true };
   }
 
-  public async attestHostKernel(): Promise<{ ok: boolean; reason?: string; repaired?: FirewallOrderingRepair[] }> {
+  public async attestHostKernel(): Promise<KernelAttestation> {
     // Concurrent opens, readiness checks, and the reaper attest at the same
     // time; serializing the whole probe/plan/repair/re-probe sequence keeps each
     // repair plan matched to the ruleset it was planned from.
@@ -376,7 +410,7 @@ export class HostFirewallAttestor {
     return await run;
   }
 
-  private async probeAndRepair(): Promise<{ ok: boolean; reason?: string; repaired?: FirewallOrderingRepair[] }> {
+  private async probeAndRepair(): Promise<KernelAttestation> {
     try {
       const probe = await this.probeFirewall();
       if (!probe.ok) return probe;
@@ -393,13 +427,21 @@ export class HostFirewallAttestor {
       const reparsed = this.parseFirewallRules(reprobe.rules);
       return reparsed.ok ? { ok: true, repaired: repairs } : { ok: false, reason: `${reparsed.reason} (after ordering repair)` };
     } catch (err) {
+      // Docker failures are caught where Docker is called; anything thrown here came from checking data
+      // that was read, so it counts as observed and fails closed.
       return { ok: false, reason: `host firewall attestation error: ${err instanceof Error ? err.message : String(err)}` };
     }
   }
 
   public async verify(): Promise<FirewallAttestationResult> {
     try {
-      const netInspect = await inspectNetwork(this.networkName);
+      let netInspect: Record<string, unknown> | undefined;
+      try {
+        netInspect = await inspectNetwork(this.networkName);
+      } catch (err) {
+        // Docker could not answer; an absent network returns undefined instead and stays observed.
+        return { ok: false, reason: `dependency network inspect failed: ${err instanceof Error ? err.message : String(err)}`, observed: false };
+      }
       const netResult = this.verifyDockerNetwork(netInspect);
       if (!netResult.ok) {
         return { ok: false, ...(netResult.reason ? { reason: netResult.reason } : {}) };
@@ -407,7 +449,7 @@ export class HostFirewallAttestor {
 
       const fwResult = await this.attestHostKernel();
       if (!fwResult.ok) {
-        return { ok: false, ...(fwResult.reason ? { reason: fwResult.reason } : {}) };
+        return { ok: false, ...(fwResult.reason ? { reason: fwResult.reason } : {}), ...(fwResult.observed === false ? { observed: false } : {}) };
       }
 
       if (fwResult.repaired) {
@@ -416,6 +458,7 @@ export class HostFirewallAttestor {
       }
       return { ok: true };
     } catch (err) {
+      // Docker failures are caught where Docker is called, so this is a check of data that was read.
       return { ok: false, reason: `firewall attestation error: ${err instanceof Error ? err.message : String(err)}` };
     }
   }
@@ -426,4 +469,8 @@ function filterSection(lines: string[]): string[] | undefined {
   if (start === -1) return undefined;
   const end = lines.indexOf('COMMIT', start);
   return lines.slice(start + 1, end === -1 ? undefined : end);
+}
+
+function hasRuleWithPrefix(rules: string[], prefix: string): boolean {
+  return rules.some((rule) => rule.replace(/\s+/g, ' ').trim().startsWith(prefix));
 }

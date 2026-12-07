@@ -26,9 +26,10 @@ type Pending = 'close' | 'new' | undefined;
  * session, which closes the running shell first, after a confirmation) ends a session.
  *
  * The surface carries `data-terminal`, so global shortcuts ignore keys typed into the shell;
- * Ctrl+Shift+F6 moves focus out to the New session button.
+ * Ctrl+Shift+F6 moves focus out to the New session button. In a multi-repository workspace a
+ * new session starts in the selected checkout (`repositoryId`); re-attaching keeps the shell's own.
  */
-export function TerminalPanel({ workspaceId }: { workspaceId: string }) {
+export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId: string; repositoryId?: string }) {
   const controller = terminalController(workspaceId);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const listPath = `${bffPath('workspaces', workspaceId)}/terminals`;
@@ -51,7 +52,7 @@ export function TerminalPanel({ workspaceId }: { workspaceId: string }) {
   const refreshList = () => { void queryClient.invalidateQueries({ queryKey: bffKey(listPath, {}) }); };
 
   async function start(attachTo?: TerminalView) {
-    await controller.start(attachTo);
+    await controller.start(attachTo, repositoryId ? { repositoryId } : {});
     refreshList();
   }
 
@@ -80,7 +81,7 @@ export function TerminalPanel({ workspaceId }: { workspaceId: string }) {
                 <li key={terminal.terminalId} className="flex flex-wrap items-center justify-between gap-2 text-sm">
                   <span className="min-w-0">
                     <span className="font-mono break-all">{terminal.terminalId}</span>{' '}
-                    <small className="text-muted-foreground">{terminalSize(terminal)} · started {terminalAge(terminal.createdAt)} ago · idle expiry {terminalIdleExpiry(terminal)}</small>
+                    <small className="text-muted-foreground">{terminalSize(terminal)} · started {terminalAge(terminal.createdAt)} ago · idle expiry {terminalIdleExpiry(terminal)}{typeof terminal.cwd === 'string' && terminal.cwd !== '' && terminal.cwd !== '.' ? <> · in <span className="font-mono">{terminal.cwd}</span></> : null}</small>
                   </span>
                   <Button size="sm" variant="outline" onClick={() => void start(terminal)}>Re-attach<span className="sr-only"> {terminal.terminalId}</span></Button>
                 </li>

@@ -15,18 +15,21 @@ This skill grants no credentials, host access, Docker or deployment authority, o
 | Install the skill, connect a client, use the MCP gateway surface, or understand trust boundaries | [Installation and security](references/installation-and-security.md) |
 | Choose a tool and locate its detailed contract | [Tool reference index](references/tool-reference.md) |
 | Open, recover, inspect, or close a workspace; interpret results/errors | [Workspace lifecycle and results](references/workspace-lifecycle-and-results.md) |
+| Launch a workspace or agent in one call from a Project's owner-set defaults (`projectId`), or read project knowledge and suggestions | [Project launch defaults](references/project-launch-defaults.md) |
 | Work across several repositories in one workspace, choose `repositoryId`, or handle a `read-only` repository | [Multi-repository workspaces](references/multi-repository-workspaces.md) |
 | Read, edit, or search files and symbols, including partial reads and binary previews | [Files and search](references/files-and-search.md) |
-| Run a command, interactive shell, coding session, or dependency task | [Execution and tasks](references/execution-and-tasks.md) |
+| Run a command, interactive shell, coding session, or dependency task; spawn, steer, or fan out subagents as a verified mission | [Execution and tasks](references/execution-and-tasks.md), [Subagents](references/subagents.md) |
 | Install, update, roll back, or uninstall a durable CLI tool for every workspace | [Managed packages](references/managed-packages.md) |
 | Inspect or change Git state, transfer origin refs, or use worktrees | [Git and worktrees](references/git-and-worktrees.md) |
 | Run an automated merge train: branch locks, commit statuses, check runs, review state, workflow dispatch and re-runs | [GitHub merge train](references/github-merge-train.md) |
 | Review or draft webhook automation rules (GitHub, Linear, Jira, custom), disable a rule, or read and cancel automation runs | [Webhook automations](references/webhook-automations.md) |
-| Create a new organization repository and bootstrap it (only when the user explicitly asks) | [GitHub repository bootstrap](references/github-repository-bootstrap.md) |
-| Read/run repository skills, hooks, knowledge (memories & journals), or deployments | [Repository automation](references/repository-automation.md) |
+| List the repositories you can open (personal and organizations), or create a new organization repository and bootstrap it (only when the user explicitly asks) | [GitHub repository discovery and bootstrap](references/github-repository-bootstrap.md) |
+| Read/run repository skills, hooks, knowledge (notes, runbooks, journals), or deployments | [Repository automation](references/repository-automation.md) |
 | Snapshot, list, read, restore, or delete retained artifacts | [Retained artifacts](references/artifacts.md) |
-| Choose a subagent model, check a connection, save an agent model profile, or read estimated model spend | [Models and spend](references/models-and-spend.md) |
+| Choose a subagent model, check a connection, save an agent model profile, read estimated model spend, or spawn a preset agent that ships or remediates a pull request | [Models and spend](references/models-and-spend.md) |
 | Explain where a finished coding-agent run spent time, tokens, and cost; compare profiles; export a run trace | [Agent traces](references/agent-traces.md) |
+| Let the user browse a workspace's files, Git diff, and task states inline (MCP Apps hosts) | [Workspace explorer app](references/workspace-explorer-app.md) |
+| Find a tool missing under `?profile=core` (`tools_discover`), use MCP prompts or `cloudharness://` context resources, act on `error.remediation`, or omit an idempotency key or `profileId` | [Profiles, prompts, and remediation](references/profiles-prompts-and-remediation.md) |
 
 Read a reference before using an unfamiliar, destructive, networked, or
 recovery-sensitive operation. The references are bundled with this skill and do
@@ -66,8 +69,7 @@ served only on `/mcp/workspaces/<workspaceId>` for one open workspace you own;
 they are untrusted repository content, and the next request after the
 workspace closes or expires is refused. Fall back to the `skills_list`, `skills_read`, and
 `skills_run` tools when the client lacks the extension or in local stdio mode.
-Reading a skill never activates it or runs a script; scripts
-still run only through `skills_run` with the digest `skills_list` returned.
+Reading a skill never activates it or runs a script; scripts still run only through `skills_run` with the digest `skills_list` returned.
 Details: [Repository automation](references/repository-automation.md#skills).
 
 ## MCP Events
@@ -77,24 +79,24 @@ The remote HTTP endpoint also advertises MCP Events (`events/list`,
 terminal-state notifications: `cloudharness.task.completed`,
 `cloudharness.task.failed`, `cloudharness.agent.settled`,
 `cloudharness.agent.failed`, and, for owner-configured webhook automations,
-`cloudharness.automation.completed` and `cloudharness.automation.failed`
-(filter by `ruleId` or `workflowId`; read the result with `automation_run_get`,
-see [Webhook automations](references/webhook-automations.md); a coding run whose
-policy holds a step for the owner waits in `WAITING_FOR_HUMAN` until the owner
-approves or denies it on the Dashboard, and no tool approves on the owner's
-behalf), plus
-`cloudharness.notification.created` when the operator enabled the notification
-inbox (filter by `kind`; the payload is a notification id, kind, subject id,
-short title, and Dashboard link; a finished automation adds optional `links` to
-its source issue, agent trace, and the pull request a coding run opened; no MCP
-tool reads the inbox). These are
-client-side protocol subscriptions, not
-tools: only the host client subscribes, with its own HTTPS callback and secret,
-so never try to create one through a tool call or a workspace command. An event
-carries ids, status, codes, and timestamps only, so after one arrives call
-`tasks_status` or `agent_status` for the result. Events are not replayed and may
-arrive more than once; when your client lacks events, or in local stdio mode,
-poll `tasks_status`, `operation_wait`, or `agent_status` instead.
+`cloudharness.automation.completed` and `cloudharness.automation.failed` (filter
+by `ruleId` or `workflowId`; read the result with `automation_run_get`, see
+[Webhook automations](references/webhook-automations.md)),
+`cloudharness.approval.requested` and `cloudharness.approval.decided` (filter by
+`kind` or `workspaceId`), plus `cloudharness.notification.created` when the
+operator enabled the notification inbox (filter by `kind`; the payload is a
+notification id, kind, subject id, short title, and Dashboard link; a finished
+automation adds optional `links` to its source issue, agent trace, and the pull
+request a coding run opened; no MCP tool reads the inbox). These are client-side
+protocol subscriptions, not tools: only the host client subscribes, with its own
+HTTPS callback and secret, so never create one through a tool or workspace
+command. Events carry only ids, status, codes, and timestamps; read results with
+`tasks_status` or `agent_status`. Events are not replayed and may repeat;
+without events (or in local stdio mode) use `tasks_status`, `operation_wait`, or
+`agent_status` instead. Only the owner decides approvals, on the Dashboard; on
+`WAITING_FOR_HUMAN`, tell the person and `operation_wait` on the `approvalId`,
+then the `agentId`, not retrying; follow a refused call's `alternativeHint`. A
+held edit's `ACTION_DEFERRED` waits for a review bundle ([Subagents](references/subagents.md)).
 
 ## Effective workflow
 
@@ -103,8 +105,8 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    instance default already grants GitHub-capable egress (public DNS and TCP
    80/443 through an attested host firewall), so omit it for normal work. Pass
    `networkProfile: 'network-none'` to block all executor egress only when the
-   owner asks for isolation. Subagents require a network-disabled workspace, so
-   open a separate `network-none` workspace for `agent_spawn`. A spawn the
+   owner asks for isolation. `agent_spawn` works on either profile; its tools
+   never get network (see `dependencyBootstrap` in subagents). A spawn the
    owner's estimated model spend policy cannot fit fails with non-retryable
    `LIMIT_EXCEEDED`; lower `maxCostMicros` or wait for running agents to
    finish rather than retrying unchanged. To follow up on an ended agent, spawn
@@ -115,12 +117,11 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    its continuation resumes that unfinished work. Leave `runtime` unset unless
    the owner asked for the durable engine. Both are off by default: on
    `NOT_SUPPORTED`, spawn a fresh agent and brief it in the prompt instead.
-   `model_spend_summary` shows the
-   headroom; no MCP tool changes policies, only the owner can, through the
-   dashboard. A profile you save with `model_profile_create` stays disabled
-   until the owner activates it. Workspaces
-   automatically inherit active **Global Secrets** for your signed-in identity.
-   When project-specific environment credentials are also required, provide
+   `model_spend_summary` shows the headroom; no MCP tool changes policies, only
+   the owner can, through the dashboard. A profile you save with
+   `model_profile_create` stays disabled until the owner activates it; omit
+   `profileId` only when the owner set a default. Workspaces inherit active
+   **Global Secrets** for your identity; for project credentials too, provide
    `environmentId` with `confirmEnvironmentInjection: true` (environment secrets
    override global secrets on key name collision).
    A global runtime secret named `GH_TOKEN` or `GITHUB_TOKEN` additionally lets the
@@ -140,15 +141,14 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
    enable it, and a lock with non-kit entries is refused rather than installed
    in part.
 2. **Open and set active context.** Call `workspace_open` with a fresh
-   idempotency key. Preserve the returned opaque `workspaceId` exactly. A
+   idempotency key (omitted, a keyless retry opens a second one). Preserve the returned opaque `workspaceId` exactly. A
    principal may hold several concurrent workspaces, bounded by the instance's
    `MAX_ACTIVE_WORKSPACES_PER_OWNER` limit, so once more than one is counted pass
    that exact id on every operation except `workspace_list`. An implicit target is
    resolved only when it is unambiguous: the sole active workspace, a sole
    recoverable record, or the `workspace_set_active` preference among recoverable
-   records. Anything else returns `CONFLICT` naming the candidates.
-   `workspace_open` never moves that preference, so repin deliberately when you
-   switch repositories.
+   records. Anything else returns `CONFLICT` naming the candidates. `workspace_open` never moves that preference, so repin deliberately when you
+   switch repositories. When `workspace_capabilities` lists `projects`, `workspace_open({ projectId })` or `agent_spawn({ projectId, prompt, proxyOperations })` launches from the owner's defaults in one call, and per-call fields only narrow them ([Project launch defaults](references/project-launch-defaults.md)).
    When one change spans repositories, open them together with `repositories`
    instead of `repositoryUrl`; each checkout lives at `repos/<alias>/`, Git and
    GitHub tools then need `repositoryId`, and `read-only` access blocks only
@@ -252,10 +252,11 @@ poll `tasks_status`, `operation_wait`, or `agent_status` instead.
 | Branch isolation in workspace | `worktrees_*` | manual Git branching |
 | Stage, commit, preflight, push | `workspace_finalize` | sequence of manual `git_*` calls |
 | GitHub PRs / Issues / statuses / workflow runs | `github_read`, then `github_action` for writes | manual external Git/API CLI |
+| Which repositories can be opened | `github_repositories_list` | guessing URLs and reading clone failures |
 | New organization repository (user asked for it) | `workspace_capabilities` (`githubRepositoryCreate`), then `github_repository_create` | creating it on github.com by hand |
 | Helper / workflow discovery | native `skills/*` if supported, else `skills_list` then `skills_read` | `skills_run` after review |
 | Automation hooks / deployments | `hooks_list` / `deployments_list` | run only owner-reviewed target |
-| Durable repository note | `memories_*` | never store credentials or personal data |
+| Durable repository note or runbook | `knowledge_create` (`scope: "repository"`); `memories_*` is a deprecated alias | never store credentials or personal data |
 | Retain build output / snapshot | `artifacts_snapshot` | unmetered workspace disk retention |
 | Model for a subagent | `model_profile_list`, then `model_profile_validate` before a save | `model_profile_create` (owner activates it) |
 | Webhook automation rules and runs | `automation_rules_list`, `automation_runs_list`, `automation_run_get` | `automation_rule_create` (owner enables it), `automation_rule_disable`, `automation_run_cancel` |

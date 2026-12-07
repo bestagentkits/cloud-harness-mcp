@@ -5,6 +5,9 @@ import { BUILDABLE_PACKAGE_ECOSYSTEMS, BuildablePackageEcosystemSchema } from '.
 import { SecretNameSchema } from './secret-policy.js';
 import { ImplementedDecisionPurposeSchema } from './decision-plane.js';
 import { DEFAULT_RECOVERABLE_GRACE_SECONDS, WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
+import { MODEL_SPEND_LIMIT_MAX_MICROS } from './model-spend-schemas.js';
+import { AgentThinkingLevelSchema } from './model-profile-schemas.js';
+import { DeploymentProfileSchema } from './deployment-profile.js';
 const token = z.string().min(32).max(512).refine((value) => !value.startsWith('change-me'), 'placeholder secret is forbidden');
 
 const httpsUrl = z.url().refine((value) => {
@@ -142,7 +145,9 @@ export const AgentModelProfileSchema = z.object({
   maxProxyOperations: z.array(AgentProxyOperationSchema)
     .min(1)
     .max(AgentProxyOperationSchema.options.length)
-    .refine((operations) => new Set(operations).size === operations.length, 'profile proxy operations must be unique')
+    .refine((operations) => new Set(operations).size === operations.length, 'profile proxy operations must be unique'),
+  // Opt-in reasoning; absent is `off`. Reasoning tokens count against the output and cost limits.
+  thinkingLevel: AgentThinkingLevelSchema.optional()
 }).strict();
 
 export const RunnerAgentLimitsSchema = z.object({
@@ -184,8 +189,22 @@ export const RunnerAgentLimitsSchema = z.object({
   // database above it ends the run as LIMIT_EXCEEDED, and the lineage accepts no further commit.
   maxDurableLineageBytes: z.coerce.number().int().min(1_048_576).max(4_294_967_296).default(268_435_456),
   // Stored tool-result bytes (receipts) one agent lineage may hold; past it only hashes are kept.
-  maxReceiptBytesPerLineage: positiveBoundedInteger(1_073_741_824, 33_554_432)
+  maxReceiptBytesPerLineage: positiveBoundedInteger(1_073_741_824, 33_554_432),
+  // Optional cumulative estimated cost ceiling across one agent lineage (root, continuations, and
+  // delegated children). Unset preserves existing per-run and spend-policy behavior. Reject blank
+  // strings rather than letting z.coerce.number() turn them into 0.
+  maxCostMicrosPerLineage: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? Number.NaN : value),
+    z.coerce.number().int().min(0).max(MODEL_SPEND_LIMIT_MAX_MICROS).optional()
+  ),
+  // Stuck-loop guard: identical failing tool calls (same operation, input, error and output head)
+  // after which the runner steers the agent once, then ends it with STUCK_LOOP. 0 turns a step off.
+  stuckLoopSteerAfter: z.coerce.number().int().min(0).max(100).default(3),
+  stuckLoopStopAfter: z.coerce.number().int().min(0).max(100).default(6)
 }).strict().superRefine((limits, context) => {
+  if (limits.stuckLoopStopAfter !== 0 && limits.stuckLoopSteerAfter !== 0 && limits.stuckLoopStopAfter <= limits.stuckLoopSteerAfter) {
+    context.addIssue({ code: 'custom', path: ['stuckLoopStopAfter'], message: 'the stuck-loop stop threshold must be above the steer threshold' });
+  }
   if (limits.minTtlSeconds > limits.maxTtlSeconds) {
     context.addIssue({ code: 'custom', path: ['minTtlSeconds'], message: 'minimum agent TTL cannot exceed maximum agent TTL' });
   }
@@ -248,6 +267,17 @@ export const RunnerAgentsConfigSchema = z.object({
   // Owner switch for the autonomous-agent surface, off by default. It gates `agent_result` now
   // and later autonomy features; off refuses them with NOT_SUPPORTED and changes nothing else.
   autonomyEnabled: enabled,
+  // Owner switch for the canonical typed agent event stream (`agent_events`), off by default.
+  // Off refuses `agent_events` with NOT_SUPPORTED while preserving existing `agent_logs` and webhooks.
+  eventsV2Enabled: enabled,
+  // Owner switch for Track A durable agent checkpoints and later Phase 4 mission features (#682),
+  // off by default. Off omits checkpoint projections and refuses checkpoint sealing/restore.
+  missionsEnabled: enabled,
+  // Kill switch for parking a preset agent whose tool call waits on an owner approval, on by default.
+  // On, the agent's runtime and model lease are released while it waits and a continuation resumes it
+  // after an approve; off (or without session persistence), the call is refused with the pending
+  // approval and the same agent retries it once the owner decided.
+  approvalParkEnabled: z.preprocess((value) => !(value === false || value === 'false'), z.boolean()).default(true),
   limits: RunnerAgentLimitsSchema.default(DEFAULT_RUNNER_AGENT_LIMITS)
 }).strict();
 
@@ -268,6 +298,8 @@ export const ApiConfigSchema = z.object({
   /** `oidc` mode: the scope every accepted token must carry in its space-delimited `scope` claim. */
   /** Defaults to `cloudharness:operator` after validation; setting it outside oidc mode is refused. */
   oidcRequiredScope: scopeToken.optional(),
+  /** The resolved `CLOUD_HARNESS_PROFILE`, recorded for diagnostics; the loader has already applied its defaults. */
+  deploymentProfile: DeploymentProfileSchema.optional(),
   apiKeyAuthEnabled: enabled,
   /** Mounts the public webhook ingress for automations. Off by default; the runner flag must match. */
   automationsEnabled: enabled,
@@ -580,6 +612,8 @@ export const RunnerConfigSchema = z.object({
     maxGrantSeconds: z.coerce.number().int().min(3_600).max(315_360_000).optional()
   }).strict().optional(),
   agents: RunnerAgentsConfigSchema.optional(),
+  /** The resolved `CLOUD_HARNESS_PROFILE`, recorded for diagnostics; the loader has already applied its defaults. */
+  deploymentProfile: DeploymentProfileSchema.optional(),
   /** Admits webhook-triggered automation workflows. Off by default. */
   automationsEnabled: enabled,
   /** Instance-wide ceiling on automation workflows holding a workspace at once. */
@@ -601,8 +635,26 @@ export const RunnerConfigSchema = z.object({
    * It has no effect while AGENT_CODING_ENABLED is off, so the coding kill switch never needs it changed.
    */
   agentApprovalsEnabled: enabled,
+  /**
+   * Kill switch for review bundles, on by default. While approvals are on, an edit (files_write,
+   * files_write_batch, files_apply_patch) a preset agent's policy holds for approval is staged in runner
+   * state instead of asking and parking per call, and the owner decides one bundle when the agent
+   * finishes. Off: such an edit asks and parks per call again; bundles already staged are still decided.
+   */
+  agentApprovalDeferEnabled: z.preprocess((value) => !(value === false || value === 'false'), z.boolean()).default(true),
   /** Longest time a coding workflow waits for a decision; the policy's approval TTL and the workspace lease can only shorten it. */
   agentApprovalTtlMinutes: positiveBoundedInteger(10_080, 60),
+  /**
+   * Lets a `ship-pr` or `full-autonomy` run's pull request be updated by remediation runs
+   * (`agent_spawn.remediate`), each a compare-and-swap push to the run's own branch. Off by default;
+   * turning it off is also the kill switch for remediation runs in flight.
+   */
+  agentRemediationEnabled: enabled,
+  /**
+   * Remediation runs one ship run's pull request may admit, counted durably when each is admitted. Each
+   * makes at most one update push, so this also bounds the update pushes the pull request receives.
+   */
+  agentRemediationMaxAttempts: positiveBoundedInteger(10, 3),
   /** Records the notification inbox and dispatches its channels. Off by default; the schema is created either way. */
   notificationsEnabled: enabled
 }).superRefine((config, context) => {
@@ -612,6 +664,9 @@ export const RunnerConfigSchema = z.object({
   }
   if (config.agentCodingPackageInstallEnabled && !config.agentCodingEnabled) {
     context.addIssue({ code: 'custom', path: ['agentCodingPackageInstallEnabled'], message: 'AGENT_CODING_PACKAGE_INSTALL_ENABLED requires AGENT_CODING_ENABLED' });
+  }
+  if (config.agentRemediationEnabled && !config.agentCodingEnabled) {
+    context.addIssue({ code: 'custom', path: ['agentRemediationEnabled'], message: 'AGENT_REMEDIATION_ENABLED requires AGENT_CODING_ENABLED' });
   }
   if (config.packagesMaxReleaseBytes > config.packagesMaxOwnerBytes) {
     context.addIssue({ code: 'custom', path: ['packagesMaxReleaseBytes'], message: 'PACKAGES_MAX_RELEASE_BYTES must not exceed PACKAGES_MAX_OWNER_BYTES' });

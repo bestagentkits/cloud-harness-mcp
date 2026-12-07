@@ -1,5 +1,5 @@
 import type { Response } from 'express';
-import { OAuthClientRegistrationResultSchema, OAuthGrantSettingsViewSchema, type RunnerResponse } from '@cloud-harness/contracts';
+import { GitHubRepositoryListingSchema, OAuthClientRegistrationResultSchema, OAuthGrantSettingsViewSchema, type RunnerResponse } from '@cloud-harness/contracts';
 import type { z } from 'zod';
 
 /**
@@ -63,6 +63,22 @@ function cleanWorkspace(value: unknown): Record<string, unknown> {
   if (item.status === 'FAILED' && typeof item.error === 'string') clean.error = 'Workspace setup failed. Review runner logs.';
   if (Array.isArray(item.repositories)) clean.repositories = item.repositories.slice(0, 20).map((entry) => pick(entry, repositoryKeys));
   return clean;
+}
+
+/**
+ * The lifetime the runner granted a `workspace_open`, so the launch can say when a requested lifetime
+ * was capped at the instance ceiling. Only the requested and granted seconds and the capped flag pass;
+ * a block without a finite granted value and a boolean flag is dropped.
+ */
+function openedLifetimeProjection(value: unknown): Record<string, unknown> | undefined {
+  const lifetime = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const seconds = (entry: unknown) => typeof entry === 'number' && Number.isFinite(entry) && entry >= 0;
+  if (!seconds(lifetime.grantedSeconds) || typeof lifetime.capped !== 'boolean') return undefined;
+  return {
+    ...(seconds(lifetime.requestedSeconds) ? { requestedSeconds: lifetime.requestedSeconds } : {}),
+    grantedSeconds: lifetime.grantedSeconds,
+    capped: lifetime.capped
+  };
 }
 
 const repositoryKeys = ['repositoryId', 'alias', 'repositoryUrl', 'ref', 'access', 'primary', 'path'] as const;
@@ -141,7 +157,8 @@ function workspaceFinalizeProjection(data: Record<string, unknown>): Record<stri
   return pick(data, ['branch', 'commitSha', 'committed', 'pushed', 'filesChanged', 'summary', 'message', 'truncated']);
 }
 
-const agentKeys = ['agentId', 'workspaceId', 'parentAgentId', 'profileId', 'status', 'generation', 'createdAt', 'startedAt', 'terminalAt', 'expiresAt', 'terminalReason', 'outcomeUnknown', 'proxyOperations'] as const;const agentBudgetKeys = ['ttlSeconds', 'maxOutputBytes', 'maxInputTokens', 'maxOutputTokens', 'maxCostMicros'] as const;
+const agentKeys = ['agentId', 'workspaceId', 'parentAgentId', 'profileId', 'status', 'generation', 'createdAt', 'startedAt', 'terminalAt', 'expiresAt', 'terminalReason', 'outcomeUnknown', 'proxyOperations', 'pendingApprovalId', 'continuedBy'] as const;
+const agentBudgetKeys = ['ttlSeconds', 'maxOutputBytes', 'maxInputTokens', 'maxOutputTokens', 'maxCostMicros'] as const;
 const agentUsageKeys = ['inputTokens', 'outputTokens', 'costMicros', 'outputBytes', 'eventCount', 'toolTimeMs', 'wallTimeMs'] as const;
 /** One log event may be 65 KB on the runner; the browser gets a bounded slice. */
 const AGENT_LOG_CONTENT_LIMIT = 4_000;
@@ -153,7 +170,69 @@ const AGENT_LOG_CONTENT_LIMIT = 4_000;
  */
 function agentProjection(value: unknown): Record<string, unknown> {
   const source = value && typeof value === 'object' ? value as Record<string, unknown> : {};
-  return { ...pick(source, agentKeys), budget: pick(source.budget, agentBudgetKeys), usage: pick(source.usage, agentUsageKeys) };
+  return {
+    ...pick(source, agentKeys), budget: pick(source.budget, agentBudgetKeys), usage: pick(source.usage, agentUsageKeys),
+    ...(source.mission ? { mission: missionProjection(source.mission) } : {}),
+    // The worktree path stays in the runner; the cockpit names the worktree and its branch.
+    ...(source.worktree ? { worktree: pick(source.worktree, ['name', 'branch', 'baseSha', 'state']) } : {}),
+    ...(source.supervision ? { supervision: pick(source.supervision, ['repeatedFailures', 'steered']) } : {})
+  };
+}
+
+const missionAmountKeys = ['costMicros', 'inputTokens', 'outputTokens'] as const;
+const MAX_PROJECTED_VERIFICATION_ITEMS = 64;
+/** A recipe output tail is already redacted and bounded by the runner; the browser gets a shorter slice. */
+const RECIPE_OUTPUT_TAIL_LIMIT = 2_000;
+
+/** The shared mission pool: caps, reserved, settled and remaining amounts, and the recipe names to verify. */
+function missionProjection(value: unknown): Record<string, unknown> {
+  const source = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const definitionOfDone = source.definitionOfDone && typeof source.definitionOfDone === 'object'
+    ? pick(source.definitionOfDone, ['recipes', 'allowCiChanges', 'timeoutMs'])
+    : null;
+  return {
+    ...pick(source, ['rootAgentId', 'state', 'activeChildren', 'members', 'deadlineAt']),
+    budget: pick(source.budget, ['maxCostMicros', 'maxInputTokens', 'maxOutputTokens', 'maxDurationSeconds', 'maxConcurrentChildren']),
+    reserved: pick(source.reserved, missionAmountKeys),
+    settled: pick(source.settled, missionAmountKeys),
+    remaining: pick(source.remaining, missionAmountKeys),
+    definitionOfDone
+  };
+}
+
+function boundedList(value: unknown): unknown[] {
+  return Array.isArray(value) ? value.slice(0, MAX_PROJECTED_VERIFICATION_ITEMS) : [];
+}
+
+/** Runner verification evidence: verdict, reconciled branches, conflicts, recipe results and path findings. */
+function verificationProjection(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object') return null;
+  const source = value as Record<string, unknown>;
+  return {
+    ...pick(source, ['verificationId', 'rootAgentId', 'state', 'code', 'attempt', 'baseSha', 'headSha', 'remediationAgentId', 'stale', 'startedAt', 'finishedAt']),
+    reconciled: boundedList(source.reconciled).map((entry) => pick(entry, ['agentId', 'branch', 'commitSha', 'merged'])),
+    conflicts: boundedList(source.conflicts).map((entry) => {
+      const conflict = pick(entry, ['agentId']);
+      const paths = entry && typeof entry === 'object' ? boundedList((entry as Record<string, unknown>).paths) : [];
+      return { ...conflict, paths: paths.filter((path) => typeof path === 'string') };
+    }),
+    recipes: boundedList(source.recipes).map((entry) => {
+      const recipe = pick(entry, ['name', 'ok', 'exitCode', 'errorCode', 'durationMs']);
+      const tail = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).outputTail : undefined;
+      const text = typeof tail === 'string' ? tail : '';
+      return { ...recipe, outputTail: text.length > RECIPE_OUTPUT_TAIL_LIMIT ? `… truncated\n${text.slice(-RECIPE_OUTPUT_TAIL_LIMIT)}` : text };
+    }),
+    pathFindings: boundedList(source.pathFindings).map((entry) => pick(entry, ['path', 'rule']))
+  };
+}
+
+/** The runner verdict on one agent. Effect-ledger detail, lease accounting and prompts stay in the runner. */
+function agentResultProjection(data: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...pick(data, ['agentId', 'workspaceId', 'status', 'ready', 'outcome', 'nextAction', 'terminalReasonCode', 'outcomeUnknown', 'durationMs']),
+    ...(data.mission ? { mission: missionProjection(data.mission) } : {}),
+    ...(data.verification !== undefined ? { verification: verificationProjection(data.verification) } : {})
+  };
 }
 
 /** Bounded log events: an oversized event is truncated with an explicit marker. */
@@ -249,9 +328,11 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'workspace_repo_status',
   'agent_list',
   'agent_status',
+  'agent_result',
   'agent_logs',
   'agent_message',
   'agent_cancel',
+  'agent_verify',
   'tasks_status',
   'tasks_cancel',
   'tasks_graph',
@@ -294,22 +375,23 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'tasks_list',
   'sessions_list',
   'project_list', 'project_create', 'project_update', 'project_delete',
+  'project_defaults_get', 'project_defaults_set', 'project_knowledge_suggestion_list', 'project_knowledge_suggestion_review',
   'environment_list', 'environment_create', 'environment_update', 'environment_delete',
   'secret_list', 'secret_create', 'secret_rotate', 'secret_update', 'secret_delete', 'secret_bulk_apply',
   'global_secret_list', 'global_secret_create', 'global_secret_rotate', 'global_secret_update', 'global_secret_delete', 'global_secret_bulk_apply',
   'audit_list',
   'artifact_list', 'artifact_snapshot', 'artifact_read', 'artifact_restore', 'artifact_delete',
-  'github_status', 'github_setup_begin', 'github_authorize_begin', 'github_setup_complete', 'github_reconcile', 'github_disconnect', 'github_user_disconnect',
+  'github_status', 'github_setup_begin', 'github_authorize_begin', 'github_setup_complete', 'github_reconcile', 'github_disconnect', 'github_user_disconnect', 'github_repository_list',
   'privilege_grant_list', 'privilege_grant_approve', 'privilege_grant_reject',
   'package_overview', 'package_plan_list', 'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',
   'model_credential_list', 'model_credential_create', 'model_credential_rotate', 'model_credential_delete',
   'model_profile_list', 'model_profile_create', 'model_profile_update', 'model_profile_activate', 'model_profile_disable', 'model_profile_delete',
-  'model_profile_validate',
+  'model_profile_validate', 'model_default_profile_get', 'model_default_profile_set',
   'model_config_status', 'model_provider_list',
   'model_catalog_search', 'model_catalog_refresh',
   'model_connection_verify',
   'model_spend_summary', 'model_spend_policy_list', 'model_spend_policy_set', 'model_spend_policy_delete',
-  'knowledge_dashboard_list', 'knowledge_dashboard_get', 'knowledge_dashboard_create', 'knowledge_dashboard_update', 'knowledge_dashboard_delete', 'knowledge_dashboard_search', 'knowledge_dashboard_graph', 'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete',
+  'knowledge_dashboard_list', 'knowledge_dashboard_get', 'knowledge_dashboard_create', 'knowledge_dashboard_update', 'knowledge_dashboard_delete', 'knowledge_dashboard_search', 'knowledge_dashboard_graph', 'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete', 'knowledge_dashboard_migrate_memories',
   'mcp_server_list', 'mcp_server_get', 'mcp_server_create', 'mcp_server_update', 'mcp_server_delete',
   'mcp_server_set_enabled', 'mcp_server_set_permissions', 'mcp_server_replace_tools',
   'mcp_server_connection_result', 'mcp_server_get_credentials',
@@ -351,10 +433,11 @@ function listedRepository(data: Record<string, unknown>): Record<string, string>
 
 const metadataKeys = ['id', 'name', 'state', 'generation', 'createdAt', 'updatedAt', 'deletedAt'] as const;
 const environmentKeys = [...metadataKeys, 'projectId'] as const;
+const knowledgeSuggestionKeys = ['suggestionId', 'projectId', 'workspaceId', 'agentId', 'generation', 'trigger', 'title', 'content', 'status', 'knowledgeItemId', 'createdAt', 'decidedAt'] as const;
 const secretKeys = ['id', 'environmentId', 'name', 'description', 'state', 'version', 'generation', 'createdAt', 'updatedAt', 'deletedAt'] as const;
 const artifactKeys = ['artifactId', 'logicalName', 'sha256', 'sizeBytes', 'projectId', 'environmentId', 'workspaceId', 'createdAt', 'updatedAt', 'expiresAt', 'retentionMs', 'generation'] as const;
 const privilegeGrantKeys = ['id', 'workspaceId', 'command', 'cwd', 'commandSha256', 'status', 'createdAt', 'expiresAt', 'consumedAt'] as const;
-const knowledgeItemKeys = ['id', 'kind', 'scope', 'projectId', 'workspaceId', 'title', 'content', 'contentSha256', 'journalType', 'occurredAt', 'generation', 'createdAt', 'updatedAt', 'expiresAt', 'tags', 'provenance', 'outboundLinks', 'backlinks'] as const;
+const knowledgeItemKeys = ['id', 'kind', 'scope', 'projectId', 'workspaceId', 'repositoryKey', 'sourceMemoryId', 'title', 'content', 'contentSha256', 'journalType', 'occurredAt', 'generation', 'createdAt', 'updatedAt', 'expiresAt', 'tags', 'provenance', 'outboundLinks', 'backlinks'] as const;
 const mcpServerKeys = ['id', 'name', 'description', 'transport', 'endpoint', 'headers', 'oauth', 'enabled', 'status', 'toolCount', 'lastConnectedAt', 'lastError', 'lastCheckedAt', 'permissionDefault', 'generation', 'createdAt', 'updatedAt'] as const;
 const mcpToolKeys = ['id', 'serverId', 'qualifiedName', 'upstreamName', 'description', 'inputSchema', 'annotations', 'availability', 'permission', 'discoveredAt'] as const;
 const mcpTraceKeys = ['id', 'serverId', 'serverName', 'tool', 'operation', 'clientId', 'durationMs', 'status', 'errorCode', 'errorMessage', 'requestBytes', 'responseBytes', 'createdAt'] as const;
@@ -501,6 +584,21 @@ function githubStatus(data: Record<string, unknown>): Record<string, unknown> {
 }
 
 /**
+ * The repository listing: names, access levels, and account logins only. It is validated against its schema
+ * first, so a value of an unexpected shape (an object where a name belongs) never reaches the browser; a
+ * listing that fails validation is replaced whole by an empty one that says so.
+ */
+function githubRepositoryListing(data: Record<string, unknown>): Record<string, unknown> {
+  const parsed = GitHubRepositoryListingSchema.safeParse(data);
+  if (parsed.success) return parsed.data;
+  return {
+    repositories: [], accounts: [], unreachableAccounts: [], userAuthorization: 'unavailable',
+    listedAt: new Date().toISOString(), synced: false, incomplete: true,
+    warnings: ['The runner returned a repository listing the dashboard could not read.']
+  };
+}
+
+/**
  * The dashboard projection boundary. Every branch returns an object built by `pick`, `list`, or a
  * literal, so the boundary can be named instead of left as `unknown` that every caller must re-check.
  */
@@ -512,7 +610,11 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
     const workspaces = Array.isArray(data.workspaces) ? data.workspaces.map(cleanWorkspace) : [];
     return { workspaces };
   }
-  if (operation === 'workspace_open' || operation === 'workspace_status' || operation === 'workspace_detail' || operation === 'workspace_close' || operation === 'workspace_lease_renew' || operation === 'workspace_recover') return cleanWorkspace(data);
+  if (operation === 'workspace_open') {
+    const lifetime = openedLifetimeProjection(data.lifetime);
+    return { ...cleanWorkspace(data), ...(lifetime ? { lifetime } : {}) };
+  }
+  if (operation === 'workspace_status' || operation === 'workspace_detail' || operation === 'workspace_close' || operation === 'workspace_lease_renew' || operation === 'workspace_recover') return cleanWorkspace(data);
   if (operation === 'workspace_context') return workspaceContextProjection(data);
   if (operation === 'workspace_finalize') return workspaceFinalizeProjection(data);
   if (operation === 'workspace_repos_list' || operation === 'workspace_repo_status') {
@@ -527,6 +629,8 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
     return { agents };
   }
   if (operation === 'agent_status') return agentProjection(data.agent ?? data);
+  if (operation === 'agent_result') return agentResultProjection(data);
+  if (operation === 'agent_verify') return { verification: verificationProjection(data.verification), replayed: data.replayed === true };
   if (operation === 'agent_logs') {
     return {
       agentId: data.agentId, cursor: data.cursor, nextCursor: data.nextCursor, retainedBaseCursor: data.retainedBaseCursor,
@@ -627,6 +731,10 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
   }
   if (operation === 'project_list') return list(data, 'projects', metadataKeys);
   if (['project_create', 'project_update', 'project_delete'].includes(operation)) return pick(data, metadataKeys);
+  // Defaults hold repository URLs, ids and settings an owner wrote; no secret value ever reaches them.
+  if (operation === 'project_defaults_get' || operation === 'project_defaults_set') return pick(data, ['projectId', 'generation', 'defaults', 'environmentConfirmedAt', 'updatedAt']);
+  if (operation === 'project_knowledge_suggestion_list') return list(data, 'suggestions', knowledgeSuggestionKeys);
+  if (operation === 'project_knowledge_suggestion_review') return pick(data, knowledgeSuggestionKeys);
   if (operation === 'environment_list') return list(data, 'environments', environmentKeys);
   if (['environment_create', 'environment_update', 'environment_delete'].includes(operation)) return pick(data, environmentKeys);
   if (operation === 'secret_list' || operation === 'global_secret_list') return { ...list(data, 'secrets', secretKeys), readiness: pick(data.readiness, ['ready', 'error']) };
@@ -640,6 +748,7 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
   if (operation === 'github_setup_begin') return pick(data, ['url', 'state', 'expiresAt']);
   if (operation === 'github_authorize_begin') return pick(data, ['url', 'expiresAt']);
   if (['github_status', 'github_setup_complete', 'github_reconcile', 'github_disconnect', 'github_user_disconnect'].includes(operation)) return githubStatus(data);
+  if (operation === 'github_repository_list') return githubRepositoryListing(data);
   if (operation === 'privilege_grant_list') return list(data, 'grants', privilegeGrantKeys);
   if (operation === 'privilege_grant_approve' || operation === 'privilege_grant_reject') return { grant: pick(data.grant, privilegeGrantKeys) };
   if (operation === 'package_overview') return packageOverview(data);
@@ -665,6 +774,12 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
   if (operation === 'knowledge_dashboard_graph') return { nodes: Array.isArray(data.nodes) ? data.nodes.map((n) => pick(n, ['id', 'kind', 'scope', 'title', 'journalType', 'tags', 'updatedAt'])) : [], edges: Array.isArray(data.edges) ? data.edges.map((e) => pick(e, knowledgeLinkKeys)) : [], truncated: Boolean(data.truncated) };
   if (operation === 'knowledge_dashboard_link_create') return pick(data, knowledgeLinkKeys);
   if (operation === 'knowledge_dashboard_link_delete') return pick(data, ['unlinked']);
+  if (operation === 'knowledge_dashboard_migrate_memories') {
+    return {
+      ...pick(data, ['dryRun', 'scanned', 'copied', 'updated', 'unchanged', 'skipped', 'redacted', 'pendingBefore', 'nextCursor']),
+      conflicts: Array.isArray(data.conflicts) ? data.conflicts.map((conflict) => pick(conflict, ['memoryId', 'scope', 'reason'])) : []
+    };
+  }
   if (operation === 'mcp_server_list') return { servers: Array.isArray(data.servers) ? data.servers.map((server) => mcpServer(server)) : [] };
   if (operation === 'mcp_server_get') return mcpServerResult(data);
   if (operation === 'mcp_server_create' || operation === 'mcp_server_update' || operation === 'mcp_server_set_enabled' || operation === 'mcp_server_set_permissions' || operation === 'mcp_server_delete' || operation === 'mcp_server_replace_tools') return mcpServer(data);
@@ -771,10 +886,12 @@ const descriptiveOperations = new Set<string>([
   'secret_create', 'secret_rotate', 'secret_update', 'secret_delete', 'secret_bulk_apply',
   'global_secret_create', 'global_secret_rotate', 'global_secret_update', 'global_secret_delete', 'global_secret_bulk_apply',
   'project_create', 'project_update', 'project_delete',
+  // Defaults refusals name the field that failed (environment pin, confirmation, stale generation).
+  'project_defaults_set', 'project_knowledge_suggestion_review',
   'environment_create', 'environment_update', 'environment_delete',
   'artifact_snapshot', 'artifact_read', 'artifact_restore', 'artifact_delete',
   'knowledge_dashboard_create', 'knowledge_dashboard_update', 'knowledge_dashboard_delete',
-  'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete',
+  'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete', 'knowledge_dashboard_migrate_memories',
   'mcp_server_create', 'mcp_server_update', 'mcp_server_delete', 'mcp_server_set_enabled', 'mcp_server_set_permissions',
   'mcp_server_replace_tools', 'mcp_server_connection_result',
   'mcp_server_list', 'mcp_server_get', 'mcp_gateway_trace_list',
@@ -791,6 +908,8 @@ const descriptiveOperations = new Set<string>([
   // Spend policy refusals say whether the profile or the policy is missing, or that the policy changed
   // or was replaced; they carry no credential.
   'model_spend_policy_set', 'model_spend_policy_delete',
+  // Default profile refusals say the default moved, or the named profile is missing or not active.
+  'model_default_profile_set',
   // Package decisions answer with the store's plain refusal (digest mismatch, expired, rollback target gone,
   // stale generation, apply in flight).
   'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',
@@ -830,6 +949,7 @@ const operationMessages: Partial<Record<DashboardResponseOperation, Record<strin
   },
   github_disconnect: { NOT_FOUND: 'GitHub installation not found.' },
   github_user_disconnect: { UNAVAILABLE: 'The GitHub user connection is unavailable. Check the GitHub App credentials and SECRET_KEYRING in the runner configuration, then retry.' },
+  github_repository_list: { UNAVAILABLE: githubUnavailable, NOT_SUPPORTED: 'No GitHub App is configured on this harness.' },
   // The runner answers FORBIDDEN both for a missing workspace and for a grant that is no longer
   // approved (expired, rejected or already used), so the wording names both and the way forward.
   skills_run: {

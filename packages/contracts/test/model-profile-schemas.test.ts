@@ -53,12 +53,28 @@ describe('Model Profile & Credential Contracts', () => {
       provider: 'openai',
       authMode: 'bearer',
       activeVersion: 1,
+      generation: 1,
       status: 'ACTIVE',
       syncStatus: 'SYNCED',
       createdAt: Date.now(),
       updatedAt: Date.now()
     });
     expect(metadata.id).toBe(credId);
+    expect(metadata.generation).toBe(1);
+    // The fence is only usable when the projection carries it, so a projection without it is rejected
+    // rather than silently defaulted to 1.
+    expect(() => ProviderCredentialMetadataSchema.parse({
+      id: credId,
+      principalId: 'p_user_1',
+      label: 'OpenAI Test',
+      provider: 'openai',
+      authMode: 'bearer',
+      activeVersion: 1,
+      status: 'ACTIVE',
+      syncStatus: 'SYNCED',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    })).toThrow();
   });
 
   it('validates model profile input and revision schemas with proxy tool constraints', () => {
@@ -109,6 +125,35 @@ describe('Model Profile & Credential Contracts', () => {
       createdAt: Date.now()
     });
     expect(revision.downstreamPath).toBe('/v1/chat/completions');
+  });
+
+  it('accepts opt-in thinking and image input, and keeps revisions without them in their earlier shape', () => {
+    const input = {
+      profileId: 'coding', displayName: 'Coding', credentialId: `cred_${'a'.repeat(24)}`, model: 'gpt-5', apiMode: 'responses',
+      pricing: { inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 2 },
+      limits: { maxInputTokens: 1, maxOutputTokens: 1, maxCostMicros: 1 },
+      maxProxyOperations: ['files_read']
+    };
+    expect(AgentModelProfileInputSchema.parse(input)).not.toHaveProperty('thinkingLevel');
+    expect(AgentModelProfileInputSchema.parse({ ...input, thinkingLevel: 'medium', imageInput: true })).toMatchObject({ thinkingLevel: 'medium', imageInput: true });
+    expect(() => AgentModelProfileInputSchema.parse({ ...input, thinkingLevel: 'xhigh' })).toThrow();
+    expect(() => AgentModelProfileInputSchema.parse({ ...input, imageInput: 'yes' })).toThrow();
+    expect(AgentModelProfileUpdateInputSchema.parse({ expectedGeneration: 1, thinkingLevel: 'off', imageInput: false }))
+      .toMatchObject({ thinkingLevel: 'off', imageInput: false });
+
+    const revision = {
+      id: 'rev_12345678901234567890', profileId: 'coding', principalId: 'p_user_1', credentialId: 'cred_12345678901234567890',
+      model: 'gpt-5', apiMode: 'chat-completions', downstreamPath: '/v1/chat/completions',
+      upstreamUrl: 'https://api.openai.com/v1/chat/completions',
+      pricing: { inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 2 },
+      priceProvenance: { source: 'user', sourceModelId: null, retrievedAt: null, confidence: 'unknown', isOverride: true },
+      limits: { maxInputTokens: 1, maxOutputTokens: 1, maxCostMicros: 1 },
+      maxProxyOperations: ['files_read'], digest: 'sha256:x', createdAt: 1
+    };
+    expect(AgentModelProfileRevisionSchema.parse({ ...revision, thinkingLevel: 'high', imageInput: true })).toMatchObject({ thinkingLevel: 'high', imageInput: true });
+    // Off and false are stored as absent, so a revision never carries them.
+    expect(() => AgentModelProfileRevisionSchema.parse({ ...revision, thinkingLevel: 'off' })).toThrow();
+    expect(() => AgentModelProfileRevisionSchema.parse({ ...revision, imageInput: false })).toThrow();
   });
 
   it('accepts a catalog price reference but never client-stated provenance', () => {

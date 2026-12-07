@@ -34,7 +34,7 @@ The page shows the effective value and its source — **Set in this dashboard** 
 
 ## Credential warning
 
-Dependency access grants outbound network access to repository-controlled code. Any credential injected into such a workspace — including a global `GH_TOKEN` or `GITHUB_TOKEN` runtime secret — can then be exfiltrated by a dependency, build script, or agent command. Prefer a fine-grained token scoped only to the repositories a workspace needs, or keep the instance default, or the individual workspace, on `network-none`. See [Secrets & Credentials](/dashboard/secrets) for the injection boundary.
+Dependency access grants outbound network access to repository-controlled code. Any credential injected into such a workspace — including a global `GH_TOKEN` or `GITHUB_TOKEN` runtime secret — can then be exfiltrated by a dependency, build script, or command you run. Managed agents' commands never receive it: on a dependency-access workspace they run in a network-disabled sandbox without runtime secrets. Prefer a fine-grained token scoped only to the repositories a workspace needs, or keep the instance default, or the individual workspace, on `network-none`. See [Secrets & Credentials](/dashboard/secrets) for the injection boundary.
 
 ## Upgrading an existing deployment
 
@@ -55,7 +55,7 @@ This panel changes the workspace quota and lifetimes without a redeploy. Each va
 | **Max active workspaces per principal** | `MAX_ACTIVE_WORKSPACES_PER_OWNER` | 3 | How many counted workspaces (`CREATING`, `ACTIVE`, `NETWORK_QUARANTINED`) one principal may hold. |
 | **Idle timeout** | `WORKSPACE_IDLE_TTL_SECONDS` | 5 min | How long a workspace may go without workspace activity before it expires. `workspace_list`, `workspace_status`, and Dashboard polling do not count as activity. It is a default: `workspace_open` `idleTtlSeconds` may request another value, clamped to the workspace's granted lifetime. |
 | **Default workspace lifetime** | `WORKSPACE_WALL_TTL_SECONDS` | 15 min | The hard deadline from creation that a workspace gets when `workspace_open` requests no `ttlSeconds`. Activity never extends it. The idle timeout may not exceed it. |
-| **Maximum requestable lifetime** | `WORKSPACE_MAX_WALL_TTL_SECONDS` | the default lifetime | The ceiling a `workspace_open` `ttlSeconds` request is clamped to. It cannot be below the default lifetime; unset, callers cannot request more than the default. |
+| **Maximum requestable lifetime** | `WORKSPACE_MAX_WALL_TTL_SECONDS` | the default lifetime | The ceiling a `workspace_open` `ttlSeconds` request is clamped to. It cannot be below the default lifetime; unset, callers cannot request more than the default. The Dashboard [open-workspace wizard](/dashboard/workspaces#opening-workspaces) shows it as the longest lifetime you can request. |
 | **Recoverable grace before auto-close** | `WORKSPACE_RECOVERABLE_GRACE_SECONDS` | 60 min | How long an expired workspace stays recoverable with `workspace_recover` before the reaper may close it. |
 
 The durations are edited in whole minutes. The exact ranges are in the panel; the overrides' bounds are owned by `packages/contracts/src/workspace-lifecycle.ts`.
@@ -112,5 +112,5 @@ The last panel stores your write-only TypeSafe API key and shows whether it is c
 
 ## Agent policies
 
-**Agent policies** in the page header opens the global execution policy for coding
-agents. See [Agent Policies](/dashboard/agent-policies).
+**Agent policies** at the top of the page opens the global execution policy for
+coding agents. See [Agent Policies](/dashboard/agent-policies).

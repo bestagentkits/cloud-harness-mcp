@@ -7,6 +7,7 @@
 
 export type VerificationOutcome = 'verified' | 'limited' | 'failed' | 'not_tested';
 export type ApiMode = 'chat-completions' | 'responses';
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high';
 
 export type ProviderCredential = {
   id: string;
@@ -15,7 +16,7 @@ export type ProviderCredential = {
   authMode: string;
   status: string;
   activeVersion: number;
-  /** Absent from the runner's list and rotate responses today; the fence falls back to 1 as legacy does. */
+  /** The fence rotate and delete check. A runner older than #493 omits it, so the reader falls back to 1. */
   generation?: number;
   lastVerification?: { outcome: VerificationOutcome; checkedAt: number } | null;
 };
@@ -59,6 +60,10 @@ export type ProfileRevision = {
   priceProvenance?: PriceProvenance | null;
   limits: { maxInputTokens: number; maxOutputTokens: number; maxCostMicros: number };
   maxProxyOperations: string[];
+  /** Present only when the profile opts in to model thinking. */
+  thinkingLevel?: Exclude<ThinkingLevel, 'off'>;
+  /** Present only when the profile opts in to image input. */
+  imageInput?: true;
 };
 
 export type PricingReview = {
@@ -130,3 +135,6 @@ export type SpendWindow = {
 };
 
 export type SpendSummary = { isEstimate?: boolean; windows: SpendWindow[] };
+
+/** The profile `agent_spawn` runs on when the caller names none; `generation` is 0 before it was ever set. */
+export type DefaultModelProfile = { profileId: string | null; generation: number; updatedAt: number | null };

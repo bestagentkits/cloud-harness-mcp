@@ -14,10 +14,13 @@ import { SqliteGitHubInstallationStore } from './github-installation-sqlite-stor
 import { MetadataStore } from './metadata-store.js';
 import { McpEventService } from './mcp-event-service.js';
 import { AutomationService, type AutomationOperationResult } from './automation-service.js';
+import { InteractiveCodingDriver } from './interactive-coding.js';
+import { createCodingGitPort } from './agent-governance/coding-git.js';
 import { AgentPolicyService } from './agent-governance/policy-service.js';
+import { DeferredBundleService } from './agent-governance/deferred-bundle.js';
 import { CodingActionBroker } from './agent-governance/action-broker.js';
 import { DEFAULT_NPM_REGISTRY } from './package-builder.js';
-import { HarnessError, type RunnerResponse } from '@cloud-harness/contracts';
+import { HarnessError, type ModelProviderKind, type RunnerResponse } from '@cloud-harness/contracts';
 import { SecretKeyring } from './secret-keyring.js';
 import { createRunnerDecisionPlane } from './decision-plane/runner-decision-plane.js';
 import { ExecutionRiskAdvisor } from './decision-plane/execution-risk-advisor.js';
@@ -25,6 +28,7 @@ import { StateStore } from './state-store.js';
 import { WorkspaceService } from './workspace-service.js';
 import { DockerAgentGatewayControl } from './agent-gateway-control.js';
 import { ModelProfileStateRepository } from './model-profile-state-repository.js';
+import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { CloudflareAccessOAuthProvider } from './cloudflare-access-oauth-provider.js';
 import { OAuthGrantSettingsService } from './oauth-grant-settings-service.js';
 import { GithubNotificationAdapter, McpEventNotificationAdapter } from './notifications/notification-adapters.js';
@@ -34,6 +38,10 @@ import { NotificationService } from './notifications/notification-service.js';
 import { NotificationStore } from './notifications/notification-store.js';
 import { OAuthClientRegistrar } from './oauth-client-registrar.js';
 import { isCloudflareAccess } from '@cloud-harness/contracts';
+import { ApprovalFeedService } from './approval-feed/feed-service.js';
+import { ApprovalRememberService } from './approval-feed/approval-remember.js';
+import { activationSource, agentActionSource, packagePlanSource, privilegeGrantSource, reauthorizationSource } from './approval-feed/feed-sources.js';
+import { activationSubjectState } from './approval-feed/activation-requests.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? 'info' });
 const loaded = loadRunnerConfigWithReadiness();
@@ -112,7 +120,13 @@ const artifacts = new ArtifactStore(store.database, {
 });
 const gatewayControl = config.agents ? new DockerAgentGatewayControl(config.agentGatewayContainer) : undefined;
 const modelProfiles = keyring ? new ModelProfileStateRepository(store.database, keyring) : undefined;
-const service = new WorkspaceService(config, store, metadata, githubInstallations, githubBinding, artifacts, { modelProfiles, ...(gatewayControl !== undefined ? { gateway: gatewayControl } : {}) });
+// The catalog lives in the control service, which is built after the workspace service, so the lookup binds late.
+const catalogLookup: { capabilities?: (provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined } = {};
+const service = new WorkspaceService(config, store, metadata, githubInstallations, githubBinding, artifacts, {
+  modelProfiles,
+  modelCapabilities: (provider, model) => catalogLookup.capabilities?.(provider, model),
+  ...(gatewayControl !== undefined ? { gateway: gatewayControl } : {})
+});
 const decisionPlane = createRunnerDecisionPlane({
   purposes: config.decisionPlanePurposes,
   typesafeEgress: config.typesafeEgress,
@@ -124,6 +138,7 @@ const decisionPlane = createRunnerDecisionPlane({
 });
 service.useDecisionPlane(decisionPlane);
 const controls = new DashboardControlService(config, store, metadata, artifacts, service, githubInstallations, githubBinding, modelProfiles, gatewayControl, keyring, decisionPlane);
+catalogLookup.capabilities = (provider, model) => controls.cachedModelCapabilities(provider, model);
 controls.useDiagnosticLog((record) => logger.warn(record, 'skill library operation failed'));
 // A job row outlives the process that wrote it, so startup is where an import interrupted by a restart is
 // turned into a terminal state rather than left as a spinner that never ends.
@@ -162,10 +177,19 @@ const codingBroker = new CodingActionBroker({
   database: store.database,
   enabled: () => config.agentCodingEnabled,
   policies: agentPolicies,
+  // Interactive spawns that name a capability preset are admitted against the owner's bound preset.
+  presets: agentPolicies,
+  // Remediation runs update a ship run's pull request; AGENT_REMEDIATION_ENABLED is also their kill switch.
+  remediation: {
+    enabled: () => config.agentRemediationEnabled,
+    maxAttempts: () => config.agentRemediationMaxAttempts
+  },
   workspaces: service.codingWorkspaceFacts(),
+  recipes: service.codingRecipes(agentPolicies.recipes),
   traces: service.actionTraces
 });
 service.useCodingBroker(codingBroker);
+service.useTaskRecipes(agentPolicies.recipes);
 /** A runner response as the automation engine sees it; a harness error becomes a failed result. */
 async function automationResult(run: () => Promise<RunnerResponse>): Promise<AutomationOperationResult> {
   try {
@@ -197,7 +221,7 @@ const automations = new AutomationService({
   codingInstall: {
     enabled: () => config.agentCodingPackageInstallEnabled,
     registry: DEFAULT_NPM_REGISTRY,
-    run: async (ownerId, workspaceId, signal) => await service.installCodingDependencies(ownerId, workspaceId, signal)
+    run: async (ownerId, workspaceId, lockfileSha256, signal) => await service.installCodingDependencies(ownerId, workspaceId, lockfileSha256, signal)
   },
   codingGit: async (ownerId, workspaceId, args, signal) => await service.runCodingGit(ownerId, workspaceId, args, signal),
   codingPublish: async (ownerId, input, verifier) =>
@@ -209,6 +233,103 @@ const automations = new AutomationService({
   }
 });
 automations.start();
+// Agent tool calls the gate holds for approval ask the owner; a parked preset agent is continued (or
+// failed) when that approval is decided or expires.
+codingBroker.useAgentApprovals({
+  enabled: () => automations.approvals.enabled,
+  lift: (principalId, agentRootId, stepKey, actionDigest) => automations.approvals.liftForAgent(principalId, agentRootId, stepKey, actionDigest),
+  request: (input) => {
+    const record = automations.approvals.requestForAgent(input);
+    return record ? { approvalId: record.approvalId } : null;
+  }
+});
+// Review bundles: a preset agent's held file edit is staged in runner state (never the checkout) and the
+// owner decides the run's bundle once, when its agent finished. AGENT_APPROVAL_DEFER_ENABLED is the kill switch.
+const deferredBundles = new DeferredBundleService({
+  database: store.database,
+  broker: codingBroker,
+  enabled: () => config.agentApprovalDeferEnabled,
+  approvals: {
+    enabled: () => automations.approvals.enabled,
+    get: (approvalId) => automations.approvals.store.get(approvalId),
+    request: (input, hold) => automations.approvals.requestBundle(input, hold),
+    consume: (approvalId) => automations.approvals.consumeBundle(approvalId),
+    stale: (approvalId, reason) => { automations.approvals.staleBundle(approvalId, reason); },
+    cancel: (approvalId) => { automations.approvals.expireAgentApproval(approvalId, 'AGENT_CANCELLED'); }
+  },
+  execute: async (ownerId, operation, input) => await service.execute(ownerId, operation, input),
+  workspaceGeneration: (workspaceId) => codingBroker.workspaces.generation(workspaceId)
+});
+codingBroker.useAgentDeferrals({ stage: async (request) => await deferredBundles.stage(request) });
+service.useAgentApprovals({
+  approval: (approvalId) => {
+    const record = automations.approvals.store.get(approvalId);
+    return record ? { state: record.state, expiresAt: record.expiresAt } : undefined;
+  },
+  expireApproval: (approvalId, code) => automations.approvals.expireAgentApproval(approvalId, code)
+});
+automations.approvals.onAgentDecision((record, expiry) => {
+  void service.onAgentApprovalSettled(record.approvalId, record.state, expiry).catch((error: unknown) => {
+    logger.warn({ event: 'agent_park_settle_failed', error: error instanceof Error ? error.name : 'unknown' }, 'agent approvals');
+  });
+});
+// Approve & Remember: the server computes the narrow rule from the stored approval and writes it together
+// with the approval's single-use decision.
+const approvalRemember = new ApprovalRememberService({
+  policies: agentPolicies,
+  approvals: {
+    get: (approvalId) => automations.approvals.store.get(approvalId),
+    approve: (principalId, approvalId, digest) => automations.approvals.decideFromFeed(principalId, approvalId, 'approve', digest),
+    consume: (approvalId) => automations.approvals.consumeAgentApproval(approvalId)
+  },
+  runs: codingBroker
+});
+// One principal-scoped feed over every decision that waits on the owner. Each source keeps its own state and
+// compare-and-set decision; the feed reads them at request time, so nothing is mirrored.
+const approvalFeed = new ApprovalFeedService({
+  resolvePrincipal: (principal) => store.resolvePrincipal(principal),
+  sources: [
+    privilegeGrantSource({
+      list: (principalId, limit) => store.listPrivilegeGrants(principalId, undefined, limit),
+      get: (grantId) => store.getPrivilegeGrant(grantId),
+      approve: (principalId, grantId) => controls.decidePrivilegeGrant(principalId, grantId, 'approve') !== undefined,
+      reject: (principalId, grantId) => controls.decidePrivilegeGrant(principalId, grantId, 'deny') !== undefined
+    }),
+    packagePlanSource({
+      enabled: () => controls.packagesEnabled,
+      list: (principalId, limit) => controls.listPackagePlans(principalId, limit),
+      get: (principalId, planId) => controls.getPackagePlan(principalId, planId),
+      approve: (principalId, planId, digest) => controls.decidePackagePlan(principalId, planId, 'approve', digest),
+      reject: (principalId, planId) => controls.decidePackagePlan(principalId, planId, 'deny')
+    }),
+    agentActionSource({
+      list: (principalId, limit) => automations.approvals.store.list(principalId, { limit }),
+      get: (approvalId) => automations.approvals.store.get(approvalId),
+      decide: (principalId, approvalId, decision, digest) => automations.approvals.decideFromFeed(principalId, approvalId, decision, digest),
+      rememberable: (record) => approvalRemember.rememberable(record),
+      bundle: (record) => deferredBundles.detail(record)
+    }),
+    activationSource(store.database, (principalId, type, id) => activationSubjectState(store.database, principalId, type, id)),
+    reauthorizationSource(metadata.database)
+  ],
+  remember: approvalRemember
+});
+service.useApprovalFeed(approvalFeed);
+// Interactive runs admitted under a capability preset: watched while their agent works, and published
+// through the same runner-owned coding steps when the caller asked the run to ship.
+const interactiveCoding = new InteractiveCodingDriver({
+  database: store.database,
+  broker: codingBroker,
+  execute: async (ownerId, operation, input) => await automationResult(async () => await service.execute(ownerId, operation, input)),
+  git: createCodingGitPort(async (ownerId, workspaceId, args, signal) => await service.runCodingGit(ownerId, workspaceId, args, signal)),
+  publish: async (ownerId, input, verifier) =>
+    await automationResult(async () => await service.execute(ownerId, 'git_push', input, undefined, { pushVerifier: verifier })),
+  branchProtection: async (ownerId, workspaceId, branch) =>
+    await automationResult(async () => await service.readBranchProtection(ownerId, workspaceId, branch)),
+  bundles: deferredBundles,
+  log: (record) => logger.warn(record, 'interactive coding')
+});
+interactiveCoding.start();
 // Agent trace retention: traces past their retention period are removed hourly in bounded,
 // yielding batches, also while traces are disabled. A failure is logged and retried on the next
 // tick, and a tick never overlaps a purge still in progress. Shutdown aborts the purge between
@@ -244,7 +365,7 @@ const server = createServer(createRunnerApp(config, service, controls, apiKeys, 
   settings: oauthGrantSettings,
   clients: oauthClients,
   resolvePrincipal: (principal) => store.resolvePrincipal(principal)
-}, events, automations, agentPolicies, notifications));
+}, events, automations, agentPolicies, notifications, approvalFeed));
 // Turned off, the loop sends nothing but keeps applying retention to stored notifications.
 if (config.notificationsEnabled) notificationDispatcher.start();
 else notificationDispatcher.start(60_000, { purgeOnly: true });
@@ -257,6 +378,7 @@ async function shutdown(signal: string) {
   agentTracePurgeAbort.abort();
   await agentTracePurgeRunning;
   await automations.stop();
+  await interactiveCoding.stop();
   await notificationDispatcher.stop();
   await service.stop();
   metadata.close();

@@ -8,9 +8,10 @@ import {
   type AgentModelPricing, type AgentModelProfileInput, type AgentModelProfileMetadata, type AgentModelProfileUpdateInput,
   type GitHubStatusResult,
   type MetadataRunnerRequest, type ModelCatalogPriceRef, type ModelConnectionVerifyInput, type ModelProfileCreateToolInput,
-  type ModelProfileEscalation, type ModelProfileUpdateToolInput, type ModelProfileValidateInput,
+  type ModelProfileEscalation, type ModelProfileUpdateToolInput, type ModelProviderKind, type ModelProfileValidateInput,
   type ModelProfileValidateResult, type ModelSpendSummaryToolResult, type ModelToolOperation, type RunnerConfig,
-  type RunnerPrincipalSelector, type RunnerResponse
+  type RunnerPrincipalSelector, type RunnerResponse,
+  type ProjectKnowledgeSuggestion, type ProjectKnowledgeSuggestionReviewInput
 } from '@cloud-harness/contracts';
 import { ArtifactStoreError, type ArtifactStore } from './artifact-store.js';
 import type { GitHubBindingService } from './github-binding-service.js';
@@ -87,14 +88,14 @@ const MAX_REVISION_BYTES = 262_144;
 import { resolveWorkspaceSkills, type SkillCandidate, type SkillTier } from './skill-resolver.js';
 import type { WorkspaceService } from './workspace-service.js';
 import type {
-  ModelProfileStateRepository, ProfileChangeRecorder, ProfileRevisionOptions, ProfileRevisionPlan
+  ModelProfileStateRepository, ProfileChangeRecorder, DefaultProfileChangeRecorder, ProfileRevisionOptions, ProfileRevisionPlan
 } from './model-profile-state-repository.js';
 import {
   customUpstreamBound, profileAuditDetails, profileChangeRefusedDetails, profileEscalations, type ModelChangeActor
 } from './model-profile-guard.js';
 import { ModelToolIdempotencyStore, modelToolFingerprint } from './model-tool-idempotency.js';
 import { ProfileChangeRefusal, modelToolResult, ownerApprovalRequired } from './model-tool-operations.js';
-import { ModelCatalogService } from './model-catalog/model-catalog-service.js';
+import { ModelCatalogService, type CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { reviewPricing, savedPriceProvenance } from './model-catalog/pricing-review.js';
 import { createProviderHttpClient, type ProviderHttpClient } from './model-provider-http.js';
 import { ModelConnectionVerifier } from './model-verification/model-connection-verifier.js';
@@ -105,6 +106,7 @@ import {
   PACKAGE_HISTORY_DEPTH, PackageStore, packageApplyView, packagePlanSummary,
   type PackageApplyRecord, type PackagePlanRecord, type PackageReleaseRecord
 } from './package-store.js';
+import { recordActivationRequest, resolveActivationRequests } from './approval-feed/activation-requests.js';
 
 export class DashboardControlService {
   private connectionVerifier?: ModelConnectionVerifier;
@@ -329,7 +331,49 @@ export class DashboardControlService {
     this.integrationCredentialRepository ??= new IntegrationCredentialRepository(this.metadata.database, this.keyring);
     return this.integrationCredentialRepository;
   }
-  async execute(request: MetadataRunnerRequest): Promise<RunnerResponse> {
+  /**
+   * The owner's decision on a post-run knowledge suggestion. Accepting stores it as a
+   * project-scoped, owner-controlled knowledge item (optionally edited first), of kind `note` unless
+   * the owner picks another, so it stays apart from hand-written runbooks; later agents of
+   * the project receive it; dismissing only closes it. A decided suggestion cannot be decided again.
+   */
+  private reviewKnowledgeSuggestion(principalId: string, input: ProjectKnowledgeSuggestionReviewInput): ProjectKnowledgeSuggestion {
+    const suggestion = this.metadata.projectDefaults.suggestion(principalId, input.suggestionId);
+    if (!suggestion) throw new HarnessError('NOT_FOUND', 'knowledge suggestion not found', 404, false);
+    if (suggestion.status !== 'pending') throw new HarnessError('CONFLICT', `knowledge suggestion is already ${suggestion.status}`, 409, false);
+    if (input.decision === 'dismiss') {
+      const dismissed = this.metadata.projectDefaults.decideSuggestion(principalId, suggestion.suggestionId, 'dismissed', null);
+      if (!dismissed) throw new HarnessError('CONFLICT', 'knowledge suggestion was decided concurrently', 409, false);
+      this.metadata.recordAudit(principalId, 'project.knowledge_suggestion_dismissed', 'project', suggestion.projectId, 1, { trigger: suggestion.trigger });
+      return dismissed;
+    }
+    const content = input.content ?? suggestion.content;
+    const item = this.principals.knowledge.createItem({
+      principalId,
+      kind: input.kind ?? 'note',
+      scope: 'project',
+      projectId: suggestion.projectId,
+      title: input.title ?? suggestion.title,
+      content,
+      tags: ['runbook', 'agent-trace', `trigger/${suggestion.trigger}`],
+      provenance: {
+        source: 'owner',
+        trust: 'owner-controlled',
+        mutableBy: 'owner',
+        contentSha256: createHash('sha256').update(content).digest('hex'),
+        discoveredAt: new Date().toISOString()
+      }
+    });
+    const accepted = this.metadata.projectDefaults.decideSuggestion(principalId, suggestion.suggestionId, 'accepted', item.id);
+    if (!accepted) {
+      this.principals.knowledge.deleteItem({ principalId, id: item.id, expectedGeneration: item.generation });
+      throw new HarnessError('CONFLICT', 'knowledge suggestion was decided concurrently', 409, false);
+    }
+    this.metadata.recordAudit(principalId, 'project.knowledge_suggestion_accepted', 'project', suggestion.projectId, 1, { trigger: suggestion.trigger, knowledgeItemId: item.id });
+    return accepted;
+  }
+
+  async execute(request: MetadataRunnerRequest, options: { budgetMs?: number | undefined } = {}): Promise<RunnerResponse> {
     const parsed = MetadataRunnerRequestSchema.parse(request);
     const principalId = this.principals.resolvePrincipal(parsed.principal);
     try {
@@ -338,6 +382,28 @@ export class DashboardControlService {
         case 'project_create': return mutation('Project created', this.metadata.createProject(principalId, parsed.input.name, 0));
         case 'project_update': return mutation('Project updated', this.metadata.updateProject(principalId, parsed.input.projectId, parsed.input.expectedGeneration, parsed.input.name));
         case 'project_delete': return mutation('Project deleted', this.metadata.deleteProject(principalId, parsed.input.projectId, parsed.input.expectedGeneration));
+        case 'project_defaults_get': return ok('Project defaults read', required(this.metadata.projectDefaults.get(principalId, parsed.input.projectId), 'project not found'));
+        case 'project_defaults_set': {
+          // A project may offer only a recipe the owner approved, pinned to the digest of that approval.
+          for (const recipe of parsed.input.defaults?.recipes ?? []) {
+            if (!this.workspaces.taskRecipeApproved(principalId, recipe.repository, recipe.name, recipe.manifestDigest)) {
+              throw new HarnessError('INVALID_INPUT', `the ${recipe.name} recipe of ${recipe.repository} is not approved for that manifest digest; approve it under Agent policies, then pick it again`, 400, false);
+            }
+          }
+          const result = this.metadata.setProjectDefaults(
+            principalId, parsed.input.projectId, parsed.input.expectedGeneration, parsed.input.defaults, parsed.input.confirmEnvironmentInjection === true
+          );
+          if (result === 'environment_confirmation_required') {
+            throw new HarnessError('INVALID_INPUT', 'pinning an environment injects its secrets into every workspace opened from this project; confirm it with confirmEnvironmentInjection', 400, false);
+          }
+          if (result === 'not_found') throw new HarnessError('NOT_FOUND', 'project not found', 404, false);
+          if (result === 'environment_not_in_project') throw new HarnessError('INVALID_INPUT', 'the pinned environment must be an active environment of this project', 400, false);
+          return mutation('Project defaults saved', result);
+        }
+        case 'project_knowledge_suggestion_list': return ok('Knowledge suggestions listed', {
+          suggestions: required(this.metadata.projectDefaults.listSuggestions(principalId, parsed.input.projectId, parsed.input.status), 'project not found')
+        });
+        case 'project_knowledge_suggestion_review': return ok('Knowledge suggestion reviewed', this.reviewKnowledgeSuggestion(principalId, parsed.input));
         case 'environment_list': return ok('Environments listed', { environments: this.metadata.listEnvironments(principalId, parsed.input.projectId) });
         case 'environment_create': return mutation('Environment created', this.metadata.createEnvironment(principalId, parsed.input.projectId, parsed.input.name, 0));
         case 'environment_update': return mutation('Environment updated', this.metadata.updateEnvironment(principalId, parsed.input.environmentId, parsed.input.expectedGeneration, parsed.input.name));
@@ -492,45 +558,23 @@ export class DashboardControlService {
           await this.requireGitHubBinding().disconnectUser(principalId);
           return ok('GitHub user disconnected', this.githubStatus(principalId));
         }
+        case 'github_repository_list':
+          return ok('GitHub repositories listed', await this.workspaces.repositoryLister.listing(principalId, { ...parsed.input, budgetMs: options.budgetMs }));
         case 'privilege_grant_list': {
           return ok('Privilege grants listed', {
             grants: this.principals.listPrivilegeGrants(principalId, parsed.input.workspaceId)
           });
         }
         case 'privilege_grant_approve': {
-          let approvedGrant: PrivilegeGrantRecord | undefined;
-          const approved = this.principals.approvePrivilegeGrant(
-            principalId,
-            parsed.input.grantId,
-            (database, grant) => {
-              approvedGrant = grant;
-              this.metadata.recordAuditInTransaction(
-                database, principalId, 'privilege_grant.approved', 'privilege_grant',
-                grant.id, 1,
-                { workspaceId: grant.workspaceId, commandSha256: grant.commandSha256 }
-              );
-            }
-          );
-          if (!approved) {
+          const approvedGrant = this.decidePrivilegeGrant(principalId, parsed.input.grantId, 'approve');
+          if (!approvedGrant) {
             throw new HarnessError('NOT_FOUND', 'privilege grant not found, expired, or already approved/consumed', 404, false);
           }
           return ok('Privilege grant approved', { grant: approvedGrant });
         }
         case 'privilege_grant_reject': {
-          let rejectedGrant: PrivilegeGrantRecord | undefined;
-          const rejected = this.principals.rejectPrivilegeGrant(
-            principalId,
-            parsed.input.grantId,
-            (database, grant) => {
-              rejectedGrant = grant;
-              this.metadata.recordAuditInTransaction(
-                database, principalId, 'privilege_grant.rejected', 'privilege_grant',
-                grant.id, 1,
-                { workspaceId: grant.workspaceId, commandSha256: grant.commandSha256 }
-              );
-            }
-          );
-          if (!rejected) {
+          const rejectedGrant = this.decidePrivilegeGrant(principalId, parsed.input.grantId, 'deny');
+          if (!rejectedGrant) {
             throw new HarnessError('NOT_FOUND', 'privilege grant not found or not in pending state', 404, false);
           }
           return ok('Privilege grant rejected', { grant: rejectedGrant });
@@ -538,16 +582,11 @@ export class DashboardControlService {
         case 'package_overview': return ok('Managed packages listed', this.packageOverview(principalId, await this.currentPackageImageId()));
         case 'package_plan_list': return ok('Package plans listed', this.packagePlanList(principalId));
         case 'package_plan_approve': {
-          const plan = this.requirePackages().approvePlan({
-            ownerId: principalId, planId: parsed.input.planId, planDigest: parsed.input.planDigest,
-            decidedBy: principalId, now: Date.now()
-          });
+          const plan = this.decidePackagePlan(principalId, parsed.input.planId, 'approve', parsed.input.planDigest);
           return ok('Package plan approved', { plan: this.packagePlanView(principalId, plan, Date.now()) });
         }
         case 'package_plan_reject': {
-          const plan = this.requirePackages().rejectPlan({
-            ownerId: principalId, planId: parsed.input.planId, decidedBy: principalId, now: Date.now()
-          });
+          const plan = this.decidePackagePlan(principalId, parsed.input.planId, 'deny');
           return ok('Package plan rejected', { plan: this.packagePlanView(principalId, plan, Date.now()) });
         }
         case 'package_rollback': {
@@ -605,6 +644,13 @@ export class DashboardControlService {
           return mutation('Agent model profile updated', updated);
         }
         case 'model_profile_validate': return ok('Agent model profile validated', this.validateProfile(principalId, parsed.input));
+        case 'model_default_profile_get': return ok('Default model profile read', this.models().getDefaultProfile(principalId));
+        case 'model_default_profile_set': {
+          const updated = this.models().setDefaultProfile(
+            principalId, parsed.input.profileId, parsed.input.expectedGeneration, this.recordDefaultProfileChange(principalId)
+          );
+          return mutation(updated.profileId === null ? 'Default model profile cleared' : 'Default model profile set', updated);
+        }
         case 'model_profile_activate': {
           const activated = this.models().activateProfile(
             principalId, parsed.input.profileId, parsed.input.expectedGeneration, this.profileRecorder(principalId, 'activated', 'dashboard')
@@ -621,7 +667,8 @@ export class DashboardControlService {
         }
         case 'model_profile_delete': {
           this.models().deleteProfile(
-            principalId, parsed.input.profileId, parsed.input.expectedGeneration, this.profileRecorder(principalId, 'deleted', 'dashboard')
+            principalId, parsed.input.profileId, parsed.input.expectedGeneration, this.profileRecorder(principalId, 'deleted', 'dashboard'),
+            this.recordDefaultProfileChange(principalId)
           );
           await this.syncGateway();
           return ok('Agent model profile deleted', { deleted: true });
@@ -788,6 +835,15 @@ export class DashboardControlService {
             ...(parsed.input.expectedGeneration ? { expectedGeneration: parsed.input.expectedGeneration } : {})
           });
           return ok('Knowledge link deleted', { unlinked });
+        }
+        case 'knowledge_dashboard_migrate_memories': {
+          const result = this.workspaces.migrateMemoriesToKnowledge(principalId, parsed.input);
+          if (!result.dryRun) {
+            this.metadata.recordAudit(principalId, 'knowledge.memories_migrated', 'principal', principalId, 1, {
+              scanned: result.scanned, copied: result.copied, updated: result.updated, conflicts: result.conflicts.length
+            });
+          }
+          return result.dryRun ? ok('Memory migration previewed', result) : mutation('Memories copied to knowledge', result);
         }
         case 'mcp_server_list': return ok('MCP servers listed', { servers: this.mcp().listServers(principalId) });
         case 'mcp_server_get': {
@@ -1703,7 +1759,9 @@ export class DashboardControlService {
         pricing: revision.pricing,
         priceProvenance: revision.priceProvenance,
         limits: revision.limits,
-        maxProxyOperations: revision.maxProxyOperations
+        maxProxyOperations: revision.maxProxyOperations,
+        ...(revision.thinkingLevel ? { thinkingLevel: revision.thinkingLevel } : {}),
+        ...(revision.imageInput ? { imageInput: revision.imageInput } : {})
       },
       pricingReview: reviewPricing(revision, this.catalog().cachedPrice(provider, revision.model)),
       verificationAttachable: this.verifier().draftVerificationAttachable(principalId, input.verificationRef, revision),
@@ -1742,7 +1800,13 @@ export class DashboardControlService {
     action: 'created' | 'updated' | 'activated' | 'disabled' | 'deleted',
     actor: ModelChangeActor
   ): ProfileChangeRecorder {
-    return (database, profile) => this.auditProfile(database, principalId, action, profile, actor);
+    return (database, profile) => {
+      this.auditProfile(database, principalId, action, profile, actor);
+      // Enabling or deleting a profile answers an MCP client's request to enable it, in the same transaction.
+      if (action === 'activated' || action === 'deleted') {
+        resolveActivationRequests(database, { principalId, subjectType: 'model_profile', subjectId: profile.id }, Date.now());
+      }
+    };
   }
 
   private auditProfile(
@@ -1807,7 +1871,8 @@ export class DashboardControlService {
       case 'model_profile_list': {
         const { profileId } = TOOL_SCHEMA_BY_NAME.model_profile_list.parse(input);
         return modelToolResult(operation, 'Agent model profiles listed', {
-          profiles: this.reviewedProfiles(principalId).filter((profile) => profileId === undefined || profile.id === profileId)
+          profiles: this.reviewedProfiles(principalId).filter((profile) => profileId === undefined || profile.id === profileId),
+          defaultProfileId: this.models().getDefaultProfile(principalId).profileId
         });
       }
       case 'model_profile_validate':
@@ -1859,6 +1924,8 @@ export class DashboardControlService {
         },
         record: (database, profile) => {
           this.auditProfile(database, principalId, 'created', profile, 'mcp');
+          // The owner sees the disabled profile as an open activation request until it is enabled or deleted.
+          recordActivationRequest(database, { principalId, subjectType: 'model_profile', subjectId: profile.id, subjectName: profile.displayName }, Date.now());
           idempotency.record(database, principalId, operation, idempotencyKey, fingerprint, { profile, activation: 'dashboard_required' });
         }
       });
@@ -1996,6 +2063,15 @@ export class DashboardControlService {
     return this.spendLedger;
   }
 
+  /** Audits a default model profile change in the transaction that makes it; it names profile ids only. */
+  private recordDefaultProfileChange(principalId: string): DefaultProfileChangeRecorder {
+    return (database, change, previousProfileId) => this.metadata.recordAuditInTransaction(
+      database, principalId, change.profileId === null ? 'model_default_profile.cleared' : 'model_default_profile.set',
+      'model_default_profile', change.profileId ?? previousProfileId ?? 'none', change.generation,
+      { actor: 'dashboard', ...(change.profileId === null ? {} : { profileId: change.profileId }), ...(previousProfileId === null ? {} : { previousProfileId }) }
+    );
+  }
+
   /** Audits a policy change in the same transaction as the change, with ids, the period, and the limit only. */
   private recordSpendPolicyChange(principalId: string): NonNullable<ModelSpendPolicyHooks['record']> {
     return (action, policy) => this.metadata.recordAuditInTransaction(
@@ -2007,6 +2083,19 @@ export class DashboardControlService {
         warnPercent: policy.warnPercent
       }
     );
+  }
+
+  /**
+   * The cached catalog limits and capabilities of a saved profile's model, for sizing an agent's
+   * model window. Never makes a provider request; unknown or unavailable means undefined.
+   */
+  cachedModelCapabilities(provider: ModelProviderKind, model: string): CachedModelCapabilities | undefined {
+    if (!this.modelProfiles) return undefined;
+    try {
+      return this.catalog().cachedModelCapabilities()(provider, model);
+    } catch {
+      return undefined;
+    }
   }
 
   private catalogService?: ModelCatalogService;
@@ -2051,6 +2140,51 @@ export class DashboardControlService {
       )
     );
     return this.packageStoreInstance;
+  }
+
+  /**
+   * The audited owner decision of a privilege grant, shared by the Dashboard operation and the approval
+   * feed. Returns the decided grant, or undefined when it is not this owner's PENDING, unexpired grant.
+   */
+  decidePrivilegeGrant(principalId: string, grantId: string, decision: 'approve' | 'deny'): PrivilegeGrantRecord | undefined {
+    let decided: PrivilegeGrantRecord | undefined;
+    const action = decision === 'approve' ? 'privilege_grant.approved' : 'privilege_grant.rejected';
+    const onDecided = (database: DatabaseSync, grant: PrivilegeGrantRecord) => {
+      decided = grant;
+      this.metadata.recordAuditInTransaction(database, principalId, action, 'privilege_grant', grant.id, 1,
+        { workspaceId: grant.workspaceId, commandSha256: grant.commandSha256 });
+    };
+    const moved = decision === 'approve'
+      ? this.principals.approvePrivilegeGrant(principalId, grantId, onDecided)
+      : this.principals.rejectPrivilegeGrant(principalId, grantId, onDecided);
+    return moved ? decided : undefined;
+  }
+
+  /** Whether package plans can be decided on this instance (PACKAGES_ENABLED). */
+  get packagesEnabled(): boolean {
+    return this.config.packagesEnabled;
+  }
+
+  /** The principal's package plans, newest first, read from the shared state database. */
+  listPackagePlans(principalId: string, limit: number): PackagePlanRecord[] {
+    return this.packageStore().listPlans(principalId, undefined, limit);
+  }
+
+  getPackagePlan(principalId: string, planId: string): PackagePlanRecord | undefined {
+    return this.packageStore().getPlan(principalId, planId);
+  }
+
+  /**
+   * The digest-bound, audited owner decision of a package plan, shared by the Dashboard operation and the
+   * approval feed; it throws the package store's typed errors.
+   */
+  decidePackagePlan(principalId: string, planId: string, decision: 'approve' | 'deny', planDigest?: string): PackagePlanRecord {
+    const store = this.requirePackages();
+    if (decision === 'approve') {
+      if (planDigest === undefined) throw new HarnessError('INVALID_INPUT', 'a package plan approval names the reviewed digest', 400, false);
+      return store.approvePlan({ ownerId: principalId, planId, planDigest, decidedBy: principalId, now: Date.now() });
+    }
+    return store.rejectPlan({ ownerId: principalId, planId, decidedBy: principalId, now: Date.now() });
   }
 
   /** A decision or rollback while the feature is off is refused rather than silently recorded. */

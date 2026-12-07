@@ -267,7 +267,12 @@ export const AutomationRuleInputSchema = z.object({
   name,
   enabled: z.boolean().default(false),
   match: AutomationRuleMatchSchema,
-  action: AutomationRuleActionSchema
+  action: AutomationRuleActionSchema,
+  /**
+   * Set by the API for the MCP create, which always saves the rule disabled; the runner then records an
+   * open owner-activation request for it in the approval feed. A request without it records none.
+   */
+  requestedVia: z.literal('mcp').optional()
 }).strict().superRefine((input, context) => {
   const problem = automationRuleProblem(input.match, input.action);
   if (problem) context.addIssue({ code: 'custom', path: ['action', 'repository'], message: problem });
@@ -300,6 +305,12 @@ export const AutomationSampleEventSchema = z.union([AutomationGitHubSampleEventS
 
 /** An outbound API credential: a Linear API key or a Jira API token. Stored sealed, never returned. */
 const outboundCredential = z.string().min(8).max(1_024).regex(/^[\x21-\x7E]+$/u, 'credential must be printable ASCII without spaces');
+/**
+ * A webhook signing secret the provider issued instead of the generated one: Linear signs a webhook
+ * created on its settings page with a secret it generates; the page cannot set one. Stored sealed, never returned.
+ */
+const suppliedSigningSecret = z.string().min(16).max(256)
+  .regex(/^[\x21-\x7E]+$/u, 'signingSecret must be printable ASCII without spaces');
 const jiraEmail = z.email().max(254);
 const RESERVED_HOST_SUFFIX = /(?:^|\.)(?:localhost|local|internal|lan|home|corp|intranet)$/u;
 const DNS_NAME = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
@@ -327,7 +338,7 @@ const OUTBOUND_PAIR_MESSAGE = 'email and apiToken are set together';
 /** Connection settings per provider. Outbound credentials are optional and only used to post back. */
 export const AutomationConnectionCreateInputSchema = z.discriminatedUnion('provider', [
   z.object({ provider: z.literal('github'), name }).strict(),
-  z.object({ provider: z.literal('linear'), name, apiKey: outboundCredential.optional() }).strict(),
+  z.object({ provider: z.literal('linear'), name, apiKey: outboundCredential.optional(), signingSecret: suppliedSigningSecret.optional() }).strict(),
   z.object({ provider: z.literal('jira'), name, baseUrl: AutomationJiraBaseUrlSchema, email: jiraEmail.optional(), apiToken: outboundCredential.optional() })
     .strict().refine(sameOutboundPair, { message: OUTBOUND_PAIR_MESSAGE, path: ['apiToken'] }),
   z.object({ provider: z.literal('custom'), name }).strict()
@@ -398,7 +409,8 @@ export const AutomationsRunnerRequestSchema = z.discriminatedUnion('operation', 
   owner('connections_list', z.object({}).strict()),
   owner('connection_create', AutomationConnectionCreateInputSchema),
   owner('connection_update', AutomationConnectionUpdateInputSchema),
-  owner('connection_rotate_secret', z.object({ id: AutomationConnectionIdSchema, expectedGeneration }).strict()),
+  /** `signingSecret` (Linear connections only) stores the provider's secret instead of generating one. */
+  owner('connection_rotate_secret', z.object({ id: AutomationConnectionIdSchema, expectedGeneration, signingSecret: suppliedSigningSecret.optional() }).strict()),
   owner('connection_delete', z.object({ id: AutomationConnectionIdSchema, expectedGeneration }).strict()),
   owner('rules_list', z.object({ connectionId: AutomationConnectionIdSchema.optional() }).strict()),
   owner('rule_create', AutomationRuleInputSchema),
@@ -465,6 +477,11 @@ export const AutomationConnectionSummarySchema = z.object({
   lastDeliveryAt: instant.nullable(),
   /** Whether an outbound credential is stored. The credential itself is never returned. */
   outboundConfigured: z.boolean().optional(),
+  /**
+   * Where the current signing secret came from: `generated` by the harness (shown once), or
+   * `supplied` by the owner from the provider (a Linear-issued secret). Never the secret itself.
+   */
+  secretSource: z.enum(['generated', 'supplied']).optional(),
   /** Non-secret provider settings, such as a Jira site's origin. */
   config: z.object({ baseUrl: z.string().optional() }).strict().optional(),
   createdAt: instant,
@@ -601,9 +618,10 @@ export const AutomationRuleMetricsSchema = z.object({
 export const AutomationsRunnerDataSchemas = {
   webhook_ingest: z.object({ outcome: z.enum(['accepted', 'duplicate', 'ignored']) }).strict(),
   connections_list: z.object({ connections: z.array(AutomationConnectionSummarySchema) }).strict(),
-  connection_create: z.object({ connection: AutomationConnectionSummarySchema, secret: z.string() }).strict(),
+  /** `secret` is the generated signing secret, shown once; absent when the owner supplied `signingSecret`. */
+  connection_create: z.object({ connection: AutomationConnectionSummarySchema, secret: z.string().optional() }).strict(),
   connection_update: z.object({ connection: AutomationConnectionSummarySchema }).strict(),
-  connection_rotate_secret: z.object({ connection: AutomationConnectionSummarySchema, secret: z.string() }).strict(),
+  connection_rotate_secret: z.object({ connection: AutomationConnectionSummarySchema, secret: z.string().optional() }).strict(),
   connection_delete: z.object({ deleted: z.boolean() }).strict(),
   rules_list: z.object({ rules: z.array(AutomationRuleSummarySchema) }).strict(),
   rule_create: z.object({ rule: AutomationRuleSummarySchema }).strict(),

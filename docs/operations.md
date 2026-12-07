@@ -431,8 +431,11 @@ run page, which also cancels the agent and closes the workspace. Cancel running
 workflows before unsetting `AUTOMATIONS_ENABLED`: with the flag off the runner's
 engine does not tick, so an in-flight workflow is left until the flag returns
 and its workspace is reclaimed only by normal expiry. After a suspected secret leak, use **Rotate secret** on
-the connection and update the provider's webhook at once (for Linear, through
-its API's `webhookUpdate`): rotation has no grace window, so deliveries signed
+the connection and update the provider's webhook at once (for Linear, set the
+new secret with its API's `webhookUpdate`, which also works for a webhook
+created on Linear's settings page; or have Linear generate one with
+`webhookRotateSecret` and supply it in the rotation as `signingSecret`):
+rotation has no grace window, so deliveries signed
 with the old secret return `401` until the provider has the new one. A leaked
 Linear API key or Jira API token is revoked at the provider; replace it with
 **Outbound credentials** on the connection card, or remove it with **Clear
@@ -458,6 +461,25 @@ and let one engine pass fail the waiting runs with `APPROVALS_DISABLED`: an
 older runner does not know the waiting state and would leave such a run and
 its workspace until the workspace expires. Pending approvals are listed on the
 Dashboard **Approvals** page; there is no MCP tool to decide them.
+
+Agent tool-call approvals and parking
+([ADR 0013](adr/0013-agent-approval-park-and-resume.md)) rebuild
+`agent_action_approvals` once on the first start to add the agent subject
+columns and allow rows without a workflow, keeping every row and index, and
+add the `agent_parks` and `owner_activation_requests` tables. All changes are
+additive. Before a code-only rollback to a release without them, set
+`AGENT_APPROVAL_PARK_ENABLED=false` and decide or let expire every pending
+agent approval on the **Approvals** page, so no agent is left parked: an older
+runner does not read the park records and reports a parked agent only as
+`CANCELLED`. Its workspace then expires on its own lease.
+
+Review bundles ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md))
+add the `agent_deferred_entries` table on the first start; the change is
+additive. Before a code-only rollback to a release without them, set
+`AGENT_APPROVAL_DEFER_ENABLED=false` and decide every pending `Review bundle`
+on the **Approvals** page and let the runner apply or discard them: an older
+runner neither applies nor discards staged entries, so an approved bundle it
+finds is never written.
 
 ## Model catalog state schema rollback
 
@@ -632,6 +654,20 @@ which refuses while durable agents exist unless data loss is allowed; the
 older runner would treat them as coding agents. Delete `agent-sessions/` after
 such a downgrade.
 
+State schema v18 adds the `note` and `runbook` kinds, the `repository` scope
+and the link from a knowledge copy to its legacy memory note
+([knowledge kinds](mcp-api.md#knowledge-kinds-repository-scope-and-the-memories_-aliases)).
+The upgrade links the memory copies schema v10 made to their notes and retires
+those whose note is deleted or expired; it moves none of them and never deletes
+a memory. At startup the runner then copies every note without a current copy
+into knowledge, redacted, in bounded batches. A rollback to a v17
+runner needs `downgradeStateSchemaToV17` (also reached from
+`downgradeStateSchemaToV16`), which refuses while note, runbook or repository
+items not copied from a memory exist unless data loss is allowed. Copies of
+memories return to the synthetic project schema v10 used. If the Dashboard
+Knowledge page's memory copy panel still reports notes to copy after a restart,
+it lists each one it cannot copy by id and reason.
+
 ## MCP Events deployment verification
 
 Automated tests prove [MCP Events](mcp-api.md#mcp-events-webhook-delivery)
@@ -754,7 +790,7 @@ To verify live provider connectivity and obtain the operational receipts require
 
 - Verify exact release SHA, image digests, and staging deployment status.
 - Prepare a disposable test repository (no private secrets, PII, or customer data).
-- Open the workspace with `networkProfile: "network-none"` (agents refuse any other profile).
+- Open the workspace with `networkProfile: "network-none"` so the check needs no attested egress (agents also run on `dependency-access` through the two-phase bootstrap, ADR 0012).
 - Configure an operator profile in `/etc/cloud-harness-model-gateway/profiles.json` with low hard caps (`maxCostMicros: 500000`, approximately $0.50 maximum spending ceiling).
 - Mount the provider API key exclusively into Model Gateway (`/etc/cloud-harness-model-gateway/provider-api-key`).
 

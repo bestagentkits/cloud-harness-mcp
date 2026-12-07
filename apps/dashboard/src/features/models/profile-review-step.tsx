@@ -7,7 +7,7 @@ import { StatusBadge } from '../shared/status-badge';
 import { CATALOG_PRICE_LABEL, CUSTOM_PRICE_LABEL, KEPT_PRICE_LABEL, availabilityLabel, formatPrice, microsFromDollars, priceProvenanceText } from './models-pricing';
 import {
   MUTATING_PROXY_OPERATIONS, PERMISSION_PRESETS, applyCustomModel, PROXY_OPERATIONS, type WizardState, normalizeOperations, permissionDiff, retainedOperations,
-  permissionPresetFor, pricingSaveKind, providerApiModes, setField
+  permissionPresetFor, pricingSaveKind, providerApiModes, setField, THINKING_LEVELS, thinkingLevelOf
 } from './models-wizard-state';
 import { ChoiceCard, type WizardStepProps } from './profile-wizard-steps';
 
@@ -134,7 +134,7 @@ export function ReviewStep(props: WizardStepProps & { advancedOpen: boolean; onA
         <summary className="cursor-pointer text-sm font-medium">Advanced settings</summary>
         <div className="mt-3 grid gap-4">
           <Field label="Profile ID" error={errors.profileId} description={state.mode === 'edit' ? 'A saved profile keeps its ID.' : 'Derived from the model and unique among your profiles. Agents select the profile by this ID.'}>
-            <Input maxLength={80} pattern="[A-Za-z0-9._-]+" disabled={state.mode === 'edit'} value={state.profileId} onChange={set('profileId')} className="font-mono" />
+            <Input maxLength={80} pattern="[A-Za-z0-9._\-]+" disabled={state.mode === 'edit'} value={state.profileId} onChange={set('profileId')} className="font-mono" />
           </Field>
           <Field label="API mode" error={errors.apiMode} description={modes.length === 1 ? `${provider?.displayName ?? 'This provider'} offers only ${API_MODE_LABELS[modes[0] ?? 'chat-completions']}.` : undefined}>
             <NativeSelect value={state.apiMode} onChange={(event) => { const value = event.target.value === 'responses' ? 'responses' : 'chat-completions'; update((current) => ({ ...current, apiMode: value })); }}>
@@ -161,9 +161,28 @@ export function ReviewStep(props: WizardStepProps & { advancedOpen: boolean; onA
             <Field label="Max output tokens" error={errors.maxOutputTokens}><Input inputMode="numeric" autoComplete="off" value={state.maxOutputTokens} onChange={set('maxOutputTokens')} /></Field>
             <Field label="Max cost per run ($)" error={errors.maxCost}><Input inputMode="decimal" autoComplete="off" value={state.maxCost} onChange={set('maxCost')} /></Field>
           </div>
+          <Field label="Thinking" description="Off by default. Reasoning tokens count as output tokens against the per-run limits.">
+            <NativeSelect data-testid="wizard-thinking" value={state.thinkingLevel} onChange={(event) => { const value = thinkingLevelOf(event.target.value); update((current) => ({ ...current, thinkingLevel: value })); }}>
+              {THINKING_LEVELS.map((level) => <option key={level} value={level}>{level === 'off' ? 'Off' : level[0]!.toUpperCase() + level.slice(1)}</option>)}
+            </NativeSelect>
+          </Field>
+          <ImageInputOption checked={state.imageInput} onChange={(on) => update((current) => ({ ...current, imageInput: on }))} />
         </div>
       </details>
     </div>
+  );
+}
+
+/**
+ * The image input opt-in. No agent tool returns images yet, so the hint says the option has no
+ * effect today instead of implying that an agent can already see images.
+ */
+export function ImageInputOption({ checked, onChange }: { checked: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <label className="flex items-start gap-2 text-sm">
+      <input type="checkbox" data-testid="wizard-image-input" checked={checked} onChange={(event) => onChange(event.target.checked)} className="mt-0.5 size-4 accent-primary" />
+      <span>Allow image input<small data-testid="wizard-image-input-hint" className="block text-xs text-muted-foreground">No effect today: no agent tool returns images yet. Once one does, images are used only when the model catalog reports vision for this model, and each is reserved against the input limit.</small></span>
+    </label>
   );
 }
 

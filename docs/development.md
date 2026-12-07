@@ -43,6 +43,15 @@ npm run dev -w @cloud-harness/dashboard
 npm run test -w @cloud-harness/dashboard
 ```
 
+React is the only Dashboard that takes new work; the Classic shell in
+`apps/api/dashboard/` is frozen except for critical security or data-integrity
+fixes ([ADR 0005](adr/0005-dashboard-react-rewrite.md#react-first-freeze-2026-11-30)).
+When you port a Classic page, remove its entry from `CLASSIC_ONLY_ROUTES` in
+[`src/app/classic-parity.test.ts`](../apps/dashboard/src/app/classic-parity.test.ts)
+and mark its row in [the parity matrix](dashboard-parity-matrix.md) in the same
+PR. The test checks only the curated `SERVER_DEEP_LINKS` list, so when the
+server starts producing a new Dashboard link, add it there in the same PR.
+
 The Vite dev server proxies `/dashboard/api` to `DASHBOARD_DEV_API_ORIGIN`. The
 Playwright suites in [`apps/dashboard/e2e/`](../apps/dashboard/e2e/) build the
 API and dashboard, serve them through the real Express app with an offline
@@ -85,7 +94,11 @@ docker run --rm --ipc=host -v "$PWD:/work" -w /work mcr.microsoft.com/playwright
 ```
 
 Review the changed images under `apps/dashboard/e2e/visual.spec.ts-snapshots/`
-before committing them.
+before committing them. A change to a page usually moves its baselines at every
+width and theme, even ones still within the diff tolerance. Commit all of that
+page's regenerated images, not only the ones that failed. The spec serves the
+shell with a fixed server version, so the sidebar version label no longer moves
+baselines on a release bump.
 
 A few runner tests exercise mechanisms the production runner and executor only
 have on Linux, and skip themselves elsewhere: the workspace and repository skill
@@ -117,6 +130,19 @@ workspace, because the docs site's VitePress dependencies would otherwise pull a
 second React and break hooks in the dashboard. `npm run docs:build` still runs
 in CI and tolerates the resulting peer warning.
 
+### Portable shell fixtures
+
+The shell-script suites (`test/deploy-release-runtime.test.ts`,
+`test/upgrade-nginx-routes.test.ts`, `test/gh-helper-*.test.ts`,
+`test/git-transfer-helper-lease.test.ts`, `test/setup-dependency-firewall.test.ts`
+and `test/release-channel-notes.test.ts`) also run on macOS. Stubs that stand in
+for host tools (`systemctl`, `sleep`, `docker`) must not depend on GNU-only
+flags such as `sed -i`, which BSD `sed` reads differently. Run each fixture
+script through `runFixture` in
+[`test/fixture-process.ts`](../test/fixture-process.ts): it kills a script that
+is still running after 30 s and fails the test with
+`fixture script did not exit within 30 s`, instead of letting the suite hang.
+
 ### Windows hosts
 
 The runner ships only as a Linux container, and local stdio mode is POSIX-only
@@ -132,7 +158,12 @@ regression unless it appears below as unexplained.
 | `apps/runner/test/package-builder.test.ts`: release tree verification and the three apply builds that verify a release | Symlinks, POSIX mode and execute bits, setuid and sticky bits, and FIFOs |
 | `apps/runner/test/tree-digest.test.ts`: nested tree and multi-MiB file | Symlinks and POSIX mode bits |
 | `apps/runner/test/worker-close-check.test.ts`: newline worktree path | Windows file names cannot contain a newline |
+| `apps/runner/test/worker-checkpoint.test.ts`, `apps/runner/test/workspace-emergency-checkpoint.test.ts`, `apps/runner/test/workspace-checkpoint-output-cap.test.ts` (whole files) | Symlink fixtures, `/dev/null` as the empty tree source, POSIX checkout paths in the helper volume, and a fake `docker` program started through its shebang |
 | `apps/runner/test/skill-extension-service.test.ts`: file name that is not UTF-8 | NTFS stores file names as UTF-16, so such a name cannot be created |
+| `apps/runner/test/files-move-worker.test.ts`: placeholder filled before the directory rename, and "keeps the file mode in the copy fallback" | The race guard for a directory move without overwrite (rename onto an exclusive placeholder directory) is POSIX-only; on win32 the worker renames straight onto the free name. The mode test checks POSIX mode bits |
+| `apps/runner/test/files-move-worker.test.ts`: FIFO copy refusal | `mkfifo` and FIFOs are POSIX-only |
+| `apps/runner/test/executor-file-reader.test.ts`: the copy script tests; `apps/runner/test/bounded-workspace-file-reader.test.ts`: FIFO and permission tests; `apps/runner/test/task-recipe-workspace.test.ts`: the three read-helper tests that run the copy script | The script runs through a POSIX `sh`, and the fixtures use `mkfifo` and POSIX mode bits |
+| `apps/runner/test/docker-inspect-network.test.ts` (whole file) | The fake `docker` on `PATH` is a POSIX shell script |
 | `apps/api/test/local/multi-local-workspace-backend.test.ts`: two `pwd` tests | The local backend runs commands through `cmd.exe` |
 | `test/integration/mcp-local-multi-workspace.test.ts` (whole file) | The server refuses local mode on win32 unless `HARNESS_ALLOW_WIN32_STDIO=1` |
 | `test/integration/dynamic-model-profiles.test.ts`: four TLS tests | They need `openssl` on PATH or pre-generated fixtures |

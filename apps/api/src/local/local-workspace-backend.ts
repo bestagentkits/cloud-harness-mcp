@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { readdir, readFile } from 'node:fs/promises';
-import { applyGuidanceActivity, isModelToolOperation, sanitizeAndAttributeProvenance, type GitHubRepositoryCreateCapability, type GuidanceProfile, type RunnerOperation, type RunnerResponse } from '@cloud-harness/contracts';
+import { applyGuidanceActivity, ExecEnvSchema, generateIdempotencyKey, isModelToolOperation, sanitizeAndAttributeProvenance, type GitHubRepositoryCreateCapability, type GuidanceProfile, type RunnerOperation, type RunnerResponse } from '@cloud-harness/contracts';
 import type { OperationBackend } from '../operation-backend.js';
 import type { CliOptions } from '../cli-options.js';
 import { LocalPathPolicy } from './local-path-policy.js';
@@ -11,6 +11,7 @@ import { LocalOperationManager } from './local-operation-manager.js';
 const opaqueId = (prefix: string) => `${prefix}_${randomBytes(24).toString('base64url')}`;
 
 const REPOSITORY_CREATE_UNSUPPORTED = 'github_repository_create is unsupported in local mode because it needs the remote runner\'s GitHub App broker; use the remote MCP endpoint';
+const REPOSITORIES_LIST_UNSUPPORTED = 'github_repositories_list is unsupported in local mode because it needs the remote runner\'s GitHub App broker; use the remote MCP endpoint';
 
 /** Local mode has no GitHub App broker, so repository creation is never available. */
 const LOCAL_REPOSITORY_CREATE_CAPABILITY: GitHubRepositoryCreateCapability = {
@@ -211,11 +212,23 @@ export class LocalWorkspaceBackend implements OperationBackend {
         truncated: false
       };
     }
+    if (operation === 'task_recipe') {
+      const message = 'task_recipe is unsupported in local mode because recipe approvals live in the remote runner; run the command with exec_run instead';
+      return { ok: false, message, error: { code: 'NOT_SUPPORTED', message, retryable: false, operation }, truncated: false };
+    }
     if (operation === 'github_repository_create') {
       return {
         ok: false,
         message: REPOSITORY_CREATE_UNSUPPORTED,
         error: { code: 'NOT_SUPPORTED', message: REPOSITORY_CREATE_UNSUPPORTED, retryable: false, operation },
+        truncated: false
+      };
+    }
+    if (operation === 'github_repositories_list') {
+      return {
+        ok: false,
+        message: REPOSITORIES_LIST_UNSUPPORTED,
+        error: { code: 'NOT_SUPPORTED', message: REPOSITORIES_LIST_UNSUPPORTED, retryable: false, operation },
         truncated: false
       };
     }
@@ -226,6 +239,18 @@ export class LocalWorkspaceBackend implements OperationBackend {
         error: {
           code: 'INVALID_INPUT',
           message: 'secrets_list is unsupported in local stdio mode because retained environment secrets require remote runner storage',
+          retryable: false
+        },
+        truncated: false
+      };
+    }
+    if (operation === 'agent_events') {
+      return {
+        ok: false,
+        message: 'agent_events is unsupported in local stdio mode because coding agents run on the remote runner',
+        error: {
+          code: 'INVALID_INPUT',
+          message: 'agent_events is unsupported in local stdio mode because coding agents run on the remote runner',
           retryable: false
         },
         truncated: false
@@ -597,14 +622,20 @@ export class LocalWorkspaceBackend implements OperationBackend {
           truncated: false
         };
       }
+      const env = input.env === undefined ? undefined : ExecEnvSchema.safeParse(input.env);
+      if (env && !env.success) {
+        const message = env.error.issues[0]?.message ?? 'env is invalid';
+        return { ok: false, message, error: { code: 'INVALID_INPUT', message, retryable: false }, truncated: false };
+      }
       try {
         const result = await this.operationManager.execRun(
           this.workspaceId,
-          String(input.command || ''),
+          Array.isArray(input.argv) ? input.argv.map(String) : String(input.command || ''),
           typeof input.cwd === 'string' ? input.cwd : undefined,
           typeof input.timeoutMs === 'number' ? input.timeoutMs : 60_000,
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576,
-          signal
+          signal,
+          env?.data
         );
         if (result.exitCode !== 0) {
           const msg = `Command exited with ${result.exitCode}`;
@@ -638,7 +669,7 @@ export class LocalWorkspaceBackend implements OperationBackend {
         const record = await this.operationManager.openShell(
           this.workspaceId,
           typeof input.cwd === 'string' ? input.cwd : undefined,
-          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : 'default',
+          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : generateIdempotencyKey(),
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576
         );
         return {
@@ -694,7 +725,7 @@ export class LocalWorkspaceBackend implements OperationBackend {
           String(input.name || ''),
           typeof input.command === 'string' ? input.command : undefined,
           typeof input.cwd === 'string' ? input.cwd : undefined,
-          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : 'default',
+          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : generateIdempotencyKey(),
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576
         );
         return {
@@ -759,7 +790,7 @@ export class LocalWorkspaceBackend implements OperationBackend {
           this.workspaceId,
           String(input.command || ''),
           typeof input.cwd === 'string' ? input.cwd : undefined,
-          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : 'default',
+          typeof input.idempotencyKey === 'string' ? input.idempotencyKey : generateIdempotencyKey(),
           typeof input.timeoutMs === 'number' ? input.timeoutMs : 60_000,
           typeof input.maxOutputBytes === 'number' ? input.maxOutputBytes : 1_048_576,
           Array.isArray(input.dependsOn) ? (input.dependsOn as string[]) : []

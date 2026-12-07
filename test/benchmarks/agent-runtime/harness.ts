@@ -11,7 +11,7 @@ import type { RunnerResponse } from '@cloud-harness/contracts';
 import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type FauxResponseStep } from '@earendil-works/pi-ai';
 import { ModelRuntime, SessionManager, SettingsManager, createAgentSession } from '@earendil-works/pi-coding-agent';
 import { ControlledResourceLoader } from '../../../apps/agent-runtime/src/controlled-resources.js';
-import { assertExactTools, createReplaySessionManager, type AgentSessionFactory, type AgentSessionLike } from '../../../apps/agent-runtime/src/pi-session.js';
+import { assertExactTools, controlledSessionSettings, createReplaySessionManager, type AgentSessionFactory, type AgentSessionLike } from '../../../apps/agent-runtime/src/pi-session.js';
 import type { AgentProxyOperation, OutputRecord, TerminalState } from '../../../apps/agent-runtime/src/protocol-schemas.js';
 
 export type ModelStep = { text: string } | { toolCalls: Array<{ name: string; args: Record<string, unknown> }> };
@@ -299,15 +299,7 @@ export function fauxSessionFactory(steps: ModelStep[], onRequest: (messageCount:
       customTools: broker.createDefinitions(start.tools),
       resourceLoader: new ControlledResourceLoader(),
       sessionManager: history ? createReplaySessionManager(history) : SessionManager.inMemory(RUNTIME_CWD),
-      settingsManager: SettingsManager.inMemory({
-        compaction: { enabled: false },
-        retry: { enabled: false, maxRetries: 0, provider: { timeoutMs: start.limits.deadlineMs, maxRetries: 0, maxRetryDelayMs: 0 } },
-        images: { autoResize: false, blockImages: true },
-        enableSkillCommands: false,
-        enableAnalytics: false,
-        packages: [], extensions: [], skills: [], prompts: [], themes: [],
-        defaultTools: start.tools
-      })
+      settingsManager: SettingsManager.inMemory(controlledSessionSettings(start))
     });
     if (extensionsResult.extensions.length !== 0 || extensionsResult.errors.length !== 0) throw new Error('controlled Pi session loaded an extension');
     assertExactTools(session, start.tools);

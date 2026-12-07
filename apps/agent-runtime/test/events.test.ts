@@ -40,6 +40,8 @@ describe('turn outcome projection', () => {
     ['503 Service Unavailable', 'server'],
     ['request timed out after 60s', 'timeout'],
     ['fetch failed: ECONNRESET', 'network'],
+    // What the OpenAI SDK reports when the connection fails before a response.
+    ['Connection error.', 'network'],
     ['This model maximum context length is 8192 tokens', 'context_length'],
     ['400 Bad Request', 'invalid_request'],
     ['something odd', 'other']
@@ -66,5 +68,28 @@ describe('turn outcome projection', () => {
   it('keeps accepting lifecycle events from older runtimes without the new fields', () => {
     expect(SafeEventSchema.safeParse({ kind: 'lifecycle', phase: 'turn_ended' }).success).toBe(true);
     expect(SafeEventSchema.safeParse({ kind: 'lifecycle', phase: 'turn_ended', errorClass: 'free text' }).success).toBe(false);
+  });
+});
+
+describe('compaction notices', () => {
+  const redactor = createRedactor(['lease-secret-value']);
+  const project = (event: unknown) => projectAgentEvent(event as AgentSessionEvent, redactor, 4_096);
+
+  it('reports each compaction start and outcome as a bounded notice', () => {
+    expect(project({ type: 'compaction_start', reason: 'threshold' })).toEqual({ kind: 'notice', message: 'context compaction started (threshold)' });
+    expect(project({ type: 'compaction_end', reason: 'threshold', result: undefined, aborted: false, willRetry: false }))
+      .toEqual({ kind: 'notice', message: 'context compaction finished (threshold)' });
+    expect(project({ type: 'compaction_end', reason: 'overflow', result: undefined, aborted: true, willRetry: false }))
+      .toEqual({ kind: 'notice', message: 'context compaction aborted (overflow)' });
+  });
+
+  it('redacts a compaction failure message', () => {
+    const projected = project({
+      type: 'compaction_end', reason: 'threshold', result: undefined, aborted: false, willRetry: false,
+      errorMessage: '429 model_cost_budget_exhausted with Bearer lease-secret-value'
+    });
+    expect(projected).toMatchObject({ kind: 'notice' });
+    expect(JSON.stringify(projected)).toContain('context compaction failed (threshold)');
+    expect(JSON.stringify(projected)).not.toContain('lease-secret-value');
   });
 });

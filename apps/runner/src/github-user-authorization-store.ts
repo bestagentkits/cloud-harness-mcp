@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { GitHubUserAuthorizationReasonCode, GitHubUserAuthorizationStatus } from '@cloud-harness/contracts';
 import { appendAudit, transaction } from './metadata-records.js';
 import type { EncryptedSecret, SecretKeyring } from './secret-keyring.js';
+import { emitReauthorizationRequested } from './approval-feed/reauthorization.js';
 
 /**
  * Principal-scoped, encrypted storage for a GitHub App user access token pair.
@@ -246,6 +247,7 @@ export class GitHubUserAuthorizationStore {
       appendAudit(this.database, principalId, 'github.user_authorization_revoked', 'github_user_authorization', record.githubUserId, generation, {
         reasonCode
       }, now);
+      emitReauthorizationRequested(this.database, principalId, { type: 'github_user' }, now);
       return record;
     });
   }

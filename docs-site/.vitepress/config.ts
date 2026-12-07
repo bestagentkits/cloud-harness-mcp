@@ -120,7 +120,8 @@ export default defineConfig({
           { text: 'Codex', link: '/ai-tools/codex' },
           { text: 'Gemini (web and CLI)', link: '/ai-tools/gemini' },
           { text: 'Google Antigravity', link: '/ai-tools/antigravity' },
-          { text: 'Grok / xAI', link: '/ai-tools/grok' }
+          { text: 'Grok / xAI', link: '/ai-tools/grok' },
+          { text: 'Inline Workspace Explorer (MCP Apps)', link: '/ai-tools/mcp-apps' }
         ]
       },
       {

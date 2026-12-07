@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { forwardableRetryAfter } from '../src/upstream.js';
 import { assertProductionHostname, isUnsafeAddress, loadGatewayConfig, readExactSecret } from '../src/config.js';
 import { createLeaseGrant, LeaseRegistry } from '../src/lease-registry.js';
 import { createGatewayRuntime, type GatewayRuntime } from '../src/gateway.js';
@@ -311,6 +312,31 @@ describe('model gateway security boundary', () => {
     expect(reservation.costMicros).toBeLessThanOrEqual(1_000);
   });
 
+  it('reports the lease limit and what it had already reserved for each exhausted dimension', () => {
+    const configured = profile(new URL('https://localhost:443/v1/chat/completions'));
+
+    // Nothing reserved yet, so `used` is zero and `used + remaining` is the whole bound.
+    const fresh = grant(configured.id, 100, 500, 1_000);
+    expect(() => reserveBudget({ messages: [] }, 200, fresh, configured)).toThrowError(
+      expect.objectContaining({ dimension: 'input_tokens', limit: 100, used: 0, remaining: 100 })
+    );
+
+    // After one reservation the bound is partly spent, so the refusal names both numbers.
+    const spent = grant(configured.id, 100, 500, 1_000);
+    reserveBudget({ messages: [], max_tokens: 1 }, 40, spent, configured);
+    expect(() => reserveBudget({ messages: [] }, 200, spent, configured)).toThrowError(
+      expect.objectContaining({ dimension: 'input_tokens', limit: 100, used: 40, remaining: 60 })
+    );
+
+    // The cost dimension reports the lease's cost bound the same way. At this refusal the remaining
+    // cost already excludes this request's input, so `used` is what the lease would hold once that
+    // input is charged: the bound is fully spoken for.
+    const tight = grant(configured.id, 100_000, 500, 1);
+    expect(() => reserveBudget({ messages: [], max_tokens: 500 }, 40, tight, configured)).toThrowError(
+      expect.objectContaining({ dimension: 'cost', limit: 1, remaining: 0, used: 1 })
+    );
+  });
+
   itWithTls('names the exhausted lease bound in structured refusal fields without calling the provider', async () => {
     let providerCalls = 0;
     const provider = await fakeProvider((_request, response) => { providerCalls += 1; response.end(); });
@@ -323,7 +349,12 @@ describe('model gateway security boundary', () => {
     const body = await refused.json() as { error: Record<string, unknown> };
     expect(body.error).toMatchObject({ code: 'model_input_budget_exhausted', dimension: 'input_tokens', remaining: 10 });
     expect(body.error.requested).toBeGreaterThan(10);
+    // The bound and what it had already reserved, so a caller can tell raising the bound from
+    // narrowing its requests without guessing from `remaining` alone.
+    expect(body.error).toMatchObject({ limit: 10, used: 0 });
     expect(providerCalls).toBe(0);
+    // A lease budget refusal is final: a model client must not retry it as provider throttling.
+    expect(refused.headers.get('x-should-retry')).toBe('false');
   });
 
   itWithTls('rejects hostile routing headers without consuming the lease', async () => {
@@ -600,6 +631,90 @@ describe('model gateway security boundary', () => {
     }).then((response) => response.text())).rejects.toThrow();
     await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ status }), 'model request failed'));
     expect(logger.info).not.toHaveBeenCalledWith(expect.anything(), 'model request completed');
+  });
+
+  itWithTls.each([
+    ['a rate-limit delay in seconds', 429, '7', '7'],
+    ['an unavailable refusal with an HTTP date', 503, 'Wed, 21 Oct 2026 07:28:00 GMT', 'Wed, 21 Oct 2026 07:28:00 GMT'],
+    ['a delay on a status that does not take one', 500, '7', null],
+    ['a value that is neither seconds nor a date', 429, '7; injected=1', null]
+  ] as const)('forwards a provider Retry-After only for %s', async (_label, status, sent, expected) => {
+    const provider = await fakeProvider((_request, response) => {
+      response.writeHead(status, { 'content-type': 'application/json', 'retry-after': sent, 'x-provider-secret-header': 'kept upstream' });
+      response.end('{"error":{"message":"slow down"}}');
+    });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[]}'
+    });
+    expect(response.status).toBe(status);
+    expect(response.headers.get('retry-after')).toBe(expected);
+    expect(response.headers.get('x-provider-secret-header')).toBeNull();
+    expect(await response.text()).toBe('{"error":{"message":"slow down"}}');
+  });
+
+  itWithTls.each([
+    [429, 'true'],
+    [502, 'true'],
+    [503, 'true'],
+    [500, 'false'],
+    [400, 'false'],
+    [401, 'false']
+  ] as const)('marks a provider %s response retryable only when it is transient', async (status, expected) => {
+    const provider = await fakeProvider((_request, response) => {
+      response.writeHead(status, { 'content-type': 'application/json', 'x-should-retry': 'true' });
+      response.end('{"error":{"message":"provider said no"}}');
+    });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[]}'
+    });
+    expect(response.status).toBe(status);
+    // The gateway decides; a provider's own retry marker is never forwarded.
+    expect(response.headers.get('x-should-retry')).toBe(expected);
+    await response.text();
+  });
+
+  itWithTls('leaves a successful provider response without a retry marker', async () => {
+    const provider = await fakeProvider((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"choices":[]}');
+    });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[]}'
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-should-retry')).toBeNull();
+    await response.text();
+  });
+
+  itWithTls('marks a provider connection that fails before any response retryable', async () => {
+    const provider = await fakeProvider((request) => { request.socket.destroy(); });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[]}'
+    });
+    expect(response.status).toBe(502);
+    expect(response.headers.get('x-should-retry')).toBe('true');
+    expect(await response.json()).toMatchObject({ error: { code: 'model_gateway_failed' } });
+  });
+
+  itWithTls('marks gateway refusals of a malformed request final', async () => {
+    let providerCalls = 0;
+    const provider = await fakeProvider((_request, response) => { providerCalls += 1; response.end(); });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: 'not json'
+    });
+    expect(response.status).toBe(400);
+    expect(response.headers.get('x-should-retry')).toBe('false');
+    expect(providerCalls).toBe(0);
   });
 
   itWithTls.each([
@@ -970,5 +1085,31 @@ describe('model gateway usage accounting', () => {
       expect(payload.error.message).toContain(field);
     }
     expect(providerRequests).toBe(0);
+  });
+});
+
+describe('forwardableRetryAfter', () => {
+  it('keeps bounded seconds and IMF-fixdates on 429 and 503 only', () => {
+    expect(forwardableRetryAfter(429, ' 120 ')).toBe('120');
+    expect(forwardableRetryAfter(503, 'Wed, 21 Oct 2026 07:28:00 GMT')).toBe('Wed, 21 Oct 2026 07:28:00 GMT');
+    expect(forwardableRetryAfter(200, '5')).toBeUndefined();
+    expect(forwardableRetryAfter(429, undefined)).toBeUndefined();
+    expect(forwardableRetryAfter(429, ['5', '6'])).toBeUndefined();
+    expect(forwardableRetryAfter(429, '1234567890')).toBeUndefined();
+    expect(forwardableRetryAfter(429, '-1')).toBeUndefined();
+    expect(forwardableRetryAfter(429, 'Wed, 99 Foo 2026 07:28:00 GMT')).toBeUndefined();
+  });
+
+  it('normalises a delay and refuses dates a lenient parser would shift', () => {
+    expect(forwardableRetryAfter(429, '0007')).toBe('7');
+    for (const shifted of [
+      'Wed, 31 Feb 2026 07:28:00 GMT',
+      'Wed, 21 Oct 2026 24:00:00 GMT',
+      'Wed, 21 Oct 2026 23:59:60 GMT',
+      'Wed, 21 Oct 0000 07:28:00 GMT',
+      'Thu, 21 Oct 2026 07:28:00 GMT',
+      'Xyz, 21 Oct 2026 07:28:00 GMT',
+      'Wed, 21 oct 2026 07:28:00 GMT'
+    ]) expect(forwardableRetryAfter(503, shifted)).toBeUndefined();
   });
 });

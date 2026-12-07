@@ -434,8 +434,16 @@ cannot authenticate to Cloudflare Access. The decisions that keep that safe:
 - **The signature is the authentication.** Each connection has its own secret,
   generated server-side, sealed with the runner keyring (and re-sealed by
   `secrets:rekey`), and shown once on create or rotate. The owner pastes it into
-  the provider, never the reverse, so no provider-chosen secret is ever stored.
-  The runner checks the provider's HMAC-SHA256 signature in constant time over
+  the provider. The one exception is Linear: a webhook created on Linear's
+  settings page signs with a secret Linear generates (the page cannot set one), so a Linear
+  connection's create or rotate call may take that value as a write-only
+  `signingSecret`. It replaces the generated secret (there is never a second
+  secret to fall back to), is sealed the same way, and is never returned, logged,
+  or echoed in an error or audit record; the call then returns no secret, and
+  the connection summary reports only the non-secret `secretSource`
+  (`generated` or `supplied`). Its
+  bounds are owned by `packages/contracts/src/automations-api.ts`, and every
+  other provider refuses it. The runner checks the provider's HMAC-SHA256 signature in constant time over
   the exact bytes the API forwarded uninflated and unparsed; nothing is parsed
   before it verifies. Rotation takes effect immediately with no grace window. An
   unknown, disabled, or deleted connection, a provider segment that does not
@@ -551,16 +559,105 @@ runner publishes":
   branch are ignored.
 - **Every action goes through one gate.** The coding broker
   ([`apps/runner/src/agent-governance/action-broker.ts`](../apps/runner/src/agent-governance/action-broker.ts))
-  sits between the agent's tool calls and the workspace. Edits, `exec_run`,
-  `git_status` and `git_diff` are described as an action and decided by the
+  sits between the agent's tool calls and the workspace. Edits (including
+  `files_write_batch`, decided over every path it writes), `exec_run`, and the
+  brokered reads `git_status`, `git_diff`, `git_log` and `github_read` are
+  described as an action and decided by the
   same evaluator the Dashboard simulation uses. The revisions the run started
   under are pinned, so a policy edit or rollback stops it, and each call
   re-checks revocation (workflow state and workspace generation), the run's
   budget and the kill switch. Only `ALLOW` runs. For an agent tool call,
   `REQUIRE_APPROVAL` fails closed with `ACTION_REQUIRES_APPROVAL`; only the
   runner's own steps can wait for an owner approval (below). A refused call
-  never reaches the workspace. Editing a lockfile or package
-  manifest is a `package_install` action, not an `edit`.
+  never reaches the workspace. An agent command is a structured `argv` or a
+  shell string of plain tokens. The policy command scope matches an `argv`
+  element by element, so one element holding a space or quote never forges
+  several tokens, and the executor receives the analyzed array itself and
+  runs it with no shell ([`brokered-exec.ts`](../apps/runner/src/agent-governance/brokered-exec.ts)).
+  Any other shell string is refused as `COMMAND_UNSUPPORTED`; the broker never
+  wraps a command in `sh -c`. An agent may set environment variables only from
+  a closed allowlist ([`exec-env.ts`](../packages/contracts/src/exec-env.ts)),
+  which a policy's `envKeys` scope can narrow but never widen. The gate denies
+  a key that changes program, loader, shell or Git start-up (`PATH`,
+  `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`, `LD_*`, `GIT_*` and the others
+  listed there) or looks like a credential as `PLATFORM_ENV_FORBIDDEN`, and a
+  key outside the effective list as `ENV_NOT_ALLOWED`. Only key names enter the
+  action descriptor, its fingerprint and the receipt; values go to the
+  executor alone and the runner's logs redact `env`. For a shell-form
+  command the names of leading `NAME=value` assignments join those keys, so a
+  policy that narrows `envKeys` governs them too; without such a list the
+  command analysis keeps its own safe list for them. `PYTEST_ADDOPTS`
+  can change what a test run executes, which adds nothing to the repository
+  code the admitted test command already runs. `GOFLAGS` is held to an
+  allowlist of build-tuning flags (`-mod`, `-tags`, `-trimpath`, `-buildvcs`,
+  `-count`, `-p`, `-race`, `-v`, `-run`, `-timeout` and the few others in
+  `exec-env.ts`) with no quoting; anything else is refused, because several
+  `go` flags (`-ldflags` with `-extld`, `-gccgoflags`, `-toolexec`,
+  `-vettool`, `-overlay`, `-modfile`) let a build run a program or read
+  files outside the repository. Editing a lockfile or package
+  manifest is a `package_install` action, not an `edit`. `github_read` runs in
+  the runner with a read-scoped GitHub App credential and serves only the
+  read-only actions; the agent's executor never receives the credential.
+- **Project recipes run only what the owner reviewed.** `task_recipe` and an
+  agent's `exec_run` with `recipe` run one of four named recipes as a fixed
+  argv template (`npm run <name>` or `make <name>`,
+  [`task-recipes.ts`](../packages/contracts/src/task-recipes.ts)). Detection
+  ([`agent-governance/task-recipes.ts`](../apps/runner/src/agent-governance/task-recipes.ts))
+  reads `package.json`, `.npmrc` and `Makefile` from the checkout root without
+  following links and records each candidate only as a suggestion. It reads
+  only committed content: it compares each file with its blob at `HEAD` by
+  object ID (so index flags such as `--skip-worktree` cannot hide an edit) and
+  refuses with `CONFLICT` while one differs. An `.npmrc` that is a link, too
+  large or unreadable, or that sets a key changing what a reviewed script runs
+  (`script-shell`, `shell`, `node-options`, `init-module`, `globalconfig`,
+  `userconfig`, `prefix`, a workspace selection, `ignore-scripts` turned off
+  and the others in `npmrcChangesExecution`), offers no `package.json` recipe,
+  and a pinned one stops running. The check fails closed on any key it cannot
+  resolve to one setting: keys are unquoted as npm's ini parser does and
+  compared case-insensitively with `_` read as `-`, and a key with an
+  environment reference (npm substitutes `${VAR}` in keys, from the
+  environment the recipe runs with), a key outside plain config-name
+  characters, or a `[section]` header also offers no recipe. `HEAD` is the workspace clone's commit, which
+  repository code an agent ran may have made, so the dialog labels it that way
+  instead of presenting it as the repository's own. The approval dialog shows
+  the commit and what runs: the named
+  script with its `pre`/`post` hooks, or the target's Makefile rules. The owner's
+  approval on the Dashboard pins the exact argv and a SHA-256 digest of
+  everything detection read that steers the command: the whole `scripts`
+  object (a script can call another, and npm runs `pre`/`post` scripts) with
+  `.npmrc` (`script-shell`, `node-options`), or the whole `Makefile`. A
+  Makefile that includes another file, or sits beside a `GNUmakefile` or
+  `makefile` that `make` would read first, offers no recipe, because the
+  digest would not cover what runs. Every run re-detects the digest and
+  compares it with the pin read at that moment, so any change to those files,
+  or a revoke, falls back to approval; the agent never supplies the argv,
+  `cwd` or digest. Approval is a compare-and-set against the latest detected
+  candidate, audited as `task_recipe.approved`/`task_recipe.revoked`, available
+  only through the BFF session with its CSRF header, and keyed by principal and
+  lower-case GitHub `owner/name`. At the gate the recipe step comes after
+  platform inspection, hard denies, the repository scope and mandatory
+  approval, and an approved recipe skips only the command list: the class
+  rule still applies after it, so a project or global rule that makes `test`
+  need approval or the advisor keeps that verdict. Approving a recipe trusts
+  the repository's scripts as they stand: the recipe still runs
+  repository-controlled code in the same constrained executor as any command.
+  The digest does not cover the files those scripts call (sources, test
+  configs, `node_modules`), so an agent that can edit them changes what an
+  approved recipe runs; pair recipes with a policy path scope that keeps
+  agents out of those files.
+- **A project offers a recipe only while the owner approves it.** Project
+  defaults may list task recipes for preset agents, each pinned to the digest
+  of the owner's approval; the Dashboard save, the spawn admission and every
+  run re-check that pin, so a revoked or re-approved recipe fails closed at
+  admission (`RECIPE_APPROVAL_REQUIRED`) and needs approval at run time. A
+  caller may name only a recipe the project lists for the workspace
+  repository; a run admitted with project recipes runs no other recipe
+  without asking. Project recipes only restrict the owner's approvals and
+  never grant one; a repository the project lists none for keeps the
+  approvals alone. Pins are principal-scoped, so another principal's approval
+  never counts and another principal's project is `NOT_FOUND`. The list
+  lives in the project defaults document, written only through the BFF
+  session with its CSRF header, and its digests are never returned over MCP.
 - **The agent never publishes.** It stays on `network-none` with no Git or
   GitHub credential and is told not to commit. After it ends, the runner runs
   the rule's verify command (argv only, no shell), and only if it passes does
@@ -692,6 +789,85 @@ runner publishes":
   still holds its concurrency slot and workspace
   ([`apps/runner/src/agent-governance/approval-service.ts`](../apps/runner/src/agent-governance/approval-service.ts),
   [`test/integration/hitl-approval-resume.test.ts`](../test/integration/hitl-approval-resume.test.ts)).
+- **A held agent tool call asks once and parks the agent.** With
+  `AGENT_APPROVALS_ENABLED`, a preset agent's tool call that the gate answers
+  with `REQUIRE_APPROVAL` is refused with one PENDING agent approval and the
+  `wait_for_approval` hint, unless a task recipe or package plan is the owner's
+  way to allow it. The approval binds the agent's session lineage and
+  `sha256(gate fingerprint ":" effect payload hash)`, so it covers exactly one
+  described action with one exact payload; an approved match is consumed once,
+  and a payload that no longer matches revokes it and refuses the call as
+  `APPROVAL_STALE`. The gate decides the call again every time, and an approval
+  never lifts a `DENY`. A top-level agent then parks: its model lease is
+  revoked and its container removed, while the workspace stays alive until the
+  approval's deadline. An approve starts one continuation on the same governed
+  run with the parked agent's remaining budget; a deny, expiry, cancel or lost
+  workspace fails it. `AGENT_APPROVAL_PARK_ENABLED=false` keeps the refusal and
+  the approval but never parks
+  ([ADR 0013](adr/0013-agent-approval-park-and-resume.md),
+  [`apps/runner/src/agent-governance/agent-park.ts`](../apps/runner/src/agent-governance/agent-park.ts)).
+- **Held file edits wait in a review bundle.** A file write or patch of a
+  preset agent's interactive run that does not ship and that the gate holds
+  for approval is staged in
+  the runner's state database instead of asked for per call, and the agent
+  continues. The staged bytes never reach the executor or the checkout before
+  the owner approves. A `DENY`, a command and every other operation are never
+  staged, and a ship or remediation run never stages. When the agent
+  succeeds, the run waits on one bundle approval whose digest binds every
+  entry's path, base hash, content hash, and the gate's input fingerprint and
+  reason code for that entry. The fingerprint covers the entry's descriptor
+  (action class, repository, path), not the policy revision. Only the Dashboard decides it, and no agent call
+  can lift it. Approve checks that approvals are on and the workspace
+  generation is unchanged, re-checks the digest, re-runs the live gate per
+  entry (an `ALLOW` permits it; a hold is lifted only for the bound
+  fingerprint and reason code) and checks each
+  file is still at its base, then spends the approval once and writes exactly
+  those bytes in one atomic batch; any drift writes nothing
+  (`APPROVAL_STALE`). Files the bundle creates are written `createOnly`, so a
+  file that appears at such a path before the write refuses the batch. Apply
+  trusts that fence only when the executor echoes `createOnly: true` for each
+  created entry; an executor older than the flag ignores it, and the run then
+  fails closed as `APPROVAL_STALE` (audited `CREATE_ONLY_UNVERIFIED`) before
+  anything is committed, although its write has landed. Deny discards the entries. The owner sees paths and line
+  counts, never staged contents. `AGENT_APPROVAL_DEFER_ENABLED=false` returns to per-call approvals
+  ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md),
+  [`apps/runner/src/agent-governance/deferred-bundle.ts`](../apps/runner/src/agent-governance/deferred-bundle.ts)).
+- **Only the Dashboard decides.** The approval feed projects privilege grants,
+  package plans, agent action approvals, owner-activation requests for
+  MCP-created rules, recipes and model profiles, and broken authorizations into
+  one principal-scoped list read at request time; items carry ids, kinds,
+  states, digests and bounded server-written text, never command text, diffs,
+  environment values or tokens. Only the owner's read of one agent action adds
+  a detail: the command's argv with secret flags, URL credentials and
+  token-shaped values redacted (at most 32 tokens of 200 characters), at most
+  50 paths, the payload hash and line counts of a held edit, never its
+  content. Lists and events never carry it. A decision goes only through the BFF's
+  session-, Origin- and CSRF-checked `/api/v1/approvals` routes to the runner's
+  internal channel, and must name the digest the owner was shown. No MCP tool
+  or agent can decide; `operation_wait` and the
+  `cloudharness.approval.*` events only observe
+  ([`apps/runner/src/approval-feed/`](../apps/runner/src/approval-feed/),
+  [`apps/api/src/dashboard-approvals-router.ts`](../apps/api/src/dashboard-approvals-router.ts)).
+- **Approve & Remember writes the narrowest rule, confirmed.** Only an agent
+  action approval held by a project mandatory approval, a project rule that
+  requires approval, or a missing task-recipe pin can become a rule; a `DENY`,
+  a global mandatory approval, a platform rule, a hard deny and an advisor
+  escalation never can. The runner recomputes the change from the stored
+  approval, never from the request. Its preview lists the policy change and the
+  weakenings, and the decision must carry the preview's `expectedVersion` and
+  `weakeningDigest`: a moved policy head is `CONFLICT` and a changed weakening
+  list is `CONFIRMATION_REQUIRED`. The rule and the approval's decision are
+  written in one savepoint, so either both land or neither does. The requesting
+  run's pinned policy revision then moves to the remembered revision by a
+  compare-and-set that applies only when the run still pins exactly the heads
+  the change was computed from, for that agent generation, workspace and
+  project; any other policy edit still stops a pinned run as `POLICY_STALE`.
+  The same savepoint marks the approval `CONSUMED`, so it never lifts a later
+  call, and approval listeners run only after the outermost commit. A workflow
+  approval is never rememberable (`REMEMBER_NOT_ALLOWED`), and an `APPROVED`
+  agent approval lifts a call only before its `expires_at`
+  ([`apps/runner/src/approval-feed/approval-remember.ts`](../apps/runner/src/approval-feed/approval-remember.ts),
+  [`apps/runner/test/approve-and-remember.test.ts`](../apps/runner/test/approve-and-remember.test.ts)).
 - **Installs are lockfile-only and separate.** With
   `AGENT_CODING_PACKAGE_INSTALL_ENABLED`, a checkout's npm lockfile is admitted
   only if every entry is a registry tarball with a sha512 integrity from an
@@ -703,6 +879,18 @@ runner publishes":
   receives no secrets, Docker socket, tools or caches
   ([`apps/runner/src/agent-governance/install-executor.ts`](../apps/runner/src/agent-governance/install-executor.ts)).
   The workspace and the agent stay on `network-none`.
+- **Owner-only workspace files are read as the workspace user.** The workspace
+  tools write files owner-only as the executor user (UID 10001), so a runner
+  that is neither root nor that user cannot open them. Recipe detection and
+  `artifacts_snapshot` then read such a file through a one-shot helper that
+  runs as UID 10001 with `--network none`, `--read-only`, `--cap-drop ALL` and
+  `no-new-privileges`, mounts only that checkout read-only and a private stage
+  beside it, and applies the runner's own checks: no link is followed, only a
+  regular file within the size cap, the resolved path stays inside the
+  checkout, and the opened inode is the one the path names. A file neither can
+  read is `FORBIDDEN`, never `NOT_FOUND`. The `files_write` mode is unchanged
+  ([`apps/runner/src/executor-file-reader.ts`](../apps/runner/src/executor-file-reader.ts),
+  [`test/integration/executor-file-reader.docker.test.ts`](../test/integration/executor-file-reader.docker.test.ts)).
 
 Residual risk: within what the policy allows, the agent can write any content
 to allowed paths, and the verify command runs that content inside the executor.
@@ -821,10 +1009,18 @@ untouched, and a jump that vanished since the probe fails the transaction
 unchanged. Because the readiness check and reaper run the same attestation,
 they may perform this repair, and a service that keeps re-asserting its own
 head position (Tailscale's default netfilter mode) is moved behind again on
-each attestation. On any other drift it
+each attestation. On any other observed drift it
 fences the workspace to
 `NETWORK_QUARANTINED`, stops the executor, and retains its data for recovery
-after policy reconciliation. If attestation is unavailable the profile fails
+after policy reconciliation. An attestation that could not observe the host at
+all (the probe container timed out, exited non-zero or printed nothing, or
+Docker could not inspect the network) is not drift: the reaper and startup
+reconciliation re-attest once, immediately and
+through the same serialized attestation queue, and fences only if that second
+attempt also fails, recording both reasons. A violation the probe did observe is
+fenced on the first attestation, so the confirmation never delays quarantine of
+real drift, and a persistent probe failure still fails closed within one extra
+probe. If attestation is unavailable the profile fails
 closed (`DEPENDENCY_EGRESS_UNAVAILABLE`) and never falls back to broad bridge
 egress. `dependency-access` is not an allowlisted proxy or DLP boundary: it
 still permits exfiltration and callbacks to public endpoints. Production
@@ -1179,6 +1375,33 @@ error code). The executable owner is
 with evidence in
 [`apps/runner/test/github-repository-creator.test.ts`](../apps/runner/test/github-repository-creator.test.ts).
 
+Repository listing (`github_repositories_list`, and the Dashboard's
+`/dashboard/api/v1/github/repositories` routes) reads only through credentials
+the principal already holds: its bound installations and, for a `connected`
+GitHub user, that user's own token, used in-process for `GET /user/installations`,
+`GET /user/installations/{id}/repositories`, and `GET /users/{login}/orgs`. While
+a user is connected the result is limited to that user's access. Reconciling
+the bound installations rewrites only that principal's grants; the MCP tool
+does it on each uncached call, while the Dashboard's `GET` writes nothing (no
+reconcile, no token renewal or revocation) and only its CSRF-protected
+`POST .../refresh` may. A reconcile stores GitHub's answer only over the exact
+binding it read (record status, generation, creation and last-write time, plus a
+process-local binding lifetime counter that every bind and Disconnect advances),
+so a binding disconnected or rebound meanwhile, even within one millisecond, is
+never recreated or overwritten.
+Cached and in-flight listings are keyed by the same revisions plus the user
+authorization generation, a listing is published only if the revisions it used
+still match when it ends, and a user-lane answer is dropped if the
+authorization changed while it was read, so a disconnect, reconnect as another
+account, or rebind never serves the previous account's repository names. No operator
+fallback credential or other principal's installation is used, and no token is returned to the
+caller or projected (installation tokens are minted in-process to read GitHub); the BFF validates the listing against its strict schema before it
+reaches the browser. Owner-bearer listing reads the configured installation
+through a read-only discovery that never writes grants; bound installations
+keep reconciliation's complete-or-no-write verification, so a partial or
+oversized read is never stored as removed grants. The executable owner is
+[`apps/runner/src/github-repository-lister.ts`](../apps/runner/src/github-repository-lister.ts).
+
 All write mutations and token authorization denials emit auditable events (`github_action.<action>`) into `audit_events` recording principal, repository, target entity numbers, success status, and structured error codes without storing token secrets or unbounded request payloads. Helper execution failures are classified into structured, typed error codes (`GITHUB_RATE_LIMITED` with retryAfterMs, `GITHUB_PERMISSION_MISSING`, `INVALID_PULL_REQUEST_BASE`, `GITHUB_ACTION_FAILED`, and the review/merge codes documented in `docs/mcp-api.md`) to provide deterministic machine-readable recovery semantics for autonomous agents.
 
 ### Three-zone storage and toolchain isolation
@@ -1252,6 +1475,65 @@ entries, ignores platform metadata and files outside a skill directory, and
 rejects a single skill over the served per-skill bounds with a per-item
 `LIMIT_EXCEEDED` result instead of publishing it partially. The executable
 owner is [`apps/runner/src/skill-archive.ts`](../apps/runner/src/skill-archive.ts).
+
+### MCP Apps views
+
+The [workspace explorer](mcp-api.md#mcp-apps-workspace-explorer) is an inline
+view the host renders in its own sandboxed frame. It adds no authority:
+
+- **No credentials in the view.** The server-bundled HTML carries no token,
+  key, signed URL, or session state, and declares no network allowances, so it
+  cannot reach the API or anything else directly.
+- **Existing authorization only.** Every read is an ordinary `tools/call`
+  relayed by the host and authorized like a direct model call: the principal
+  comes from the MCP session and the runner re-checks workspace ownership,
+  lifecycle, and any `repositoryId`. The workspace-bound endpoint's binding
+  scopes only the Skills extension: it is the render tool's default workspace,
+  but it does not confine the view's reads, which reach any workspace the
+  principal owns, exactly as the model's own calls do. The render tool resolves
+  its workspace through `workspace_status`, so a foreign workspace is
+  indistinguishable from a missing one.
+- **Read-only allowlist.** The view calls only inspection tools; execution,
+  writes, deletion, Git transfer, lifecycle changes, and gateway proxying are
+  out of its reach. This list constrains the shipped view, not the host, which
+  can already call any tool the session may call.
+- **Hostile content.** Repository files, diffs, task output, and messages are
+  rendered as text only, from a fixed element and attribute allowlist.
+- **CSP.** The host-enforced policy from `_meta.ui.csp` (every allowlist empty)
+  is the view's only Content Security Policy. The document sets none of its
+  own, because hosts inject bridge scripts into it that a hash-pinned
+  `script-src` would block; a build-time check keeps `</` and `<!--` out of the
+  inline script so content cannot end the script element.
+
+### Tool profiles, prompts, context resources, and remediation
+
+These [MCP surfaces](mcp-api.md#tool-profiles) change what a client sees, never
+what it may do:
+
+- **Profiles are presentation.** `?profile=core` shortens `tools/list`; every
+  registered tool stays callable by name, and authentication, scopes, the
+  automation switch, and the runner's own checks run at `tools/call` exactly as
+  under `full`. The API sets the profile from the validated query after
+  authentication, so a client cannot change it mid-session, and an unknown or
+  repeated value is refused rather than widened.
+- **Prompts grant nothing.** A prompt returns fixed server text around
+  bounded, shape-checked string arguments and calls no tool.
+- **Context resources reuse the tool path.** A `cloudharness://` resource read
+  is a bounded, allowlisted projection of `workspace_status`, `git_status`,
+  `git_diff`, and `agent_list` issued through the session's principal-bound
+  runner call. Ownership is checked first, and a foreign workspace, an unknown
+  one, and an unauthenticated session all read as the same not found, with no
+  runner text echoed. Budgets, usage, free-form terminal reasons, owner IDs,
+  and capability details stay out of the projection.
+- **Remediation is server text.** `error.remediation` is built from the error
+  code, the tool name, schema-checked identifiers in the input, and fixed
+  summaries; it never repeats the error message. `dashboardUrl` is a relative
+  path on the harness origin from a fixed allowlist the schema enforces,
+  emitted only where the instance serves the Dashboard and never to a managed
+  API-key session (decided from the server-set key id, not caller input), so
+  it can carry no ID, token, or host.
+- **Prompts are remote only.** Local stdio and local HTTP servers advertise
+  neither prompts nor context resources.
 
 ### Privileged execution and operator approval grants
 
@@ -1616,8 +1898,11 @@ Three rules hold for every action:
   confirmation; `navigate`, `read`, filter and open-wizard actions change only
   what the page shows and run directly. A `mutate` or `destructive` action only
   prepares a request. The Dashboard validates the agent's arguments strictly,
-  builds the exact typed body itself, and shows the method, path and body in a
-  confirmation dialog. It sends that stored request only after the operator
+  builds the exact typed body itself, and shows it in a confirmation dialog: a
+  plain-language card (effect, risk badge, the fields it sets) derived from
+  that same request, with the exact method, path and body behind "Inspect raw
+  payload". The card only reads the stored request; it is never a second
+  source of what is sent. It sends that stored request only after the operator
   clicks confirm; dismissing the dialog is a denial reported to the agent.
   Agent arguments never reach the API as a raw payload, and no action is ever
   executed automatically. Creating secrets or API keys and deciding approvals
@@ -1631,7 +1916,9 @@ Three rules hold for every action:
   text; the operator's toast shows that message. The BFF backstop applies the
   same redaction as page context to every `dewee-action-result` block in a
   chat message, so results of reads and writes are stripped too; the
-  operator's own typed words are forwarded as written.
+  operator's own typed words are forwarded as written. The docked assistant
+  pane's step list keeps only each action's name and outcome, in memory; the
+  only thing persisted for it is the floating-or-docked display preference.
 - **The widget holds no stored credential.** Every widget request sends the
   in-memory CSRF header and the session cookie. The widget's own visitor token
   is removed from `localStorage` as soon as the widget writes it, so it lives
@@ -1772,6 +2059,153 @@ the owner has stored a TypeSafe integration key.
   metrics at `GET /api/v1/decision-plane/status` are in-memory, instance-wide
   aggregates, not per owner, and reset when the runner restarts.
 
+## Capability presets and interactive agents
+
+A capability preset (`research`, `safe-coding`, `ship-pr`, `full-autonomy`,
+ordered from narrowest to widest) is bound by the owner to the Global or a
+Project execution policy. It never grants anything by itself:
+
+- **Only the owner binds a preset, and binding one is a weakening.** It is a
+  field of the owner-authored policy document, saved through the usual
+  Dashboard routes. Binding a preset where none was, raising it or removing it
+  counts as a weakening that needs the owner's `weakeningDigest` confirmation
+  and creates a normal policy revision; lowering one does not. A project preset
+  may only narrow the global one; a wider one is refused at save and ignored in
+  evaluation.
+- **A caller may only narrow.** `agent_spawn.preset` must be at or below the
+  bound preset. The admission
+  ([`action-broker.ts`](../apps/runner/src/agent-governance/action-broker.ts),
+  `admitInteractive`) runs inside the spawn's reservation transaction and fails
+  closed: coding and policies on, one GitHub checkout, the workspace
+  environment's project active, a bound preset, and a gate `ALLOW` for reading
+  the repository under the budget's concurrency limit. The project comes from
+  the workspace environment in the metadata store and the repository from the
+  checkout URL; prompts, repository files, tool inputs and webhook payloads
+  cannot select the preset, project or revision.
+- **A ceiling in the gate.** The gate
+  ([`gate-evaluator.ts`](../apps/runner/src/agent-governance/gate-evaluator.ts),
+  step 2b) intersects the policy's bound preset with the preset a run was
+  admitted under and denies, before any rule is read, an action class the
+  preset does not admit (`PRESET_CLASS_EXCLUDED`), a `research` command whose
+  programs are not all data-only, or that tells a data-only program to write a
+  file (`sort -o`, `uniq IN OUT`; `PRESET_COMMAND_EXCLUDED`), a change to a
+  dependency manifest of any ecosystem, which counts as `package_install`
+  (`PRESET_CLASS_EXCLUDED`), and any change to a CI definition or a secret file
+  such as `.env`, a private key, `kubeconfig`, Terraform state or a credential
+  directory (`PRESET_PROTECTED_PATH`). The protected-path deny applies under
+  every preset, `full-autonomy` included, even where the policy's path scope
+  admits the file. This is deliberately stricter than the rules: a preset run
+  must not rewrite the checks that judge its own work or touch credentials, and
+  the deny also covers a file that `exec_run` wrote, because the commit and push
+  path checks see it. The classes each preset
+  admits are `CAPABILITY_PRESET_CLASSES` in
+  [`agent-policy-api.ts`](../packages/contracts/src/agent-policy-api.ts). The
+  preset bounds every action under the policy, automations included; the
+  policy's own denies, scope, approvals and budgets still apply below it.
+- **Activation is an ordinary edit.** Activating a preset in the Dashboard
+  fills the draft from `presetGlobalPolicy` or `presetProjectPolicy`: an
+  explicit `allow` default for each admitted class on Global, or a project
+  restricted to the admitted classes. Scope, budget and approvals stay the
+  owner's, and the save shows the runner's weakening diff like any other.
+- **The same broker as coding automations.** An admitted agent is bound to its
+  pinned revisions and workspace generation in `interactive_coding_runs`. Its
+  edits, `exec_run`, Git reads, `github_read` and the mission operations go
+  through the coding broker exactly as a coding workflow's do (receipt, trace span, revocation, budget,
+  kill switch); `REQUIRE_APPROVAL` fails closed. Other agents of the same
+  workspace keep the behaviour they had without presets and cannot reach the
+  brokered tools. A spawn without a preset is unchanged.
+- **`ship-pr` publishes through the runner, never the agent.** With
+  `agent_spawn.ship` (`verifyCommand`, `baseBranch`, the caller's explicit
+  argument, refused below `ship-pr`) the run
+  ([`interactive-coding.ts`](../apps/runner/src/interactive-coding.ts)) first
+  records the checkout's HEAD as its base, which must be exactly the remote
+  base branch's commit (`BASE_UNVERIFIED` otherwise, so the pull request can
+  hold no commit nobody gated). Once the agent succeeded, the coding engine's
+  runner-owned steps run unchanged: verify, gated commit, create-only push of
+  that commit to a new `agent/preset-<run>` branch through the push verifier,
+  and the pull request, each with its receipt. Repository credentials stay in
+  the runner's push helper; a verify command the gate would refuse is refused
+  at admission. There is no owner wait for an interactive run, so a step held
+  for approval fails closed (`ACTION_DENIED:APPROVALS_DISABLED`). A run that
+  does not ship ends with its agent.
+- **A remediation run updates only its ship run's own branch, by
+  compare-and-swap.** `agent_spawn.remediate: {runId}` (`ship-pr` or
+  `full-autonomy`, behind `AGENT_REMEDIATION_ENABLED`) lets a run fix failed
+  checks or requested changes on a ship run's pull request. Lineage is proven
+  only from the runner's own record: when a ship run's pull request opens, the
+  runner leases the `agent/` branch it created, with the commit it pushed
+  there, in `interactive_branch_leases`, bound to that run id, workspace,
+  repository and project. The branch, the commit to move from, the verify
+  command and the pull request all come from that lease, never from the
+  caller, the agent, a fresh remote read, a CI log or a review comment, which
+  stay untrusted input to the agent. The admission refuses, before any agent
+  exists, a run id without a lease in this workspace (`LEASE_NOT_OWNED`), a
+  merged pull request (`LEASE_STALE`), a lease another run still holds
+  (`REMEDIATION_BUSY`), and an exhausted attempt bound (`REMEDIATION_LIMIT`).
+  Attempts are counted durably when a run is admitted, in the spawn
+  transaction, so a restart or a replayed spawn cannot hand one out twice. It
+  also refuses a policy or preset whose pure gate would not allow the update
+  push now (`ACTION_DENIED`). The update push is its own gate class,
+  `update_branch`, admitted by the `ship-pr` and `full-autonomy` presets
+  only. A policy saved before the class existed does not allow it, so updates
+  fail closed until the owner re-applies the preset, which is a confirmed
+  weakening. The gate also denies, as a platform invariant whatever the
+  policy's branch scope says, an update of a branch outside `agent/` or one
+  carrying a command or paths. The run must start on the leased commit, in
+  the checkout, on the remote and as the head of its still-open pull request
+  (`LEASE_STALE`). A pull request merged or closed on GitHub outside the
+  runner, or one the merge step put in a merge queue (where an update push
+  would drop it), closes the lease for good. It re-runs the verify
+  command, commits on top of the leased commit, and pushes through the push
+  verifier, which requires that commit as the only parent, so the update is a
+  fast-forward. The push itself is `--force-with-lease` with that exact
+  expected commit, a compare-and-swap that never overwrites a branch someone
+  else moved (`LEASE_STALE`, nothing pushed). The update push is re-gated
+  against the run's pinned revisions, so a policy or preset narrowed mid-run
+  refuses it (`POLICY_STALE` or `PRESET_CLASS_EXCLUDED`). A replay after a
+  lost answer is recognised by the push's idempotency key or by the branch
+  already holding the run's commit, and never pushes twice. Turning
+  `AGENT_REMEDIATION_ENABLED` (or `AGENT_CODING_ENABLED`) off fails running
+  remediation runs before they push. The update push itself neither reads nor
+  waits on the pull request's checks or reviews: the compare-and-swap is the
+  authority on what it may move, and the next ship-pr or full-autonomy step
+  (a human review, or the merge readiness checks) judges the result. Like the
+  create push, verify binds to the working tree the agent left, not to a tree
+  hash.
+- **`full-autonomy` merges only under a fail-closed check.** The `merge`
+  action class is admitted by `full-autonomy` alone, and the gate denies it
+  without the Project's explicit `autoMerge` opt-in
+  (`AUTO_MERGE_NOT_ENABLED`; the global policy cannot opt in, and adding the
+  opt-in is a confirmed weakening). After the pull request opened, the merge
+  step ([`interactive-merge.ts`](../apps/runner/src/interactive-merge.ts))
+  reads the pull request, its reviews, the base branch's protection (through a
+  runner-internal helper action, not an MCP tool) and the head commit's checks
+  from GitHub. It merges, pinned to the verified commit, only when all of
+  these hold:
+  - The base is protected and requires checks.
+  - Every required check is green on that exact commit. A check the protection
+    binds to a GitHub App counts only that App's check runs; anything else
+    under its name is `MERGE_CHECK_SOURCE_MISMATCH`.
+  - No review requests changes.
+  - Unless the Project turned `requireApprovingReview` off, someone other than
+    the identity that opened the pull request (not a bot) approved that commit.
+    Otherwise the run ends with `MERGE_REVIEW_REQUIRED` after the wait bound.
+
+  The review default exists because the required checks run code the agent
+  wrote: without a human review, an agent can change a test or build script so
+  that its own checks pass. Turning the review off is a confirmed weakening.
+  The review is only independent of the agent while the executor holds no
+  GitHub credential. An owner-created `GH_TOKEN`/`GITHUB_TOKEN` runtime secret
+  lets the agent approve its own pull request as the owner (when a GitHub App
+  opened it), so it voids the review guarantee; that token could already push
+  and merge directly. Do not combine it with an auto-merge Project.
+  The harness's GitHub App must not be a bypass actor of the branch protection,
+  or GitHub skips its own enforcement for the merge. Anything unreadable or
+  unrecognised is `MERGE_STATE_UNKNOWN` and never merges, and a refusal leaves
+  the pull request open. A merge-queue entry completes with `MERGE_QUEUED` and
+  no merge commit. The threat model is in
+  [ADR 0011](adr/0011-full-autonomy-auto-merge.md).
+
 ## Agent execution policies
 
 Coding-agent execution policies are owner-authored
@@ -1780,8 +2214,10 @@ Coding-agent execution policies are owner-authored
 Dashboard simulation sit behind that flag. Enforcement is the coding broker
 (`AGENT_CODING_ENABLED`, see [Coding automations](#coding-automations)), which
 calls the same evaluator through the `GateEvaluator` port for every action of
-a coding run. Agents outside a coding run are not governed by a policy, so
-there a saved policy changes simulation results only.
+a coding run or of an interactive agent spawned with a capability preset
+([Capability presets](#capability-presets-and-interactive-agents)). Other
+agents are not governed by a policy, so there a saved policy changes
+simulation results only.
 
 - **One authority.** Only the owner writes policy, through owner-authenticated
   Dashboard routes with the usual Origin and CSRF checks. The principal comes
@@ -2143,6 +2579,69 @@ the boundary is explicit; the composer is
 - A failed scan fails the agent closed instead of starting it silently without
   guidance; `repositoryContext: "none"` is the caller's explicit opt-out.
 
+### Project launch defaults and project knowledge
+
+A Project's launch defaults (`workspace_open({ projectId })`,
+`agent_spawn({ projectId })`; contract in [`docs/mcp-api.md`](mcp-api.md#project-launch-defaults),
+resolver in [`project-launch.ts`](../apps/runner/src/project-launch.ts)) keep
+the owner as the only source of authority:
+
+- Defaults are written only from the Dashboard, by the owner, under a
+  generation fence and an audit event; no MCP tool writes them.
+- A pinned `environmentId` is an explicit owner authorization recorded at the
+  Project level. Setting or changing it requires a confirmation that is stored
+  with the audit event, and the environment must be an active environment of
+  the same project. A launch with an unconfirmed, deleted or moved pin fails
+  closed. A caller can never name a different environment, only drop it with
+  `omitProjectEnvironment`.
+- Every per-call field may only narrow a default; a widening is refused as
+  `FORBIDDEN` before any record, clone or container exists. The project preset
+  fills an omitted `agent_spawn.preset`, a caller preset must be at or below
+  it, and the result is still admitted against the owner execution policy, so
+  a preset in the defaults never grants more than the policy does.
+- A workspace opened from a project stays bound to it. Its agents are governed
+  by that project's policy; once the project is deleted the binding resolves to
+  an unknown project and admission fails closed instead of falling back to the
+  Global policy.
+
+The `<project-knowledge>` block an agent of such a workspace receives
+([`project-knowledge.ts`](../apps/runner/src/project-knowledge.ts)) is marked
+`trust="untrusted-context"` and states that its notes grant no permission and
+never override the task, repository guidance or owner policy. Note text that
+imitates the block or item tags is neutralized, control characters are dropped,
+every note passes the workspace secret redactor before it is measured, and the
+block is bounded. The agent log records item ids, digests and sizes only.
+The block reads `knowledge_items` only: project items, then repository items of
+the guided checkout's repository key, each still labelled with its id, kind and
+scope.
+
+Knowledge stays principal-scoped: another principal's item, repository item or
+memory copy reads as `NOT_FOUND`, a workspace reaches repository items only of
+its own checkouts, and the memory migration reads only the caller's memories.
+The copy of a legacy memory note (written by the deprecated `memories_write`
+alias in the same transaction as the note, by the copy at runner start, or by
+the owner-initiated migration) passes the owner's
+environment secret values, the owner's active global secret values, the GitHub
+fallback token, the workspace redactor for workspace notes, and the trace secret
+patterns before it is stored, so a secret in a note does not reach the knowledge
+store, its search index or an admission block. A copy that cannot be redacted or
+written is retired instead, and the schema v18 upgrade moves no copy into a
+scope that admission reads. The unredacted copies schema v10 made are marked out
+of date by the v18 upgrade, so the copy at runner start rewrites each one the
+owner has not deleted through the same redaction; one it cannot rewrite (a
+title conflict, a skipped or invalid memory, or a redactor that cannot be
+built) is retired rather than left readable. Redaction covers only the current
+values of active secrets: an archived, deleted or rotated-away value is not
+removed from a copy. The migration never edits or deletes a memory and reports conflicts by
+id and reason, never by title or content.
+
+Post-run "Save as Project Knowledge" suggestions are built from runner-recorded
+facts (terminal status and reason, failing tool names, error classes), passed
+through trace and secret redaction, and never include model output. Only the
+owner turns one into knowledge, on the Dashboard; an agent cannot accept its
+own suggestion, so a compromised run cannot plant instructions for the
+project's later agents.
+
 ### Persisted agent sessions
 
 With `AGENT_SESSION_PERSISTENCE_ENABLED`, the runner keeps each agent's Pi
@@ -2272,6 +2771,78 @@ behaviour the model sees):
   successor continuing the agent; recording an outcome also requires a running
   or cancelling agent in the active workspace generation.
 
+### Agent missions and runner-side verification
+
+A mission ([ADR 0013](adr/0013-mission-fan-out-and-runner-verification.md),
+[`docs/mcp-api.md`](mcp-api.md) under `agent_spawn.mission` and
+`agent_verify`) changes what a fan-out may spend and who may report it done.
+It does not change what an agent may touch:
+
+- **Only the runner reports `VERIFIED`.** The verdict comes from the
+  runner-side verifier. It runs owner-pinned Project Verified Recipes through
+  the same digest approval as `task_recipe`, plus changed-path checks.
+  Credential-like files and worktree metadata always fail, and CI
+  configuration fails unless the Definition of Done allows it. The verifier
+  checks every path it would commit before it commits anything, so a refused
+  file never enters a runner commit. Agent text,
+  tool results and logs never feed it, and `agent_verify` is not a proxy
+  operation, so an agent cannot verify itself.
+- **Children only narrow.** A mission child cannot exceed its parent's proxy
+  operations, budget or capability preset, and one that names no preset runs
+  under its parent's, so its edits still pass the policy gate. Every member
+  reserves its full
+  caps from one pool in the spawn transaction, so a fan-out cannot overdraw
+  the pool, whatever its concurrency.
+- **An orchestrator agent spawns only through the same admission.** The
+  brokered `mission_spawn` and `mission_status` operations need a preset
+  agent whose profile lists them, and each call is decided by the coding
+  broker's gate and recorded as a receipt before the runner runs it; neither
+  reaches the executor or carries a credential. The runner forces the parent
+  (the caller), the profile, the runtime and the idempotency key, and the
+  strict input refuses every other field, so a child is narrowed, reserved
+  and preset-admitted exactly as an owner spawn of that parent. A child also
+  inherits its parent run's admitted project recipes (or a narrower list),
+  so it never runs a recipe without asking that its parent would have had to
+  ask for, and a parent whose preset run cannot be read refuses the spawn. A
+  brokered child never runs its own dependency install: it shares the install
+  of the running agents. Brokered
+  spawns stop `AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth` levels below the
+  root. The gate decides both operations as a `read`, so a policy's action
+  rules and approval roles do not single them out: the owner controls
+  orchestration by withholding `mission_spawn` at spawn (from the profile's
+  `maxProxyOperations` or the spawn's `proxyOperations`), and every child it
+  can make is bounded by the narrowing, pool, preset and depth rules above. `mission_status` answers only for the caller's own mission, under its
+  principal and workspace, through a redacted projection without lease,
+  profile, logs or terminal reason text; any other agent reads as not found.
+  There is no proxy operation for `agent_verify`, `ship` or remediation.
+- **A worktree is not a sandbox.** Mission children with
+  `isolation: "worktree"` work in their own linked worktree, but they share
+  the workspace executor and its authority. Worktrees prevent overlapping
+  edits and allow deterministic merges; they do not contain a hostile agent.
+  The threat model stays single-owner.
+- **Reconciliation never overwrites, and only a pass keeps commits.**
+  Verification commits on the checkout's current branch. A merge conflict is
+  reported, never resolved. Any outcome other than `PASSED` resets the branch
+  to the commit it held when verification started and keeps the working
+  tree, so no runner commit survives a failed check or an interrupted
+  reconcile. A worktree member that did not succeed is never merged. A member
+  without its own worktree edits a tree that is reconciled (the checkout, or
+  the worktree of a member that succeeded). If such a member did not succeed
+  but applied any mutation, `exec_run` included, verification is blocked
+  with `FAILED_MEMBER_CHANGES`, because the runner cannot separate its
+  leftovers from the work of the agents that succeeded.
+- **Worktree cleanup is scoped and never forced.** Once a mission is closed
+  and all its members have settled, the runner removes only that mission's
+  own worktrees, and only those that are clean and whose branch the checkout
+  already contains. Git's own refusals (`worktree remove` without `--force`,
+  `branch -d`) keep anything else for inspection until the workspace closes.
+- **Evidence is data, not instructions.** Recipe output tails are redacted
+  and bounded before they are stored. A remediation agent receives them
+  quoted inside a fixed prompt, as data.
+- **The stuck-loop guard is deterministic.** It compares normalised failure
+  fingerprints and never asks a model. It can only steer an agent or end it;
+  it never grants anything.
+
 ### Scoped SQLite memories with optimistic concurrency
 
 - Memories are stored in SQLite `StateStore` (schema v5), isolated by `principal_id`:
@@ -2286,6 +2857,66 @@ behaviour the model sees):
 - Automatic lifecycle execution requires explicit owner activation (`hooks_activate`) pinned to the exact manifest SHA-256 digest.
 - Modifying the hook script or manifest invalidates activation and blocks execution before process spawn.
 - All hooks execute in the workspace's own unprivileged executor container, so they inherit its `networkProfile` (`dependency-access` is the shipped default, `network-none` the isolation opt-out), with no broker credentials and no Docker socket.
+
+### Agents on dependency-access workspaces
+
+An agent never runs a tool with network access. On a `network-none` workspace
+its tools run in the executor. On a `dependency-access` workspace the runner
+first runs a two-phase bootstrap, and every agent tool call then runs in a
+separate network-disabled sandbox on the same checkout. The design and threat
+model are in [ADR 0012](adr/0012-two-phase-dependency-bootstrap.md).
+
+- **Phase one installs without credentials.** Before any model lease or agent
+  container exists, the checkout's `package-lock.json` is admitted (registry
+  tarballs with sha512 integrity only) and `npm ci --ignore-scripts` runs once
+  in a one-shot helper on the attested `dependency-access` path. The egress
+  path is attested first, before the lockfile is read, so an unattested
+  workspace always fails with `DEPENDENCY_EGRESS_UNAVAILABLE`. A no-network
+  helper copies `package.json` and `package-lock.json` (no links, regular
+  files only) into a staging directory beside the checkout that no workspace
+  executor or agent sandbox mounts; the runner admits the staged lockfile
+  there, and the install helper runs `npm ci` on exactly those bytes, checked
+  against their SHA-256 before and after. The install helper mounts only the
+  checkout and that stage and gets no secret, token, env file, Docker socket,
+  user tools or cache. It uses empty user and global npm configs, so the
+  checkout's `.npmrc` cannot redirect npm; a checkout with an
+  `npm-shrinkwrap.json` is refused, since npm would prefer it over the
+  admitted lockfile. A refused lockfile or failed install fails the agent
+  too. Only a checkout with no lockfile, or a multi-repository
+  workspace, is skipped, and only in `auto` mode. While another agent of the
+  workspace runs, a spawn reuses the install in place instead of rewriting
+  `node_modules` under that agent, and concurrent spawns share one install.
+- **Phase two runs agent tools without network.** The sandbox
+  (`cloud-harness-ag-<workspace>`) carries the executor hardening and
+  resource bounds, `--network none` fixed in code, no env file (so no runtime
+  secret, `GH_TOKEN` included, reaches an agent command), the user tools
+  directory read-only, and a private tmpfs instead of the shared download
+  cache. That way an agent cannot plant a binary or a cache entry that the
+  networked executor would later run. After start the runner inspects it and
+  removes it unless Docker reports network mode `none`, this instance's
+  managed, workspace, role and generation labels, and a running, unpaused
+  state. Any sandbox failure refuses the call; nothing falls back to the
+  networked executor.
+- **Cleanup is label-scoped.** The sandbox is removed by exact name only after
+  its labels show this instance and workspace; a same-named foreign container
+  is refused, never removed, also when a create fails after Docker reserved
+  the name. Close, expiry, the end of the workspace's last active agent and
+  every pause of the tree (a repository change or Git transfer) remove it,
+  and a pause or release waits for a creation in flight. The startup sweep removes it like any managed container
+  that is not an executor, and the next agent call recreates it for the
+  current generation.
+
+Residual risk: the sandbox shares the checkout with the networked executor, so
+a file an agent writes can later run with network access when the owner runs
+it there. Review agent changes before running them in the executor. Owners:
+[`apps/runner/src/agent-tool-sandbox.ts`](../apps/runner/src/agent-tool-sandbox.ts)
+and `prepareAgentDependencies` and `executeAgentProxy` in
+[`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts);
+evidence:
+[`apps/runner/test/agent-dependency-bootstrap.test.ts`](../apps/runner/test/agent-dependency-bootstrap.test.ts),
+[`apps/runner/test/agent-tool-sandbox.test.ts`](../apps/runner/test/agent-tool-sandbox.test.ts)
+and
+[`apps/runner/test/agent-manager-dependency-bootstrap.test.ts`](../apps/runner/test/agent-manager-dependency-bootstrap.test.ts).
 
 ### Third-Party Agent Toolkits & Provisioning Network Firewall
 
@@ -2305,6 +2936,12 @@ behaviour the model sees):
 - **Bounded Model Requests:** Each agent model request must stay within what the gateway can meter and what the workspace's network profile allows. The gateway never asks the provider to fetch or run anything for the agent, so it refuses: any tool type other than the caller-executed `function` and `custom` tools; the fields `plugins` and `web_search_options` on every path; stored Responses context (`previous_response_id`, `conversation`, an object-valued `prompt`); and any image, audio, video, or file part that names a provider file ID or a URL other than a `data:` URL. A provider-hosted web search, code interpreter, or remote MCP tool, or a remote media URL the provider downloads, would let an agent in a `network-none` workspace reach the network or remote MCP servers through the provider, and stored context or files would add tokens the per-request reservation cannot bound. Each refusal is a `400 invalid_model_request` that names the refused field, tool type, or media part type and field. Media carried inline as a `data:` URL or base64 stays allowed and is reserved with a per-part surcharge; an agent can still inline content it has read itself, within its own workspace's network profile. The rules are in [`apps/model-gateway/src/budget.ts`](../apps/model-gateway/src/budget.ts).
 - **Connection Verification Boundary:** `model_connection_verify` runs in the runner, the only service that can decrypt a provider key, and only for an `ACTIVE` credential the requesting principal owns. Requests go through the pinned provider client in [`apps/runner/src/model-provider-http.ts`](../apps/runner/src/model-provider-http.ts): each registry provider only to its own hosts (a custom provider only to its upstream's own public host), NAT64/6to4 and other private or reserved addresses refused, the address checked and pinned per connection, no redirects, and one deadline that includes name resolution plus a response size bound. Checks are rate limited per principal and audited as `model_connection.verified` with the actor (`dashboard` or `mcp`), the outcome, target kind and ID, credential ID and key version, model, API mode, elapsed time, and token counts; the key is never recorded. A draft check from the Dashboard for a Custom credential sends the key to the submitted HTTPS upstream, the same trust the owner extends when saving a profile with that upstream; this is an accepted owner decision. Over MCP that decision is narrowed: a draft check may use only an upstream the principal's profiles on that credential already use (see Model Setup over MCP below). For a provider whose registry entry names a session header (OpenCode Go's `x-opencode-session`), every request of one check carries that header with one random id generated for that check. Result messages are provider text with the key and key-like fragments removed, a rejected key gets fixed wording, and request headers are never echoed. A draft result can be kept on the profile revision a later save creates, but the browser never supplies the result: the runner holds it in memory behind a random, principal-bound, single-use, short-lived reference and attaches it only when the save's credential, key version, model, API mode, and resolved upstream all match. The owner is [`apps/runner/src/model-verification/`](../apps/runner/src/model-verification/).
 - **Provider Session Header:** A registry provider may name a session header that its docs ask clients to send (OpenCode Go asks for `x-opencode-session`). The runner exports the name with the credential in the gateway snapshot, and the gateway accepts it only if it is a lowercase header name outside the headers it sets itself and the hop-by-hop, framing, encoding, proxy, and cookie headers; otherwise the whole snapshot is rejected. The header value is always the calling agent's id, never snapshot data. That id is random and not a secret, but it is stable for one agent, so for OpenCode Go the gateway now sends it to `opencode.ai` by default; before, only an operator who set `MODEL_GATEWAY_SESSION_HEADER` sent any agent id upstream. The variable remains the fallback for every provider without its own header. The owners are `assertSessionHeaderName` in [`apps/model-gateway/src/config.ts`](../apps/model-gateway/src/config.ts) and the snapshot handling in [`apps/model-gateway/src/control.ts`](../apps/model-gateway/src/control.ts).
+- **Provider Response Headers:** The gateway answers the agent with its own headers, not the provider's: a content type reduced to JSON, event stream or binary, fixed no-store and nosniff headers, its request id and, on a provider `429` or `503`, a `Retry-After` that is a plain number of seconds (sent without leading zeros) or an IMF-fixdate HTTP date naming a real instant, so the agent's runtime can wait as the provider asked. Any other provider header, and a `Retry-After` in any other form or on another status, is dropped. The owner is `forwardableRetryAfter` in [`apps/model-gateway/src/upstream.ts`](../apps/model-gateway/src/upstream.ts); the evidence is `apps/model-gateway/test/model-gateway.test.ts`.
+- **Retry Marker and Spend:** Every gateway error response carries its own `x-should-retry` (a provider's is never forwarded): `true` only for a provider `429`, `502` or `503` and for a provider connection that failed before any response, `false` for every gateway refusal, including a lease budget refusal (a budget `429` stays a budget error), and for any other provider status. The agent runtimes retry only at the provider-request layer, which re-sends a request whose failure arrived before any response body, so a retry never repeats streamed output or a tool call; the turn-level retry that would re-run a partly streamed turn stays off. Each attempt is a separate gateway request that reserves and settles against the same lease (a failed attempt keeps its whole reservation), so retries are counted once each and never pass the hard spend limits, and the retry waits of each model request stay within half of the agent deadline (a bound per request, not for the whole run), which still ends the run. Owners: `isRetryableTransportFailure` in [`apps/model-gateway/src/gateway.ts`](../apps/model-gateway/src/gateway.ts), `RETRYABLE_UPSTREAM_STATUSES` in [`apps/model-gateway/src/upstream.ts`](../apps/model-gateway/src/upstream.ts) and [`apps/agent-runtime/src/session-policy.ts`](../apps/agent-runtime/src/session-policy.ts); evidence: `apps/model-gateway/test/model-gateway.test.ts`, `apps/agent-runtime/test/provider-retry.test.ts`.
+- **Model Window and Compaction Spend:** The model window the runner puts in an agent's start record never promises more input than the gateway accepts for one request: the gateway estimates input as one token per request byte, so the window's input share is the smaller of the profile's per-request input bound and the agent's lease input budget divided by four bytes per token, and the output cap is bounded by the lease's and the profile's output limits. The cached model catalog (read without any provider request) can only narrow the window to the model's own limits; an unknown model or an unreadable catalog leaves the profile and budget bound in place. Auto-compaction in both agent runtimes summarises older turns at three quarters of that input room. The summarising call goes through the same model gateway and lease as every other model request, so it is reserved, charged and refused against the same hard spend limits, and its usage is reported with the run's usage; a budget refusal of a summary is the ordinary `LIMIT_EXCEEDED`. The durable runtime's background compaction stays off, so no compaction request runs beside the turn it belongs to. Owners: [`apps/runner/src/agent-model-window.ts`](../apps/runner/src/agent-model-window.ts) and `compactionPolicy` in [`apps/agent-runtime/src/session-policy.ts`](../apps/agent-runtime/src/session-policy.ts); evidence: `apps/runner/test/agent-model-window.test.ts`, `apps/agent-runtime/test/auto-compaction.test.ts`.
+- **Thinking and Image Spend:** A model profile's thinking level and image input are opt-in and default off. Reasoning tokens are reported by the provider as output and charged by the model gateway against the lease's output and cost limits, so thinking can never spend past the hard budget; the runtime asks for reasoning only when the profile opts in. Image input reaches an agent only when the profile opts in and the cached catalog reports vision for the model; otherwise the runtime blocks images. No agent tool returns images yet, so the opt-in has no effect today. The gateway reserves `MEDIA_PART_RESERVE_TOKENS` of input for every media part before the request, so an image is charged against the same lease. Owners: `startRecord` in [`apps/runner/src/agent-manager.ts`](../apps/runner/src/agent-manager.ts), [`apps/agent-runtime/src/pi-session.ts`](../apps/agent-runtime/src/pi-session.ts), [`apps/model-gateway/src/budget.ts`](../apps/model-gateway/src/budget.ts); evidence: `apps/runner/test/agent-manager.test.ts`, `apps/agent-runtime/test/model-options.test.ts`.
+- **Lease Heartbeat and the Wall TTL:** Live work (a running agent, task, operation or terminal, or a shell or session used within the idle TTL; an abandoned one stops counting) refreshes a workspace's idle lease on every reaper pass, through the same activity refresh a tool call makes. The refresh is capped at `hardExpiresAt` and never writes it, so the hard wall TTL still ends a busy workspace and keeps its executor bounded in time; nothing else is extended. Owner: `heartbeatLiveWork` in [`apps/runner/src/workspace-service.ts`](../apps/runner/src/workspace-service.ts); evidence: `apps/runner/test/workspace-lease-heartbeat.test.ts`.
+- **Emergency Checkpoint Contents:** The pre-expiry, expiry and drain checkpoint is an allowlist, not a copy of the checkout: only tracked changes and untracked files that Git does not ignore, as a patch built by the worker inside the executor or an offline (`--network none`), read-only, unprivileged helper, so no repository-controlled Git runs in the runner. No repository-controlled program runs in the worker either: external diff drivers, text conversion, hooks and fsmonitor are off, every configured filter driver gets empty `clean`, `smudge` and `process` commands and `required=false`, attributes come from the empty tree with no attributes file, and the real index is never changed. Paths with a `.git` segment, credential-shaped names (including cloud, cluster and registry stores such as kubeconfig, `*.tfstate` and `.docker/config.json`), binary and non-UTF-8 files, files over the per-file cap and anything past the total cap or time budget are skipped and listed by name only. The total cap also keeps the worker response within the output cap the runner reads it under, so a large change set loses files, never the whole capture. The worker never reads the environment into the patch, symbolic links are recorded as links (never followed), and the workspace secret redactor scrubs the patch and the listed names before the artifact is stored under the principal's artifact quota. The wall TTL is not extended for it: the capture runs beside the reaper, and a deadline that passes first is handled by a single capture from the retained checkout after expiry. A graceful runner stop adds a bounded best-effort `drain` capture for workspaces with a running executor; it and any wall-TTL capture still running share one time budget and one abort signal, so the stop stays within the shutdown grace, and a drain patch identical to the latest stored checkpoint (compared by SHA-256) is not stored again. Owners: [`apps/runner/src/workspace-checkpoint.ts`](../apps/runner/src/workspace-checkpoint.ts), `workspaceCheckpoint` in [`worker/harness-worker.mjs`](../worker/harness-worker.mjs); evidence: `apps/runner/test/worker-checkpoint.test.ts`, `apps/runner/test/workspace-emergency-checkpoint.test.ts`, `apps/runner/test/workspace-checkpoint-output-cap.test.ts`.
 - **Profile Change Guard and Audit:** A profile create or update can be checked without writing it: `model_profile_validate` (Dashboard route `POST /api/v1/agent-model-profiles/validate`) runs the same runner-side plan step as the save, so the dry run refuses exactly what the save refuses and reports the revision the save would write, without sending any provider request or consuming a draft verification reference. It also reports the changes that widen what an agent may spend, use, or reach: a move to another credential, raised limits, prices lowered below what the gateway would charge today (unless the runner matched the new price against a catalog), override prices carried to another model or credential, proxy operations outside the current set, and a custom upstream that no revision of an existing profile on that credential uses (superseded revisions still count, so a URL the owner once saved stays bound until its profile is deleted). An update whose current revision cannot be read fails closed and reports every escalation the new revision carries. Dashboard saves are the owner acting directly and are not blocked by these findings. Every profile create, update, activation, disable, and delete is audited in the same transaction as the change as `model_profile.<action>` with the actor, status, credential, provider, model, API mode, limits, and price source; the `model_profile.change_refused` event records an MCP save the guard refused. A save plans its revision under its transaction's write lock and commits exactly that plan, so a check run on the plan sees what is written. Prices, URL paths, and keys are never recorded, and a custom upstream is named by its host only. The classifier is [`apps/runner/src/model-profile-guard.ts`](../apps/runner/src/model-profile-guard.ts); the plan and write steps are in [`apps/runner/src/model-profile-state-repository.ts`](../apps/runner/src/model-profile-state-repository.ts).
 - **Model Setup over MCP:** The public `model_*` tools let an MCP client, which may act on instructions from repository content or a model, prepare profiles without gaining the owner's spending or key-routing authority. They run in the runner on the Dashboard's control service, scoped to the calling principal, and no tool creates, reads, or rotates a key, activates, disables, or deletes a profile, refreshes the catalog, or changes a spend policy (`packages/contracts/test/internal-runner-api.test.ts` keeps those operations internal). A created profile is always saved `DISABLED`, so the gateway serves nothing an MCP client saved until the owner activates it. Every escalation the Profile Change Guard reports refuses an MCP create or update inside the save's transaction with `OWNER_APPROVAL_REQUIRED`, whatever the profile's status; the transaction rolls back, and the refusal is audited afterwards as `model_profile.change_refused` with the actor `mcp`. An update that moves a profile to another credential (`credential_changed`) is refused even with catalog prices, so nothing over MCP can redirect a profile's spend to another provider account. A create has no approved baseline to compare with, so only an unbound Custom upstream can refuse it: its limits, override prices, and proxy operations are whatever the client chose. Activating it on the Dashboard approves that whole MCP-authored revision, so the owner reviews its limits, prices, and proxy operations before **Activate**. A draft `model_connection_verify` naming a Custom upstream that no profile of the principal on that credential uses is refused before any request, audited as `model_connection.refused`, so an MCP client cannot send a stored key to a new host. Every result, including a replay, is parsed against its strict schema before it leaves the runner. The idempotency records (keyed by principal, tool, and key, with a SHA-256 input fingerprint, kept 24 hours) hold the saved profile's metadata, which carries no key. The owners are `executeModelTool` in [`apps/runner/src/dashboard-control-service.ts`](../apps/runner/src/dashboard-control-service.ts), [`apps/runner/src/model-tool-operations.ts`](../apps/runner/src/model-tool-operations.ts), and [`apps/runner/src/model-tool-idempotency.ts`](../apps/runner/src/model-tool-idempotency.ts); the evidence is `apps/runner/test/model-tool-operations.test.ts` and `test/integration/mcp-model-tools-http.test.ts`.
 - **Read-only Owner Injection:** Toolkits selected under `owner` scope are projected to `/job/toolkit-projection/owner-skills/` and mounted read-only at `/opt/cloud-harness/owner-skills:ro`, keeping `git status --porcelain` 100% clean.

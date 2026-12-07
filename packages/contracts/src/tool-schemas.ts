@@ -1,11 +1,17 @@
 import { z } from 'zod';
 import { AgentIdSchema, ExecutorNetworkProfileSchema, IdempotencyKeySchema, OperationIdSchema, RepositorySelectorSchema, SessionIdSchema, ShellIdSchema, SkillRevisionIdSchema, SkillSetIdSchema, TaskIdSchema, WorkspaceIdSchema } from './identifiers.js';
-import { AgentProxyOperationSchema, AgentRuntimeKindSchema, AgentStatusSchema, HookEventSchema, MemoryScopeSchema, ProvenanceSourceSchema, type RunnerOperation } from './runner-api.js';
+import { AgentDependencyBootstrapSchema, AgentProxyOperationSchema, AgentRuntimeKindSchema, AgentStatusSchema, HookEventSchema, MemoryScopeSchema, ProvenanceSourceSchema, type RunnerOperation } from './runner-api.js';
 import { SkillSuggestInputSchema } from './typesafe-schemas.js';
+import { ExecEnvSchema } from './exec-env.js';
+import { TaskRecipeNameSchema } from './task-recipes.js';
 import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
-import { GitHubRepositoryCreateInputSchema } from './github-repository-schemas.js';
+import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema } from './github-repository-schemas.js';
+import { CapabilityPresetSchema } from './capability-presets.js';
+import { CodingRemediateActionSchema, CodingShipActionSchema } from './coding-actions.js';
+import { ApprovalItemIdSchema } from './approvals-api.js';
+import { AgentIsolationSchema, AgentMissionSpawnSchema } from './agent-missions-api.js';
 import {
   ModelConnectionVerifyToolInputSchema,
   ModelProfileCreateToolInputSchema,
@@ -17,11 +23,13 @@ import {
 } from './model-tool-schemas.js';
 import { ModelCatalogSearchInputSchema } from './model-catalog-schemas.js';
 import { AgentTraceExportInputSchema, AgentTraceGetInputSchema, AgentTraceSpansInputSchema, AgentTracesListInputSchema } from './agent-traces-api.js';
+import { AgentEventTypeSchema } from './agent-events-api.js';
 import { PackagesApplyInputSchema, PackagesListInputSchema, PackagesPlanInputSchema, PackagesRemoveInputSchema, PackagesRollbackInputSchema, PackagesStatusInputSchema } from './package-schemas.js';
 import {
   JournalTypeSchema,
   KnowledgeItemIdSchema,
   KnowledgeKindSchema,
+  KNOWLEDGE_KINDS,
   KnowledgeLinkIdSchema,
   KnowledgeRelationSchema,
   KnowledgeScopeSchema,
@@ -87,7 +95,7 @@ const gitRefspec = z.string().min(1).max(512).refine((value) => {
   return /^[A-Za-z0-9._/-]+$/.test(destination);
 }, 'invalid Git branch push refspec');
 const sessionName = z.string().regex(/^[A-Za-z0-9._-]{1,80}$/);
-const EnvironmentIdSchema = z.string().regex(/^env_[A-Za-z0-9_-]{20,80}$/);
+export const EnvironmentIdSchema = z.string().regex(/^env_[A-Za-z0-9_-]{20,80}$/);
 const SkillFilterSchema = z.object({
   include: z.array(z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/)).max(128).optional(),
   exclude: z.array(z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/)).max(128).optional()
@@ -858,7 +866,8 @@ const githubActionInput = z.object({
   idempotencyKey: IdempotencyKeySchema.optional()
 });
 
-const profileId = z.string().regex(/^[A-Za-z0-9._-]{1,80}$/);
+export const AgentProfileSelectorSchema = z.string().regex(/^[A-Za-z0-9._-]{1,80}$/);
+const profileId = AgentProfileSelectorSchema;
 const uniqueProxyOperations = z.array(AgentProxyOperationSchema)
   .min(1)
   .max(AgentProxyOperationSchema.options.length)
@@ -887,6 +896,36 @@ export const COMMAND_MAX_TIMEOUT_MS = 300_000;
 /** A NUL byte cannot cross a process argv, so a command containing one is invalid input rather than a spawn failure. */
 const shellCommand = z.string().min(1).max(32_768).refine((value) => !value.includes('\0'), 'command must not contain NUL bytes');
 
+/**
+ * Bounds for a structured `exec_run` argv. They match the policy descriptor's command limits, so an argv
+ * the tool accepts is always one the policy gate can analyze token by token.
+ */
+export const EXEC_ARGV_LIMITS = Object.freeze({ maxTokens: 64, maxTokenLength: 512 });
+const ARGV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
+const argvToken = z.string().min(1).max(EXEC_ARGV_LIMITS.maxTokenLength)
+  .refine((value) => !value.includes('\0'), 'argv elements must not contain NUL bytes');
+/**
+ * An argv runs as one process with exactly these elements and no shell, so spaces, quotes and shell
+ * metacharacters inside an element are literal bytes of that one argument.
+ */
+export const ExecArgvSchema = z.array(argvToken).min(1).max(EXEC_ARGV_LIMITS.maxTokens)
+  .refine((argv) => !ARGV_ASSIGNMENT.test(argv[0] ?? ''), 'argv[0] must be a program, not a NAME=value assignment; pass environment variables in env');
+
+type ExecCommandShape = { command?: string | undefined; argv?: string[] | undefined; env?: Record<string, string> | undefined; privileged?: boolean | undefined };
+function refineExecCommand(input: ExecCommandShape, context: z.RefinementCtx): void {
+  const hasCommand = input.command !== undefined;
+  const hasArgv = input.argv !== undefined;
+  if (hasCommand === hasArgv) {
+    context.addIssue({ code: 'custom', path: hasArgv ? ['argv'] : ['command'], message: 'provide exactly one of command or argv' });
+  }
+  if (hasArgv && input.privileged === true) {
+    context.addIssue({ code: 'custom', path: ['privileged'], message: 'privileged commands take a shell command, not argv' });
+  }
+  if (input.env !== undefined && input.privileged === true) {
+    context.addIssue({ code: 'custom', path: ['env'], message: 'privileged commands cannot set environment variables' });
+  }
+}
+
 /** Two repositories entries naming the same remote, modulo case, a trailing slash, or `.git`, are one repository. */
 export function normalizedRepositoryUrlKey(value: string): string {
   try {
@@ -914,9 +953,44 @@ function refineSearchScope(input: { repositoryId?: string | undefined; scope?: '
   }
 }
 
+/**
+ * Interactive creates take an optional key. Omitted, the backend generates one, so the call is still
+ * recorded once; a retry without a key is a new operation. A caller-supplied key keeps strict replay
+ * semantics. Creates whose duplicate is costly or irreversible keep the key required, and so do
+ * agent spawns and messages: they spend model budget, so a retry after a lost response must not
+ * start a second agent or deliver a message twice.
+ */
+export const GENERATED_IDEMPOTENCY_KEY_OPERATIONS = [
+  'workspace_open', 'shell_open', 'sessions_open', 'tasks_run'
+] as const satisfies readonly RunnerOperation[];
+
+const GENERATED_KEY_OPERATIONS: ReadonlySet<string> = new Set(GENERATED_IDEMPOTENCY_KEY_OPERATIONS);
+
+/** A fresh key for a create the caller sent without one; it matches IdempotencyKeySchema. */
+export function generateIdempotencyKey(): string {
+  return `gen.${globalThis.crypto.randomUUID()}`;
+}
+
+/**
+ * Gives an interactive create a generated key when the caller omitted it, so every later step
+ * records the call exactly as a keyed one. Every backend that serves these tools applies it after
+ * validation. A caller-supplied key is kept unchanged; other operations are returned as validated.
+ */
+export function withGeneratedIdempotencyKey(operation: string, validated: Record<string, unknown>): Record<string, unknown> {
+  if (!GENERATED_KEY_OPERATIONS.has(operation) || typeof validated.idempotencyKey === 'string') return validated;
+  return { ...validated, idempotencyKey: generateIdempotencyKey() };
+}
+
+const optionalCreateKey = IdempotencyKeySchema.optional()
+  .describe('Optional. Pass the same key to make a retry return the original result; omitted, the server generates one and a retry without a key is a new operation.');
+
 const schemas = {
   workspace_open: z.object({
-    repositoryUrl: z.url().optional(), ref: gitArgument.optional(), idempotencyKey: IdempotencyKeySchema,
+    projectId: ProjectIdSchema.optional()
+      .describe('Open the workspace from a Project\'s owner-set defaults: its repositories, pinned environment, network profile, skill sets and toolkits. Fields passed alongside may only narrow those defaults (a subset of the repositories, read-only access, network-none, a subset of skill sets or toolkits); a widening field returns FORBIDDEN, and another principal\'s project returns NOT_FOUND.'),
+    omitProjectEnvironment: z.literal(true).optional()
+      .describe('With projectId, skip the environment the project pins, so no project secrets are injected.'),
+    repositoryUrl: z.url().optional(), ref: gitArgument.optional(), idempotencyKey: optionalCreateKey,
     repositories: z.array(WorkspaceRepositoryInputSchema).min(1).max(MAX_WORKSPACE_REPOSITORIES_LIMIT).optional()
       .describe('Open a multi-repository workspace: one independent checkout per entry under `repos/<alias>/`. Mutually exclusive with repositoryUrl and ref.'),
     primaryRepositoryAlias: RepositoryAliasSchema.optional()
@@ -942,8 +1016,17 @@ const schemas = {
     idleTtlSeconds: z.number().int().min(WORKSPACE_LIFECYCLE_BOUNDS.idleTtlSeconds.min).max(WORKSPACE_LIFECYCLE_BOUNDS.idleTtlSeconds.max).optional()
       .describe('Requested idle timeout in seconds, clamped to the granted lifetime. Omitted keeps the instance default idle timeout.')
   }).superRefine((input, context) => {
-    if ((input.repositoryUrl === undefined) === (input.repositories === undefined)) {
+    if (input.projectId === undefined && (input.repositoryUrl === undefined) === (input.repositories === undefined)) {
       context.addIssue({ code: 'custom', path: ['repositoryUrl'], message: 'provide either repositoryUrl or repositories, but not both' });
+    }
+    if (input.projectId !== undefined && input.repositoryUrl !== undefined && input.repositories !== undefined) {
+      context.addIssue({ code: 'custom', path: ['repositories'], message: 'provide either repositoryUrl or repositories, but not both' });
+    }
+    if (input.omitProjectEnvironment !== undefined && input.projectId === undefined) {
+      context.addIssue({ code: 'custom', path: ['omitProjectEnvironment'], message: 'omitProjectEnvironment requires projectId' });
+    }
+    if (input.omitProjectEnvironment !== undefined && input.environmentId !== undefined) {
+      context.addIssue({ code: 'custom', path: ['omitProjectEnvironment'], message: 'choose either environmentId or omitProjectEnvironment, not both' });
     }
     if (input.repositories !== undefined) {
       if (input.ref !== undefined) {
@@ -997,7 +1080,7 @@ const schemas = {
       skillSetIds.add(set.skillSetId);
     }
     const overrideNames = Object.keys(input.skillOverrides);
-    if (overrideNames.length > 0 && input.skillSets.length === 0 && input.toolkits.length === 0) {
+    if (overrideNames.length > 0 && input.skillSets.length === 0 && input.toolkits.length === 0 && input.projectId === undefined) {
       context.addIssue({
         code: 'custom',
         path: ['skillOverrides'],
@@ -1078,11 +1161,23 @@ const schemas = {
     files: z.array(z.object({
       path: relativePath,
       content: z.string().max(1_048_576),
-      expectedSha256: z.string().length(64).optional()
+      expectedSha256: z.string().length(64).optional(),
+      createOnly: z.boolean().optional()
+        .describe('Refuse the whole batch with CONFLICT, writing nothing, when this path already exists, including when it appears while the batch is being written. Requires atomic and cannot be combined with expectedSha256.')
     })).min(1).max(100),
     createParents: z.boolean().default(true),
     atomic: z.boolean().default(true),
     idempotencyKey: IdempotencyKeySchema.optional()
+  }).superRefine((input, context) => {
+    input.files.forEach((file, index) => {
+      if (file.createOnly !== true) return;
+      if (file.expectedSha256 !== undefined) {
+        context.addIssue({ code: 'custom', path: ['files', index, 'createOnly'], message: 'createOnly cannot be combined with expectedSha256' });
+      }
+      if (!input.atomic) {
+        context.addIssue({ code: 'custom', path: ['files', index, 'createOnly'], message: 'createOnly requires atomic' });
+      }
+    });
   }),
   files_apply_patch: z.object({ ...workspace, ...repository, path: relativePath, oldText: z.string().max(262_144), newText: z.string().max(262_144), expectedSha256: z.string().length(64).optional() }),
   files_delete: z.object({ ...workspace, ...repository, path: entryPath, recursive: z.boolean().default(false), expectedSha256: z.string().length(64).optional() }),
@@ -1094,13 +1189,26 @@ const schemas = {
   exec_run: z.object({
     ...workspace,
     ...repository,
-    command: shellCommand,
+    command: shellCommand.optional().describe('Shell command run by bash -lc. Provide exactly one of command or argv.'),
+    argv: ExecArgvSchema.optional().describe('Program and arguments run directly with no shell; each element is one literal argument. Provide exactly one of command or argv.'),
+    env: ExecEnvSchema.optional().describe('Extra environment variables from a closed allowlist (NODE_ENV, CI, FORCE_COLOR, GOFLAGS, PYTEST_ADDOPTS, VITEST_*); at most 16, values up to 1,024 characters. Loader, interpreter, shell, Git and credential-like keys are always refused.'),
     cwd: relativePath.default('.'),
     timeoutMs: z.number().int().min(100).max(COMMAND_MAX_TIMEOUT_MS).default(60_000),
     maxOutputBytes: z.number().int().min(1_024).max(1_048_576).default(262_144),
     privileged: z.boolean().default(false),
     approvalGrantToken: z.string().min(1).max(128).optional(),
     async: z.boolean().default(false)
+  }).superRefine(refineExecCommand),
+  task_recipe: z.object({
+    ...workspace,
+    ...repository,
+    action: z.enum(['list', 'run']),
+    name: TaskRecipeNameSchema.optional().describe('The recipe to run: test, lint, typecheck or build. Required for run, refused for list.'),
+    timeoutMs: z.number().int().min(100).max(COMMAND_MAX_TIMEOUT_MS).default(COMMAND_MAX_TIMEOUT_MS),
+    maxOutputBytes: z.number().int().min(1_024).max(1_048_576).default(262_144)
+  }).superRefine((value, context) => {
+    if (value.action === 'run' && value.name === undefined) context.addIssue({ code: 'custom', path: ['name'], message: 'run needs the recipe name' });
+    if (value.action === 'list' && value.name !== undefined) context.addIssue({ code: 'custom', path: ['name'], message: 'list takes no recipe name' });
   }),
   // `bash` deliberately has no `privileged` or `approvalGrantToken`: a strict object refuses them, so
   // privileged commands can only take the `exec_run` approval path.
@@ -1138,21 +1246,30 @@ const schemas = {
   agent_trace_get: AgentTraceGetInputSchema,
   agent_trace_spans: AgentTraceSpansInputSchema,
   agent_trace_export: AgentTraceExportInputSchema,
-  shell_open: z.object({ ...workspace, ...repository, cwd: relativePath.default('.'), idempotencyKey: IdempotencyKeySchema }),
+  shell_open: z.object({ ...workspace, ...repository, cwd: relativePath.default('.'), idempotencyKey: optionalCreateKey }),
   shell_io: z.object({ ...workspace, shellId: ShellIdSchema, input: z.string().max(65_536).optional(), cursor: z.string().max(256).optional(), waitMs: z.number().int().min(0).max(5_000).default(100) }),
   shell_close: z.object({ ...workspace, shellId: ShellIdSchema }),
   sessions_list: z.object({ ...workspace, ...pagination }),
-  sessions_open: z.object({ ...workspace, ...repository, name: sessionName, cwd: relativePath.default('.'), idempotencyKey: IdempotencyKeySchema }),
+  sessions_open: z.object({ ...workspace, ...repository, name: sessionName, cwd: relativePath.default('.'), idempotencyKey: optionalCreateKey }),
   sessions_io: z.object({ ...workspace, sessionId: SessionIdSchema, input: z.string().max(65_536).optional(), cursor: z.string().max(256).optional(), waitMs: z.number().int().min(0).max(5_000).default(100) }),
   sessions_close: z.object({ ...workspace, sessionId: SessionIdSchema }),
   tasks_list: z.object({ ...workspace, ...pagination }),
-  tasks_run: z.object({ ...workspace, ...repository, command: z.string().min(1).max(32_768), cwd: relativePath.default('.'), idempotencyKey: IdempotencyKeySchema, timeoutMs: z.number().int().min(100).max(86_400_000).default(900_000), dependsOn: z.array(TaskIdSchema).max(32).default([]) }),
+  tasks_run: z.object({ ...workspace, ...repository, command: z.string().min(1).max(32_768), cwd: relativePath.default('.'), idempotencyKey: optionalCreateKey, timeoutMs: z.number().int().min(100).max(86_400_000).default(900_000), dependsOn: z.array(TaskIdSchema).max(32).default([]) }),
   tasks_status: z.object({ ...workspace, taskId: TaskIdSchema, cursor: z.string().max(256).optional() }),
   tasks_cancel: z.object({ ...workspace, taskId: TaskIdSchema }),
   tasks_graph: z.object(workspace),
   operation_status: z.object({ operationId: OperationIdSchema, cursor: z.string().max(256).optional() }),
   operation_cancel: z.object({ operationId: OperationIdSchema }),
-  operation_wait: z.object({ operationId: OperationIdSchema, timeoutMs: z.number().int().min(100).max(300_000).default(60_000) }),
+  operation_wait: z.object({
+    operationId: OperationIdSchema.optional(),
+    approvalId: ApprovalItemIdSchema.optional(),
+    agentId: AgentIdSchema.optional(),
+    missionId: z.string().regex(/^msn_[A-Za-z0-9_-]{20,80}$/u).optional(),
+    timeoutMs: z.number().int().min(100).max(300_000).default(60_000)
+  }).superRefine((input, context) => {
+    const targets = [input.operationId, input.approvalId, input.agentId, input.missionId].filter((value) => value !== undefined);
+    if (targets.length !== 1) context.addIssue({ code: 'custom', path: ['operationId'], message: 'name exactly one of operationId, approvalId, agentId or missionId' });
+  }),
   git_status: z.object({ ...workspace, ...repository }),
   git_diff: z.object({ ...workspace, ...repository, staged: z.boolean().default(false), path: relativePath.optional(), cursor: z.string().max(256).optional(), limit: z.number().int().min(1).max(500_000).default(65_536), readAll: z.boolean().optional() }),
   git_log: z.object({ ...workspace, ...repository, limit: z.number().int().min(1).max(500).default(20), cursor: z.string().max(256).optional(), readAll: z.boolean().optional() }),
@@ -1295,6 +1412,7 @@ const schemas = {
   }),
   knowledge_create: z.object({
     ...workspace,
+    ...repository,
     kind: KnowledgeKindSchema.default('memory'),
     scope: KnowledgeScopeSchema.default('workspace'),
     projectId: ProjectIdSchema.optional(),
@@ -1336,6 +1454,7 @@ const schemas = {
   }),
   knowledge_list: z.object({
     ...workspace,
+    ...repository,
     kind: KnowledgeKindSchema.optional(),
     scope: KnowledgeScopeSchema.optional(),
     projectId: ProjectIdSchema.optional(),
@@ -1347,8 +1466,9 @@ const schemas = {
   }),
   knowledge_search: z.object({
     ...workspace,
+    ...repository,
     query: z.string().min(1).max(512),
-    kinds: z.array(KnowledgeKindSchema).max(2).optional(),
+    kinds: z.array(KnowledgeKindSchema).max(KNOWLEDGE_KINDS.length).optional(),
     scope: KnowledgeScopeSchema.optional(),
     projectId: ProjectIdSchema.optional(),
     journalType: JournalTypeSchema.optional(),
@@ -1381,7 +1501,7 @@ const schemas = {
     rootId: KnowledgeItemIdSchema.optional(),
     depth: z.number().int().min(1).max(3).default(1),
     maxNodes: z.number().int().min(1).max(200).default(50),
-    kinds: z.array(KnowledgeKindSchema).max(2).optional(),
+    kinds: z.array(KnowledgeKindSchema).max(KNOWLEDGE_KINDS.length).optional(),
     projectId: ProjectIdSchema.optional()
   }),
   deployments_list: z.object(workspace),
@@ -1419,6 +1539,7 @@ const schemas = {
   github_action: githubActionInput.pipe(githubActionUnion as unknown as z.ZodType<unknown, z.output<typeof githubActionInput>>),
   github_read: githubReadInput.pipe(githubReadUnion as unknown as z.ZodType<unknown, z.output<typeof githubReadInput>>),
   github_repository_create: GitHubRepositoryCreateInputSchema,
+  github_repositories_list: GitHubRepositoriesListInputSchema,
   secrets_list: z.object({
     ...workspace,
     environmentId: EnvironmentIdSchema.optional(),
@@ -1427,11 +1548,14 @@ const schemas = {
   }),
   agent_spawn: z.object({
     ...workspace,
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    projectId: ProjectIdSchema.optional()
+      .describe('Launch from a Project in one call: without workspaceId, a network-none workspace is opened from the project defaults first; with workspaceId, the workspace must belong to this project. The project preset, model profile, ship recipe and task recipes apply when the call omits them; a call may only narrow the preset and task recipes. Another principal\'s project returns NOT_FOUND.'),
     prompt: boundedUtf8Text(131_072),
     idempotencyKey: IdempotencyKeySchema,
-    // Required unless continueFrom is set; a continuation runs on its predecessor's profile.
+    // Omitted means the owner's default model profile; a continuation runs on its predecessor's profile.
     profileId: profileId.optional()
-      .describe('Model profile to run on. Required unless continueFrom is set; a continuation inherits the profile of the agent it continues and refuses a different one.'),
+      .describe('Model profile to run on. Omitted uses the default model profile the owner set on the Dashboard Models page, and fails with a configure remediation when none is set; a continuation inherits the profile of the agent it continues and refuses a different one.'),
     parentAgentId: AgentIdSchema.optional(),
     proxyOperations: uniqueProxyOperations,
     ttlSeconds: z.number().int().min(30).max(86_400).default(900),
@@ -1452,12 +1576,30 @@ const schemas = {
       .describe('A terminal agent of this workspace whose session the new agent continues; a pi-coding agent needs session persistence on the instance, a pi-durable agent needs the durable runtime enabled. The new agent gets a new id, container, lease, and budget.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     runtime: AgentRuntimeKindSchema.optional()
-      .describe('Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it.')
-  }).strict().superRefine((input, context) => {
-    if (input.profileId === undefined && input.continueFrom === undefined) {
-      context.addIssue({ code: 'custom', path: ['profileId'], message: 'profileId is required unless continueFrom is set' });
-    }
-  }),
+      .describe('Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable is refused unless the instance enables it.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    dependencyBootstrap: AgentDependencyBootstrapSchema.optional()
+      .describe('Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    preset: CapabilityPresetSchema.optional()
+      .describe('Capability preset to run under, bound to the owner policy. It must be at or below the preset the Global or Project policy binds; it unlocks the policy-gated brokered tools, and every action is decided by the policy gate and recorded. Omitted runs an ordinary agent without brokered tools.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    ship: CodingShipActionSchema.optional()
+      .describe('Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    mission: AgentMissionSpawnSchema.optional()
+      .describe('Make this root agent a mission: one shared budget pool (cost, input and output tokens, wall time, concurrent children) every agent of its lineage reserves from, and an optional Definition of Done of owner-pinned project recipes that agent_verify checks. Root agents only; needs AGENT_AUTONOMY_ENABLED.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    isolation: AgentIsolationSchema.optional()
+      .describe('worktree confines a mission child to its own linked worktree and branch, which agent_verify later merges in a fixed order; shared (the default) works in the parent checkout. A worktree child\'s own children share its worktree.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    recipes: z.array(TaskRecipeNameSchema).max(TaskRecipeNameSchema.options.length)
+      .refine((values) => new Set(values).size === values.length, 'recipes must be unique')
+      .optional()
+      .describe('Project launches only: restricts which owner-approved task recipes of the workspace repository this preset agent may run without asking, to a subset of the recipes the project lists (an empty list admits none). It never approves a recipe: each one still needs the owner approval at the digest the project pinned. Omitted keeps every recipe the project lists for that repository; a repository the project lists none for keeps the owner approvals alone. A recipe the project does not list is FORBIDDEN; one whose owner approval no longer pins the project digest refuses the spawn.'),
+    remediate: CodingRemediateActionSchema.optional()
+      .describe('Update the pull request an earlier ship run (runId) of this workspace opened, to address its failed checks or requested changes: once the agent finishes, the runner re-runs that run\'s verify command, commits on top of the branch head it recorded and moves the run\'s own agent/ branch from that commit with a compare-and-swap push, never a force push. The branch, commit, verify command and pull request come from the runner\'s record, not from this call. Needs preset ship-pr or full-autonomy and the update_branch class; excludes ship; attempts per pull request are bounded.')
+  }).strict(),
   agent_status: agentLookup,
   agent_result: agentLookup,
   agent_logs: z.object({
@@ -1465,6 +1607,16 @@ const schemas = {
     agentId: AgentIdSchema,
     cursor: decimalCursor.default('0'),
     limitBytes: z.number().int().min(1_024).max(262_144).default(65_536)
+  }).strict(),
+  agent_events: z.object({
+    ...workspace,
+    agentId: AgentIdSchema,
+    cursor: decimalCursor.default('0'),
+    limit: z.number().int().min(1).max(200).default(50),
+    limitBytes: z.number().int().min(1_024).max(262_144).default(65_536),
+    types: z.array(AgentEventTypeSchema).min(1).max(AgentEventTypeSchema.options.length)
+      .refine((values) => new Set(values).size === values.length, 'event types must be unique')
+      .optional()
   }).strict(),
   agent_message: z.object({
     ...workspace,
@@ -1474,6 +1626,13 @@ const schemas = {
     message: boundedUtf8Text(65_536)
   }).strict(),
   agent_cancel: z.object({ ...workspace, agentId: AgentIdSchema, reason: z.string().max(2_000).optional() }).strict(),
+  agent_verify: z.object({
+    ...workspace,
+    agentId: AgentIdSchema.describe('The mission root agent to verify.'),
+    idempotencyKey: IdempotencyKeySchema,
+    remediate: z.boolean().default(false)
+      .describe('On a recipe or path-check failure with budget left in the mission pool, spawn one remediation child (at most two per mission) fed the bounded failure evidence.')
+  }).strict(),
   agent_list: z.object({
     ...workspace,
     parentAgentId: AgentIdSchema.optional(),
@@ -1501,7 +1660,7 @@ const titles: Record<RunnerOperation, string> = {
   workspace_repos_finalize: 'Finalize several workspace repositories in order',
   files_list: 'List files', files_read: 'Read file', files_write: 'Write file', files_write_batch: 'Write batch files', files_apply_patch: 'Apply text patch', files_delete: 'Delete file or directory', files_move: 'Move file or directory', files_mkdir: 'Create directory', grep_search: 'Search workspace',
   symbols_search: 'Find symbol definitions', symbols_references: 'Find lexical symbol references',
-  exec_run: 'Run command', bash: 'Run bash command',
+  exec_run: 'Run command', bash: 'Run bash command', task_recipe: 'Project recipe',
   packages_plan: 'Plan managed package change', packages_apply: 'Apply managed package plan', packages_list: 'List managed packages', packages_status: 'Managed package status', packages_rollback: 'Roll back managed package', packages_remove: 'Uninstall managed package',
   model_provider_list: 'List model providers', model_catalog_search: 'Search model catalog', model_connection_verify: 'Check model connection',
   model_profile_list: 'List agent model profiles', model_profile_validate: 'Dry-run agent model profile change', model_profile_create: 'Create agent model profile',
@@ -1523,18 +1682,21 @@ const titles: Record<RunnerOperation, string> = {
   github_action: 'Create and manage GitHub issues, pull requests, native PR reviews, review threads, reviewers, merges, commit statuses, and Actions workflow runs',
   github_read: 'Read GitHub pull requests and their diffs, reviews, review threads, issues, commits, comparisons, files at a revision, releases, tags, refs, commit statuses, check runs, and Actions workflow runs',
   github_repository_create: 'Create a GitHub organization repository',
+  github_repositories_list: 'List GitHub repositories you can open',
   secrets_list: 'List available secrets',
   agent_spawn: 'Spawn coding agent',
   agent_status: 'Read coding agent status',
   agent_result: 'Read coding agent result',
   agent_logs: 'Read coding agent logs',
+  agent_events: 'Read coding agent events',
   agent_message: 'Message coding agent',
   agent_cancel: 'Cancel coding agent',
+  agent_verify: 'Verify coding agent mission',
   agent_list: 'List coding agents'
 };
 
 const descriptions: Record<RunnerOperation, string> = {
-  workspace_open: 'Clone an approved HTTPS repository and start an owner-bound, TTL-limited coding workspace. The result hardExpiresAt is a fixed deadline that no renewal or activity extends: the instance default lifetime, or the optional ttlSeconds clamped to the instance ceiling (workspace_capabilities.workspaceLifetime.maxWorkspaceLifetimeSeconds). The result lifetime block reports requestedSeconds, grantedSeconds, and capped, so a caller can stop before starting work the deadline cannot fit.',
+  workspace_open: 'Clone an approved HTTPS repository and start an owner-bound, TTL-limited coding workspace. The result hardExpiresAt is a fixed deadline that no renewal or activity extends: the instance default lifetime, or the optional ttlSeconds clamped to the instance ceiling (workspace_capabilities.workspaceLifetime.maxWorkspaceLifetimeSeconds). The result lifetime block reports requestedSeconds, grantedSeconds, and capped, so a caller can stop before starting work the deadline cannot fit. With projectId the Project defaults supply the repositories, pinned environment, skill sets and toolkits, and the result project block lists what was applied and narrowed.',
   workspace_list: 'List owner-visible workspace records with bounded cursor pagination.',
   workspace_status: 'Read the lifecycle state and metadata for one workspace.',
   workspace_capabilities: 'Inspect workspace and repository authorization capabilities (including issue and pull request operations mapped to github_action) without modifying state or minting tokens. githubRepositoryCreate reports whether github_repository_create is available and for which organizations; called without a workspaceId when no workspace is active, it returns only the principal-level blocks (workspaceId: null). workspaceLifetime (defaultLifetimeSeconds, maxWorkspaceLifetimeSeconds, minLifetimeSeconds, defaultIdleTtlSeconds) reports the lifetime the next workspace_open can be granted, with or without a workspace.',
@@ -1552,7 +1714,7 @@ const descriptions: Record<RunnerOperation, string> = {
   files_list: 'List one workspace directory with bounded cursor pagination.',
   files_read: 'Read a bounded byte range from a workspace file with its size, SHA-256, and continuation cursor.',
   files_write: 'Atomically create or replace a workspace file, optionally guarded by its current SHA-256.',
-  files_write_batch: 'Atomically write multiple workspace files in one call, automatically creating missing parent directories.',
+  files_write_batch: 'Atomically write multiple workspace files in one call, automatically creating missing parent directories. An entry marked createOnly refuses the whole batch when its path already exists.',
   files_apply_patch: 'Replace one unique exact text occurrence, optionally guarded by the file SHA-256.',
   files_delete: 'Delete one workspace file or directory, with explicit recursion and optional file hash guard.',
   files_move: 'Move or rename one workspace entry, optionally overwriting an existing file.',
@@ -1560,13 +1722,14 @@ const descriptions: Record<RunnerOperation, string> = {
   grep_search: 'Search workspace text with a bounded regular expression and optional path and glob filter. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
   symbols_search: 'Find bounded indexed symbol definitions by case-insensitive substring. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
   symbols_references: 'Find bounded lexical whole-word occurrences of a symbol in workspace text. scope "all" searches every repository checkout with attributed results and a cross-repository continuation cursor.',
-  exec_run: 'Run one bounded shell command in the workspace and return captured output.',
+  exec_run: 'Run one bounded command in the workspace and return captured output. Pass command for a bash -lc shell string, or argv for a program and literal arguments run with no shell.',
   packages_plan: 'Resolve one managed toolbox package change into an immutable plan without installing anything and without running package code (uv accepts wheels only; npm lifecycle scripts stay off unless allowed). ecosystem "npm" or "uv" (uv tools get their own managed Python); "apt" is not supported and returns NOT_SUPPORTED because system packages need a reviewed executor image variant. scope "owner" (default) makes the tool available to all your new workspaces and the bash toolbox target; scope "workspace" needs workspaceId and overrides the owner binding there. "instance" scope does not exist. If resolution is still running after about 20 seconds, the result is { resolutionId, state: "RESOLVING" } instead: poll packages_status with that resolutionId (and waitMs) until it is READY with the plan or FAILED. The plan lists the exact version, source, integrity, dependency count, size, binaries, conflicts, affected workspaces, and planDigest. approval "required" means an operator approves the plan in the Dashboard first; "unavailable" means this instance cannot approve plans. Use for durable CLI tools; use npm install or uv in a workspace for project dependencies. Off unless the operator sets PACKAGES_ENABLED=true.',
   packages_apply: 'Build an approved plan (planId with the exact planDigest from packages_plan) into an immutable release in an isolated builder, verify its file tree, and launch-check every binary without network. Returns an applyId immediately; poll packages_status with applyId. Replaying the same plan returns the same apply. A release is installed only when the apply reaches SUCCEEDED. Existing workspaces keep their mounted releases until they are recreated; new workspaces and the bash toolbox target use the new release.',
   packages_list: 'List managed package bindings (what each scope uses now) and verified releases, with versions, digests, sizes, binaries, and whether a release was built for an older executor image (stale). Set includeHistory to see earlier releases you can roll back to.',
   packages_status: 'Read a managed package apply by applyId (state, error code, bounded output tail, release id) or a plan resolution by resolutionId (RESOLVING, READY with the plan, or FAILED with its error), optionally waiting up to waitMs for it to change. Without either, summarize in-flight applies, plans waiting for approval, missing releases, and workspaces that need recreation to pick up a change.',
   packages_rollback: 'Point a managed package binding back to an earlier verified release from its history. Needs bindingId, releaseId, and the binding generation you last read (expectedGeneration); a moved generation returns STALE_GENERATION. Needs no new approval. Workspaces pick up the change when recreated.',
   packages_remove: 'Uninstall a managed package from one scope: deletes the binding (bindingId from packages_list, with its current generation as expectedGeneration) and its rollback history, and collects releases no retained workspace still mounts. A moved generation returns STALE_GENERATION; a running apply returns CONFLICT. Needs no approval. New workspaces and the bash toolbox stop seeing the tool at once; existing workspaces keep it until recreated. Reinstalling needs a new plan.',
+  task_recipe: 'List or run the project recipes (test, lint, typecheck, build) detected from the repository root: `npm run <name>` from package.json scripts, or `make <name>` from the Makefile. list returns each recipe with its state (approved, changed, suggested, missing), the detected argv and manifest digest, and the approval pin. run executes the detected argv with no shell, only when the owner approved that argv for the current manifest digest on the Dashboard (Settings, Agent policies); otherwise it returns OWNER_APPROVAL_REQUIRED with the recipe and runs nothing. A changed script needs approval again. This tool cannot approve.',
   bash: 'Run one bounded bash command. target "workspace" (default) uses the exec_run path in the workspace executor. target "toolbox" runs in a disposable no-network container with no workspace checkout, no secrets, and no workspaceId; it is available only when the operator enables packages. Both targets accept async: true for an operation handle. bash has no privileged mode: use exec_run with its approval flow for privileged commands.',
   model_provider_list: 'List the supported model providers (auth header modes, API modes and endpoints, catalog source) and your connected provider credentials as metadata (id, provider, status, key version, last check). Keys are never returned, and no tool creates, rotates, or reads one: the owner adds keys on the Dashboard. Optional provider narrows both lists.',
   model_catalog_search: 'Search the cached model catalog for one provider, optionally through your credential\'s models listing (credentialId). Prices are integer micro-USD per million tokens and are estimates; null means unknown, not free. A cold or stale cache may be filled from the provider, so the call can be slow. When saving a profile, use an entry\'s providerModelId as model and its pricing.provenance.sourceModelId as catalogPriceRef.sourceModelId to pin catalog-verified prices.',
@@ -1590,7 +1753,7 @@ const descriptions: Record<RunnerOperation, string> = {
   tasks_graph: 'Read the current managed-task dependency graph for a workspace.',
   operation_status: 'Query the execution state, progress, and terminal result of a long-running operation.',
   operation_cancel: 'Cancel an in-flight long-running operation.',
-  operation_wait: 'Wait for a long-running operation to reach a terminal state with a timeout.',
+  operation_wait: 'Wait, up to timeoutMs, for one target to change: a long-running operation (operationId) to finish, an approval (approvalId) to be decided, or an agent (agentId) to settle or park for a human. Observes only; it never decides an approval.',
   git_status: 'Read branch, index, and working-tree status for the workspace repository.',
   git_diff: 'Read a bounded staged or unstaged Git diff with cursor pagination and readAll convenience.',
   git_log: 'Read bounded recent commit metadata from the workspace repository with cursor pagination.',
@@ -1616,20 +1779,20 @@ const descriptions: Record<RunnerOperation, string> = {
   hooks_run: 'Execute one named repository-defined hook as a bounded shell command.',
   hooks_activate: 'Explicitly activate reviewed lifecycle hooks for a workspace by exact manifest digest.',
   hooks_deactivate: 'Deactivate enrolled lifecycle hooks for a workspace.',
-  memories_list: 'List Cloud Harness memory note names across owner, repository, and workspace scopes.',
-  memories_read: 'Read one bounded Cloud Harness memory note by name or ID.',
-  memories_write: 'Create or replace one scoped Cloud Harness memory note with optimistic concurrency.',
-  memories_search: 'Search scoped memory notes by literal text query and tag filters with bounded pagination.',
-  memories_delete: 'Delete one scoped memory note with generation guard.',
-  knowledge_create: 'Create a new scoped memory or chronological journal entry in the control plane with CAS generation 0.',
-  knowledge_read: 'Read one scoped knowledge item by stable ID with metadata, tags, and link relationships.',
-  knowledge_update: 'Atomically update title, content, or metadata of one knowledge item with CAS expectedGeneration.',
-  knowledge_delete: 'Soft-delete one knowledge item by ID with generation guard.',
-  knowledge_list: 'List knowledge items across scopes with project, journal-type, tag, and date filters.',
-  knowledge_search: 'Perform hybrid search combining FTS5 lexical matching and semantic vector similarity with 0–100 relevance scoring.',
-  knowledge_link: 'Create a typed relationship link between two knowledge items.',
-  knowledge_unlink: 'Remove a relationship link between two knowledge items.',
-  knowledge_graph: 'Traverse and query the bounded neighborhood knowledge graph for a root node.',
+  memories_list: 'List Cloud Harness memory note names across owner, repository, and workspace scopes. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.',
+  memories_read: 'Read one bounded Cloud Harness memory note by name or ID. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.',
+  memories_write: 'Create or replace one scoped Cloud Harness memory note with optimistic concurrency. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.',
+  memories_search: 'Search scoped memory notes by literal text query and tag filters with bounded pagination. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.',
+  memories_delete: 'Delete one scoped memory note with generation guard. Deprecated alias kept for compatibility: answers are unchanged, and each write is also copied into knowledge (kind memory), which agent launches read. Prefer knowledge_*.',
+  knowledge_create: 'Create one scoped knowledge item with CAS generation 0: kind memory (a fact), note, runbook (step-by-step procedure), or journal (chronological entry); scope owner, project, workspace, or repository (the workspace\'s primary or repositoryId checkout).',
+  knowledge_read: 'Read one scoped knowledge item by stable ID with metadata, tags, and link relationships. A repository item of a repository this workspace has not checked out answers NOT_FOUND.',
+  knowledge_update: 'Atomically update title, content, or metadata of one knowledge item with CAS expectedGeneration. A repository item of a repository this workspace has not checked out answers NOT_FOUND.',
+  knowledge_delete: 'Soft-delete one knowledge item by ID with generation guard. A repository item of a repository this workspace has not checked out answers NOT_FOUND.',
+  knowledge_list: 'List knowledge items across scopes with kind, project, journal-type, tag, and date filters; repository items come only from this workspace\'s repository.',
+  knowledge_search: 'Perform hybrid search combining FTS5 lexical matching and semantic vector similarity with 0–100 relevance scoring; repository items come only from this workspace\'s repository.',
+  knowledge_link: 'Create a typed relationship link between two knowledge items. A repository item of a repository this workspace has not checked out answers NOT_FOUND.',
+  knowledge_unlink: 'Remove a relationship link between two knowledge items. A repository item of a repository this workspace has not checked out answers NOT_FOUND.',
+  knowledge_graph: 'Traverse and query the bounded neighborhood knowledge graph for a root node; repository items come only from this workspace\'s checkouts.',
   deployments_list: 'List repository-defined deployment targets without running them.',
   deployments_run: 'Execute one named repository-defined deployment target with external-effect risk.',
   artifacts_snapshot: 'Preserve one workspace file as a principal-owned, TTL-retained artifact snapshot. With repositoryId the path resolves inside that checkout and the artifact records the repository as provenance.',
@@ -1640,13 +1803,16 @@ const descriptions: Record<RunnerOperation, string> = {
   github_action: 'Create GitHub issues (action: "issue_create"), list, view, comment on, update, and publish issues, manage labels, and list, view, create, update, comment on, review (native COMMENT/APPROVE/REQUEST_CHANGES reviews, inline file/line comments, review-thread reply/resolve/unresolve), assign reviewers, toggle draft/ready, merge, and auto-merge pull requests; create commit statuses on a SHA (commit_status_create: state, context, description, targetUrl); create and update check runs on a SHA (check_run_create: sha, name, status, conclusion, title, summary; check_run_update: checkRunId); dispatch a workflow on a ref with inputs (workflow_dispatch) and re-run only the failed jobs of a run (workflow_run_rerun_failed), in the repository bound to an owner-authorized workspace. Maps to advertised capabilities like operations.issueCreate, issueComment, pullRequestCreate, pullRequestReview, pullRequestMerge, commitStatusCreate, workflowDispatch, and workflowRunRerun; workspace_capabilities.githubActions is the authoritative action list. Supported actions: issue_create, issue_list, issue_view, issue_comment, issue_comment_update, issue_update, issue_publish, label_create, issue_labels_add, issue_labels_remove, pr_list, pr_view, pr_reviews, pr_review_threads, pr_create, pr_update, pr_comment, pr_review, pr_review_comment, pr_review_reply, pr_review_thread_resolve, pr_review_thread_unresolve, pr_reviewers_request, pr_reviewers_remove, pr_ready, pr_convert_to_draft, pr_merge, pr_auto_merge_enable, pr_auto_merge_disable, commit_status_create, check_run_create, check_run_update, workflow_dispatch, workflow_run_rerun_failed, commit_list, compare, release_list, tag_list, ref_get, commit_status_get, check_runs_list, workflow_runs_list, workflow_run_view. Writes that can duplicate a side effect accept an idempotencyKey. Prefer github_read for read-only actions: this tool is annotated destructive, so clients may ask for approval on every call. Atomic ref creation, compare-and-swap, and delete-if-match go through git_push leases, not this tool. Uses broker-managed GitHub App credentials via an ephemeral helper; GitHub tokens are never exposed to the workspace.',
   github_repository_create: 'Create a new repository owned by a GitHub organization, through the principal\'s GitHub App installation on that organization. Not bound to a workspace: it takes owner, name, visibility ("public" or "private", required), optional description, autoInit, gitignoreTemplate, licenseTemplate, and a required idempotencyKey. The installation must grant the Administration: write permission; write access to existing repositories does not count. Personal user accounts are not supported. Returns fullName, the immutable numeric repositoryId, htmlUrl, visibility, defaultBranch, created, and replayed. Replaying the same idempotencyKey with the same input returns the recorded result without calling GitHub again; the same key with different input fails with CONFLICT. An existing repository name fails with GITHUB_REPOSITORY_EXISTS, or with UNKNOWN_REMOTE_STATE when an earlier attempt with the same key did not record its outcome, and is never reported as success. Check workspace_capabilities.githubRepositoryCreate first: it lists the organizations where creation is available. Create a repository only when the user explicitly asked for one; the harness never deletes a repository it created.',
   github_read: 'Read-only GitHub access for the repository bound to an owner-authorized workspace. Annotated read-only and non-destructive, so clients may group or pre-allow it. Supported actions: pr_list, pr_view, pr_diff (per-file patches of a pull request with its base and head SHAs; page with the returned nextCursor until it is null; each file reports patchStatus included, unavailable_upstream when GitHub omits the patch, or exceeds_response_limit; filesUnavailableUpstream counts changed files GitHub does not list, so the diff is complete only when it is 0 on the last page; STALE_HEAD when the pull request moved since the cursor), pr_reviews (every review with its state and the latest state per reviewer, including CHANGES_REQUESTED), pr_review_threads (review threads with stable thread IDs), issue_list, issue_view, commit_list (history with sha, path, since, until filters), compare (base...head commits and changed files), file_read (one repository path at a branch, tag, or commit SHA given as sha, classified by its Git mode at the resolved commitSha: text content paged by byte offset with nextCursor, directory entries, a symlink target, or a submodule commit, and exists: false for a path absent at that commit; contentStatus binary or too_large instead of content when it cannot be returned as text; STALE_HEAD when the file changed since the cursor), release_list, tag_list, ref_get (current OID of refs/heads/... or refs/tags/..., or exists: false), commit_status_get (combined status and every status context for a SHA or ref), check_runs_list (check runs for a SHA or ref), workflow_runs_list (Actions runs filtered by workflow, headSha, branch, event, status), and workflow_run_view (one run with its jobs and conclusions). pr_diff and file_read exist only on github_read. Maps to operations.pullRequestList, pullRequestView, pullRequestDiff, pullRequestReviewList, issueList, issueView, commitList, compare, fileRead, releaseList, tagList, refGet, commitStatusRead, checkRunList, and workflowRunRead. Uses broker-managed GitHub App credentials via an ephemeral helper; GitHub tokens are never exposed to the workspace.',
+  github_repositories_list: 'List the GitHub repositories this principal can open with workspace_open, across the personal account and organizations, read live from GitHub. Not bound to a workspace. Sources follow the runner\'s credential order: the GitHub App installations bound to this principal (via "installation"; each call re-verifies them with GitHub, which also refreshes their stored repository grants; a bound installation is verified up to 1,000 repositories, past which its stored grants are shown with a warning), then the installations of this App the connected GitHub user can reach (via "user"). In owner-bearer mode the operator-configured installation is read directly. While a GitHub user is connected, only repositories that user can access are listed and access is capped at the user\'s permission; if the user\'s access cannot be read, nothing is listed and a warning says why. A GitHub App reaches only accounts where it is installed: unreachableAccounts names the user\'s own account and public organization memberships (private memberships are invisible to the App) that no installation reachable by the user covers, with installUrl when known; their public repositories still clone. Each repository reports fullName, repositoryUrl (pass it to workspace_open), access ("write" is the permission git_push needs, not a guarantee; repositories the user listing reports archived are "read"), via, and when known private, archived, defaultBranch. Optional owner and query filter; cursor and limit page the sorted result; refresh bypasses the 60-second per-principal cache, which is also dropped whenever the GitHub connection or a binding changes. One call reads for at most about 45 seconds; failures on one account, that time budget, and the listing bound (10,000 repositories) become warnings and set incomplete: true. Returns NOT_SUPPORTED when no GitHub App is configured. No credential is issued or returned to the caller; internally the runner mints short-lived installation tokens to read GitHub and may renew the stored user token.',
   secrets_list: 'List available global and environment secret names and descriptions without revealing secret values. Reference credentials by name in commands.',
-  agent_spawn: 'Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container.',
+  agent_spawn: 'Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container. With projectId (and no workspaceId) it opens a network-none workspace from the Project defaults and spawns in one call; project knowledge is placed before the task as untrusted, provenance-tagged context.',
   agent_status: 'Read the execution state, budgets, and terminal summary of one coding agent.',
-  agent_result: 'Read the runner verdict on one coding agent: outcome (never VERIFIED on the model\'s word), effect-ledger evidence, usage, and the next action. Needs AGENT_AUTONOMY_ENABLED on the instance.',
+  agent_result: 'Read the runner verdict on one coding agent: outcome (VERIFIED only from the runner-side agent_verify of a mission root, never on the model\'s word), effect-ledger evidence, usage, the mission pool and verification evidence, and the next action. Needs AGENT_AUTONOMY_ENABLED on the instance.',
   agent_logs: 'Read bounded streaming diagnostic and tool events from one coding agent.',
+  agent_events: 'Read typed, principal-scoped canonical events from one coding agent using monotonic byte-offset cursors, optional event-type filtering, and retention-gap reporting. Needs AGENT_EVENTS_V2 on the instance.',
   agent_message: 'Send an idempotent steering or follow-up message to a running coding agent.',
   agent_cancel: 'Cancel an in-flight coding agent and cascade cancellation to all its child agents.',
+  agent_verify: 'Run the runner-side verifier on a finished mission root: merge each worktree child branch into the checkout in a fixed order (a conflict is reported and reset, never overwritten), run the owner-pinned Definition of Done recipes, and check the changed paths. Only a PASSED verification makes agent_result report VERIFIED. Idempotent per idempotencyKey; needs AGENT_AUTONOMY_ENABLED.',
   agent_list: 'List coding agents in a workspace with bounded pagination.',
   agent_traces_list: 'List your durable coding-agent run traces, newest first, with KPI aggregates on the first page (state counts, tokens, cost, model-call p50/p95 latency and time to first token, per-profile cohorts). Filter by workspaceId, agentId, profileId, state, workflowId, and a since/until start-time window; page with the opaque cursor. Read-only. Traces outlive their workspace until retention removes them; a cursor whose position was removed fails with TRACE_EXPIRED. Returns FEATURE_DISABLED when the operator has not enabled agent traces.',
   agent_trace_get: 'Read one agent trace: state and finish reason, the immutable model profile revision, token and cost totals with their provenance, coverage, and the reconciliation of model-call spans against the agent usage ledger and the gateway settlement. Read-only; no prompts, model output, or tool arguments.',
@@ -1662,9 +1828,9 @@ const readOnly = new Set<RunnerOperation>([
   'git_status', 'git_diff', 'git_log', 'git_identity_status',
   'worktrees_list', 'skills_list', 'skills_read', 'hooks_list', 'memories_list', 'memories_read', 'memories_search',
   'knowledge_read', 'knowledge_list', 'knowledge_search', 'knowledge_graph', 'deployments_list',
-  'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read',
+  'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read', 'github_repositories_list',
   'packages_list', 'packages_status',
-  'agent_status', 'agent_result', 'agent_logs', 'agent_list',
+  'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_list',
   'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_spend_summary',
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
@@ -1672,13 +1838,13 @@ const destructive = new Set<RunnerOperation>([
   'workspace_close', 'workspace_recover', 'workspace_finalize', 'workspace_repos_finalize', 'workspace_repo_remove',
   'files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move',
   'exec_run', 'bash', 'shell_io', 'shell_close', 'sessions_io', 'sessions_close',
-  'tasks_run', 'tasks_cancel', 'operation_cancel',
+  'tasks_run', 'tasks_cancel', 'operation_cancel', 'task_recipe',
   'git_branch', 'git_checkout', 'git_pull', 'git_push', 'git_merge', 'git_rebase', 'git_identity_set',
   'worktrees_remove', 'skills_run', 'hooks_run', 'hooks_activate', 'hooks_deactivate', 'memories_write', 'memories_delete',
   'knowledge_create', 'knowledge_update', 'knowledge_delete', 'knowledge_link', 'knowledge_unlink',
   'deployments_run', 'artifacts_restore', 'artifacts_delete', 'github_action', 'github_repository_create',
   'packages_rollback', 'packages_remove',
-  'agent_spawn', 'agent_message', 'agent_cancel',
+  'agent_spawn', 'agent_message', 'agent_cancel', 'agent_verify',
   'model_profile_update'
 ]);
 const idempotent = new Set<RunnerOperation>([
@@ -1691,18 +1857,18 @@ const idempotent = new Set<RunnerOperation>([
   'worktrees_list', 'skills_list', 'skills_read', 'hooks_list', 'memories_list', 'memories_read', 'memories_search', 'memories_write',
   'knowledge_create', 'knowledge_read', 'knowledge_update', 'knowledge_delete', 'knowledge_list', 'knowledge_search', 'knowledge_link', 'knowledge_unlink', 'knowledge_graph',
   'deployments_list',
-  'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read',
+  'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read', 'github_repositories_list',
   'packages_apply', 'packages_list', 'packages_status', 'packages_rollback',
-  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_message', 'agent_cancel', 'agent_list',
+  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list', 'agent_verify',
   'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
   'model_spend_summary',
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
 const openWorld = new Set<RunnerOperation>([
-  'workspace_open', 'workspace_repo_add', 'workspace_finalize', 'workspace_repos_finalize', 'exec_run', 'bash', 'shell_io', 'sessions_io', 'tasks_run',
-  'git_fetch', 'git_pull', 'git_push', 'skills_run', 'skill_suggest', 'hooks_run', 'deployments_run', 'github_action', 'github_read', 'github_repository_create',
+  'workspace_open', 'workspace_repo_add', 'workspace_finalize', 'workspace_repos_finalize', 'exec_run', 'bash', 'shell_io', 'sessions_io', 'tasks_run', 'task_recipe',
+  'git_fetch', 'git_pull', 'git_push', 'skills_run', 'skill_suggest', 'hooks_run', 'deployments_run', 'github_action', 'github_read', 'github_repository_create', 'github_repositories_list',
   'packages_plan', 'packages_apply',
-  'agent_spawn', 'agent_message',
+  'agent_spawn', 'agent_message', 'agent_verify',
   'model_catalog_search', 'model_connection_verify'
 ]);
 
