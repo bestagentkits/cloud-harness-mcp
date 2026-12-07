@@ -8,7 +8,7 @@ import { isSecretPath, pathSegments } from './sensitive-paths.js';
  * is redacted for credential-shaped text before it is cut, and the cut lands on a line boundary when one
  * exists, so no cut can split a secret the redactor would have matched. A credential-like path is never
  * previewed, and an entry whose base or staged text holds a private key anywhere (a marker line, a
- * base64-encoded PEM, a private JWK) is withheld: a hunk inside a key carries only body lines, which no
+ * base64-encoded PEM, a PuTTY key file, a private JWK) is withheld: a hunk inside a key carries only body lines, which no
  * pattern can recognise once the BEGIN line is cut away. A bare base64 key body with no marker at all
  * cannot be recognised.
  */
@@ -24,6 +24,8 @@ const PRIVATE_KEY_MARKER = /-{4,5} ?(?:BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: 
  * stored base64-encoded, such as a Kubernetes Secret's `tls.key`, under any field name.
  */
 const BASE64_PEM_MARKER = /LS0tLS1CRUdJT|0tLS0tQkVHSU|tLS0tLUJFR0lO/u;
+/** A PuTTY key file (`PuTTY-User-Key-File-3: ssh-ed25519`), whose private lines carry no marker of their own. */
+const PUTTY_KEY_MARKER = /PuTTY-User-Key-File-\d+[ \t]*:/u;
 /**
  * A JSON Web Key with a private member: `kty` together with `d`, as JSON, as an escaped JSON string
  * (`\"kty\"`) or as YAML (`kty:`).
@@ -72,6 +74,7 @@ export function bundleEntryPreview(entry: PreviewEntry, budget: number): Approva
 /** True when a full text carries a private key in a form a hunk could show part of. */
 function holdsPrivateKey(text: string): boolean {
   return PRIVATE_KEY_MARKER.test(text)
+    || PUTTY_KEY_MARKER.test(text)
     || BASE64_PEM_MARKER.test(text)
     // A base64 key wrapped at a fixed width may split the marker across lines.
     || BASE64_PEM_MARKER.test(text.replace(/\s+/gu, ''))

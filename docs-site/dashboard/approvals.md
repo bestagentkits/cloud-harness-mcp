@@ -72,8 +72,8 @@ a short diff preview of the changed lines with a few lines of context. Credentia
 in a preview is replaced by `[REDACTED]` before it is shortened, and a long preview ends
 with a note that it was cut. No preview is shown for a credential file (such as `.env` or a
 key file), for a file that contains a private key anywhere, even if the edit is elsewhere in it
-(including a base64-encoded key, such as `tls.key` in a Kubernetes Secret, and a private JSON
-Web Key), for binary files, or once the bundle's preview space is used up; the card says why
+(including a base64-encoded key, such as `tls.key` in a Kubernetes Secret, a PuTTY key under any
+file name, and a private JSON Web Key), for binary files, or once the bundle's preview space is used up; the card says why
 instead. A raw key body stored without its `BEGIN` line or any encoding marker cannot be
 recognised and is previewed like ordinary text, so keep keys in credential files. Previews are shown as plain
 text and are not kept in browser storage. If you need to read more of a change before it
