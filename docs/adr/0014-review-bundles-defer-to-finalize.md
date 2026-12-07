@@ -164,7 +164,9 @@ builds one unified hunk per entry, redacts credential-shaped text across the
 whole hunk before any cut, and cuts at a line boundary within a per-entry and
 a per-bundle character budget. It withholds the preview, with a reason, for a
 credential-like path, an entry whose base or staged text holds a private key
-marker anywhere (a hunk inside a key would show only body lines), binary
+anywhere (a marker line, a base64-encoded PEM or a private JWK; a hunk inside a
+key would show only body lines, and a bare key body with no marker cannot be
+recognised), binary
 content, a base it did not keep, or an exhausted budget. Lists, events and MCP
 tools still never carry content, and the decision, digest and apply fences are
 unchanged

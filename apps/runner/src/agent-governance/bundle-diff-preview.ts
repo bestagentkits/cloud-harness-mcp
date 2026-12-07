@@ -7,13 +7,26 @@ import { isSecretPath, pathSegments } from './sensitive-paths.js';
  * changed region (common leading and trailing lines trimmed, a few lines of context kept). The whole hunk
  * is redacted for credential-shaped text before it is cut, and the cut lands on a line boundary when one
  * exists, so no cut can split a secret the redactor would have matched. A credential-like path is never
- * previewed, and an entry whose base or staged text holds a private key block anywhere is withheld: a hunk
- * inside a key carries only body lines, which no pattern can recognise once the BEGIN line is cut away.
+ * previewed, and an entry whose base or staged text holds a private key anywhere (a marker line, a
+ * base64-encoded PEM, a private JWK) is withheld: a hunk inside a key carries only body lines, which no
+ * pattern can recognise once the BEGIN line is cut away. A bare base64 key body with no marker at all
+ * cannot be recognised.
  */
 
 const CONTEXT_LINES = 3;
-/** PEM, OpenSSH, encrypted and PGP (`PRIVATE KEY BLOCK`) private keys, BEGIN or END line, any case. */
-const PRIVATE_KEY_MARKER = /-----(?:BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/iu;
+/**
+ * PEM, OpenSSH, encrypted, PGP (`PRIVATE KEY BLOCK`) and RFC 4716 (`---- BEGIN SSH2 ... ----`) private
+ * keys, BEGIN or END line, any case.
+ */
+const PRIVATE_KEY_MARKER = /-{4,5} ?(?:BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)? ?-{4,5}/iu;
+/**
+ * `-----BEGIN` in base64 at each of the three byte alignments, only the characters it fixes: a PEM
+ * stored base64-encoded, such as a Kubernetes Secret's `tls.key`, under any field name.
+ */
+const BASE64_PEM_MARKER = /LS0tLS1CRUdJT|0tLS0tQkVHSU|tLS0tLUJFR0lO/u;
+/** A JSON Web Key with a private member: `"kty"` together with `"d"`. */
+const JWK_TYPE = /["']kty["'][ \t]*:/u;
+const JWK_PRIVATE = /["']d["'][ \t]*:/u;
 
 export type PreviewEntry = {
   path: string;
@@ -41,7 +54,7 @@ export function bundleEntryPreview(entry: PreviewEntry, budget: number): Approva
     const before = entry.baseSha256 === null ? '' : entry.baseContent;
     if (before === null) return withheld('unavailable');
     if (before.includes('\0') || entry.content.includes('\0')) return withheld('binary');
-    if (PRIVATE_KEY_MARKER.test(before) || PRIVATE_KEY_MARKER.test(entry.content)) return withheld('credential_content');
+    if (holdsPrivateKey(before) || holdsPrivateKey(entry.content)) return withheld('credential_content');
     const limit = Math.min(APPROVAL_DETAIL_LIMITS.maxPreviewChars, budget);
     if (limit <= 0) return withheld('budget');
     const redacted = redactSecretPatterns(unifiedHunk(before, entry.content));
@@ -51,6 +64,11 @@ export function bundleEntryPreview(entry: PreviewEntry, budget: number): Approva
   } catch {
     return withheld('unavailable');
   }
+}
+
+/** True when a full text carries a private key in a form a hunk could show part of. */
+function holdsPrivateKey(text: string): boolean {
+  return PRIVATE_KEY_MARKER.test(text) || BASE64_PEM_MARKER.test(text) || (JWK_TYPE.test(text) && JWK_PRIVATE.test(text));
 }
 
 function withheld(reason: Extract<ApprovalDiffPreview, { state: 'withheld' }>['reason']): ApprovalDiffPreview {

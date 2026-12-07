@@ -368,8 +368,30 @@ describe('secret pattern redaction of credential-named fields', () => {
     expect(redacted).toContain('[REDACTED]');
   });
 
-  it('leaves fields with ordinary names alone', () => {
+  it('leaves fields with ordinary names alone, including names that only contain a credential word', () => {
     expect(redactSecretPatterns('{"name": "app", "port": 8080}')).toBe('{"name": "app", "port": 8080}');
+    const text = '{"keywords": "a, b", "primaryKey": "id", "monkey": 1, "tokens_used": 12, "passwordHint": "pet"}';
+    expect(redactSecretPatterns(text)).toBe(text);
+  });
+
+  it('keeps the key, its closing quote and the value quotes, and replaces only the value', () => {
+    expect(redactSecretPatterns(`{"apiKey": "${secret}", "name": "app"}`)).toBe('{"apiKey": "[REDACTED]", "name": "app"}');
+    expect(redactSecretPatterns(`{'client_secret':'${secret}'}`)).toBe(`{'client_secret':'[REDACTED]'}`);
+    expect(redactSecretPatterns(`API_TOKEN=${secret}\nname=app`)).toBe('API_TOKEN=[REDACTED]\nname=app');
+    expect(redactSecretPatterns(`{"token": "a\\"${secret}"}`)).toBe('{"token": "[REDACTED]"}');
+  });
+
+  it('never lets the separator cross a line', () => {
+    expect(redactSecretPatterns('password:\nname: app\n')).toBe('password:\nname: app\n');
+    expect(redactSecretPatterns(`tls.key: ${secret}\n`)).toBe('tls.key: [REDACTED]\n');
+  });
+
+  it('redacts a long value whole, quoted or not, with no tail in clear', () => {
+    for (const text of [`token=${'A'.repeat(5_000)}TAIL`, `"secret": "${'B'.repeat(5_000)} TAIL"`, `password: '${'C'.repeat(5_000)}TAIL'`]) {
+      const redacted = redactSecretPatterns(text);
+      expect(redacted).toContain('[REDACTED]');
+      expect(redacted).not.toContain('TAIL');
+    }
   });
 });
 

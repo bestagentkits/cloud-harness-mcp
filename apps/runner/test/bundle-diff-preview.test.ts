@@ -57,6 +57,46 @@ describe('review bundle diff previews', () => {
     expect(bundleEntryPreview(edit('notes.txt', 'a\n', 'b\n'), 10_000)).toMatchObject({ state: 'shown' });
   });
 
+  it('withholds a base64-encoded PEM under any field name, at every byte alignment', () => {
+    const pem = ['-----BEGIN RSA PRIVATE KEY-----', ...Array.from({ length: 40 }, (_, index) => `MIIEowIBAAKCAQEA${String(index).padStart(4, '0')}${'q'.repeat(40)}`), '-----END RSA PRIVATE KEY-----', ''].join('\n');
+    const b64 = Buffer.from(pem).toString('base64');
+    expect(b64.length).toBeGreaterThan(2_000);
+    const secret = (field: string, value: string) => ['apiVersion: v1', 'kind: Secret', 'type: kubernetes.io/tls', 'data:', `  ${field}: ${value}`, '  tls.crt: Zm9v', ''].join('\n');
+    for (const field of ['tls.key', 'server.pem', 'blob']) {
+      const preview = bundleEntryPreview(edit('deploy/secret.yaml', '', secret(field, b64), false), 10_000);
+      expect(preview).toEqual({ state: 'withheld', reason: 'credential_content' });
+    }
+    // The same key as an edit of the value's middle, and shifted by one and two bytes.
+    const changed = `${b64.slice(0, 1_000)}AAAA${b64.slice(1_004)}`;
+    expect(bundleEntryPreview(edit('deploy/secret.yaml', secret('server.pem', b64), secret('server.pem', changed)), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    for (const shift of ['x', 'xy']) {
+      const shifted = Buffer.from(`${shift}${pem}`).toString('base64');
+      expect(bundleEntryPreview(edit('notes.txt', '', `blob: ${shifted}\n`, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    }
+  });
+
+  it('withholds RFC 4716 and JWK private keys', () => {
+    const ssh2 = '---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nComment: "k"\nP2/56wAAAi4AAAA3aWYtbW9kbn\n---- END SSH2 ENCRYPTED PRIVATE KEY ----\n';
+    expect(bundleEntryPreview(edit('notes.txt', '', ssh2, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    const jwk = '{\n  "kty": "EC",\n  "crv": "P-256",\n  "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",\n  "d": "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"\n}\n';
+    expect(bundleEntryPreview(edit('keys/signing.json', '', jwk, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    const publicJwk = jwk.replace(/,\n {2}"d": "[^"]*"/u, '');
+    expect(bundleEntryPreview(edit('keys/signing.json', '', publicJwk, false), 10_000)).toMatchObject({ state: 'shown' });
+  });
+
+  it('redacts a long credential value whole, leaving no tail in clear', () => {
+    const tail = 'TAILSECRET';
+    const value = `${'Z'.repeat(3_000)}${tail}`;
+    const preview = bundleEntryPreview(edit('src/settings.conf', '', `token=${value}\nname="${'Y'.repeat(2_000)}${tail}"\npassword: "${'W'.repeat(2_000)}${tail}"\n`, false), 10_000);
+    expect(preview.state).toBe('shown');
+    const text = preview.state === 'shown' ? preview.text : '';
+    expect(text).toContain('token=[REDACTED]');
+    expect(text).toContain('password: "[REDACTED]"');
+    expect(text.match(new RegExp(tail, 'gu'))).toHaveLength(1);
+    expect(text).not.toContain('Z');
+    expect(text).not.toContain('W');
+  });
+
   it('shares one budget across the bundle and withholds entries past it', () => {
     const big = Array.from({ length: 1_000 }, (_, index) => `row ${index}`).join('\n');
     const entries = Array.from({ length: 12 }, (_, index) => edit(`src/f${index}.ts`, '', big, false));

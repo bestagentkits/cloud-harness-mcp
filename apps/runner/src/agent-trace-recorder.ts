@@ -144,8 +144,9 @@ const MAX_SPAN_NAME = 128;
 const REDACTED = '[REDACTED]';
 const SENSITIVE_KEY = /authorization|api[-_]?key|token|lease|secret|credential|cookie|password|passwd|private[-_]?key|session|header|env/iu;
 /**
- * Every quantifier is bounded, so each pattern does bounded work per start position and a string is
- * matched in linear time. Strings are also cut to REDACT_MAX_CHARS before matching.
+ * Each pattern does bounded work per start position before it commits to a match, and an unbounded
+ * value run is consumed once, so a string is matched in linear time. Trace strings are also cut to
+ * REDACT_MAX_CHARS before matching.
  */
 const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,4096}?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/gu,
@@ -155,8 +156,11 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\bxox[abprs]-[A-Za-z0-9-]{10,255}/gu,
   /\bAKIA[0-9A-Z]{16}\b/gu,
   /\beyJ[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}/gu,
-  // The name may be quoted (`"apiKey": "…"`, `'password': …`), so a closing quote may precede the separator.
-  /\b([A-Za-z0-9_]{0,64}(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]{0,64})["']?\s{0,8}[=:]\s{0,8}("[^"]{0,512}"|'[^']{0,512}'|[^\s,;&]{1,512})/giu
+  // A credential-named field: the whole name ends in a credential word (`apiKey`, `DB_PASSWORD`,
+  // `tls.key`), so `keywords` and `primaryKey` stay visible. The name may be quoted, and the
+  // separator never crosses a line. The value is consumed whole, never cut at a length: a quoted
+  // value up to its closing quote or the end of the line, an unquoted one up to a delimiter.
+  /\b([A-Za-z0-9_]{0,64}?(?:token|secret|password|passwd|credentials?|apikey|(?:api|access|secret|private|signing|encryption|client|auth|master|license|session|account|ssh)[_-]?key)|key)(["']?[ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;&]+)/giu
 ];
 /**
  * Longest string prefix the redactor matches. Redaction feeds only the preview, which is at most 512
@@ -219,7 +223,11 @@ export function redactTraceText(text: string): string {
 export function redactSecretPatterns(text: string): string {
   let output = text;
   for (const pattern of SECRET_PATTERNS) {
-    output = output.replace(pattern, (match: string, prefix: unknown) => {
+    output = output.replace(pattern, (match: string, prefix: unknown, separator: unknown, value: unknown) => {
+      if (typeof prefix === 'string' && typeof separator === 'string' && typeof value === 'string') {
+        const quote = value[0] === '"' || value[0] === "'" ? value[0] : '';
+        return `${prefix}${separator}${quote}${REDACTED}${quote}`;
+      }
       if (typeof prefix === 'string' && /^(?:bearer|basic)$/iu.test(prefix)) return `${prefix} ${REDACTED}`;
       if (typeof prefix === 'string' && prefix.length > 0 && match.startsWith(prefix)) return `${prefix}=${REDACTED}`;
       return REDACTED;
