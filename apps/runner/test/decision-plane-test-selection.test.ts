@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { DecisionAnswer } from '@cloud-harness/contracts';
 import { DecisionPlane, type DecisionProvider, type DecisionTrace, type ProviderEvaluation } from '../src/decision-plane/decision-plane.js';
-import { selectTests, selectionFromAnswers, testSelectionDecisionRequest } from '../src/decision-plane/test-selection.js';
+import { JEV_MAX_BODY_BYTES, JevDecisionProvider } from '../src/decision-plane/jev-provider.js';
+import { TEST_SELECTION_CANDIDATE_BYTES, selectTests, selectionFromAnswers, testSelectionDecisionRequest } from '../src/decision-plane/test-selection.js';
 
 const SECRET = 'Q7wZr2Lp9XvK4mTn8BcY1dHs6JfG3aEu';
 
@@ -34,16 +35,42 @@ const candidates = ['test/api.test.ts', 'test/runner.test.ts', 'test/dashboard.t
 const input = { changedPaths: ['apps/runner/src/workspace-service.ts'], hunks: ['@@ -1 +1 @@\n-old\n+new'], candidates };
 
 describe('test-selection request', () => {
-  it('addresses candidates by position and bounds every text', () => {
+  const escapedBytes = (value: string) => Buffer.byteLength(JSON.stringify(value), 'utf8') - 2;
+
+  it('addresses candidates by position and bounds every text in escaped UTF-8 bytes', () => {
     const request = testSelectionDecisionRequest({
-      changedPaths: Array.from({ length: 500 }, (_, index) => `src/file-${index}.ts`),
-      hunks: ['x'.repeat(16_000)],
-      candidates: ['a'.repeat(512), 'b']
+      changedPaths: Array.from({ length: 500 }, (_, index) => `src/\u00e9\u{1F600}"\\-${index}.ts`),
+      hunks: Array.from({ length: 100 }, () => '\u{1F600}"\\'.repeat(4_000)),
+      candidates: ['\u{1F600}'.repeat(512), 'b']
     });
     expect(request.questions.map((question) => question.key)).toEqual(['affected_c0', 'affected_c1']);
-    expect(request.state.length).toBeLessThanOrEqual(8_192);
+    expect(escapedBytes(request.state)).toBeLessThanOrEqual(4_096);
     expect(request.state).toContain('more)');
-    for (const question of request.questions) expect(question.question.length).toBeLessThanOrEqual(400);
+    // The cut never splits a surrogate pair.
+    expect(request.state).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u);
+    const first = request.questions[0]!.question;
+    expect(first).toContain('[...]');
+    expect(escapedBytes(first)).toBeLessThanOrEqual(TEST_SELECTION_CANDIDATE_BYTES + 80);
+  });
+
+  it('sends the largest request through the real provider under its body limit', async () => {
+    const bodies: string[] = [];
+    const fetchImpl = (async (_url: string, init: { body: string }) => {
+      bodies.push(init.body);
+      return new Response(JSON.stringify({ model: 'jev-test', answers: {}, usage: { input_tokens: 1, output_tokens: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const jev = new JevDecisionProvider({ apiKey: () => 'ts_key', fetchImpl });
+    const { instance } = plane(jev);
+    const many = Array.from({ length: 40 }, (_, index) => `${index}-${'\u00e9"\\\u{1F600}'.repeat(127)}`.slice(0, 512));
+    await selectTests(instance, 'owner', {
+      changedPaths: Array.from({ length: 500 }, (_, index) => `src/${'\u00e9"\\'.repeat(160)}-${index}.ts`.slice(0, 512)),
+      hunks: Array.from({ length: 100 }, () => '\u{1F600}"\\\u0001'.repeat(3_000)),
+      candidates: many
+    });
+    expect(bodies).toHaveLength(1);
+    expect(Buffer.byteLength(bodies[0]!, 'utf8')).toBeLessThanOrEqual(JEV_MAX_BODY_BYTES);
+    const sent = JSON.parse(bodies[0]!) as { questions: Record<string, unknown> };
+    expect(Object.keys(sent.questions)).toHaveLength(40);
   });
 });
 
@@ -128,8 +155,8 @@ describe('selectTests', () => {
   it('redacts a hunk whole before it is shortened, so no fragment of a secret is sent', async () => {
     const decisionProvider = provider(decided(probabilities(0.1, 0.95, 0.6)));
     const { instance, traces } = plane(decisionProvider.instance, { secretsFor: () => ({ DEPLOY_TOKEN: SECRET }) });
-    // The 1,200-character cut lands inside the secret.
-    const hunk = `${'+'.repeat(1_190)}${SECRET}${'+'.repeat(500)}`;
+    // The 800-byte cut lands inside the secret.
+    const hunk = `${'+'.repeat(790)}${SECRET}${'+'.repeat(500)}`;
     const result = await selectTests(instance, 'owner', { ...input, hunks: [hunk], changedPaths: [`config/${SECRET}.env`] });
     expect(result.applied).toBe(true);
     const sent = decisionProvider.seen.join('\n');

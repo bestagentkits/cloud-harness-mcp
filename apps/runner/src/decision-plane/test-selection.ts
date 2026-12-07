@@ -15,11 +15,16 @@ import type { DecisionPlane } from './decision-plane.js';
  */
 
 const PURPOSE = 'test-selection' as const;
-/** Characters of the state reserved for changed paths and for hunks; the state cap is 8 KiB. */
-const PATHS_BUDGET = 2_400;
-const HUNKS_BUDGET = 4_800;
-const HUNK_CHARS = 1_200;
-const CANDIDATE_CHARS = 300;
+/**
+ * Byte budgets, counted as UTF-8 bytes after JSON escaping and cut on code point boundaries. The
+ * state (header, changed paths and hunks) stays under the provider's 4,096-byte state cut, so the
+ * provider never cuts it again. Each candidate text is sent once, in its own yes/no question, and at
+ * the schema's 40 candidates the whole body stays under the provider's 16,384-byte limit for any text.
+ */
+export const TEST_SELECTION_PATHS_BYTES = 1_200;
+export const TEST_SELECTION_HUNKS_BYTES = 2_600;
+export const TEST_SELECTION_HUNK_BYTES = 800;
+export const TEST_SELECTION_CANDIDATE_BYTES = 120;
 /** A candidate at or above this probability is reported as likely affected. */
 export const LIKELY_AFFECTED = 0.5;
 /** When no candidate reaches this relevance the plane abstains and the caller's order stands. */
@@ -27,14 +32,35 @@ export const MIN_TOP_RELEVANCE = 0.2;
 
 type ParsedInput = { changedPaths: string[]; hunks: string[]; candidates: string[] };
 
-/** Joins lines until the budget is spent and says how many were left out. */
+const CUT_MARKER = '[...]';
+/** UTF-8 bytes of `value` once JSON-escaped, without the surrounding quotes. */
+const escapedBytes = (value: string): number => Buffer.byteLength(JSON.stringify(value), 'utf8') - 2;
+/** Cuts on a code point boundary so the JSON-escaped UTF-8 size, marker included, is at most `bytes`. */
+const cutBytes = (value: string, bytes: number): string => {
+  if (escapedBytes(value) <= bytes) return value;
+  const budget = bytes - CUT_MARKER.length;
+  let kept = '';
+  let used = 0;
+  for (const point of value) {
+    const size = escapedBytes(point);
+    if (used + size > budget) break;
+    kept += point;
+    used += size;
+  }
+  return `${kept}${CUT_MARKER}`;
+};
+
+/** Joins lines while their escaped bytes fit the budget and says how many were left out. */
 function withinBudget(lines: readonly string[], budget: number): string {
+  // Room for the "(+N more)" note, so the joined text never exceeds the budget.
+  const room = budget - 16;
   const kept: string[] = [];
   let used = 0;
   for (const line of lines) {
-    if (used + line.length + 1 > budget) break;
+    const size = escapedBytes(line) + 2;
+    if (used + size > room) break;
     kept.push(line);
-    used += line.length + 1;
+    used += size;
   }
   const omitted = lines.length - kept.length;
   return `${kept.join('\n')}${omitted > 0 ? `\n(+${omitted} more)` : ''}`;
@@ -45,11 +71,11 @@ function withinBudget(lines: readonly string[], budget: number): string {
  * Candidates are addressed by position (`affected_c0`, ...) so a test name never becomes a key.
  */
 export function testSelectionDecisionRequest(input: ParsedInput): DecisionRequest {
-  const hunks = input.hunks.map((hunk) => (hunk.length <= HUNK_CHARS ? hunk : `${hunk.slice(0, HUNK_CHARS)}\n[...]`));
+  const hunks = input.hunks.map((hunk) => cutBytes(hunk, TEST_SELECTION_HUNK_BYTES));
   const state = [
     'A code change is about to be tested. Rank the candidate tests by how likely the change affects them.',
-    `changed paths (${input.changedPaths.length}):\n${withinBudget(input.changedPaths, PATHS_BUDGET)}`,
-    hunks.length === 0 ? 'diff hunks: none provided' : `diff hunks (redacted, shortened):\n${withinBudget(hunks, HUNKS_BUDGET)}`
+    `changed paths (${input.changedPaths.length}):\n${withinBudget(input.changedPaths, TEST_SELECTION_PATHS_BYTES)}`,
+    hunks.length === 0 ? 'diff hunks: none provided' : `diff hunks (redacted, shortened):\n${withinBudget(hunks, TEST_SELECTION_HUNKS_BYTES)}`
   ].join('\n');
   return {
     purpose: PURPOSE,
@@ -57,7 +83,7 @@ export function testSelectionDecisionRequest(input: ParsedInput): DecisionReques
     questions: input.candidates.map((candidate, index) => ({
       kind: 'boolean' as const,
       key: `affected_c${index}`,
-      question: `Is the test ${candidate.slice(0, CANDIDATE_CHARS)} likely to exercise code this change touched?`
+      question: `Is the test ${cutBytes(candidate, TEST_SELECTION_CANDIDATE_BYTES)} likely to exercise code this change touched?`
     }))
   };
 }
