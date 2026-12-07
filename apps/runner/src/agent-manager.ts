@@ -409,6 +409,12 @@ export type AgentManagerDependencies = {
    * for `agent_result`. Absent, or an undefined answer, leaves the result unchanged.
    */
   diagnoseAgentFailure?: ((record: AgentRecord) => Promise<FailureDiagnosis | undefined>) | undefined;
+  /**
+   * Removes the workspace's secrets and known credential patterns from a whole terminal reason, before it
+   * is cut to its stored length, so a cut can never leave a fragment of a secret. Undefined means the
+   * secrets could not be read; the reason is then withheld. Absent leaves reasons as reported.
+   */
+  redactTerminalReason?: ((record: AgentRecord, reason: string) => string | undefined) | undefined;
   /** The knowledge suggestion card a finished agent generation produced, for `agent_result`. */
   knowledgeSuggestionCard?: ((ownerId: string, agentId: string, generation: number) => ProjectKnowledgeSuggestionCard | undefined) | undefined;
   /**
@@ -1457,7 +1463,9 @@ export class AgentManager {
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'dependency bootstrap failed';
       const code = error instanceof HarnessError ? error.code : 'UNAVAILABLE';
-      throw new HarnessError(code, `dependency bootstrap failed: ${reason}`.slice(0, 2_000), error instanceof HarnessError ? error.status : 503, false);
+      // Only a loose bound here: the stored terminal reason is redacted whole and then cut to 2,000
+      // characters, so an earlier cut at that size could leave a secret fragment no rule recognises.
+      throw new HarnessError(code, `dependency bootstrap failed: ${reason}`.slice(0, 16_384), error instanceof HarnessError ? error.status : 503, false);
     }
     try {
       this.repository.appendLog(record.ownerId, record.workspaceId, record.id, record.generation, 'dependency_bootstrap',
@@ -2777,10 +2785,11 @@ export class AgentManager {
       const runResumable = await this.sealRun(record, runtime, terminal);
       this.runtimes.delete(record.id);
       this.repository.clearCleanupRetry(record.ownerId, record.workspaceId, record.id, record.generation);
+      const storedReason = this.storedTerminalReason(record, reason);
       const transitioned = this.repository.transitionStatus({
         ownerId: record.ownerId, workspaceId: record.workspaceId, agentId: record.id, generation: record.generation,
         expectedStatuses: record.status === 'CANCELLING' ? ['CANCELLING'] : [record.status],
-        status: terminal, now: this.now(), terminalReason: reason.slice(0, 2_000),
+        status: terminal, now: this.now(), terminalReason: storedReason,
         ...(terminal === 'INTERRUPTED' ? { outcomeUnknown: true } : {}),
         ...(runResumable ? { runResumable } : {})
       });
@@ -2792,7 +2801,7 @@ export class AgentManager {
           terminal, reason, ledger: this.ledgerTotals(record), at: this.now()
         }));
         try {
-          this.dependencies.onAgentTerminal?.({ ...record, status: terminal, terminalReason: reason.slice(0, 2_000) });
+          this.dependencies.onAgentTerminal?.({ ...record, status: terminal, terminalReason: storedReason });
         } catch {
           // A knowledge suggestion is advisory; failing to record one never affects the agent.
         }
@@ -3291,6 +3300,19 @@ export class AgentManager {
    * Runs one trace hook. A trace failure is contained here: it downgrades the trace to partial
    * coverage and is never allowed to change the agent's lifecycle.
    */
+  /** The terminal reason as stored: redacted whole, then cut, so a cut cannot split a secret. */
+  private storedTerminalReason(record: AgentRecord, reason: string): string {
+    const redact = this.dependencies.redactTerminalReason;
+    if (!redact) return reason.slice(0, 2_000);
+    let redacted: string | undefined;
+    try {
+      redacted = redact(record, reason);
+    } catch {
+      redacted = undefined;
+    }
+    return (redacted ?? 'terminal reason withheld: its secrets could not be redacted').slice(0, 2_000);
+  }
+
   private traced(record: { id: string; generation: number }, hook: (traces: AgentTraceHooks) => void): void {
     const traces = this.dependencies.traceRecorder;
     if (!traces) return;

@@ -157,6 +157,7 @@ import {
 import { AgentFailureDiagnoses, EXEC_GENERIC_EXIT, FailureIntelligence, classifyExecExit } from './decision-plane/failure-intelligence.js';
 import { SupervisionAdvisor } from './decision-plane/supervision-advisor.js';
 import type { DecisionPlane } from './decision-plane/decision-plane.js';
+import { redactSecrets } from './typesafe-skill-suggester.js';
 import {
   hasGitHubFallbackCredential,
   resolveGitHubFallbackCredential,
@@ -940,6 +941,10 @@ export class WorkspaceService {
             terminalReason: record.terminalReason ?? '',
             secrets: () => this.redactionSecrets(record.workspaceId)
           }),
+          redactTerminalReason: (record, reason) => {
+            const redacted = redactSecrets({ text: reason, secrets: () => this.redactionSecrets(record.workspaceId) });
+            return redacted.ok ? redacted.text : undefined;
+          },
           knowledgeSuggestionCard: (ownerId, agentId, generation) => this.knowledgeSuggestionCard(ownerId, agentId, generation),
           ...managerDependencies,
           repository: agentRepository,
