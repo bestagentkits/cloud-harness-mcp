@@ -4,7 +4,7 @@ import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApiConfig, RunnerPrincipalSelector, RunnerResponse } from '@cloud-harness/contracts';
 import { createDashboardRouter } from '../src/dashboard-router.js';
-import { sanitizeDeweePageContext, serializeDeweePageContext } from '../src/dashboard-dewee-page-context.js';
+import { redactDeweeActionResults, sanitizeDeweePageContext, serializeDeweePageContext } from '../src/dashboard-dewee-page-context.js';
 import type { DashboardRunnerClient } from '../src/dashboard-types.js';
 import type * as DeweeServer from 'dewee-webchat/server';
 import { apiLogger } from '../src/logging.js';
@@ -545,6 +545,28 @@ describe('Dashboard webchat page context sanitizer', () => {
     const workspaceId = `ws_${randomBytes(24).toString('base64url')}`;
     const note = `\uE0000\uE001 ${workspaceId} \uE0001\uE001 \uE0009\uE001`;
     expect(sanitizeDeweePageContext({ note })).toEqual({ note });
+  });
+
+  it('redacts a JWT inside prose and after a hyphen', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.c2lnbmF0dXJlLXZhbHVl';
+    expect(sanitizeDeweePageContext({ note: `failed with x-${jwt}. retry`, short: 'eyJabc.def.ghi' }))
+      .toEqual({ note: 'failed with x-[redacted]. retry', short: 'eyJabc.def.ghi' });
+  });
+
+  it('redacts 1 MiB of JWT-shaped text in linear time', () => {
+    // A dotless run of `-eyJ_` made the JWT regex rescan the run from every `-eyJ`. The `_`
+    // keeps the URL-userinfo pattern, which has its own quadratic case, out of this measurement.
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.c2lnbmF0dXJlLXZhbHVl';
+    const hostile = ['-eyJ_'.repeat(209_716), `${'-eyJ_'.repeat(209_716)} ${jwt}`];
+    for (const text of hostile) {
+      expect(text.length).toBeGreaterThanOrEqual(1024 * 1024);
+      let started = performance.now();
+      sanitizeDeweePageContext({ note: text });
+      expect(performance.now() - started).toBeLessThan(1_500);
+      started = performance.now();
+      redactDeweeActionResults(['```dewee-action-result', text, '```'].join('\n'));
+      expect(performance.now() - started).toBeLessThan(1_500);
+    }
   });
 
   it('measures the context before and after sanitizing', () => {

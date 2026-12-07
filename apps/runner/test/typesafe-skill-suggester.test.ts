@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { TypesafeSkillSuggester, parseAnswer, redactPrompt, type RosterEntry } from '../src/typesafe-skill-suggester.js';
+import { TypesafeSkillSuggester, parseAnswer, redactPrompt, redactSecrets, type RosterEntry } from '../src/typesafe-skill-suggester.js';
 import { GATE_THRESHOLD, MAX_EGRESS_BYTES } from '../src/typesafe-questions.js';
 
 /** A provider key in the shape model-profile-state-repository would decrypt for the redactor. */
@@ -94,6 +94,23 @@ describe('prompt redaction', () => {
     expect(result.outcome.text).toContain('[REDACTED_SECRET: WORKSPACE_TOKEN]');
     expect(result.outcome.text).toContain('[REDACTED_BEARER]');
     expect(result.outcome.count).toBeGreaterThan(0);
+  });
+
+  it('redacts a JWT and counts it, leaving trailing hyphens outside the match', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.c2lnbmF0dXJlLXZhbHVl';
+    expect(redactSecrets({ text: `see -${jwt}-- and eyJabcdefghij.short.abcdefghijk` }))
+      .toEqual({ ok: true, text: 'see -[REDACTED_JWT]-- and eyJabcdefghij.short.abcdefghijk', count: 1 });
+  });
+
+  it('redacts 1 MiB of JWT-shaped text in linear time', () => {
+    const hostile = ['-eyJ'.repeat(262_144), `eyJ${'a'.repeat(9)}.`.repeat(80_660), `-eyJ${'a'.repeat(11)}.${'b'.repeat(11)}`.repeat(38_837)];
+    for (const text of hostile) {
+      expect(text.length).toBeGreaterThanOrEqual(1024 * 1024);
+      const started = performance.now();
+      expect(redactSecrets({ text }).ok).toBe(true);
+      expect(redactPrompt({ prompt: text }).ok).toBe(true);
+      expect(performance.now() - started).toBeLessThan(1_500);
+    }
   });
 
   it('truncates a payload above the bound and marks it, rather than sending it whole', () => {

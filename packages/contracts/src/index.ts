@@ -13,6 +13,7 @@ export * from './task-recipes.js';
 export * from './tool-schemas.js';
 export * from './kit-lock.js';
 export * from './secret-policy.js';
+export * from './jwt-redaction.js';
 export * from './context-provenance.js';
 export * from './model-profile-schemas.js';
 export * from './model-provider-registry.js';
