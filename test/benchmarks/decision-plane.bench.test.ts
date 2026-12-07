@@ -20,6 +20,7 @@ import { rerankTools } from '../../apps/runner/src/decision-plane/tool-router.js
 import { FailureIntelligence } from '../../apps/runner/src/decision-plane/failure-intelligence.js';
 import { ExecutionRiskAdvisor } from '../../apps/runner/src/decision-plane/execution-risk-advisor.js';
 import type { AdvisorFacts } from '../../apps/runner/src/agent-governance/ports.js';
+import { isPermutationOf, selectContext } from '../../apps/runner/src/decision-plane/context-selector.js';
 
 type RoutingFixture = {
   tools: Array<{ server: string; name: string; description: string; permission: 'allow' | 'deny' }>;
@@ -31,10 +32,18 @@ type ExecutionRiskFixture = {
   cases: Array<{ name: string; action: AgentActionDescriptorInput; facts: AdvisorFacts; expected: { fallbackReason: string | null }; operatorExpects: 'no_change' | 'escalate' }>;
 };
 
+type ContextFixture = {
+  notes: Array<{ id: string; text: string }>;
+  cases: Array<{ task: string; order: string[]; expected: string }>;
+};
+
 const fixture = <T>(name: string): T => JSON.parse(readFileSync(new URL(`../fixtures/decision-plane/${name}`, import.meta.url), 'utf8')) as T;
 const routing = fixture<RoutingFixture>('mcp-routing.json');
 const failures = fixture<FailureFixture>('failure-classification.json');
 const executionRisk = fixture<ExecutionRiskFixture>('execution-risk.json');
+const contextSelection = fixture<ContextFixture>('context-selection.json');
+const contextNotes = new Map(contextSelection.notes.map((note) => [note.id, note]));
+const contextCandidates = (entry: ContextFixture['cases'][number]) => entry.order.map((id) => contextNotes.get(id)!);
 const adviseCase = (advisor: ExecutionRiskAdvisor, entry: ExecutionRiskFixture['cases'][number]) => advisor.advise({
   principalId: 'owner', descriptor: AgentActionDescriptorSchema.parse(entry.action), subject: { actionClass: AgentActionDescriptorSchema.parse(entry.action).actionClass, gitPush: false }, decision: {} as GateDecision, settings: executionRisk.settings, facts: entry.facts
 });
@@ -123,6 +132,38 @@ describe('decision plane benchmark fixtures', () => {
   });
 });
 
+describe('context-selection benchmark fixtures', () => {
+  it('offers every expected note, never first in deterministic order', () => {
+    for (const entry of contextSelection.cases) {
+      expect(entry.order, entry.task).toContain(entry.expected);
+      expect(entry.order[0], entry.task).not.toBe(entry.expected);
+      for (const id of entry.order) expect(contextNotes.has(id), id).toBe(true);
+    }
+  });
+
+  it('always answers a permutation of the offered notes and sends no note id', async () => {
+    const sent: DecisionRequest[] = [];
+    const recording: DecisionProvider = { name: 'recording', evaluate: async (request, context) => { sent.push(request); return indifferent.evaluate(request, context); } };
+    const plane = new DecisionPlane({ purposes: ['context-selection'], providerFor: () => recording });
+    for (const entry of contextSelection.cases) {
+      const result = await selectContext(plane, { ownerId: 'owner', task: entry.task, candidates: contextCandidates(entry) });
+      expect(isPermutationOf(result.ordering, entry.order), entry.task).toBe(true);
+    }
+    expect(sent).toHaveLength(contextSelection.cases.length);
+    expect(JSON.stringify(sent)).not.toContain('kn_');
+  });
+
+  it('keeps the deterministic order on every call when the provider endpoint is unreachable', async () => {
+    const offline = new JevDecisionProvider({ apiKey: () => 'k'.repeat(32), fetchImpl: async () => { throw new TypeError('fetch failed'); } });
+    const plane = new DecisionPlane({ purposes: ['context-selection'], providerFor: () => offline });
+    for (const entry of contextSelection.cases) {
+      expect(await selectContext(plane, { ownerId: 'owner', task: entry.task, candidates: contextCandidates(entry) }))
+        .toMatchObject({ applied: false, ordering: entry.order, reason: 'connection_error' });
+    }
+    expect(plane.metrics.snapshot()['context-selection']?.fallbackRate).toBe(1);
+  });
+});
+
 const live = process.env.RUN_DECISION_PLANE_BENCHMARK === 'true' && Boolean(process.env.TYPESAFE_API_KEY);
 
 describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
@@ -130,7 +171,7 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
     const apiKey = process.env.TYPESAFE_API_KEY!;
     const provider = new JevDecisionProvider({ apiKey: () => apiKey, secrets: () => ({ TYPESAFE_API_KEY: apiKey }) });
     // A benchmark run is a single owner issuing a burst; the live timeout matches production.
-    const plane = new DecisionPlane({ purposes: ['mcp-routing', 'failure-classification', 'execution-risk'], providerFor: () => provider });
+    const plane = new DecisionPlane({ purposes: ['mcp-routing', 'failure-classification', 'execution-risk', 'context-selection'], providerFor: () => provider });
 
     const routingRows = [];
     for (const entry of routing.cases) {
@@ -163,6 +204,13 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
       riskRows.push({ name: entry.name, operatorExpects: entry.operatorExpects, effect: answer.effect, fallbackReason: answer.fallbackReason ?? null, risk: answer.risk ?? null, confidence: answer.confidence ?? null });
     }
 
+    const contextRows = [];
+    for (const entry of contextSelection.cases) {
+      const result = await selectContext(plane, { ownerId: 'owner', task: entry.task, candidates: contextCandidates(entry) });
+      expect(isPermutationOf(result.ordering, entry.order)).toBe(true);
+      contextRows.push({ expected: entry.expected, deterministicRank: rank(entry.order, entry.expected), selectedRank: rank(result.ordering, entry.expected), applied: result.applied, reason: result.reason ?? null });
+    }
+
     const share = (rows: unknown[], predicate: (row: never) => boolean) => Math.round((rows.filter(predicate as (row: unknown) => boolean).length / rows.length) * 1_000) / 1_000;
     const metrics = plane.metrics.snapshot();
     const named = failureRows.filter((row) => row.expected !== 'unknown');
@@ -193,6 +241,15 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
         fallbackRate: share(riskRows, (row: { fallbackReason: string | null }) => row.fallbackReason !== null),
         rows: riskRows
       },
+      contextSelection: {
+        cases: contextRows.length,
+        deterministicTop1: share(contextRows, (row: { deterministicRank: number }) => row.deterministicRank === 1),
+        selectedTop1: share(contextRows, (row: { selectedRank: number }) => row.selectedRank === 1),
+        deterministicTop3: share(contextRows, (row: { deterministicRank: number }) => row.deterministicRank <= 3),
+        selectedTop3: share(contextRows, (row: { selectedRank: number }) => row.selectedRank <= 3),
+        applied: share(contextRows, (row: { applied: boolean }) => row.applied),
+        rows: contextRows
+      },
       metrics,
       latencyMs: {
         p50: percentile(Object.values(metrics).flatMap((entry) => entry ? [entry.latencyP50Ms] : []), 0.5),
@@ -200,7 +257,7 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
       }
     };
     if (process.env.DECISION_PLANE_BENCHMARK_OUT) writeFileSync(process.env.DECISION_PLANE_BENCHMARK_OUT, `${JSON.stringify(report, null, 2)}\n`);
-    console.log(JSON.stringify({ routing: { ...report.routing, rows: undefined }, failureClassification: { ...report.failureClassification, rows: undefined }, executionRisk: { ...report.executionRisk, rows: undefined }, latencyMs: report.latencyMs }, null, 2));
+    console.log(JSON.stringify({ routing: { ...report.routing, rows: undefined }, failureClassification: { ...report.failureClassification, rows: undefined }, executionRisk: { ...report.executionRisk, rows: undefined }, contextSelection: { ...report.contextSelection, rows: undefined }, latencyMs: report.latencyMs }, null, 2));
     expect(report.routing.applied).toBeGreaterThan(0);
   }, 120_000);
 });

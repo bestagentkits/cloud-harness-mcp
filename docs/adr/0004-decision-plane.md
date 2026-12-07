@@ -129,3 +129,33 @@ The offline benchmark replays `test/fixtures/decision-plane/execution-risk.json`
 and checks that an undecided provider never clears an action. The live run
 reports agreement with the owner's expected outcome and the count of missed
 escalations; no live numbers are recorded yet.
+
+## Amendment: context selection (2026-12-07)
+
+`context-selection` is the fourth accepted purpose (issue #333). The contract
+reserved it as `context-relevance`; it was renamed before any release accepted
+it, so no configuration or audit row ever carried the old value. A caller
+offers a task and a list of candidates in its own deterministic order, and gets
+back an ordering of the same candidates. It follows every rule above:
+
+- **Reorder only.** Candidates are addressed by position on the wire, so ids
+  never leave the runner and an answer can only name an offered candidate. The
+  runner builds the order from typed answers (one choice and one yes/no per
+  candidate) and discards anything that is not an exact permutation of the
+  offered ids; callers apply an order only through the same check. It never
+  adds, drops or invents a candidate, and the caller keeps its own bound.
+- **Bounded and redacted.** Up to 24 candidates are ranked per decision; later
+  candidates keep their deterministic order after the ranked head. The task
+  and each candidate text are redacted whole, with the caller's per-call
+  secrets, before they are cut to 2,000 and 300 characters.
+- **Deterministic fallback.** Purpose off, no key, redaction failure, timeout,
+  malformed answer, or a top relevance below 0.2 returns the caller's order.
+  The audit row records the position key of the top candidate (`c3`), never an
+  id or text.
+
+The offline benchmark replays `test/fixtures/decision-plane/context-selection.json`
+and checks permutations and the unreachable-provider fallback. The live run
+recorded on 2026-12-07 against Jev (8 hand-written cases, the relevant note
+never first in deterministic order): top-1 0% deterministic vs 100% ranked,
+top-3 12.5% vs 100%, no fallback, latency p50 / p95 ~80 ms / ~96 ms. The
+fixture is small and shows the mechanism, not how well it generalizes.
