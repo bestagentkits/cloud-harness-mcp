@@ -289,7 +289,16 @@ describe('Project knowledge injection and suggestions', () => {
   async function rankedKnowledgeWorkspace() {
     const context = await boundWorkspace();
     const { store, ownerId, project } = context;
-    const create = (title: string, content: string) => store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title, content });
+    // Each item gets its own creation millisecond: recency ties break on the random id, which would make the order flaky.
+    let clock = Date.now();
+    const create = (title: string, content: string) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(clock += 1_000);
+      try {
+        return store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title, content });
+      } finally {
+        now.mockRestore();
+      }
+    };
     // Listed newest first, so the migration note is last in recency order.
     // The secret opens the migration note, so it lies inside the text the provider would see.
     const migration = create('Migrations', `Token tok_live_project_secret_42. Database migrations run with npm run migrate; never edit an applied one. ${'detail '.repeat(40)}`);
