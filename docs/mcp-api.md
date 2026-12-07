@@ -942,8 +942,9 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   `toolCalls` at evaluation, `evaluatedAt`, `decisionId`; schema
   `SupervisionAdviceSchema`). The runner never steers or cancels on it; a
   client may show it to the owner or act on it through `agent_message` or
-  `agent_cancel` itself. A later fallback keeps the previous advice, and
-  `toolCalls` shows how old it is.
+  `agent_cancel` itself. A later evaluation that yields no advice (a fallback
+  or a low-confidence answer) clears the earlier one, so `advice` never
+  describes an older state of the run; `toolCalls` shows when it was made.
 - When the `failure-diagnosis` purpose is on and the terminal reason is
   `UNCLASSIFIED`, `agent_result` may carry an advisory `diagnosis` with the
   same shape as a GitHub failure's. It never changes `terminalReasonCode`,

@@ -178,8 +178,7 @@ Issue #333 adds three purposes: `supervision`, `test-selection` and
 every rule above: off unless named in `DECISION_PLANE_PURPOSES`, a call only
 for an owner with a TypeSafe key, fail-closed whole-text redaction, a
 deterministic result on every failure path, and one scalar-only
-`decision.evaluated` row per evaluation. The context-selection purpose lands
-separately.
+`decision.evaluated` row per evaluation.
 
 - **`supervision`** suggests `continue`, `steer` or `cancel`, with a confidence
   and a looping probability, for an agent run. The provider sees only counters

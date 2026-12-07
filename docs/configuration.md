@@ -896,6 +896,8 @@ tail of the command output or the agent's terminal reason. Such a failed command
 waits for at most one bounded provider call before it returns, and skips the
 diagnosis when less than that call plus five seconds is left of the API's
 request timeout. Both fall back to the deterministic result on any error.
+Routine non-zero exits are common, so `failure-diagnosis` spends the shared
+per-owner Decision Plane call budget that every other purpose draws from too.
 `supervision` asks, in the background, for an advisory `continue`, `steer` or
 `cancel` suggestion when an agent run shows a stall pattern, and shows it in
 `agent_status.supervision.advice`; nothing acts on it, and the stuck-loop

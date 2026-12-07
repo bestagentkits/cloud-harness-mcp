@@ -130,6 +130,8 @@ type PricedAgentModelProfile = AgentModelProfile & {
 
 const BROKERED_ONLY: ReadonlySet<AgentProxyOperation> = new Set(BROKERED_ONLY_PROXY_OPERATIONS);
 
+/** The stored bound, in UTF-8 bytes, of an agent's terminal, cleanup and delivery-error reasons. */
+const AGENT_REASON_MAX_BYTES = 2_000;
 /** How often, and after how long, open spend ledger rows are swept for settlement. */
 const SPEND_SWEEP_INTERVAL_MS = 60_000;
 const SPEND_SWEEP_MIN_AGE_MS = 60_000;
@@ -1502,7 +1504,7 @@ export class AgentManager {
     const cancelling = this.repository.transitionStatus({
       ownerId: current.ownerId, workspaceId: current.workspaceId, agentId: current.id, generation: current.generation,
       runtimeEpoch: this.epoch,
-      expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: message.slice(0, 2_000)
+      expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: truncateUtf8(message, AGENT_REASON_MAX_BYTES)
     });
     if (!cancelling) return;
     await this.claimSettlement(record.id, 'FAILED', async (claim) => {
@@ -2065,7 +2067,7 @@ export class AgentManager {
       delivered = this.repository.transitionMessage({
         ownerId, workspaceId, agentId: record.id, generation: record.generation,
         idempotencyKey: input.idempotencyKey as string, expectedState: 'RESERVED', state: 'UNKNOWN', now: this.now(),
-        error: (error instanceof Error ? error.message : 'message delivery failed').slice(0, 2_000)
+        error: truncateUtf8(error instanceof Error ? error.message : 'message delivery failed', AGENT_REASON_MAX_BYTES)
       }) ?? delivered;
     }).finally(() => {
       runtime.pendingMessages -= 1;
@@ -2718,7 +2720,7 @@ export class AgentManager {
     const cancelling = current.status === 'CANCELLING' ? current : this.repository.transitionStatus({
       ownerId: current.ownerId, workspaceId: current.workspaceId, agentId: current.id, generation: current.generation,
       expectedStatuses: current.status === 'SPAWNING' ? ['SPAWNING'] : ['RUNNING'], status: 'CANCELLING',
-      now: this.now(), cleanupReason: reason.slice(0, 2_000)
+      now: this.now(), cleanupReason: truncateUtf8(reason, AGENT_REASON_MAX_BYTES)
     });
     if (!cancelling) return;
     // Cancelling a mission root ends its mission first, so no member can join while the cascade runs.
@@ -2823,7 +2825,7 @@ export class AgentManager {
       this.repository.scheduleCleanupRetry({
         ownerId: record.ownerId, workspaceId: record.workspaceId, agentId: record.id, agentGeneration: record.generation,
         attempts, nextAttemptAt: this.now() + delay,
-        lastError: truncateUtf8(safeError(error), 2_000), updatedAt: this.now()
+        lastError: truncateUtf8(safeError(error), AGENT_REASON_MAX_BYTES), updatedAt: this.now()
       });
       throw error;
     }
@@ -2871,7 +2873,7 @@ export class AgentManager {
       if (current.status !== 'CANCELLING') {
         const cancelling = this.repository.transitionStatus({
           ownerId: current.ownerId, workspaceId: current.workspaceId, agentId: current.id, generation: current.generation,
-          expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: reason ?? 'agent settled'
+          expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: truncateUtf8(reason ?? 'agent settled', AGENT_REASON_MAX_BYTES)
         });
         if (!cancelling) return;
         context.record = cancelling;
@@ -2891,7 +2893,7 @@ export class AgentManager {
     if (current.status !== 'CANCELLING') {
       const cancelling = this.repository.transitionStatus({
         ownerId: current.ownerId, workspaceId: current.workspaceId, agentId: current.id, generation: current.generation,
-        expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: reason.slice(0, 2_000)
+        expectedStatuses: [current.status], status: 'CANCELLING', now: this.now(), cleanupReason: truncateUtf8(reason, AGENT_REASON_MAX_BYTES)
       });
       if (!cancelling) return;
       await this.claimSettlement(record.id, 'INTERRUPTED', async (claim) => {
@@ -3297,22 +3299,25 @@ export class AgentManager {
   }
 
   /**
-   * Runs one trace hook. A trace failure is contained here: it downgrades the trace to partial
-   * coverage and is never allowed to change the agent's lifecycle.
+   * The terminal reason as stored: redacted whole, then cut to the stored byte bound on a code-point
+   * boundary, so a cut can neither split a secret nor overrun the bound with non-ASCII text.
    */
-  /** The terminal reason as stored: redacted whole, then cut, so a cut cannot split a secret. */
   private storedTerminalReason(record: AgentRecord, reason: string): string {
     const redact = this.dependencies.redactTerminalReason;
-    if (!redact) return reason.slice(0, 2_000);
+    if (!redact) return truncateUtf8(reason, AGENT_REASON_MAX_BYTES);
     let redacted: string | undefined;
     try {
       redacted = redact(record, reason);
     } catch {
       redacted = undefined;
     }
-    return (redacted ?? 'terminal reason withheld: its secrets could not be redacted').slice(0, 2_000);
+    return truncateUtf8(redacted ?? 'terminal reason withheld: its secrets could not be redacted', AGENT_REASON_MAX_BYTES);
   }
 
+  /**
+   * Runs one trace hook. A trace failure is contained here: it downgrades the trace to partial
+   * coverage and is never allowed to change the agent's lifecycle.
+   */
   private traced(record: { id: string; generation: number }, hook: (traces: AgentTraceHooks) => void): void {
     const traces = this.dependencies.traceRecorder;
     if (!traces) return;

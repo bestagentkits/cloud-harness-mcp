@@ -119,7 +119,7 @@ describe('SupervisionTracker', () => {
     expect(tracker.claimEvaluation(0, 0)).toBe(true);
   });
 
-  it('spaces evaluations in calls and time, caps them per run, and keeps the last advice on a fallback', () => {
+  it('spaces evaluations in calls and time, caps them per run, and clears earlier advice when a later evaluation abstains', () => {
     const tracker = new SupervisionTracker();
     let now = 0;
     const advice = SupervisionAdviceSchema.parse({
@@ -135,8 +135,9 @@ describe('SupervisionTracker', () => {
     for (let index = 0; index < 10; index += 1) tracker.observe(failing(200 + index));
     expect(tracker.claimEvaluation(now - 1, 0)).toBe(false);
     expect(tracker.claimEvaluation(now, 0)).toBe(true);
-    tracker.settle(undefined);
     expect(tracker.advice).toEqual(advice);
+    tracker.settle(undefined);
+    expect(tracker.advice).toBeUndefined();
 
     let claimed = 2;
     for (let round = 0; round < 50; round += 1) {

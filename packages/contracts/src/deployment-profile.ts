@@ -38,8 +38,8 @@ const STANDARD_FLAGS: readonly ProfileFlag[] = [
  * The Decision Plane purposes the autonomous profile turns on: an explicit allowlist, so a purpose added
  * later is never enabled by an upgrade. Each listed purpose sends only data the owner already accepted
  * when they stored a TypeSafe key for these three. Every other purpose (`context-selection`,
- * `supervision`, `test-selection` and any later one) sends new data and stays an explicit operator
- * opt-in in `DECISION_PLANE_PURPOSES`.
+ * `supervision`, `test-selection`, `failure-diagnosis` and any later one) sends new data and stays an
+ * explicit operator opt-in in `DECISION_PLANE_PURPOSES`.
  */
 export const AUTONOMOUS_DECISION_PURPOSES = ['failure-classification', 'mcp-routing', 'execution-risk'] as const satisfies readonly ImplementedDecisionPurpose[];
 

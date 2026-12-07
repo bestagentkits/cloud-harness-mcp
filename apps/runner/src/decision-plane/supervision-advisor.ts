@@ -120,8 +120,9 @@ export class SupervisionTracker {
 
   settle(advice: SupervisionAdvice | undefined): void {
     this.inFlight = false;
-    // A fallback keeps the previous advice; its `toolCalls` shows how old it is.
-    if (advice) this.advice = advice;
+    // A later evaluation that abstains clears the earlier advice: the run has moved on since, so the old
+    // suggestion would describe a state that no longer holds.
+    this.advice = advice;
   }
 }
 

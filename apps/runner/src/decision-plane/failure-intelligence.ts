@@ -46,6 +46,11 @@ export type FailureContext = {
    * coarse (such as a digest of a command). Defaults to the operation label.
    */
   repeatKey?: string;
+  /**
+   * Identifies one failure when the same failure may be evaluated more than once (an agent run re-read
+   * after a transient fallback). A later evaluation with the same attempt is not counted as a repeat.
+   */
+  attemptKey?: string;
   deterministicCode: string;
   exitCode: number | null;
   stderr: string;
@@ -69,7 +74,7 @@ function tail(text: string, chars: number): string {
  * persistent failure reads differently from a first transient one.
  */
 export class FailureIntelligence {
-  private readonly recent = new Map<string, number[]>();
+  private readonly recent = new Map<string, Array<{ at: number; attempt?: string }>>();
 
   constructor(private readonly plane: DecisionPlane, private readonly now: () => number = () => Date.now()) {}
 
@@ -85,7 +90,7 @@ export class FailureIntelligence {
     const purpose = context.purpose ?? 'failure-classification';
     if (!this.plane.enabled(purpose)) return { reason: 'purpose_disabled' };
     if (!this.plane.available(context.ownerId, purpose)) return { reason: 'not_configured' };
-    const priorFailures = this.notePriorFailures(`${purpose}\u0000${context.workspaceId}\u0000${context.repeatKey ?? context.operation}`);
+    const priorFailures = this.notePriorFailures(`${purpose}\u0000${context.workspaceId}\u0000${context.repeatKey ?? context.operation}`, context.attemptKey);
     // The whole output is redacted before the tail is cut (it is already bounded by the runner's output
     // cap): any earlier cut could split a secret into a fragment that no rule recognises.
     const redacted = this.plane.redact(context.ownerId, [context.stderr, context.stdout], context.secrets);
@@ -102,12 +107,16 @@ export class FailureIntelligence {
     return { diagnosis: { ...diagnosis, decisionId: outcome.decisionId } };
   }
 
-  /** Returns how many failures of this key happened inside the window before this one. */
-  private notePriorFailures(key: string): number {
+  /**
+   * Returns how many other failures of this key happened inside the window. A failure already recorded
+   * under the same attempt is evaluated again, not repeated, so it is neither counted nor recorded twice.
+   */
+  private notePriorFailures(key: string, attempt?: string): number {
     const now = this.now();
-    const stamps = (this.recent.get(key) ?? []).filter((stamp) => now - stamp < REPEAT_WINDOW_MS);
-    const prior = stamps.length;
-    stamps.push(now);
+    const stamps = (this.recent.get(key) ?? []).filter((stamp) => now - stamp.at < REPEAT_WINDOW_MS);
+    const known = attempt !== undefined && stamps.some((stamp) => stamp.attempt === attempt);
+    const prior = known ? stamps.filter((stamp) => stamp.attempt !== attempt).length : stamps.length;
+    if (!known) stamps.push({ at: now, ...(attempt !== undefined ? { attempt } : {}) });
     this.recent.delete(key);
     this.recent.set(key, stamps);
     while (this.recent.size > REPEAT_KEYS_MAX) {
@@ -120,7 +129,7 @@ export class FailureIntelligence {
 }
 
 /** Builds the request from output the caller has already redacted in full. */
-export function failureDecisionRequest(context: Omit<FailureContext, 'ownerId' | 'workspaceId' | 'secrets' | 'signal' | 'repeatKey'>, priorFailures: number): DecisionRequest {
+export function failureDecisionRequest(context: Omit<FailureContext, 'ownerId' | 'workspaceId' | 'secrets' | 'signal' | 'repeatKey' | 'attemptKey'>, priorFailures: number): DecisionRequest {
   const state = [
     `operation: ${context.operation}`,
     `deterministic classification: ${context.deterministicCode} (no known rule matched)`,
@@ -189,10 +198,13 @@ export function classifyExecExit(exitCode: number): string | null {
 
 /**
  * Fallbacks that may not repeat when asked again: a slow, refused, throttled or unreachable provider, a
- * cancelled call, or a secret store that could not be read. A cache keeps none of them.
+ * cancelled call, a secret store that could not be read, or a provider setting the owner can fix (a
+ * rejected key, a bad endpoint, a malformed response). A cache keeps none of them, so a run can be
+ * diagnosed again once the cause is gone.
  */
 export const TRANSIENT_FALLBACK_REASONS: ReadonlySet<DecisionFallbackReason> = new Set<DecisionFallbackReason>([
-  'timeout', 'cancelled', 'rate_limited', 'connection_error', 'upstream_unavailable', 'redaction_failed', 'purpose_disabled', 'not_configured'
+  'timeout', 'cancelled', 'rate_limited', 'connection_error', 'upstream_unavailable', 'redaction_failed', 'purpose_disabled', 'not_configured',
+  'unauthorized', 'invalid_endpoint', 'unexpected_response'
 ]);
 
 /**
@@ -226,6 +238,7 @@ export class AgentFailureDiagnoses {
       ownerId: input.ownerId,
       workspaceId: input.workspaceId,
       purpose: 'failure-diagnosis',
+      attemptKey: `${input.agentId}\u0000${input.generation}`,
       operation: `agent ${/^[a-z][a-z0-9-]{0,40}$/u.test(input.runtime) ? input.runtime : 'runtime'} ${/^[A-Z_]{1,40}$/u.test(input.status) ? input.status : 'FAILED'}`,
       deterministicCode: 'UNCLASSIFIED',
       exitCode: null,

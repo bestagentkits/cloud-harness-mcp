@@ -148,6 +148,30 @@ describe('AgentFailureDiagnoses', () => {
     expect(flaky.instance.calls).toBe(2);
   });
 
+  it.each(['unauthorized', 'invalid_endpoint', 'unexpected_response'] as const)('does not cache %s, so the run is diagnosed again once the owner fixes the provider', async (reason) => {
+    let calls = 0;
+    const misconfigured = provider(async () => (++calls === 1 ? { ok: false, reason } : decided(failureAnswers('code_error', 0.8))));
+    const { instance, traces } = plane(misconfigured.instance);
+    const diagnoses = new AgentFailureDiagnoses(new FailureIntelligence(instance));
+    expect(await diagnoses.diagnose(run)).toBeUndefined();
+    expect(traces[0]).toMatchObject({ fallbackReason: reason });
+    expect(await diagnoses.diagnose(run)).toMatchObject({ failureType: 'code_error' });
+    expect(misconfigured.instance.calls).toBe(2);
+  });
+
+  it('does not count a retried read of the same run as a repeated failure', async () => {
+    let calls = 0;
+    const flaky = provider(async () => (++calls === 1 ? { ok: false, reason: 'timeout' } : decided(failureAnswers('code_error', 0.8))));
+    const { instance } = plane(flaky.instance);
+    const diagnoses = new AgentFailureDiagnoses(new FailureIntelligence(instance));
+    await diagnoses.diagnose(run);
+    await diagnoses.diagnose(run);
+    expect(flaky.seen[1]).toContain('prior failures of this operation in the last 15 minutes: 0');
+    // A later run of the same agent is a real repeat.
+    await diagnoses.diagnose({ ...run, generation: 2 });
+    expect(flaky.seen[2]).toContain('prior failures of this operation in the last 15 minutes: 1');
+  });
+
   it('bounds the cache', async () => {
     const decisionProvider = provider(decided(failureAnswers('code_error', 0.8)));
     const { instance } = plane(decisionProvider.instance);

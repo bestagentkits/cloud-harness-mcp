@@ -2068,13 +2068,12 @@ the owner has stored a TypeSafe integration key.
   JSON escaping, so the largest request stays under the provider's
   16,384-byte body limit. For `failure-diagnosis`: the operation label, the
   deterministic code and exit status, a count of recent failures of the same
-  command, the network profile, and the last 1,500 characters of a failed
-  command's merged output (redacted whole before it is cut); or, for an agent
-  run, a fixed runtime label, the terminal status and the last 1,500
-  characters of the terminal reason. The runner stores a terminal reason only
-  after redacting it whole and cutting it to 2,000 characters; if redaction
-  fails it stores a fixed placeholder instead. `failure-classification` alone
-  sends no command output or agent terminal reason.
+  command, the network profile, and the redacted last 1,500 characters of a
+  failed command's merged output; or, for an agent run, a fixed runtime label,
+  the terminal status and the redacted last 1,500 characters of the stored
+  terminal reason. The runner redacts a terminal reason whole before storing
+  it, cut to 2,000 UTF-8 bytes, and stores a fixed placeholder if redaction
+  fails. `failure-classification` alone sends neither.
   Repository contents are never sent beyond the diff hunks a `test-selection`
   caller chose to pass. The `autonomous` deployment profile enables none of
   `context-selection`, `supervision`, `test-selection` or `failure-diagnosis`.
