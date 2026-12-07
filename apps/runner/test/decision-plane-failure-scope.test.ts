@@ -32,7 +32,7 @@ const decided = (answers: Record<string, DecisionAnswer>): ProviderEvaluation =>
 
 function plane(decisionProvider: DecisionProvider | undefined, options: Partial<ConstructorParameters<typeof DecisionPlane>[0]> = {}) {
   const traces: DecisionTrace[] = [];
-  const instance = new DecisionPlane({ purposes: ['failure-classification'], providerFor: () => decisionProvider, record: (_owner, trace) => traces.push(trace), ...options });
+  const instance = new DecisionPlane({ purposes: ['failure-diagnosis'], providerFor: () => decisionProvider, record: (_owner, trace) => traces.push(trace), ...options });
   return { instance, traces };
 }
 
@@ -58,7 +58,7 @@ describe('exec failure diagnosis', () => {
     const decisionProvider = provider(decided(failureAnswers('test_failure', 0.9)));
     const { instance, traces } = plane(decisionProvider.instance);
     const diagnosis = await new FailureIntelligence(instance).diagnose({
-      ownerId: 'owner', workspaceId: 'ws_1', operation: 'exec', deterministicCode: EXEC_GENERIC_EXIT, exitCode: 1,
+      ownerId: 'owner', workspaceId: 'ws_1', purpose: 'failure-diagnosis', operation: 'exec', deterministicCode: EXEC_GENERIC_EXIT, exitCode: 1,
       stderr: `FAIL test/a.test.ts\nAPI_TOKEN=${SECRET}`, stdout: '', secrets: () => ({ API_TOKEN: SECRET })
     });
     expect(FailureDiagnosisSchema.parse(diagnosis)).toMatchObject({ advisory: true, failureType: 'test_failure', agentNeeded: true });
@@ -66,6 +66,30 @@ describe('exec failure diagnosis', () => {
     expect(decisionProvider.seen.join('')).not.toContain(SECRET);
     expect(JSON.stringify(traces)).not.toContain(SECRET);
     expect(JSON.stringify(traces)).not.toContain('FAIL test');
+    expect(traces[0]).toMatchObject({ purpose: 'failure-diagnosis' });
+  });
+
+  it('sends no command output under failure-classification alone', async () => {
+    const decisionProvider = provider(decided(failureAnswers('test_failure', 0.9)));
+    const { instance } = plane(decisionProvider.instance, { purposes: ['failure-classification'] });
+    const intelligence = new FailureIntelligence(instance);
+    expect(await intelligence.diagnose({
+      ownerId: 'owner', workspaceId: 'ws_1', purpose: 'failure-diagnosis', operation: 'exec', deterministicCode: EXEC_GENERIC_EXIT, exitCode: 1, stderr: 'FAIL', stdout: ''
+    })).toBeUndefined();
+    expect(await new AgentFailureDiagnoses(intelligence).diagnose(run)).toBeUndefined();
+    expect(decisionProvider.instance.calls).toBe(0);
+  });
+
+  it('counts prior failures per command, not per workspace', async () => {
+    const decisionProvider = provider(decided(failureAnswers('test_failure', 0.9)));
+    const { instance } = plane(decisionProvider.instance);
+    const intelligence = new FailureIntelligence(instance);
+    const base = { ownerId: 'owner', workspaceId: 'ws_1', purpose: 'failure-diagnosis' as const, operation: 'exec', deterministicCode: EXEC_GENERIC_EXIT, exitCode: 1, stderr: 'FAIL', stdout: '' };
+    await intelligence.diagnose({ ...base, repeatKey: 'exec a' });
+    await intelligence.diagnose({ ...base, repeatKey: 'exec a' });
+    await intelligence.diagnose({ ...base, repeatKey: 'exec b' });
+    expect(decisionProvider.seen[1]).toContain('prior failures of this operation in the last 15 minutes: 1');
+    expect(decisionProvider.seen[2]).toContain('prior failures of this operation in the last 15 minutes: 0');
   });
 });
 
@@ -92,7 +116,7 @@ describe('AgentFailureDiagnoses', () => {
     expect(decisionProvider.seen[0]).toContain('operation: agent runtime FAILED');
   });
 
-  it('caches a fallback too, so a polling client causes one evaluation per run', async () => {
+  it('caches a refused answer, so a polling client causes one evaluation per run', async () => {
     const decisionProvider = provider(decided({ failure_type: { kind: 'choice', value: 'bogus', confidence: 1, probabilities: {} } }));
     const { instance } = plane(decisionProvider.instance);
     const diagnoses = new AgentFailureDiagnoses(new FailureIntelligence(instance));
@@ -111,6 +135,17 @@ describe('AgentFailureDiagnoses', () => {
     const slow = plane(provider(() => new Promise<ProviderEvaluation>(() => undefined)).instance, { timeoutMs: 20 });
     expect(await new AgentFailureDiagnoses(new FailureIntelligence(slow.instance)).diagnose(run)).toBeUndefined();
     expect(slow.traces[0]).toMatchObject({ fallbackReason: 'timeout' });
+  });
+
+  it('does not cache a transient fallback, so a later read asks again', async () => {
+    let calls = 0;
+    const flaky = provider(async () => (++calls === 1 ? { ok: false, reason: 'rate_limited' } : decided(failureAnswers('code_error', 0.8))));
+    const { instance } = plane(flaky.instance);
+    const diagnoses = new AgentFailureDiagnoses(new FailureIntelligence(instance));
+    expect(await diagnoses.diagnose(run)).toBeUndefined();
+    expect(await diagnoses.diagnose(run)).toMatchObject({ failureType: 'code_error' });
+    expect(await diagnoses.diagnose(run)).toMatchObject({ failureType: 'code_error' });
+    expect(flaky.instance.calls).toBe(2);
   });
 
   it('bounds the cache', async () => {

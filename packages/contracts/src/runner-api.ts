@@ -794,7 +794,7 @@ export const AgentResultDataSchema = z.object({
   verification: AgentVerificationSchema.nullable().optional(),
   // Present only when this generation of a project-bound workspace produced a knowledge suggestion.
   knowledgeSuggestion: ProjectKnowledgeSuggestionCardSchema.optional(),
-  // Present only for a run whose terminalReasonCode is UNCLASSIFIED, when the `failure-classification`
+  // Present only for a run whose terminalReasonCode is UNCLASSIFIED, when the `failure-diagnosis`
   // Decision Plane purpose diagnosed it. Advisory: it never changes the code, outcome or nextAction.
   diagnosis: FailureDiagnosisSchema.optional(),
   compacted: z.literal(true).optional()

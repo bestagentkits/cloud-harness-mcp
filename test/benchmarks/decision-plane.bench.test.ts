@@ -271,7 +271,7 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
     const apiKey = process.env.TYPESAFE_API_KEY!;
     const provider = new JevDecisionProvider({ apiKey: () => apiKey, secrets: () => ({ TYPESAFE_API_KEY: apiKey }) });
     // A benchmark run is a single owner issuing a burst; the live timeout matches production.
-    const plane = new DecisionPlane({ purposes: ['mcp-routing', 'failure-classification', 'execution-risk', 'context-selection', 'supervision', 'test-selection'], providerFor: () => provider });
+    const plane = new DecisionPlane({ purposes: ['mcp-routing', 'failure-classification', 'failure-diagnosis', 'execution-risk', 'context-selection', 'supervision', 'test-selection'], providerFor: () => provider });
 
     const routingRows = [];
     for (const entry of routing.cases) {
@@ -307,7 +307,7 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
     const scopeRows = [];
     for (const [index, entry] of failureScope.exec.entries()) {
       const diagnosis = await intelligence.diagnose({
-        ownerId: 'owner', workspaceId: `ws_bench_exec_${index}`, operation: 'exec', deterministicCode: EXEC_GENERIC_EXIT, exitCode: entry.exitCode, stderr: entry.output, stdout: ''
+        ownerId: 'owner', workspaceId: `ws_bench_exec_${index}`, purpose: 'failure-diagnosis', operation: 'exec', deterministicCode: EXEC_GENERIC_EXIT, exitCode: entry.exitCode, stderr: entry.output, stdout: ''
       });
       scopeRows.push({ kind: 'exec', expected: entry.expected, diagnosed: diagnosis?.failureType ?? null, confidence: diagnosis?.confidence ?? null });
     }

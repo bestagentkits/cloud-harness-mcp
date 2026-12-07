@@ -51,7 +51,7 @@ describe('deployment capability profiles', () => {
 
   it('enables an explicit allowlist of purposes: any purpose that sends new data stays an operator opt-in', () => {
     expect(AUTONOMOUS_DECISION_PURPOSES).toEqual(['failure-classification', 'mcp-routing', 'execution-risk']);
-    for (const optIn of ['context-selection', 'supervision', 'test-selection']) expect(AUTONOMOUS_DECISION_PURPOSES).not.toContain(optIn);
+    for (const optIn of ['context-selection', 'supervision', 'test-selection', 'failure-diagnosis']) expect(AUTONOMOUS_DECISION_PURPOSES).not.toContain(optIn);
     for (const purpose of AUTONOMOUS_DECISION_PURPOSES) expect(IMPLEMENTED_DECISION_PURPOSES).toContain(purpose);
   });
 

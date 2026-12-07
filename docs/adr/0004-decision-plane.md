@@ -173,7 +173,8 @@ fixture is small and shows the mechanism, not how well it generalizes.
 
 ## Amendment: supervision, test selection and wider failure scope (2026-12-07)
 
-Issue #333 adds two purposes and widens `failure-classification`. Each follows
+Issue #333 adds three purposes: `supervision`, `test-selection` and
+`failure-diagnosis`. Each follows
 every rule above: off unless named in `DECISION_PLANE_PURPOSES`, a call only
 for an owner with a TypeSafe key, fail-closed whole-text redaction, a
 deterministic result on every failure path, and one scalar-only
@@ -198,23 +199,35 @@ separately.
 - **`test-selection`** ranks the tests a caller names (2 to 40 candidates) by
   how likely a diff affects them, from changed paths and redacted, shortened
   hunks. Candidates are addressed by position, so a test name is never a key
-  or an audit value. The result must be an exact permutation of the candidates
+  or an audit value. Budgets are UTF-8 bytes after JSON escaping, cut on code
+  point boundaries: each test name is sent once, cut to 120 bytes, and the
+  state (changed paths, hunks) stays under the provider's 4,096-byte state cut,
+  so 40 candidates of any text stay under its 16,384-byte body limit. The result must be an exact permutation of the candidates
   with the likely-affected tests a subset of them, ties keep the caller's
   order, and every fallback (including an answer where no candidate reaches
   the relevance floor) returns the caller's own order. It orders work; it never
   replaces the full test gate. No shipped path calls it yet: it is the runner
   internal operation `decision_select_tests`, not an MCP tool or a Dashboard
   action, for a later verifier or client to adopt.
-- **`failure-classification`** now also covers a finished synchronous
-  `exec_run` or `bash` workspace command whose exit status the deterministic
+- **`failure-diagnosis`** is its own purpose rather than a widening of
+  `failure-classification`, because it sends data that purpose never sent
+  (command output, agent terminal reasons): an instance that already lists
+  `failure-classification` sends neither until the operator opts in. It covers
+  a finished synchronous `exec_run` or `bash` workspace command whose exit status the deterministic
   exit classification can only call `EXEC_NONZERO_EXIT` (124, 126, 127 and
   signal exits keep their own names and are never sent), and an agent run whose
   terminal reason the deterministic classifier calls `UNCLASSIFIED`. The exit
   code, `terminalReasonCode`, verdict and next action stay authoritative; the
   plane only adds `data.diagnosis` beside them. An agent diagnosis is made on
   the first `agent_result` read of that generation and cached in a bounded
-  process-local map, a fallback included, so polling causes one evaluation per
-  run. Agent tool calls that go through the agent proxy are not diagnosed.
+  process-local map, so polling causes one evaluation per run. Only a
+  definitive outcome is cached (a diagnosis, or an answer the plane refused); a
+  transient fallback such as a timeout, rate limit or connection error is asked
+  again on a later read. A command diagnosis never pushes the reply past the
+  API's request timeout: it is skipped when less than one provider call plus
+  five seconds is left, and the recent-failure count is kept per command, not
+  per workspace. Agent tool calls that go through the agent proxy are not
+  diagnosed.
 
 The offline benchmark replays `supervision.json`, `test-selection.json` and
 `failure-scope.json` and checks that an unjudged run is never sent, that a

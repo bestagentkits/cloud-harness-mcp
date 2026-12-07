@@ -18,14 +18,15 @@ export const DECISION_PURPOSES = [
   'supervision',
   'execution-risk',
   'context-selection',
-  'test-selection'
+  'test-selection',
+  'failure-diagnosis'
 ] as const;
 export const DecisionPurposeSchema = z.enum(DECISION_PURPOSES);
 export type DecisionPurpose = z.infer<typeof DecisionPurposeSchema>;
 
 /** The purposes this release integrates. Configuration refuses any other value. */
 export const IMPLEMENTED_DECISION_PURPOSES = [
-  'failure-classification', 'mcp-routing', 'execution-risk', 'context-selection', 'supervision', 'test-selection'
+  'failure-classification', 'mcp-routing', 'execution-risk', 'context-selection', 'supervision', 'test-selection', 'failure-diagnosis'
 ] as const;
 export const ImplementedDecisionPurposeSchema = z.enum(IMPLEMENTED_DECISION_PURPOSES);
 export type ImplementedDecisionPurpose = z.infer<typeof ImplementedDecisionPurposeSchema>;

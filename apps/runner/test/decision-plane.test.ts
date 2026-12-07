@@ -338,7 +338,7 @@ describe('decision plane configuration', () => {
     expect(RunnerConfigSchema.parse({ ...base, decisionPlanePurposes: ['mcp-routing'] }).decisionPlanePurposes).toEqual(['mcp-routing']);
     expect(RunnerConfigSchema.parse({ ...base, decisionPlanePurposes: ['execution-risk'] }).decisionPlanePurposes).toEqual(['execution-risk']);
     expect(RunnerConfigSchema.parse({ ...base, decisionPlanePurposes: ['context-selection'] }).decisionPlanePurposes).toEqual(['context-selection']);
-    const all = ['failure-classification', 'mcp-routing', 'execution-risk', 'context-selection', 'supervision', 'test-selection'];
+    const all = ['failure-classification', 'mcp-routing', 'execution-risk', 'context-selection', 'supervision', 'test-selection', 'failure-diagnosis'];
     expect(RunnerConfigSchema.parse({ ...base, decisionPlanePurposes: all }).decisionPlanePurposes).toEqual(all);
     // Reserved purposes stay refused until they are implemented.
     for (const reserved of ['context-relevance', 'agent-supervision', 'task-selection', 'unknown-purpose']) {

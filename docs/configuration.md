@@ -888,17 +888,23 @@ An example file is in the
 
 `mcp-routing` reranks MCP gateway `search` results. `failure-classification`
 adds an advisory `data.diagnosis` to GitHub actions that end in the generic
-`GITHUB_ACTION_FAILED`, to synchronous `exec_run` and `bash` workspace commands
-whose exit status is a generic non-zero one (`EXEC_NONZERO_EXIT`; such a failed
-command then waits for one bounded provider call before it returns), and to
-`agent_result` for an `UNCLASSIFIED` terminal reason. Both fall back to the
-deterministic result on any error.
+`GITHUB_ACTION_FAILED`. `failure-diagnosis`, a separate opt-in, adds the same
+advisory `data.diagnosis` to synchronous `exec_run` and `bash` workspace
+commands whose exit status is a generic non-zero one (`EXEC_NONZERO_EXIT`) and
+to `agent_result` for an `UNCLASSIFIED` terminal reason; it sends the redacted
+tail of the command output or the agent's terminal reason. Such a failed command
+waits for at most one bounded provider call before it returns, and skips the
+diagnosis when less than that call plus five seconds is left of the API's
+request timeout. Both fall back to the deterministic result on any error.
 `supervision` asks, in the background, for an advisory `continue`, `steer` or
 `cancel` suggestion when an agent run shows a stall pattern, and shows it in
 `agent_status.supervision.advice`; nothing acts on it, and the stuck-loop
 thresholds below are unaffected. `test-selection` ranks caller-named tests
 against a diff through the runner internal operation `decision_select_tests`,
-which no shipped path calls yet.
+which no shipped path calls yet; it sends at most 40 test names (each cut to
+120 bytes, each sent once) and keeps changed paths and hunks within 3,800
+bytes, so the largest request stays under the provider's 16,384-byte body
+limit.
 `execution-risk` lets the agent policy gate ask Jev about an action whose effect
 is `advisor_or_approval`. It also needs the owner to enable the advisor in the
 global agent policy (see [Agent execution policies](security-model.md#agent-execution-policies));

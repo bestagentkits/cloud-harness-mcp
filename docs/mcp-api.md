@@ -944,7 +944,7 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   client may show it to the owner or act on it through `agent_message` or
   `agent_cancel` itself. A later fallback keeps the previous advice, and
   `toolCalls` shows how old it is.
-- When the `failure-classification` purpose is on and the terminal reason is
+- When the `failure-diagnosis` purpose is on and the terminal reason is
   `UNCLASSIFIED`, `agent_result` may carry an advisory `diagnosis` with the
   same shape as a GitHub failure's. It never changes `terminalReasonCode`,
   `outcome` or `nextAction`.
@@ -2080,8 +2080,10 @@ idempotency rules above.
   remains active for later calls.
 - A finished synchronous `exec_run`, or `bash` with `target: "workspace"`,
   whose exit status is a generic non-zero one may carry an advisory
-  `data.diagnosis` when the `failure-classification` Decision Plane purpose is
-  on (the same `FailureDiagnosisSchema` as a GitHub failure). Statuses with a
+  `data.diagnosis` when the `failure-diagnosis` Decision Plane purpose is
+  on (the same `FailureDiagnosisSchema` as a GitHub failure). The diagnosis is
+  skipped when too little of the API's request timeout is left for one
+  bounded provider call, so it never delays the reply past that timeout. Statuses with a
   conventional meaning (124 timeout, 126 not executable, 127 not found, and
   signal exits 129 to 192) are never sent. The exit code and output stay
   authoritative; the diagnosis is a hint for a client, and its absence means

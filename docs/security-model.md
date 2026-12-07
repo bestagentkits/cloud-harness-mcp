@@ -2062,12 +2062,19 @@ the owner has stored a TypeSafe integration key.
   distinct recent calls, elapsed seconds, the stuck-loop guard's state) and,
   for each of the last twelve calls, a fixed operation name and a runner error
   code; no output, argument, path, prompt or model text. For `test-selection`:
-  the changed paths, shortened diff hunks and candidate test names the caller
-  supplied, within fixed byte budgets. For `failure-diagnosis`: the operation
-  label, the deterministic code and exit status, and the last 4,000 characters
-  of a failed command's merged stdout and stderr (redacted whole before they
-  are cut); or, for an agent run, a fixed runtime label, the terminal status
-  and the terminal reason, redacted whole and then cut to 2,000 characters.
+  the changed paths (at most 1,200 bytes), diff hunks (each cut to 800 bytes,
+  at most 2,600 bytes in all) and candidate test names (up to 40, each cut to
+  120 bytes and sent once) the caller supplied; sizes are UTF-8 bytes after
+  JSON escaping, so the largest request stays under the provider's
+  16,384-byte body limit. For `failure-diagnosis`: the operation label, the
+  deterministic code and exit status, a count of recent failures of the same
+  command, the network profile, and the last 1,500 characters of a failed
+  command's merged output (redacted whole before it is cut); or, for an agent
+  run, a fixed runtime label, the terminal status and the last 1,500
+  characters of the terminal reason. The runner stores a terminal reason only
+  after redacting it whole and cutting it to 2,000 characters; if redaction
+  fails it stores a fixed placeholder instead. `failure-classification` alone
+  sends no command output or agent terminal reason.
   Repository contents are never sent beyond the diff hunks a `test-selection`
   caller chose to pass. The `autonomous` deployment profile enables none of
   `context-selection`, `supervision`, `test-selection` or `failure-diagnosis`.
