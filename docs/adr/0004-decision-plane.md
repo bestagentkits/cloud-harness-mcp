@@ -131,6 +131,46 @@ and checks that an undecided provider never clears an action. The live run
 reports agreement with the owner's expected outcome and the count of missed
 escalations; no live numbers are recorded yet.
 
+## Amendment: context selection (2026-12-07)
+
+`context-selection` is the fourth accepted purpose (issue #333). The contract
+reserved it as `context-relevance`; it was renamed before any release accepted
+it, so no configuration or audit row ever carried the old value. A caller
+offers a task and a list of candidates in its own deterministic order, and gets
+back an ordering of the same candidates. It follows every rule above:
+
+- **Reorder only.** Candidates are addressed by position on the wire, so ids
+  never leave the runner and an answer can only name an offered candidate. The
+  runner builds the order from typed answers (one choice and one yes/no per
+  candidate, each naming the candidate only by its position key) and discards anything that is not an exact permutation of the
+  offered ids; callers apply an order only through the same check. It never
+  adds, drops or invents a candidate, and the caller keeps its own bound.
+- **Bounded and redacted.** Up to 24 candidates are ranked per decision; later
+  candidates keep their deterministic order after the ranked head. The task
+  and each candidate text are redacted whole, with the caller's per-call
+  secrets, before they are cut to 2,000 and 300 bytes (UTF-8, counted after
+  JSON escaping). Each candidate text is sent once, as its option of the
+  choice question; the yes/no questions name it only by its key. The largest
+  request (24 candidates, any text) stays under the provider's 4,096-byte
+  state cut, 400-byte criterion cut and 16,384-byte body limit; a test sends
+  that request through the real provider with the network stubbed. The provider redacts every caller text again, question
+  wording included.
+- **Not in the autonomous profile.** It sends project knowledge text, so the
+  `autonomous` deployment profile leaves it out until it has an owner-level
+  switch; an operator lists it in `DECISION_PLANE_PURPOSES` explicitly.
+- **Deterministic fallback.** Purpose off, no key, redaction failure, timeout,
+  malformed answer, or a top relevance below 0.2 returns the caller's order.
+  The audit row records the position key of the top candidate (`c3`), never an
+  id or text.
+
+The offline benchmark replays `test/fixtures/decision-plane/context-selection.json`
+and checks permutations and the unreachable-provider fallback. The live run
+recorded on 2026-12-07 against Jev with the final request shape (8
+hand-written cases, the relevant note never first in deterministic order):
+top-1 0% deterministic vs 100% ranked, top-3 12.5% vs 100%, no fallback,
+latency p50 / p95 ~96 ms / ~114 ms. The
+fixture is small and shows the mechanism, not how well it generalizes.
+
 ## Amendment: supervision, test selection and wider failure scope (2026-12-07)
 
 Issue #333 adds two purposes and widens `failure-classification`. Each follows

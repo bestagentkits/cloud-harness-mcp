@@ -2028,7 +2028,11 @@ the owner has stored a TypeSafe integration key.
   exact permutation of the candidates it sent. For `execution-risk` it can
   only keep or escalate an agent action the policy already marked
   discretionary; see [Agent execution policies](#agent-execution-policies).
-  The same `data.diagnosis` can sit beside a generic `exec_run` or `bash`
+  For `context-selection` it can only reorder the candidates a caller
+  offered: the runner builds the order from typed per-candidate answers,
+  discards any order that is not an exact permutation of the offered ids, and
+  otherwise keeps the caller's deterministic order and bound.
+  With the separate `failure-diagnosis` purpose, the same `data.diagnosis` can sit beside a generic `exec_run` or `bash`
   exit (`EXEC_NONZERO_EXIT`) and an `UNCLASSIFIED` agent terminal reason in
   `agent_result`; the exit code, reason code and verdict do not change.
   `supervision` only shows an `advisory: true` suggestion in
@@ -2048,23 +2052,35 @@ the owner has stored a TypeSafe integration key.
   command runs `git push`, whether a branch or network host is named, the
   package ecosystem from a fixed list (anything else is `other`), diff size
   and test result). Paths, arguments, branch, repository and package names and the
-  action's free-text reason are not sent. For `supervision`: counters of the
+  action's free-text reason are not sent. For `context-selection`: the
+  caller's task text (at most 2,000 bytes) and a short text per candidate (at
+  most 300 bytes, up to 24 candidates, each sent once); candidate ids stay in
+  the runner and candidates are addressed by position, so the largest request
+  stays under the provider's 16,384-byte body limit.
+  For `supervision`: counters of the
   run (tool calls, failures, the failure streak, successful mutations,
   distinct recent calls, elapsed seconds, the stuck-loop guard's state) and,
   for each of the last twelve calls, a fixed operation name and a runner error
   code; no output, argument, path, prompt or model text. For `test-selection`:
   the changed paths, shortened diff hunks and candidate test names the caller
-  supplied. For the wider `failure-classification`: the tail of a failed
-  command's merged output, or an agent run's runtime name, terminal status and
-  terminal reason. Repository contents are never sent beyond the diff hunks a
-  `test-selection` caller chose to pass.
+  supplied, within fixed byte budgets. For `failure-diagnosis`: the operation
+  label, the deterministic code and exit status, and the last 4,000 characters
+  of a failed command's merged stdout and stderr (redacted whole before they
+  are cut); or, for an agent run, a fixed runtime label, the terminal status
+  and the terminal reason, redacted whole and then cut to 2,000 characters.
+  Repository contents are never sent beyond the diff hunks a `test-selection`
+  caller chose to pass. The `autonomous` deployment profile enables none of
+  `context-selection`, `supervision`, `test-selection` or `failure-diagnosis`.
 - **Redaction fails closed, and comes before any cut.** Output and
   descriptions are redacted whole and only then shortened, so a secret that
   straddles the cut is replaced, never left as an unrecognised fragment. Every
   purpose removes the TypeSafe key, model-provider credentials, and known
   credential patterns (bearer tokens, prefixed API keys, JWTs).
-  `failure-classification` also removes the workspace secret snapshot (for
-  GitHub, exec and agent failures alike) and the transient GitHub action token. If any of those cannot be read, nothing is
+  `failure-classification` and `failure-diagnosis` also remove the workspace
+  secret snapshot and the
+  transient GitHub action token, and a `context-selection` caller passes the
+  secrets of the workspace it ranks for. The provider redacts every caller
+  text a second time before egress, question wording included. If any of those cannot be read, nothing is
   sent. The key and endpoint allowlist stay in
   [`apps/runner/src/decision-plane/jev-provider.ts`](../apps/runner/src/decision-plane/jev-provider.ts),
   inside the runner.

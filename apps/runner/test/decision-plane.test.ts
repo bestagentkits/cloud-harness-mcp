@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { RunnerConfigSchema, type DecisionAnswer, type DecisionRequest } from '@cloud-harness/contracts';
+import { DecisionRequestSchema, RunnerConfigSchema, type DecisionAnswer, type DecisionRequest } from '@cloud-harness/contracts';
 import { DecisionPlane, type DecisionProvider, type DecisionTrace, type ProviderEvaluation } from '../src/decision-plane/decision-plane.js';
 import { percentile } from '../src/decision-plane/decision-metrics.js';
-import { JevDecisionProvider, parseJevAnswers } from '../src/decision-plane/jev-provider.js';
+import { JEV_MAX_BODY_BYTES, JevDecisionProvider, parseJevAnswers } from '../src/decision-plane/jev-provider.js';
 import { rankFromAnswers, rerankDecisionRequest, rerankTools } from '../src/decision-plane/tool-router.js';
 import { FailureIntelligence, diagnosisFromAnswers, failureDecisionRequest } from '../src/decision-plane/failure-intelligence.js';
 import { createRunnerDecisionPlane } from '../src/decision-plane/runner-decision-plane.js';
+import { CONTEXT_SELECTION_MAX_CANDIDATES, applyContextOrdering, contextSelectionDecisionRequest, isPermutationOf, selectContext } from '../src/decision-plane/context-selector.js';
 import { redactPrompt } from '../src/typesafe-skill-suggester.js';
 
 const request: DecisionRequest = {
@@ -180,6 +181,24 @@ describe('JevDecisionProvider', () => {
     });
   });
 
+  it('redacts the question wording of every kind before egress', async () => {
+    const { bodies, fetchImpl } = capture(json({ answers: {} }));
+    const provider = new JevDecisionProvider({ apiKey: () => 'ts_key', fetchImpl });
+    await provider.evaluate({
+      purpose: 'context-selection',
+      state: 'task',
+      questions: [
+        { kind: 'choice', key: 'pick', question: 'Which fits workspace-secret-value?', options: { a: 'first', b: 'second' } },
+        { kind: 'boolean', key: 'clear', question: 'Does ghp_abcdefghijklmnopqrstuvwxyz0123 help?' },
+        { kind: 'score', key: 'sev', question: 'How bad is workspace-secret-value?', low: 'harmless', high: 'critical' }
+      ]
+    }, { signal, secrets: () => ({ WORKSPACE: 'workspace-secret-value' }) });
+    expect(bodies).toHaveLength(1);
+    const wire = JSON.stringify(bodies[0]);
+    expect(wire).not.toContain('workspace-secret-value');
+    expect(wire).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz0123');
+  });
+
   it('fails closed without egress when redaction cannot read its secrets', async () => {
     const { fetchImpl } = capture(json({}));
     const provider = new JevDecisionProvider({ apiKey: () => 'ts_key', secrets: () => { throw new Error('keyring'); }, fetchImpl });
@@ -318,7 +337,8 @@ describe('decision plane configuration', () => {
     expect(RunnerConfigSchema.parse(base).decisionPlanePurposes).toEqual([]);
     expect(RunnerConfigSchema.parse({ ...base, decisionPlanePurposes: ['mcp-routing'] }).decisionPlanePurposes).toEqual(['mcp-routing']);
     expect(RunnerConfigSchema.parse({ ...base, decisionPlanePurposes: ['execution-risk'] }).decisionPlanePurposes).toEqual(['execution-risk']);
-    const all = ['failure-classification', 'mcp-routing', 'execution-risk', 'supervision', 'test-selection'];
+    expect(RunnerConfigSchema.parse({ ...base, decisionPlanePurposes: ['context-selection'] }).decisionPlanePurposes).toEqual(['context-selection']);
+    const all = ['failure-classification', 'mcp-routing', 'execution-risk', 'context-selection', 'supervision', 'test-selection'];
     expect(RunnerConfigSchema.parse({ ...base, decisionPlanePurposes: all }).decisionPlanePurposes).toEqual(all);
     // Reserved purposes stay refused until they are implemented.
     for (const reserved of ['context-relevance', 'agent-supervision', 'task-selection', 'unknown-purpose']) {
@@ -468,5 +488,147 @@ describe('decision plane review hardening', () => {
     expect(build('on').status().purposes).toEqual(['mcp-routing', 'failure-classification']);
     expect(build('off').status().purposes).toEqual([]);
     expect(build('off').enabled('mcp-routing')).toBe(false);
+  });
+});
+
+describe('context selection', () => {
+  const candidates = [
+    { id: 'kn_old', text: 'Release checklist: tag, changelog, publish the npm package.' },
+    { id: 'kn_mid', text: 'Database migrations run with npm run migrate; never edit an applied migration.' },
+    { id: 'kn_new', text: 'The billing service retries webhooks three times with backoff.' }
+  ];
+  const ids = candidates.map((candidate) => candidate.id);
+  const task = 'Add a column to the invoices table and write the migration';
+  /** Scripted answers that put the second candidate first. */
+  const contextAnswers = (fits: number[], chosen = 'c1'): Record<string, DecisionAnswer> => ({
+    most_relevant: { kind: 'choice', value: chosen, confidence: 0.8, probabilities: Object.fromEntries(fits.map((_, index) => [`c${index}`, `c${index}` === chosen ? 0.8 : 0.1])) },
+    ...Object.fromEntries(fits.map((probability, index) => [`fits_c${index}`, { kind: 'boolean', probability }]))
+  });
+  const contextPlane = (provider: DecisionProvider | undefined, options: Partial<ConstructorParameters<typeof DecisionPlane>[0]> = {}) =>
+    plane(provider, { purposes: ['context-selection'], ...options });
+
+  it('ranks the offered candidates and records only scalars', async () => {
+    const sent: DecisionRequest[] = [];
+    const provider: DecisionProvider = { name: 'recording', evaluate: async (request) => { sent.push(request); return decided(contextAnswers([0.1, 0.9, 0.2])); } };
+    const { instance, traces } = contextPlane(provider);
+    const result = await selectContext(instance, { ownerId: 'owner', task, candidates });
+    expect(result).toMatchObject({ applied: true, ordering: ['kn_mid', 'kn_new', 'kn_old'] });
+    expect(result.decisionId).toMatch(/^dec_/);
+    // Ids never leave the runner: candidates are addressed by position.
+    expect(JSON.stringify(sent)).not.toContain('kn_');
+    expect(traces).toHaveLength(1);
+    expect(traces[0]).toMatchObject({ purpose: 'context-selection', outcome: 'decided', selected: 'c1', policyEffect: 'rerank' });
+    const recorded = JSON.stringify({ traces, metrics: instance.metrics.snapshot() });
+    for (const literal of ['kn_mid', 'migrations', 'invoices', 'billing']) expect(recorded).not.toContain(literal);
+    for (const value of Object.values(traces[0]!)) expect(['string', 'number']).toContain(typeof value);
+  });
+
+  it('keeps candidates past the ranked head in their deterministic order', async () => {
+    const many = Array.from({ length: CONTEXT_SELECTION_MAX_CANDIDATES + 3 }, (_, index) => ({ id: `kn_${index}`, text: `note ${index}` }));
+    const fits = Array.from({ length: CONTEXT_SELECTION_MAX_CANDIDATES }, (_, index) => (index === 5 ? 0.95 : 0.1));
+    const { instance } = contextPlane(staticProvider(decided(contextAnswers(fits, 'c5'))));
+    const result = await selectContext(instance, { ownerId: 'owner', task, candidates: many });
+    expect(result.applied).toBe(true);
+    expect(result.ordering[0]).toBe('kn_5');
+    expect(result.ordering.slice(-3)).toEqual(['kn_24', 'kn_25', 'kn_26']);
+    expect(isPermutationOf(result.ordering, many.map((candidate) => candidate.id))).toBe(true);
+  });
+
+  it.each([
+    ['an answer for an unknown candidate only', { most_relevant: { kind: 'choice', value: 'c9', confidence: 0.9, probabilities: { c9: 0.9 } }, fits_c0: { kind: 'boolean', probability: 0.9 }, fits_c1: { kind: 'boolean', probability: 0.9 }, fits_c2: { kind: 'boolean', probability: 0.9 } }],
+    ['a missing candidate answer', { most_relevant: { kind: 'choice', value: 'c1', confidence: 0.9, probabilities: {} }, fits_c0: { kind: 'boolean', probability: 0.9 } }],
+    ['an out-of-range probability', contextAnswers([0.1, 1.4, 0.2])]
+  ])('falls back to the deterministic order on %s', async (_label, answers) => {
+    const { instance, traces } = contextPlane(staticProvider(decided(answers as Record<string, DecisionAnswer>)));
+    expect(await selectContext(instance, { ownerId: 'owner', task, candidates })).toMatchObject({ applied: false, ordering: ids, reason: 'invalid_answer' });
+    expect(traces[0]).toMatchObject({ outcome: 'fallback', fallbackReason: 'invalid_answer' });
+  });
+
+  it('abstains below the relevance floor', async () => {
+    const answers = contextAnswers([0.05, 0.05, 0.05]);
+    (answers.most_relevant as { probabilities: Record<string, number> }).probabilities = { c0: 0.1, c1: 0.1, c2: 0.1 };
+    const { instance } = contextPlane(staticProvider(decided(answers)));
+    expect(await selectContext(instance, { ownerId: 'owner', task, candidates })).toMatchObject({ applied: false, ordering: ids, reason: 'low_confidence' });
+  });
+
+  it('returns the deterministic order without a call when disabled, unconfigured, or with nothing to rank', async () => {
+    const provider = staticProvider(decided(contextAnswers([0.1, 0.9, 0.2])));
+    expect(await selectContext(contextPlane(provider, { purposes: ['mcp-routing'] }).instance, { ownerId: 'owner', task, candidates }))
+      .toEqual({ applied: false, decisionId: null, ordering: ids, reason: 'purpose_disabled' });
+    expect(await selectContext(contextPlane(undefined).instance, { ownerId: 'owner', task, candidates })).toMatchObject({ applied: false, ordering: ids, reason: 'not_configured' });
+    expect(await selectContext(contextPlane(provider).instance, { ownerId: 'owner', task, candidates: candidates.slice(0, 1) })).toEqual({ applied: false, decisionId: null, ordering: ['kn_old'] });
+    expect(await selectContext(contextPlane(provider).instance, { ownerId: 'owner', task, candidates: [candidates[0]!, candidates[0]!] })).toMatchObject({ applied: false, reason: 'invalid_request' });
+    expect(provider.calls).toBe(0);
+  });
+
+  it('times out to the deterministic order', async () => {
+    const slow: DecisionProvider = { name: 'slow', evaluate: (_request, context) => new Promise((resolve) => context.signal.addEventListener('abort', () => resolve({ ok: false, reason: 'connection_error' }))) };
+    const { instance } = contextPlane(slow, { timeoutMs: 20 });
+    expect(await selectContext(instance, { ownerId: 'owner', task, candidates })).toMatchObject({ applied: false, ordering: ids, reason: 'timeout' });
+  });
+
+  it('redacts the task and candidates whole before sending, and sends nothing when redaction fails', async () => {
+    const secret = 'S3CR3T-'.padEnd(48, 'x');
+    const sent: DecisionRequest[] = [];
+    const provider: DecisionProvider = { name: 'recording', evaluate: async (request) => { sent.push(request); return decided(contextAnswers([0.1, 0.9, 0.2])); } };
+    const long = `${'a'.repeat(CONTEXT_SELECTION_MAX_CANDIDATES * 20)} ${secret}`;
+    const { instance } = contextPlane(provider);
+    const result = await selectContext(instance, {
+      ownerId: 'owner', task: `${task} with ${secret}`, candidates: [{ id: 'a', text: `uses ${secret}` }, { id: 'b', text: long }, { id: 'c', text: 'plain' }], secrets: () => ({ DB_PASSWORD: secret })
+    });
+    expect(result.applied).toBe(true);
+    const payload = JSON.stringify(sent);
+    expect(payload).not.toContain(secret);
+    expect(payload).not.toContain('S3CR3T');
+
+    const failing = contextPlane(provider);
+    const before = sent.length;
+    expect(await selectContext(failing.instance, { ownerId: 'owner', task, candidates, secrets: () => { throw new Error('keyring'); } }))
+      .toMatchObject({ applied: false, ordering: ids, reason: 'redaction_failed' });
+    expect(sent.length).toBe(before);
+    expect(failing.traces).toHaveLength(0);
+  });
+
+  it('sends the largest accepted input through the Jev provider within its body limit', async () => {
+    const bodies: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return new Response(JSON.stringify({ model: 'jev-test', answers: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const jev = new JevDecisionProvider({ apiKey: () => 'k'.repeat(32), fetchImpl });
+    const { instance } = contextPlane(jev);
+    // Multibyte text and characters that JSON escapes, well past every per-text budget.
+    const fill = (seed: string, chars: number) => Array.from({ length: chars }, (_, index) => seed[index % seed.length]).join('');
+    const large = Array.from({ length: CONTEXT_SELECTION_MAX_CANDIDATES }, (_, index) => ({
+      id: `kn_${index}`,
+      text: `MARK${String(index).padStart(2, '0')} ${fill('é漢😀"\\\u0001', 300)}`
+    }));
+    const result = await selectContext(instance, { ownerId: 'owner', task: fill('タスク😀"', 2_000), candidates: large });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    // The scripted response has no answers, so the plane falls back; the request itself was sent.
+    expect(result).toMatchObject({ applied: false, reason: 'invalid_answer', ordering: large.map((candidate) => candidate.id) });
+    const body = bodies[0]!;
+    expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(JEV_MAX_BODY_BYTES);
+    const parsed = JSON.parse(body) as { state: string };
+    expect(parsed.state.length).toBeLessThanOrEqual(8_192);
+    // Each candidate text is sent exactly once.
+    for (let index = 0; index < large.length; index += 1) expect(body.split(`MARK${String(index).padStart(2, '0')}`)).toHaveLength(2);
+
+    const request = contextSelectionDecisionRequest('t'.repeat(10_000), large.map(() => 'x'.repeat(10_000)));
+    expect(() => DecisionRequestSchema.parse(request)).not.toThrow();
+  });
+
+  it('applies an ordering only when it is an exact permutation of the offered ids', () => {
+    const items = candidates;
+    const idOf = (item: { id: string }) => item.id;
+    expect(applyContextOrdering(items, idOf, ['kn_new', 'kn_old', 'kn_mid']).map(idOf)).toEqual(['kn_new', 'kn_old', 'kn_mid']);
+    for (const malformed of [['kn_new', 'kn_old'], ['kn_new', 'kn_old', 'kn_old'], ['kn_new', 'kn_old', 'kn_mid', 'kn_x'], ['kn_new', 'kn_old', 'kn_unknown'], []]) {
+      expect(applyContextOrdering(items, idOf, malformed).map(idOf), JSON.stringify(malformed)).toEqual(ids);
+    }
+  });
+
+  it('never throws into the caller', async () => {
+    const broken = { enabled: () => { throw new Error('boom'); } } as unknown as DecisionPlane;
+    expect(await selectContext(broken, { ownerId: 'owner', task, candidates })).toMatchObject({ applied: false, ordering: ids, reason: 'unexpected_response' });
   });
 });
