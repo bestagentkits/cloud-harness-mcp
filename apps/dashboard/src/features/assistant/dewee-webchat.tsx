@@ -12,6 +12,7 @@ import { type AssistantLayout, usePreferences } from '@/lib/preferences';
 import { markSessionEnded } from '@/lib/session-state';
 import { applyActionEvent, TIMELINE_STATUS_LABELS, type TimelineEntry, type TimelineStatus } from './action-timeline';
 import { AssistantApprovals } from './assistant-approvals';
+import { AssistantMission } from './assistant-mission-panel';
 import { createAssistantController, type PendingRequest } from './assistant-controller';
 import { PreparedRequestCard } from './prepared-request-card';
 import { adoptWidgetStyles, createWidgetFetch, DEWEE_ENDPOINT, scrubWidgetSession } from './widget-host-setup';
@@ -164,6 +165,7 @@ export default function DeweeAssistant({ openSignal, layout, paneHost, paneOpen 
           <div ref={setSlot} className="min-h-0 flex-1" data-testid="dewee-assistant-pane-slot" />
           {/* Rendered by the host, outside the widget: the owner decides here, the model cannot. */}
           <AssistantApprovals active={paneOpen} />
+          <AssistantMission active={paneOpen} />
           <ActionTimeline entries={timeline} />
         </div>,
         paneHost

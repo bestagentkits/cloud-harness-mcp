@@ -828,8 +828,19 @@ runner publishes":
   trusts that fence only when the executor echoes `createOnly: true` for each
   created entry; an executor older than the flag ignores it, and the run then
   fails closed as `APPROVAL_STALE` (audited `CREATE_ONLY_UNVERIFIED`) before
-  anything is committed, although its write has landed. Deny discards the entries. The owner sees paths and line
-  counts, never staged contents. `AGENT_APPROVAL_DEFER_ENABLED=false` returns to per-call approvals
+  anything is committed, although its write has landed. Deny discards the entries. The owner sees paths, line
+  counts and, in the owner-only approval detail, one bounded line diff per
+  entry: the runner redacts credential-shaped text in the whole diff before
+  cutting it at a line boundary, never previews a credential-like path, and
+  withholds a diff that is binary, whose base or staged text holds a
+  private key anywhere (a PEM, OpenSSH, PGP or RFC 4716 marker line, a
+  base64-encoded PEM under any field name, or a JWK with a private `d`
+  member), has no kept base, or exceeds the bundle's preview budget. A bare
+  base64 key body with no marker or encoding prefix cannot be recognised, so
+  such a file is previewed like any other
+  ([`bundle-diff-preview.ts`](../apps/runner/src/agent-governance/bundle-diff-preview.ts)).
+  The Dashboard renders it as text from its in-memory query cache, never
+  browser storage. `AGENT_APPROVAL_DEFER_ENABLED=false` returns to per-call approvals
   ([ADR 0014](adr/0014-review-bundles-defer-to-finalize.md),
   [`apps/runner/src/agent-governance/deferred-bundle.ts`](../apps/runner/src/agent-governance/deferred-bundle.ts)).
 - **Only the Dashboard decides.** The approval feed projects privilege grants,

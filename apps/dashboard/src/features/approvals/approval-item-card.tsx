@@ -10,8 +10,9 @@ import { cn } from '@/lib/utils';
 import { formatTime } from '../shared/format';
 import { reportActionError } from '../shared/report-error';
 import { type BadgeTone, StatusBadge } from '../shared/status-badge';
+import { AdvisoryRiskBadge } from './advisory-risk-badge';
 import {
-  approvalAgentDetailFrom, approvalBundleEntryText, approvalEditText, approvalFeedApi, approvalFeedErrorText, type ApprovalFeedItem, approvalItemHref, approvalItemIsDecidable,
+  approvalAgentDetailFrom, approvalBundleEntryText, type ApprovalDiffPreview, APPROVAL_PREVIEW_WITHHELD_TEXT, approvalPreviewLineKind, approvalEditText, approvalFeedApi, approvalFeedErrorText, type ApprovalFeedItem, approvalItemHref, approvalItemIsDecidable,
   approvalItemIsRememberable, approvalItemKindLabel, approvalItemStateLabel, agentCommandText, type ApprovalRememberPreview, shortDigest
 } from './approvals-model';
 
@@ -61,9 +62,12 @@ function AgentActionDetails({ item }: { item: ApprovalFeedItem }) {
           <dd>
             <ul className="grid gap-0.5 text-xs" data-testid="approval-detail-bundle">
               {bundle.entries.map((entry, index) => (
-                <li key={`${index}:${entry.path}`} className="flex flex-wrap gap-x-2 break-all">
-                  <code className="font-mono">{entry.path}</code>
-                  <span className="text-muted-foreground">{approvalBundleEntryText(entry)}</span>
+                <li key={`${index}:${entry.path}`} className="grid gap-1">
+                  <div className="flex flex-wrap gap-x-2 break-all">
+                    <code className="font-mono">{entry.path}</code>
+                    <span className="text-muted-foreground">{approvalBundleEntryText(entry)}</span>
+                  </div>
+                  {entry.preview ? <DiffPreview preview={entry.preview} path={entry.path} /> : null}
                 </li>
               ))}
             </ul>
@@ -97,6 +101,40 @@ function AgentActionDetails({ item }: { item: ApprovalFeedItem }) {
   );
 }
 
+const LINE_STYLES = {
+  hunk: 'text-muted-foreground',
+  add: 'bg-success/10',
+  remove: 'bg-destructive/10',
+  context: ''
+} as const;
+
+/**
+ * A staged edit's diff as the runner sent it: already redacted and bounded. Rendered as React text
+ * nodes, so markup in a file shows as characters and is never interpreted; it lives only in this
+ * query's memory cache and is never written to browser storage.
+ */
+function DiffPreview({ preview, path }: { preview: ApprovalDiffPreview; path: string }) {
+  if (preview.state === 'withheld') {
+    return <p className="text-muted-foreground" data-testid="approval-diff-withheld" data-reason={preview.reason}>{APPROVAL_PREVIEW_WITHHELD_TEXT[preview.reason]}</p>;
+  }
+  if (preview.text.length === 0) return <p className="text-muted-foreground" data-testid="approval-diff-empty">No line changes.</p>;
+  return (
+    <div className="grid gap-0.5">
+      <pre
+        className="max-h-64 overflow-auto rounded border bg-muted/40 p-1.5 font-mono text-[11px] leading-snug"
+        aria-label={`Diff preview: ${path}`}
+        data-testid="approval-diff-preview"
+        tabIndex={0}
+      >
+        {preview.text.split('\n').map((line, index) => (
+          <span key={index} className={cn('block whitespace-pre', LINE_STYLES[approvalPreviewLineKind(line)])}>{line || ' '}</span>
+        ))}
+      </pre>
+      {preview.truncated ? <p className="text-muted-foreground" data-testid="approval-diff-truncated">Preview cut at the size limit; credentials were redacted first.</p> : null}
+    </div>
+  );
+}
+
 export function ApprovalItemCard({ item, busy, onDecide, onRemember, showKind = false, className }: {
   item: ApprovalFeedItem;
   busy: boolean;
@@ -118,7 +156,10 @@ export function ApprovalItemCard({ item, busy, onDecide, onRemember, showKind = 
           <h3 className="text-sm font-semibold break-words">{item.title}</h3>
           {item.summary ? <p className="text-sm text-muted-foreground break-words">{item.summary}</p> : null}
         </div>
-        <StatusBadge tone={TONES[label] ?? 'neutral'}>{label}</StatusBadge>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <AdvisoryRiskBadge risk={item.risk} />
+          <StatusBadge tone={TONES[label] ?? 'neutral'}>{label}</StatusBadge>
+        </div>
       </div>
       <p className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
         {showKind ? <span data-testid="approval-item-kind">{approvalItemKindLabel(item)}</span> : null}

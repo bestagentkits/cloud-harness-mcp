@@ -3,6 +3,7 @@ import { type DashboardPage, DASHBOARD_PAGES, type PageId, pageById, RESOURCE_ID
 import type { CurrentPage } from '@/app/route-identity';
 import { ACTIVITY_FILTER_IDS } from '@/features/activity/activity-model';
 import { agentLogKey } from '@/features/agents/agent-log-tail';
+import { agentDetailQuery } from '@/features/agents/agent-queries';
 import { AGENT_ATTENTION, AGENT_STATUSES } from '@/features/agents/agent-model';
 import { KNOWLEDGE_KINDS, KNOWLEDGE_SCOPES } from '@/features/knowledge/knowledge-search';
 import { SKILL_TABS } from '@/features/skills/skill-search';
@@ -14,6 +15,8 @@ import { bffPath } from '@/lib/bff-query';
 import { pageReadQuery } from '@/lib/page-read';
 import type { PageActionSpec, PreparedMutation } from '@/lib/page-actions';
 import { registeredPrimaryAction } from '@/lib/page-primary-action';
+import { POLL_INTERVALS } from '@/lib/query-client';
+import { type MissionStartArgs, missionStartSchema, missionStatusSummary, prepareMissionStart, trackedMission } from './assistant-mission';
 
 /**
  * The built-in page actions: what the Dewee assistant may do on the page the owner is
@@ -21,6 +24,11 @@ import { registeredPrimaryAction } from '@/lib/page-primary-action';
  * every page; filter and `prepare_*` actions exist only on the page they belong to, so the
  * manifest the agent sees always matches the screen. Every `prepare_*` action builds its
  * BFF request from typed arguments and data already on the page; none sends anything.
+ *
+ * Home and the workspace cockpit also offer `prepare_mission_start`: a root agent with a shared
+ * budget pool, confirmed by the owner like every other prepared request, then followed by the
+ * pane's mission panel and `read_mission_status`. The policy gate and approvals still decide
+ * every action the mission takes.
  *
  * Deliberately absent: creating or updating secrets, creating API keys (the response holds a
  * one-time plaintext), approving or rejecting approvals, and anything in a cockpit tab's
@@ -222,6 +230,33 @@ function idOnly(response: unknown): Record<string, unknown> {
 const DISPLAY_SAFE = /^[^\p{Cc}\p{Cf}]*$/u;
 const nameSchema = (z: Parameters<PageActionSpec['schema']>[0]) => z.object({ name: z.string().trim().min(1).max(100).regex(DISPLAY_SAFE, 'must not contain control or format characters') }).strict();
 
+const MISSION_START_DESCRIPTION = 'Prepare a mission for the owner to confirm: a root coding agent with a shared budget pool (USD, wall time, concurrent helpers) that its helpers draw from. access "read" (default) only reads the workspace; "edit" may also write files and run commands. The policy gate decides every action and held ones wait for the owner as approval cards. Sends nothing until the owner clicks Start mission.';
+
+function missionActions(deps: CatalogDeps, workspaceId: string | undefined): PageActionSpec[] {
+  return [
+    {
+      name: 'prepare_mission_start',
+      description: workspaceId ? `${MISSION_START_DESCRIPTION} Runs in the open workspace.` : `${MISSION_START_DESCRIPTION} Name the workspace (ws_…) it runs in.`,
+      sensitivity: 'mutate',
+      schema: (z) => missionStartSchema(z, workspaceId === undefined),
+      prepare: (args: MissionStartArgs & { workspaceId?: string }): PreparedMutation => prepareMissionStart(workspaceId ?? args.workspaceId ?? '', args)
+    },
+    {
+      name: 'read_mission_status',
+      description: 'Read the status of the mission started from this assistant: state, members, active helpers, deadline and the cost pool. Never prompts, output or logs.',
+      sensitivity: 'read',
+      schema: (z) => z.object({}).strict(),
+      run: async () => {
+        const tracked = trackedMission();
+        if (!tracked) return { tracked: false };
+        // The pane polls the same read while the mission is live; a read younger than one poll is reused.
+        const envelope = await deps.queryClient.fetchQuery({ ...agentDetailQuery(tracked.agentId, tracked.workspaceId), staleTime: POLL_INTERVALS.live });
+        return missionStatusSummary(envelope.data);
+      }
+    }
+  ];
+}
+
 function prepareActions(deps: CatalogDeps): PageActionSpec[] {
   const { page, params } = deps.current;
   const rows = async () => rowsOf(await freshRead(deps));
@@ -337,9 +372,11 @@ function prepareActions(deps: CatalogDeps): PageActionSpec[] {
           };
         }
       }];
+    case 'overview':
+      return missionActions(deps, undefined);
     case 'workspace': {
       const workspaceId = params.workspaceId ?? '';
-      return [{
+      return [...missionActions(deps, workspaceId), {
         name: 'prepare_workspace_lease_renew',
         description: "Prepare renewing the open workspace's lease so it is not reaped. Sends nothing until the owner confirms.",
         sensitivity: 'mutate',
