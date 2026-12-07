@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { redactJwtShapes } from '@cloud-harness/contracts';
 import { SecretSnapshotRedactor } from './output-redactor.js';
 import {
   CACHE_MAX_ENTRIES,
@@ -27,9 +28,15 @@ import {
  */
 const PATTERN_REDACTIONS: ReadonlyArray<{ pattern: RegExp; placeholder: string }> = [
   { pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/g, placeholder: '[REDACTED_BEARER]' },
-  { pattern: /\b(?:sk|pk|ts|rk|ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{16,}/g, placeholder: '[REDACTED_KEY]' },
-  { pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, placeholder: '[REDACTED_JWT]' }
+  { pattern: /\b(?:sk|pk|ts|rk|ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{16,}/g, placeholder: '[REDACTED_KEY]' }
 ];
+/**
+ * JWTs run before the patterns above, so a key shape inside a segment cannot break the JWT match and
+ * leave its other segments in clear. The scan is linear and equivalent to
+ * `\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`, which backtracks quadratically
+ * on a long `-eyJ` run.
+ */
+const JWT_REDACTION = { minSegment: 10, placeholder: '[REDACTED_JWT]', wordEnd: true } as const;
 
 const TRUNCATION_MARKER = '\n[TRUNCATED]';
 
@@ -123,7 +130,9 @@ export function redactSecrets(input: {
       }
     }
 
-    let text = snapshot;
+    const jwt = redactJwtShapes(snapshot, JWT_REDACTION);
+    let text = jwt.text;
+    count += jwt.count;
     for (const rule of PATTERN_REDACTIONS) {
       text = text.replace(rule.pattern, () => {
         count += 1;

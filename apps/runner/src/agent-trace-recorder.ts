@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
+  redactJwtShapes,
   TraceErrorClassSchema,
   type TraceAttributes,
   type TraceErrorClass,
@@ -168,49 +169,12 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   // end in a credential word, so `"keywords"` and `"primaryKey"` stay visible.
   /(?<=["'])\b([A-Za-z0-9_]{0,64}?(?:token|secret|password|passwd|credentials?|apikey|(?:api|access|secret|private|signing|encryption|client|auth|master|license|session|account|ssh)[_-]?key)|key)(["'][ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;&]+)/giu
 ];
-/** A run of characters a JWT can be made of. */
-const JWT_RUN = /[A-Za-z0-9_.-]+/gu;
-const JWT_MIN_SEGMENT = 8;
-
 /**
  * Redacts what `\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}` would match, in linear
- * time. Inside one run of JWT characters a match starts at `eyJ` on a word boundary (the run start, or
- * after `-` or `.`), takes the rest of its dot-separated segment, and then the next two segments whole,
- * each at least 8 characters. Only the first boundary `eyJ` of a segment can succeed, because a later
- * one leaves fewer characters before the dot, so each segment is examined once.
+ * time, through the scan shared with the API.
  */
 export function redactJwts(text: string): string {
-  if (!text.includes('eyJ')) return text;
-  return text.replace(JWT_RUN, (run) => {
-    if (!run.includes('eyJ')) return run;
-    const segments = run.split('.');
-    const out: string[] = [];
-    let index = 0;
-    while (index < segments.length) {
-      const segment = segments[index]!;
-      const start = index + 2 < segments.length
-        && segments[index + 1]!.length >= JWT_MIN_SEGMENT
-        && segments[index + 2]!.length >= JWT_MIN_SEGMENT
-        ? firstBoundaryEyj(segment)
-        : -1;
-      if (start >= 0 && segment.length - start - 3 >= JWT_MIN_SEGMENT) {
-        out.push(`${segment.slice(0, start)}${REDACTED}`);
-        index += 3;
-      } else {
-        out.push(segment);
-        index += 1;
-      }
-    }
-    return out.join('.');
-  });
-}
-
-/** Offset of the first `eyJ` in a segment that starts at a word boundary, or -1. */
-function firstBoundaryEyj(segment: string): number {
-  for (let at = segment.indexOf('eyJ'); at >= 0; at = segment.indexOf('eyJ', at + 1)) {
-    if (at === 0 || segment[at - 1] === '-') return at;
-  }
-  return -1;
+  return redactJwtShapes(text, { minSegment: 8, placeholder: REDACTED }).text;
 }
 
 /**

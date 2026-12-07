@@ -4,7 +4,7 @@ import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApiConfig, RunnerPrincipalSelector, RunnerResponse } from '@cloud-harness/contracts';
 import { createDashboardRouter } from '../src/dashboard-router.js';
-import { sanitizeDeweePageContext, serializeDeweePageContext } from '../src/dashboard-dewee-page-context.js';
+import { redactDeweeActionResults, sanitizeDeweePageContext, serializeDeweePageContext } from '../src/dashboard-dewee-page-context.js';
 import type { DashboardRunnerClient } from '../src/dashboard-types.js';
 import type * as DeweeServer from 'dewee-webchat/server';
 import { apiLogger } from '../src/logging.js';
@@ -545,6 +545,31 @@ describe('Dashboard webchat page context sanitizer', () => {
     const workspaceId = `ws_${randomBytes(24).toString('base64url')}`;
     const note = `\uE0000\uE001 ${workspaceId} \uE0001\uE001 \uE0009\uE001`;
     expect(sanitizeDeweePageContext({ note })).toEqual({ note });
+  });
+
+  it('redacts a JWT inside prose and after a hyphen', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.c2lnbmF0dXJlLXZhbHVl';
+    expect(sanitizeDeweePageContext({ note: `failed with x-${jwt}. retry`, short: 'eyJabc.def.ghi' }))
+      .toEqual({ note: 'failed with x-[redacted]. retry', short: 'eyJabc.def.ghi' });
+  });
+
+  it('redacts 1 MiB of hostile text in linear time', () => {
+    const hostile = [
+      '-eyJ'.repeat(262_144),
+      `eyJ${'a'.repeat(7)}.`.repeat(95_326),
+      `-eyJ${'a'.repeat(9)}.${'b'.repeat(9)}`.repeat(45_591),
+      'a-'.repeat(524_288),
+      'a.'.repeat(524_288)
+    ];
+    for (const text of hostile) {
+      expect(text.length).toBeGreaterThanOrEqual(1024 * 1024);
+      let started = performance.now();
+      sanitizeDeweePageContext({ note: text });
+      expect(performance.now() - started).toBeLessThan(1_500);
+      started = performance.now();
+      redactDeweeActionResults(['```dewee-action-result', text, '```'].join('\n'));
+      expect(performance.now() - started).toBeLessThan(1_500);
+    }
   });
 
   it('measures the context before and after sanitizing', () => {

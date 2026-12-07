@@ -1,4 +1,6 @@
+import { redactJwtShapes } from '@cloud-harness/contracts';
 import { ACTION_LIMITS } from 'dewee-webchat/server';
+import { redactUrlUserinfo } from './redact-url-userinfo.js';
 
 /**
  * The Dashboard webchat sends a page context the agent reads as data. The page is built to
@@ -20,16 +22,19 @@ const MAX_DEPTH = 32;
 // Bare `key` and `value` fields are redacted fail-safe, so page-context fields must use more
 // specific names (for example `filterValue`) to reach the agent.
 const SECRET_KEY = /token|secret|passw(?:or)?d|passphrase|pwd|api[-_]?key|(?:access|signing|encryption|master|client)[-_]?key|authori[sz]ation|cookie|credential|private[-_]?key|bearer|csrf|session[-_]?id|signature|^(?:key|value|pass|auth)$/i;
-const SECRET_VALUES: Array<[RegExp, string]> = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, REDACTED],
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, REDACTED],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, REDACTED],
-  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, REDACTED],
-  [/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED],
-  [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, REDACTED],
-  [/\bAKIA[0-9A-Z]{16}\b/g, REDACTED],
-  [/\bchm_key_[A-Za-z0-9_-]{8,}/g, REDACTED],
-  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, `$1${REDACTED}@`]
+const replaceAll = (pattern: RegExp, replacement: string) => (text: string) => text.replace(pattern, replacement);
+// JWTs and URL userinfo use linear scans: their regexes backtracked quadratically on long runs
+// such as `-eyJ-eyJ…` or `a-a-a-…`.
+const SECRET_VALUES: Array<(text: string) => string> = [
+  replaceAll(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, REDACTED),
+  replaceAll(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, REDACTED),
+  (text) => redactJwtShapes(text, { minSegment: 8, placeholder: REDACTED }).text,
+  replaceAll(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, REDACTED),
+  replaceAll(/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED),
+  replaceAll(/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, REDACTED),
+  replaceAll(/\bAKIA[0-9A-Z]{16}\b/g, REDACTED),
+  replaceAll(/\bchm_key_[A-Za-z0-9_-]{8,}/g, REDACTED),
+  (text) => redactUrlUserinfo(text, REDACTED)
 ];
 
 // Long hex keeps a 40-character git commit id readable; longer runs are digests or keys.
@@ -74,7 +79,7 @@ function redactRandom(text: string): string {
 
 function redactString(value: string): string {
   let output = value;
-  for (const [pattern, replacement] of SECRET_VALUES) output = output.replace(pattern, replacement);
+  for (const redact of SECRET_VALUES) output = redact(output);
   // Public ids sit at odd indexes and pass through; only the text between them is checked.
   return output.split(PUBLIC_ID).map((part, index) => index % 2 ? part : redactRandom(part)).join('');
 }
