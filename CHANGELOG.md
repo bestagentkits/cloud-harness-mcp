@@ -1,3 +1,19 @@
+# [2.8.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0...v2.8.0) (2026-12-07)
+
+
+### Bug Fixes
+
+* redact long vendor tokens and JWTs whole and withhold PuTTY keys from previews ([#818](https://github.com/bestagentkits/cloud-harness-mcp/issues/818)) ([4a62cdc](https://github.com/bestagentkits/cloud-harness-mcp/commit/4a62cdc40fccfff4aa1c783f8b6ab6998d425f48))
+* **redaction:** scan JWT shapes and URL userinfo in linear time ([#820](https://github.com/bestagentkits/cloud-harness-mcp/issues/820)) ([50cd6cc](https://github.com/bestagentkits/cloud-harness-mcp/commit/50cd6cc0bde5a68334d629f72b373773ff9d0f9c))
+
+
+### Features
+
+* **dashboard:** mission-backed assistant chat, advisory risk badge and bundle diff previews ([#813](https://github.com/bestagentkits/cloud-harness-mcp/issues/813)) ([ab8e599](https://github.com/bestagentkits/cloud-harness-mcp/commit/ab8e599b6071cd2f449f661d936db5a4b67dce8c))
+* **decision-plane:** add supervision, test selection and wider failure diagnosis ([#815](https://github.com/bestagentkits/cloud-harness-mcp/issues/815)) ([8f58338](https://github.com/bestagentkits/cloud-harness-mcp/commit/8f583381f1e5dfe81160e14d8d2a25e0a01d3526))
+* **decision-plane:** add the context-selection purpose ([#812](https://github.com/bestagentkits/cloud-harness-mcp/issues/812)) ([e83540b](https://github.com/bestagentkits/cloud-harness-mcp/commit/e83540b4fe995bca91a121d73828fa9416aaf591))
+* **runner:** rank project knowledge by relevance before the byte bound ([#814](https://github.com/bestagentkits/cloud-harness-mcp/issues/814)) ([e7a9217](https://github.com/bestagentkits/cloud-harness-mcp/commit/e7a921779f314ad7b202f990b471ae0ab59ecb59))
+
 # [2.8.0-beta.3](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.0-beta.2...v2.8.0-beta.3) (2026-12-07)
 
 
