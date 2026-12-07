@@ -30,7 +30,7 @@ const docker = vi.hoisted(() => ({
 vi.mock('../src/docker-engine.js', () => docker);
 vi.mock('../src/repository-policy.js', () => ({ validateRepositoryUrl: vi.fn(async (value: string) => new URL(value)) }));
 
-import { WorkspaceService } from '../src/workspace-service.js';
+import { WorkspaceService, repositoryNameOf } from '../src/workspace-service.js';
 import { DecisionPlane, type DecisionProvider, type DecisionTrace } from '../src/decision-plane/decision-plane.js';
 
 const cleanups: Array<() => void> = [];
@@ -291,8 +291,12 @@ describe('Project knowledge injection and suggestions', () => {
     const { store, ownerId, project } = context;
     const create = (title: string, content: string) => store.knowledge.createItem({ principalId: ownerId, scope: 'project', projectId: project.id, title, content });
     // Listed newest first, so the migration note is last in recency order.
-    const migration = create('Migrations', `Database migrations run with npm run migrate; never edit an applied one. ${'detail '.repeat(40)}Token tok_live_project_secret_42.`);
-    const release = create('Release', `Merge into dev for a beta, promote to main for a release. ${'detail '.repeat(40)}`);
+    // The secret opens the migration note, so it lies inside the text the provider would see.
+    const migration = create('Migrations', `Token tok_live_project_secret_42. Database migrations run with npm run migrate; never edit an applied one. ${'detail '.repeat(40)}`);
+    // Here the secret straddles the 300-byte cut of the candidate text (`project memory: Release ` + content),
+    // so only whole-text redaction before the cut keeps its first bytes out of the request.
+    const releaseLead = 'Merge into dev for a beta, promote to main for a release. ';
+    const release = create('Release', `${releaseLead}${'y'.repeat(290 - 'project memory: Release '.length - releaseLead.length)}tok_live_project_secret_42 ${'detail '.repeat(20)}`);
     const styles = create('Styles', `Use the design tokens; never hard-code colours. ${'detail '.repeat(40)}`);
     return { ...context, items: { migration, release, styles } };
   }
@@ -318,10 +322,44 @@ describe('Project knowledge injection and suggestions', () => {
     // Nothing secret, no item id and no repository owner or host leaves the runner.
     expect(sent).toHaveLength(1);
     const payload = JSON.stringify(sent);
-    for (const literal of ['tok_live_project_secret_42', items.migration.id, items.release.id, 'acme', 'github.com']) expect(payload).not.toContain(literal);
+    for (const literal of ['tok_l', items.migration.id, items.release.id, 'acme', 'github.com']) expect(payload).not.toContain(literal);
+    // Both secret-bearing notes were offered in full: the release note reaches the cut marker.
+    expect(payload).toContain('Token ');
+    expect(payload).toContain('yyyy');
     expect(payload).toContain('Repository: api');
     expect(payload).toContain('invoices');
     expect(JSON.stringify(traces)).not.toContain('invoices');
+  });
+
+  it('sends nothing to the Decision Plane when every item fits whole, since no order could change the block', async () => {
+    const { service, ownerId, workspaceId, items } = await rankedKnowledgeWorkspace();
+    const sent: DecisionRequest[] = [];
+    service.useDecisionPlane(new DecisionPlane({ purposes: ['context-selection'], providerFor: () => keywordProvider('migrations', sent) }));
+    const block = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 8_192, task: 'Write a migration' }))!;
+    expect(sent).toHaveLength(0);
+    expect(block.report).toEqual(expect.objectContaining({ order: 'recency', skipped: 0 }));
+    expect(block.report).not.toHaveProperty('orderFallback');
+    expect(block.report.injected.map((entry) => entry.id)).toEqual([items.styles.id, items.release.id, items.migration.id]);
+    expect(block.report.injected.every((entry) => !entry.truncated)).toBe(true);
+  });
+
+  it('makes no ranking call for a cancelled spawn', async () => {
+    const { service, ownerId, workspaceId, items } = await rankedKnowledgeWorkspace();
+    const sent: DecisionRequest[] = [];
+    service.useDecisionPlane(new DecisionPlane({ purposes: ['context-selection'], providerFor: () => keywordProvider('migrations', sent) }));
+    const cancelled = new AbortController();
+    cancelled.abort();
+    const block = (await service.projectKnowledgeBlock({ ownerId, workspaceId, maxBytes: 900, task: 'Write a migration', signal: cancelled.signal }))!;
+    expect(sent).toHaveLength(0);
+    expect(block.report).toMatchObject({ order: 'recency', orderFallback: 'cancelled', injected: [expect.objectContaining({ id: items.styles.id })] });
+  });
+
+  it('sends only the last path segment of the repository URL', () => {
+    expect(repositoryNameOf('https://github.com/acme/api.git?token=x#frag')).toBe('api');
+    expect(repositoryNameOf('https://github.com/acme/api/')).toBe('api');
+    expect(repositoryNameOf('https://github.com')).toBe('');
+    expect(repositoryNameOf('not a url')).toBe('');
+    expect(repositoryNameOf(null)).toBe('');
   });
 
   it('keeps recency order when the Decision Plane is off, fails or times out, without delaying admission past its timeout', async () => {

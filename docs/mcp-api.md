@@ -285,14 +285,18 @@ permissions. Each item carries its id, kind and scope, and the
 what was sent, never the text. It is skipped when the spawn sets
 `repositoryContext: "none"` or the project turns `knowledge.inject` off.
 
-When the operator enables the `context-selection` Decision Plane purpose and the
-owner stored a TypeSafe key, the runner first ranks the items by relevance to
-the agent's task and the repository's name, and only then applies the byte
-bound, so the most relevant notes are the ones that fit. Ranking only
-reorders: it never adds or drops an item, and the bound, redaction, provenance
-and label stay the same. The purpose off, a missing key or task, or any
-Decision Plane failure keeps the newest-first order, and admission waits at
-most the plane's bounded call timeout. The `project_knowledge` event records
+When the newest-first block had to skip or truncate an item, the operator
+enables the `context-selection` Decision Plane purpose, and the owner stored a
+TypeSafe key, the runner ranks the items by relevance to the agent's task and
+the repository's name (the last path segment of its URL), and composes the
+block again in that order under the same byte bound, so the most relevant
+notes are the ones that fit. When every item fits whole, nothing is sent.
+Ranking only reorders: it never adds or drops an item, and the bound,
+redaction, provenance and label stay the same. The purpose off, a missing key
+or task, a cancelled spawn, the shared per-owner Decision Plane rate limit
+(120 calls a minute across all purposes), or any Decision Plane failure keeps
+the newest-first order, and admission waits at most the plane's bounded call
+timeout. The `project_knowledge` event records
 `order` (`relevance` or `recency`), the `decisionId` of the ranking decision,
 and `orderFallback`, the reason the runner kept recency when a ranking was
 attempted.

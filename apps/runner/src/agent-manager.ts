@@ -388,7 +388,7 @@ export type AgentManagerDependencies = {
    * project-bound workspace, within `maxBytes`; undefined when the workspace has no project, the
    * project turned injection off, or nothing fits. Never throws for a missing project.
    */
-  projectKnowledge?: ((request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number; task?: string }) => Promise<{ text: string; report: ProjectKnowledgeReport } | undefined> | { text: string; report: ProjectKnowledgeReport } | undefined) | undefined;
+  projectKnowledge?: ((request: { ownerId: string; workspaceId: string; repositoryId?: string; maxBytes: number; task?: string; signal?: AbortSignal }) => Promise<{ text: string; report: ProjectKnowledgeReport } | undefined> | { text: string; report: ProjectKnowledgeReport } | undefined) | undefined;
   /**
    * Runs once an agent generation reached a terminal status and its trace is finished, to offer an
    * owner-reviewable knowledge suggestion. Its failures never affect the agent.
@@ -1178,13 +1178,16 @@ export class AgentManager {
       AGENT_START_PROMPT_MAX_BYTES - promptBytes - 2_048,
       session ? Math.floor(startRecordHeadroom({ bytes: session.bytes, messageCount: session.messages.length }, prompt) / 6) : Infinity
     ) / 2));
-    // The task is offered for relevance ranking; the block keeps its bound whatever the order.
+    // The task is offered for relevance ranking; the block keeps its bound whatever the order. A
+    // cancelled spawn aborts this signal, so it makes no ranking call.
+    const signal = this.launchAborts.get(record.id)?.signal;
     const block = await this.dependencies.projectKnowledge({
       ownerId: record.ownerId,
       workspaceId: record.workspaceId,
       ...(repositoryId ? { repositoryId } : {}),
       maxBytes: room,
-      task: prompt
+      task: prompt,
+      ...(signal ? { signal } : {})
     });
     if (!block) return prompt;
     const eventLimit = Math.min(this.config.limits.maxLogEventBytes, Math.floor(record.budget.maxOutputBytes / 4));
