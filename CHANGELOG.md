@@ -1,3 +1,16 @@
+# [2.8.0-beta.3](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.0-beta.2...v2.8.0-beta.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* redact long vendor tokens and JWTs whole and withhold PuTTY keys from previews ([#818](https://github.com/bestagentkits/cloud-harness-mcp/issues/818)) ([4a62cdc](https://github.com/bestagentkits/cloud-harness-mcp/commit/4a62cdc40fccfff4aa1c783f8b6ab6998d425f48))
+* **redaction:** scan JWT shapes and URL userinfo in linear time ([#820](https://github.com/bestagentkits/cloud-harness-mcp/issues/820)) ([50cd6cc](https://github.com/bestagentkits/cloud-harness-mcp/commit/50cd6cc0bde5a68334d629f72b373773ff9d0f9c))
+
+
+### Features
+
+* **decision-plane:** add supervision, test selection and wider failure diagnosis ([#815](https://github.com/bestagentkits/cloud-harness-mcp/issues/815)) ([8f58338](https://github.com/bestagentkits/cloud-harness-mcp/commit/8f583381f1e5dfe81160e14d8d2a25e0a01d3526))
+
 # [2.8.0-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.0-beta.1...v2.8.0-beta.2) (2026-12-07)
 
 
