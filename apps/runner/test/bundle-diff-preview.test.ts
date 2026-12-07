@@ -91,7 +91,7 @@ describe('review bundle diff previews', () => {
     expect(preview.state).toBe('shown');
     const text = preview.state === 'shown' ? preview.text : '';
     expect(text).toContain('token=[REDACTED]');
-    expect(text).toContain('password: "[REDACTED]"');
+    expect(text).toContain('password=[REDACTED]');
     expect(text.match(new RegExp(tail, 'gu'))).toHaveLength(1);
     expect(text).not.toContain('Z');
     expect(text).not.toContain('W');

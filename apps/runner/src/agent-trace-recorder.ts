@@ -156,11 +156,14 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\bxox[abprs]-[A-Za-z0-9-]{10,255}/gu,
   /\bAKIA[0-9A-Z]{16}\b/gu,
   /\beyJ[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}/gu,
-  // A credential-named field: the whole name ends in a credential word (`apiKey`, `DB_PASSWORD`,
-  // `tls.key`), so `keywords` and `primaryKey` stay visible. The name may be quoted, and the
-  // separator never crosses a line. The value is consumed whole, never cut at a length: a quoted
-  // value up to its closing quote or the end of the line, an unquoted one up to a delimiter.
-  /\b([A-Za-z0-9_]{0,64}?(?:token|secret|password|passwd|credentials?|apikey|(?:api|access|secret|private|signing|encryption|client|auth|master|license|session|account|ssh)[_-]?key)|key)(["']?[ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;&]+)/giu
+  // A credential-named field: any name containing a credential word, directly followed by `=` or `:`.
+  // The value is consumed whole, never cut at a length: a quoted value up to its closing quote (or,
+  // unclosed, the end of the line), an unquoted one up to a delimiter.
+  /\b([A-Za-z0-9_]{0,64}(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]{0,64})\s{0,8}[=:]\s{0,8}("(?:[^"\\]|\\[\s\S])*"|"[^"\r\n]*|'(?:[^'\\]|\\[\s\S])*'|'[^'\r\n]*|[^\s,;&]+)/giu,
+  // A quoted credential-named field (`"apiKey": "…"`, `'password': …`), which the pattern above cannot
+  // reach. Only the value is replaced, and the separator never crosses a line. The whole name must
+  // end in a credential word, so `"keywords"` and `"primaryKey"` stay visible.
+  /(?<=["'])\b([A-Za-z0-9_]{0,64}?(?:token|secret|password|passwd|credentials?|apikey|(?:api|access|secret|private|signing|encryption|client|auth|master|license|session|account|ssh)[_-]?key)|key)(["'][ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;&]+)/giu
 ];
 /**
  * Longest string prefix the redactor matches. Redaction feeds only the preview, which is at most 512

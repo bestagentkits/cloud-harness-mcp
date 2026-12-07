@@ -381,9 +381,37 @@ describe('secret pattern redaction of credential-named fields', () => {
     expect(redactSecretPatterns(`{"token": "a\\"${secret}"}`)).toBe('{"token": "[REDACTED]"}');
   });
 
-  it('never lets the separator cross a line', () => {
-    expect(redactSecretPatterns('password:\nname: app\n')).toBe('password:\nname: app\n');
-    expect(redactSecretPatterns(`tls.key: ${secret}\n`)).toBe('tls.key: [REDACTED]\n');
+  it('never lets the separator of a quoted name cross a line', () => {
+    expect(redactSecretPatterns('{"password":\n"name": "app"}')).toBe('{"password":\n"name": "app"}');
+    expect(redactSecretPatterns(`tls.key: ${secret}\n`)).toBe('tls.key=[REDACTED]\n');
+  });
+
+  // The credential-field pattern as it shipped before quoted names were handled. Everything it redacted
+  // must still be redacted: the redactor guards traces, notifications, events and memory copies.
+  const PREVIOUS_FIELD_PATTERN = /\b([A-Za-z0-9_]{0,64}(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]{0,64})\s{0,8}[=:]\s{0,8}("[^"]{0,512}"|'[^']{0,512}'|[^\s,;&]{1,512})/giu;
+  const names = [
+    'api_key_id', 'access_key_id', 'aws_secret_access_key', 'keywords', 'primaryKey', 'monkey', 'tokens_used',
+    'passwordHint', 'secretary', 'key', 'apiKey', 'API_KEY', 'credential_file', 'credentials', 'tokenizer',
+    'refresh_token_expiry', 'passwd2', 'my_secret_name', 'keyring', 'publickey', 'name', 'port'
+  ];
+  const separators = ['=', ': ', ' = ', ':', ':\n  ', '=\t'];
+  const values = [secret, `"${secret}"`, `'${secret}'`, `${secret}${'v'.repeat(600)}`, `"${secret} with spaces"`];
+  const cases = names.flatMap((name) => separators.flatMap((separator) => values.map((value) => `${name}${separator}${value}`)));
+
+  it('still redacts every field the previous pattern redacted', () => {
+    const previouslyRedacted = cases.filter((text) => new RegExp(PREVIOUS_FIELD_PATTERN.source, 'iu').test(text));
+    // The table must exercise names the quoted-name rule would leave visible.
+    for (const name of ['api_key_id', 'access_key_id', 'keywords', 'primaryKey', 'monkey']) {
+      expect(previouslyRedacted.some((text) => text.startsWith(name))).toBe(true);
+    }
+    for (const text of previouslyRedacted) {
+      const redacted = redactSecretPatterns(text);
+      expect(redacted, text).not.toContain(secret);
+      expect(redacted, text).toContain('[REDACTED]');
+    }
+    for (const text of cases.filter((candidate) => !previouslyRedacted.includes(candidate) && /^(?:name|port)\b/u.test(candidate))) {
+      expect(redactSecretPatterns(text)).toBe(text);
+    }
   });
 
   it('redacts a long value whole, quoted or not, with no tail in clear', () => {
