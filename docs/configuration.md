@@ -36,9 +36,12 @@ mean coordinating a dozen variables. Set it once in the env file that the
   installs: `PACKAGES_APPROVAL_MODE` keeps its own `required` default, so every
   toolbox install still waits for an owner decision before it is applied.
 - `autonomous` adds policies, automations, coding automations, approvals,
-  autonomy, missions and every implemented Decision Plane purpose. Setting the
-  purposes makes no call by itself: a purpose runs only for an owner who
-  stored a TypeSafe key, and `TYPESAFE_EGRESS=off` stops every call.
+  autonomy, missions and every implemented Decision Plane purpose except
+  `context-selection`. Setting the purposes makes no call by itself: a purpose
+  runs only for an owner who stored a TypeSafe key, and `TYPESAFE_EGRESS=off`
+  stops every call. `context-selection` sends project knowledge text, so it
+  stays out of the profile until it has an owner-level switch; an operator
+  lists it in `DECISION_PLANE_PURPOSES` explicitly.
 
 The executable list is `deploymentProfileDefaults()` in
 [`packages/contracts/src/deployment-profile.ts`](../packages/contracts/src/deployment-profile.ts).
@@ -878,7 +881,7 @@ An example file is in the
 
 | Variable | Default | Decision |
 |---|---|---|
-| `DECISION_PLANE_PURPOSES` | empty (off) | Runner flag. A comma-separated subset of `mcp-routing`, `failure-classification` and `execution-risk`. A listed purpose is evaluated only for owners who stored a TypeSafe integration key. Any other value fails startup. |
+| `DECISION_PLANE_PURPOSES` | empty (off) | Runner flag. A comma-separated subset of `mcp-routing`, `failure-classification`, `execution-risk` and `context-selection`. A listed purpose is evaluated only for owners who stored a TypeSafe integration key. Any other value fails startup. |
 | `TYPESAFE_EGRESS` | `on` | Runner flag. `off` stops every TypeSafe call, both skill suggestions and the Decision Plane, even for owners with a stored key. `typesafe_status` then reports `enabled: false`. |
 
 `mcp-routing` reranks MCP gateway `search` results. `failure-classification`
@@ -898,8 +901,18 @@ summary. Its fields are listed under
 paths, arguments, branch and repository names, and agent or issue text are not
 sent, and the command digest is an unsalted truncated SHA-256, so a guessed
 low-entropy command can be confirmed against it.
-Before rolling back to a release that predates `execution-risk`, remove it from
-`DECISION_PLANE_PURPOSES`: older runners reject the value and fail startup.
+`context-selection` ranks a bounded list of candidate context items (such as
+project knowledge notes) against a task before the caller applies its own byte
+or count bound. It only reorders what the caller offered, and any failure keeps
+the caller's deterministic order. It ranks at most 24 candidates and sends
+each candidate text once, cut to 300 bytes, with the task cut to 2,000 bytes,
+so the largest request stays under the provider's 16,384-byte body limit. The
+`autonomous` profile does not enable it. No runner path consults it yet: the
+project knowledge block of issue #795 is its first caller. It is built by
+[`apps/runner/src/decision-plane/context-selector.ts`](../apps/runner/src/decision-plane/context-selector.ts).
+Before rolling back to a release that predates `execution-risk` or
+`context-selection`, remove it from `DECISION_PLANE_PURPOSES`: older runners
+reject the value and fail startup.
 The purpose list is owned by
 [`packages/contracts/src/decision-plane.ts`](../packages/contracts/src/decision-plane.ts),
 the call bounds by
