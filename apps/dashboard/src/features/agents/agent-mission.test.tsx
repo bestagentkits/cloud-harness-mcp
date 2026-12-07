@@ -53,6 +53,20 @@ describe('agent mission panel', () => {
     expect(api.get).not.toHaveBeenCalled();
   });
 
+  it('labels the supervision suggestion advisory and offers no action for it', () => {
+    const queryClient = new QueryClient();
+    render(<QueryClientProvider client={queryClient}><AgentMissionSection agent={{
+      agentId: CHILD, status: 'RUNNING',
+      supervision: {
+        repeatedFailures: 2, steered: false,
+        advice: { advisory: true, decisionId: 'dec_1', action: 'cancel', confidence: 0.82, looping: 0.9, toolCalls: 14, evaluatedAt: '2026-08-17T00:01:00.000Z' }
+      }
+    }} workspaceId={undefined} invalidate={async () => undefined} /></QueryClientProvider>);
+    expect(screen.getByText('Supervision advice')).toBeInTheDocument();
+    expect(screen.getByText(/Advisory only: suggests cancel the run \(82% confidence, at 14 tool calls\)\. The runner does not act on it\./u)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /cancel/iu })).toBeNull();
+  });
+
   it('shows the pool, the failing recipe evidence, and verifies with one key per intent', async () => {
     const { user, invalidate } = setup(
       { agentId: ROOT, status: 'SUCCEEDED', mission },

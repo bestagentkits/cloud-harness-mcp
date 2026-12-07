@@ -1,3 +1,11 @@
+# [2.8.0-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.0-beta.1...v2.8.0-beta.2) (2026-12-07)
+
+
+### Features
+
+* **dashboard:** mission-backed assistant chat, advisory risk badge and bundle diff previews ([#813](https://github.com/bestagentkits/cloud-harness-mcp/issues/813)) ([ab8e599](https://github.com/bestagentkits/cloud-harness-mcp/commit/ab8e599b6071cd2f449f661d936db5a4b67dce8c))
+* **runner:** rank project knowledge by relevance before the byte bound ([#814](https://github.com/bestagentkits/cloud-harness-mcp/issues/814)) ([e7a9217](https://github.com/bestagentkits/cloud-harness-mcp/commit/e7a921779f314ad7b202f990b471ae0ab59ecb59))
+
 # [2.8.0-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0...v2.8.0-beta.1) (2026-12-07)
 
 

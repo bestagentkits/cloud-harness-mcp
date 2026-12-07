@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentProxyOperationSchema, AgentTracesListInputSchema, HarnessError, TRACE_SPAN_KINDS, TraceSpanSchema, type TraceSpan } from '@cloud-harness/contracts';
 import type { AgentLeaseSettlement } from '../src/agent-gateway-control.js';
-import { AgentTraceRecorder, redactSecretPatterns, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
+import { AgentTraceRecorder, redactJwts, redactSecretPatterns, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
 import { renderTraceExport } from '../src/agent-trace-export.js';
 import { AgentTraceStore, traceIdFor } from '../src/agent-trace-store.js';
 import { StateStore } from '../src/state-store.js';
@@ -436,6 +436,65 @@ describe('secret pattern redaction of credential-named fields', () => {
       expect(redacted).toContain('[REDACTED]');
       expect(redacted).not.toContain('TAIL');
     }
+  });
+});
+
+describe('whole-token redaction of long vendor tokens and JWTs', () => {
+  const tail = 'TAILMARK9';
+  it.each([
+    ['sk- token', `sk-${'a'.repeat(2_500)}${tail}`],
+    ['pk- token after a hyphen', `id-pk-${'b'.repeat(3_000)}${tail}`],
+    ['GitHub token', `ghp_${'c'.repeat(2_000)}${tail}`],
+    ['fine-grained GitHub token', `github_pat_${'d'.repeat(2_000)}${tail}`],
+    ['Slack token', `xoxb-${'e'.repeat(2_000)}${tail}`],
+    ['bearer token', `Authorization: Bearer ${'f'.repeat(2_000)}${tail}`],
+    ['JWT with a long payload', `jwt eyJhbGciOiJIUzI1NiJ9.${'g'.repeat(3_000)}${tail}.${'h'.repeat(43)} end`],
+    ['JWT with a long signature', `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.${'i'.repeat(3_000)}${tail}`],
+    ['private key over 4,096 characters', `-----BEGIN RSA PRIVATE KEY-----\n${'J'.repeat(6_000)}${tail}\n-----END RSA PRIVATE KEY-----`]
+  ])('redacts a %s whole, leaving no tail in clear', (_name, text) => {
+    const redacted = redactSecretPatterns(`before ${text} after`);
+    expect(redacted).toContain('[REDACTED]');
+    expect(redacted).not.toContain(tail);
+    expect(redacted.startsWith('before ')).toBe(true);
+    expect(redacted.endsWith(' after')).toBe(true);
+  });
+
+  it('redacts a JWT whole when one of its segments holds a vendor-token shape', () => {
+    for (const inner of ['-sk-abcdefghijkl', '-AKIAABCDEFGHIJKLMNOP', '-ghp_abcdefghijklmnopqrst']) {
+      const header = 'eyJhbGciOiJIUzI1NiJ9';
+      const payload = `eyJzdWIiOiIxIn0${inner}zz`;
+      const signature = 'c2lnbmF0dXJlLXZhbHVl';
+      const redacted = redactSecretPatterns(`auth ${header}.${payload}.${signature} done`);
+      expect(redacted).toBe('auth [REDACTED] done');
+    }
+  });
+
+  it('finds exactly what the unbounded JWT pattern finds', () => {
+    const reference = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu;
+    let seed = 0x1f2e3d4c;
+    const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed / 2_147_483_648; };
+    const pieces = ['eyJ', 'eyJ', '.', '.', '-', '_', 'a', 'ab', 'abcdefgh', 'abcd', ' ', 'x.y', '9'];
+    for (let round = 0; round < 3_000; round += 1) {
+      const text = Array.from({ length: 1 + Math.floor(random() * 14) }, () => pieces[Math.floor(random() * pieces.length)]).join('');
+      expect(redactJwts(text), JSON.stringify(text)).toBe(text.replace(reference, '[REDACTED]'));
+    }
+  });
+
+  it.each([
+    ['-eyJ runs', '-eyJ'.repeat(250_000)],
+    ['dotted eyJ segments', `eyJ${'a'.repeat(7)}.`.repeat(90_000)],
+    ['sk- runs', 'sk-'.repeat(340_000)],
+    ['short sk- tokens', '-sk-1234567'.repeat(90_000)],
+    ['bearer runs', 'bearer '.repeat(143_000)],
+    ['BEGIN markers without an END', '-----BEGIN PRIVATE KEY-----'.repeat(37_000)],
+    ['a single long token', `sk-${'z'.repeat(1_000_000)}`],
+    ['unclosed quoted field values', 'token="'.repeat(150_000)],
+    ['quoted names with escaped quotes', '"token": "\\'.repeat(100_000)]
+  ])('redacts 1 MB of %s in linear time', (_name, text) => {
+    expect(text.length).toBeGreaterThanOrEqual(990_000);
+    const started = performance.now();
+    redactSecretPatterns(text);
+    expect(performance.now() - started).toBeLessThan(1_500);
   });
 });
 

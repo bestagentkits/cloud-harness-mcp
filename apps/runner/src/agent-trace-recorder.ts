@@ -144,18 +144,20 @@ const MAX_SPAN_NAME = 128;
 const REDACTED = '[REDACTED]';
 const SENSITIVE_KEY = /authorization|api[-_]?key|token|lease|secret|credential|cookie|password|passwd|private[-_]?key|session|header|env/iu;
 /**
- * Each pattern does bounded work per start position before it commits to a match, and an unbounded
- * value run is consumed once, so a string is matched in linear time. Trace strings are also cut to
- * REDACT_MAX_CHARS before matching.
+ * A matched secret is redacted whole: no pattern caps the length of what it consumes, so no tail of a
+ * long token stays in clear. Each pattern either does bounded work per start position before it
+ * commits to a match, or can only start where an earlier match could not have reached, and a long run
+ * is consumed once, so a string is matched in linear time. JWTs are found by `redactJwts` instead of a
+ * pattern, because three unbounded segments would make a run of `-eyJ` starts quadratic. Trace
+ * strings are also cut to REDACT_MAX_CHARS before matching.
  */
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,4096}?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/gu,
-  /\b(bearer|basic)\s{1,8}[A-Za-z0-9._~+/=-]{6,1024}/giu,
-  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,512}/gu,
-  /\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,255}/gu,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,255}/gu,
+  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/gu,
+  /\b(bearer|basic)\s{1,8}[A-Za-z0-9._~+/=-]{6,}/giu,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/gu,
+  /\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}/gu,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/gu,
   /\bAKIA[0-9A-Z]{16}\b/gu,
-  /\beyJ[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}/gu,
   // A credential-named field: any name containing a credential word, directly followed by `=` or `:`.
   // The value is consumed whole, never cut at a length: a quoted value up to its closing quote (an
   // escaped one first, then the next quote of any kind, as before; unclosed, the end of the line), an
@@ -166,6 +168,51 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   // end in a credential word, so `"keywords"` and `"primaryKey"` stay visible.
   /(?<=["'])\b([A-Za-z0-9_]{0,64}?(?:token|secret|password|passwd|credentials?|apikey|(?:api|access|secret|private|signing|encryption|client|auth|master|license|session|account|ssh)[_-]?key)|key)(["'][ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;&]+)/giu
 ];
+/** A run of characters a JWT can be made of. */
+const JWT_RUN = /[A-Za-z0-9_.-]+/gu;
+const JWT_MIN_SEGMENT = 8;
+
+/**
+ * Redacts what `\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}` would match, in linear
+ * time. Inside one run of JWT characters a match starts at `eyJ` on a word boundary (the run start, or
+ * after `-` or `.`), takes the rest of its dot-separated segment, and then the next two segments whole,
+ * each at least 8 characters. Only the first boundary `eyJ` of a segment can succeed, because a later
+ * one leaves fewer characters before the dot, so each segment is examined once.
+ */
+export function redactJwts(text: string): string {
+  if (!text.includes('eyJ')) return text;
+  return text.replace(JWT_RUN, (run) => {
+    if (!run.includes('eyJ')) return run;
+    const segments = run.split('.');
+    const out: string[] = [];
+    let index = 0;
+    while (index < segments.length) {
+      const segment = segments[index]!;
+      const start = index + 2 < segments.length
+        && segments[index + 1]!.length >= JWT_MIN_SEGMENT
+        && segments[index + 2]!.length >= JWT_MIN_SEGMENT
+        ? firstBoundaryEyj(segment)
+        : -1;
+      if (start >= 0 && segment.length - start - 3 >= JWT_MIN_SEGMENT) {
+        out.push(`${segment.slice(0, start)}${REDACTED}`);
+        index += 3;
+      } else {
+        out.push(segment);
+        index += 1;
+      }
+    }
+    return out.join('.');
+  });
+}
+
+/** Offset of the first `eyJ` in a segment that starts at a word boundary, or -1. */
+function firstBoundaryEyj(segment: string): number {
+  for (let at = segment.indexOf('eyJ'); at >= 0; at = segment.indexOf('eyJ', at + 1)) {
+    if (at === 0 || segment[at - 1] === '-') return at;
+  }
+  return -1;
+}
+
 /**
  * Longest string prefix the redactor matches. Redaction feeds only the preview, which is at most 512
  * bytes of the serialized input, so a cut at this length always falls outside what can be stored.
@@ -221,11 +268,13 @@ export function redactTraceText(text: string): string {
 }
 
 /**
- * Replaces credential-shaped substrings without cutting the text. Every pattern is bounded, so the
- * cost stays linear in the length of the input; callers bound that length themselves.
+ * Replaces credential-shaped substrings, each whole, without cutting the text. The cost stays linear in
+ * the length of the input (see SECRET_PATTERNS); callers bound that length themselves.
  */
 export function redactSecretPatterns(text: string): string {
-  let output = text;
+  // JWTs go first: a vendor-token shape inside a segment (`-sk-…`, `-AKIA…`) would otherwise be
+  // replaced first and break the JWT match, leaving its other segments in clear.
+  let output = redactJwts(text);
   for (const pattern of SECRET_PATTERNS) {
     output = output.replace(pattern, (match: string, prefix: unknown, separator: unknown, value: unknown) => {
       if (typeof prefix === 'string' && typeof separator === 'string' && typeof value === 'string') {

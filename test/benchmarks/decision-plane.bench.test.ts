@@ -19,6 +19,10 @@ import { JevDecisionProvider } from '../../apps/runner/src/decision-plane/jev-pr
 import { rerankTools } from '../../apps/runner/src/decision-plane/tool-router.js';
 import { FailureIntelligence } from '../../apps/runner/src/decision-plane/failure-intelligence.js';
 import { ExecutionRiskAdvisor } from '../../apps/runner/src/decision-plane/execution-risk-advisor.js';
+import { AgentFailureDiagnoses, EXEC_GENERIC_EXIT, classifyExecExit } from '../../apps/runner/src/decision-plane/failure-intelligence.js';
+import { SupervisionAdvisor, SupervisionTracker } from '../../apps/runner/src/decision-plane/supervision-advisor.js';
+import { selectTests } from '../../apps/runner/src/decision-plane/test-selection.js';
+import { classifyTerminalReason } from '../../apps/runner/src/agent-manager.js';
 import type { AdvisorFacts } from '../../apps/runner/src/agent-governance/ports.js';
 import { isPermutationOf, selectContext } from '../../apps/runner/src/decision-plane/context-selector.js';
 
@@ -32,6 +36,24 @@ type ExecutionRiskFixture = {
   cases: Array<{ name: string; action: AgentActionDescriptorInput; facts: AdvisorFacts; expected: { fallbackReason: string | null }; operatorExpects: 'no_change' | 'escalate' }>;
 };
 
+type SupervisionCall = { operation: string; input: string; ok: boolean; errorCode?: string; mutation: boolean; times: number };
+type SupervisionAnswer = { action: string; confidence: number; looping: number };
+type SupervisionFixture = {
+  cases: Array<{
+    name: string; calls: SupervisionCall[]; repeatedFailures?: number; steered: boolean; evaluates: boolean;
+    answer: SupervisionAnswer; expected: SupervisionAnswer | null; operatorExpects: string;
+  }>;
+};
+type TestSelectionFixture = {
+  cases: Array<{
+    name: string; changedPaths: string[]; hunks: string[]; candidates: string[]; answer: number[];
+    expected: { applied: boolean; ordering: string[]; likelyAffected: string[]; reason?: string }; operatorExpects: string[];
+  }>;
+};
+type FailureScopeFixture = {
+  exec: Array<{ exitCode: number; output: string; expected: string }>;
+  agent: Array<{ runtime: string; status: string; terminalReason: string; expected: string }>;
+};
 type ContextFixture = {
   notes: Array<{ id: string; text: string }>;
   cases: Array<{ task: string; order: string[]; expected: string }>;
@@ -41,6 +63,35 @@ const fixture = <T>(name: string): T => JSON.parse(readFileSync(new URL(`../fixt
 const routing = fixture<RoutingFixture>('mcp-routing.json');
 const failures = fixture<FailureFixture>('failure-classification.json');
 const executionRisk = fixture<ExecutionRiskFixture>('execution-risk.json');
+const supervision = fixture<SupervisionFixture>('supervision.json');
+const testSelection = fixture<TestSelectionFixture>('test-selection.json');
+const failureScope = fixture<FailureScopeFixture>('failure-scope.json');
+
+/** Replays a supervision case's calls into a tracker and returns it with the guard state the case names. */
+function replaySupervision(entry: SupervisionFixture['cases'][number]) {
+  const tracker = new SupervisionTracker();
+  let index = 0;
+  for (const call of entry.calls) {
+    for (let repeat = 0; repeat < call.times; repeat += 1, index += 1) {
+      const input = call.input.replace('{i%2}', String(repeat % 2)).replace('{i}', String(repeat));
+      tracker.observe({ operation: call.operation, inputDigest: input, ok: call.ok, errorCode: call.errorCode ?? null, mutation: call.mutation });
+    }
+  }
+  const guard = { repeatedFailures: entry.repeatedFailures ?? 0, steered: entry.steered };
+  return { tracker, guard, calls: index };
+}
+
+/** A provider that replays one scripted answer set. */
+const scripted = (answers: Record<string, DecisionAnswer>): DecisionProvider => ({
+  name: 'scripted',
+  evaluate: async () => ({ ok: true, model: 'scripted', answers, inputTokens: 0, outputTokens: 0, inputBytes: 0, redactionCount: 0 })
+});
+const supervisionAnswers = (answer: SupervisionAnswer): Record<string, DecisionAnswer> => ({
+  action: { kind: 'choice', value: answer.action, confidence: answer.confidence, probabilities: { [answer.action]: answer.confidence } },
+  looping: { kind: 'boolean', probability: answer.looping }
+});
+const selectionAnswers = (probabilities: number[]): Record<string, DecisionAnswer> =>
+  Object.fromEntries(probabilities.map((probability, index) => [`affected_c${index}`, { kind: 'boolean', probability } satisfies DecisionAnswer]));
 const contextSelection = fixture<ContextFixture>('context-selection.json');
 const contextNotes = new Map(contextSelection.notes.map((note) => [note.id, note]));
 const contextCandidates = (entry: ContextFixture['cases'][number]) => entry.order.map((id) => contextNotes.get(id)!);
@@ -132,6 +183,55 @@ describe('decision plane benchmark fixtures', () => {
   });
 });
 
+describe('decision plane golden fixtures: supervision, test selection, failure scope', () => {
+  it('judges only the stalled supervision cases and replays each answer into its expected advice', async () => {
+    for (const entry of supervision.cases) {
+      const { tracker, guard, calls } = replaySupervision(entry);
+      expect(tracker.claimEvaluation(0, guard.repeatedFailures), entry.name).toBe(entry.evaluates);
+      // A run the stall rule does not judge is never sent; the runner asks nothing for it.
+      if (!entry.evaluates) { expect(entry.expected, entry.name).toBeNull(); continue; }
+      const sent: DecisionRequest[] = [];
+      const provider = scripted(supervisionAnswers(entry.answer));
+      const recording: DecisionProvider = { name: 'recording', evaluate: async (request, context) => { sent.push(request); return provider.evaluate(request, context); } };
+      const advice = await new SupervisionAdvisor(new DecisionPlane({ purposes: ['supervision'], providerFor: () => recording }))
+        .advise({ ownerId: 'owner', signals: tracker.signals(60_000, guard) });
+      if (entry.expected === null) expect(advice, entry.name).toBeUndefined();
+      else expect(advice, entry.name).toMatchObject({ advisory: true, ...entry.expected, toolCalls: calls });
+      // Counters and fixed labels only: no input digest or call argument reaches the provider.
+      for (const call of entry.calls) expect(JSON.stringify(sent)).not.toContain(call.input.replace('{i}', '0').replace('{i%2}', '0'));
+    }
+  });
+
+  it('replays each test-selection answer into an exact permutation of the caller tests', async () => {
+    for (const entry of testSelection.cases) {
+      const plane = new DecisionPlane({ purposes: ['test-selection'], providerFor: () => scripted(selectionAnswers(entry.answer)) });
+      const result = await selectTests(plane, 'owner', { changedPaths: entry.changedPaths, hunks: entry.hunks, candidates: entry.candidates });
+      expect(result, entry.name).toMatchObject(entry.expected);
+      expect([...result.ordering].sort(), entry.name).toEqual([...entry.candidates].sort());
+      for (const test of result.likelyAffected) expect(entry.candidates).toContain(test);
+    }
+  });
+
+  it('keeps the caller order on every test-selection case when the provider is indifferent or unreachable', async () => {
+    const offline = new JevDecisionProvider({ apiKey: () => 'k'.repeat(32), fetchImpl: async () => { throw new TypeError('fetch failed'); } });
+    for (const provider of [indifferent, offline]) {
+      const plane = new DecisionPlane({ purposes: ['test-selection'], providerFor: () => provider });
+      for (const entry of testSelection.cases) {
+        const result = await selectTests(plane, 'owner', { changedPaths: entry.changedPaths, hunks: entry.hunks, candidates: entry.candidates });
+        // An indifferent 0.5 marks every test, which is still the caller order; an outage keeps it outright.
+        expect(result.ordering, entry.name).toEqual(entry.candidates);
+      }
+    }
+  });
+
+  it('contains only exec exits and agent reasons the deterministic classifiers cannot name', () => {
+    for (const entry of failureScope.exec) expect(classifyExecExit(entry.exitCode), entry.output).toBe(EXEC_GENERIC_EXIT);
+    for (const entry of failureScope.agent) {
+      expect(classifyTerminalReason({ status: entry.status as never, terminalReason: entry.terminalReason }), entry.terminalReason).toBe('UNCLASSIFIED');
+    }
+  });
+});
+
 describe('context-selection benchmark fixtures', () => {
   it('offers every expected note, never first in deterministic order', () => {
     for (const entry of contextSelection.cases) {
@@ -171,7 +271,7 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
     const apiKey = process.env.TYPESAFE_API_KEY!;
     const provider = new JevDecisionProvider({ apiKey: () => apiKey, secrets: () => ({ TYPESAFE_API_KEY: apiKey }) });
     // A benchmark run is a single owner issuing a burst; the live timeout matches production.
-    const plane = new DecisionPlane({ purposes: ['mcp-routing', 'failure-classification', 'execution-risk', 'context-selection'], providerFor: () => provider });
+    const plane = new DecisionPlane({ purposes: ['mcp-routing', 'failure-classification', 'failure-diagnosis', 'execution-risk', 'context-selection', 'supervision', 'test-selection'], providerFor: () => provider });
 
     const routingRows = [];
     for (const entry of routing.cases) {
@@ -202,6 +302,41 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
     for (const entry of executionRisk.cases) {
       const answer = await adviseCase(advisor, entry);
       riskRows.push({ name: entry.name, operatorExpects: entry.operatorExpects, effect: answer.effect, fallbackReason: answer.fallbackReason ?? null, risk: answer.risk ?? null, confidence: answer.confidence ?? null });
+    }
+
+    const scopeRows = [];
+    for (const [index, entry] of failureScope.exec.entries()) {
+      const diagnosis = await intelligence.diagnose({
+        ownerId: 'owner', workspaceId: `ws_bench_exec_${index}`, purpose: 'failure-diagnosis', operation: 'exec', deterministicCode: EXEC_GENERIC_EXIT, exitCode: entry.exitCode, stderr: entry.output, stdout: ''
+      });
+      scopeRows.push({ kind: 'exec', expected: entry.expected, diagnosed: diagnosis?.failureType ?? null, confidence: diagnosis?.confidence ?? null });
+    }
+    const agentDiagnoses = new AgentFailureDiagnoses(intelligence);
+    for (const [index, entry] of failureScope.agent.entries()) {
+      const diagnosis = await agentDiagnoses.diagnose({ ownerId: 'owner', workspaceId: 'ws_bench_agent', agentId: `agt_${index}`, generation: 1, ...entry });
+      scopeRows.push({ kind: 'agent', expected: entry.expected, diagnosed: diagnosis?.failureType ?? null, confidence: diagnosis?.confidence ?? null });
+    }
+
+    const supervisionAdvisor = new SupervisionAdvisor(plane);
+    const supervisionRows = [];
+    for (const entry of supervision.cases.filter((candidate) => candidate.evaluates)) {
+      const { tracker, guard } = replaySupervision(entry);
+      const advice = await supervisionAdvisor.advise({ ownerId: 'owner', signals: tracker.signals(60_000, guard) });
+      supervisionRows.push({ name: entry.name, operatorExpects: entry.operatorExpects, action: advice?.action ?? null, confidence: advice?.confidence ?? null });
+    }
+
+    const selectionRows = [];
+    for (const entry of testSelection.cases) {
+      const result = await selectTests(plane, 'owner', { changedPaths: entry.changedPaths, hunks: entry.hunks, candidates: entry.candidates });
+      const hits = entry.operatorExpects.filter((test) => result.likelyAffected.includes(test)).length;
+      selectionRows.push({
+        name: entry.name, applied: result.applied, reason: result.reason ?? null,
+        recall: entry.operatorExpects.length === 0 ? null : Math.round((hits / entry.operatorExpects.length) * 1_000) / 1_000,
+        // Ordering quality on its own: the share of the hand-picked tests inside the first k places.
+        topKRecall: entry.operatorExpects.length === 0 ? null
+          : Math.round((entry.operatorExpects.filter((test) => result.ordering.slice(0, entry.operatorExpects.length).includes(test)).length / entry.operatorExpects.length) * 1_000) / 1_000,
+        marked: result.likelyAffected.length, candidates: entry.candidates.length, topRelevance: Math.max(0, ...Object.values(result.relevance))
+      });
     }
 
     const contextRows = [];
@@ -241,6 +376,23 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
         fallbackRate: share(riskRows, (row: { fallbackReason: string | null }) => row.fallbackReason !== null),
         rows: riskRows
       },
+      failureScope: {
+        cases: scopeRows.length,
+        semanticUnknownRate: share(scopeRows, (row: { diagnosed: string | null }) => row.diagnosed === null || row.diagnosed === 'unknown'),
+        semanticAccuracy: share(scopeRows, (row: { expected: string; diagnosed: string | null }) => row.diagnosed === row.expected),
+        rows: scopeRows
+      },
+      supervision: {
+        cases: supervisionRows.length,
+        agreement: share(supervisionRows, (row: { operatorExpects: string; action: string | null }) => row.operatorExpects === row.action),
+        abstained: share(supervisionRows, (row: { action: string | null }) => row.action === null),
+        rows: supervisionRows
+      },
+      testSelection: {
+        cases: selectionRows.length,
+        applied: share(selectionRows, (row: { applied: boolean }) => row.applied),
+        rows: selectionRows
+      },
       contextSelection: {
         cases: contextRows.length,
         deterministicTop1: share(contextRows, (row: { deterministicRank: number }) => row.deterministicRank === 1),
@@ -257,7 +409,7 @@ describe.skipIf(!live)('decision plane live benchmark (TypeSafe Jev)', () => {
       }
     };
     if (process.env.DECISION_PLANE_BENCHMARK_OUT) writeFileSync(process.env.DECISION_PLANE_BENCHMARK_OUT, `${JSON.stringify(report, null, 2)}\n`);
-    console.log(JSON.stringify({ routing: { ...report.routing, rows: undefined }, failureClassification: { ...report.failureClassification, rows: undefined }, executionRisk: { ...report.executionRisk, rows: undefined }, contextSelection: { ...report.contextSelection, rows: undefined }, latencyMs: report.latencyMs }, null, 2));
+    console.log(JSON.stringify({ routing: { ...report.routing, rows: undefined }, failureClassification: { ...report.failureClassification, rows: undefined }, executionRisk: { ...report.executionRisk, rows: undefined }, contextSelection: { ...report.contextSelection, rows: undefined }, failureScope: { ...report.failureScope, rows: undefined }, supervision: { ...report.supervision, rows: undefined }, testSelection: { ...report.testSelection, rows: undefined }, latencyMs: report.latencyMs }, null, 2));
     expect(report.routing.applied).toBeGreaterThan(0);
-  }, 120_000);
+  }, 240_000);
 });

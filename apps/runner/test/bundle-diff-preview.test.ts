@@ -120,6 +120,28 @@ describe('review bundle diff previews', () => {
     expect(text).not.toContain('W');
   });
 
+  it('withholds PuTTY key content under any file name', () => {
+    const ppk = ['PuTTY-User-Key-File-3: ssh-ed25519', 'Encryption: none', 'Comment: deploy', 'Public-Lines: 2', 'AAAAC3NzaC1lZDI1NTE5AAAAIOmvq', 'Private-Lines: 1', 'AAAAIBq2VzZXJ2ZXItc2lkZS1wcml2YXRl', 'Private-MAC: 0f3a', ''].join('\n');
+    for (const path of ['notes/deploy.txt', 'config/app.yaml', 'README']) {
+      expect(bundleEntryPreview(edit(path, '', ppk, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    }
+    // An edit to the private lines alone, with the header outside the hunk, is withheld too.
+    const changed = ppk.replace('AAAAIBq2', 'AAAAIBz9');
+    const padded = (text: string) => `${text}${Array.from({ length: 20 }, (_, index) => `line ${index}`).join('\n')}\n`;
+    expect(bundleEntryPreview(edit('notes/deploy.txt', padded(ppk), padded(changed)), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+  });
+
+  it('withholds a base64-encoded PuTTY key at any alignment, wrapped or not', () => {
+    const ppk = 'PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nAAAAIBq2\n';
+    for (const lead of ['', 'a', 'ab']) {
+      const encoded = Buffer.from(`${lead}${ppk}`, 'utf8').toString('base64');
+      const wrapped = encoded.match(/.{1,12}/gu)!.join('\n');
+      for (const value of [encoded, wrapped]) {
+        expect(bundleEntryPreview(edit('config/secret.yaml', '', `key: |\n${value}\n`, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+      }
+    }
+  });
+
   it('shares one budget across the bundle and withholds entries past it', () => {
     const big = Array.from({ length: 1_000 }, (_, index) => `row ${index}`).join('\n');
     const entries = Array.from({ length: 12 }, (_, index) => edit(`src/f${index}.ts`, '', big, false));

@@ -154,9 +154,11 @@ import {
   githubSamlRefusal, githubUserAuthorizationRequired, githubUserAuthorizationUnavailable, githubUserOwnerNotReachable,
   githubUserPermissionRefusal, isGitHubCredentialRejection, isGitHubSamlRefusal, redactCredentials
 } from './github-user-lane.js';
-import { FailureIntelligence } from './decision-plane/failure-intelligence.js';
+import { AgentFailureDiagnoses, EXEC_GENERIC_EXIT, FailureIntelligence, classifyExecExit } from './decision-plane/failure-intelligence.js';
+import { SupervisionAdvisor } from './decision-plane/supervision-advisor.js';
 import { applyContextOrdering, selectContext } from './decision-plane/context-selector.js';
 import type { DecisionPlane } from './decision-plane/decision-plane.js';
+import { redactSecrets } from './typesafe-skill-suggester.js';
 import {
   hasGitHubFallbackCredential,
   resolveGitHubFallbackCredential,
@@ -274,6 +276,11 @@ const CODING_GIT_BINARY = '/usr/bin/git';
 const CODING_GIT_MAX_BYTES = 1_048_576;
 
 const SKILL_RUN_DEFAULT_TIMEOUT_MS = 60_000;
+/**
+ * Time left for the API's reply after an exec diagnosis's provider call: a command whose request budget
+ * cannot fit one provider call plus this margin is returned undiagnosed rather than late.
+ */
+export const EXEC_DIAGNOSIS_HEADROOM_MS = 5_000;
 
 /**
  * The privilege-grant descriptor for `skills_run`. The grant is bound to a descriptor the owner can
@@ -841,7 +848,9 @@ export class WorkspaceService {
   private taskRecipes: TaskRecipeStore | undefined;
   private readonly metadata?: MetadataStore | undefined;
   private failureIntelligence?: FailureIntelligence | undefined;
+  private agentFailureDiagnoses?: AgentFailureDiagnoses | undefined;
   private decisionPlane?: DecisionPlane | undefined;
+  private supervisionAdvisor?: SupervisionAdvisor | undefined;
   /** Workspace-independent organization repository creation through the principal's App installation. */
   readonly repositoryCreator: GitHubRepositoryCreator;
   /** Workspace-independent listing of the GitHub repositories the principal can open. */
@@ -927,6 +936,22 @@ export class WorkspaceService {
           },
           projectKnowledge: (request) => this.projectKnowledgeBlock(request),
           onAgentTerminal: (record) => this.recordKnowledgeSuggestion(record),
+          // Advisory only: a suggestion is shown in agent_status and a diagnosis in agent_result; neither acts.
+          supervisionAdvice: async (request) => await this.supervisionAdvisor?.advise(request),
+          diagnoseAgentFailure: async (record) => await this.agentFailureDiagnoses?.diagnose({
+            ownerId: record.ownerId,
+            workspaceId: record.workspaceId,
+            agentId: record.id,
+            generation: record.generation,
+            runtime: record.runtime,
+            status: record.status,
+            terminalReason: record.terminalReason ?? '',
+            secrets: () => this.redactionSecrets(record.workspaceId)
+          }),
+          redactTerminalReason: (record, reason) => {
+            const redacted = redactSecrets({ text: reason, secrets: () => this.redactionSecrets(record.workspaceId) });
+            return redacted.ok ? redacted.text : undefined;
+          },
           knowledgeSuggestionCard: (ownerId, agentId, generation) => this.knowledgeSuggestionCard(ownerId, agentId, generation),
           ...managerDependencies,
           repository: agentRepository,
@@ -1071,10 +1096,15 @@ export class WorkspaceService {
     };
   }
 
-  /** Attaches the Decision Plane. Without it every failure keeps only its deterministic classification. */
+  /**
+   * Attaches the Decision Plane. Without it every failure keeps only its deterministic classification
+   * and agent runs keep only the deterministic stuck-loop guard.
+   */
   useDecisionPlane(plane: DecisionPlane): void {
     this.decisionPlane = plane;
     this.failureIntelligence = new FailureIntelligence(plane);
+    this.agentFailureDiagnoses = new AgentFailureDiagnoses(this.failureIntelligence);
+    this.supervisionAdvisor = new SupervisionAdvisor(plane);
   }
 
   /** Attaches the coding action broker; from then on every agent tool call of a coding workspace is brokered. */
@@ -5346,6 +5376,40 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     return await this.runWorker(record, 'exec_run', validated, signal);
   }
   /**
+   * Adds an advisory `data.diagnosis` (purpose `failure-diagnosis`) to a finished synchronous command
+   * whose non-zero exit the deterministic exit classification could only call generic. Exit codes with a
+   * known meaning, async handles and refused runs are returned unchanged, and the exit code stays
+   * authoritative. `deadline` is when the API stops waiting for this request: with less than one
+   * provider call plus `EXEC_DIAGNOSIS_HEADROOM_MS` left, the command returns undiagnosed rather than late.
+   */
+  private async withExecDiagnosis(
+    record: WorkspaceRecord, result: RunnerResponse, command: { command: unknown; cwd: unknown }, signal?: AbortSignal, deadline?: number
+  ): Promise<RunnerResponse> {
+    const data = result.ok && result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined;
+    const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : undefined;
+    if (!data || exitCode === undefined || classifyExecExit(exitCode) !== EXEC_GENERIC_EXIT || signal?.aborted) return result;
+    if (!this.decisionPlane?.available(record.ownerId, 'failure-diagnosis')) return result;
+    if (deadline !== undefined && deadline - Date.now() < this.decisionPlane.callTimeoutMs + EXEC_DIAGNOSIS_HEADROOM_MS) return result;
+    const output = typeof data.output === 'string' ? data.output : '';
+    const diagnosis = await this.failureIntelligence?.diagnose({
+      ownerId: record.ownerId,
+      workspaceId: record.id,
+      purpose: 'failure-diagnosis',
+      operation: 'exec',
+      // The repeat count is per command, so one failing command does not make another read as persistent.
+      repeatKey: `exec ${createHash('sha256').update(JSON.stringify(command)).digest('hex').slice(0, 32)}`,
+      deterministicCode: EXEC_GENERIC_EXIT,
+      exitCode,
+      stderr: output,
+      stdout: '',
+      networkProfile: record.networkProfile,
+      secrets: () => this.redactionSecrets(record.id),
+      ...(signal ? { signal } : {})
+    }).catch(() => undefined);
+    return diagnosis ? { ...result, data: { ...data, diagnosis } } : result;
+  }
+
+  /**
    * The `bash` toolbox target: one command in a disposable, no-network executor-image container with no
    * checkout, secrets, or Docker socket. The operator flag is the only authorization; the target the
    * caller asked for grants nothing by itself. A runner-wide cap bounds how many run at once, and an async
@@ -5836,6 +5900,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     signal?: AbortSignal,
     internal: { pushVerifier?: PushVerifier; budgetMs?: number | undefined } = {}
   ): Promise<RunnerResponse> {
+    const receivedAt = Date.now();
     const ownerId = this.store.resolvePrincipal(typeof principal === 'string' ? { kind: 'owner', ownerId: principal } : principal);
     RunnerOperationSchema.parse(operation);
     const validated = withGeneratedIdempotencyKey(operation, TOOL_SCHEMA_BY_NAME[operation].parse(input) as Record<string, unknown>);
@@ -7185,10 +7250,12 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
     if (operation === 'exec_run' || operation === 'bash') {
       validated.maxOutputBytes = Math.min(validated.maxOutputBytes as number, this.config.maxOutputBytes);
-      const result = operation === 'bash'
+      const executed = operation === 'bash'
         ? await this.handleExecRun(record, execRunInputFromBash(validated), signal, 'workspace')
         : await this.handleExecRun(record, validated, signal);
       await this.enforceActiveLimits(record);
+      const deadline = internal.budgetMs === undefined ? undefined : receivedAt + internal.budgetMs;
+      const result = await this.withExecDiagnosis(record, executed, { command: validated.command, cwd: validated.cwd }, signal, deadline);
       return operation === 'bash' ? { ...result, data: dataWithTarget(result.data, 'workspace') } : result;
     }
     if (operation === 'github_action' || operation === 'github_read') {

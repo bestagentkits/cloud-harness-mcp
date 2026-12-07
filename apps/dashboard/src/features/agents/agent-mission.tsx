@@ -15,7 +15,7 @@ import { formatDateTime, formatDuration, formatNumber } from '@/lib/format';
 import { useIdempotencyKey } from '@/lib/idempotency';
 import { POLL_INTERVALS } from '@/lib/query-client';
 import {
-  type Agent, type AgentMission, type AgentResult, type AgentVerification, budgetUtilization, canVerifyMission, costOf,
+  type Agent, type AgentMission, type AgentResult, type AgentSupervisionAdvice, type AgentVerification, budgetUtilization, canVerifyMission, costOf,
   isLiveAgent, percentLabel, usageOf, verificationCodeLabel
 } from './agent-model';
 import { agentResultQuery } from './agent-queries';
@@ -114,8 +114,21 @@ function AgentPlacement({ agent }: { agent: Agent }) {
       label: 'Stuck-loop guard',
       value: `${formatNumber(agent.supervision.repeatedFailures)} repeated failing calls${agent.supervision.steered ? '; the runner steered the agent' : ''}`
     });
+    const advice = agent.supervision.advice;
+    if (advice?.advisory && advice.action) {
+      items.push({ label: 'Supervision advice', value: supervisionAdviceLabel(advice) });
+    }
   }
   return items.length ? <DetailList items={items} /> : null;
+}
+
+const SUPERVISION_ACTION_LABELS = { continue: 'continue', steer: 'steer the agent', cancel: 'cancel the run' } as const;
+
+/** The Decision Plane suggestion, labelled advisory: it never acts on the run, the owner decides. */
+function supervisionAdviceLabel(advice: AgentSupervisionAdvice): string {
+  const confidence = typeof advice.confidence === 'number' ? `${Math.round(advice.confidence * 100)}% confidence` : 'confidence not reported';
+  const calls = typeof advice.toolCalls === 'number' ? `, at ${formatNumber(advice.toolCalls)} tool calls` : '';
+  return `Advisory only: suggests ${SUPERVISION_ACTION_LABELS[advice.action ?? 'continue']} (${confidence}${calls}). The runner does not act on it.`;
 }
 
 function MissionVerdict({ result, pending, failed }: { result: AgentResult | undefined; pending: boolean; failed: boolean }) {
