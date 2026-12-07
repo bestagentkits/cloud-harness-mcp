@@ -120,17 +120,42 @@ export const APPROVAL_DETAIL_LIMITS = {
   maxCommandTokens: 32,
   maxTokenChars: 200,
   maxPaths: 50,
-  maxPathChars: 300
+  maxPathChars: 300,
+  /** The redacted line diff shown for one staged edit of a review bundle. */
+  maxPreviewChars: 4_000,
+  /** Every preview of one bundle together; entries past it are withheld with reason `budget`. */
+  maxPreviewTotalChars: 32_000
 } as const;
+
+/**
+ * Why a staged edit shows no diff: a credential-like path is never previewed, nor a diff still holding a
+ * private key block after redaction; binary content has no line diff, a base the runner did not keep (too
+ * large to read whole) cannot be compared, and the bundle's shared preview budget may already be spent.
+ */
+export const ApprovalDiffPreviewWithheldSchema = z.enum(['credential_path', 'credential_content', 'binary', 'unavailable', 'budget']);
+
+/**
+ * A bounded line diff of one staged edit, for the owner deciding a review bundle. The whole diff is
+ * redacted for credential-shaped text before it is cut to `maxPreviewChars` at a line boundary, so a cut
+ * never exposes a partial secret. Plain text: clients render it as text, never as markup.
+ */
+export const ApprovalDiffPreviewSchema = z.discriminatedUnion('state', [
+  z.object({
+    state: z.literal('shown'),
+    text: z.string().max(APPROVAL_DETAIL_LIMITS.maxPreviewChars),
+    truncated: z.boolean()
+  }).strict(),
+  z.object({ state: z.literal('withheld'), reason: ApprovalDiffPreviewWithheldSchema }).strict()
+]);
 
 const boundedCount = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 
 /**
  * What an agent's held tool call would do, for the owner deciding it: the argv with credential-shaped
  * tokens redacted, the paths it touches, the payload hash the decision binds, and line and file counts of
- * an edit. Every list and string is bounded (the counts give the full sizes) and nothing carries file
- * content, diff bodies or environment values. Returned only by `approval_feed_get` to the owner; never
- * part of a list item or an event.
+ * an edit. Every list and string is bounded (the counts give the full sizes) and nothing carries
+ * environment values. File content appears only as a review bundle entry's redacted, bounded diff
+ * preview. Returned only by `approval_feed_get` to the owner; never part of a list item or an event.
  */
 export const ApprovalAgentActionDetailSchema = z.object({
   kind: z.literal('agent_action'),
@@ -148,7 +173,8 @@ export const ApprovalAgentActionDetailSchema = z.object({
   /**
    * Set only for a review bundle: the edits a preset agent staged outside the checkout during its run, one
    * entry per path, with line counts against the file as it was when first staged. The decision digest
-   * binds every entry's path, base and content hash; nothing here carries content.
+   * binds every entry's path, base and content hash. `preview` is the one place content appears: a
+   * bounded, redacted line diff (`ApprovalDiffPreviewSchema`); runners that predate it omit it.
    */
   bundle: z.object({
     entryCount: boundedCount,
@@ -157,7 +183,8 @@ export const ApprovalAgentActionDetailSchema = z.object({
       /** True when the path did not exist when it was first staged. */
       created: z.boolean(),
       additions: boundedCount.nullable(),
-      deletions: boundedCount.nullable()
+      deletions: boundedCount.nullable(),
+      preview: ApprovalDiffPreviewSchema.optional()
     }).strict()).max(APPROVAL_DETAIL_LIMITS.maxPaths)
   }).strict().optional()
 }).strict();
@@ -254,6 +281,7 @@ export type ApprovalSubject = z.infer<typeof ApprovalSubjectSchema>;
 export type ApprovalSubjectType = z.infer<typeof ApprovalSubjectTypeSchema>;
 export type ApprovalItem = z.infer<typeof ApprovalItemSchema>;
 export type ApprovalAgentActionDetail = z.infer<typeof ApprovalAgentActionDetailSchema>;
+export type ApprovalDiffPreview = z.infer<typeof ApprovalDiffPreviewSchema>;
 export type ApprovalDashboardPath = z.infer<typeof ApprovalDashboardPathSchema>;
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 export type ApprovalRememberConfirmation = z.infer<typeof ApprovalRememberConfirmationSchema>;

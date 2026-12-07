@@ -1,0 +1,55 @@
+import { describe, expect, it } from 'vitest';
+import { APPROVAL_DETAIL_LIMITS, ApprovalDiffPreviewSchema } from '@cloud-harness/contracts';
+import { bundleDiffPreviews, bundleEntryPreview, unifiedHunk } from '../src/agent-governance/bundle-diff-preview.js';
+
+const SHA = 'a'.repeat(64);
+const edit = (path: string, before: string | null, after: string, existed = true) =>
+  ({ path, baseSha256: existed ? SHA : null, baseContent: before, content: after });
+
+describe('review bundle diff previews', () => {
+  it('shows one hunk around the changed region with three lines of context', () => {
+    const before = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'].join('\n') + '\n';
+    const after = before.replace('5\n', 'five\n');
+    expect(unifiedHunk(before, after)).toBe('@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8');
+    expect(unifiedHunk('same\n', 'same\n')).toBe('');
+    expect(unifiedHunk('a\nb\n', 'a\n')).toBe('@@ -1,2 +1,1 @@\n a\n-b');
+  });
+
+  it('redacts credential-shaped text across the whole diff before cutting it', () => {
+    const token = `ghp_${'x'.repeat(36)}`;
+    const preview = bundleEntryPreview(edit('src/config.ts', '', `const value = 1;\nconst auth = "Bearer ${token}";\napi_key = "${token}"\n`, false), 10_000);
+    expect(ApprovalDiffPreviewSchema.parse(preview)).toMatchObject({ state: 'shown', truncated: false });
+    expect(JSON.stringify(preview)).not.toContain(token);
+    expect(JSON.stringify(preview)).toContain('[REDACTED]');
+  });
+
+  it('cuts a long diff at a line boundary within the bound and says so', () => {
+    const after = Array.from({ length: 2_000 }, (_, index) => `line ${index} ghp_${'y'.repeat(36)}`).join('\n');
+    const preview = bundleEntryPreview(edit('src/big.ts', '', after, false), 100_000);
+    expect(preview.state).toBe('shown');
+    if (preview.state !== 'shown') return;
+    expect(preview.truncated).toBe(true);
+    expect(preview.text.length).toBeLessThanOrEqual(APPROVAL_DETAIL_LIMITS.maxPreviewChars);
+    expect(preview.text).not.toMatch(/ghp_y/u);
+    expect(preview.text.split('\n').at(-1)).toMatch(/^\+line \d+ \[REDACTED\]$/u);
+  });
+
+  it('withholds credential paths, unclosed private keys, binary content and unknown bases', () => {
+    expect(bundleEntryPreview(edit('.env', 'A=1\n', 'A=2\n'), 10_000)).toEqual({ state: 'withheld', reason: 'credential_path' });
+    expect(bundleEntryPreview(edit('deploy/id_rsa', '', 'x\n', false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_path' });
+    const unclosed = `-----BEGIN RSA PRIVATE KEY-----\n${'A'.repeat(5_000)}\n-----END RSA PRIVATE KEY-----\n`;
+    expect(bundleEntryPreview(edit('src/fixture.txt', '', unclosed, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    expect(bundleEntryPreview(edit('src/a.bin', 'x', 'y\u0000z'), 10_000)).toEqual({ state: 'withheld', reason: 'binary' });
+    expect(bundleEntryPreview(edit('src/huge.ts', null, 'x\n'), 10_000)).toEqual({ state: 'withheld', reason: 'unavailable' });
+  });
+
+  it('shares one budget across the bundle and withholds entries past it', () => {
+    const big = Array.from({ length: 1_000 }, (_, index) => `row ${index}`).join('\n');
+    const entries = Array.from({ length: 12 }, (_, index) => edit(`src/f${index}.ts`, '', big, false));
+    const previews = bundleDiffPreviews(entries);
+    const total = previews.reduce((sum, preview) => sum + (preview.state === 'shown' ? preview.text.length : 0), 0);
+    expect(total).toBeLessThanOrEqual(APPROVAL_DETAIL_LIMITS.maxPreviewTotalChars);
+    expect(previews.at(-1)).toEqual({ state: 'withheld', reason: 'budget' });
+    for (const preview of previews) ApprovalDiffPreviewSchema.parse(preview);
+  });
+});

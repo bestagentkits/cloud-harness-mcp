@@ -14,6 +14,7 @@ import { observeEntry } from '../agent-effect-reconciler.js';
 import type { CodingActionBroker, CodingBinding } from './action-broker.js';
 import { editActionClass } from './action-broker.js';
 import type { AgentApprovalRecord } from './approval-store.js';
+import { bundleDiffPreviews } from './bundle-diff-preview.js';
 import { lineCount } from './edit-diff-summary.js';
 
 /**
@@ -428,13 +429,21 @@ export function bundleDiff(entries: readonly DeferredEntry[]): AgentApprovalDiff
   return { artifactId: null, files: entries.length, additions, deletions };
 }
 
-/** The owner-only per-entry detail of a bundle; paths are cut to the detail bounds and nothing carries content. */
+/**
+ * The owner-only per-entry detail of a bundle: line counts and, as the only content, each entry's bounded,
+ * redacted diff preview (`bundle-diff-preview.ts`).
+ */
 export function bundleDetail(entries: readonly DeferredEntry[]): NonNullable<ApprovalAgentActionDetail['bundle']> {
+  const shown = entries.slice(0, BUNDLE_LIMITS.maxEntries);
+  const previews = bundleDiffPreviews(shown);
   return {
     entryCount: entries.length,
-    entries: entries.slice(0, BUNDLE_LIMITS.maxEntries).map((entry) => {
+    entries: shown.map((entry, index) => {
       const change = lineChanges(entry.baseSha256 === null ? '' : entry.baseContent, entry.content);
-      return { path: entry.path, created: entry.baseSha256 === null, additions: change.additions, deletions: change.deletions };
+      return {
+        path: entry.path, created: entry.baseSha256 === null, additions: change.additions, deletions: change.deletions,
+        preview: previews[index]!
+      };
     })
   };
 }

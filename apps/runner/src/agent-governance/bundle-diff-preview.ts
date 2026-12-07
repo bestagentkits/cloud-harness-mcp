@@ -1,0 +1,98 @@
+import { APPROVAL_DETAIL_LIMITS, type ApprovalDiffPreview } from '@cloud-harness/contracts';
+import { redactSecretPatterns } from '../agent-trace-recorder.js';
+import { isSecretPath, pathSegments } from './sensitive-paths.js';
+
+/**
+ * Owner-facing line diffs of a review bundle's staged edits. Each preview is one unified hunk around the
+ * changed region (common leading and trailing lines trimmed, a few lines of context kept). The whole hunk
+ * is redacted for credential-shaped text before it is cut, and the cut lands on a line boundary when one
+ * exists, so no cut can split a secret the redactor would have matched. A credential-like path is never
+ * previewed, and a private key block the redactor could not close is withheld rather than shown.
+ */
+
+const CONTEXT_LINES = 3;
+const PRIVATE_KEY_MARKER = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/u;
+
+export type PreviewEntry = {
+  path: string;
+  /** Null when the path did not exist when first staged. */
+  baseSha256: string | null;
+  /** Null when the base was absent, binary or too large to keep. */
+  baseContent: string | null;
+  content: string;
+};
+
+/** Previews for a bundle's entries, in order, sharing one character budget across the bundle. */
+export function bundleDiffPreviews(entries: readonly PreviewEntry[]): ApprovalDiffPreview[] {
+  let remaining: number = APPROVAL_DETAIL_LIMITS.maxPreviewTotalChars;
+  return entries.map((entry) => {
+    const preview = bundleEntryPreview(entry, remaining);
+    if (preview.state === 'shown') remaining -= preview.text.length;
+    return preview;
+  });
+}
+
+/** One entry's preview within `budget` characters; never throws, any failure is a withheld preview. */
+export function bundleEntryPreview(entry: PreviewEntry, budget: number): ApprovalDiffPreview {
+  try {
+    if (isSecretPath(pathSegments(entry.path))) return withheld('credential_path');
+    const before = entry.baseSha256 === null ? '' : entry.baseContent;
+    if (before === null) return withheld('unavailable');
+    if (before.includes('\0') || entry.content.includes('\0')) return withheld('binary');
+    const limit = Math.min(APPROVAL_DETAIL_LIMITS.maxPreviewChars, budget);
+    if (limit <= 0) return withheld('budget');
+    const redacted = redactSecretPatterns(unifiedHunk(before, entry.content));
+    if (PRIVATE_KEY_MARKER.test(redacted)) return withheld('credential_content');
+    if (redacted.length <= limit) return { state: 'shown', text: redacted, truncated: false };
+    return { state: 'shown', text: cutAtLine(redacted, limit), truncated: true };
+  } catch {
+    return withheld('unavailable');
+  }
+}
+
+function withheld(reason: Extract<ApprovalDiffPreview, { state: 'withheld' }>['reason']): ApprovalDiffPreview {
+  return { state: 'withheld', reason };
+}
+
+/** Lines of a text; a trailing newline ends the last line rather than starting an empty one. */
+function linesOf(text: string): string[] {
+  if (text.length === 0) return [];
+  const lines = text.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  return lines;
+}
+
+/** One unified hunk spanning the changed region with context, or the empty string when nothing changed. */
+export function unifiedHunk(before: string, after: string): string {
+  const old = linesOf(before);
+  const next = linesOf(after);
+  let prefix = 0;
+  while (prefix < old.length && prefix < next.length && old[prefix] === next[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < old.length - prefix && suffix < next.length - prefix
+    && old[old.length - 1 - suffix] === next[next.length - 1 - suffix]
+  ) suffix += 1;
+  if (prefix === old.length && prefix === next.length) return '';
+  const start = Math.max(0, prefix - CONTEXT_LINES);
+  const oldEnd = Math.min(old.length, old.length - suffix + CONTEXT_LINES);
+  const newEnd = Math.min(next.length, next.length - suffix + CONTEXT_LINES);
+  const lines: string[] = [];
+  for (let index = start; index < prefix; index += 1) lines.push(` ${old[index]}`);
+  for (let index = prefix; index < old.length - suffix; index += 1) lines.push(`-${old[index]}`);
+  for (let index = prefix; index < next.length - suffix; index += 1) lines.push(`+${next[index]}`);
+  for (let index = old.length - suffix; index < oldEnd; index += 1) lines.push(` ${old[index]}`);
+  const oldCount = oldEnd - start;
+  const newCount = newEnd - start;
+  const header = `@@ -${oldCount === 0 ? start : start + 1},${oldCount} +${newCount === 0 ? start : start + 1},${newCount} @@`;
+  return [header, ...lines].join('\n');
+}
+
+/** The longest prefix within `limit` that ends at a line boundary, or a hard cut when the first line is longer. */
+function cutAtLine(text: string, limit: number): string {
+  const head = text.slice(0, limit);
+  const boundary = head.lastIndexOf('\n');
+  const cut = boundary > 0 ? head.slice(0, boundary) : head;
+  // Never leave half of a surrogate pair at the end.
+  return /[\uD800-\uDBFF]$/u.test(cut) ? cut.slice(0, -1) : cut;
+}

@@ -154,3 +154,17 @@ once the agent is done.
 `packages/contracts/src/approvals-api.ts`,
 `apps/dashboard/src/features/approvals/`, and
 `apps/runner/test/deferred-bundle.test.ts`.
+
+## Amendment: bounded diff previews
+
+The owner-only bundle detail now carries one line-diff preview per entry
+(`ApprovalDiffPreviewSchema` in `packages/contracts/src/approvals-api.ts`),
+replacing "never content" in decision 3 and the consequence above. The runner
+builds one unified hunk per entry, redacts credential-shaped text across the
+whole hunk before any cut, and cuts at a line boundary within a per-entry and
+a per-bundle character budget. It withholds the preview, with a reason, for a
+credential-like path, a private key block the redactor could not close, binary
+content, a base it did not keep, or an exhausted budget. Lists, events and MCP
+tools still never carry content, and the decision, digest and apply fences are
+unchanged
+([`bundle-diff-preview.ts`](../../apps/runner/src/agent-governance/bundle-diff-preview.ts)).
