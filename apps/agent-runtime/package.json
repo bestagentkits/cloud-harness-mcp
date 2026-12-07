@@ -1,6 +1,6 @@
 {
   "name": "@cloud-harness/agent-runtime",
-  "version": "2.7.0-beta.28",
+  "version": "2.7.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@cloud-harness/agent-runtime-durable": "2.7.0-beta.28",
+    "@cloud-harness/agent-runtime-durable": "2.7.0",
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "typebox": "1.3.27",
