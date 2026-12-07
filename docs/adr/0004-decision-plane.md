@@ -234,5 +234,11 @@ Jev provider:
 Supervision and test selection are therefore mechanisms, not yet useful
 signals: the provider commits rarely and calibrates test relevance low. Both
 are safe in that state, because supervision only shows advice and abstains
-otherwise, and test selection only reorders. The autonomous deployment profile
-enables every implemented purpose, these two included.
+otherwise, and test selection only reorders.
+
+The `autonomous` deployment profile enables a fixed allowlist
+(`AUTONOMOUS_DECISION_PURPOSES`): `failure-classification`, `mcp-routing` and
+`execution-risk`. `supervision`, `test-selection`, `context-selection` and
+`failure-diagnosis` each send data those three never send, so each stays an
+explicit operator opt-in, and a purpose added later is never enabled by an
+upgrade.

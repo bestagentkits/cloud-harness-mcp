@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { IMPLEMENTED_DECISION_PURPOSES } from './decision-plane.js';
+import type { ImplementedDecisionPurpose } from './decision-plane.js';
 
 /**
  * Deployment capability profiles (`CLOUD_HARNESS_PROFILE`). A profile is only a bundle of defaults
@@ -35,11 +35,13 @@ const STANDARD_FLAGS: readonly ProfileFlag[] = [
 ];
 
 /**
- * The Decision Plane purposes the autonomous profile turns on. `context-selection` stays out until it
- * has an owner-level switch of its own: an owner who stored a TypeSafe key only for skill suggestions
- * must take a step of their own before project-knowledge text is sent to the provider.
+ * The Decision Plane purposes the autonomous profile turns on: an explicit allowlist, so a purpose added
+ * later is never enabled by an upgrade. Each listed purpose sends only data the owner already accepted
+ * when they stored a TypeSafe key for these three. Every other purpose (`context-selection`,
+ * `supervision`, `test-selection` and any later one) sends new data and stays an explicit operator
+ * opt-in in `DECISION_PLANE_PURPOSES`.
  */
-export const AUTONOMOUS_DECISION_PURPOSES: readonly string[] = IMPLEMENTED_DECISION_PURPOSES.filter((purpose) => purpose !== 'context-selection');
+export const AUTONOMOUS_DECISION_PURPOSES = ['failure-classification', 'mcp-routing', 'execution-risk'] as const satisfies readonly ImplementedDecisionPurpose[];
 
 const AUTONOMOUS_FLAGS: readonly ProfileFlag[] = [
   ...STANDARD_FLAGS,

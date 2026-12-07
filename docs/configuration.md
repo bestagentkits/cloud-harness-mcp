@@ -36,12 +36,14 @@ mean coordinating a dozen variables. Set it once in the env file that the
   installs: `PACKAGES_APPROVAL_MODE` keeps its own `required` default, so every
   toolbox install still waits for an owner decision before it is applied.
 - `autonomous` adds policies, automations, coding automations, approvals,
-  autonomy, missions and every implemented Decision Plane purpose except
-  `context-selection`. Setting the purposes makes no call by itself: a purpose
-  runs only for an owner who stored a TypeSafe key, and `TYPESAFE_EGRESS=off`
-  stops every call. `context-selection` sends project knowledge text, so it
-  stays out of the profile until it has an owner-level switch; an operator
-  lists it in `DECISION_PLANE_PURPOSES` explicitly.
+  autonomy, missions and a fixed allowlist of Decision Plane purposes:
+  `failure-classification`, `mcp-routing` and `execution-risk`. Setting the
+  purposes makes no call by itself: a purpose runs only for an owner who
+  stored a TypeSafe key, and `TYPESAFE_EGRESS=off` stops every call. Every
+  other purpose (`context-selection`, `supervision`, `test-selection`,
+  `failure-diagnosis`) sends data the first three never send, so an operator
+  lists it in `DECISION_PLANE_PURPOSES` explicitly; an upgrade never turns a
+  new purpose on.
 
 The executable list is `deploymentProfileDefaults()` in
 [`packages/contracts/src/deployment-profile.ts`](../packages/contracts/src/deployment-profile.ts).

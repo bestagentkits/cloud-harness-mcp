@@ -49,9 +49,10 @@ describe('deployment capability profiles', () => {
     expect(resolved.applied).toHaveLength(DEPLOYMENT_PROFILE_FLAG_NAMES.length);
   });
 
-  it('leaves context-selection out of the autonomous purposes: sending project knowledge needs its own step', () => {
-    expect(AUTONOMOUS_DECISION_PURPOSES).not.toContain('context-selection');
-    expect(AUTONOMOUS_DECISION_PURPOSES).toEqual(IMPLEMENTED_DECISION_PURPOSES.filter((purpose) => purpose !== 'context-selection'));
+  it('enables an explicit allowlist of purposes: any purpose that sends new data stays an operator opt-in', () => {
+    expect(AUTONOMOUS_DECISION_PURPOSES).toEqual(['failure-classification', 'mcp-routing', 'execution-risk']);
+    for (const optIn of ['context-selection', 'supervision', 'test-selection']) expect(AUTONOMOUS_DECISION_PURPOSES).not.toContain(optIn);
+    for (const purpose of AUTONOMOUS_DECISION_PURPOSES) expect(IMPLEMENTED_DECISION_PURPOSES).toContain(purpose);
   });
 
   it('never defaults the lockfile install executor or any network or security setting', () => {
