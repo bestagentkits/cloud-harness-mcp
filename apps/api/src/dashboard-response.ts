@@ -330,6 +330,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'agent_status',
   'agent_result',
   'agent_logs',
+  'agent_spawn',
   'agent_message',
   'agent_cancel',
   'agent_verify',
@@ -637,6 +638,7 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
       truncated: data.truncated === true, hasMore: data.hasMore === true, events: agentLogEvents(data.events)
     };
   }
+  if (operation === 'agent_spawn') return pick(data, ['agentId', 'status', 'generation', 'replayed']);
   if (operation === 'agent_message' || operation === 'agent_cancel') {
     return pick(data, ['agentId', 'status', 'state', 'replayed', 'affectedAgentIds']);
   }
