@@ -24,9 +24,12 @@ const PRIVATE_KEY_MARKER = /-{4,5} ?(?:BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: 
  * stored base64-encoded, such as a Kubernetes Secret's `tls.key`, under any field name.
  */
 const BASE64_PEM_MARKER = /LS0tLS1CRUdJT|0tLS0tQkVHSU|tLS0tLUJFR0lO/u;
-/** A JSON Web Key with a private member: `"kty"` together with `"d"`. */
-const JWK_TYPE = /["']kty["'][ \t]*:/u;
-const JWK_PRIVATE = /["']d["'][ \t]*:/u;
+/**
+ * A JSON Web Key with a private member: `kty` together with `d`, as JSON, as an escaped JSON string
+ * (`\"kty\"`) or as YAML (`kty:`).
+ */
+const JWK_TYPE = /(?<![A-Za-z0-9_])\\?["']?kty\\?["']?[ \t]*:/u;
+const JWK_PRIVATE = /(?<![A-Za-z0-9_])\\?["']?d\\?["']?[ \t]*:/u;
 
 export type PreviewEntry = {
   path: string;
@@ -68,7 +71,11 @@ export function bundleEntryPreview(entry: PreviewEntry, budget: number): Approva
 
 /** True when a full text carries a private key in a form a hunk could show part of. */
 function holdsPrivateKey(text: string): boolean {
-  return PRIVATE_KEY_MARKER.test(text) || BASE64_PEM_MARKER.test(text) || (JWK_TYPE.test(text) && JWK_PRIVATE.test(text));
+  return PRIVATE_KEY_MARKER.test(text)
+    || BASE64_PEM_MARKER.test(text)
+    // A base64 key wrapped at a fixed width may split the marker across lines.
+    || BASE64_PEM_MARKER.test(text.replace(/\s+/gu, ''))
+    || (JWK_TYPE.test(text) && JWK_PRIVATE.test(text));
 }
 
 function withheld(reason: Extract<ApprovalDiffPreview, { state: 'withheld' }>['reason']): ApprovalDiffPreview {

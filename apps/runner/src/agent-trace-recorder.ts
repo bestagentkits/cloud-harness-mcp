@@ -157,9 +157,10 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\bAKIA[0-9A-Z]{16}\b/gu,
   /\beyJ[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,2048}/gu,
   // A credential-named field: any name containing a credential word, directly followed by `=` or `:`.
-  // The value is consumed whole, never cut at a length: a quoted value up to its closing quote (or,
-  // unclosed, the end of the line), an unquoted one up to a delimiter.
-  /\b([A-Za-z0-9_]{0,64}(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]{0,64})\s{0,8}[=:]\s{0,8}("(?:[^"\\]|\\[\s\S])*"|"[^"\r\n]*|'(?:[^'\\]|\\[\s\S])*'|'[^'\r\n]*|[^\s,;&]+)/giu,
+  // The value is consumed whole, never cut at a length: a quoted value up to its closing quote (an
+  // escaped one first, then the next quote of any kind, as before; unclosed, the end of the line), an
+  // unquoted one up to a delimiter.
+  /\b([A-Za-z0-9_]{0,64}(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]{0,64})\s{0,8}[=:]\s{0,8}("(?:[^"\\]|\\[\s\S])*"|"[^"]*"|"[^"\r\n]*|'(?:[^'\\]|\\[\s\S])*'|'[^']*'|'[^'\r\n]*|[^\s,;&]+)/giu,
   // A quoted credential-named field (`"apiKey": "…"`, `'password': …`), which the pattern above cannot
   // reach. Only the value is replaced, and the separator never crosses a line. The whole name must
   // end in a credential word, so `"keywords"` and `"primaryKey"` stay visible.

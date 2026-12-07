@@ -395,8 +395,23 @@ describe('secret pattern redaction of credential-named fields', () => {
     'refresh_token_expiry', 'passwd2', 'my_secret_name', 'keyring', 'publickey', 'name', 'port'
   ];
   const separators = ['=', ': ', ' = ', ':', ':\n  ', '=\t'];
-  const values = [secret, `"${secret}"`, `'${secret}'`, `${secret}${'v'.repeat(600)}`, `"${secret} with spaces"`];
+  const values = [
+    secret, `"${secret}"`, `'${secret}'`, `${secret}${'v'.repeat(600)}`, `"${secret} with spaces"`,
+    // A multi-line quoted value ending in an escaped quote, with no later unescaped quote.
+    `"line1\n${secret}\\"`, `'line1\n${secret}\\'`
+  ];
+  // Seeded values mixing newlines, both quotes, backslashes and separators around the secret.
+  let seed = 0x2545f491;
+  const random = () => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed / 2_147_483_648; };
+  const alphabet = ['a', 'b', ' ', '\n', '"', "'", '\\', '\\"', "\\'", '=', ':', ',', ';'];
+  const noise = (length: number) => Array.from({ length }, () => alphabet[Math.floor(random() * alphabet.length)]).join('');
+  for (let index = 0; index < 120; index += 1) {
+    const quote = ['"', "'", ''][index % 3]!;
+    values.push(`${quote}${noise(Math.floor(random() * 12))}${secret}${noise(Math.floor(random() * 12))}`);
+  }
   const cases = names.flatMap((name) => separators.flatMap((separator) => values.map((value) => `${name}${separator}${value}`)));
+  /** What the previous field pattern alone left of a text. */
+  const previousOutput = (text: string) => text.replace(new RegExp(PREVIOUS_FIELD_PATTERN.source, 'giu'), (_match, name: string) => `${name}=[REDACTED]`);
 
   it('still redacts every field the previous pattern redacted', () => {
     const previouslyRedacted = cases.filter((text) => new RegExp(PREVIOUS_FIELD_PATTERN.source, 'iu').test(text));
@@ -404,11 +419,12 @@ describe('secret pattern redaction of credential-named fields', () => {
     for (const name of ['api_key_id', 'access_key_id', 'keywords', 'primaryKey', 'monkey']) {
       expect(previouslyRedacted.some((text) => text.startsWith(name))).toBe(true);
     }
-    for (const text of previouslyRedacted) {
-      const redacted = redactSecretPatterns(text);
-      expect(redacted, text).not.toContain(secret);
-      expect(redacted, text).toContain('[REDACTED]');
-    }
+    for (const text of previouslyRedacted) expect(redactSecretPatterns(text), text).toContain('[REDACTED]');
+    // Wherever the previous pattern hid the secret, the redactor still hides it.
+    const hiddenBefore = cases.filter((text) => !previousOutput(text).includes(secret));
+    expect(hiddenBefore.some((text) => text.includes('line1\n'))).toBe(true);
+    expect(hiddenBefore.length).toBeGreaterThan(1_000);
+    for (const text of hiddenBefore) expect(redactSecretPatterns(text), JSON.stringify(text)).not.toContain(secret);
     for (const text of cases.filter((candidate) => !previouslyRedacted.includes(candidate) && /^(?:name|port)\b/u.test(candidate))) {
       expect(redactSecretPatterns(text)).toBe(text);
     }

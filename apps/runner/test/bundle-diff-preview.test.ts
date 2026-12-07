@@ -84,6 +84,29 @@ describe('review bundle diff previews', () => {
     expect(bundleEntryPreview(edit('keys/signing.json', '', publicJwk, false), 10_000)).toMatchObject({ state: 'shown' });
   });
 
+  it('withholds a private JWK written as an escaped JSON string or as YAML', () => {
+    const escaped = 'const jwk = "{\\"kty\\":\\"EC\\",\\"crv\\":\\"P-256\\",\\"d\\":\\"jpsQnnGQmL-YBIffH1136cspYG6\\"}";\n';
+    expect(bundleEntryPreview(edit('src/keys.ts', '', escaped, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    const yaml = 'signing:\n  kty: EC\n  crv: P-256\n  x: f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\n  d: jpsQnnGQmL-YBIffH1136cspYG6\n';
+    expect(bundleEntryPreview(edit('config/app.yaml', '', yaml, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    // Names that only end in d or kty are not members.
+    expect(bundleEntryPreview(edit('config/app.yaml', '', 'mykty: 1\nid: 2\nused: 3\n', false), 10_000)).toMatchObject({ state: 'shown' });
+  });
+
+  it('withholds a base64 PEM wrapped at 76 columns after a header, wherever the wrap splits the marker', () => {
+    const marker = /LS0tLS1CRUdJT|0tLS0tQkVHSU|tLS0tLUJFR0lO/u;
+    const pem = ['-----BEGIN PRIVATE KEY-----', 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7', '-----END PRIVATE KEY-----', ''].join('\n');
+    let split = 0;
+    for (let pad = 0; pad < 80; pad += 1) {
+      const bag = `Bag Attributes\n    localKeyID: ${'01 '.repeat(pad)}\nKey Attributes: <No Attributes>\n${pem}`;
+      const wrapped = Buffer.from(bag).toString('base64').replace(/.{76}/gu, '$&\n');
+      if (!marker.test(wrapped)) split += 1;
+      expect(bundleEntryPreview(edit('deploy/bundle.txt', '', `key: |\n  ${wrapped.replace(/\n/gu, '\n  ')}\n`, false), 10_000)).toEqual({ state: 'withheld', reason: 'credential_content' });
+    }
+    // Some paddings put a line break inside the encoded marker, which only the joined text can match.
+    expect(split).toBeGreaterThan(0);
+  });
+
   it('redacts a long credential value whole, leaving no tail in clear', () => {
     const tail = 'TAILSECRET';
     const value = `${'Z'.repeat(3_000)}${tail}`;
