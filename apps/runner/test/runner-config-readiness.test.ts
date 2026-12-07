@@ -185,7 +185,7 @@ describe('deployment capability profile loading', () => {
       agentCodingEnabled: true,
       agentApprovalsEnabled: true,
       agentCodingPackageInstallEnabled: false,
-      decisionPlanePurposes: ['failure-classification', 'mcp-routing', 'execution-risk', 'context-selection'],
+      decisionPlanePurposes: ['failure-classification', 'mcp-routing', 'execution-risk'],
       agentTraces: { enabled: true }
     });
     // AGENT_* switches are defaulted, but they never make the agent configuration present on their own.

@@ -15,8 +15,14 @@ import type { DecisionPlane } from './decision-plane.js';
 const PURPOSE = 'context-selection' as const;
 /** Candidates ranked in one decision. Later candidates keep their deterministic order after the ranked head. */
 export const CONTEXT_SELECTION_MAX_CANDIDATES = 24;
-const TASK_CHARS = 2_000;
-const CANDIDATE_CHARS = 300;
+/**
+ * Byte budgets, counted as UTF-8 bytes after JSON escaping. Each candidate text is sent once, as its
+ * option of the choice question (under the provider's 400-byte criterion cut); the yes/no questions
+ * name a candidate only by its wire key, and the task stays under the provider's 4,096-byte state cut.
+ * At 24 candidates the whole body stays under the provider's 16,384-byte limit for any text.
+ */
+export const CONTEXT_SELECTION_TASK_BYTES = 2_000;
+export const CONTEXT_SELECTION_CANDIDATE_BYTES = 300;
 /** When no candidate reaches this relevance, the plane abstains and the deterministic order stands. */
 export const MIN_TOP_RELEVANCE = 0.2;
 const FIT_WEIGHT = 0.7;
@@ -53,7 +59,23 @@ export type ContextSelectionResult = {
 };
 
 const oneLine = (value: string): string => value.replace(/\s+/g, ' ').trim();
-const cut = (value: string, chars: number): string => (value.length <= chars ? value : `${value.slice(0, chars - 5)}[...]`);
+const CUT_MARKER = '[...]';
+/** UTF-8 bytes of `value` once JSON-escaped, without the surrounding quotes. */
+const escapedBytes = (value: string): number => Buffer.byteLength(JSON.stringify(value), 'utf8') - 2;
+/** Cuts on a code point boundary so the JSON-escaped UTF-8 size, marker included, is at most `bytes`. */
+const cutBytes = (value: string, bytes: number): string => {
+  if (escapedBytes(value) <= bytes) return value;
+  const budget = bytes - CUT_MARKER.length;
+  let kept = '';
+  let used = 0;
+  for (const point of value) {
+    const size = escapedBytes(point);
+    if (used + size > budget) break;
+    kept += point;
+    used += size;
+  }
+  return `${kept}${CUT_MARKER}`;
+};
 
 /** True when `ordering` holds every id of `ids` exactly once and nothing else. */
 export function isPermutationOf(ordering: readonly string[], ids: readonly string[]): boolean {
@@ -84,13 +106,16 @@ export function contextSelectionDecisionRequest(task: string, texts: readonly st
   const options: Record<string, string> = {};
   const fits: DecisionRequest['questions'] = [];
   for (const [index, raw] of texts.entries()) {
-    const text = cut(oneLine(raw), CANDIDATE_CHARS) || '(no text)';
-    options[`c${index}`] = text;
-    fits.push({ kind: 'boolean', key: `fits_c${index}`, question: `Would this candidate help with the task? Candidate c${index}: ${text}` });
+    options[`c${index}`] = cutBytes(oneLine(raw), CONTEXT_SELECTION_CANDIDATE_BYTES) || '(no text)';
+    fits.push({ kind: 'boolean', key: `fits_c${index}`, question: `Would candidate c${index} help with the task?` });
   }
   return {
     purpose: PURPOSE,
-    state: `A coding agent is about to start this task and can read only a few of the candidate notes:\n${cut(task.trim(), TASK_CHARS) || '(no task text)'}`,
+    state: [
+      'A coding agent is about to start this task and can read only a few of the candidate notes.',
+      'The candidates are the options c0, c1, ... of the most_relevant question; each yes/no question names one of them by its key.',
+      `Task: ${cutBytes(task.trim(), CONTEXT_SELECTION_TASK_BYTES) || '(no task text)'}`
+    ].join('\n'),
     questions: [{ kind: 'choice', key: 'most_relevant', question: 'Which candidate is most relevant to the task?', options }, ...fits]
   };
 }

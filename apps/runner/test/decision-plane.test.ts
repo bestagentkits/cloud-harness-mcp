@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { RunnerConfigSchema, type DecisionAnswer, type DecisionRequest } from '@cloud-harness/contracts';
+import { DecisionRequestSchema, RunnerConfigSchema, type DecisionAnswer, type DecisionRequest } from '@cloud-harness/contracts';
 import { DecisionPlane, type DecisionProvider, type DecisionTrace, type ProviderEvaluation } from '../src/decision-plane/decision-plane.js';
 import { percentile } from '../src/decision-plane/decision-metrics.js';
-import { JevDecisionProvider, parseJevAnswers } from '../src/decision-plane/jev-provider.js';
+import { JEV_MAX_BODY_BYTES, JevDecisionProvider, parseJevAnswers } from '../src/decision-plane/jev-provider.js';
 import { rankFromAnswers, rerankDecisionRequest, rerankTools } from '../src/decision-plane/tool-router.js';
 import { FailureIntelligence, diagnosisFromAnswers, failureDecisionRequest } from '../src/decision-plane/failure-intelligence.js';
 import { createRunnerDecisionPlane } from '../src/decision-plane/runner-decision-plane.js';
-import { CONTEXT_SELECTION_MAX_CANDIDATES, applyContextOrdering, isPermutationOf, selectContext } from '../src/decision-plane/context-selector.js';
+import { CONTEXT_SELECTION_MAX_CANDIDATES, applyContextOrdering, contextSelectionDecisionRequest, isPermutationOf, selectContext } from '../src/decision-plane/context-selector.js';
 import { redactPrompt } from '../src/typesafe-skill-suggester.js';
 
 const request: DecisionRequest = {
@@ -179,6 +179,24 @@ describe('JevDecisionProvider', () => {
       clear: { kind: 'boolean', probability: 0.4 },
       sev: { kind: 'score', value: 0.1, confidence: 0.8 }
     });
+  });
+
+  it('redacts the question wording of every kind before egress', async () => {
+    const { bodies, fetchImpl } = capture(json({ answers: {} }));
+    const provider = new JevDecisionProvider({ apiKey: () => 'ts_key', fetchImpl });
+    await provider.evaluate({
+      purpose: 'context-selection',
+      state: 'task',
+      questions: [
+        { kind: 'choice', key: 'pick', question: 'Which fits workspace-secret-value?', options: { a: 'first', b: 'second' } },
+        { kind: 'boolean', key: 'clear', question: 'Does ghp_abcdefghijklmnopqrstuvwxyz0123 help?' },
+        { kind: 'score', key: 'sev', question: 'How bad is workspace-secret-value?', low: 'harmless', high: 'critical' }
+      ]
+    }, { signal, secrets: () => ({ WORKSPACE: 'workspace-secret-value' }) });
+    expect(bodies).toHaveLength(1);
+    const wire = JSON.stringify(bodies[0]);
+    expect(wire).not.toContain('workspace-secret-value');
+    expect(wire).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz0123');
   });
 
   it('fails closed without egress when redaction cannot read its secrets', async () => {
@@ -569,6 +587,35 @@ describe('context selection', () => {
       .toMatchObject({ applied: false, ordering: ids, reason: 'redaction_failed' });
     expect(sent.length).toBe(before);
     expect(failing.traces).toHaveLength(0);
+  });
+
+  it('sends the largest accepted input through the Jev provider within its body limit', async () => {
+    const bodies: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return new Response(JSON.stringify({ model: 'jev-test', answers: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const jev = new JevDecisionProvider({ apiKey: () => 'k'.repeat(32), fetchImpl });
+    const { instance } = contextPlane(jev);
+    // Multibyte text and characters that JSON escapes, well past every per-text budget.
+    const fill = (seed: string, chars: number) => Array.from({ length: chars }, (_, index) => seed[index % seed.length]).join('');
+    const large = Array.from({ length: CONTEXT_SELECTION_MAX_CANDIDATES }, (_, index) => ({
+      id: `kn_${index}`,
+      text: `MARK${String(index).padStart(2, '0')} ${fill('é漢😀"\\\u0001', 300)}`
+    }));
+    const result = await selectContext(instance, { ownerId: 'owner', task: fill('タスク😀"', 2_000), candidates: large });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    // The scripted response has no answers, so the plane falls back; the request itself was sent.
+    expect(result).toMatchObject({ applied: false, reason: 'invalid_answer', ordering: large.map((candidate) => candidate.id) });
+    const body = bodies[0]!;
+    expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(JEV_MAX_BODY_BYTES);
+    const parsed = JSON.parse(body) as { state: string };
+    expect(parsed.state.length).toBeLessThanOrEqual(8_192);
+    // Each candidate text is sent exactly once.
+    for (let index = 0; index < large.length; index += 1) expect(body.split(`MARK${String(index).padStart(2, '0')}`)).toHaveLength(2);
+
+    const request = contextSelectionDecisionRequest('t'.repeat(10_000), large.map(() => 'x'.repeat(10_000)));
+    expect(() => DecisionRequestSchema.parse(request)).not.toThrow();
   });
 
   it('applies an ordering only when it is an exact permutation of the offered ids', () => {
