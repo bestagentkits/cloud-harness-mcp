@@ -31,6 +31,10 @@ With `repositoryId` ([multi-repository workspaces](multi-repository-workspaces.m
   when egress exists.
 - A timeout or disconnect terminates the owned process group, but changes made
   before termination can remain. Inspect state before retrying.
+- A synchronous run with a generic non-zero exit (not 124, 126, 127 or a
+  signal exit) may carry an advisory `data.diagnosis` when the operator enabled
+  the Decision Plane. Use it as a hint for what to try next; `exitCode` and the
+  output stay authoritative, and a missing diagnosis means nothing.
 
 <!-- cloudharness-example:exec_run
 {"workspaceId":"ws_aaaaaaaaaaaaaaaaaaaa","command":"npm test -- --runInBand","cwd":".","timeoutMs":300000,"maxOutputBytes":262144}

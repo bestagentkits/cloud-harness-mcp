@@ -426,6 +426,20 @@ describe('dashboard BFF', () => {
     });
   });
 
+  it('projects the advisory supervision suggestion with its typed fields only', () => {
+    const hostile = { ownerId: 'future-owner', prompt: 'do-not-forward-prompt', toolOutput: 'do-not-forward-output' };
+    const advice = { advisory: true, source: 'decision-plane', decisionId: 'dec_1', action: 'steer', confidence: 0.7, looping: 0.6, toolCalls: 9, evaluatedAt: '2026-08-17T00:01:00.000Z', ...hostile };
+    const projected = mapDashboardData('agent_status', { agent: { agentId: 'agent_x', status: 'RUNNING', supervision: { repeatedFailures: 1, steered: false, advice, ...hostile } } });
+    expect(projected.supervision).toEqual({
+      repeatedFailures: 1, steered: false,
+      advice: { advisory: true, decisionId: 'dec_1', action: 'steer', confidence: 0.7, looping: 0.6, toolCalls: 9, evaluatedAt: '2026-08-17T00:01:00.000Z' }
+    });
+    for (const forbidden of Object.values(hostile)) expect(JSON.stringify(projected)).not.toContain(forbidden);
+    // Without the advisory marker nothing is presented as a suggestion.
+    const unmarked = mapDashboardData('agent_status', { agent: { agentId: 'agent_x', status: 'RUNNING', supervision: { repeatedFailures: 0, steered: false, advice: { action: 'cancel' } } } });
+    expect(unmarked.supervision).toEqual({ repeatedFailures: 0, steered: false });
+  });
+
   it('keeps only the granted lifetime numbers and capped flag from a workspace_open result', () => {
     const hostile = { ownerId: 'future-owner', token: 'future-token', workspacePath: '/future/private' };
     const opened = mapDashboardData('workspace_open', {
