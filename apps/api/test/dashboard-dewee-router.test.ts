@@ -553,11 +553,14 @@ describe('Dashboard webchat page context sanitizer', () => {
       .toEqual({ note: 'failed with x-[redacted]. retry', short: 'eyJabc.def.ghi' });
   });
 
-  it('redacts 1 MiB of JWT-shaped text in linear time', () => {
-    // A dotless run of `-eyJ_` made the JWT regex rescan the run from every `-eyJ`. The `_`
-    // keeps the URL-userinfo pattern, which has its own quadratic case, out of this measurement.
-    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.c2lnbmF0dXJlLXZhbHVl';
-    const hostile = ['-eyJ_'.repeat(209_716), `${'-eyJ_'.repeat(209_716)} ${jwt}`];
+  it('redacts 1 MiB of hostile text in linear time', () => {
+    const hostile = [
+      '-eyJ'.repeat(262_144),
+      `eyJ${'a'.repeat(7)}.`.repeat(95_326),
+      `-eyJ${'a'.repeat(9)}.${'b'.repeat(9)}`.repeat(45_591),
+      'a-'.repeat(524_288),
+      'a.'.repeat(524_288)
+    ];
     for (const text of hostile) {
       expect(text.length).toBeGreaterThanOrEqual(1024 * 1024);
       let started = performance.now();

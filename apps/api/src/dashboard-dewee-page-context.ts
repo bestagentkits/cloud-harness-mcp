@@ -1,5 +1,6 @@
 import { redactJwtShapes } from '@cloud-harness/contracts';
 import { ACTION_LIMITS } from 'dewee-webchat/server';
+import { redactUrlUserinfo } from './redact-url-userinfo.js';
 
 /**
  * The Dashboard webchat sends a page context the agent reads as data. The page is built to
@@ -22,7 +23,8 @@ const MAX_DEPTH = 32;
 // specific names (for example `filterValue`) to reach the agent.
 const SECRET_KEY = /token|secret|passw(?:or)?d|passphrase|pwd|api[-_]?key|(?:access|signing|encryption|master|client)[-_]?key|authori[sz]ation|cookie|credential|private[-_]?key|bearer|csrf|session[-_]?id|signature|^(?:key|value|pass|auth)$/i;
 const replaceAll = (pattern: RegExp, replacement: string) => (text: string) => text.replace(pattern, replacement);
-// JWTs use a linear scan: the equivalent regex backtracks quadratically on a long `-eyJ` run.
+// JWTs and URL userinfo use linear scans: their regexes backtracked quadratically on long runs
+// such as `-eyJ-eyJ…` or `a-a-a-…`.
 const SECRET_VALUES: Array<(text: string) => string> = [
   replaceAll(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, REDACTED),
   replaceAll(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, REDACTED),
@@ -32,7 +34,7 @@ const SECRET_VALUES: Array<(text: string) => string> = [
   replaceAll(/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, REDACTED),
   replaceAll(/\bAKIA[0-9A-Z]{16}\b/g, REDACTED),
   replaceAll(/\bchm_key_[A-Za-z0-9_-]{8,}/g, REDACTED),
-  replaceAll(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, `$1${REDACTED}@`)
+  (text) => redactUrlUserinfo(text, REDACTED)
 ];
 
 // Long hex keeps a 40-character git commit id readable; longer runs are digests or keys.
