@@ -1,5 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
-import { answer, expectNoSeriousA11yViolations, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, type ReadHandler, watchConsole } from './support';
 import { WORKSPACE_ID } from './fixtures/workspaces';
 import { cockpitTabReads, SHA } from './fixtures/cockpit-tabs';
 import { type RecordedWrite, stubBff, watchForLeaks, writesTo } from './write-support';
@@ -16,7 +16,12 @@ const RUN = `${base}/skills/lint/run`;
 const GRANT = 'pvg_0f1e2d3c4b5a69788796a5b4c3d2e1f0';
 const APPROVE = `/privilege-grants/${GRANT}/approve`;
 const REJECT = `/privilege-grants/${GRANT}/reject`;
-const BODY = { script: 'check.sh', expectedContentSha256: SHA };
+const BODY = { script: 'check.sh', expectedContentSha256: SHA, source: 'repository' };
+// The listed skill names the tier it resolved from, so the run sends `source` and the retry repeats it.
+const reads: Record<string, ReadHandler> = {
+  ...cockpitTabReads(base),
+  [`${base}/skills`]: answer(200, { data: { skills: [{ name: 'lint', tier: 'library', source: 'repository', description: 'Runs the linters.', contentSha256: SHA }] } })
+};
 
 const inMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 const needsApproval = (expiresAt = inMinutes(1)) => answer(428, {
@@ -40,13 +45,15 @@ test('approve and run: the grant is approved and the same request runs once more
   const problems = watchConsole(page, { allow: [/428/] });
   const leaks = watchForLeaks(page);
   const writes = await stubBff(page, {
-    reads: cockpitTabReads(base),
+    reads,
     writes: { [`POST ${RUN}`]: [needsApproval(), answer(200, { data: { exitCode: 0, durationMs: 40, executionMode: 'helper-container', output: 'lint ok' }, truncated: true })] }
   });
   const approval = await requestRun(page);
   await expect(approval).toContainText('lint');
   await expect(approval).toContainText('check.sh');
   await expect(approval).toContainText(SHA);
+  await expect(approval).toContainText('repository');
+  await expect(approval.getByRole('button', { name: 'Approve and run' })).toBeFocused();
   await expectNoSeriousA11yViolations(page);
   await approval.getByRole('button', { name: 'Approve and run' }).click();
 
@@ -66,7 +73,7 @@ test('approve and run: the grant is approved and the same request runs once more
 });
 
 test('reject: the grant is rejected and the script never runs', async ({ page }) => {
-  const writes = await stubBff(page, { reads: cockpitTabReads(base), writes: { [`POST ${RUN}`]: needsApproval() } });
+  const writes = await stubBff(page, { reads, writes: { [`POST ${RUN}`]: needsApproval() } });
   const approval = await requestRun(page);
   await approval.getByRole('button', { name: 'Reject' }).click();
   await expect(approval).toBeHidden();
@@ -76,7 +83,7 @@ test('reject: the grant is rejected and the script never runs', async ({ page })
 });
 
 test('leaving the tab with an approval open rejects the grant', async ({ page }) => {
-  const writes = await stubBff(page, { reads: cockpitTabReads(base), writes: { [`POST ${RUN}`]: needsApproval() } });
+  const writes = await stubBff(page, { reads, writes: { [`POST ${RUN}`]: needsApproval() } });
   await page.goto(`/dashboard${base}`);
   await page.getByRole('navigation', { name: 'Workspace sections' }).getByRole('link', { name: 'Automation' }).click();
   await page.getByRole('button', { name: 'Run script of lint' }).click();
@@ -91,7 +98,7 @@ test('leaving the tab with an approval open rejects the grant', async ({ page })
 
 test('an expired approval is not offered, and a stale digest after approval is reported', async ({ page }) => {
   const writes = await stubBff(page, {
-    reads: cockpitTabReads(base),
+    reads,
     writes: {
       [`POST ${RUN}`]: [needsApproval(new Date(Date.now() + 1_500).toISOString()), needsApproval(), answer(409, { error: 'conflict', message: 'Changed.' })]
     }
