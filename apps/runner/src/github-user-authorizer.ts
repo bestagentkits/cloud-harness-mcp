@@ -455,8 +455,7 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
     const endEarly = (failure: string) => { entry.complete = false; entry.failure = failure; };
     for (let page = 1; ; page += 1) {
       if (total() >= MAX_LISTED_REPOSITORIES) {
-        entry.complete = false;
-        entry.failure = 'the repository listing stopped at its bound';
+        endEarly('the repository listing stopped at its bound');
         return;
       }
       const response = await this.userGet(`/user/installations/${encodeURIComponent(installation.id)}/repositories?per_page=${PAGE_SIZE}&page=${page}`, accessToken, deadline);
@@ -491,6 +490,11 @@ export class GitHubApiUserAuthorizer implements GitHubUserAuthorizer {
       }
       for (const key of pageKeys) seenKeys.add(key);
       for (const { owner, name, repository } of rows) {
+        // The bound holds per row across installations, so no installation ends past it as complete.
+        if (total() >= MAX_LISTED_REPOSITORIES) {
+          endEarly('the repository listing stopped at its bound');
+          return;
+        }
         if (repository.permissions?.pull === false) continue;
         const archived = repository.archived === true;
         entry.repositories.push({

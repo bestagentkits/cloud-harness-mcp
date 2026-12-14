@@ -2537,8 +2537,12 @@ concurrency small: the runner does not queue or limit parallel calls.
     read; a primary or secondary rate limit, in any phase including the
     installation list, stops every further request with that token; each
     becomes a `warnings` entry and sets `incomplete`. The listing is a bounded
-    snapshot of at most 10,000 repositories, shared across installations; past
-    that `incomplete` is true and the cursor does not reach further. The API
+    snapshot of at most 10,000 repositories, shared across installations and
+    enforced per repository; past that `incomplete` is true, a warning says so,
+    and the cursor does not reach further. `accounts[].repositoryCount` counts
+    the repositories the snapshot holds, so the counts add up to its length. A
+    configured installation without the Contents permission is reported with
+    the same warning as a bound one. The API
     tells the runner its `requestTimeoutMs` on every request (header
     `x-cloud-harness-request-budget-ms`), and a request fixes one deadline when
     it arrives: three quarters of that timeout, at most 45 seconds (so 45
