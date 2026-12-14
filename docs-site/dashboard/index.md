@@ -29,7 +29,7 @@ The **Mission Control** operator dashboard is available at `https://harness.zuey
 - **[Audit Logs](/dashboard/audit):** The durable security record, also reachable as the Audit filter inside the Activity Center.
 - **[Settings](/dashboard/settings):** Instance-wide defaults applied to newly opened workspaces, and how long MCP OAuth clients stay signed in.
 - **Changelog:** the release notes shipped with the running server, newest first, with the running version marked **Running**. Open it from the **Changelog** entry in the Admin group or by clicking the version at the foot of the left rail.
-- **[Profile & Preferences](/dashboard/profile):** View signed-in identity details, edit the display name shown in the top-bar chip, and switch the theme with the icon control in the top bar, which cycles System, Light, and Dark and persists server-side. Profile has no rail entry: the top-bar chip and the command palette are its entry points.
+- **[Profile & Preferences](/dashboard/profile):** View signed-in identity details, edit the display name shown in the top-bar chip, and switch the theme with the System, Light and Dark control in the top bar (on a phone it is in the navigation drawer opened from the menu button), which persists server-side. Profile has no rail entry: the top-bar chip and the command palette are its entry points.
 
 ## Search and Version
 

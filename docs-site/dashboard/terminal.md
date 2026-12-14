@@ -34,7 +34,9 @@ to another page, and it never ends a shell by itself.
 - **Detach** removes a tab and keeps its shell running; it appears under **Running
   terminals** again. **Close** ends the shell and every process it started, after a
   confirmation.
-- **Full page** opens the workspace's Terminal tab with the same shell. **Expand**
+- **Full page** opens the workspace's Terminal tab with the same shell. It appears only
+  on the tab that holds the workspace's first dock shell, the one its Terminal tab also
+  shows; further shells in the same workspace have no Full page. **Expand**
   makes the dock fill the window, and the bar at its top edge changes its height (drag
   it, or focus it and use the arrow keys).
 
@@ -89,7 +91,8 @@ example `tasks_run` from an AI tool) for long-running work that must survive a r
 ## Terminal Hub
 
 **Terminals** in the sidebar (`/dashboard/terminals`) is the Terminal Hub: it lists your
-terminals across workspaces with their size, age, and idle expiry. Ended terminals stay
+terminals across workspaces with their size, age, and idle expiry (on narrower screens
+only the workspace, status and actions are shown). Ended terminals stay
 listed briefly with their final status. Each row links to the workspace's Terminal tab,
 **Open in dock** shows a running terminal in the dock (the tab already showing it, if
 there is one), and **Close** ends a running terminal after a confirmation.
