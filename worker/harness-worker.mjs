@@ -118,9 +118,11 @@ async function aliasOfSource(source, destination, destinationMetadata) {
   const [sourceParent, destinationParent] = await Promise.all([stat(dirname(source)), stat(dirname(destination))]);
   const sameParent = sourceParent.dev === destinationParent.dev && sourceParent.ino === destinationParent.ino;
   if (sameParent && basename(source) === basename(destination)) return 'same';
+  // An entry in another directory is never the source's own entry, only a hard link to it.
+  if (!sameParent) return false;
   const names = await readdir(dirname(destination));
   if (!names.includes(basename(destination))) return 'alias';
-  return sameParent && !names.includes(basename(source)) ? 'alias' : false;
+  return names.includes(basename(source)) ? false : 'alias';
 }
 
 // A hard link refused because the file system has none, including win32 FAT/exFAT (EISDIR).

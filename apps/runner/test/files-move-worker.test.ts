@@ -346,6 +346,18 @@ describe('files_move placement', () => {
     expect(readFileSync(join(directory, 'foo.txt'), 'utf8')).toBe('source bytes');
   });
 
+  it.skipIf(isWindows)('refuses a hard link in another directory that only differs in case without overwrite', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'A'));
+    mkdirSync(join(directory, 'B'));
+    writeFileSync(join(directory, 'A', 'Foo.txt'), 'source bytes');
+    linkSync(join(directory, 'A', 'Foo.txt'), join(directory, 'B', 'foo.txt'));
+    race.caseAlias = { alias: join(directory, 'B', 'FOO.TXT'), entry: join(directory, 'B', 'foo.txt') };
+    expect(await move('A/Foo.txt', 'B/FOO.TXT')).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+    expect(readdirSync(join(directory, 'A'))).toEqual(['Foo.txt']);
+    expect(readdirSync(join(directory, 'B'))).toEqual(['foo.txt']);
+  });
+
   it('keeps the file when a normalization-only rename resolves to the source', async () => {
     const directory = workspace();
     const composed = 'caf\u00e9.txt';
