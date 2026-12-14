@@ -7,27 +7,32 @@ import { Field } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { ManagedDialog } from '@/components/ui/managed-dialog';
 import { toast } from '@/components/ui/toast-store';
-import { apiClient, ConflictError } from '@/lib/api-client';
+import { ApiError, apiClient, ConflictError } from '@/lib/api-client';
 import { bffPath } from '@/lib/bff-query';
 import { bffPrefix, mutationErrorText } from '@/lib/bff-mutation';
+import { isSessionEnded, subscribeSessionEnded } from '@/lib/session-state';
 import { refreshApprovalReads } from '@/features/approvals/approvals-model';
 import { type ListedRepository, type RunResult, runResultOfEnvelope, SCRIPT_PATTERN, skillRunFailure, type WorkspaceSkill } from '../automation-model';
 import { pendingSkillGrant, type PendingSkillGrant, SkillGrantSpentError, SkillGrantStageError, skillApprovalRequest, type SkillRunBody, skillRunBody } from '../skill-run-grant';
 
-/** What the operator is asked to approve: the run the runner bound its grant to. */
-type Approval = { grant: PendingSkillGrant; name: string; body: SkillRunBody };
+/** What the operator is asked to approve: the run the runner bound its grant to, as it was sent. */
+type Approval = { grant: PendingSkillGrant; name: string; body: SkillRunBody; repositoryAlias: string | undefined };
 
 const MAX_TIMER_MS = 2_147_483_647;
 
 export const STALE_SKILL_MESSAGE = 'The skill changed since this page loaded, so the script did not run. The list now shows its current revision: review it and run the script again.';
 export const EXPIRED_APPROVAL_MESSAGE = 'The approval expired before it was approved, so the script did not run. Run it again to request a new approval.';
+export const UNCONFIRMED_RUN_MESSAGE = 'The approval was recorded, but the run\'s result was not received, so the script may have run. Check the workspace before running it again.';
+
+/** An approved run whose answer never arrived (network error, 5xx): the runner may have run it. */
+const resultLost = (failure: unknown) => !(failure instanceof ApiError) || failure.status >= 500;
 
 /**
  * Runs one named script of a skill. The runner holds every skill run for an owner privilege
  * grant: the first request returns the grant it minted for exactly this request, the dialog
  * shows that request, and on approval sends the same body once more with the grant
- * (`skill-run-grant.ts`). Rejecting, cancelling, closing the dialog or leaving the page drops
- * the grant. A script that ran and exited non-zero is not a dialog error: its exit code and
+ * (`skill-run-grant.ts`). Rejecting, cancelling, closing the dialog, leaving the tab, reloading
+ * or closing the page, or the dashboard session ending drops the grant (a best-effort reject). A script that ran and exited non-zero is not a dialog error: its exit code and
  * output are shown like a finished run's.
  */
 export function SkillRunDialog({ workspaceId, skill, repository, skillsPath, onOpenChange, onResult }: {
@@ -47,11 +52,35 @@ export function SkillRunDialog({ workspaceId, skill, repository, skillsPath, onO
   const current = useRef<Approval | undefined>(undefined);
   useEffect(() => { current.current = approval; }, [approval]);
   const open = skill !== undefined;
+  const mounted = useRef(true);
+  // The last best-effort reject. The runner hands an identical request its pending grant back,
+  // so the next run waits for this reject to land before it asks for a new grant.
+  const discarding = useRef<Promise<void>>(Promise.resolve());
+  const release = (grant: PendingSkillGrant) => { discarding.current = grant.discard(); };
+  const dropApproval = () => {
+    const held = current.current;
+    current.current = undefined;
+    if (held) release(held.grant);
+    setApproval(undefined);
+  };
 
-  // Leaving the page (navigation, another tab, sign-out) drops a grant still waiting.
-  useEffect(() => () => current.current?.grant.discard(), []);
+  // Leaving the tab (unmount), reloading or closing the page, or the session ending drops a
+  // grant still waiting.
+  useEffect(() => {
+    mounted.current = true;
+    const leave = () => { const held = current.current; current.current = undefined; if (held) discarding.current = held.grant.discard(); };
+    // Also clears the view, so a page restored from the back-forward cache offers no spent grant.
+    const drop = () => { leave(); setApproval(undefined); };
+    const unsubscribe = subscribeSessionEnded(drop);
+    window.addEventListener('pagehide', drop);
+    return () => {
+      mounted.current = false;
+      unsubscribe();
+      window.removeEventListener('pagehide', drop);
+      leave();
+    };
+  }, []);
 
-  const dropApproval = () => { current.current?.grant.discard(); setApproval(undefined); };
   const changeOpen = (next: boolean) => {
     if (!next) { dropApproval(); setScript(''); setError(''); }
     onOpenChange(next);
@@ -60,7 +89,7 @@ export function SkillRunDialog({ workspaceId, skill, repository, skillsPath, onO
   // The runner stops honouring a grant at its expiry, so the dialog stops offering it then.
   useEffect(() => {
     if (!approval?.grant.expiresAt || busy) return undefined;
-    const expire = () => { approval.grant.discard(); setApproval(undefined); setError(EXPIRED_APPROVAL_MESSAGE); };
+    const expire = () => { discarding.current = approval.grant.discard(); current.current = undefined; setApproval(undefined); setError(EXPIRED_APPROVAL_MESSAGE); };
     const left = Date.parse(approval.grant.expiresAt) - Date.now();
     if (left <= 0) { expire(); return undefined; }
     // Beyond the timer range the click-time check alone applies (runner grants live a minute).
@@ -99,16 +128,23 @@ export function SkillRunDialog({ workspaceId, skill, repository, skillsPath, onO
     if (!SCRIPT_PATTERN.test(chosen)) { setError('Use the script name only: letters, digits, dot, dash or underscore, at most 120 characters.'); return; }
     setError('');
     const body = skillRunBody({ ...skill, contentSha256: skill.contentSha256 }, chosen, repository);
+    const repositoryAlias = repository?.repositoryAlias;
     const { name } = skill;
     const send = (sent: SkillRunBody & { approvalGrantToken?: string }) =>
       apiClient.request(`${bffPath('workspaces', workspaceId, 'skills', name)}/run`, { method: 'POST', body: sent });
     setBusy(true);
     try {
+      await discarding.current;
       finished(`${name} · ${chosen}`, await send(body));
     } catch (failure) {
       const grant = skillApprovalRequest(failure);
       if (grant) {
-        setApproval({ grant: pendingSkillGrant(grant, body, send), name, body });
+        const pending = pendingSkillGrant(grant, body, send);
+        // Nobody can decide a grant that arrives after the tab unmounted or the session ended.
+        if (!mounted.current || isSessionEnded()) { release(pending); return; }
+        const next = { grant: pending, name, body, repositoryAlias };
+        current.current = next;
+        setApproval(next);
         void refreshApprovalReads(queryClient);
       } else {
         failed(`${name} · ${chosen}`, failure);
@@ -133,9 +169,11 @@ export function SkillRunDialog({ workspaceId, skill, repository, skillsPath, onO
         finished(title, await held.grant.approveAndRun());
       }
     } catch (failure) {
+      current.current = undefined;
       setApproval(undefined);
       if (failure instanceof SkillGrantStageError) {
         if (failure.stage === 'approve') setError(`The script did not run: ${mutationErrorText(failure.cause)}`);
+        else if (resultLost(failure.cause)) setError(UNCONFIRMED_RUN_MESSAGE);
         else failed(title, failure.cause);
       } else {
         failed(title, failure);
@@ -149,7 +187,7 @@ export function SkillRunDialog({ workspaceId, skill, repository, skillsPath, onO
   return (
     <ManagedDialog open={open} onOpenChange={changeOpen} guard={{ dirty: script !== '' && !busy && !approval, locked: busy }}>
       {approval ? (
-        <ApprovalView approval={approval} repository={repository} busy={busy} onDecide={(decision) => void decide(decision)} onCancel={() => changeOpen(false)} />
+        <ApprovalView approval={approval} busy={busy} onDecide={(decision) => void decide(decision)} onCancel={() => changeOpen(false)} />
       ) : (
         <>
           <DialogHeader>
@@ -174,14 +212,23 @@ export function SkillRunDialog({ workspaceId, skill, repository, skillsPath, onO
 }
 
 /** The request the runner holds, shown in full, with the two decisions it accepts. */
-function ApprovalView({ approval, repository, busy, onDecide, onCancel }: {
+function ApprovalView({ approval, busy, onDecide, onCancel }: {
   approval: Approval;
-  repository: ListedRepository | undefined;
   busy: boolean;
   onDecide: (decision: 'approve' | 'reject') => void;
   onCancel: () => void;
 }) {
-  const { body, grant, name } = approval;
+  const { body, grant, name, repositoryAlias } = approval;
+  // The form that asked is gone, and its focused button with it: move focus to the decision
+  // once it is enabled (the request that asked may still be settling), so the held request is
+  // announced. Only once: a later re-render must not pull focus back.
+  const approve = useRef<HTMLButtonElement>(null);
+  const focused = useRef(false);
+  useEffect(() => {
+    if (busy || focused.current) return;
+    focused.current = true;
+    approve.current?.focus();
+  }, [busy]);
   const expires = grant.expiresAt ? new Date(grant.expiresAt).toLocaleTimeString() : undefined;
   return (
     <>
@@ -196,14 +243,15 @@ function ApprovalView({ approval, repository, busy, onDecide, onCancel }: {
         { label: 'Script', value: body.script, mono: true },
         { label: 'Content digest', value: body.expectedContentSha256, mono: true },
         ...(body.source ? [{ label: 'Source', value: body.source }] : []),
-        ...(repository && body.repositoryId ? [{ label: 'Repository', value: repository.repositoryAlias ?? body.repositoryId, mono: true }] : []),
+        ...(body.repositoryId ? [{ label: 'Repository', value: repositoryAlias ?? body.repositoryId, mono: true }] : []),
         { label: 'Approval expires', value: expires ?? 'Not reported' }
       ]} />
-      <p className="text-xs text-muted-foreground">Cancelling or leaving this page rejects the approval, and the script does not run.</p>
+      <p className="text-xs text-muted-foreground">Cancelling, leaving this tab or closing the page rejects the approval, and the script does not run.</p>
+      <p className="sr-only" aria-live="polite">{busy ? 'Running the approved script…' : ''}</p>
       <DialogFooter>
         <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>Cancel</Button>
         <Button type="button" variant="outline" disabled={busy} onClick={() => onDecide('reject')}>Reject</Button>
-        <Button type="button" disabled={busy} aria-busy={busy || undefined} onClick={() => onDecide('approve')}>{busy ? 'Running…' : 'Approve and run'}</Button>
+        <Button ref={approve} type="button" disabled={busy} aria-busy={busy || undefined} onClick={() => onDecide('approve')}>{busy ? 'Running…' : 'Approve and run'}</Button>
       </DialogFooter>
     </>
   );

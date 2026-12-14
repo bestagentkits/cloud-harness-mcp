@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, apiClient, ConflictError } from '@/lib/api-client';
+import { ApiError, apiClient, ConflictError, NetworkError, ServerError } from '@/lib/api-client';
+import { markSessionEnded, resetSessionStateForTests } from '@/lib/session-state';
 import type { CockpitTabProps } from '../cockpit-tab-registry';
 import AutomationTab from './automation-tab';
-import { EXPIRED_APPROVAL_MESSAGE, STALE_SKILL_MESSAGE } from './skill-run-dialog';
+import { EXPIRED_APPROVAL_MESSAGE, STALE_SKILL_MESSAGE, UNCONFIRMED_RUN_MESSAGE } from './skill-run-dialog';
 
 const toasts = vi.hoisted(() => vi.fn());
 vi.mock('@/components/ui/toast-store', async (importOriginal) => ({ ...await importOriginal<object>(), toast: toasts }));
@@ -47,7 +48,7 @@ async function requestRun(script = 'check.sh') {
 const calls = (request: ReturnType<typeof renderTab>['request']) => request.mock.calls.map(([path, options]) => [path, (options as { body?: unknown } | undefined)?.body]);
 const BODY = { script: 'check.sh', expectedContentSha256: SHA, source: 'repository', repositoryId: REPOSITORY };
 
-afterEach(() => { vi.restoreAllMocks(); toasts.mockClear(); });
+afterEach(() => { vi.restoreAllMocks(); toasts.mockClear(); resetSessionStateForTests(); });
 
 describe('skill run approval', () => {
   it('shows the held request, approves its grant and runs the same body once more with it', async () => {
@@ -85,6 +86,65 @@ describe('skill run approval', () => {
     await requestRun();
     second.view.unmount();
     expect(calls(second.request)).toEqual([[RUN, BODY], [`/privilege-grants/${GRANT}/reject`, {}]]);
+  });
+
+  it('focuses Approve and run when the held request replaces the form', async () => {
+    renderTab({ runs: [async () => { throw needsApproval(); }] });
+    const approval = await requestRun();
+    await waitFor(() => expect(within(approval).getByRole('button', { name: 'Approve and run' })).toHaveFocus());
+  });
+
+  it.each([
+    ['the dashboard session ends', () => markSessionEnded()],
+    ['the page is hidden for a reload or a closed tab', () => window.dispatchEvent(new Event('pagehide'))]
+  ])('rejects a waiting grant and clears the approval when %s', async (_case, leave) => {
+    const { request } = renderTab({ runs: [async () => { throw needsApproval(); }] });
+    await requestRun();
+    act(leave);
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Approve and run this skill script?' })).toBeNull());
+    expect(calls(request)).toEqual([[RUN, BODY], [`/privilege-grants/${GRANT}/reject`, {}]]);
+    expect(request.mock.calls[1]![1]).toMatchObject({ keepalive: true });
+    expect(screen.queryByRole('button', { name: 'Approve and run' })).toBeNull();
+  });
+
+  it('rejects a grant that arrives after the tab unmounted', async () => {
+    let answer!: (failure: unknown) => void;
+    const { request, view } = renderTab({ runs: [() => new Promise((_resolve, reject) => { answer = reject; })] });
+    fireEvent.click(await screen.findByRole('button', { name: /^Run script\s*of lint$/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Script'), { target: { value: 'check.sh' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Run script' }));
+    await waitFor(() => expect(calls(request)).toEqual([[RUN, BODY]]));
+    view.unmount();
+    answer(needsApproval());
+    await waitFor(() => expect(calls(request)).toEqual([[RUN, BODY], [`/privilege-grants/${GRANT}/reject`, {}]]));
+  });
+
+  it('waits for the reject of a cancelled grant before running the same request again', async () => {
+    let rejected!: () => void;
+    const { request } = renderTab({
+      runs: [async () => { throw needsApproval(); }],
+      decide: () => new Promise((resolve) => { rejected = () => resolve({ data: {} }); })
+    });
+    const approval = await requestRun();
+    fireEvent.click(within(approval).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const again = requestRun();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Requesting approval…' })).toBeInTheDocument());
+    // The second run waits until the runner has rejected the grant it would otherwise hand back.
+    expect(calls(request)).toEqual([[RUN, BODY], [`/privilege-grants/${GRANT}/reject`, {}]]);
+    await act(async () => { rejected(); });
+    await again;
+    expect(calls(request)).toEqual([[RUN, BODY], [`/privilege-grants/${GRANT}/reject`, {}], [RUN, BODY]]);
+  });
+
+  it.each([
+    ['a network error', new NetworkError(new TypeError('Failed to fetch'))],
+    ['a server error', new ServerError(502, 'Bad gateway.', 'bad_gateway')]
+  ])('says an approved run whose answer was lost may have run (%s)', async (_case, failure) => {
+    renderTab({ runs: [async () => { throw needsApproval(); }, async () => { throw failure; }] });
+    fireEvent.click(within(await requestRun()).getByRole('button', { name: 'Approve and run' }));
+    expect(await screen.findByText(UNCONFIRMED_RUN_MESSAGE)).toBeInTheDocument();
   });
 
   it('stops offering a grant at its expiry and does not approve it', async () => {
