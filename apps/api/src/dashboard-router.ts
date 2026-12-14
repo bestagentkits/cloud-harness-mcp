@@ -655,8 +655,8 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
 
   // Starts a bounded Pi run in this workspace. The body is the dialog whitelist above, checked again
   // against the strict `agent_spawn` contract (explicit proxyOperations and a caller idempotency
-  // key); the runner alone decides eligibility
-  // (network-none workspace, ACTIVE profile, operations and budget within the profile and policy).
+  // key); the runner alone decides eligibility (network-none workspace, ACTIVE profile, operations
+  // and budget within the profile and policy).
   router.post('/api/v1/workspaces/:workspaceId/agents', async (request: DashboardRequest, response, next) => {
     try {
       const merged = withPathIds(request.body, { workspaceId: workspaceId.parse(request.params.workspaceId) });

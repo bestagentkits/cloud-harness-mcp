@@ -164,7 +164,13 @@ describe('dashboard agent spawn route', () => {
     ['a capability preset', { ...validBody, preset: 'full-autonomy' }],
     ['a ship request', { ...validBody, ship: { verifyCommand: 'npm test', baseBranch: 'main' } }],
     ['a runtime override', { ...validBody, runtime: 'pi-durable' }],
-    ['a repository-context override', { ...validBody, repositoryContext: 'all' }]
+    ['a repository-context override', { ...validBody, repositoryContext: 'all' }],
+    ['a mission root', { ...validBody, mission: { goal: 'ship it' } }],
+    ['an isolation choice', { ...validBody, isolation: 'worktree' }],
+    ['a project', { ...validBody, projectId: 'prj_0123456789abcdef0123' }],
+    ['an environment', { ...validBody, environmentId: 'env_0123456789abcdef0123' }],
+    ['a dependency bootstrap', { ...validBody, dependencyBootstrap: true }],
+    ['an output byte bound', { ...validBody, maxOutputBytes: 1024 }]
   ])('refuses %s before the runner sees it', async (_label, body) => {
     const response = await spawn(body);
     expect(response.status).toBe(400);
