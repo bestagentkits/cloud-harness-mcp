@@ -463,7 +463,7 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 
 ### 35. Notifications: no Inbox entry, a channel stays pending, or failed
 **Cause:**
-- No **Inbox** entry in the Dashboard sidebar, or `FEATURE_DISABLED` from the inbox API, means the operator has not set `NOTIFICATIONS_ENABLED=true` on the runner.
+- No **Inbox** entry in the Dashboard sidebar, or `FEATURE_DISABLED` from the inbox API, means the operator has not set `NOTIFICATIONS_ENABLED=true` on the runner. A temporary failure does not hide the entry: the Inbox page then shows the error with **Retry**.
 - An **MCP Events** delivery stays `pending` while its event waits in the webhook queue: the API's delivery worker is down or retrying the callback. It turns `stopped` when the subscription is revoked or lapses, and has no row at all when no `cloudharness.notification.created` subscription existed when the notification was written.
 - A **GitHub comment** delivery mirrors the automation's own comment: `pending` while the comment is retried, `failed` with `publish_failed` when it gave up. A rule that does not publish a comment has no GitHub row.
 - `stopped` with `preference_disabled` means you turned that channel off for that kind before it was delivered.

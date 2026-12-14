@@ -13,6 +13,20 @@ const SERVED_BY_API = new Set(['/session', '/profile', '/preferences']);
 
 export type ReadHandler = (route: Route) => Promise<void> | void;
 
+/**
+ * The shell reads `/inbox/status` once per document for the feature-gated Inbox entry. Suites
+ * that do not exercise the inbox answer it as turned off, so the sidebar matches an instance
+ * without notifications (the default) and an empty-list stub never reveals the entry.
+ */
+export const INBOX_STATUS_OFF = { data: { enabled: false, unread: 0 } };
+
+/**
+ * The shell's own reads, made once per document whatever the page: the session, profile and
+ * preferences the API serves itself, and the Inbox status (classic `inboxStatus`). Read-budget
+ * checks count page reads only.
+ */
+export const SHELL_READ_PATHS: readonly string[] = ['/session', '/profile', '/preferences', '/inbox/status'];
+
 /** A read answer: `delayMs` holds it back, and a route aborted meanwhile is left alone. */
 export function answer(status: number, body: unknown = { data: { items: [] } }, { delayMs = 0, headers = {} }: { delayMs?: number; headers?: Record<string, string> } = {}): ReadHandler {
   return async (route) => {
@@ -31,8 +45,8 @@ export async function stubReads(page: Page, handlers: Record<string, ReadHandler
   await page.route(`**${API}/**`, async (route) => {
     const path = new URL(route.request().url()).pathname.slice(API.length);
     if (SERVED_BY_API.has(path) || path.startsWith('/dewee/')) return route.fallback();
-    seen.push(path);
-    return (handlers[path] ?? answer(200))(route);
+    if (!SHELL_READ_PATHS.includes(path)) seen.push(path);
+    return (handlers[path] ?? (path === '/inbox/status' ? answer(200, INBOX_STATUS_OFF) : answer(200)))(route);
   });
   return seen;
 }
@@ -50,6 +64,7 @@ export function watchConsole(page: Page, { allow = [] }: { allow?: RegExp[] } = 
 /** Title per page id for the pages these suites visit, and the sidebar entry that owns each. */
 export const PAGES = {
   overview: { title: 'Overview', nav: 'overview' },
+  inbox: { title: 'Inbox', nav: 'inbox' },
   workspaces: { title: 'Workspaces', nav: 'workspaces' },
   workspace: { title: 'Workspace', nav: 'workspaces' },
   agents: { title: 'Agents', nav: 'agents' },

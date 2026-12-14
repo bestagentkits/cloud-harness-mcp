@@ -5,6 +5,7 @@ import {
   CpuIcon,
   FolderKanbanIcon,
   HistoryIcon,
+  InboxIcon,
   KeyRoundIcon,
   LayoutDashboardIcon,
   type LucideIcon,
@@ -48,7 +49,7 @@ export const PAGE_GROUPS = [
 export type PageGroupId = (typeof PAGE_GROUPS)[number]['id'];
 
 export const PAGE_IDS = [
-  'overview', 'workspaces', 'workspace', 'agents', 'agent', 'automations', 'automation-run', 'activity', 'approvals', 'packages', 'terminals', 'audit',
+  'overview', 'inbox', 'workspaces', 'workspace', 'agents', 'agent', 'automations', 'automation-run', 'activity', 'approvals', 'packages', 'terminals', 'audit',
   'projects', 'project', 'project-agent-policies', 'secrets', 'models', 'skills', 'integrations', 'github', 'mcp-servers', 'mcp-server',
   'knowledge', 'knowledge-entry', 'artifacts', 'api-keys', 'settings', 'agent-policies', 'changelog', 'profile'
 ] as const;
@@ -80,6 +81,11 @@ export type DashboardPage = {
   read?: PageRead;
   /** Route param that names the resource on a detail page; shown in the breadcrumb and title. */
   detailParam?: string;
+  /**
+   * A server feature the sidebar entry waits for (classic `data-feature`): the entry stays
+   * hidden until the feature answers and is hidden when it reports off (`navPageShown`).
+   */
+  feature?: 'notifications';
 };
 
 export const DASHBOARD_PAGES: readonly DashboardPage[] = [
@@ -87,6 +93,11 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
     id: 'overview', path: '/', label: 'Overview', group: 'home', title: 'Overview', icon: LayoutDashboardIcon, nav: true, palette: true,
     help: 'Attention, running work, usage, and workspace expiry for your signed-in identity.', paletteHint: 'Page',
     read: { path: '/overview' }
+  },
+  {
+    id: 'inbox', path: '/inbox', label: 'Inbox', group: 'home', title: 'Inbox', icon: InboxIcon, nav: true, palette: true,
+    help: 'Notifications about finished automations and agents, approvals that need you, and where each one was delivered.',
+    paletteHint: 'Notifications and delivery preferences', feature: 'notifications'
   },
   {
     id: 'workspaces', path: '/workspaces', label: 'Workspaces', group: 'operate', title: 'Workspaces', icon: BoxIcon, nav: true, palette: true,

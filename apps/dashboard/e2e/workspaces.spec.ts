@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { answer, expectNoSeriousA11yViolations, expectPage, stubReads, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, expectPage, SHELL_READ_PATHS, stubReads, watchConsole } from './support';
 import { WORKSPACE_ID, workspacesList } from './fixtures/workspaces';
 
 // The Workspaces list: one registry read, URL-bound filters, and the empty/error states.
@@ -10,7 +10,7 @@ function trackReads(page: Page): string[] {
   const reads: string[] = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (request.method() === 'GET' && url.pathname.startsWith(`${API}/`) && !['/session', '/profile', '/preferences'].includes(url.pathname.slice(API.length))) {
+    if (request.method() === 'GET' && url.pathname.startsWith(`${API}/`) && !SHELL_READ_PATHS.includes(url.pathname.slice(API.length))) {
       reads.push(`${url.pathname.slice(API.length)}${url.search}`);
     }
   });

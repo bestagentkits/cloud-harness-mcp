@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Request, type Route } from '@playwright/test';
-import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, stubReads, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, SHELL_READ_PATHS, stubReads, watchConsole } from './support';
 import { ENVIRONMENT_ID, environmentsList, OTHER_PROJECT_ID, PROJECT_ID, projectsList, STAGING_ID } from './fixtures/projects';
 
 // Projects and environments: one primary action, strict create bodies, generation fences on
@@ -13,7 +13,7 @@ function trackRequests(page: Page): string[] {
   page.on('request', (request) => {
     const url = new URL(request.url());
     const path = url.pathname.slice(API.length);
-    if (url.pathname.startsWith(`${API}/`) && !['/session', '/profile', '/preferences'].includes(path)) requests.push(`${request.method()} ${path}${url.search}`);
+    if (url.pathname.startsWith(`${API}/`) && !SHELL_READ_PATHS.includes(path)) requests.push(`${request.method()} ${path}${url.search}`);
   });
   return requests;
 }

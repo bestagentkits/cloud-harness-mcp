@@ -16,6 +16,7 @@ import { Route as ApprovalsRouteImport } from './routes/approvals'
 import { Route as ArtifactsRouteImport } from './routes/artifacts'
 import { Route as AuditRouteImport } from './routes/audit'
 import { Route as ChangelogRouteImport } from './routes/changelog'
+import { Route as InboxRouteImport } from './routes/inbox'
 import { Route as ModelsRouteImport } from './routes/models'
 import { Route as PackagesRouteImport } from './routes/packages'
 import { Route as ProfileRouteImport } from './routes/profile'
@@ -78,6 +79,11 @@ const AuditRoute = AuditRouteImport.update({
 const ChangelogRoute = ChangelogRouteImport.update({
   id: '/changelog',
   path: '/changelog',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const InboxRoute = InboxRouteImport.update({
+  id: '/inbox',
+  path: '/inbox',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ModelsRoute = ModelsRouteImport.update({
@@ -233,6 +239,7 @@ export interface FileRoutesByFullPath {
   '/artifacts': typeof ArtifactsRoute
   '/audit': typeof AuditRoute
   '/changelog': typeof ChangelogRoute
+  '/inbox': typeof InboxRoute
   '/models': typeof ModelsRoute
   '/packages': typeof PackagesRoute
   '/profile': typeof ProfileRoute
@@ -270,6 +277,7 @@ export interface FileRoutesByTo {
   '/artifacts': typeof ArtifactsRoute
   '/audit': typeof AuditRoute
   '/changelog': typeof ChangelogRoute
+  '/inbox': typeof InboxRoute
   '/models': typeof ModelsRoute
   '/packages': typeof PackagesRoute
   '/profile': typeof ProfileRoute
@@ -308,6 +316,7 @@ export interface FileRoutesById {
   '/artifacts': typeof ArtifactsRoute
   '/audit': typeof AuditRoute
   '/changelog': typeof ChangelogRoute
+  '/inbox': typeof InboxRoute
   '/models': typeof ModelsRoute
   '/packages': typeof PackagesRoute
   '/profile': typeof ProfileRoute
@@ -347,6 +356,7 @@ export interface FileRouteTypes {
     | '/artifacts'
     | '/audit'
     | '/changelog'
+    | '/inbox'
     | '/models'
     | '/packages'
     | '/profile'
@@ -384,6 +394,7 @@ export interface FileRouteTypes {
     | '/artifacts'
     | '/audit'
     | '/changelog'
+    | '/inbox'
     | '/models'
     | '/packages'
     | '/profile'
@@ -421,6 +432,7 @@ export interface FileRouteTypes {
     | '/artifacts'
     | '/audit'
     | '/changelog'
+    | '/inbox'
     | '/models'
     | '/packages'
     | '/profile'
@@ -459,6 +471,7 @@ export interface RootRouteChildren {
   ArtifactsRoute: typeof ArtifactsRoute
   AuditRoute: typeof AuditRoute
   ChangelogRoute: typeof ChangelogRoute
+  InboxRoute: typeof InboxRoute
   ModelsRoute: typeof ModelsRoute
   PackagesRoute: typeof PackagesRoute
   ProfileRoute: typeof ProfileRoute
@@ -538,6 +551,13 @@ declare module '@tanstack/react-router' {
       path: '/changelog'
       fullPath: '/changelog'
       preLoaderRoute: typeof ChangelogRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/inbox': {
+      id: '/inbox'
+      path: '/inbox'
+      fullPath: '/inbox'
+      preLoaderRoute: typeof InboxRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/models': {
@@ -747,6 +767,7 @@ const rootRouteChildren: RootRouteChildren = {
   ArtifactsRoute: ArtifactsRoute,
   AuditRoute: AuditRoute,
   ChangelogRoute: ChangelogRoute,
+  InboxRoute: InboxRoute,
   ModelsRoute: ModelsRoute,
   PackagesRoute: PackagesRoute,
   ProfileRoute: ProfileRoute,
