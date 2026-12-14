@@ -110,7 +110,7 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
   },
   {
     id: 'automations', path: '/automations', label: 'Automations', group: 'operate', title: 'Automations', icon: ZapIcon, nav: true, palette: true,
-    help: 'Webhook-triggered agent runs: GitHub connections, matching rules, runs, and inbound deliveries.', paletteHint: 'Webhook rules, runs, connections, and deliveries',
+    help: 'Webhook-triggered agent runs: webhook connections (GitHub, Linear, Jira and custom senders), matching rules, runs, and inbound deliveries.', paletteHint: 'Webhook rules, runs, connections, and deliveries',
     read: { path: '/automations/workflows', query: { limit: 100 } }
   },
   {
