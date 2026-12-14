@@ -17,14 +17,31 @@ const race = vi.hoisted(() => ({
   linkCalls: [] as Array<[string, string]>,
   renameRace: undefined as { source: string; action: 'fill' | 'remove-source' } | undefined,
   rmError: undefined as { path: string; code: string; replace?: string } | undefined,
-  caseAlias: undefined as { alias: string; entry: string } | undefined
+  caseAlias: undefined as { alias: string; entry: string } | undefined,
+  // A parent directory spelled differently on a casefold directory: realpath keeps the typed spelling.
+  dirAlias: undefined as { alias: string; entry: string } | undefined
 }));
+
+function viaDir(path: unknown): string {
+  const value = String(path);
+  const alias = race.dirAlias;
+  if (!alias) return value;
+  if (value === alias.alias) return alias.entry;
+  return value.startsWith(`${alias.alias}/`) ? `${alias.entry}${value.slice(alias.alias.length)}` : value;
+}
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof FsPromises>();
   return {
     ...actual,
+    realpath: async (...args: Parameters<typeof actual.realpath>) => {
+      if (race.dirAlias && String(args[0]) === race.dirAlias.alias) return race.dirAlias.alias;
+      return actual.realpath(...args);
+    },
+    stat: async (...args: Parameters<typeof actual.stat>) => actual.stat(viaDir(args[0]), args[1]),
+    readdir: async (...args: Parameters<typeof actual.readdir>) => actual.readdir(viaDir(args[0]), args[1] as never),
     lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      if (race.dirAlias) return actual.lstat(viaDir(args[0]), args[1]);
       if (race.caseAlias && String(args[0]) === race.caseAlias.alias && existsCaseEntry()) return actual.lstat(race.caseAlias.entry);
       try {
         return await actual.lstat(...args);
@@ -39,10 +56,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     },
     link: async (...args: Parameters<typeof actual.link>) => {
       race.linkCalls.push([String(args[0]), String(args[1])]);
+      if (race.dirAlias) return actual.link(viaDir(args[0]), viaDir(args[1]));
       if (race.linkError && (!race.linkErrorSource || String(args[0]) === race.linkErrorSource)) throw Object.assign(new Error(`${race.linkError}: link refused`), { code: race.linkError });
       return actual.link(...args);
     },
     rename: async (...args: Parameters<typeof actual.rename>) => {
+      if (race.dirAlias) return actual.rename(viaDir(args[0]), viaDir(args[1]));
       if (race.caseAlias && String(args[0]) === race.caseAlias.alias && existsCaseEntry()) return actual.rename(race.caseAlias.entry, args[1]);
       if (race.renameRace && String(args[0]) === race.renameRace.source) {
         if (race.renameRace.action === 'fill') await actual.writeFile(join(String(args[1]), 'claimed.txt'), 'written by a running agent');
@@ -52,6 +71,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       return actual.rename(...args);
     },
     rm: async (...args: Parameters<typeof actual.rm>) => {
+      if (race.dirAlias) return actual.rm(viaDir(args[0]), args[1]);
       if (race.caseAlias && String(args[0]) === race.caseAlias.alias) return actual.rm(race.caseAlias.entry, args[1]);
       if (race.rmError && String(args[0]) === race.rmError.path) {
         if (race.rmError.replace) {
@@ -86,6 +106,7 @@ afterEach(() => {
   race.renameRace = undefined;
   race.rmError = undefined;
   race.caseAlias = undefined;
+  race.dirAlias = undefined;
   for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
@@ -352,6 +373,25 @@ describe('files_move placement', () => {
     race.linkError = 'EACCES';
     expect(await move('Foo.txt', 'foo.txt', true)).toMatchObject({ ok: false });
     expect(readdirSync(directory)).toEqual(['Foo.txt']);
+  });
+
+  it('keeps the file when only a parent directory is spelled differently on a casefold directory', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'A'));
+    writeFileSync(join(directory, 'A', 'x.txt'), 'source bytes');
+    race.dirAlias = { alias: join(directory, 'a'), entry: join(directory, 'A') };
+    expect(await move('A/x.txt', 'a/x.txt', true)).toMatchObject({ ok: true, message: 'Path already at destination' });
+    race.dirAlias = undefined;
+    expect(readFileSync(join(directory, 'A', 'x.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('keeps a case-only rename of a long name within name limits', async () => {
+    const directory = workspace();
+    const name = `${'F'.repeat(240)}.txt`;
+    writeFileSync(join(directory, name), 'source bytes');
+    race.caseAlias = { alias: join(directory, name.toLowerCase()), entry: join(directory, name) };
+    expect(await move(name, name.toLowerCase(), true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual([name.toLowerCase()]);
   });
 
   it('renames a case-only change in place without overwrite', async () => {
