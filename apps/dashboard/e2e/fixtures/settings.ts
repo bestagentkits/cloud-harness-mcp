@@ -1,3 +1,5 @@
+import { OAUTH_REDIRECT_URI_PRESETS } from '@cloud-harness/contracts';
+
 // Realistic Settings projections: `/settings` and `/settings/oauth` are unmapped runner
 // passthroughs (shapes from apps/runner/src/workspace-service.ts and
 // packages/contracts/src/oauth-grant-settings.ts); TypeSafe uses the BFF projections.
@@ -52,6 +54,25 @@ export function oauthBody(overrides: Record<string, unknown> = {}) {
     truncated: false
   };
 }
+
+/**
+ * A configured allowlist, as the runner projects it, so the visual baselines show the Allowed
+ * redirect URIs panel: Claude is fully listed, the loopback clients partly, Gemini not at all.
+ */
+export const OAUTH_REDIRECT_URIS = {
+  canWrite: true,
+  dynamicRegistrationEnabled: true,
+  allowAnyOnLocalhost: false,
+  allowAnyOnLoopback: false,
+  uris: [
+    'https://claude.ai/api/mcp/auth_callback',
+    'https://claude.com/api/mcp/auth_callback',
+    'http://127.0.0.1:3118/callback/*'
+  ],
+  readOnlyReason: null,
+  // The runner projects the contract presets as they are.
+  presets: OAUTH_REDIRECT_URI_PRESETS.map((preset) => ({ id: preset.id, label: preset.label, uris: [...preset.uris] }))
+};
 
 /** The provider read-back after saving a seven-day grant. */
 export const OAUTH_SEVEN_DAYS = oauthBody({

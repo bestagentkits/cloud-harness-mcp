@@ -174,7 +174,9 @@ export function oauthRedirectUriProblem(value: string): string | null {
   try { url = new URL(value); } catch { return 'Enter an absolute URL such as https://client.example/oauth/callback.'; }
   // The provider matches the string as typed, so the host the parser settled on must be the
   // host that was typed (`127.1` or a percent-encoded name would otherwise pass as another).
-  const typedHost = value.slice(value.indexOf('//') + 2).split(/[/:]/, 1)[0] ?? '';
+  const authority = value.slice(value.indexOf('//') + 2).split('/', 1)[0] ?? '';
+  // A bracketed IPv6 literal keeps its colons; any other host ends at the port separator.
+  const typedHost = authority.startsWith('[') ? authority.slice(0, authority.indexOf(']') + 1) : authority.split(':', 1)[0] ?? '';
   if (typedHost.toLowerCase() !== url.hostname) return 'Write the host in its plain form, such as client.example or 127.0.0.1.';
   const loopback = LOOPBACK_HOSTS[url.hostname] === true;
   const https = value.startsWith('https://') && url.protocol === 'https:';

@@ -42,11 +42,26 @@ const REDIRECT_URI_PRESETS = OAUTH_REDIRECT_URI_PRESETS.map((preset) => ({ id: p
  * or copied into an audit record, so such a list is left to Cloudflare Zero Trust, as are an
  * unreadable list and one larger than a save may send.
  */
+function isAbsoluteUri(value: string): boolean {
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:./.test(value)) return false;
+  try {
+    new URL(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function redirectListProblem(snapshot: OAuthGrantProviderSnapshot): string | null {
   if (snapshot.redirectUrisMalformed) return 'Cloudflare returned a redirect allowlist Cloud Harness cannot read. Review it in Cloudflare Zero Trust.';
   const uris = snapshot.redirectUris ?? [];
   if (uris.some((uri) => /[?#@\s]/.test(uri) || containsControlCharacter(uri) || uri.length > OAUTH_REDIRECT_URI_MAX_LENGTH)) {
     return 'A redirect URI in Cloudflare contains a query string, credentials, a fragment, whitespace or control characters, or is too long, so the list is not shown here. Fix it in Cloudflare Zero Trust, then reload.';
+  }
+  // A native client's custom-scheme callback (cursor://..., com.example.app:/cb) is kept, but every
+  // entry must at least be an absolute URI before it is shown in a writable view or audited.
+  if (uris.some((uri) => !isAbsoluteUri(uri))) {
+    return 'A redirect URI in Cloudflare is not an absolute URI, so the list is not shown here. Fix it in Cloudflare Zero Trust, then reload.';
   }
   if (uris.length > OAUTH_REDIRECT_URIS_MAX) return `Cloudflare holds more than ${OAUTH_REDIRECT_URIS_MAX} redirect URIs, more than this panel can save. Manage them in Cloudflare Zero Trust.`;
   return null;

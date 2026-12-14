@@ -8,7 +8,7 @@ import { knowledgeList } from './fixtures/knowledge';
 import { metricsProjection, overviewProjection, reliabilityProjection, serverInfo } from './fixtures/overview';
 import { PROFILE_BODY } from './fixtures/profile';
 import { projectsList } from './fixtures/projects';
-import { oauthBody, settingsBody, TYPESAFE_CREDENTIALS, TYPESAFE_STATUS } from './fixtures/settings';
+import { OAUTH_REDIRECT_URIS, oauthBody, settingsBody, TYPESAFE_CREDENTIALS, TYPESAFE_STATUS } from './fixtures/settings';
 import { skillsBody } from './fixtures/skills';
 import { ARTIFACT, PACKAGES } from './fixtures/artifacts-packages';
 import { cockpitTabReads } from './fixtures/cockpit-tabs';
@@ -61,7 +61,7 @@ const READS: Record<string, ReadHandler> = {
   '/knowledge': answer(200, knowledgeList),
   '/skills': answer(200, skillsBody),
   '/settings': answer(200, settingsBody()),
-  '/settings/oauth': answer(200, oauthBody()),
+  '/settings/oauth': answer(200, oauthBody({ redirectUris: OAUTH_REDIRECT_URIS })),
   '/typesafe/status': answer(200, TYPESAFE_STATUS),
   '/integration-credentials': answer(200, TYPESAFE_CREDENTIALS)
 };
