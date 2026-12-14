@@ -37,7 +37,7 @@ export async function readInboxStatus(signal?: AbortSignal): Promise<InboxStatus
 /**
  * The shell's one status read. Like the classic shell it reads once per document: no
  * timer, no refetch on focus, no retry. The inbox page keeps the count current by writing
- * the unread count of every list read and mark-read answer here (`setInboxUnread`).
+ * the unread count of every fresh first-page list read and mark-read answer here (`setInboxUnread`).
  */
 export function useInboxStatus() {
   return useQuery({

@@ -13,7 +13,7 @@ export const Route = createFileRoute('/inbox')({
   validateSearch: (raw: Record<string, unknown>) => exact({ unread: unreadParam(raw) }),
   // Preload warms the first page of the linked filter, the same key the page reads.
   loader: ({ context, location, preload }) => {
-    if (preload) void context.queryClient.prefetchInfiniteQuery(inboxListQuery(unreadParam(location.search as Record<string, unknown>) === 1));
+    if (preload) void context.queryClient.prefetchInfiniteQuery(inboxListQuery(context.queryClient, unreadParam(location.search as Record<string, unknown>) === 1));
   },
   component: InboxRoute
 });

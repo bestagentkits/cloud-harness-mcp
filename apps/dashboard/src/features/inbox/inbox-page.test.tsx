@@ -1,6 +1,6 @@
-import { QueryClient } from '@tanstack/react-query';
+import { focusManager, QueryClient } from '@tanstack/react-query';
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppProviders } from '@/app/providers';
@@ -98,6 +98,51 @@ describe('InboxPage', () => {
     expect(screen.queryByRole('link', { name: 'Agent c failed' })).toBeNull();
     expect(screen.getByTestId('inbox-unread-count')).toHaveTextContent('1 unread');
     expect(screen.getByRole('button', { name: 'Mark read: Agent d failed' })).toBeInTheDocument();
+  });
+
+  it('drops the other filter after mark all, so switching filters never shows stale rows or a stale badge', async () => {
+    const user = userEvent.setup();
+    let marked = false;
+    handler = (url, init) => {
+      if (url.pathname.endsWith('/inbox/status')) return json({ data: { enabled: true, unread: 3 } });
+      if (url.pathname.endsWith('/inbox/read') && init.method === 'POST') { marked = true; return json({ data: { updated: 3, unread: 0 } }); }
+      if (!url.pathname.endsWith('/inbox')) return undefined;
+      const rows = ['a', 'b', 'c'].map((char) => row(char, marked ? { readAt: '2026-10-20T00:05:00.000Z' } : {}));
+      if (url.searchParams.get('unread') === 'true') return json({ data: { notifications: marked ? [] : rows, nextCursor: null, unread: marked ? 0 : 3, readThrough: 5 } });
+      return json({ data: { notifications: rows, nextCursor: null, unread: marked ? 0 : 3, readThrough: 5 } });
+    };
+    renderInbox();
+    await screen.findByRole('button', { name: 'Mark read: Agent a failed' });
+    await user.click(screen.getByRole('link', { name: 'Show unread only' }));
+    await vi.waitFor(() => expect(reads('/inbox').filter((call) => call.search.includes('unread=true'))).toHaveLength(1));
+    await user.click(await screen.findByRole('button', { name: 'Mark all read' }));
+    expect(await screen.findByText('No unread notifications.')).toBeInTheDocument();
+    expect(screen.queryByTestId('inbox-badge')).toBeNull();
+
+    // The cached "all" page predates the mark: it must be re-read, never shown or counted.
+    await user.click(screen.getByRole('link', { name: 'Show all' }));
+    expect(screen.queryByTestId('inbox-badge')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Mark read/ })).toBeNull();
+    expect(await screen.findByRole('link', { name: 'Agent a failed' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Mark read/ })).toBeNull();
+    expect(screen.getByTestId('inbox-unread-count')).toHaveTextContent('0 unread');
+    expect(screen.queryByTestId('inbox-badge')).toBeNull();
+    expect(reads('/inbox').filter((call) => !call.search.includes('unread=true'))).toHaveLength(2);
+    expect(reads('/inbox/status')).toHaveLength(1);
+  });
+
+  it('does not re-read the list when the window regains focus, as the classic page did not', async () => {
+    handler = (url) => {
+      if (url.pathname.endsWith('/inbox/status')) return json({ data: { enabled: true, unread: 1 } });
+      if (url.pathname.endsWith('/inbox')) return json({ data: { notifications: [row('a')], nextCursor: null, unread: 1, readThrough: 3 } });
+      return undefined;
+    };
+    renderInbox();
+    await screen.findByRole('link', { name: 'Agent a failed' });
+    act(() => { focusManager.setFocused(false); focusManager.setFocused(true); });
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    act(() => { focusManager.setFocused(undefined); });
+    expect(reads('/inbox')).toHaveLength(1);
   });
 
   it('keeps a row unread and says so when marking it fails', async () => {

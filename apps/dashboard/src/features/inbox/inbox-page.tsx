@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { BellOffIcon } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -16,22 +16,28 @@ import { inboxApi, inboxListKey, inboxListQuery, markRowRead, rereadFirstPage } 
 import { InboxPreferences } from './inbox-preferences';
 
 /**
+ * A mark changes what the other filter's cached list would show (its rows and its count), so
+ * that cache is dropped and the filter reads fresh when it is opened next.
+ */
+function forgetOtherFilter(queryClient: QueryClient, unreadOnly: boolean): void {
+  queryClient.removeQueries({ queryKey: inboxListKey(!unreadOnly), exact: true });
+}
+
+/**
  * The notification inbox (classic `createInboxView`): newest first, read state, where each
  * notification was delivered, and the per-kind delivery preferences. `?unread=1` filters the
- * list. Nothing polls: the list reads on load, and every read and mark-read answer writes the
- * server's unread count into the shell's status query, which the nav badge shows.
+ * list. Nothing polls: the list reads on load, and every fresh first-page read and mark-read answer
+ * writes the server's unread count into the shell's status query, which the nav badge shows.
  */
 export function InboxPage({ unreadOnly }: { unreadOnly: boolean }) {
   const queryClient = useQueryClient();
-  const list = useInfiniteQuery(inboxListQuery(unreadOnly));
+  const list = useInfiniteQuery(inboxListQuery(queryClient, unreadOnly));
   const status = useInboxStatus().data;
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [markingAll, setMarkingAll] = useState(false);
   const first = list.data?.pages[0];
   const disabled = list.isError && isFeatureDisabled(list.error);
 
-  // The first page carries the server's unread count; it keeps the badge current.
-  useEffect(() => { if (first) setInboxUnread(queryClient, first.unread); }, [first, queryClient]);
   useEffect(() => { if (disabled) setInboxDisabled(queryClient); }, [disabled, queryClient]);
 
   if (disabled) {
@@ -56,6 +62,7 @@ export function InboxPage({ unreadOnly }: { unreadOnly: boolean }) {
       const result = await inboxApi.markOne(id);
       queryClient.setQueryData(inboxListKey(unreadOnly), (data: Parameters<typeof markRowRead>[0]) => markRowRead(data, id, new Date().toISOString(), result.unread));
       setInboxUnread(queryClient, result.unread);
+      forgetOtherFilter(queryClient, unreadOnly);
       toast({ title: 'Notification marked read.', variant: 'success' });
     } catch (error) {
       toast({ title: 'The notification could not be marked read.', description: mutationErrorText(error), variant: 'destructive' });
@@ -75,6 +82,7 @@ export function InboxPage({ unreadOnly }: { unreadOnly: boolean }) {
     try {
       const result = await inboxApi.markAll(readThrough);
       setInboxUnread(queryClient, result.unread);
+      forgetOtherFilter(queryClient, unreadOnly);
       toast({ title: `${result.updated} notification(s) marked read.`, variant: 'success' });
       await rereadFirstPage(queryClient, unreadOnly);
     } catch (error) {

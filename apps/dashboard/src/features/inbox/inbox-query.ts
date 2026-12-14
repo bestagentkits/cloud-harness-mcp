@@ -1,6 +1,7 @@
 import { type InfiniteData, type QueryClient, queryOptions } from '@tanstack/react-query';
 import { apiClient } from '@/lib/api-client';
 import { bffKey } from '@/lib/bff-query';
+import { setInboxUnread } from '@/lib/inbox-status';
 import { shouldRetryRead } from '@/lib/query-client';
 import { count, INBOX_PAGE_SIZE, type InboxPage, inboxPageFrom, isFeatureDisabled, type NotificationPreference, preferenceMatrix, preferencesFrom } from './inbox-model';
 
@@ -19,15 +20,25 @@ export function inboxListKey(unreadOnly: boolean) {
   return ['bff', '/inbox', { unread: unreadOnly }] as const;
 }
 
-export function inboxListQuery(unreadOnly: boolean) {
+/**
+ * Only a first page fresh from the server writes the shell's unread count: a cached page
+ * (the other filter's, say) can predate the last mark and must never move the nav badge.
+ * Like the classic page, the list reads on load and after a mark, not when the tab regains focus.
+ */
+export function inboxListQuery(queryClient: QueryClient, unreadOnly: boolean) {
   return {
     queryKey: inboxListKey(unreadOnly),
-    queryFn: async ({ pageParam, signal }: { pageParam: string | undefined; signal: AbortSignal }) => inboxPageFrom(await apiClient.get('/inbox', {
-      query: { limit: INBOX_PAGE_SIZE, ...(unreadOnly ? { unread: 'true' } : {}), ...(pageParam ? { cursor: pageParam } : {}) },
-      signal
-    })),
+    queryFn: async ({ pageParam, signal }: { pageParam: string | undefined; signal: AbortSignal }) => {
+      const page = inboxPageFrom(await apiClient.get('/inbox', {
+        query: { limit: INBOX_PAGE_SIZE, ...(unreadOnly ? { unread: 'true' } : {}), ...(pageParam ? { cursor: pageParam } : {}) },
+        signal
+      }));
+      if (!pageParam) setInboxUnread(queryClient, page.unread);
+      return page;
+    },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page: InboxPage) => page.nextCursor ?? undefined,
+    refetchOnWindowFocus: false,
     retry: retryUnlessDisabled
   };
 }
