@@ -659,10 +659,10 @@ An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated
 ---
 
 ### 52. A tool returns `UNAVAILABLE`, `TIMEOUT` or `INTERNAL_ERROR` mentioning the runner, or a batch of reads stops at the first failure
-**Cause:** The API could not get a usable answer from the runner. The message says which case it is: the connection was refused (the request was not delivered), the connection closed before an answer (a mutation may have been applied), the request timed out, an HTTP error came back without a runner answer (for example a proxy's 502), or the runner answered with a response that does not match the API's contract (`INTERNAL_ERROR`: the API and runner run different versions). A failed call is a tool result with `isError: true`; its code is in `structuredContent.error.code`. A client that shows it as an "invalid argument" error is mislabelling it.
+**Cause:** The API could not get a usable answer from the runner. The message says which case it is: the connection was refused (the request was not delivered), the connection closed before or while the answer was read (a mutation may have been applied), the request timed out, an HTTP error came back without a runner answer (for example a proxy's 502), or the runner answered with a response that does not match the API's contract or refused the API's credential (`INTERNAL_ERROR`: the API and runner run different versions, or their tokens differ). A failed call is a tool result with `isError: true`; its code is in `structuredContent.error.code`. A client that shows it as an "invalid argument" error is mislabelling it.
 
 **Fix:**
 1. For a retryable `UNAVAILABLE` or `TIMEOUT`, wait `retryAfterMs` and retry. Retry reads freely; re-read the state before retrying a mutation when the message says the connection closed before an answer.
 2. In a concurrent batch, collect results with `Promise.allSettled` (or check each result's `ok`) so one failure does not discard the others, retry only the failed calls, and keep the batch small.
-3. For `INTERNAL_ERROR` about the runner contract, the operator redeploys so the API and runner run the same release. Retrying does not help.
+3. For `INTERNAL_ERROR` about the runner contract, the operator redeploys so the API and runner run the same release; for one about the API credential, the operator gives both the same runner token. Retrying does not help.
 4. If `UNAVAILABLE` persists, the operator checks the runner container's health and restart history.

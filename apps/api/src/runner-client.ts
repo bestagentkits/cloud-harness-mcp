@@ -158,15 +158,15 @@ export class RunnerClient {
     try {
       responseBody = await response.json();
     } catch (error) {
-      // An HTML or empty body comes from something in front of the runner (or a runner that died
-      // mid-answer), never from a runner that understood the request.
-      const kind = timedOut(error) ? 'timeout' : callerCancelled(signal) ? 'cancelled' : 'bad_gateway';
+      // A body that is not JSON came from something in front of the runner; a body that stopped
+      // mid-read (undici "terminated") means the runner answered, so the operation ran.
+      const kind = timedOut(error) ? 'timeout' : callerCancelled(signal) ? 'cancelled' : error instanceof SyntaxError ? 'bad_gateway' : 'connection_lost';
       return fallback(new RunnerTransportError(kind, error, response.status, retryAfterMs(response)));
     }
     try {
       return schema.parse(responseBody);
     } catch (error) {
-      return fallback(new RunnerTransportError(response.ok ? 'contract_mismatch' : 'bad_gateway', error, response.status, retryAfterMs(response)));
+      return fallback(new RunnerTransportError(unparsedKind(response.status), error, response.status, retryAfterMs(response)));
     }
   }
 
@@ -180,7 +180,7 @@ export class RunnerClient {
 
 /** Why an API-to-runner request produced no usable answer. */
 export type RunnerTransportKind =
-  | 'refused' | 'connection_lost' | 'timeout' | 'cancelled' | 'bad_gateway' | 'contract_mismatch';
+  | 'refused' | 'connection_lost' | 'timeout' | 'cancelled' | 'bad_gateway' | 'contract_mismatch' | 'unauthorized';
 
 export class RunnerTransportError extends Error {
   constructor(
@@ -216,6 +216,13 @@ function transportKind(error: unknown, signal: AbortSignal | undefined): RunnerT
   return code && REFUSED_CODES.has(code) ? 'refused' : 'connection_lost';
 }
 
+// A JSON answer outside the runner contract: the runner refusing the API's token (a persistent
+// misconfiguration), a version skew on success, or an error page from something in front of it.
+function unparsedKind(status: number): RunnerTransportKind {
+  if (status === 401 || status === 403) return 'unauthorized';
+  return status >= 200 && status < 300 ? 'contract_mismatch' : 'bad_gateway';
+}
+
 function retryAfterMs(response: Response): number | undefined {
   const header = response.headers.get('retry-after');
   if (!header || !/^\d+$/.test(header.trim())) return undefined;
@@ -245,6 +252,8 @@ export function runnerFailure(error: unknown): RunnerResponse {
       return result('CANCELLED', 'Runner request was cancelled by the caller', false);
     case 'bad_gateway':
       return result('UNAVAILABLE', `Runner is unavailable: HTTP ${failure.status ?? 'error'} without a runner answer`, true);
+    case 'unauthorized':
+      return result('INTERNAL_ERROR', 'Runner refused the API credential (the API and runner tokens differ)', false);
     case 'contract_mismatch':
       return result('INTERNAL_ERROR', 'Runner response does not match the API contract (API and runner versions differ)', false);
   }

@@ -1,3 +1,5 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport, type AuthInfo } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -89,6 +91,53 @@ describe('RunnerClient transient failures', () => {
     const results = await Promise.all([1, 2, 3].map((number) => client.call('github_read', { workspaceId: WORKSPACE, action: 'issue_view', issueNumber: number }, principal)));
     expect(results.map((result) => result.ok)).toEqual([true, false, true]);
     expect(results[1]?.error).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
+  });
+});
+
+describe('RunnerClient against a real socket', () => {
+  let server: Server | undefined;
+  afterEach(async () => {
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    server = undefined;
+  });
+
+  async function runnerAt(handler: Parameters<typeof createServer>[1]): Promise<RunnerClient> {
+    server = createServer(handler);
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    return new RunnerClient({ ...config, runnerUrl: `http://127.0.0.1:${port}` });
+  }
+
+  const read = (client: RunnerClient) => client.call('github_read', { workspaceId: WORKSPACE, action: 'issue_view', issueNumber: 1 }, principal);
+
+  it('reports a connection dropped while the answer is read as lost, warning that the operation ran', async () => {
+    const client = await runnerAt((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json', 'content-length': '200' });
+      response.write('{"ok":true,');
+      setTimeout(() => response.socket?.destroy(), 10);
+    });
+    const result = await read(client);
+    expect(result.error).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
+    expect(result.error?.message).toMatch(/closed before an answer.*re-read/);
+  });
+
+  it('reports a refused connection to a closed port as not delivered', async () => {
+    const client = await runnerAt(() => undefined);
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    server = undefined;
+    const result = await read(client);
+    expect(result.error).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
+    expect(result.error?.message).toMatch(/refused/);
+  });
+
+  it('reports the runner refusing the API credential as a non-retryable misconfiguration', async () => {
+    const client = await runnerAt((_request, response) => {
+      response.writeHead(401, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: 'authentication failed' }));
+    });
+    const result = await read(client);
+    expect(result.error).toMatchObject({ code: 'INTERNAL_ERROR', retryable: false });
+    expect(result.error?.message).toMatch(/tokens differ/);
   });
 });
 
