@@ -2021,6 +2021,33 @@ results carry no `dashboardUrl`. An existing remediation from the runner is kept
 as is. Retrying is still the caller's decision: follow `retryable` and the
 idempotency rules above.
 
+## Runner failures and batch callers
+
+A tool failure is a result, never a protocol error: the call returns
+`isError: true` with the `ToolResult` envelope in `structuredContent`. Clients
+must read `structuredContent.error.code` and `retryable`, and must not map a
+failed result to an argument error. When the API cannot get a usable answer
+from the runner, [`runnerFailure`](../apps/api/src/runner-client.ts) types the
+cause instead of reporting every failure as an outage:
+
+- A refused connection or an HTTP error without a runner answer (a proxy's 502)
+  is a retryable `UNAVAILABLE` with `retryAfterMs` (the response's
+  `Retry-After`, capped, or a default). A refused request was not delivered.
+- A connection lost mid-request, including one that drops while the answer is
+  being read, is also a retryable `UNAVAILABLE`, but the runner may have
+  applied the operation: re-read the state before retrying a mutation.
+- The API's request deadline is a retryable `TIMEOUT`; a caller cancellation is
+  a non-retryable `CANCELLED`.
+- A successful HTTP response that does not match the runner contract is a
+  non-retryable `INTERNAL_ERROR` (API and runner versions differ), never a
+  runner outage. So is the runner refusing the API's credential (401/403: the
+  API and runner tokens differ), which no retry fixes.
+
+Each call is independent, so one failed call in a concurrent batch does not
+affect the others. Collect batch results with `Promise.allSettled` (or check
+each result's `ok`), retry only the failed reads after `retryAfterMs`, and keep
+concurrency small: the runner does not queue or limit parallel calls.
+
 ## Semantics that are easy to misread
 
 - `files_apply_patch` is not a unified-diff parser. It performs one exact
