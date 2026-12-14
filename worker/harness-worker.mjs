@@ -104,14 +104,28 @@ async function placeEntryExclusively(source, target) {
   }
 }
 
-// True when two paths that differ only by letter case name the same directory entry: the
-// same inode, and either a directory (which has no hard links) or a file with a single name.
-// Two hard links whose names differ only by case stay separate entries.
-async function isSameEntryByCase(source, destination, destinationMetadata) {
-  if (source.toLowerCase() !== destination.toLowerCase()) return false;
+// True when the destination name is only another spelling of the source's own entry, as on a
+// case- or normalization-insensitive file system (Foo -> foo, NFC -> NFD): both names resolve to
+// one inode, and the destination name is not listed in its directory. A real second hard link is
+// listed under its own name, so it stays a separate entry whatever its link count.
+async function isAliasOfSource(source, destination, destinationMetadata) {
   const sourceMetadata = await lstat(source);
   if (sourceMetadata.dev !== destinationMetadata.dev || sourceMetadata.ino !== destinationMetadata.ino) return false;
-  return sourceMetadata.isDirectory() || sourceMetadata.nlink === 1;
+  return !(await readdir(dirname(destination))).includes(basename(destination));
+}
+
+// Renames an entry to another spelling of its own name through a temporary name. A direct
+// rename between two names of one entry is a no-op on some file systems (Linux casefold
+// directories), which would report a move that never changed the name.
+async function renameAlias(source, destination) {
+  const temporary = join(dirname(source), `.cloud-harness-${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
+  await rename(source, temporary);
+  try {
+    await rename(temporary, destination);
+  } catch (error) {
+    await rename(temporary, source).catch(() => undefined);
+    throw error;
+  }
 }
 
 const MOVE_REFUSED = ['EEXIST', 'ENOTEMPTY', 'ENOTDIR', 'EISDIR'];
@@ -1544,9 +1558,9 @@ const handlers = {
       const destinationMetadata = await lstat(destination);
       // On a case-insensitive file system a case-only rename (Foo -> foo) finds the source
       // itself at the destination; removing it as an existing destination would delete the
-      // only copy. Paths that differ only by case and name one entry are renamed in place.
-      if (await isSameEntryByCase(source, destination, destinationMetadata)) {
-        await rename(source, destination);
+      // only copy. A destination that is only another name of the source is renamed in place.
+      if (await isAliasOfSource(source, destination, destinationMetadata)) {
+        await renameAlias(source, destination);
         return ok('Path moved', { source: input.source, destination: input.destination });
       }
       if (!input.overwrite) return fail('CONFLICT', 'destination already exists');

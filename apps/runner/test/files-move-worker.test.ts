@@ -314,6 +314,27 @@ describe('files_move placement', () => {
     expect(readFileSync(join(directory, 'foo.txt'), 'utf8')).toBe('source bytes');
   });
 
+  it.skipIf(isWindows)('keeps a file with another hard link on a case-only rename where the file system ignores case', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'Foo.txt'), 'source bytes');
+    linkSync(join(directory, 'Foo.txt'), join(directory, 'other.txt'));
+    race.caseAlias = { alias: join(directory, 'foo.txt'), entry: join(directory, 'Foo.txt') };
+    expect(await move('Foo.txt', 'foo.txt', true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory).sort()).toEqual(['foo.txt', 'other.txt']);
+    expect(readFileSync(join(directory, 'foo.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('keeps the file when a normalization-only rename resolves to the source', async () => {
+    const directory = workspace();
+    const composed = 'caf\u00e9.txt';
+    const decomposed = 'cafe\u0301.txt';
+    writeFileSync(join(directory, composed), 'source bytes');
+    race.caseAlias = { alias: join(directory, decomposed), entry: join(directory, composed) };
+    expect(await move(composed, decomposed, true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual([decomposed]);
+    expect(readFileSync(join(directory, decomposed), 'utf8')).toBe('source bytes');
+  });
+
   it('renames a case-only change in place without overwrite', async () => {
     const directory = workspace();
     mkdirSync(join(directory, 'Src'));
