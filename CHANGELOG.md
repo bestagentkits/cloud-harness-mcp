@@ -1,3 +1,10 @@
+# [2.9.0-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.1...v2.9.0-beta.2) (2026-12-14)
+
+
+### Features
+
+* **dashboard:** complete the skill-run privilege grant from the React Automation tab ([#828](https://github.com/bestagentkits/cloud-harness-mcp/issues/828)) ([8d94eed](https://github.com/bestagentkits/cloud-harness-mcp/commit/8d94eedbda8d625db3c01eaa53865ad1307f459b))
+
 # [2.9.0-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.1-beta.2...v2.9.0-beta.1) (2026-12-14)
 
 
