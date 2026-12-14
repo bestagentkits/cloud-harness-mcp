@@ -176,6 +176,28 @@ describe('createApiClient', () => {
     expect((await client.get('/x').catch((caught: unknown) => caught) as ApiError).data).toBeUndefined();
   });
 
+  it('keeps whether a 422 result was truncated', async () => {
+    const { impl } = fakeFetch(json(422, { error: 'execution_failed', message: 'Failed.', data: { output: 'x' }, truncated: true }), json(422, { error: 'execution_failed', message: 'Failed.', truncated: true }));
+    const client = createApiClient(impl);
+    expect((await client.get('/x').catch((caught: unknown) => caught) as ApiError).truncated).toBe(true);
+    expect((await client.get('/x').catch((caught: unknown) => caught) as ApiError).truncated).toBe(false);
+  });
+
+  it('keeps only the grant id and a valid expiry of a 428 approval request', async () => {
+    const { impl } = fakeFetch(
+      json(428, { error: 'privilege_approval_required', message: 'Approve.', grantRequest: { grantId: 'pvg_1', expiresAt: '2030-01-01T00:00:00.000Z', cwd: '.', commandSha256: 'a' } }),
+      json(428, { error: 'privilege_approval_required', message: 'Approve.', grantRequest: { grantId: 'pvg_2', expiresAt: 'soon' } }),
+      json(428, { error: 'privilege_approval_required', message: 'Approve.', grantRequest: { grantId: '../x y' } }),
+      json(400, { error: 'invalid_input', message: 'Bad.', grantRequest: { grantId: 'pvg_3' } })
+    );
+    const client = createApiClient(impl);
+    const fail = async () => (await client.get('/x').catch((caught: unknown) => caught)) as ApiError;
+    expect((await fail()).grantRequest).toEqual({ grantId: 'pvg_1', expiresAt: '2030-01-01T00:00:00.000Z' });
+    expect((await fail()).grantRequest).toEqual({ grantId: 'pvg_2' });
+    expect((await fail()).grantRequest).toBeUndefined();
+    expect((await fail()).grantRequest).toBeUndefined();
+  });
+
   it('reads Retry-After on 429 and falls back to a generic message for non-JSON bodies', async () => {
     const { impl } = fakeFetch(new Response('busy', { status: 429, headers: { 'retry-after': '7' } }));
     const error = await createApiClient(impl).get('/x').catch((caught: unknown) => caught);
