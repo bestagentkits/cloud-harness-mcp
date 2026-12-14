@@ -20,6 +20,8 @@ describe('notification links', () => {
     for (const hostile of [
       'javascript:alert(1)', '//evil.example.com', 'https://evil.example.com/dashboard/approvals', '/dashboard/../api/v1/x', '/dashboard/./x',
       '/dashboardx', '/dashboard/a?b=1', '/dashboard/a#b', '/dashboard/a b', '/dashboard/%2e%2e/x', ' /dashboard', '/api/v1/inbox', `/dashboard/${'a'.repeat(300)}`,
+      // Backslashes and control characters are the usual ways past a `//` check; a percent-encoded slash hides a segment.
+      '/\\evil.example.com', '/dashboard\\..\\x', '/dashboard/a\\b', '/dashboard/a\tb', '/dashboard/a\nb', '/dashboard/a%2Fb', '/dashboard%2F..%2Fapi',
       undefined, null, 42
     ]) {
       expect(safeNotificationLink(hostile), String(hostile)).toBeNull();
@@ -30,7 +32,8 @@ describe('notification links', () => {
     expect(safeExternalNotificationLink('https://github.com/a/b/pull/1')).toBe('https://github.com/a/b/pull/1');
     for (const hostile of [
       'http://github.com/a/b/pull/1', 'https://github.com/a/b/pull/1#x', 'https://github.com/a/b/pull/1?token=x', 'https://user:token@github.com/a/b',
-      'javascript:alert(1)', 'https://GitHub.com/a', 'data:text/html,x', '/dashboard/approvals'
+      'javascript:alert(1)', 'https://GitHub.com/a', 'data:text/html,x', '/dashboard/approvals',
+      'https://github.com\\evil.example.com/a', 'https:\\\\evil.example.com/a', 'https://github.com/a\tb', 'https://github.com/a\nb'
     ]) {
       expect(safeExternalNotificationLink(hostile), hostile).toBeNull();
     }
