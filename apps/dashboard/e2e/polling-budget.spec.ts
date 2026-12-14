@@ -6,7 +6,8 @@ import { expectPage, stubReads, type VisitedPage } from './support';
 // have been made exactly once: no duplicate fetch on load and no idle poller.
 
 const API = '/dashboard/api/v1';
-// `/inbox/status` is the shell's once-per-document read for the Inbox entry (classic `inboxStatus`).
+// `/inbox/status` is the shell's once-per-document read for the Inbox entry (classic `inboxStatus`);
+// it is budgeted separately below: exactly one read per page load.
 const SHELL_READS = new Set(['/session', '/profile', '/preferences', '/inbox/status']);
 
 type PageCase = { path: string; pageId: VisitedPage | 'audit' | 'profile'; title: string };
@@ -40,6 +41,15 @@ function trackReads(page: Page): string[] {
   return reads;
 }
 
+/** The shell's `/inbox/status` reads, counted apart from the page reads: once per document, never polled. */
+function countStatusReads(page: Page): { count: number } {
+  const status = { count: 0 };
+  page.on('request', (request) => {
+    if (request.method() === 'GET' && new URL(request.url()).pathname === `${API}/inbox/status`) status.count += 1;
+  });
+  return status;
+}
+
 function duplicates(reads: readonly string[]): string[] {
   const counts = new Map<string, number>();
   for (const read of reads) counts.set(read, (counts.get(read) ?? 0) + 1);
@@ -50,6 +60,7 @@ for (const { path, pageId, title } of PAGES) {
   test(`${path} reads each endpoint once and polls nothing at rest`, async ({ page }) => {
     await page.clock.install();
     const reads = trackReads(page);
+    const status = countStatusReads(page);
     await stubReads(page);
     await page.goto(path);
     if (pageId === 'audit' || pageId === 'profile') await expect(page.getByTestId('page-title')).toHaveText(title);
@@ -64,5 +75,6 @@ for (const { path, pageId, title } of PAGES) {
     await page.clock.runFor(120_000);
     await page.waitForLoadState('networkidle');
     expect(reads.slice(settled)).toEqual([]);
+    expect(status.count, '/inbox/status reads in one page load').toBe(1);
   });
 }
