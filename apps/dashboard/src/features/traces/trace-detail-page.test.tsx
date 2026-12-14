@@ -1,10 +1,11 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ApiClientModule from '@/lib/api-client';
 import type * as QueryClientModule from '@/lib/query-client';
 import { TraceDetailPage } from './trace-detail-page';
+import { TRACE_POLL_MAX_REFRESHES } from './trace-model';
 
 const api = vi.hoisted(() => ({ get: vi.fn() }));
 vi.mock('@/lib/api-client', async (importOriginal) => ({
@@ -62,11 +63,17 @@ function setup(handler: (path: string) => unknown) {
     const result = handler(path);
     return result instanceof Error ? Promise.reject(result) : Promise.resolve(result);
   });
-  const { container } = render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><TraceDetailPage traceId={TRACE} /></QueryClientProvider>);
+  // The app's default freshness, which focus would otherwise refetch after.
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0, refetchOnWindowFocus: true } } });
+  const { container } = render(<QueryClientProvider client={client}><TraceDetailPage traceId={TRACE} /></QueryClientProvider>);
   return container;
 }
 
 beforeEach(() => { calls = []; api.get.mockReset(); });
+afterEach(() => {
+  vi.useRealTimers();
+  focusManager.setFocused(undefined);
+});
 
 describe('trace detail', () => {
   it('renders facts with unknown figures, correlation links, escaped values and download-only exports', async () => {
@@ -103,6 +110,35 @@ describe('trace detail', () => {
     await waitFor(() => expect(screen.getByRole('img', { name: 'agent.run: 10.0 s' })).toBeInTheDocument());
     const settled = calls.length;
     await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(calls).toHaveLength(settled);
+  });
+
+  it('reads a finished trace once: focus does not read the detail or its spans again', async () => {
+    setup((path) => (path.endsWith('/spans') ? spanPage(true) : detail()));
+    expect(await screen.findByRole('list', { name: 'Span waterfall' })).toBeInTheDocument();
+    const settled = calls.length;
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(calls).toHaveLength(settled);
+    expect(settled).toBe(2);
+  });
+
+  it('stops polling a run that never ends after the classic budget of 120 refreshes', async () => {
+    vi.useFakeTimers();
+    setup((path) => (path.endsWith('/spans') ? spanPage(false) : detail({ state: 'RUNNING', endedAt: null, durationMs: null })));
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(screen.getByText('Refreshing while the run is in progress.')).toBeInTheDocument();
+    for (let tick = 0; tick < TRACE_POLL_MAX_REFRESHES + 10; tick += 1) await act(() => vi.advanceTimersByTimeAsync(40));
+    const detailReads = calls.filter((path) => !path.endsWith('/spans')).length;
+    // The first read plus 120 refreshes; the spans stop with the detail.
+    expect(detailReads).toBe(1 + TRACE_POLL_MAX_REFRESHES);
+    expect(calls.filter((path) => path.endsWith('/spans')).length).toBeLessThanOrEqual(detailReads);
+    expect(screen.getByText(/Refreshing stopped after 10 minutes/)).toBeInTheDocument();
+    const settled = calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(400));
     expect(calls).toHaveLength(settled);
   });
 

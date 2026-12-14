@@ -1,6 +1,7 @@
 import { queryOptions } from '@tanstack/react-query';
 import { apiClient } from '@/lib/api-client';
 import { type BffEnvelope, bffPath, bffQuery } from '@/lib/bff-query';
+import { DEFAULT_STALE_MS } from '@/lib/query-client';
 import { AGENT_PANEL_LIMIT, MAX_SPAN_PAGES, SPAN_PAGE_SIZE, type TraceFilters, type TraceSpan, traceListParams } from './trace-model';
 
 /**
@@ -10,6 +11,36 @@ import { AGENT_PANEL_LIMIT, MAX_SPAN_PAGES, SPAN_PAGE_SIZE, type TraceFilters, t
  */
 export function traceListQuery(filters: TraceFilters, options: { since?: string | undefined; cursor?: string | undefined; summary?: boolean } = {}) {
   return bffQuery<unknown>('/traces', traceListParams(filters, options));
+}
+
+/** The part of a cached query the freshness rules read. */
+type CachedRead = { state: { data: unknown; dataUpdatedAt: number } };
+
+/**
+ * Freshness of a read a view treats as one snapshot (the list's first page with its KPI
+ * summary). A cached read from before the view mounted is reused while it is fresh (a warm
+ * preload) and read again otherwise; the view's own read never goes stale while it is
+ * mounted, and neither focus nor a reconnect reads it again. Live rows come from the poll.
+ */
+export function snapshotOptions(mountedAt: number) {
+  return {
+    staleTime: (query: CachedRead) => (query.state.dataUpdatedAt >= mountedAt ? Number.POSITIVE_INFINITY : DEFAULT_STALE_MS),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false
+  } as const;
+}
+
+/**
+ * Freshness of a trace read (detail or spans): a finished trace changes only by expiring, so
+ * its read stays fresh; a running one goes stale on the default schedule. Focus and reconnect
+ * never read it again; a running view polls instead.
+ */
+export function traceReadOptions(running: (query: CachedRead) => boolean) {
+  return {
+    staleTime: (query: CachedRead) => (running(query) ? DEFAULT_STALE_MS : Number.POSITIVE_INFINITY),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false
+  } as const;
 }
 
 /** The agent detail panel's read: the agent's ten newest traces, without a KPI summary. */

@@ -4,9 +4,9 @@ import { useEffect } from 'react';
 import { Section } from '@/components/data/section';
 import { AsyncStatus } from '@/components/feedback/async-status';
 import { isTracesDisabledError, setTracesDisabled, tracesShown, useTracesStatus } from '@/lib/traces-status';
-import { traceCost, traceDuration, traceListOf } from './trace-model';
+import { isRunningTrace, traceCost, traceDuration, traceListOf } from './trace-model';
 import { TraceLink, TraceStateBadges } from './trace-parts';
-import { agentTracesQuery, traceSpansQuery } from './trace-queries';
+import { agentTracesQuery, traceReadOptions, traceSpansQuery } from './trace-queries';
 import { TraceWaterfall } from './trace-waterfall';
 
 /**
@@ -22,7 +22,8 @@ export function AgentTracesPanel({ agentId }: { agentId: string }) {
   const list = useQuery({ ...agentTracesQuery(agentId), enabled: shown, refetchOnWindowFocus: false });
   const traces = traceListOf(list.data).traces;
   const latest = traces[0];
-  const spans = useQuery({ ...traceSpansQuery(latest?.traceId ?? ''), enabled: shown && Boolean(latest), refetchOnWindowFocus: false });
+  // A finished run's spans do not change, so a remount reuses them instead of reading them again.
+  const spans = useQuery({ ...traceSpansQuery(latest?.traceId ?? ''), ...traceReadOptions(() => isRunningTrace(latest)), enabled: shown && Boolean(latest) });
   const disabled = isTracesDisabledError(list.error);
   useEffect(() => {
     if (disabled) setTracesDisabled(queryClient);

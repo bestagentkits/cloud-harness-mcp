@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
@@ -7,7 +7,7 @@ import type * as ApiClientModule from '@/lib/api-client';
 import type * as QueryClientModule from '@/lib/query-client';
 import { TRACES_STATUS_KEY } from '@/lib/traces-status';
 import { AgentTracesPanel } from './agent-traces-panel';
-import { TRACE_MAX_PAGES } from './trace-model';
+import { TRACE_MAX_PAGES, TRACE_POLL_MAX_REFRESHES } from './trace-model';
 import { TracesPage } from './traces-page';
 
 const api = vi.hoisted(() => ({ get: vi.fn() }));
@@ -54,7 +54,11 @@ beforeEach(() => {
   calls = [];
   api.get.mockReset();
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  focusManager.setFocused(undefined);
+  onlineManager.setOnline(true);
+});
 
 function answer(handler: (call: Call) => unknown) {
   api.get.mockImplementation((path: string, options: { query?: Record<string, unknown> } = {}) => {
@@ -135,6 +139,41 @@ describe('Traces page', () => {
     await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
     // No poll after paging further: the first-page refresh stopped.
     expect(listCalls()).toHaveLength(settled);
+  });
+
+  it('keeps the first page and its summary as one snapshot: focus and reconnect read nothing again after "Load more"', async () => {
+    answer(({ query }) => (query.cursor ? list([trace(id('d'))]) : list([trace(id('a')), trace(id('b'))], 'tc1.firstcursor', true)));
+    // The app's default freshness, which focus would otherwise refetch after.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0, refetchOnWindowFocus: true } } });
+    const { user } = renderWith(<TracesPage search={{}} onSearch={() => {}} />, client);
+    await user.click(await screen.findByRole('button', { name: 'Load more' }));
+    expect(await screen.findByText(id('d'))).toBeInTheDocument();
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      onlineManager.setOnline(false);
+      onlineManager.setOnline(true);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    // One read without a cursor (the summary) and the "Load more" page; nothing else.
+    expect(listCalls().filter((call) => call.query.cursor === undefined)).toHaveLength(1);
+    expect(listCalls()).toHaveLength(2);
+    for (const row of [id('a'), id('b'), id('d')]) expect(screen.getByText(row)).toBeInTheDocument();
+  });
+
+  it('stops the live refresh after the classic budget of 120 refreshes and says so', async () => {
+    vi.useFakeTimers();
+    let polls = 0;
+    answer(({ query }) => {
+      if (query.includeSummary === 'false') polls += 1;
+      return list([trace(id('a'), { state: 'RUNNING', endedAt: null, durationMs: null })], null, query.includeSummary !== 'false');
+    });
+    renderWith(<TracesPage search={{}} onSearch={() => {}} />);
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(screen.getByText(id('a'))).toBeInTheDocument();
+    for (let tick = 0; tick < TRACE_POLL_MAX_REFRESHES + 10; tick += 1) await act(() => vi.advanceTimersByTimeAsync(40));
+    expect(polls).toBe(TRACE_POLL_MAX_REFRESHES);
+    expect(screen.getByText(/refreshing stopped after 10 minutes/)).toBeInTheDocument();
   });
 
   it('reports an expired cursor instead of failing the page', async () => {

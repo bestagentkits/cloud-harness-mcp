@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { DownloadIcon, PowerOffIcon, SearchXIcon } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { DetailList } from '@/components/data/detail-list';
 import { Section } from '@/components/data/section';
 import { AsyncStatus } from '@/components/feedback/async-status';
@@ -13,10 +13,10 @@ import { POLL_INTERVALS } from '@/lib/query-client';
 import { isTracesDisabledError, setTracesDisabled } from '@/lib/traces-status';
 import {
   isRunningTrace, TRACE_EXPORT_FORMATS, type TraceDetail, traceCost, traceCount, traceDetailOf, traceDuration, traceExportHref, traceLatency,
-  type TraceReconciliation, UNKNOWN
+  tracePollAllowed, type TraceReconciliation, UNKNOWN
 } from './trace-model';
 import { TraceLink, TraceStateBadges } from './trace-parts';
-import { traceDetailQuery, traceSpansQuery } from './trace-queries';
+import { traceDetailQuery, traceReadOptions, traceSpansQuery } from './trace-queries';
 import { TraceWaterfall } from './trace-waterfall';
 
 const time = (value: string | null | undefined) => (value ? <time dateTime={value}>{formatDateTime(value)}</time> : UNKNOWN);
@@ -25,21 +25,36 @@ const time = (value: string | null | undefined) => (value ? <time dateTime={valu
  * One trace: its facts, the reconciliation against the usage ledger and the gateway
  * settlement, export links and the span waterfall. While the trace is RUNNING the detail
  * and its spans refresh at the live interval (one owner each); both stop on a terminal state,
- * a failed read and unmount, and the spans are read once more when the run ends so the last
- * spans are not left behind.
+ * a failed read, unmount and, as in the classic page, after 120 refreshes of the detail. The
+ * spans are read once more when the run ends so the last spans are not left behind. Focus
+ * never reads a trace again, and a finished trace's reads stay fresh: it changes only by
+ * expiring.
  */
 export function TraceDetailPage({ traceId }: { traceId: string }) {
   const queryClient = useQueryClient();
+  const detailKey = traceDetailQuery(traceId).queryKey;
+  // The refresh budget counts from the view's first trace: a cached read, or the first read made here.
+  const [readsAtMount] = useState(() => {
+    const cached = queryClient.getQueryState(detailKey);
+    return cached?.data === undefined ? 1 : cached.dataUpdateCount;
+  });
   const detail = useQuery({
     ...traceDetailQuery(traceId),
-    refetchInterval: (query) => (query.state.status !== 'error' && isRunningTrace(traceDetailOf(query.state.data)) ? POLL_INTERVALS.live : false),
+    ...traceReadOptions((query) => isRunningTrace(traceDetailOf(query.state.data))),
+    refetchInterval: (query) => (
+      query.state.status !== 'error' && isRunningTrace(traceDetailOf(query.state.data)) && tracePollAllowed(query.state.dataUpdateCount, readsAtMount)
+        ? POLL_INTERVALS.live
+        : false
+    ),
     refetchIntervalInBackground: false
   });
   const trace = traceDetailOf(detail.data);
   const running = isRunningTrace(trace) && detail.status !== 'error';
+  const live = running && tracePollAllowed(queryClient.getQueryState(detailKey)?.dataUpdateCount ?? 0, readsAtMount);
   const spans = useQuery({
     ...traceSpansQuery(traceId),
-    refetchInterval: (query) => (running && query.state.status !== 'error' ? POLL_INTERVALS.live : false),
+    ...traceReadOptions(() => running),
+    refetchInterval: (query) => (live && query.state.status !== 'error' ? POLL_INTERVALS.live : false),
     refetchIntervalInBackground: false
   });
 
@@ -74,7 +89,11 @@ export function TraceDetailPage({ traceId }: { traceId: string }) {
         <div className="grid gap-(--stack-gap) animate-in fade-in-0 duration-(--motion-base)">
           <TraceFacts trace={trace} />
           {trace.reconciliation ? <ReconciliationSection reconciliation={trace.reconciliation} /> : null}
-          <Section title="Spans" id="trace-spans" description={running ? 'Refreshing while the run is in progress.' : undefined}>
+          <Section
+            title="Spans"
+            id="trace-spans"
+            description={live ? 'Refreshing while the run is in progress.' : running ? 'Refreshing stopped after 10 minutes; reload the page for newer spans.' : undefined}
+          >
             <AsyncStatus query={spans} label="spans">
               {(read) => (
                 <div className="grid gap-2">

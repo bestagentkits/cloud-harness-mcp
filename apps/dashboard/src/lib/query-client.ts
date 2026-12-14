@@ -20,6 +20,9 @@ export function retryDelay(attempt: number, error: unknown): number {
   return Math.min(500 * 2 ** attempt, 8_000);
 }
 
+/** How long a read is fresh by default: a remount or a second reader within it reuses the cache. */
+export const DEFAULT_STALE_MS = 15_000;
+
 /** Poll cadences, in milliseconds, for pages that watch live state. */
 export const POLL_INTERVALS = { live: 5_000, standard: 15_000, slow: 60_000 } as const;
 
@@ -45,7 +48,7 @@ export function createQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
       queries: {
-        staleTime: 15_000,
+        staleTime: DEFAULT_STALE_MS,
         gcTime: 5 * 60_000,
         retry: shouldRetryRead,
         retryDelay,

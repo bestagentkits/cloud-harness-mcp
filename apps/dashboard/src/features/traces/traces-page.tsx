@@ -9,16 +9,18 @@ import { EmptyState } from '@/components/feedback/empty-state';
 import { Button } from '@/components/ui/button';
 import { DataTable, type DataTableColumn } from '@/components/ui/data-table';
 import { IdFilter } from '@/features/agents/id-filter';
+import type { BffEnvelope } from '@/lib/bff-query';
 import { formatDateTime } from '@/lib/format';
 import { POLL_INTERVALS } from '@/lib/query-client';
 import { isTracesDisabledError, setTracesDisabled } from '@/lib/traces-status';
 import { TraceCohorts, TraceKpis } from './trace-kpis';
 import {
   isRunningTrace, loadMoreError, PROFILE_FILTER_MAX, TRACE_MAX_PAGES, TRACE_PAGE_SIZE, TRACE_STATES, TRACE_WINDOWS, type TraceFilters,
-  traceCost, traceCount, traceDuration, traceListOf, traceStateLabel, type TraceSummary, traceWindowSince, type TraceWindow, UNKNOWN
+  traceCost, traceCount, traceDuration, traceListOf, tracePollAllowed, traceStateLabel, type TraceSummary, traceWindowSince, type TraceWindow,
+  UNKNOWN
 } from './trace-model';
 import { TraceLink, TraceStateBadges } from './trace-parts';
-import { traceListQuery } from './trace-queries';
+import { snapshotOptions, traceListQuery } from './trace-queries';
 
 export type TracesSearch = TraceFilters;
 
@@ -54,22 +56,28 @@ type MorePages = { traces: TraceSummary[]; nextCursor: string | null; pages: num
  * - The window bound (`since`) is computed once per filter set and reused by every later
  *   page and poll, so the runner's cursor (bound to the exact filters) stays valid.
  * - "Load more" pages forward with the opaque cursor, up to `TRACE_MAX_PAGES` pages.
+ * - The first page and its KPI summary are one snapshot of the filter set: focus and
+ *   reconnect never read them again, so the summary is computed once and rows loaded with
+ *   "Load more" keep continuing from the first page they followed.
  * - While a row on the first page is running and no further page was loaded, the rows
  *   refresh at the live interval without recomputing the summary (`includeSummary=false`),
- *   as the classic page did. The poll stops on a terminal state, a failed read, "Load more"
- *   and unmount.
+ *   as the classic page did. The poll stops on a terminal state, a failed read, "Load more",
+ *   unmount and, as in the classic page, after 120 refreshes.
  */
 export function TracesPage({ search, onSearch }: { search: TracesSearch; onSearch: (next: TracesSearch) => void }) {
   const queryClient = useQueryClient();
   const [since] = useState(() => traceWindowSince(search));
-  const first = useQuery(traceListQuery(search, { since, summary: true }));
+  const [mountedAt] = useState(Date.now);
+  const first = useQuery({ ...traceListQuery(search, { since, summary: true }), ...snapshotOptions(mountedAt) });
   const [more, setMore] = useState<MorePages>({ traces: [], nextCursor: null, pages: 0 });
   const [loadingMore, setLoadingMore] = useState(false);
   const [notice, setNotice] = useState('');
   const firstList = traceListOf(first.data);
   const startedLive = first.data !== undefined && firstList.traces.some(isRunningTrace);
   const [polled, setPolled] = useState<{ body: unknown; at: number }>();
+  const [pollSpent, setPollSpent] = useState(false);
   const onPolled = useCallback((body: unknown, at: number) => setPolled({ body, at }), []);
+  const onPollSpent = useCallback(() => setPollSpent(true), []);
 
   const disabled = isTracesDisabledError(first.error);
   useEffect(() => {
@@ -97,7 +105,8 @@ export function TracesPage({ search, onSearch }: { search: TracesSearch; onSearc
   const rows = [...base.traces, ...more.traces.filter((trace) => !seen.has(trace.traceId))];
   const nextCursor = more.pages > 0 ? more.nextCursor : base.nextCursor;
   const atCap = 1 + more.pages >= TRACE_MAX_PAGES;
-  const live = more.pages === 0 && base.traces.some(isRunningTrace);
+  const running = more.pages === 0 && base.traces.some(isRunningTrace);
+  const live = running && !pollSpent;
 
   async function loadMore() {
     if (!nextCursor || loadingMore) return;
@@ -121,7 +130,7 @@ export function TracesPage({ search, onSearch }: { search: TracesSearch; onSearc
         One trace per coding agent run: model calls, tool calls, budget events and the gateway settlement, with identifiers, timings, tokens and cost. Prompts and model output are never recorded; tool arguments are recorded only as a digest, unless the operator turns on a bounded, redacted preview.
       </p>
       {filters}
-      {startedLive && more.pages === 0 ? <TraceListPoll search={search} since={since} seed={first.data} seedAt={first.dataUpdatedAt} onRows={onPolled} /> : null}
+      {startedLive && more.pages === 0 && first.data ? <TraceListPoll search={search} since={since} seed={first.data} seedAt={first.dataUpdatedAt} onRows={onPolled} onSpent={onPollSpent} /> : null}
       <AsyncStatus query={first} label="traces">
         {() => {
           const summary = firstList.summary;
@@ -131,7 +140,9 @@ export function TracesPage({ search, onSearch }: { search: TracesSearch; onSearc
               <Section
                 title="Traces"
                 id="trace-list"
-                description={live ? `${rows.length} trace(s); refreshing while a run is in progress` : `${rows.length} trace(s)`}
+                description={live
+                  ? `${rows.length} trace(s); refreshing while a run is in progress`
+                  : running && pollSpent ? `${rows.length} trace(s); refreshing stopped after 10 minutes, reload for newer rows` : `${rows.length} trace(s)`}
               >
                 <DataTable
                   caption={`${rows.length} trace(s)`}
@@ -167,37 +178,46 @@ export function TracesPage({ search, onSearch }: { search: TracesSearch; onSearc
 
 /**
  * The live refresh of the first page's rows, mounted only while a first-page row was running
- * and no further page was loaded. It stops on a terminal state or a failed read, and
- * unmounting it ("Load more", a filter change, leaving the page) stops it too. Its read is
- * seeded with the first page, so it makes no request before the first interval passes, and
- * it asks for no summary.
+ * and no further page was loaded. It stops on a terminal state, a failed read or after the
+ * classic budget of 120 refreshes (reported through `onSpent`), and unmounting it ("Load
+ * more", a filter change, leaving the page) stops it too. Its read starts from the first
+ * page (`initialData`), so it makes no request before the first interval passes, and it asks
+ * for no summary. A cached read older than that page (an earlier visit) is read again at once.
  */
-function TraceListPoll({ search, since, seed, seedAt, onRows }: {
+function TraceListPoll({ search, since, seed, seedAt, onRows, onSpent }: {
   search: TracesSearch;
   since: string | undefined;
-  seed: unknown;
+  seed: BffEnvelope<unknown>;
   seedAt: number;
   onRows: (body: unknown, at: number) => void;
+  onSpent: () => void;
 }) {
   const queryClient = useQueryClient();
   const options = traceListQuery(search, { since });
-  useState(() => {
-    const state = queryClient.getQueryState(options.queryKey);
-    if (!state || state.dataUpdatedAt < seedAt) queryClient.setQueryData(options.queryKey, seed as never, { updatedAt: seedAt });
-    return null;
-  });
+  const [readsAtMount] = useState(() => queryClient.getQueryState(options.queryKey)?.dataUpdateCount ?? 0);
   const poll = useQuery({
     ...options,
-    staleTime: Infinity,
+    initialData: seed,
+    initialDataUpdatedAt: seedAt,
+    staleTime: (query) => (query.state.dataUpdatedAt < seedAt ? 0 : Number.POSITIVE_INFINITY),
     retry: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     // A failed refresh ends the poll quietly: the page keeps the last good rows.
-    refetchInterval: (query) => (query.state.status !== 'error' && traceListOf(query.state.data).traces.some(isRunningTrace) ? POLL_INTERVALS.live : false),
+    refetchInterval: (query) => (
+      query.state.status !== 'error' && traceListOf(query.state.data).traces.some(isRunningTrace) && tracePollAllowed(query.state.dataUpdateCount, readsAtMount)
+        ? POLL_INTERVALS.live
+        : false
+    ),
     refetchIntervalInBackground: false
   });
+  const reads = queryClient.getQueryState(options.queryKey)?.dataUpdateCount ?? 0;
+  const spent = !tracePollAllowed(reads, readsAtMount) && traceListOf(poll.data).traces.some(isRunningTrace);
   useEffect(() => {
     if (poll.data !== undefined && poll.dataUpdatedAt > seedAt) onRows(poll.data, poll.dataUpdatedAt);
   }, [onRows, poll.data, poll.dataUpdatedAt, seedAt]);
+  useEffect(() => {
+    if (spent) onSpent();
+  }, [onSpent, spent]);
   return null;
 }

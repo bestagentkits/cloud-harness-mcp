@@ -38,7 +38,9 @@ to, reload the list.
 While a listed trace is still running, the rows refresh every few seconds and stop as
 soon as no trace is running or you navigate away. A refresh leaves the filter form and
 the KPI strip as they are, so a filter you are typing is not lost; the strip is labelled
-with the time it was computed.
+with the time it was computed. Returning to the browser tab does not read the list
+again. Refreshing stops after 10 minutes, on the list and on an open trace; reload the
+page to follow a longer run.
 
 ## One trace
 

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildSpanTree, loadMoreError, spanFacts, traceCost, traceCount, traceDetailOf, traceDuration, traceExportHref, traceLatency,
-  traceListOf, traceListParams, traceStateLabel, traceStateTone, type TraceSpan, traceWindowSince, waterfallBars
+  TRACE_POLL_MAX_REFRESHES, traceListOf, traceListParams, tracePollAllowed, traceStateLabel, traceStateTone, type TraceSpan, traceWindowSince,
+  waterfallBars
 } from './trace-model';
 import { traceFilterKey } from './trace-search';
 
@@ -138,5 +139,14 @@ describe('span tree and waterfall', () => {
     expect(spanFacts(span(0))).toEqual(['unknown in · unknown out', 'unknown', 'TTFT unknown']);
     expect(spanFacts(span(1, { kind: 'tool_call', errorClass: 'timeout', inputDigest: `sha256:${'f'.repeat(64)}`, attributes: { retry_count: 2 } })))
       .toEqual(['2 retry', 'error: timeout', `input sha256:${'f'.repeat(12)}…`]);
+  });
+});
+
+describe('live refresh budget', () => {
+  it('allows the classic 120 refreshes after the view mounted', () => {
+    expect(TRACE_POLL_MAX_REFRESHES).toBe(120);
+    expect(tracePollAllowed(7, 7)).toBe(true);
+    expect(tracePollAllowed(7 + 119, 7)).toBe(true);
+    expect(tracePollAllowed(7 + 120, 7)).toBe(false);
   });
 });

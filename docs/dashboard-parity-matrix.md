@@ -563,7 +563,7 @@ named owners. In React each poller has exactly one owner (a query
 | T8–T10 | combobox search, knowledge preview, skills search | debounces | — | keep the values from the owners | P3/P4 |
 | T11–T13 | toast removal, update cue, copy chip revert | one-shot timeouts | — | keep (Motion only for dialogs and toasts) | P2 |
 | T15 | `refreshApprovalsBadge` | no timer; only on Overview, Activity and Approvals loads | stale badge (R13) | invalidate after approve/reject and on window focus | P3 |
-| T16 | `createTracesView` (trace list and detail; the agent panel reads once and does not poll) | the shell's one polling controller, only while a shown trace is `RUNNING`; a failed read stops it | — | query `refetchInterval` while running, stop on a terminal state and unmount | P4c |
+| T16 | `createTracesView` (trace list and detail; the agent panel reads once and does not poll) | the shell's one polling controller, only while a shown trace is `RUNNING`, at most `POLL_MAX_ATTEMPTS` (120 polls, 10 minutes at 5 s); a failed read stops it | — | query `refetchInterval` while running, stop on a terminal state, a failed read, unmount and after the same 120 refreshes (`TRACE_POLL_MAX_REFRESHES`); the list's first page and a finished trace are never re-read on focus or reconnect | P4c |
 | T17 | `inboxStatus` / `updateInboxBadge` | no timer; read once per document and updated by the inbox page | — | one query shared by the nav badge and the page, invalidated after mark-read | P4c |
 
 Navigation read baseline. `apps/dashboard/e2e/navigation-budget.spec.ts` tours

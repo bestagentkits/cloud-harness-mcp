@@ -295,6 +295,18 @@ export function spanFacts(span: TraceSpan): string[] {
   return facts;
 }
 
+/**
+ * The live refresh budget of one trace view, as the classic poller's `POLL_MAX_ATTEMPTS`:
+ * 120 refreshes (10 minutes at the live interval) after the view mounted. A run that is still
+ * going after that keeps its last rows until the operator reloads.
+ */
+export const TRACE_POLL_MAX_REFRESHES = 120;
+
+/** Whether a live view may refresh again: `reads` is its query's data update count now, `atMount` the count when the view mounted. */
+export function tracePollAllowed(reads: number, atMount: number): boolean {
+  return reads - atMount < TRACE_POLL_MAX_REFRESHES;
+}
+
 /** The message for a list read that failed while paging further. */
 export function loadMoreError(error: unknown): string {
   const code = record(error).code;
