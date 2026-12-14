@@ -282,6 +282,20 @@ describe('inbound OAuth grant settings', () => {
     expect(audits).toEqual([]);
   });
 
+  it('never shows, audits or replaces a provider entry that is not an absolute URI', async () => {
+    for (const malformed of ['not-a-uri', 'relative/callback', '://missing-scheme', 'https:']) {
+      const provider = new FakeProvider({ oauthEnabled: true, grantSeconds: MAX, tokenLifetimeSeconds: 900, explicit: true });
+      provider.redirectUris = ['https://claude.ai/api/mcp/auth_callback', malformed];
+      const { settings, audits } = service(provider);
+      const view = OAuthGrantSettingsViewSchema.parse(await settings.view());
+      expect(view.redirectUris, malformed).toMatchObject({ canWrite: false, uris: null, readOnlyReason: expect.stringMatching(/not an absolute URI/) });
+      await expect(settings.updateRedirectUris('owner', { uris: ['https://claude.ai/api/mcp/auth_callback'], expectedRevision: view.revision }))
+        .rejects.toMatchObject({ code: 'CONFLICT', details: { reason: 'redirect_uris_unmanageable' } });
+      expect(provider.redirectWrites).toEqual([]);
+      expect(audits).toEqual([]);
+    }
+  });
+
   it('keeps a native-app callback Cloudflare already holds when another client is added', async () => {
     const provider = new FakeProvider({ oauthEnabled: true, grantSeconds: MAX, tokenLifetimeSeconds: 900, explicit: true });
     provider.redirectUris = ['com.example.app:/oauth/callback'];
