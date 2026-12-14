@@ -134,8 +134,8 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
     read: { path: '/packages' }
   },
   {
-    id: 'terminals', path: '/terminals', label: 'Terminals', group: 'operate', title: 'Terminals', icon: SquareTerminalIcon, nav: false, navParent: 'workspaces', palette: true,
-    help: 'Every live workspace terminal, with its size, age, and idle expiry.', paletteHint: 'Live workspace terminals and their idle expiry',
+    id: 'terminals', path: '/terminals', label: 'Terminals', group: 'operate', title: 'Terminals', icon: SquareTerminalIcon, nav: true, palette: true,
+    help: 'The Terminal Hub: every live workspace terminal, with its size, age and idle expiry; open any of them in the terminal dock.', paletteHint: 'Terminal Hub: live workspace terminals and the dock',
     read: { path: '/terminals' }
   },
   {

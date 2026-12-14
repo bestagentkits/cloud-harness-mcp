@@ -1,20 +1,17 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { Section } from '@/components/data/section';
-import { StatusBadge, type StatusTone } from '@/components/data/status-badge';
+import { StatusBadge } from '@/components/data/status-badge';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { toast } from '@/components/ui/toast-store';
 import { bffKey, bffPath, bffQuery } from '@/lib/bff-query';
 import { mutationErrorText } from '@/lib/bff-mutation';
-import { terminalController } from './terminal-controller';
-import { terminalAge, terminalIdleExpiry, terminalSize, terminalsOf } from './terminal-model';
-import { type TerminalPhase, TERMINAL_RELEASE_SHORTCUT, terminalStatusDetail, terminalStatusLabel, type TerminalView } from './terminal-protocol';
-
-const PHASE_TONE: Record<TerminalPhase, StatusTone> = {
-  idle: 'neutral', connecting: 'info', running: 'success', exited: 'neutral', closed: 'neutral', timed_out: 'danger', failed: 'danger', lost: 'danger', error: 'danger'
-};
+import { openTerminalDock } from '@/lib/terminal-dock';
+import { terminalController, terminalOwner } from './terminal-controller';
+import { PHASE_TONE, terminalAge, terminalIdleExpiry, terminalSize, terminalsOf } from './terminal-model';
+import { TERMINAL_RELEASE_SHORTCUT, terminalStatusDetail, terminalStatusLabel, type TerminalView } from './terminal-protocol';
 
 type Pending = 'close' | 'new' | undefined;
 
@@ -28,6 +25,11 @@ type Pending = 'close' | 'new' | undefined;
  * The surface carries `data-terminal`, so global shortcuts ignore keys typed into the shell;
  * Ctrl+Shift+F6 moves focus out to the New session button. In a multi-repository workspace a
  * new session starts in the selected checkout (`repositoryId`); re-attaching keeps the shell's own.
+ *
+ * The terminal dock can show the same controller. Only the view mounted last holds the emulator;
+ * the other says where the shell is shown and offers Show here, so one shell never has two
+ * readers or resizers. A running terminal that a dock tab reads is offered as Show in dock
+ * instead of a second re-attach.
  */
 export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId: string; repositoryId?: string }) {
   const controller = terminalController(workspaceId);
@@ -37,6 +39,7 @@ export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId:
   const queryClient = useQueryClient();
   const surface = useRef<HTMLDivElement>(null);
   const newButton = useRef<HTMLButtonElement>(null);
+  const viewId = useId();
   const [pending, setPending] = useState<Pending>();
   const started = state.phase !== 'idle';
   const running = state.phase === 'running';
@@ -44,9 +47,10 @@ export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId:
   useEffect(() => {
     const container = surface.current;
     if (!container) return undefined;
-    return controller.mount(container, () => newButton.current?.focus());
-  }, [controller]);
+    return controller.mount(container, () => newButton.current?.focus(), viewId);
+  }, [controller, viewId]);
 
+  const elsewhere = started && state.shownIn !== undefined && state.shownIn !== viewId;
   const offers = terminalsOf(list.data?.data).filter((terminal) => terminal.status === 'running' && terminal.terminalId !== controller.terminalId);
   const showOffers = offers.length > 0 && !running && !state.starting;
   const refreshList = () => { void queryClient.invalidateQueries({ queryKey: bffKey(listPath, {}) }); };
@@ -83,11 +87,21 @@ export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId:
                     <span className="font-mono break-all">{terminal.terminalId}</span>{' '}
                     <small className="text-muted-foreground">{terminalSize(terminal)} · started {terminalAge(terminal.createdAt)} ago · idle expiry {terminalIdleExpiry(terminal)}{typeof terminal.cwd === 'string' && terminal.cwd !== '' && terminal.cwd !== '.' ? <> · in <span className="font-mono">{terminal.cwd}</span></> : null}</small>
                   </span>
-                  <Button size="sm" variant="outline" onClick={() => void start(terminal)}>Re-attach<span className="sr-only"> {terminal.terminalId}</span></Button>
+                  {terminalOwner(terminal.terminalId)
+                    ? <Button size="sm" variant="outline" onClick={() => openTerminalDock({ workspaceId, terminalId: terminal.terminalId })}>Show in dock<span className="sr-only"> {terminal.terminalId}</span></Button>
+                    : <Button size="sm" variant="outline" onClick={() => void start(terminal)}>Re-attach<span className="sr-only"> {terminal.terminalId}</span></Button>}
                 </li>
               ))}
             </ul>
           </div>
+        )
+        : null}
+      {elsewhere
+        ? (
+          <p className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm" data-testid="terminal-shown-elsewhere">
+            <span className="text-muted-foreground">This terminal is shown in the terminal dock. Its output and keys go there.</span>
+            <Button size="sm" variant="outline" onClick={() => controller.showIn(viewId)}>Show here</Button>
+          </p>
         )
         : null}
       <div
@@ -95,7 +109,7 @@ export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId:
         data-terminal=""
         role="group"
         aria-label="Terminal"
-        hidden={!started}
+        hidden={!started || elsewhere}
         onClick={() => controller.focus()}
         className="h-[28rem] overflow-hidden rounded-md border bg-surface p-2"
       />

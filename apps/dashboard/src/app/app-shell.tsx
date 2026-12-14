@@ -1,6 +1,6 @@
 import { useRouterState } from '@tanstack/react-router';
-import { BotMessageSquareIcon, CommandIcon, LogOutIcon, MenuIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PictureInPicture2Icon, XIcon } from 'lucide-react';
-import { lazy, type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { BotMessageSquareIcon, CommandIcon, LogOutIcon, MenuIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PictureInPicture2Icon, SquareTerminalIcon, XIcon } from 'lucide-react';
+import { lazy, type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ClassicDashboardLink } from '@/components/feedback/classic-dashboard-link';
 import { NavProgress } from '@/components/feedback/nav-progress';
 import { DisplayNameChip } from '@/components/layouts/display-name-chip';
@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { usePreferences } from '@/lib/preferences';
 import { rememberWorkspace } from '@/lib/recent-workspaces';
+import { DOCK_SHORTCUT_LABEL, dockSnapshot, subscribeDock, toggleTerminalDock } from '@/lib/terminal-dock';
 import { useOpenedOnce } from '@/lib/use-opened-once';
 import { cn } from '@/lib/utils';
 import { documentTitle, PRODUCT_NAME } from './page-registry';
@@ -26,6 +27,9 @@ const loadDrawer = () => import('@/components/layouts/mobile-nav-drawer');
 const MobileNavDrawer = lazy(loadDrawer);
 const loadAssistant = () => import('@/features/assistant/dewee-webchat');
 const DeweeAssistant = lazy(loadAssistant);
+// The dock, its terminal controller and xterm load on first use; the shell keeps only the button.
+const loadDock = () => import('@/features/terminal-dock/terminal-dock');
+const TerminalDock = lazy(loadDock);
 
 /**
  * Persistent frame: skip link, collapsible sidebar (a drawer on small screens), top bar,
@@ -59,6 +63,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     setDockedSeen(docked);
     setPaneOpen(docked && assistantSignal > 0);
   }
+  const dock = useSyncExternalStore(subscribeDock, dockSnapshot);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const pathname = useRouterState({ select: (state) => state.matches[state.matches.length - 1]?.pathname ?? '' });
@@ -81,6 +86,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const openPalette = useCallback((open: boolean) => { if (open) setPaletteLoaded(true); setPaletteOpen(open); }, []);
   const shortcuts = useMemo(() => ({
     togglePalette: () => { setPaletteLoaded(true); setPaletteOpen((open) => !open); },
+    toggleDock: toggleTerminalDock,
     toggleSidebar,
     // The search box is hidden on small screens; then `/` stays an ordinary key.
     focusSearch: () => {
@@ -157,6 +163,25 @@ export function AppShell({ children }: { children: ReactNode }) {
               </TooltipTrigger>
               <TooltipContent>Assistant: ask, navigate, prepare changes you confirm</TooltipContent>
             </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  id="terminal-dock-trigger"
+                  variant="ghost"
+                  size="icon"
+                  className="size-8"
+                  aria-label="Terminal dock"
+                  aria-expanded={dock.open}
+                  {...(dock.loaded ? { 'aria-controls': 'terminal-dock' } : {})}
+                  aria-keyshortcuts="Control+Shift+Backquote"
+                  onPointerEnter={() => { void loadDock(); }}
+                  onClick={toggleTerminalDock}
+                >
+                  <SquareTerminalIcon aria-hidden="true" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Workspace terminals ({DOCK_SHORTCUT_LABEL}); hiding keeps them running</TooltipContent>
+            </Tooltip>
             <ThemeToggle />
             <DisplayPreferencesButton />
             <DisplayNameChip current={page?.id === 'profile'} />
@@ -176,6 +201,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <LogOutIcon className="size-3.5" aria-hidden="true" />Sign out
           </a>
         </footer>
+        {dock.loaded ? <Suspense fallback={null}><TerminalDock /></Suspense> : null}
       </div>
       {paletteLoaded ? (
         <Suspense fallback={null}>

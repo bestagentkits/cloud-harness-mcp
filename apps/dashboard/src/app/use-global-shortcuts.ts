@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { isDockShortcut } from '@/lib/terminal-dock';
 
 /** Terminal surfaces own every keystroke (xterm.js, or any element marked `data-terminal`). */
 export function isInTerminal(target: EventTarget | null): boolean {
@@ -13,6 +14,8 @@ export function isEditable(target: EventTarget | null): boolean {
 export type ShortcutHandlers = {
   /** Ctrl/Cmd+K, also from text fields (it is not a text-editing chord), never from a terminal. */
   togglePalette: () => void;
+  /** Ctrl+Shift+Backquote, also from text fields, never from a terminal: show or hide the terminal dock. */
+  toggleDock: () => void;
   /** `[` outside text fields and terminals. */
   toggleSidebar: () => void;
   /** `/` outside text fields and terminals; returns false (the key is left alone) when no search box is visible. */
@@ -32,6 +35,11 @@ export function useGlobalShortcuts(handlers: ShortcutHandlers): void {
       if (key === 'k' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
         event.preventDefault();
         handlers.togglePalette();
+        return;
+      }
+      if (isDockShortcut(event)) {
+        event.preventDefault();
+        handlers.toggleDock();
         return;
       }
       if (event.ctrlKey || event.metaKey || event.altKey || isEditable(event.target)) return;

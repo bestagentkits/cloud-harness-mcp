@@ -9,6 +9,7 @@ import { registeredPaletteEntries, usePageActionsVersion } from '@/lib/page-acti
 import { pageReadQuery } from '@/lib/page-read';
 import { registeredPrimaryAction } from '@/lib/page-primary-action';
 import { readRecentWorkspaces } from '@/lib/recent-workspaces';
+import { DOCK_SHORTCUT_LABEL, toggleTerminalDock } from '@/lib/terminal-dock';
 import type { ThemePreference } from '@/lib/preferences';
 import { chooseTheme } from '@/lib/theme-preference';
 
@@ -48,6 +49,8 @@ export default function CommandPalette({ open, onOpenChange, onToggleSidebar, on
   const registryVersion = usePageActionsVersion();
   // Set when a command navigated, so closing focuses the new page heading, not the trigger.
   const [navigated, setNavigated] = useState(false);
+  // Set when the dock command ran: the dock takes focus when it opens, the header button when it hides.
+  const [dockToggled, setDockToggled] = useState(false);
   const workspaces = useQuery({ ...pageReadQuery('workspaces', {}), enabled: open });
   const items = useMemo<PaletteItem[]>(() => {
     const go = (to: string) => { setNavigated(true); onOpenChange(false); void router.navigate({ to }); };
@@ -78,6 +81,7 @@ export default function CommandPalette({ open, onOpenChange, onToggleSidebar, on
     const actions: PaletteItem[] = [
       ...pageActions,
       { value: 'action:assistant', label: 'Ask the assistant', hint: 'Dewee', keywords: 'chat ai agent help', section: 'Actions', run: close(onOpenAssistant) },
+      { value: 'action:terminal-dock', label: 'Toggle terminal dock', hint: DOCK_SHORTCUT_LABEL, keywords: 'terminal shell console dock workspace', section: 'Actions', run: () => { setDockToggled(true); onOpenChange(false); toggleTerminalDock(); } },
       { value: 'action:sidebar', label: 'Toggle sidebar', hint: '[', section: 'Actions', run: () => { onOpenChange(false); onToggleSidebar(); } },
       { value: 'action:theme-light', label: 'Use light theme', section: 'Actions', run: () => setTheme('light') },
       { value: 'action:theme-dark', label: 'Use dark theme', section: 'Actions', run: () => setTheme('dark') },
@@ -95,6 +99,13 @@ export default function CommandPalette({ open, onOpenChange, onToggleSidebar, on
         showCloseButton={false}
         // Navigation moves focus to the new page heading; do not pull it back to the trigger.
         onCloseAutoFocus={(event) => {
+          if (dockToggled) {
+            setDockToggled(false);
+            event.preventDefault();
+            const dock = document.getElementById('terminal-dock');
+            (dock && !dock.hidden ? dock : document.getElementById('terminal-dock-trigger'))?.focus({ preventScroll: true });
+            return;
+          }
           if (!navigated) return;
           setNavigated(false);
           event.preventDefault();

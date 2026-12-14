@@ -11,6 +11,7 @@ const API = '/dashboard/api/v1';
 const ws = `/workspaces/${WORKSPACE_ID}`;
 // A well-formed id, so these writes pass the route's own validation and reach the runner.
 const ARTIFACT_ID = `art_${'a'.repeat(24)}`;
+const TERMINAL = `${ws}/terminals/term_${'a'.repeat(24)}`;
 
 const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body: unknown; reachesRunner?: true }> = [
   { area: 'files', method: 'PUT', path: `${ws}/files/content`, body: { path: 'a.txt', content: 'x', expectedSha256: 'a'.repeat(64) } },
@@ -33,6 +34,12 @@ const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; 
   { area: 'inbox mark read', method: 'POST', path: '/inbox/read', body: { notificationIds: [`ntf_${'a'.repeat(32)}`] } },
   { area: 'inbox mark all', method: 'POST', path: '/inbox/read', body: { all: true, through: 1 } },
   { area: 'notification preferences', method: 'PUT', path: '/notification-preferences', body: { preferences: [{ channel: 'github', kind: 'agent.failed', enabled: false }] } },
+  // The terminal dock, the cockpit Terminal tab and the Terminal Hub share these writes.
+  { area: 'terminal open', method: 'POST', path: `${ws}/terminals`, body: { cols: 80, rows: 24 } },
+  { area: 'terminal open in a repository', method: 'POST', path: `${ws}/terminals`, body: { cols: 80, rows: 24, repositoryId: 'api' } },
+  { area: 'terminal input', method: 'POST', path: `${TERMINAL}/input`, body: { data: 'bHMK' } },
+  { area: 'terminal resize', method: 'POST', path: `${TERMINAL}/resize`, body: { cols: 100, rows: 30 } },
+  { area: 'terminal close', method: 'POST', path: `${TERMINAL}/close`, body: {} },
   { area: 'agent policy simulate', method: 'POST', path: '/agent-policies/simulate', body: { action: { version: 1, actionClass: 'read', repository: 'acme/rocket' } } }
 ];
 
