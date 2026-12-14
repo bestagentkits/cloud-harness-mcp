@@ -1,17 +1,17 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { SearchXIcon } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { DetailList } from '@/components/data/detail-list';
 import { Section } from '@/components/data/section';
 import { StatusBadge } from '@/components/data/status-badge';
 import { AsyncStatus } from '@/components/feedback/async-status';
 import { EmptyState } from '@/components/feedback/empty-state';
 import { Button } from '@/components/ui/button';
-import { AgentTracesPanel } from '@/features/traces/agent-traces-panel';
 import { ApiError } from '@/lib/api-client';
 import { POLL_INTERVALS } from '@/lib/query-client';
 import { formatDateTime } from '@/lib/format';
+import { tracesShown, useTracesStatus } from '@/lib/traces-status';
 import { agentLogKey, useAgentLogTail } from './agent-log-tail';
 import { AgentLogs } from './agent-logs';
 import { AgentMessageForm } from './agent-message-form';
@@ -20,6 +20,9 @@ import { type Agent, agentTtl, isControllableAgent, isLiveAgent } from './agent-
 import { AgentMissionSection } from './agent-mission';
 import { agentDetailQuery, type AgentDetailEnvelope, agentResultQuery } from './agent-queries';
 import { AgentUsage } from './agent-usage';
+
+// The panel (its waterfall and trace model) loads only on a server that records traces.
+const AgentTracesPanel = lazy(() => import('@/features/traces/agent-traces-panel').then((module) => ({ default: module.AgentTracesPanel })));
 
 /**
  * One agent: overview, usage against its budget, its mission (pool, worktree, verification),
@@ -43,6 +46,7 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
   const scope = workspaceId ?? agent?.workspaceId;
   // Started beside the detail read, as the classic page read both at once.
   const logs = useAgentLogTail(agentId, workspaceId, { poll: follow && live });
+  const tracesOn = tracesShown(useTracesStatus().data);
 
   const invalidate = useCallback(() => Promise.all([
     queryClient.invalidateQueries({ queryKey: agentDetailQuery(agentId, workspaceId).queryKey }),
@@ -78,7 +82,7 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
             <AgentOverview agent={current} />
             <AgentUsage agent={current} />
             <AgentMissionSection agent={current} workspaceId={workspaceId} invalidate={invalidate} />
-            <AgentTracesPanel agentId={agentId} />
+            {tracesOn ? <Suspense fallback={null}><AgentTracesPanel agentId={agentId} /></Suspense> : null}
             <AgentLogs logs={logs} live={live} follow={follow} onFollowChange={setFollow} />
             <Section title="Messages" id="agent-messages" description={isControllableAgent(current.status) ? 'Send the running agent a steering message or queue a follow-up.' : undefined}>
               {isControllableAgent(current.status)
