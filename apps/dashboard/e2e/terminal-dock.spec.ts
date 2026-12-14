@@ -342,6 +342,18 @@ test('keys inside a dock terminal stay in the shell, including the dock and pale
   await expect(dock(page).getByRole('button', { name: /^Full page/ })).toBeFocused();
   await shortcut(page);
   await expect(dock(page)).toBeHidden();
+  // Hiding from inside the dock returns focus to the header button, as the X button does.
+  await expect(trigger(page)).toBeFocused();
+  // And it leaves the full-window mode, so the next open is docked again.
+  await shortcut(page);
+  await dock(page).getByRole('button', { name: 'Expand terminal dock to the full window' }).click();
+  await expect(dock(page)).toHaveAttribute('data-expanded', 'true');
+  await shortcut(page);
+  await expect(dock(page)).toBeHidden();
+  await expect(trigger(page)).toBeFocused();
+  await trigger(page).click();
+  await expect(dock(page)).toBeVisible();
+  await expect(dock(page)).not.toHaveAttribute('data-expanded');
 });
 
 test('on a phone the dock fits the width, resizes from the keyboard and expands to the full window', async ({ page }) => {

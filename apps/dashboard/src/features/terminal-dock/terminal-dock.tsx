@@ -58,24 +58,25 @@ export default function TerminalDock() {
     for (const request of takeDockRequests()) showDockRequest(request);
   }, [dock.open, dock.requests]);
 
-  // Opening moves focus into the dock; hiding returns it to the header button.
+  // Opening moves focus into the dock. Hiding, by any route (the X button, Escape, the shortcut
+  // or the command palette), leaves the full-window mode and, when focus was inside the dock or
+  // fell to the page, returns it to the header button.
   const wasOpen = useRef(false);
   useEffect(() => {
     if (dock.open && !wasOpen.current) region.current?.focus({ preventScroll: true });
+    if (!dock.open && wasOpen.current) {
+      setExpanded(false);
+      const focused = document.activeElement;
+      if (!focused || focused === document.body || region.current?.contains(focused)) focusTrigger();
+    }
     wasOpen.current = dock.open;
   }, [dock.open]);
-
-  function hide() {
-    hideTerminalDock();
-    setExpanded(false);
-    focusTrigger();
-  }
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     // Escape belongs to the shell inside a terminal, and to a dialog the dock opened.
     if (event.key !== 'Escape' || event.defaultPrevented || isInTerminal(event.target) || !region.current?.contains(event.target as Node)) return;
     event.preventDefault();
-    hide();
+    hideTerminalDock();
   }
 
   function onTabKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
@@ -147,7 +148,7 @@ export default function TerminalDock() {
               type="button"
               role="tab"
               aria-selected={tab.id === activeId}
-              aria-controls={`${tab.id}-panel`}
+              aria-controls={dock.open && tab.id === activeId ? `${tab.id}-panel` : undefined}
               tabIndex={tab.id === activeId || (!active && index === 0) ? 0 : -1}
               onClick={() => selectDockTab(tab.id)}
               onKeyDown={(event) => onTabKey(event, index)}
@@ -164,7 +165,7 @@ export default function TerminalDock() {
           <Button variant="ghost" size="icon" className="size-8" aria-pressed={expanded} aria-label={expanded ? 'Restore terminal dock size' : 'Expand terminal dock to the full window'} title={expanded ? 'Restore' : 'Expand'} onClick={() => setExpanded((value) => !value)}>
             {expanded ? <Minimize2Icon aria-hidden="true" /> : <Maximize2Icon aria-hidden="true" />}
           </Button>
-          <Button variant="ghost" size="icon" className="size-8" aria-label="Hide terminal dock" aria-keyshortcuts="Control+Shift+Backquote" title={`Hide (${DOCK_SHORTCUT_LABEL}); shells keep running`} onClick={hide}>
+          <Button variant="ghost" size="icon" className="size-8" aria-label="Hide terminal dock" aria-keyshortcuts="Control+Shift+Backquote" title={`Hide (${DOCK_SHORTCUT_LABEL}); shells keep running`} onClick={hideTerminalDock}>
             <XIcon aria-hidden="true" />
           </Button>
         </div>
