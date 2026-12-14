@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
-import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, sidebarLink, stubReads, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, SHELL_READ_PATHS, sidebarLink, stubReads, watchConsole } from './support';
 import { ENTRY_ID, JOURNAL_ID, knowledgeGraph, knowledgeList, knowledgePage2, knowledgeSearch, memoryEntry, PROJECT_ID, projectsForDialog } from './fixtures/knowledge';
 
 // Knowledge list, search, graph and the entry editor: URL-owned filters, one read per view,
@@ -18,7 +18,7 @@ function trackRequests(page: Page): string[] {
   page.on('request', (request) => {
     const url = new URL(request.url());
     const path = url.pathname.slice(API.length);
-    if (url.pathname.startsWith(`${API}/`) && !['/session', '/profile', '/preferences'].includes(path)) requests.push(`${request.method()} ${path}${url.search}`);
+    if (url.pathname.startsWith(`${API}/`) && !SHELL_READ_PATHS.includes(path)) requests.push(`${request.method()} ${path}${url.search}`);
   });
   return requests;
 }

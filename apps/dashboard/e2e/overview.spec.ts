@@ -27,7 +27,8 @@ function trackReads(page: Page): string[] {
     const url = new URL(request.url());
     if (request.method() !== 'GET' || !url.pathname.startsWith(`${API}/`)) return;
     const path = url.pathname.slice(API.length);
-    if (path !== '/session') reads.push(`${path}${url.search}`);
+    // `/profile` is a page read here (the Overview shows it); the Inbox status is the shell's.
+    if (path !== '/session' && path !== '/inbox/status') reads.push(`${path}${url.search}`);
   });
   return reads;
 }

@@ -6,7 +6,8 @@ import { expectPage, stubReads, type VisitedPage } from './support';
 // have been made exactly once: no duplicate fetch on load and no idle poller.
 
 const API = '/dashboard/api/v1';
-const SHELL_READS = new Set(['/session', '/profile', '/preferences']);
+// `/inbox/status` is the shell's once-per-document read for the Inbox entry (classic `inboxStatus`).
+const SHELL_READS = new Set(['/session', '/profile', '/preferences', '/inbox/status']);
 
 type PageCase = { path: string; pageId: VisitedPage | 'audit' | 'profile'; title: string };
 

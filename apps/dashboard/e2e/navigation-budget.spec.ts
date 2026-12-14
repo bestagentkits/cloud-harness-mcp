@@ -11,7 +11,8 @@ import { answer, expectPage, sidebarLink, stubReads, type VisitedPage } from './
 // pollers stop the moment it is left, so a client-side tour never stacks duplicate pollers.
 
 const API = '/dashboard/api/v1';
-const SHELL_READS = new Set(['/session', '/profile', '/preferences']);
+// `/inbox/status` is the shell's once-per-document read for the Inbox entry (classic `inboxStatus`).
+const SHELL_READS = new Set(['/session', '/profile', '/preferences', '/inbox/status']);
 
 /**
  * The page reads of each classic loader (`apps/api/dashboard/dashboard.js`), without the
