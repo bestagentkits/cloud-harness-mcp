@@ -22,6 +22,7 @@ import {
   searchTools
 } from './catalog.js';
 import { redactGatewayError, sanitizeGatewayText } from './redaction.js';
+import { parseGatewayCatalog, parseGatewayCredentials } from './runner-views.js';
 import type { GatewayCatalogFilter, GatewayToolMatch, GatewayUpstreamTool } from './types.js';
 
 /**
@@ -728,19 +729,11 @@ export class McpGatewayService {
   }
 
   private catalogOf(response: RunnerResponse): CatalogView {
-    const data = response.data;
-    if (typeof data !== 'object' || data === null) return { servers: [], tools: [] };
-    const record = data as { servers?: unknown; tools?: unknown };
-    return {
-      servers: Array.isArray(record.servers) ? (record.servers as McpGatewayServerView[]) : [],
-      tools: Array.isArray(record.tools) ? (record.tools as McpGatewayToolView[]) : []
-    };
+    return parseGatewayCatalog(response);
   }
 
   private credentialsOf(response: RunnerResponse): McpGatewayResolvedCredentials | undefined {
-    const data = response.data;
-    if (typeof data !== 'object' || data === null) return undefined;
-    return data as McpGatewayResolvedCredentials;
+    return parseGatewayCredentials(response);
   }
 
   /**
