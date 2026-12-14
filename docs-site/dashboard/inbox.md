@@ -32,7 +32,8 @@ credentials, and titles are shortened and redacted.
 Notifications are newest first. Unread ones are marked **Unread**; use
 **Mark read** on one, or **Mark all read**, which covers the notifications that
 existed when you opened the page; anything written after that stays unread, even
-when it is about something that finished earlier. **Show unread only** filters the list,
+when it is about something that finished earlier. **Show unread only** filters the list
+(`/dashboard/inbox?unread=1`, so a reload or a copied link keeps the filter),
 and **Load more** pages further back. Notifications are kept for a limited time, and
 the oldest read ones are removed when the inbox grows large.
 
@@ -45,6 +46,11 @@ The **Delivery** column shows every channel the notification went to and its sta
 | sending | A delivery attempt is in progress. |
 | failed | The channel gave up after its retries; the error class is shown, for example `http_5xx`. |
 | stopped | You turned the channel off, or its MCP Events subscription ended, before it was delivered. |
+
+A notification's title opens its page only when the link is a Dashboard page; the
+**Source** and **Pull request** links open on GitHub in a new tab. A link that is
+anything else is not shown as a link. If marking fails, the notification stays unread
+and the page says it could not be marked read.
 
 ## Delivery preferences
 
@@ -62,6 +68,15 @@ kind whether it is also delivered as:
 Everything starts on. Turning a channel off stops its deliveries that are still
 pending, including an MCP Events webhook not yet sent; deliveries already made stay
 as they are.
+
+## When notifications are off or unavailable
+
+When the operator has turned notifications off, the sidebar has no **Inbox** entry and
+`/dashboard/inbox` says notifications are turned off on this instance. When the server
+cannot answer for a moment, the entry stays: the page shows the error with **Retry**
+instead of an empty inbox, and the badge shows nothing until a read succeeds. The badge
+is read once when the dashboard loads and updated whenever you open or mark the inbox;
+it does not poll.
 
 ## Troubleshooting
 
