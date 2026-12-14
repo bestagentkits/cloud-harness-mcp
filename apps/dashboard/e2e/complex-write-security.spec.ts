@@ -11,6 +11,10 @@ const API = '/dashboard/api/v1';
 const ws = `/workspaces/${WORKSPACE_ID}`;
 // A well-formed id, so these writes pass the route's own validation and reach the runner.
 const ARTIFACT_ID = `art_${'a'.repeat(24)}`;
+const CONNECTION_ID = `whc_${'a'.repeat(32)}`;
+const RULE_ID = `arl_${'a'.repeat(32)}`;
+const WORKFLOW_ID = `wfl_${'a'.repeat(32)}`;
+const DELIVERY_ID = `dlv_${'a'.repeat(32)}`;
 
 const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: string; body: unknown; reachesRunner?: true }> = [
   { area: 'files', method: 'PUT', path: `${ws}/files/content`, body: { path: 'a.txt', content: 'x', expectedSha256: 'a'.repeat(64) } },
@@ -30,6 +34,16 @@ const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; 
   { area: 'agent policy check', method: 'POST', path: '/agent-policies/global/validate', body: { document: { version: 1 }, intent: 'save' } },
   { area: 'agent policy remove', method: 'DELETE', path: `/agent-policies/projects/prj_${'a'.repeat(24)}`, body: { expectedVersion: 1, confirmWeakening: false } },
   { area: 'agent policy rollback', method: 'POST', path: '/agent-policies/revisions/apr_11111111111111111111111111111111/rollback', body: { expectedVersion: 1, confirmWeakening: false } },
+  { area: 'automation connection create', method: 'POST', path: '/automations/connections', body: { provider: 'github', name: 'acme' } },
+  { area: 'automation connection update', method: 'PATCH', path: `/automations/connections/${CONNECTION_ID}`, body: { expectedGeneration: 1, enabled: false } },
+  { area: 'automation connection rotate', method: 'POST', path: `/automations/connections/${CONNECTION_ID}/rotate-secret`, body: { expectedGeneration: 1 } },
+  { area: 'automation connection delete', method: 'DELETE', path: `/automations/connections/${CONNECTION_ID}`, body: { expectedGeneration: 1 } },
+  { area: 'automation rule create', method: 'POST', path: '/automations/rules', body: { connectionId: CONNECTION_ID, name: 'r', enabled: false, match: {}, action: {} } },
+  { area: 'automation rule update', method: 'PATCH', path: `/automations/rules/${RULE_ID}`, body: { expectedGeneration: 1, enabled: true } },
+  { area: 'automation rule delete', method: 'DELETE', path: `/automations/rules/${RULE_ID}`, body: { expectedGeneration: 1 } },
+  { area: 'automation rule preview', method: 'POST', path: `/automations/rules/${RULE_ID}/preview`, body: { sample: {} } },
+  { area: 'automation run cancel', method: 'POST', path: `/automations/workflows/${WORKFLOW_ID}/cancel`, body: {} },
+  { area: 'automation delivery replay', method: 'POST', path: `/automations/deliveries/${DELIVERY_ID}/replay`, body: { expectedState: 'PROCESSED' } },
   { area: 'agent policy simulate', method: 'POST', path: '/agent-policies/simulate', body: { action: { version: 1, actionClass: 'read', repository: 'acme/rocket' } } }
 ];
 

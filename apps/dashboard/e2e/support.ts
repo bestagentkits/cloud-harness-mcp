@@ -54,6 +54,8 @@ export const PAGES = {
   workspace: { title: 'Workspace', nav: 'workspaces' },
   agents: { title: 'Agents', nav: 'agents' },
   agent: { title: 'Agent', nav: 'agents' },
+  automations: { title: 'Automations', nav: 'automations' },
+  'automation-run': { title: 'Automation run', nav: 'automations' },
   activity: { title: 'Activity', nav: 'activity' },
   approvals: { title: 'Approvals', nav: 'approvals' },
   packages: { title: 'Packages', nav: 'packages' },
