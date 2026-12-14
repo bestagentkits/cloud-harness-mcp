@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { HarnessError, type RunnerResponse } from '@cloud-harness/contracts';
-import { parseGatewayCatalog, parseGatewayCredentials } from '../src/mcp-gateway/runner-views.js';
+import { OAuthFlowDataSchema, OAuthGrantSaveDataSchema, parseGatewayCatalog, parseGatewayCredentials, parseRunnerData } from '../src/mcp-gateway/runner-views.js';
 
 const ok = (data: unknown): RunnerResponse => ({ ok: true, message: 'ok', data, truncated: false });
 const SECRET = 'header-secret-value-that-must-never-leak';
@@ -35,7 +35,7 @@ describe('gateway runner payloads', () => {
     const error = thrown(() => parseGatewayCatalog(ok({ servers: [{ ...server, permissionDefault: 'ask' }], tools: [] })));
     expect(error.code).toBe('INTERNAL_ERROR');
     expect(error.retryable).toBe(false);
-    expect(error.message).toMatch(/does not match the API contract/);
+    expect(error.message).toMatch(/does not match the API contract at "servers\.0\.permissionDefault"/);
   });
 
   it('refuses a catalog without its lists instead of reading it as empty', () => {
@@ -52,5 +52,16 @@ describe('gateway runner payloads', () => {
     const error = thrown(() => parseGatewayCredentials(ok({ allowed: true, headers: { authorization: SECRET }, unexpected: SECRET })));
     expect(error.code).toBe('INTERNAL_ERROR');
     expect(JSON.stringify({ message: error.message, error })).not.toContain(SECRET);
+  });
+
+  it('accepts an OAuth client secret as long as a global secret may be', () => {
+    const credentials = { allowed: true, oauth: { scopes: null, clientId: 'client', clientSecret: 'x'.repeat(65_536) } };
+    expect(parseGatewayCredentials(ok(credentials))?.oauth?.clientSecret).toHaveLength(65_536);
+  });
+
+  it('types malformed OAuth flow and grant payloads instead of reading them by cast', () => {
+    expect(thrown(() => parseRunnerData(ok({ serverId: 'mcps_x' }), OAuthFlowDataSchema, 'an MCP OAuth flow')).message).toMatch(/OAuth flow .* at "blob"/);
+    expect(thrown(() => parseRunnerData(ok({}), OAuthGrantSaveDataSchema, 'a saved MCP OAuth grant')).code).toBe('INTERNAL_ERROR');
+    expect(parseRunnerData(ok({ generation: 3 }), OAuthGrantSaveDataSchema, 'a saved MCP OAuth grant')).toEqual({ generation: 3 });
   });
 });

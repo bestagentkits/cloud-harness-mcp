@@ -9,7 +9,7 @@ import type { GatewayConnectionManager } from './connection-manager.js';
 import { createOAuthFetch, type OAuthFetchOptions } from './oauth-fetch.js';
 import { DownstreamOAuthProvider, hashState } from './oauth-provider.js';
 import { sanitizeGatewayText } from './redaction.js';
-import { parseGatewayCredentials } from './runner-views.js';
+import { OAuthDisconnectDataSchema, OAuthFlowDataSchema, OAuthStatusDataSchema, parseGatewayCredentials, parseRunnerData } from './runner-views.js';
 
 /**
  * Orchestrates the explicit, user-driven parts of downstream MCP OAuth: starting an
@@ -69,7 +69,7 @@ export class McpOAuthCoordinator {
   async status(principal: RunnerPrincipalSelector, serverId: string, signal?: AbortSignal) {
     const response = await this.runner.callInternal('mcp_oauth_status', { serverId }, principal, signal);
     if (!response.ok) throw new HarnessError(response.error?.code ?? 'UNAVAILABLE', response.error?.message ?? response.message, 502, false);
-    const status = (response.data as { status: Record<string, unknown> }).status;
+    const status = parseRunnerData(response, OAuthStatusDataSchema, 'an MCP OAuth status').status;
     const state = !this.configured && status.enabled === true && status.state !== 'connected' ? 'not_configured' : status.state;
     return { ...status, state, redirectUrl: this.options.redirectUrl ?? null };
   }
@@ -168,7 +168,7 @@ export class McpOAuthCoordinator {
       const code = consumed.error?.code;
       return { serverId: null, outcome: 'error', reason: code === 'EXPIRED' ? 'expired' : code === 'NOT_FOUND' ? 'invalid_state' : 'unavailable' };
     }
-    const flow = consumed.data as { serverId: string; blob: string; expectedIssuer: string; scopes: string | null };
+    const flow = parseRunnerData(consumed, OAuthFlowDataSchema, 'an MCP OAuth flow');
     if (query.error) {
       await this.runner.callInternal('mcp_oauth_grant_mark', { serverId: flow.serverId, state: 'error', error: 'the authorization server denied the request' }, principal).catch(() => undefined);
       return { serverId: flow.serverId, outcome: 'error', reason: 'denied' };
@@ -228,7 +228,7 @@ export class McpOAuthCoordinator {
     const result = await this.runner.callInternal('mcp_oauth_disconnect', { serverId, revocation }, principal, signal);
     this.connections.invalidate(serverId);
     if (!result.ok) throw new HarnessError(result.error?.code ?? 'UNAVAILABLE', result.error?.message ?? result.message, 502, false);
-    return { disconnected: (result.data as { disconnected?: boolean } | undefined)?.disconnected === true, revocation };
+    return { disconnected: parseRunnerData(result, OAuthDisconnectDataSchema, 'an MCP OAuth disconnect').disconnected, revocation };
   }
 
   private async revoke(
