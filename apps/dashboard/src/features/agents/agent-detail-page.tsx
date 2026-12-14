@@ -16,15 +16,16 @@ import { AgentLogs } from './agent-logs';
 import { AgentMessageForm } from './agent-message-form';
 import { AgentCancelControl } from './agent-cancel-control';
 import { type Agent, agentTtl, isControllableAgent, isLiveAgent } from './agent-model';
-import { agentDetailQuery, type AgentDetailEnvelope } from './agent-queries';
+import { AgentMissionSection } from './agent-mission';
+import { agentDetailQuery, type AgentDetailEnvelope, agentResultQuery } from './agent-queries';
 import { AgentUsage } from './agent-usage';
 
 /**
- * One agent: overview, usage against its budget, the retained log, and the message and
- * cancel controls. The classic page had no poll; here Follow (off by default, so a plain
- * visit costs the classic page's two reads) keeps the status and the log tail live while
- * the agent can still change, at the live interval, one owner each: this detail query and
- * the log tail query. Both stop on a terminal state, when Follow is turned off and when the
+ * One agent: overview, usage against its budget, its mission (pool, worktree, verification),
+ * the retained log, and the message and cancel controls. The classic page had no poll; here
+ * Follow (off by default, so a plain visit costs the classic page's two reads) keeps the
+ * status and the log tail live while the agent can still change, at the live interval, one
+ * owner each: this detail query and the log tail query. Both stop on a terminal state, when Follow is turned off and when the
  * page unmounts.
  */
 export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; workspaceId: string | undefined }) {
@@ -43,6 +44,7 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
 
   const invalidate = useCallback(() => Promise.all([
     queryClient.invalidateQueries({ queryKey: agentDetailQuery(agentId, workspaceId).queryKey }),
+    queryClient.invalidateQueries({ queryKey: agentResultQuery(agentId, workspaceId).queryKey }),
     queryClient.invalidateQueries({ queryKey: agentLogKey(agentId, workspaceId) })
   ]), [agentId, queryClient, workspaceId]);
 
@@ -73,6 +75,7 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
           <div className="grid gap-(--stack-gap) animate-in fade-in-0 duration-(--motion-base)">
             <AgentOverview agent={current} />
             <AgentUsage agent={current} />
+            <AgentMissionSection agent={current} workspaceId={workspaceId} invalidate={invalidate} />
             <AgentLogs logs={logs} live={live} follow={follow} onFollowChange={setFollow} />
             <Section title="Messages" id="agent-messages" description={isControllableAgent(current.status) ? 'Send the running agent a steering message or queue a follow-up.' : undefined}>
               {isControllableAgent(current.status)
@@ -119,6 +122,15 @@ function AgentOverview({ agent }: { agent: Agent }) {
         { label: 'Started', value: agent.startedAt ? formatDateTime(agent.startedAt) : 'Not reported' },
         { label: 'Finished', value: agent.terminalAt ? formatDateTime(agent.terminalAt) : 'Still running or not reported' },
         { label: 'Expires', value: agent.expiresAt ? `${formatDateTime(agent.expiresAt)} (${agentTtl(agent)})` : 'Not reported' },
+        ...(agent.status === 'WAITING_FOR_HUMAN' ? [{
+          label: 'Waiting for',
+          value: <Link to="/approvals" className="hover:underline">Your decision on {agent.pendingApprovalId ?? 'a held tool call'} in Approvals</Link>
+        }] : []),
+        ...(agent.continuedBy ? [{
+          label: 'Continued by',
+          mono: true,
+          value: <Link to="/agents/$agentId" params={{ agentId: agent.continuedBy }} search={agent.workspaceId ? { workspaceId: agent.workspaceId } : {}} className="hover:underline">{agent.continuedBy}</Link>
+        }] : []),
         { label: 'Terminal reason', value: agent.terminalReason ?? 'Not reported' },
         { label: 'Outcome', value: agent.outcomeUnknown === true ? 'Unknown — no terminal state was recorded' : 'Reported' },
         { label: 'Allowed proxy operations', value: operations }

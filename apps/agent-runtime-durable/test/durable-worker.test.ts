@@ -157,6 +157,20 @@ describe('durable worker', () => {
     expect((await terminal).state).toBe('LIMIT_EXCEEDED');
   });
 
+  it.each([
+    ['429 Rate limit reached for requests', 'FAILED', 'model provider rate limited: '],
+    ['429 Token limit exceeded for this minute', 'FAILED', 'model provider rate limited: '],
+    ['503 Service Unavailable', 'FAILED', 'model provider unavailable: '],
+    ['429 model_input_budget_exhausted: input tokens budget exhausted: requested 50, remaining 10', 'LIMIT_EXCEEDED', ''],
+    ['413 model_bound_exceeded', 'LIMIT_EXCEEDED', ''],
+    ['413 Request Entity Too Large', 'FAILED', '']
+  ] as const)('classifies a model failure %s as %s', async (errorMessage, state, prefix) => {
+    const { terminal } = await run(startRecord(), [fauxAssistantMessage('', { stopReason: 'error', errorMessage })], () => undefined);
+    const result = await terminal;
+    expect(result.state).toBe(state);
+    expect(result.error).toBe(prefix + errorMessage);
+  });
+
   it('refuses to replay a coding-runtime session', async () => {
     const { terminal } = await run(startRecord({ session: { messages: [], headSha256: '0'.repeat(64) } }), [], () => undefined);
     const result = await terminal;

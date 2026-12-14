@@ -59,6 +59,10 @@ export function registerAgentPolicyRoutes(
   router.post(`${base}/revisions/:revisionId/rollback`, endpoint('policy_rollback', (request) => withPathIds(request.body, { revisionId: request.params.revisionId })));
   router.get(`${base}/diff`, endpoint('policy_diff', (request) => defined({ fromRevisionId: queryValue(request.query.from), toRevisionId: queryValue(request.query.to) })));
   router.post(`${base}/simulate`, endpoint('policy_simulate', (request) => jsonObject(request.body)));
+  // Project recipes: the owner reviews detected candidates and pins an approval to one argv and manifest digest.
+  router.get(`${base}/recipes`, endpoint('recipe_list', (request) => defined({ repository: queryValue(request.query.repository) })));
+  router.post(`${base}/recipes/approve`, endpoint('recipe_approve', (request) => jsonObject(request.body)));
+  router.post(`${base}/recipes/revoke`, endpoint('recipe_revoke', (request) => jsonObject(request.body)));
 
   function endpoint<O extends AgentPoliciesRunnerOperation>(operation: O, input: (request: DashboardRequest) => Record<string, unknown>) {
     return async (request: DashboardRequest, response: Response, next: NextFunction): Promise<void> => {

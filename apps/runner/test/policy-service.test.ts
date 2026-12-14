@@ -390,3 +390,47 @@ describe('AgentPolicyService', () => {
     expect(drafted.decision.decision).toBe('REQUIRE_APPROVAL');
   });
 });
+
+describe('AgentPolicyService project recipes', () => {
+  const DIGEST = 'f'.repeat(64);
+  const candidate = { name: 'test' as const, argv: ['npm', 'run', 'test'] as ['npm', 'run', 'test'], source: 'package.json' as const, manifestDigest: DIGEST };
+  const approval = { repository: 'acme/widgets', name: 'test', argv: ['npm', 'run', 'test'], manifestDigest: DIGEST };
+
+  it('lists, approves and revokes recipes with an audit row for each change', () => {
+    const { service, data, audits } = setup();
+    service.recipes.observe('owner', 'acme/widgets', [candidate]);
+    expect(data<{ recipes: Array<{ state: string }> }>('recipe_list', {}).recipes.map((entry) => entry.state)).toEqual(['suggested']);
+    expect(data<{ recipe: { state: string } }>('recipe_approve', approval).recipe.state).toBe('approved');
+    expect(data<{ recipes: unknown[] }>('recipe_list', { repository: 'acme/widgets' }).recipes).toHaveLength(1);
+    expect(data<{ recipe: { state: string } }>('recipe_revoke', { repository: 'acme/widgets', name: 'test' }).recipe.state).toBe('suggested');
+    expect(audits.map((entry) => [entry.action, entry.subjectId])).toEqual([
+      ['task_recipe.approved', 'acme/widgets:test'], ['task_recipe.revoked', 'acme/widgets:test']
+    ]);
+    expect(audits[0]?.details).toEqual({ repository: 'acme/widgets', name: 'test', argv: 'npm run test', manifestDigest: DIGEST });
+  });
+
+  it('maps a stale approval to CONFLICT and an unknown recipe to NOT_FOUND without auditing', () => {
+    const { service, call, audits } = setup();
+    service.recipes.observe('owner', 'acme/widgets', [candidate]);
+    expect(errorOf(call('recipe_approve', { ...approval, manifestDigest: 'e'.repeat(64) })).code).toBe('CONFLICT');
+    expect(errorOf(call('recipe_approve', { ...approval, repository: 'acme/other' })).code).toBe('NOT_FOUND');
+    expect(errorOf(call('recipe_revoke', { repository: 'acme/widgets', name: 'test' })).code).toBe('NOT_FOUND');
+    expect(errorOf(call('recipe_approve', approval, intruder)).code).toBe('NOT_FOUND');
+    expect(audits).toEqual([]);
+  });
+
+  it('refuses an argv outside the fixed templates, a mismatched name and every recipe operation while policies are off', () => {
+    const { service, call } = setup();
+    service.recipes.observe('owner', 'acme/widgets', [candidate]);
+    for (const input of [
+      { ...approval, argv: ['sh', '-c', 'npm run test'] },
+      { ...approval, argv: ['npm', 'run', 'lint'] },
+      { ...approval, argv: ['npm', 'run', 'test', '--', '-x'] },
+      { ...approval, name: 'deploy', argv: ['npm', 'run', 'deploy'] },
+      { ...approval, repository: 'Acme/Widgets' }
+    ]) expect(errorOf(call('recipe_approve', input)).code).toBe('INVALID_INPUT');
+    const off = setup({ enabled: false });
+    expect(errorOf(off.call('recipe_list', {})).code).toBe('FEATURE_DISABLED');
+    expect(errorOf(off.call('recipe_approve', approval)).code).toBe('FEATURE_DISABLED');
+  });
+});

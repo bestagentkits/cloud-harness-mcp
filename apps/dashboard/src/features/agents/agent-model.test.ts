@@ -17,7 +17,7 @@ const agent = (overrides: Partial<Agent> = {}): Agent => ({
 
 describe('agent model', () => {
   it('names every status the runner can report', () => {
-    expect(AGENT_STATUSES).toHaveLength(9);
+    expect(AGENT_STATUSES).toHaveLength(11);
     for (const status of AGENT_STATUSES) expect(agentStatusLabel(status), status).not.toBe('Unknown');
     expect(agentStatusLabel('NOPE')).toBe('Unknown');
   });

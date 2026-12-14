@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 /**
- * Coding action receipts and the coding columns of automation workflows. Receipts carry no foreign
+ * Coding action receipts, interactive coding runs (an `agent_spawn` bound to a capability preset) and
+ * the coding columns of automation workflows. Receipts carry no foreign
  * key to workspaces, agents or workflows on purpose: they stay readable after the workspace closes and
  * after its agent rows are compacted. They are purged with their workflow's retention.
  */
@@ -62,7 +63,72 @@ export function initializeCodingActionSchema(database: DatabaseSync): void {
       UNIQUE(principal_id, workflow_id, idempotency_key)
     );
     CREATE INDEX IF NOT EXISTS coding_actions_workflow ON coding_actions(workflow_id, created_at, action_id);
+    CREATE TABLE IF NOT EXISTS interactive_coding_runs (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      workspace_generation INTEGER NOT NULL,
+      agent_id TEXT NOT NULL,
+      agent_generation INTEGER NOT NULL,
+      project_id TEXT,
+      repository TEXT NOT NULL,
+      preset TEXT NOT NULL,
+      rule_snapshot_json TEXT NOT NULL,
+      resource_number INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL CHECK(state IN ('RUNNING', 'WAITING_FOR_HUMAN', 'COMPLETED', 'FAILED', 'CANCELLED')),
+      coding_phase TEXT NOT NULL,
+      coding_started_at INTEGER NOT NULL,
+      policy_revision_json TEXT NOT NULL,
+      usage_json TEXT,
+      base_oid TEXT,
+      branch TEXT,
+      commit_sha TEXT,
+      pr_number INTEGER,
+      pr_url TEXT,
+      merge_commit_sha TEXT,
+      error_code TEXT,
+      step_failures INTEGER NOT NULL DEFAULT 0,
+      push_unverified_attempts INTEGER NOT NULL DEFAULT 0,
+      approval_id TEXT,
+      approval_generation INTEGER NOT NULL DEFAULT 0,
+      waiting_since INTEGER,
+      paused_ms INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      remediates_run_id TEXT,
+      remediation_attempt INTEGER,
+      UNIQUE(owner_id, agent_id, agent_generation)
+    );
+    CREATE INDEX IF NOT EXISTS interactive_coding_runs_workspace ON interactive_coding_runs(owner_id, workspace_id);
+    CREATE INDEX IF NOT EXISTS interactive_coding_runs_state ON interactive_coding_runs(state, next_attempt_at);
+    -- The runner's record of an agent/ branch a ship run created and opened a pull request from: the only
+    -- branch a remediation run of that ship run may move, and the commit (head_sha) it must move from.
+    -- attempts counts admitted remediation runs and is never reset; holder_run_id is the run that may
+    -- move the branch now, if any; closed is set once the pull request merged.
+    CREATE TABLE IF NOT EXISTS interactive_branch_leases (
+      root_run_id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      repository TEXT NOT NULL,
+      project_id TEXT,
+      branch TEXT NOT NULL,
+      head_sha TEXT NOT NULL,
+      pr_number INTEGER NOT NULL,
+      pr_url TEXT NOT NULL,
+      ship_json TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      holder_run_id TEXT,
+      closed INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(owner_id, repository, branch)
+    );
   `);
+  const runColumns = new Set((database.prepare('PRAGMA table_info(interactive_coding_runs)').all() as { name: string }[]).map((column) => column.name));
+  for (const [name, type] of [['remediates_run_id', 'TEXT'], ['remediation_attempt', 'INTEGER']] as const) {
+    if (!runColumns.has(name)) database.exec(`ALTER TABLE interactive_coding_runs ADD COLUMN ${name} ${type}`);
+  }
   const table = database.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'automation_workflows'").get();
   if (!table) return;
   const present = new Set((database.prepare('PRAGMA table_info(automation_workflows)').all() as { name: string }[]).map((column) => column.name));

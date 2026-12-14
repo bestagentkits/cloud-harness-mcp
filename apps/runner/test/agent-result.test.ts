@@ -499,6 +499,21 @@ describe('classifyTerminalReason', () => {
     expect(classifyTerminalReason({ status: 'INTERRUPTED', terminalReason: 'runner restart interrupted agent execution' })).toBe('RUNNER_RESTART');
   });
 
+  it('classifies a provider failure the runtime named after its retries, only on FAILED', () => {
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: 'model provider rate limited: 429 Rate limit reached for requests' })).toBe('PROVIDER_RATE_LIMITED');
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: 'model provider unavailable: 503 Service Unavailable' })).toBe('PROVIDER_TRANSIENT');
+    // A provider failure is never a budget limit, and the prefix means nothing under another status.
+    expect(classifyTerminalReason({ status: 'LIMIT_EXCEEDED', terminalReason: 'model provider rate limited: 429 Too Many Requests' })).toBe('UNCLASSIFIED');
+    expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'model provider unavailable: 503' })).toBe('UNCLASSIFIED');
+    // Wrapped prose does not match: the prefix must start the reason.
+    expect(classifyTerminalReason({ status: 'FAILED', terminalReason: 'tool said: model provider rate limited: 429' })).toBe('UNCLASSIFIED');
+    // Waiting or a different model fixes throttling; a larger budget does not.
+    const none: Record<AgentEffectState, number> = { INTENT: 0, DISPATCHED: 0, APPLIED: 0, REJECTED: 0, UNKNOWN: 0 };
+    for (const terminalReason of ['model provider rate limited: 429 Too Many Requests', 'model provider unavailable: 503 Service Unavailable']) {
+      expect(agentVerdict({ status: 'FAILED', outcomeUnknown: false, terminalReason }, none, false)).toEqual({ outcome: 'FAILED', nextAction: 'INSPECT_LOGS' });
+    }
+  });
+
   it('rejects status-mismatched cancel text and wrapped upstream prose so callers cannot spoof codes', () => {
     expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'agent TTL expired' })).toBe('UNCLASSIFIED');
     expect(classifyTerminalReason({ status: 'CANCELLED', terminalReason: 'runner restart planned' })).toBe('UNCLASSIFIED');

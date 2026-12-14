@@ -26,6 +26,7 @@ import {
   readPolicyView, readValidation, savedDocument, type SimulationForm, unconfirmable
 } from './policy-model';
 import { PolicySimulation } from './policy-simulation';
+import { TaskRecipesPanel } from './task-recipes-panel';
 import { EffectivePolicyView, InheritanceTable, PolicyChanges, PolicyTable, Row, ValidationResult } from './policy-views';
 
 const OVERVIEW_PATH = '/agent-policies';
@@ -367,7 +368,7 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
               <Textarea rows={18} spellCheck={false} className="font-mono text-xs" value={draft.jsonText} onChange={(event) => setDraft({ ...draft, jsonText: event.target.value })} />
             </Field>
           ) : (
-            <PolicyFormEditor scope={scope} form={draft.form} onChange={(form) => setDraft({ ...draft, form })} typesafe={scope === 'global' ? <TypesafeHint /> : null} />
+            <PolicyFormEditor scope={scope} form={draft.form} onChange={(form) => setDraft({ ...draft, form })} typesafe={scope === 'global' ? <TypesafeHint /> : null} globalDocument={view.globalDocument} />
           )}
           <Field label="Change note" optional description="Kept in the history.">
             <Input maxLength={500} value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} />
@@ -445,6 +446,8 @@ export function AgentPoliciesPage({ scope, projectId }: { scope: PolicyScopeName
           ) : <p className="text-sm text-muted-foreground">No project narrows the global policy. Open a project to add one.</p>}
         </Section>
       ) : null}
+
+      {scope === 'global' ? <TaskRecipesPanel /> : null}
 
       {confirmState ? (
         <ConfirmDialog

@@ -15,7 +15,7 @@ When using the xAI Responses API with remote tool calling, pass the static API g
     {
       "type": "mcp",
       "mcp": {
-        "server_url": "https://api.harness.zuey.me/mcp",
+        "server_url": "https://api.harness.zuey.me/mcp?profile=core",
         "headers": {
           "Authorization": "Bearer <YOUR_DASHBOARD_API_KEY>"
         }

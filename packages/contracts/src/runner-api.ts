@@ -3,6 +3,10 @@ import { AgentIdSchema, IdempotencyKeySchema, WorkspaceIdSchema, WorkspaceNetwor
 import { ErrorCodeSchema, ToolResultSchema } from './mcp-results.js';
 import { GitHubRepositoryCreateCapabilitySchema } from './github-repository-schemas.js';
 import { AgentCheckpointSummarySchema } from './agent-checkpoints-api.js';
+import { CapabilityPresetSchema } from './capability-presets.js';
+import { MAX_PROJECT_RECIPES, TaskRecipeNameSchema, TaskRecipeRepositorySchema } from './task-recipes.js';
+import { AgentMissionSummarySchema, AgentSupervisionSchema, AgentVerificationSchema, AgentWorktreeSchema } from './agent-missions-api.js';
+import { FailureDiagnosisSchema } from './decision-plane.js';
 
 /**
  * The API tells the runner how long it waits for one request (its `requestTimeoutMs`), so work that answers with
@@ -17,7 +21,7 @@ export const RunnerOperationSchema = z.enum([
   'workspace_finalize', 'workspace_repos_finalize', 'workspace_repos_list', 'workspace_repo_status', 'workspace_repo_add', 'workspace_repo_remove',
   'files_list', 'files_read', 'files_write', 'files_write_batch', 'files_apply_patch', 'files_delete', 'files_move', 'files_mkdir', 'grep_search',
   'symbols_search', 'symbols_references',
-  'exec_run', 'bash', 'shell_open', 'shell_io', 'shell_close',
+  'exec_run', 'bash', 'shell_open', 'shell_io', 'shell_close', 'task_recipe',
   'sessions_list', 'sessions_open', 'sessions_io', 'sessions_close',
   'tasks_list', 'tasks_run', 'tasks_status', 'tasks_cancel', 'tasks_graph',
   'operation_status', 'operation_cancel', 'operation_wait',
@@ -33,7 +37,7 @@ export const RunnerOperationSchema = z.enum([
   'github_action', 'github_read', 'github_repository_create', 'github_repositories_list',
   'secrets_list',
   'packages_plan', 'packages_apply', 'packages_list', 'packages_status', 'packages_rollback', 'packages_remove',
-  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list',
+  'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list', 'agent_verify',
   'model_provider_list', 'model_catalog_search', 'model_connection_verify',
   'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
   'model_spend_summary',
@@ -128,6 +132,20 @@ export const RepositoryCapabilitiesSchema = z.object({
   pullRequestsRead: z.boolean(),
   pullRequestsWrite: z.boolean()
 }).strict();
+
+/** A launchable Project as `workspace_capabilities` lists it: names and counts only, never secrets. */
+export const ProjectCapabilitySummarySchema = z.object({
+  projectId: z.string().regex(/^prj_[A-Za-z0-9_-]{20,80}$/),
+  name: z.string(),
+  hasDefaults: z.boolean(),
+  repositoryCount: z.number().int().nonnegative(),
+  environmentPinned: z.boolean(),
+  preset: CapabilityPresetSchema.nullable(),
+  profileId: z.string().nullable(),
+  /** The approved task recipes the project offers its preset agents, by repository and name. */
+  recipes: z.array(z.object({ repository: TaskRecipeRepositorySchema, name: TaskRecipeNameSchema }).strict()).max(MAX_PROJECT_RECIPES).optional()
+}).strict();
+export type ProjectCapabilitySummary = z.infer<typeof ProjectCapabilitySummarySchema>;
 
 export const WorkspaceCapabilitiesSchema = z.object({
   shell: z.boolean(),
@@ -226,7 +244,9 @@ export const WorkspaceCapabilityResultSchema = z.object({
   githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema.optional()
     .describe('Principal-level availability of github_repository_create; independent of the workspace repository'),
   workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional()
-    .describe('Lifetime limits for the next workspace_open on this instance')
+    .describe('Lifetime limits for the next workspace_open on this instance'),
+  projects: z.array(ProjectCapabilitySummarySchema).max(50).optional()
+    .describe('Active Projects this principal can launch with workspace_open({projectId}) or agent_spawn({projectId})')
 }).passthrough();
 
 /**
@@ -237,7 +257,8 @@ export const PrincipalCapabilityResultSchema = z.object({
   workspaceId: z.null(),
   repository: z.null(),
   githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema,
-  workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional()
+  workspaceLifetime: WorkspaceLifetimeCapabilitySchema.optional(),
+  projects: z.array(ProjectCapabilitySummarySchema).max(50).optional()
 }).strict();
 
 export type RepositoryCapabilities = z.infer<typeof RepositoryCapabilitiesSchema>;
@@ -372,7 +393,12 @@ export const AgentProxyOperationSchema = z.enum([
   'symbols_references',
   'exec_run',
   'git_status',
-  'git_diff'
+  'git_diff',
+  'files_write_batch',
+  'git_log',
+  'github_read',
+  'mission_spawn',
+  'mission_status'
 ]);
 
 /**
@@ -391,13 +417,21 @@ export const AGENT_PROXY_REPLAY_CLASS = {
   symbols_references: 'read-safe',
   git_status: 'read-safe',
   git_diff: 'read-safe',
+  git_log: 'read-safe',
+  github_read: 'read-safe',
+  mission_status: 'read-safe',
   files_write: 'conditional-write',
   files_apply_patch: 'conditional-write',
   files_mkdir: 'conditional-write',
   files_delete: 'destructive',
   files_move: 'destructive',
   // A command's effect cannot be observed afterwards, so a lost outcome always stays unknown.
-  exec_run: 'destructive'
+  exec_run: 'destructive',
+  // Several files land together; a lost outcome is not reconciled file by file, so it stays unknown.
+  files_write_batch: 'destructive',
+  // A spawned child cannot be observed from the workspace, so a lost outcome stays unknown; the spawn's
+  // idempotency key still lets the agent's identical retry return the same child instead of a second one.
+  mission_spawn: 'destructive'
 } as const satisfies Record<z.infer<typeof AgentProxyOperationSchema>, AgentProxyReplayClass>;
 
 /**
@@ -420,7 +454,12 @@ export const AgentStatusSchema = z.enum([
   'CANCELLED',
   'TIMED_OUT',
   'LIMIT_EXCEEDED',
-  'INTERRUPTED'
+  'INTERRUPTED',
+  // Parked: a tool call waits on an owner approval; the runtime and its model lease are released and the
+  // agent is continued by a new agent after an approve. Not terminal.
+  'WAITING_FOR_HUMAN',
+  // Terminal: the owner approved and a continuation (continuedBy) carries the work on.
+  'CONTINUED'
 ]);
 
 export const AgentMessageModeSchema = z.enum(['steer', 'followUp']);
@@ -455,9 +494,19 @@ export const AgentTerminalReasonCodeSchema = z.enum([
   'USAGE_RECORDS_EXHAUSTED',
   'SESSION_SIZE_EXCEEDED',
   'GATEWAY_BUDGET_REFUSED',
+  'PROVIDER_RATE_LIMITED',
+  'PROVIDER_TRANSIENT',
   'RUNTIME_EXITED',
   'RUNNER_STOPPING',
   'RUNNER_RESTART',
+  // A parked agent's approval was denied, expired, or no longer matched the action when it resumed.
+  'APPROVAL_DENIED',
+  'APPROVAL_EXPIRED',
+  'APPROVAL_STALE',
+  // The runner ended a run that kept repeating the same failing tool call (the stuck-loop guard).
+  'STUCK_LOOP',
+  // The shared budget pool or wall-clock deadline of the agent's mission ended it.
+  'MISSION_DEADLINE',
   'UNCLASSIFIED'
 ]);
 
@@ -518,12 +567,52 @@ export const AgentRuntimeKindSchema = z.enum(['pi-coding', 'pi-durable']);
 export type AgentRuntimeKind = z.infer<typeof AgentRuntimeKindSchema>;
 
 /**
+ * How `agent_spawn` prepares dependencies on a `dependency-access` workspace before the agent starts in its
+ * network-disabled tool sandbox: `auto` installs the npm lockfile when the checkout has one, `lockfile`
+ * requires one, and `none` installs nothing.
+ */
+export const AgentDependencyBootstrapSchema = z.enum(['auto', 'lockfile', 'none']);
+export type AgentDependencyBootstrap = z.infer<typeof AgentDependencyBootstrapSchema>;
+
+/**
  * Whether a continuation would resume unfinished work. Always false for the pi-coding runtime; for
  * pi-durable it is true when the agent ended, other than by cancellation, with unfinished tasks in
  * its session store. Nothing resumes on its own: the owner continues the agent explicitly.
  */
 export const AgentRunStatusSchema = z.object({
   resumable: z.boolean()
+}).strict();
+
+/**
+ * The policy-governed run of an agent spawned with a capability preset: its state, the runner-owned
+ * publish phase when it ships, and what it published. Present only for such an agent.
+ */
+export const AgentGovernedRunSchema = z.object({
+  runId: z.string().regex(/^wfl_[a-f0-9]{32}$/u),
+  preset: CapabilityPresetSchema,
+  state: z.enum(['RUNNING', 'WAITING_FOR_HUMAN', 'COMPLETED', 'FAILED', 'CANCELLED']),
+  phase: z.enum(['AGENT', 'VERIFY', 'COMMIT', 'PUSH', 'PR', 'MERGE', 'DONE', 'BLOCKED']),
+  ships: z.boolean(),
+  branch: z.string().max(255).nullable(),
+  commitSha: z.string().max(64).nullable(),
+  prNumber: z.number().int().positive().nullable(),
+  prUrl: z.string().max(2_048).nullable(),
+  /** Set once a `full-autonomy` run merged its pull request: the merge commit GitHub reported. */
+  mergeCommitSha: z.string().max(64).nullable(),
+  /**
+   * Why a run failed, or the outcome code of a COMPLETED `full-autonomy` run that is not merged yet:
+   * MERGE_QUEUED when its pull request entered the base branch's merge queue (mergeCommitSha stays null).
+   */
+  errorCode: z.string().max(100).nullable(),
+  /**
+   * Present only for a remediation run (`agent_spawn.remediate`): the ship run whose pull request it
+   * updates, this run's update-push attempt number on that pull request, and the instance bound.
+   */
+  remediation: z.object({
+    runId: z.string().regex(/^wfl_[a-f0-9]{32}$/u),
+    attempt: z.number().int().positive(),
+    maxAttempts: z.number().int().positive()
+  }).strict().optional()
 }).strict();
 
 export const AgentLiveStatusDataSchema = z.object({
@@ -555,7 +644,19 @@ export const AgentLiveStatusDataSchema = z.object({
   run: AgentRunStatusSchema.optional(),
   continuedFrom: AgentIdSchema.nullable().optional(),
   // Present only for an agent on a runtime other than the default pi-coding engine.
-  runtime: AgentRuntimeKindSchema.optional()
+  runtime: AgentRuntimeKindSchema.optional(),
+  // Present only for an agent spawned with a capability preset.
+  governedRun: AgentGovernedRunSchema.optional(),
+  // Present while the agent waits for an owner approval (status WAITING_FOR_HUMAN).
+  pendingApprovalId: z.string().regex(/^apv_[a-f0-9]{32}$/u).nullable().optional(),
+  // Present once an approved continuation took over (status CONTINUED).
+  continuedBy: AgentIdSchema.nullable().optional(),
+  // Present only for an agent of a mission lineage (agent_spawn.mission on its root).
+  mission: AgentMissionSummarySchema.optional(),
+  // Present only for a mission child spawned with isolation "worktree".
+  worktree: AgentWorktreeSchema.optional(),
+  // Present only while the stuck-loop guard is on and has seen a failing tool call.
+  supervision: AgentSupervisionSchema.optional()
 }).strict();
 
 export const AgentCompactedStatusDataSchema = z.object({
@@ -617,14 +718,21 @@ export const AgentListDataSchema = z.object({
 }).strict();
 
 /**
- * The runner's verdict on a finished agent. `VERIFIED` is reserved for a runner-side verifier of
- * the Definition of Done and `BLOCKED` for a mission waiting on an external decision; neither is
- * produced yet. A successful run is `UNVERIFIED`: it is never `VERIFIED` on the model's word.
+ * The runner's verdict on a finished agent. `VERIFIED` comes only from the runner-side verifier
+ * (`agent_verify`) of a mission root whose latest, still current verification PASSED: every member
+ * reconciled, every owner-pinned Definition of Done recipe exited 0, and no path check failed. A
+ * successful run without that is `UNVERIFIED`; it is never `VERIFIED` on the model's word. `BLOCKED`
+ * is reserved for a mission waiting on an external decision and is not produced yet.
  */
 export const AgentOutcomeSchema = z.enum(['VERIFIED', 'UNVERIFIED', 'PARTIAL', 'BLOCKED', 'FAILED', 'UNKNOWN_EFFECTS']);
 
-/** What the caller should do next with a finished, or still running, agent. */
-export const AgentNextActionSchema = z.enum(['WAIT', 'NONE', 'RECONCILE_EFFECTS', 'RAISE_BUDGET', 'CONTINUE', 'INSPECT_LOGS']);
+/**
+ * What the caller should do next with a finished, or still running, agent.
+ * `VERIFY`: a mission root succeeded and its Definition of Done has not been verified (call agent_verify).
+ * `REMEDIATE`: the latest verification failed and the mission pool still has budget (agent_verify with
+ * remediate true, or spawn a fixing child).
+ */
+export const AgentNextActionSchema = z.enum(['WAIT', 'NONE', 'RECONCILE_EFFECTS', 'RAISE_BUDGET', 'CONTINUE', 'INSPECT_LOGS', 'VERIFY', 'REMEDIATE']);
 
 /**
  * How many of the agent's workspace mutations ended in each effect-ledger state. Read-safe calls
@@ -637,6 +745,20 @@ export const AgentEffectCountsSchema = z.object({
   rejected: z.number().int().nonnegative(),
   unknown: z.number().int().nonnegative()
 }).strict();
+
+/**
+ * The owner-reviewable "Save as Project Knowledge" card `agent_result` carries when a finished run
+ * of a project-bound workspace produced a suggestion. Accepting it is a Dashboard action only.
+ */
+export const ProjectKnowledgeSuggestionCardSchema = z.object({
+  suggestionId: z.string().regex(/^kns_[A-Za-z0-9_-]{20,80}$/),
+  projectId: z.string().regex(/^prj_[A-Za-z0-9_-]{20,80}$/),
+  status: z.enum(['pending', 'accepted', 'dismissed']),
+  trigger: z.enum(['failure', 'recovered']),
+  title: z.string().max(512),
+  reviewPath: z.string().max(256)
+}).strict();
+export type ProjectKnowledgeSuggestionCard = z.infer<typeof ProjectKnowledgeSuggestionCardSchema>;
 
 export const AgentResultDataSchema = z.object({
   agentId: AgentIdSchema,
@@ -666,6 +788,15 @@ export const AgentResultDataSchema = z.object({
   runtime: AgentRuntimeKindSchema.optional(),
   // Present only when AGENT_MISSIONS_ENABLED is on; null when no active checkpoint exists or after compaction.
   latestCheckpoint: AgentCheckpointSummarySchema.nullable().optional(),
+  // Present only for an agent of a mission lineage.
+  mission: AgentMissionSummarySchema.optional(),
+  // Present only on a mission root: its latest runner-side verification, or null before the first one.
+  verification: AgentVerificationSchema.nullable().optional(),
+  // Present only when this generation of a project-bound workspace produced a knowledge suggestion.
+  knowledgeSuggestion: ProjectKnowledgeSuggestionCardSchema.optional(),
+  // Present only for a run whose terminalReasonCode is UNCLASSIFIED, when the `failure-diagnosis`
+  // Decision Plane purpose diagnosed it. Advisory: it never changes the code, outcome or nextAction.
+  diagnosis: FailureDiagnosisSchema.optional(),
   compacted: z.literal(true).optional()
 }).strict();
 
@@ -679,6 +810,7 @@ export type AgentLeaseAccounting = z.infer<typeof AgentLeaseAccountingSchema>;
 export type AgentLineageSpend = z.infer<typeof AgentLineageSpendSchema>;
 export type AgentTerminalReasonCode = z.infer<typeof AgentTerminalReasonCodeSchema>;
 export type AgentStatusData = z.infer<typeof AgentStatusDataSchema>;
+export type AgentGovernedRun = z.infer<typeof AgentGovernedRunSchema>;
 export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
 export type AgentSpawnData = z.infer<typeof AgentSpawnDataSchema>;
 export type AgentLogsData = z.infer<typeof AgentLogsDataSchema>;

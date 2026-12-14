@@ -176,6 +176,7 @@ export function createAssistantController(options: AssistantControllerOptions) {
       try {
         const response = await send(mutation);
         outcomes.set(ticket, { ok: true, result: { sent: true, method: mutation.method, path: mutation.path, ...mutation.summarize?.(response) } });
+        try { mutation.onSent?.(response); } catch { /* a host follow-up must not turn a sent request into a failure */ }
         refresh(mutation);
         toast({ title: `${mutation.confirmLabel}: done`, description: 'The page is refreshing. Ask the assistant what to do next.', variant: 'success' });
       } catch (error) {

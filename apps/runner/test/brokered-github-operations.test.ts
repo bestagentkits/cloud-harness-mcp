@@ -537,6 +537,52 @@ describe('Brokered GitHub Issues and Pull Request Operations', () => {
         expect(result.error).toEqual(without.error);
         expect((result.data as { diagnosis?: unknown }).diagnosis).toBeUndefined();
       });
+
+      describe('of a synchronous command', () => {
+        const failedExec = { ok: true, data: { exitCode: 1, output: 'FAIL test/a.test.ts', truncated: false } };
+        const wire = (purposes: Array<'failure-classification' | 'failure-diagnosis'>) => {
+          const { config, store, installations, workspaceId, principalSelector } = fixture();
+          const service = new WorkspaceService(config, store, undefined, installations);
+          vi.spyOn(service as unknown as { handleExecRun: () => Promise<unknown> }, 'handleExecRun').mockResolvedValue(failedExec);
+          vi.spyOn(service as unknown as { enforceActiveLimits: () => Promise<void> }, 'enforceActiveLimits').mockResolvedValue(undefined);
+          const provider = { name: 'stub', evaluate: vi.fn(async () => ({ ok: true as const, model: 'stub', answers, inputTokens: 0, outputTokens: 0, inputBytes: 0, redactionCount: 0 })) };
+          service.useDecisionPlane(new DecisionPlane({ purposes, providerFor: () => provider }));
+          const run = (command: string, budgetMs?: number) =>
+            service.execute(principalSelector, 'exec_run', { workspaceId, command }, undefined, { budgetMs });
+          return { provider, run };
+        };
+
+        it('makes no call and no wait when only failure-classification is on', async () => {
+          const { provider, run } = wire(['failure-classification']);
+          const result = await run('npm test', 60_000);
+          expect((result.data as { diagnosis?: unknown }).diagnosis).toBeUndefined();
+          expect(provider.evaluate).not.toHaveBeenCalled();
+        });
+
+        it('diagnoses under failure-diagnosis when the request budget leaves room', async () => {
+          const { provider, run } = wire(['failure-diagnosis']);
+          const result = await run('npm test', 60_000);
+          expect((result.data as { diagnosis?: unknown }).diagnosis).toMatchObject({ advisory: true });
+          expect(provider.evaluate).toHaveBeenCalledTimes(1);
+        });
+
+        it('skips the diagnosis near the API deadline, so the command is never answered late', async () => {
+          const { provider, run } = wire(['failure-diagnosis']);
+          const result = await run('npm test', 6_000);
+          expect(result).toEqual(failedExec);
+          expect(provider.evaluate).not.toHaveBeenCalled();
+        });
+
+        it('counts prior failures per command', async () => {
+          const { provider, run } = wire(['failure-diagnosis']);
+          await run('npm test', 60_000);
+          await run('npm test', 60_000);
+          await run('npm run lint', 60_000);
+          const states = provider.evaluate.mock.calls.map((call) => (call as unknown as [{ state: string }])[0].state);
+          expect(states[1]).toContain('prior failures of this operation in the last 15 minutes: 1');
+          expect(states[2]).toContain('prior failures of this operation in the last 15 minutes: 0');
+        });
+      });
     });
   });
 
@@ -1118,5 +1164,35 @@ describe('Brokered GitHub Issues and Pull Request Operations', () => {
     expect(result.error).toMatchObject({ code: 'GITHUB_PERMISSION_MISSING' });
     expect(result.error!.message).not.toContain('most likely names a pull request');
     expect(result.error!.message).toContain('GH_TOKEN');
+  });
+});
+
+describe('agent github_read through the proxy', () => {
+  type AgentProxy = { executeAgentProxy(request: Record<string, unknown>): Promise<{ ok: boolean }> };
+  const agentRequest = (fixtureValues: ReturnType<typeof fixture>, toolInput: Record<string, unknown>) => ({
+    ownerId: fixtureValues.principalId, workspaceId: fixtureValues.workspaceId, workspaceGeneration: 1,
+    agentId: `agent_${'b'.repeat(24)}`, agentGeneration: 1, requestId: 'req-1', operation: 'github_read',
+    toolInput: { workspaceId: fixtureValues.workspaceId, ...toolInput },
+    usage: { inputTokens: 0, outputTokens: 0, costMicros: 0 }, signal: new AbortController().signal
+  });
+
+  it('serves a read with a read-scoped runner credential and never a write action', async () => {
+    const values = fixture();
+    const service = new WorkspaceService(values.config, values.store, values.metadata, values.installations) as unknown as AgentProxy;
+    broker.mintPrincipalRepositoryScopedToken.mockResolvedValueOnce(mintedToken('pr-read-token', { pull_requests: 'read' }));
+    const result = await service.executeAgentProxy(agentRequest(values, { action: 'pr_view', prNumber: 7 }));
+    expect(result.ok).toBe(true);
+    expect(broker.mintPrincipalRepositoryScopedToken).toHaveBeenCalledWith(expect.objectContaining({ requiredPermission: 'read' }));
+    // A write action is not a github_read action; the schema refuses it before any credential is minted.
+    vi.clearAllMocks();
+    await expect(service.executeAgentProxy(agentRequest(values, { action: 'pr_merge', prNumber: 7, method: 'squash' }))).rejects.toThrow();
+    expect(broker.mintPrincipalRepositoryScopedToken).not.toHaveBeenCalled();
+  });
+
+  it('refuses a read once the agent lost its workspace fence', async () => {
+    const values = fixture();
+    const service = new WorkspaceService(values.config, values.store, values.metadata, values.installations) as unknown as AgentProxy;
+    await expect(service.executeAgentProxy({ ...agentRequest(values, { action: 'pr_list' }), workspaceGeneration: 2 })).rejects.toThrow(/workspace fence/u);
+    expect(broker.mintPrincipalRepositoryScopedToken).not.toHaveBeenCalled();
   });
 });

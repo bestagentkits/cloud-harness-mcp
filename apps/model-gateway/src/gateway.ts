@@ -51,7 +51,8 @@ function errorResponse(
   status: number,
   code: string,
   message = code.replaceAll('_', ' '),
-  details: Record<string, string | number> = {}
+  details: Record<string, string | number> = {},
+  retryable = false
 ): void {
   // A stream the upstream already ended with its own in-band error stays as sent.
   if (response.writableEnded) return;
@@ -64,9 +65,19 @@ function errorResponse(
     'content-type': 'application/json',
     'content-length': String(body.byteLength),
     'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff'
+    'x-content-type-options': 'nosniff',
+    // Model clients retry only what this marks; a refusal by the gateway itself is final.
+    'x-should-retry': retryable ? 'true' : 'false'
   });
   response.end(body);
+}
+
+/**
+ * A provider connection that failed before any response arrived. A retry re-sends the whole
+ * request as a new reservation, and nothing was streamed to the agent that it could repeat.
+ */
+function isRetryableTransportFailure(error: unknown): boolean {
+  return error instanceof UpstreamError && error.usage === undefined && error.message.startsWith('upstream request failed:');
 }
 
 function headerValue(request: IncomingMessage, name: string): string | undefined {
@@ -281,7 +292,7 @@ export function createGatewayRuntime(
           reason.includes('cancel') || reason.includes('downstream closed') ? 499 : 502;
         const code = status === 413 ? 'model_bound_exceeded' :
           status === 400 ? 'invalid_model_request' : 'model_gateway_failed';
-        errorResponse(response, status, code);
+        errorResponse(response, status, code, undefined, {}, status === 502 && isRetryableTransportFailure(error));
         const errorCode = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
         logger.warn({
           requestId,

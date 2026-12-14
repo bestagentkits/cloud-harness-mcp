@@ -46,6 +46,11 @@ export type PreparedMutation = {
   /** Non-secret fields of the response worth returning to the agent (ids, state). */
   summarize?: (response: unknown) => Record<string, unknown>;
   /**
+   * Host-side follow-up once the owner's confirmed request succeeded (the assistant pane tracks a
+   * started mission with it). Runs after the send, never instead of it; a throw is ignored.
+   */
+  onSent?: (response: unknown) => void;
+  /**
    * The reads this change affects, refetched after it lands (and after a 409, so the page
    * shows the latest generation), as the page's own mutation for the same change does.
    */

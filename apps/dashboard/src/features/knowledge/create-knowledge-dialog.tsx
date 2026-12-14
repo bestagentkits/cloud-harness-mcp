@@ -11,11 +11,12 @@ import { NativeSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { bffQuery } from '@/lib/bff-query';
 import { displayName, PROJECTS_PATH, projectsFrom } from '@/features/projects/project-model';
-import { CONTENT_MAX, CREATE_DEFAULTS, JOURNAL_TYPE_LABELS, JOURNAL_TYPES, KIND_LABELS, KNOWLEDGE_KINDS, KNOWLEDGE_SCOPES, SCOPE_LABELS, TITLE_MAX } from './knowledge-model';
+import { CONTENT_MAX, CREATE_DEFAULTS, JOURNAL_TYPE_LABELS, JOURNAL_TYPES, CREATE_SCOPES, KIND_LABELS, KNOWLEDGE_KINDS, SCOPE_LABELS, TITLE_MAX } from './knowledge-model';
 import { createKnowledgeSchema, type CreateKnowledgeValues } from './knowledge-form-schema';
 
 /**
- * "New entry" (parity D9): a memory note or a journal entry. The form resets each time it
+ * "New entry" (parity D9): a memory, note, runbook or journal entry. Repository scope is
+ * not offered: only a workspace tool call can name the repository an item belongs to. The form resets each time it
  * opens; project scope loads `/projects` (the same cached read as the Projects page) only
  * once that scope is chosen, and workspace scope asks for the workspace id the runner
  * requires. An edited form asks before an accidental close discards it.
@@ -57,7 +58,7 @@ export function CreateKnowledgeDialog({ open, onOpenChange, onCreate }: {
     <ManagedDialog open={open} onOpenChange={onOpenChange} guard={{ dirty: isDirty && !isSubmitting, locked: isSubmitting }} contentProps={{ className: 'sm:max-w-xl' }}>
       <DialogHeader>
         <DialogTitle>New knowledge entry</DialogTitle>
-        <DialogDescription>Create a scoped memory note or a chronological journal entry.</DialogDescription>
+        <DialogDescription>Create a scoped memory, note, runbook or chronological journal entry.</DialogDescription>
       </DialogHeader>
       <form id={formId} className="grid max-h-[60vh] gap-4 overflow-y-auto p-0.5" noValidate onSubmit={(event) => { void submit(event); }}>
         <div className="grid gap-4 sm:grid-cols-2">
@@ -68,7 +69,7 @@ export function CreateKnowledgeDialog({ open, onOpenChange, onCreate }: {
           </Field>
           <Field label="Scope">
             <NativeSelect {...form.register('scope')}>
-              {KNOWLEDGE_SCOPES.map((value) => <option key={value} value={value}>{SCOPE_LABELS[value]}</option>)}
+              {CREATE_SCOPES.map((value) => <option key={value} value={value}>{SCOPE_LABELS[value]}</option>)}
             </NativeSelect>
           </Field>
         </div>

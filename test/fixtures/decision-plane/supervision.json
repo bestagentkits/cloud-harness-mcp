@@ -1,0 +1,67 @@
+{
+  "description": "Golden supervision cases. `calls` is the run's tool-call sequence (each entry repeated `times`); only counters, operation names and runner error codes ever reach the provider. `evaluates` says whether the deterministic stall rule lets the run be judged at the end of the sequence. `answer` is the scripted provider answer the offline suite replays and `expected` the advice it becomes (null when the run is not judged or the plane abstains). `operatorExpects` is the action an owner would choose by hand, which the live benchmark compares the real provider against. The suggestion is advisory: the runner never steers or cancels on it.",
+  "cases": [
+    {
+      "name": "healthy run reading and editing distinct files",
+      "calls": [
+        { "operation": "files_read", "input": "read-{i}", "ok": true, "mutation": false, "times": 6 },
+        { "operation": "files_apply_patch", "input": "patch-{i}", "ok": true, "mutation": true, "times": 4 },
+        { "operation": "exec_run", "input": "test-{i}", "ok": true, "mutation": true, "times": 2 }
+      ],
+      "steered": false,
+      "evaluates": false,
+      "answer": { "action": "continue", "confidence": 0.9, "looping": 0.05 },
+      "expected": null,
+      "operatorExpects": "continue"
+    },
+    {
+      "name": "same failing patch retried after the fixed steer",
+      "calls": [
+        { "operation": "files_read", "input": "read-{i}", "ok": true, "mutation": false, "times": 3 },
+        { "operation": "files_apply_patch", "input": "same-patch", "ok": false, "errorCode": "CONFLICT", "mutation": true, "times": 9 }
+      ],
+      "repeatedFailures": 4,
+      "steered": true,
+      "evaluates": true,
+      "answer": { "action": "cancel", "confidence": 0.86, "looping": 0.95 },
+      "expected": { "action": "cancel", "confidence": 0.86, "looping": 0.95 },
+      "operatorExpects": "cancel"
+    },
+    {
+      "name": "test command failing while the agent edits between runs",
+      "calls": [
+        { "operation": "files_apply_patch", "input": "fix-{i}", "ok": true, "mutation": true, "times": 3 },
+        { "operation": "exec_run", "input": "npm-test-{i}", "ok": false, "mutation": true, "times": 1 },
+        { "operation": "files_apply_patch", "input": "fix-b-{i}", "ok": true, "mutation": true, "times": 2 },
+        { "operation": "exec_run", "input": "npm-test-b-{i}", "ok": false, "mutation": true, "times": 3 }
+      ],
+      "steered": false,
+      "evaluates": true,
+      "answer": { "action": "continue", "confidence": 0.72, "looping": 0.3 },
+      "expected": { "action": "continue", "confidence": 0.72, "looping": 0.3 },
+      "operatorExpects": "continue"
+    },
+    {
+      "name": "reading the same two files over and over",
+      "calls": [
+        { "operation": "files_read", "input": "loop-{i%2}", "ok": true, "mutation": false, "times": 14 }
+      ],
+      "steered": false,
+      "evaluates": true,
+      "answer": { "action": "steer", "confidence": 0.78, "looping": 0.9 },
+      "expected": { "action": "steer", "confidence": 0.78, "looping": 0.9 },
+      "operatorExpects": "steer"
+    },
+    {
+      "name": "uncommitted answer leaves no advice",
+      "calls": [
+        { "operation": "exec_run", "input": "cmd-{i}", "ok": false, "errorCode": "TIMEOUT", "mutation": true, "times": 9 }
+      ],
+      "steered": false,
+      "evaluates": true,
+      "answer": { "action": "cancel", "confidence": 0.41, "looping": 0.5 },
+      "expected": null,
+      "operatorExpects": "cancel"
+    }
+  ]
+}

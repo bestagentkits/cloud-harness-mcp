@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 import {
   AGENT_ACTION_CLASSES,
+  CAPABILITY_PRESET_RANK,
+  DEFAULT_EXEC_ENV_KEYS,
+  presetWithin,
+  type CapabilityPreset,
   DEFAULT_POLICY_ADVISOR,
+  execEnvEntryAdmits,
+  execEnvEntryCovers,
   POLICY_RULE_EFFECT_RANK,
   type AgentActionClass,
   type AgentActionDescriptor,
@@ -109,8 +115,17 @@ export const LIST_RULES: Record<keyof PolicyScope, ListRule> = {
       if (outer.startsWith('*.')) return lower(inner.startsWith('*.') ? inner.slice(1) : inner).endsWith(lower(outer.slice(1)));
       return !inner.startsWith('*.') && lower(outer) === lower(inner);
     }
-  }
+  },
+  envKeys: { matches: execEnvEntryAdmits, covers: execEnvEntryCovers }
 };
+
+/**
+ * A scope list. Only `envKeys` may be absent, and an absent `envKeys` is the platform allowlist, so
+ * every comparison treats "not set" and "the platform list" alike.
+ */
+export function scopeList(scope: Partial<PolicyScope>, key: keyof PolicyScope): readonly string[] {
+  return scope[key] ?? (key === 'envKeys' ? DEFAULT_EXEC_ENV_KEYS : []);
+}
 
 export const SCOPE_KEYS = Object.keys(LIST_RULES) as (keyof PolicyScope)[];
 const BUDGET_KEYS: (keyof PolicyBudget)[] = ['maxCostMicrosPerRun', 'maxInputTokensPerRun', 'maxOutputTokensPerRun', 'maxRunSeconds', 'maxConcurrentRuns'];
@@ -174,8 +189,10 @@ export function resolveEffectivePolicy(global: GlobalExecutionPolicy, project: P
   });
   const scope = {} as PolicyScope;
   for (const key of SCOPE_KEYS) {
-    const outer = global.scope[key];
     const inner = project?.scope?.[key];
+    // An optional list stays absent in the effective policy until a document sets it.
+    if (inner === undefined && global.scope[key] === undefined) continue;
+    const outer = scopeList(global.scope, key);
     if (inner === undefined) {
       scope[key] = [...outer];
       continue;
@@ -200,7 +217,34 @@ export function resolveEffectivePolicy(global: GlobalExecutionPolicy, project: P
     else approval.ttlSeconds = ttl;
   }
   const advisor = resolveAdvisor(global.advisor ?? DEFAULT_POLICY_ADVISOR, project?.advisor, ignored);
-  return { hardDeny, mandatoryApproval, allowedActionClasses, effects, scope, budget, approval, advisor, ignoredProjectFields: ignored };
+  const preset = resolvePreset(global.preset, project?.preset, ignored);
+  // Only a Project policy can opt in, so the opt-in is always a choice made for one project.
+  const autoMerge = project?.autoMerge ? { method: project.autoMerge.method, requireApprovingReview: project.autoMerge.requireApprovingReview !== false } : null;
+  return { hardDeny, mandatoryApproval, allowedActionClasses, effects, scope, budget, approval, advisor, preset, autoMerge, ignoredProjectFields: ignored };
+}
+
+/**
+ * The bound preset. A project may bind one when the global policy binds none, or narrow the global
+ * one; a project preset above the global one is a widening and is ignored.
+ */
+function resolvePreset(global: CapabilityPreset | undefined, project: CapabilityPreset | undefined, ignored: string[]): CapabilityPreset | null {
+  if (project === undefined) return global ?? null;
+  if (global !== undefined && !presetWithin(project, global)) {
+    ignored.push(`preset: ${project} is wider than the global ${global}`);
+    return global;
+  }
+  return project;
+}
+
+/**
+ * Binding a preset where none was bound lets interactive agents spawn under it, raising one widens the
+ * gate's ceiling and removing one lifts the ceiling: each is a weakening. Lowering one only narrows.
+ */
+function presetWeakenings(before: CapabilityPreset | null, after: CapabilityPreset | null): string[] {
+  if (before === after) return [];
+  if (before === null) return [`preset: binds ${after}, which interactive agents may now spawn under`];
+  if (after === null) return [`preset: no longer bounds agents by ${before}`];
+  return CAPABILITY_PRESET_RANK[after] > CAPABILITY_PRESET_RANK[before] ? [`preset: ${before} becomes ${after}`] : [];
 }
 
 const FALLBACK_RANK = { require_approval: 0, deny: 1 } as const;
@@ -264,8 +308,9 @@ export function policyWeakenings(before: EffectivePolicy, after: EffectivePolicy
     if (entry.delegable && !previous.delegable) changes.push(`${entry.actionClass}: projects may now choose its effect`);
   }
   for (const key of SCOPE_KEYS) {
-    for (const entry of after.scope[key]) {
-      if (!before.scope[key].some((candidate) => LIST_RULES[key].covers(candidate, entry))) changes.push(`scope.${key}: adds ${entry}`);
+    const previous = scopeList(before.scope, key);
+    for (const entry of scopeList(after.scope, key)) {
+      if (!previous.some((candidate) => LIST_RULES[key].covers(candidate, entry))) changes.push(`scope.${key}: adds ${entry}`);
     }
   }
   for (const key of BUDGET_KEYS) {
@@ -273,6 +318,12 @@ export function policyWeakenings(before: EffectivePolicy, after: EffectivePolicy
   }
   if (after.approval.ttlSeconds > before.approval.ttlSeconds) changes.push(`approval.ttlSeconds: ${before.approval.ttlSeconds} becomes ${after.approval.ttlSeconds}`);
   changes.push(...advisorWeakenings(before.advisor, after.advisor));
+  changes.push(...presetWeakenings(before.preset ?? null, after.preset ?? null));
+  if (after.autoMerge && !before.autoMerge) changes.push(`autoMerge: full-autonomy runs may now merge their pull requests (${after.autoMerge.method})`);
+  // Merging without an approving review lets checks the agent wrote decide alone, so it widens even an existing opt-in.
+  if (after.autoMerge && !after.autoMerge.requireApprovingReview && (!before.autoMerge || before.autoMerge.requireApprovingReview)) {
+    changes.push('autoMerge.requireApprovingReview: full-autonomy runs may now merge without an approving review');
+  }
   return changes;
 }
 

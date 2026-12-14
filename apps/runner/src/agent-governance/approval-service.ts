@@ -11,10 +11,16 @@ import {
   type RunnerPrincipalSelector
 } from '@cloud-harness/contracts';
 import type { AgentApprovalTraceSink, TraceApprovalEvent } from '../agent-trace-recorder.js';
-import { withEventSavepoint } from '../event-outbox.js';
-import { automationNotificationLink, emitApprovalDecidedNotification, emitWaitingForHumanNotification } from '../notifications/notification-emitter.js';
+import { emitApprovalEvent, withEventSavepoint, type ApprovalEventItem } from '../event-outbox.js';
+import {
+  automationNotificationLink,
+  emitAgentWaitingForHumanNotification,
+  emitApprovalDecidedNotification,
+  emitWaitingForHumanNotification
+} from '../notifications/notification-emitter.js';
 import type { CodingActionRecord } from './action-store.js';
 import { AgentApprovalStore, approvalSummary, type AgentApprovalRecord } from './approval-store.js';
+import type { BundleApprovalRequest } from './deferred-bundle.js';
 
 /** PENDING approvals the sweeper settles per pass; the rest wait for the next pass. */
 const SWEEP_BATCH = 50;
@@ -82,6 +88,36 @@ export type ApprovalRequest = {
   trace: { agentId: string; generation: number } | null;
 };
 
+/** What the broker hands over when an agent's tool call needs approval. */
+export type AgentApprovalRequest = {
+  principalId: string;
+  /** The lineage root: a continuation of the agent shares it, so its retried call can use the approval. */
+  agentRootId: string;
+  agentId: string;
+  agentGeneration: number;
+  workspaceId: string;
+  workspaceGeneration: number;
+  /** The REJECTED receipt of the held tool call. */
+  record: CodingActionRecord;
+  decision: GateDecision;
+  /** `agent:<gate input fingerprint>`: the same described action, whatever its content. */
+  stepKey: string;
+  /** `agentActionDigest` of the fingerprint and the tool call's payload hash; the owner decides exactly this. */
+  actionDigest: string;
+  payloadHash: string;
+  /** Line and file counts of a held edit (`editDiffSummary`); never its content. */
+  diff?: AgentApprovalDiff | undefined;
+};
+
+/** The approval an agent's held tool call may run under now, one granted for a different payload, or none. */
+export type AgentApprovalLift = { approvalId: string } | { staleApprovalId: string } | null;
+
+/** Why an agent approval ended without an owner decision. */
+export type AgentApprovalExpiry = 'APPROVAL_EXPIRED' | 'APPROVALS_DISABLED' | 'APPROVAL_STALE' | 'AGENT_CANCELLED';
+
+/** Told once an agent approval was decided or expired, after its savepoint committed. */
+export type AgentApprovalListener = (record: AgentApprovalRecord, expiry: AgentApprovalExpiry | null) => void;
+
 type WaitingRow = {
   id: string; owner_id: string; state: AutomationWorkflowState; approval_id: string | null; approval_generation: number;
   workspace_id: string | null; workspace_generation: number | null; agent_id: string | null; agent_generation: number | null;
@@ -89,7 +125,7 @@ type WaitingRow = {
 
 const STEP_LABELS: Record<string, string> = {
   verify: 'run the verify command', path_check: 'commit changed paths', commit: 'commit the change',
-  push: 'push the branch', open_pr: 'open the pull request'
+  push: 'push the branch', open_pr: 'open the pull request', update_push: 'update the pull request branch'
 };
 
 const EXPIRY_TITLES = {
@@ -112,6 +148,9 @@ export class AgentApprovalService {
   private readonly now: () => number;
   private readonly audit: AgentApprovalAudit;
   private readonly log: (record: Record<string, unknown>) => void;
+  private readonly agentListeners: AgentApprovalListener[] = [];
+  private readonly deferredNotifications: { approvalId: string; expiry: AgentApprovalExpiry | null }[] = [];
+  private flushScheduled = false;
 
   constructor(options: AgentApprovalServiceOptions) {
     this.options = options;
@@ -146,19 +185,321 @@ export class AgentApprovalService {
     const principalId = this.options.resolvePrincipal(request.principal);
     switch (request.operation) {
       case 'approvals_list':
-        return { enabled: this.enabled, approvals: this.store.list(principalId, request.input).map(approvalSummary) };
+        return {
+          enabled: this.enabled,
+          approvals: this.store.list(principalId, { ...request.input, subjectKind: 'workflow' }).map(approvalSummary)
+        };
       case 'approval_get':
-        return { approval: approvalSummary(this.owned(principalId, request.input.approvalId)) };
+        return { approval: approvalSummary(this.ownedWorkflow(principalId, request.input.approvalId).record) };
       case 'approval_decide':
         return this.decide(principalId, request.input.approvalId, request.input.decision, request.input.expectedDigest);
     }
   }
 
-  private owned(principalId: string, approvalId: string): AgentApprovalRecord {
+  /**
+   * The unified approval feed's decision of a workflow approval: the same single-use, digest-bound
+   * compare-and-set as the workflow channel. An approval of another principal is reported as not found,
+   * so the feed never confirms that an id exists.
+   */
+  decideFromFeed(principalId: string, approvalId: string, decision: 'approve' | 'deny', digest: string): AgentApprovalRecord {
     const record = this.store.get(approvalId);
-    if (!record) throw new AgentApprovalError('APPROVAL_NOT_FOUND', 'approval not found');
+    if (!record || record.principalId !== principalId) throw new AgentApprovalError('APPROVAL_NOT_FOUND', 'approval not found');
+    if (record.subjectKind === 'agent') return this.decideAgent(record, decision, digest);
+    this.decide(principalId, approvalId, decision, digest);
+    return this.store.get(approvalId)!;
+  }
+
+  /** Registers a listener for agent approval decisions and expiries (the park and resume of the agent). */
+  onAgentDecision(listener: AgentApprovalListener): void {
+    this.agentListeners.push(listener);
+  }
+
+  /**
+   * The single-use decision of an agent's held tool call: the same compare-and-set as a workflow
+   * approval, bound to the action digest (descriptor and payload). Nothing runs here: an approve only
+   * lets the identical call through the broker once, from the agent's continuation or its retry.
+   */
+  private decideAgent(record: AgentApprovalRecord, decision: 'approve' | 'deny', digest: string): AgentApprovalRecord {
+    if (!this.enabled) throw new AgentApprovalError('FEATURE_DISABLED', 'approvals are disabled on this instance');
+    if (record.state === 'EXPIRED') throw new AgentApprovalError('APPROVAL_EXPIRED', 'the approval expired');
+    if (record.state !== 'PENDING') throw new AgentApprovalError('APPROVAL_ALREADY_DECIDED', 'the approval was already decided');
+    const now = this.now();
+    if (record.expiresAt <= now) {
+      this.expireAgent(record, 'APPROVAL_EXPIRED');
+      throw new AgentApprovalError('APPROVAL_EXPIRED', 'the approval expired');
+    }
+    if (record.descriptorDigest !== digest) throw new AgentApprovalError('APPROVAL_STALE', 'the action changed since it was shown');
+    if (this.agentWorkspaceStale(record)) {
+      this.expireAgent(record, 'APPROVAL_STALE');
+      throw new AgentApprovalError('APPROVAL_STALE', 'the workspace changed since the approval was requested');
+    }
+    const approved = decision === 'approve';
+    const decided = withEventSavepoint(this.database, () => {
+      if (!this.store.decide(record.approvalId, record.principalId, digest, approved ? 'APPROVED' : 'DENIED', now)) return false;
+      emitApprovalDecidedNotification(this.database, {
+        principalId: record.principalId, approvalId: record.approvalId, decision: approved ? 'approved' : 'denied',
+        title: `${approved ? 'Approved' : 'Denied'}: agent ${record.step} in ${record.descriptor.repository}`, link: '/dashboard/approvals'
+      }, now);
+      emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, approved ? 'APPROVED' : 'DENIED'), now, now);
+      this.audit(this.database, record.principalId, approved ? 'agent.approval.approved' : 'agent.approval.denied', 'agent_approval', record.approvalId,
+        record.generation, { agentId: record.agentId ?? '', step: record.step, descriptorDigest: record.descriptorDigest });
+      return true;
+    });
+    if (!decided) {
+      const current = this.store.get(record.approvalId);
+      if (current?.state === 'EXPIRED' || (current?.state === 'PENDING' && current.expiresAt <= now)) throw new AgentApprovalError('APPROVAL_EXPIRED', 'the approval expired');
+      throw new AgentApprovalError('APPROVAL_ALREADY_DECIDED', 'the approval was already decided');
+    }
+    const settled = this.store.get(record.approvalId)!;
+    this.notifyAgent(settled, null);
+    return settled;
+  }
+
+  /**
+   * Records a PENDING approval for an agent's held tool call, or returns the one already pending for the
+   * same lineage and action digest (a retried call asks once). A pending approval of the same described
+   * action with a different payload is superseded: it expires, so the owner only sees what would run.
+   * Null while approvals are off.
+   */
+  requestForAgent(input: AgentApprovalRequest): AgentApprovalRecord | null {
+    if (!this.enabled) return null;
+    const now = this.now();
+    const superseded: AgentApprovalRecord[] = [];
+    const approval = withEventSavepoint(this.database, () => {
+      const existing = this.store.pendingForAgent(input.principalId, input.agentRootId, input.actionDigest);
+      if (existing && existing.expiresAt > now) return existing;
+      for (const stale of this.store.forAgentStep(input.principalId, input.agentRootId, input.stepKey, ['PENDING'])) {
+        if (!this.store.expire(stale.approvalId, now)) continue;
+        emitApprovalEvent(this.database, stale.principalId, approvalEventItem(stale, 'EXPIRED'), now, now);
+        this.audit(this.database, stale.principalId, 'agent.approval.expired', 'agent_approval', stale.approvalId, stale.generation,
+          { agentId: stale.agentId ?? '', step: stale.step, reason: 'SUPERSEDED' });
+        superseded.push(stale);
+      }
+      const created = this.store.create({
+        principalId: input.principalId,
+        subject: {
+          kind: 'agent', agentRootId: input.agentRootId, agentId: input.agentId, agentGeneration: input.agentGeneration,
+          workspaceId: input.workspaceId, workspaceGeneration: input.workspaceGeneration
+        },
+        actionId: input.record.actionId, step: input.record.step, stepKey: input.stepKey, descriptor: input.record.descriptor,
+        gate: input.decision, generation: 1, diff: input.diff ?? { artifactId: null, files: null, additions: null, deletions: null },
+        contentDigest: input.payloadHash, descriptorDigest: input.actionDigest, expiresAt: now + this.ttlSeconds() * 1_000
+      }, now);
+      emitAgentWaitingForHumanNotification(this.database, {
+        principalId: input.principalId, agentId: input.agentId, approvalId: created.approvalId,
+        title: `Approval needed: agent ${created.step} in ${created.descriptor.repository}`
+      }, now);
+      emitApprovalEvent(this.database, input.principalId, approvalEventItem(created, 'PENDING'), now, now);
+      this.audit(this.database, input.principalId, 'agent.approval.requested', 'agent_approval', created.approvalId, created.generation, {
+        agentId: input.agentId, step: created.step, reasonCode: input.decision.reasonCode, descriptorDigest: created.descriptorDigest,
+        expiresAt: new Date(created.expiresAt).toISOString()
+      });
+      return created;
+    });
+    for (const stale of superseded) this.notifyAgent(this.store.get(stale.approvalId) ?? stale, 'APPROVAL_STALE');
+    return approval;
+  }
+
+  /**
+   * Records the PENDING approval of a run's review bundle and holds the run, in one savepoint: either the
+   * owner is asked and the run waits, or neither happened (the run already left RUNNING). Its step key is
+   * `bundle:<run>`, which no agent call's `agent:` key matches, so only the driver can apply it after an
+   * owner decision on the Dashboard; the digest binds every entry's path, base and content hash.
+   */
+  requestBundle(input: BundleApprovalRequest, hold: (approvalId: string) => boolean): AgentApprovalRecord | null {
+    if (!this.enabled) return null;
+    const now = this.now();
+    try {
+      return withEventSavepoint(this.database, () => {
+        const created = this.store.create({
+          principalId: input.principalId,
+          subject: {
+            kind: 'agent', agentRootId: input.agentId, agentId: input.agentId, agentGeneration: input.agentGeneration,
+            workspaceId: input.workspaceId, workspaceGeneration: input.workspaceGeneration
+          },
+          actionId: input.actionId, step: 'files_write_batch', stepKey: input.stepKey, descriptor: input.descriptor,
+          gate: input.gate, generation: 1, diff: input.diff, contentDigest: input.digest, descriptorDigest: input.digest,
+          expiresAt: now + this.ttlSeconds() * 1_000
+        }, now);
+        if (!hold(created.approvalId)) throw new TransitionLost();
+        const files = input.diff.files ?? 0;
+        emitAgentWaitingForHumanNotification(this.database, {
+          principalId: input.principalId, agentId: input.agentId, approvalId: created.approvalId,
+          title: `Review bundle: ${files} deferred edit${files === 1 ? '' : 's'} in ${created.descriptor.repository}`
+        }, now);
+        emitApprovalEvent(this.database, input.principalId, approvalEventItem(created, 'PENDING'), now, now);
+        this.audit(this.database, input.principalId, 'agent.approval.requested', 'agent_approval', created.approvalId, created.generation, {
+          agentId: input.agentId, step: created.step, reasonCode: input.gate.reasonCode, descriptorDigest: created.descriptorDigest,
+          bundleEntries: files, expiresAt: new Date(created.expiresAt).toISOString()
+        });
+        return created;
+      });
+    } catch (error) {
+      if (error instanceof TransitionLost) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Spends an approved bundle once, before its deadline. The driver calls it only after the stored entries
+   * matched the digest and the live gate was re-run for each, so the single use is the apply itself.
+   * Nothing is spent while approvals are off.
+   */
+  consumeBundle(approvalId: string): boolean {
+    if (!this.enabled) return false;
+    const record = this.store.get(approvalId);
+    return record?.subjectKind === 'agent' && record.stepKey.startsWith('bundle:') && this.store.consumeLive(approvalId, this.now());
+  }
+
+  /**
+   * Ends a bundle whose staged content, base or gate drifted after the owner approved it; nothing more is
+   * applied. An approval that was already spent (the apply was interrupted after the consume) cannot be
+   * revoked, so its audit reason says it was spent, to tell it from one that never wrote.
+   */
+  staleBundle(approvalId: string, reason: string): void {
+    const record = this.store.get(approvalId);
+    if (!record?.stepKey.startsWith('bundle:')) return;
+    const now = this.now();
+    const audited = record.state === 'CONSUMED' ? `CONSUMED_${reason}` : reason;
+    withEventSavepoint(this.database, () => {
+      const revoked = this.store.revoke(approvalId);
+      if (revoked) emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, 'EXPIRED'), now, now);
+      this.audit(this.database, record.principalId, 'agent.approval.stale', 'agent_approval', approvalId, record.generation,
+        { agentId: record.agentId ?? '', step: record.step, reason: audited.slice(0, 64), revoked });
+    });
+  }
+
+  /**
+   * Whether an agent's held tool call may run now under an owner approval. Only an APPROVED approval of
+   * the same lineage, the same described action (step key) and exactly this action digest lifts it, only
+   * before its deadline, and the lift consumes it, so it is single-use. An approved one granted for a different payload is
+   * revoked and reported stale: the owner never approved what would run now.
+   */
+  liftForAgent(principalId: string, agentRootId: string, stepKey: string, actionDigest: string): AgentApprovalLift {
+    // Only an agent call's own `agent:` key is ever lifted: a review bundle is applied by the runner alone.
+    if (!this.enabled || !stepKey.startsWith('agent:')) return null;
+    const now = this.now();
+    const approved = this.store.forAgentStep(principalId, agentRootId, stepKey, ['APPROVED'], now);
+    if (approved.length === 0) return null;
+    const match = approved.find((record) => record.descriptorDigest === actionDigest);
+    if (match) return this.store.consumeLive(match.approvalId, now) ? { approvalId: match.approvalId } : null;
+    for (const record of approved) {
+      withEventSavepoint(this.database, () => {
+        const revoked = this.store.revoke(record.approvalId);
+        this.audit(this.database, record.principalId, 'agent.approval.stale', 'agent_approval', record.approvalId, record.generation,
+          { agentId: record.agentId ?? '', step: record.step, reason: 'CONTENT_CHANGED', revoked });
+      });
+    }
+    return { staleApprovalId: approved[0]!.approvalId };
+  }
+
+  /** Ends a pending agent approval the runner no longer waits for (the parked agent was cancelled, its workspace closed). */
+  expireAgentApproval(approvalId: string, code: AgentApprovalExpiry): void {
+    const record = this.store.get(approvalId);
+    if (record?.subjectKind === 'agent' && record.state === 'PENDING') this.expireAgent(record, code);
+  }
+
+  private agentWorkspaceStale(record: AgentApprovalRecord): boolean {
+    const generation = this.options.workspaceGeneration;
+    if (!generation || record.workspaceId === null) return false;
+    return generation(record.workspaceId) !== record.workspaceGeneration;
+  }
+
+  private expireAgent(record: AgentApprovalRecord, code: AgentApprovalExpiry): boolean {
+    const now = this.now();
+    let expired = false;
+    try {
+      expired = withEventSavepoint(this.database, () => {
+        if (!this.store.expire(record.approvalId, now)) return false;
+        emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, 'EXPIRED'), now, now);
+        emitApprovalDecidedNotification(this.database, {
+          principalId: record.principalId, approvalId: record.approvalId, decision: 'expired',
+          title: `${code === 'AGENT_CANCELLED' ? 'Agent cancelled' : EXPIRY_TITLES[code]}: agent ${record.step} in ${record.descriptor.repository}`,
+          link: '/dashboard/approvals'
+        }, now);
+        this.audit(this.database, record.principalId, 'agent.approval.expired', 'agent_approval', record.approvalId, record.generation,
+          { agentId: record.agentId ?? '', step: record.step, reason: code });
+        return true;
+      });
+    } catch (error) {
+      this.log({ event: 'agent_approval_expire_failed', approvalId: record.approvalId, error: error instanceof Error ? error.name : 'unknown' });
+      return false;
+    }
+    if (expired) this.notifyAgent(this.store.get(record.approvalId) ?? record, code);
+    return expired;
+  }
+
+  /**
+   * Marks an agent approval CONSUMED without a lift, inside the caller's transaction: Approve & Remember
+   * writes a rule that lets the held call through, so the approval itself must never be usable again.
+   */
+  consumeAgentApproval(approvalId: string): boolean {
+    const record = this.store.get(approvalId);
+    return record?.subjectKind === 'agent' && this.store.consume(approvalId, this.now());
+  }
+
+  /**
+   * Listeners resume or fail parked agents, which opens transactions of its own, so they never run inside
+   * an open transaction: a decision made inside one (Approve & Remember's savepoint) is queued and
+   * delivered once the outermost transaction ended, with the approval as it was committed. A decision that
+   * was rolled back is still PENDING then and is not delivered.
+   */
+  private notifyAgent(record: AgentApprovalRecord, expiry: AgentApprovalExpiry | null): void {
+    if (this.database.isTransaction) {
+      this.deferredNotifications.push({ approvalId: record.approvalId, expiry });
+      this.scheduleDeferredFlush(false);
+      return;
+    }
+    this.deliverAgent(record, expiry);
+  }
+
+  private scheduleDeferredFlush(retry: boolean): void {
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    const flush = (): void => {
+      this.flushScheduled = false;
+      try {
+        this.flushDeferredNotifications();
+      } catch (error) {
+        // The database closed (shutdown); the park reconciler resumes or fails the agents on the next start.
+        this.deferredNotifications.length = 0;
+        this.log({ event: 'agent_approval_listener_failed', error: error instanceof Error ? error.name : 'unknown' });
+      }
+    };
+    if (retry) setTimeout(flush, 10);
+    else setImmediate(flush);
+  }
+
+  /** Delivers queued decisions once no transaction is open; exposed so callers and tests can drain the queue deterministically. */
+  flushDeferredNotifications(): void {
+    if (this.deferredNotifications.length === 0) return;
+    if (this.database.isTransaction) {
+      this.scheduleDeferredFlush(true);
+      return;
+    }
+    for (const { approvalId, expiry } of this.deferredNotifications.splice(0)) {
+      const current = this.store.get(approvalId);
+      if (!current || current.state === 'PENDING') continue;
+      this.deliverAgent(current, expiry);
+    }
+  }
+
+  private deliverAgent(record: AgentApprovalRecord, expiry: AgentApprovalExpiry | null): void {
+    for (const listener of this.agentListeners) {
+      try {
+        listener(record, expiry);
+      } catch (error) {
+        this.log({ event: 'agent_approval_listener_failed', approvalId: record.approvalId, error: error instanceof Error ? error.name : 'unknown' });
+      }
+    }
+  }
+
+  /** A workflow approval of this principal; agent approvals are not part of the workflow channel. */
+  private ownedWorkflow(principalId: string, approvalId: string): { record: AgentApprovalRecord; workflowId: string } {
+    const record = this.store.get(approvalId);
+    if (!record || record.workflowId === null) throw new AgentApprovalError('APPROVAL_NOT_FOUND', 'approval not found');
     if (record.principalId !== principalId) throw new AgentApprovalError('APPROVAL_FORBIDDEN', 'the approval belongs to another principal');
-    return record;
+    return { record, workflowId: record.workflowId };
   }
 
   /**
@@ -167,7 +508,7 @@ export class AgentApprovalService {
    */
   private decide(principalId: string, approvalId: string, decision: 'approve' | 'deny', expectedDigest: string) {
     if (!this.enabled) throw new AgentApprovalError('FEATURE_DISABLED', 'approvals are disabled on this instance');
-    const record = this.owned(principalId, approvalId);
+    const { record, workflowId } = this.ownedWorkflow(principalId, approvalId);
     if (record.state === 'EXPIRED') throw new AgentApprovalError('APPROVAL_EXPIRED', 'the approval expired');
     if (record.state !== 'PENDING') throw new AgentApprovalError('APPROVAL_ALREADY_DECIDED', 'the approval was already decided');
     const now = this.now();
@@ -176,7 +517,7 @@ export class AgentApprovalService {
       throw new AgentApprovalError('APPROVAL_EXPIRED', 'the approval expired');
     }
     if (record.descriptorDigest !== expectedDigest) throw new AgentApprovalError('APPROVAL_STALE', 'the action changed since it was shown');
-    const workflow = this.waiting(record.workflowId);
+    const workflow = this.waiting(workflowId);
     if (!workflow || workflow.state !== 'WAITING_FOR_HUMAN' || workflow.approval_id !== record.approvalId || workflow.approval_generation !== record.generation) {
       throw new AgentApprovalError('APPROVAL_STALE', 'the workflow is no longer waiting for this approval');
     }
@@ -191,15 +532,16 @@ export class AgentApprovalService {
       workflowState = withEventSavepoint(this.database, () => {
         if (!this.store.decide(record.approvalId, principalId, expectedDigest, approved ? 'APPROVED' : 'DENIED', now)) throw new TransitionLost();
         const moved = approved
-          ? this.options.workflows.resume(record.workflowId, record.approvalId, now)
-          : this.options.workflows.fail(record.workflowId, 'APPROVAL_DENIED', 'owner');
+          ? this.options.workflows.resume(workflowId, record.approvalId, now)
+          : this.options.workflows.fail(workflowId, 'APPROVAL_DENIED', 'owner');
         if (!moved) throw new TransitionLost();
         emitApprovalDecidedNotification(this.database, {
-          principalId, approvalId: record.approvalId, decision: approved ? 'approved' : 'denied', workflowId: record.workflowId,
-          title: `${approved ? 'Approved' : 'Denied'}: ${this.stepLabel(record)}`, link: automationNotificationLink(record.workflowId)
+          principalId, approvalId: record.approvalId, decision: approved ? 'approved' : 'denied', workflowId: workflowId,
+          title: `${approved ? 'Approved' : 'Denied'}: ${this.stepLabel(record)}`, link: automationNotificationLink(workflowId)
         }, now);
+        emitApprovalEvent(this.database, principalId, approvalEventItem(record, approved ? 'APPROVED' : 'DENIED'), now, now);
         this.audit(this.database, principalId, approved ? 'agent.approval.approved' : 'agent.approval.denied', 'agent_approval', record.approvalId,
-          record.generation, { workflowId: record.workflowId, step: record.step, descriptorDigest: record.descriptorDigest });
+          record.generation, { workflowId: workflowId, step: record.step, descriptorDigest: record.descriptorDigest });
         return approved ? 'RUNNING' : 'FAILED';
       });
     } catch (error) {
@@ -209,7 +551,7 @@ export class AgentApprovalService {
       if (current?.state !== 'PENDING') throw new AgentApprovalError('APPROVAL_ALREADY_DECIDED', 'the approval was already decided');
       throw new AgentApprovalError('APPROVAL_STALE', 'the workflow is no longer waiting for this approval');
     }
-    this.span(record, workflowSpanKey(this.waiting(record.workflowId)), 'decided', approved ? 'approved' : 'denied', now);
+    this.span(record, workflowSpanKey(this.waiting(workflowId)), 'decided', approved ? 'approved' : 'denied', now);
     return { approval: approvalSummary(this.store.get(record.approvalId)!), workflowState };
   }
 
@@ -224,7 +566,7 @@ export class AgentApprovalService {
     try {
       created = withEventSavepoint(this.database, () => {
         const approval = this.store.create({
-          principalId: input.principalId, workflowId: input.workflowId, actionId: input.record.actionId, step: input.record.step,
+          principalId: input.principalId, subject: { kind: 'workflow', workflowId: input.workflowId }, actionId: input.record.actionId, step: input.record.step,
           stepKey: input.record.idempotencyKey, descriptor: input.record.descriptor, gate: input.decision,
           generation: input.generation, diff: input.diff, contentDigest: input.contentDigest, expiresAt: input.expiresAt
         }, now);
@@ -233,6 +575,7 @@ export class AgentApprovalService {
           principalId: input.principalId, workflowId: input.workflowId, approvalId: approval.approvalId,
           title: `Approval needed to ${this.stepLabel(approval)} in ${input.repository}`
         }, now);
+        emitApprovalEvent(this.database, input.principalId, approvalEventItem(approval, 'PENDING'), now, now);
         this.audit(this.database, input.principalId, 'agent.approval.requested', 'agent_approval', approval.approvalId, input.generation, {
           workflowId: input.workflowId, step: approval.step, reasonCode: input.decision.reasonCode, descriptorDigest: approval.descriptorDigest,
           expiresAt: new Date(approval.expiresAt).toISOString()
@@ -300,7 +643,7 @@ export class AgentApprovalService {
     withEventSavepoint(this.database, () => {
       const revoked = this.store.revoke(record.approvalId);
       this.audit(this.database, record.principalId, 'agent.approval.stale', 'agent_approval', record.approvalId, record.generation,
-        { workflowId: record.workflowId, step: record.step, reason: 'CONTENT_CHANGED', revoked });
+        { workflowId: record.workflowId ?? '', step: record.step, reason: 'CONTENT_CHANGED', revoked });
     });
   }
 
@@ -341,6 +684,23 @@ export class AgentApprovalService {
       }
     }
     for (const record of this.store.undecidable(this.now(), SWEEP_BATCH)) this.expire(record, 'APPROVAL_EXPIRED');
+    // Agent approvals: drained when approvals are off, expired at their deadline, stale once their workspace changed.
+    const now = this.now();
+    for (const record of this.store.pendingAgents(SWEEP_BATCH)) {
+      if (!this.enabled) this.expireAgent(record, 'APPROVALS_DISABLED');
+      else if (record.expiresAt <= now) this.expireAgent(record, 'APPROVAL_EXPIRED');
+      else if (this.agentWorkspaceStale(record)) this.expireAgent(record, 'APPROVAL_STALE');
+    }
+    // An approval granted but never used before its deadline can no longer lift a call; settle it so it does not
+    // stay APPROVED in the inbox forever. The retried call, if any, files a new approval.
+    for (const record of this.store.approvedAgentsPastDeadline(now, SWEEP_BATCH)) {
+      withEventSavepoint(this.database, () => {
+        if (!this.store.revoke(record.approvalId)) return;
+        emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, 'EXPIRED'), now, now);
+        this.audit(this.database, record.principalId, 'agent.approval.expired', 'agent_approval', record.approvalId, record.generation,
+          { agentId: record.agentId ?? '', step: record.step, reason: 'APPROVAL_EXPIRED', unused: true });
+      });
+    }
   }
 
   /** Whether the workspace the workflow waits in is gone or no longer the generation it paused in. */
@@ -353,26 +713,30 @@ export class AgentApprovalService {
   /** Expires a pending approval and, when its workflow still waits for it, fails the workflow with the code. */
   private expire(record: AgentApprovalRecord, code: 'APPROVAL_EXPIRED' | 'APPROVALS_DISABLED' | 'APPROVAL_STALE'): void {
     const now = this.now();
-    const workflow = this.waiting(record.workflowId);
+    // Only workflow approvals are expired here; the sweep never selects another subject.
+    const workflowId = record.workflowId;
+    if (workflowId === null) return;
+    const workflow = this.waiting(workflowId);
     let failed = false;
     try {
       withEventSavepoint(this.database, () => {
         const expired = this.store.expire(record.approvalId, now);
         const waits = workflow?.state === 'WAITING_FOR_HUMAN' && workflow.approval_id === record.approvalId;
         if (waits) {
-          failed = this.options.workflows.fail(record.workflowId, code, 'system');
+          failed = this.options.workflows.fail(workflowId, code, 'system');
           if (!failed) throw new TransitionLost();
         }
         if (!expired && !failed) return;
+        if (expired) emitApprovalEvent(this.database, record.principalId, approvalEventItem(record, 'EXPIRED'), now, now);
         if (failed) {
           emitApprovalDecidedNotification(this.database, {
-            principalId: record.principalId, approvalId: record.approvalId, decision: 'expired', workflowId: record.workflowId,
+            principalId: record.principalId, approvalId: record.approvalId, decision: 'expired', workflowId: workflowId,
             title: `${EXPIRY_TITLES[code]}: ${this.stepLabel(record)}`,
-            link: automationNotificationLink(record.workflowId)
+            link: automationNotificationLink(workflowId)
           }, now);
         }
         this.audit(this.database, record.principalId, 'agent.approval.expired', 'agent_approval', record.approvalId, record.generation,
-          { workflowId: record.workflowId, step: record.step, reason: failed ? code : 'WORKFLOW_NOT_WAITING' });
+          { workflowId: workflowId, step: record.step, reason: failed ? code : 'WORKFLOW_NOT_WAITING' });
       });
     } catch (error) {
       if (error instanceof TransitionLost) return;
@@ -400,6 +764,15 @@ export class AgentApprovalService {
     });
     if (!placed) this.log({ event: 'agent_approval_span_skipped', approvalId: record.approvalId, phase });
   }
+}
+
+/** An agent action approval as an approval event item: ids and state only, never the descriptor or diff. */
+export function approvalEventItem(record: AgentApprovalRecord, state: ApprovalEventItem['state']): ApprovalEventItem {
+  return {
+    approvalId: record.approvalId, kind: 'agent_action',
+    subject: record.workflowId !== null ? { type: 'workflow', id: record.workflowId } : { type: 'agent', id: record.agentId ?? record.agentRootId ?? 'unknown' },
+    workspaceId: record.workspaceId, dashboardUrl: '/dashboard/approvals', state
+  };
 }
 
 /** The idempotency key of a step resumed by an approval. */

@@ -52,7 +52,7 @@ const workspaceId = z.string().regex(/^ws_[A-Za-z0-9_-]{20,80}$/);
 const agentId = z.string().regex(/^agent_[A-Za-z0-9_-]{20,80}$/);
 const taskId = z.string().regex(/^task_[A-Za-z0-9_-]{20,80}$/);
 const sessionId = z.string().regex(/^sess_[A-Za-z0-9_-]{20,80}$/);
-const agentStatus = z.enum(['SPAWNING', 'RUNNING', 'CANCELLING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED']);
+const agentStatus = z.enum(['SPAWNING', 'RUNNING', 'CANCELLING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED', 'WAITING_FOR_HUMAN', 'CONTINUED']);
 const pageQuery = z.object({ cursor: z.string().max(256).optional(), limit: z.coerce.number().int().min(1).max(100).default(100) });
 const fileQuery = pageQuery.extend({ path: z.string().min(1).max(1_024).default('.') });
 const readQuery = z.object({ path: z.string().min(1).max(1_024), offset: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(262_144).default(65_536) });
@@ -75,6 +75,37 @@ function principal(request: DashboardRequest, response: Response): RunnerPrincip
   }
   return selected;
 }
+
+/**
+ * The fields a Dashboard mission start may set; `agent_spawn` validates their values. Anything else,
+ * `workspaceId` aside (it must match the path), is refused.
+ */
+/**
+ * The only tool sets the Dashboard's mission start offers (`apps/dashboard/src/features/assistant/assistant-mission.ts`):
+ * read-only, or read plus edit. Any other list is refused here, so "read-only unless you ask for edits"
+ * holds for every request this route takes, not only for the ones the UI builds.
+ */
+export const DASHBOARD_MISSION_READ_OPERATIONS = Object.freeze(['files_list', 'files_read', 'grep_search', 'git_status', 'git_diff', 'git_log', 'mission_spawn', 'mission_status'] as const);
+export const DASHBOARD_MISSION_EDIT_OPERATIONS = Object.freeze([...DASHBOARD_MISSION_READ_OPERATIONS, 'files_write', 'files_apply_patch', 'files_write_batch', 'files_mkdir', 'exec_run'] as const);
+
+function isMissionOperationSet(operations: readonly string[]): boolean {
+  if (new Set(operations).size !== operations.length) return false;
+  return [DASHBOARD_MISSION_READ_OPERATIONS, DASHBOARD_MISSION_EDIT_OPERATIONS].some((allowed: readonly string[]) =>
+    allowed.length === operations.length && operations.every((operation) => allowed.includes(operation)));
+}
+
+const MissionStartBodySchema = z.object({
+  workspaceId: z.string(),
+  prompt: z.unknown(),
+  idempotencyKey: z.unknown(),
+  proxyOperations: z.array(z.string().max(64)).max(32).refine(isMissionOperationSet, 'must be the read or the edit operation set'),
+  mission: z.record(z.string(), z.unknown()),
+  profileId: z.unknown().optional(),
+  ttlSeconds: z.unknown().optional(),
+  maxInputTokens: z.unknown().optional(),
+  maxOutputTokens: z.unknown().optional(),
+  maxCostMicros: z.unknown().optional()
+}).strict();
 
 function input(operation: RunnerOperation, value: unknown): Record<string, unknown> {
   return TOOL_SCHEMA_BY_NAME[operation].parse(value) as Record<string, unknown>;
@@ -580,6 +611,13 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
     });
   });
 
+  router.get('/api/v1/agents/:agentId/result', async (request: DashboardRequest, response, next) => {
+    await call(runner, request, response, next, 'agent_result', {
+      agentId: agentId.parse(request.params.agentId),
+      ...(typeof request.query.workspaceId === 'string' ? { workspaceId: workspaceId.parse(request.query.workspaceId) } : {})
+    });
+  });
+
   router.get('/api/v1/agents/:agentId/logs', async (request: DashboardRequest, response, next) => {
     await call(runner, request, response, next, 'agent_logs', {
       agentId: agentId.parse(request.params.agentId),
@@ -596,6 +634,23 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
 
   router.post('/api/v1/agents/:agentId/cancel', async (request: DashboardRequest, response, next) => {
     await call(runner, request, response, next, 'agent_cancel', withPathIds(request.body, {
+      agentId: agentId.parse(request.params.agentId)
+    }));
+  });
+
+  // Mission start from the Dashboard assistant. The owner confirms the prepared request first;
+  // the body is a whitelist, so a Dashboard call can only start a root mission in the path's
+  // workspace: no parent, continuation, preset, ship, remediation or project launch. The runner
+  // still applies the autonomy switch, policy and approvals to everything the mission does.
+  router.post('/api/v1/workspaces/:workspaceId/missions', async (request: DashboardRequest, response, next) => {
+    try {
+      const merged = withPathIds(request.body, { workspaceId: workspaceId.parse(request.params.workspaceId) });
+      await call(runner, request, response, next, 'agent_spawn', MissionStartBodySchema.parse(merged));
+    } catch (error) { next(error); }
+  });
+
+  router.post('/api/v1/agents/:agentId/verify', async (request: DashboardRequest, response, next) => {
+    await call(runner, request, response, next, 'agent_verify', withPathIds(request.body, {
       agentId: agentId.parse(request.params.agentId)
     }));
   });

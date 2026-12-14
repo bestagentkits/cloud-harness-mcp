@@ -73,8 +73,10 @@ The remote endpoint `https://harness.zuey.me/mcp` advertises the MCP Events capa
 | `cloudharness.automation.completed` | A [webhook automation](/dashboard/automations) run's agent succeeds. |
 | `cloudharness.automation.failed` | An automation run fails, is cancelled, or expires before it starts. |
 | `cloudharness.notification.created` | A notification enters your [inbox](/dashboard/inbox). Only when the operator enabled notifications and your MCP Events preference for that kind is on. |
+| `cloudharness.approval.requested` | A decision starts waiting on you: an agent action, a privilege request, a package plan, an activation request or a reconnect request. Decide it on the Dashboard [Approvals](/dashboard/approvals) page. |
+| `cloudharness.approval.decided` | That decision leaves pending: approved, denied, expired, used, or resolved because you enabled or reconnected its subject. |
 
-Each event can be narrowed to one workspace, task, or agent you own, for automation events to one rule or run, and for notification events to one notification kind. Events fire once per task, agent, or run, and carry only ids, status, codes, and timestamps, never command output or messages: ChatGPT reads the result with `tasks_status` or `agent_status`; an automation's answer is on its Dashboard run page.
+Each event can be narrowed to one workspace, task, or agent you own, for automation events to one rule or run, for notification events to one notification kind, and for approval events to one kind or workspace. Events fire once per task, agent, or run, and carry only ids, status, codes, and timestamps, never command output or messages: ChatGPT reads the result with `tasks_status` or `agent_status`; an automation's answer is on its Dashboard run page.
 
 Good to know:
 

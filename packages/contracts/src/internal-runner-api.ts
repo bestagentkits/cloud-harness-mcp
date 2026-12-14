@@ -2,23 +2,27 @@ import { z } from 'zod';
 import { IntegrationCredentialIdSchema, ModelCredentialIdSchema, ModelProfileIdSchema, SkillImportJobIdSchema, SkillRevisionIdSchema, SkillSetIdSchema, SkillSourceIdSchema, WorkspaceIdSchema } from './identifiers.js';
 import { IntegrationCredentialCreateInputSchema, IntegrationCredentialRotateInputSchema, SkillSuggestInputSchema } from './typesafe-schemas.js';
 import { ToolResultSchema } from './mcp-results.js';
-import { DecisionRerankToolsInputSchema } from './decision-plane.js';
+import { DecisionRerankToolsInputSchema, DecisionSelectTestsInputSchema } from './decision-plane.js';
 import {
   AgentModelProfileInputSchema,
   AgentModelProfileUpdateInputSchema,
   ModelProfileValidateInputSchema,
+  AgentModelDefaultProfileSetInputSchema,
   ProviderCredentialInputSchema
 } from './model-profile-schemas.js';
 import { ModelCatalogRefreshInputSchema, ModelCatalogSearchInputSchema } from './model-catalog-schemas.js';
 import { RunnerPrincipalSelectorSchema } from './runner-api.js';
 import { SecretDescriptionSchema, SecretNameSchema, SecretNameShapeSchema, SecretPurposeSchema, SecretValueSchema } from './secret-policy.js';
 import { ToolkitSelectionSchema } from './tool-schemas.js';
+import { ProjectDefaultsGetInputSchema, ProjectDefaultsSetInputSchema, ProjectKnowledgeSuggestionListInputSchema, ProjectKnowledgeSuggestionReviewInputSchema } from './project-defaults.js';
 import { InstanceSettingsUpdateInputSchema } from './workspace-lifecycle.js';
 import {
   JournalTypeSchema,
   KnowledgeItemIdSchema,
   KnowledgeKindSchema,
+  KNOWLEDGE_KINDS,
   KnowledgeLinkIdSchema,
+  KnowledgeMemoryMigrationInputSchema,
   KnowledgeRelationSchema,
   KnowledgeScopeSchema,
   KnowledgeTagSchema
@@ -204,6 +208,7 @@ const registryPath = z.string().min(1).max(1_024).refine((value) => {
 
 export const MetadataRunnerOperationSchema = z.enum([
   'project_list', 'project_create', 'project_update', 'project_delete',
+  'project_defaults_get', 'project_defaults_set', 'project_knowledge_suggestion_list', 'project_knowledge_suggestion_review',
   'environment_list', 'environment_create', 'environment_update', 'environment_delete',
   'secret_list', 'secret_create', 'secret_rotate', 'secret_update', 'secret_delete', 'secret_bulk_apply',
   'global_secret_list', 'global_secret_create', 'global_secret_rotate', 'global_secret_update', 'global_secret_delete', 'global_secret_bulk_apply',
@@ -214,14 +219,14 @@ export const MetadataRunnerOperationSchema = z.enum([
   'package_overview', 'package_plan_list', 'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',
   'model_credential_list', 'model_credential_create', 'model_credential_rotate', 'model_credential_delete',
   'model_profile_list', 'model_profile_create', 'model_profile_update', 'model_profile_activate', 'model_profile_disable', 'model_profile_delete',
-  'model_profile_validate',
+  'model_profile_validate', 'model_default_profile_get', 'model_default_profile_set',
   'model_config_status', 'model_provider_list',
   'model_catalog_search', 'model_catalog_refresh',
   'model_connection_verify',
   'model_spend_summary', 'model_spend_policy_list', 'model_spend_policy_set', 'model_spend_policy_delete',
   'knowledge_dashboard_list', 'knowledge_dashboard_get', 'knowledge_dashboard_create', 'knowledge_dashboard_update',
   'knowledge_dashboard_delete', 'knowledge_dashboard_search', 'knowledge_dashboard_graph',
-  'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete',
+  'knowledge_dashboard_link_create', 'knowledge_dashboard_link_delete', 'knowledge_dashboard_migrate_memories',
   'mcp_server_list', 'mcp_server_get', 'mcp_server_create', 'mcp_server_update', 'mcp_server_delete',
   'mcp_server_set_enabled', 'mcp_server_set_permissions', 'mcp_server_replace_tools', 'mcp_server_connection_result',
   'mcp_server_get_credentials', 'mcp_gateway_catalog', 'mcp_gateway_trace_append', 'mcp_gateway_trace_list',
@@ -234,7 +239,7 @@ export const MetadataRunnerOperationSchema = z.enum([
   'skill_set_list', 'skill_set_get', 'skill_set_create', 'skill_set_update', 'skill_set_delete', 'skill_set_preview',
   'toolkit_registry_list', 'toolkit_registry_update', 'toolkit_registry_refresh',
   'skill_suggest', 'typesafe_status',
-  'decision_rerank_tools', 'decision_plane_status',
+  'decision_rerank_tools', 'decision_select_tests', 'decision_plane_status',
   'integration_credential_list', 'integration_credential_create', 'integration_credential_rotate', 'integration_credential_delete'
 ]);
 
@@ -292,6 +297,7 @@ const metadataInputs = {
   skill_suggest: SkillSuggestInputSchema,
   typesafe_status: z.object({}).strict(),
   decision_rerank_tools: DecisionRerankToolsInputSchema,
+  decision_select_tests: DecisionSelectTestsInputSchema,
   decision_plane_status: z.object({}).strict(),
   integration_credential_list: z.object({}).strict(),
   integration_credential_create: IntegrationCredentialCreateInputSchema,
@@ -301,6 +307,10 @@ const metadataInputs = {
   project_create: z.object({ name, expectedGeneration: z.literal(0) }).strict(),
   project_update: z.object({ projectId: internalId('prj'), name, expectedGeneration: generation }).strict(),
   project_delete: z.object({ projectId: internalId('prj'), expectedGeneration: generation }).strict(),
+  project_defaults_get: ProjectDefaultsGetInputSchema,
+  project_defaults_set: ProjectDefaultsSetInputSchema,
+  project_knowledge_suggestion_list: ProjectKnowledgeSuggestionListInputSchema,
+  project_knowledge_suggestion_review: ProjectKnowledgeSuggestionReviewInputSchema,
   environment_list: z.object({ projectId: internalId('prj') }).strict(),
   environment_create: z.object({ projectId: internalId('prj'), name, expectedGeneration: z.literal(0) }).strict(),
   environment_update: z.object({ environmentId: internalId('env'), name, expectedGeneration: generation }).strict(),
@@ -400,6 +410,8 @@ const metadataInputs = {
   model_profile_disable: z.object({ profileId: ModelProfileIdSchema, expectedGeneration: generation }).strict(),
   model_profile_delete: z.object({ profileId: ModelProfileIdSchema, expectedGeneration: generation }).strict(),
   model_profile_validate: ModelProfileValidateInputSchema,
+  model_default_profile_get: z.object({}).strict(),
+  model_default_profile_set: AgentModelDefaultProfileSetInputSchema,
   model_config_status: z.object({}).strict(),
   model_provider_list: z.object({}).strict(),
   model_catalog_search: ModelCatalogSearchInputSchema,
@@ -434,7 +446,11 @@ const metadataInputs = {
     tags: z.array(KnowledgeTagSchema).max(16).default([]),
     retentionSeconds: z.number().int().min(60).max(31_536_000).optional(),
     expectedGeneration: z.literal(0)
-  }).strict(),
+  }).strict().refine((input) => input.scope !== 'repository', {
+    // A repository key is derived from a workspace checkout URL; the Dashboard has no checkout to derive it from.
+    message: 'repository-scoped knowledge is created from a workspace (knowledge_create) or by the memory migration',
+    path: ['scope']
+  }),
   knowledge_dashboard_update: z.object({
     id: KnowledgeItemIdSchema,
     title: z.string().min(1).max(120).optional(),
@@ -451,7 +467,7 @@ const metadataInputs = {
   }).strict(),
   knowledge_dashboard_search: z.object({
     query: z.string().min(1).max(512),
-    kinds: z.array(KnowledgeKindSchema).max(2).optional(),
+    kinds: z.array(KnowledgeKindSchema).max(KNOWLEDGE_KINDS.length).optional(),
     scope: KnowledgeScopeSchema.optional(),
     projectId: internalId('prj').optional(),
     journalType: JournalTypeSchema.optional(),
@@ -464,7 +480,7 @@ const metadataInputs = {
     rootId: KnowledgeItemIdSchema.optional(),
     depth: z.number().int().min(1).max(3).default(1),
     maxNodes: z.number().int().min(1).max(200).default(50),
-    kinds: z.array(KnowledgeKindSchema).max(2).optional(),
+    kinds: z.array(KnowledgeKindSchema).max(KNOWLEDGE_KINDS.length).optional(),
     projectId: internalId('prj').optional()
   }).strict(),
   knowledge_dashboard_link_create: z.object({
@@ -480,6 +496,7 @@ const metadataInputs = {
     relation: KnowledgeRelationSchema.optional(),
     expectedGeneration: generation.optional()
   }).strict(),
+  knowledge_dashboard_migrate_memories: KnowledgeMemoryMigrationInputSchema,
   mcp_server_list: z.object({}).strict(),
   mcp_server_get: z.object({ serverId: internalId('mcps') }).strict(),
   mcp_server_create: McpGatewayCreateInputSchema,
@@ -686,6 +703,8 @@ const metadataRequest = <Operation extends keyof typeof metadataInputs>(operatio
 
 export const MetadataRunnerRequestSchema = z.discriminatedUnion('operation', [
   metadataRequest('project_list'), metadataRequest('project_create'), metadataRequest('project_update'), metadataRequest('project_delete'),
+  metadataRequest('project_defaults_get'), metadataRequest('project_defaults_set'),
+  metadataRequest('project_knowledge_suggestion_list'), metadataRequest('project_knowledge_suggestion_review'),
   metadataRequest('environment_list'), metadataRequest('environment_create'), metadataRequest('environment_update'), metadataRequest('environment_delete'),
   metadataRequest('secret_list'), metadataRequest('secret_create'), metadataRequest('secret_rotate'), metadataRequest('secret_update'), metadataRequest('secret_delete'), metadataRequest('secret_bulk_apply'),
   metadataRequest('global_secret_list'), metadataRequest('global_secret_create'), metadataRequest('global_secret_rotate'), metadataRequest('global_secret_update'), metadataRequest('global_secret_delete'), metadataRequest('global_secret_bulk_apply'),
@@ -697,7 +716,7 @@ export const MetadataRunnerRequestSchema = z.discriminatedUnion('operation', [
   metadataRequest('package_plan_reject'), metadataRequest('package_rollback'), metadataRequest('package_remove'),
   metadataRequest('model_credential_list'), metadataRequest('model_credential_create'), metadataRequest('model_credential_rotate'), metadataRequest('model_credential_delete'),
   metadataRequest('model_profile_list'), metadataRequest('model_profile_create'), metadataRequest('model_profile_update'), metadataRequest('model_profile_activate'), metadataRequest('model_profile_disable'), metadataRequest('model_profile_delete'),
-  metadataRequest('model_profile_validate'),
+  metadataRequest('model_profile_validate'), metadataRequest('model_default_profile_get'), metadataRequest('model_default_profile_set'),
   metadataRequest('model_config_status'), metadataRequest('model_provider_list'),
   metadataRequest('model_catalog_search'), metadataRequest('model_catalog_refresh'),
   metadataRequest('model_connection_verify'),
@@ -705,7 +724,7 @@ export const MetadataRunnerRequestSchema = z.discriminatedUnion('operation', [
   metadataRequest('model_spend_policy_set'), metadataRequest('model_spend_policy_delete'),
   metadataRequest('knowledge_dashboard_list'), metadataRequest('knowledge_dashboard_get'), metadataRequest('knowledge_dashboard_create'), metadataRequest('knowledge_dashboard_update'),
   metadataRequest('knowledge_dashboard_delete'), metadataRequest('knowledge_dashboard_search'), metadataRequest('knowledge_dashboard_graph'),
-  metadataRequest('knowledge_dashboard_link_create'), metadataRequest('knowledge_dashboard_link_delete'),
+  metadataRequest('knowledge_dashboard_link_create'), metadataRequest('knowledge_dashboard_link_delete'), metadataRequest('knowledge_dashboard_migrate_memories'),
   metadataRequest('mcp_server_list'), metadataRequest('mcp_server_get'), metadataRequest('mcp_server_create'), metadataRequest('mcp_server_update'),
   metadataRequest('mcp_server_delete'), metadataRequest('mcp_server_set_enabled'), metadataRequest('mcp_server_set_permissions'),
   metadataRequest('mcp_server_replace_tools'), metadataRequest('mcp_server_connection_result'), metadataRequest('mcp_server_get_credentials'),
@@ -724,7 +743,7 @@ export const MetadataRunnerRequestSchema = z.discriminatedUnion('operation', [
   metadataRequest('skill_set_update'), metadataRequest('skill_set_delete'), metadataRequest('skill_set_preview'),
   metadataRequest('toolkit_registry_list'), metadataRequest('toolkit_registry_update'), metadataRequest('toolkit_registry_refresh'),
   metadataRequest('skill_suggest'), metadataRequest('typesafe_status'),
-  metadataRequest('decision_rerank_tools'), metadataRequest('decision_plane_status'),
+  metadataRequest('decision_rerank_tools'), metadataRequest('decision_select_tests'), metadataRequest('decision_plane_status'),
   metadataRequest('integration_credential_list'), metadataRequest('integration_credential_create'),
   metadataRequest('integration_credential_rotate'), metadataRequest('integration_credential_delete')
 ]);

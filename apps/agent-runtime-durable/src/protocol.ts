@@ -78,6 +78,8 @@ export interface DurableStartRecord {
     name: string;
     api: 'openai-completions' | 'openai-responses';
     reasoning: boolean;
+    thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high' | undefined;
+    input?: readonly ['text', 'image'] | undefined;
     contextWindow: number;
     maxTokens: number;
     cost: { input: number; output: number; cacheRead: number; cacheWrite: number };

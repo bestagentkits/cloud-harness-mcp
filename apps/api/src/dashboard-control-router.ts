@@ -4,6 +4,7 @@ import { API_KEY_MAX_EXPIRY_DAYS, ApiKeyManagementResponseSchema, AutomationsRun
 import { z } from 'zod';
 import { sendRunnerResponse } from './dashboard-response.js';
 import { registerAgentApprovalRoutes } from './dashboard-action-approvals-router.js';
+import { registerApprovalFeedRoutes } from './dashboard-approvals-router.js';
 import { registerInboxRoutes } from './dashboard-inbox-router.js';
 import { registerAgentPolicyRoutes } from './dashboard-policies-router.js';
 import { requireArchiveMediaType, SKILL_ARCHIVE_MEDIA_TYPES, SKILL_ARCHIVE_PATH } from './dashboard-security.js';
@@ -84,6 +85,13 @@ export function registerDashboardControlRoutes(
   router.post('/api/v1/projects', endpoint('project_create', (request) => createName.parse(request.body)));
   router.patch('/api/v1/projects/:projectId', endpoint('project_update', (request) => ({ projectId: internalId('prj').parse(request.params.projectId), ...createName.omit({ expectedGeneration: true }).extend({ expectedGeneration: z.number().int().positive() }).parse(request.body) })));
   router.delete('/api/v1/projects/:projectId', endpoint('project_delete', (request) => ({ projectId: internalId('prj').parse(request.params.projectId), ...generation.parse(request.body) })));
+  router.get('/api/v1/projects/:projectId/defaults', endpoint('project_defaults_get', (request) => ({ projectId: internalId('prj').parse(request.params.projectId) })));
+  router.put('/api/v1/projects/:projectId/defaults', endpoint('project_defaults_set', (request) => withPathIds(request.body, { projectId: internalId('prj').parse(request.params.projectId) })));
+  router.get('/api/v1/projects/:projectId/knowledge-suggestions', endpoint('project_knowledge_suggestion_list', (request) => ({
+    projectId: internalId('prj').parse(request.params.projectId),
+    ...(request.query.status === undefined ? {} : { status: z.enum(['pending', 'accepted', 'dismissed']).parse(request.query.status) })
+  })));
+  router.post('/api/v1/knowledge-suggestions/:suggestionId/review', endpoint('project_knowledge_suggestion_review', (request) => withPathIds(request.body, { suggestionId: internalId('kns').parse(request.params.suggestionId) })));
   router.get('/api/v1/projects/:projectId/environments', endpoint('environment_list', (request) => ({ projectId: internalId('prj').parse(request.params.projectId) })));
   router.post('/api/v1/projects/:projectId/environments', endpoint('environment_create', (request) => ({ projectId: internalId('prj').parse(request.params.projectId), ...createName.parse(request.body) })));
   router.patch('/api/v1/environments/:environmentId', endpoint('environment_update', (request) => ({ environmentId: internalId('env').parse(request.params.environmentId), ...createName.omit({ expectedGeneration: true }).extend({ expectedGeneration: z.number().int().positive() }).parse(request.body) })));
@@ -175,6 +183,8 @@ export function registerDashboardControlRoutes(
   // A dry run of a create or update body; registered before any POST /:id route so "validate" is never read as an id.
   router.post('/api/v1/agent-model-profiles/validate', endpoint('model_profile_validate', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.patch('/api/v1/agent-model-profiles/:id', endpoint('model_profile_update', (request) => withPathIds(request.body, { profileId: request.params.id })));
+  router.get('/api/v1/agent-model-default-profile', endpoint('model_default_profile_get', () => ({})));
+  router.put('/api/v1/agent-model-default-profile', endpoint('model_default_profile_set', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.post('/api/v1/agent-model-profiles/:id/activate', endpoint('model_profile_activate', (request) => ({ profileId: request.params.id, ...generation.parse(request.body) })));
   router.post('/api/v1/agent-model-profiles/:id/disable', endpoint('model_profile_disable', (request) => ({ profileId: request.params.id, ...generation.parse(request.body) })));
   router.delete('/api/v1/agent-model-profiles/:id', endpoint('model_profile_delete', (request) => ({ profileId: request.params.id, ...generation.parse(request.body) })));
@@ -347,6 +357,7 @@ export function registerDashboardControlRoutes(
   registerAgentPolicyRoutes(router, runner, principal);
   registerInboxRoutes(router, runner, principal);
   registerAgentApprovalRoutes(router, runner, principal);
+  registerApprovalFeedRoutes(router, runner, principal);
   router.get('/api/v1/knowledge', endpoint('knowledge_dashboard_list', (request) => ({
     ...(request.query.kind ? { kind: String(request.query.kind) } : {}),
     ...(request.query.scope ? { scope: String(request.query.scope) } : {}),
@@ -371,6 +382,8 @@ export function registerDashboardControlRoutes(
   })));
   router.post('/api/v1/knowledge/links', endpoint('knowledge_dashboard_link_create', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.delete('/api/v1/knowledge/links', endpoint('knowledge_dashboard_link_delete', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
+  // Owner-initiated copy of legacy memory notes into knowledge; dryRun (the default) only counts.
+  router.post('/api/v1/knowledge/memory-migration', endpoint('knowledge_dashboard_migrate_memories', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.get('/api/v1/mcp-servers', endpoint('mcp_server_list', () => ({})));
   router.post('/api/v1/mcp-servers', endpoint('mcp_server_create', (request) => (request.body && typeof request.body === 'object' ? request.body : {}), { evict: true, validateEndpoint: true }));
   router.get('/api/v1/mcp-servers/:serverId', endpoint('mcp_server_get', (request) => ({ serverId: internalId('mcps').parse(request.params.serverId) })));

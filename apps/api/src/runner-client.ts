@@ -2,6 +2,8 @@ import {
   AgentApprovalsRunnerRequestSchema,
   AgentApprovalsRunnerResponseSchema,
   AgentPoliciesRunnerRequestSchema,
+  ApprovalFeedRunnerRequestSchema,
+  ApprovalFeedRunnerResponseSchema,
   AgentPoliciesRunnerResponseSchema,
   AutomationsRunnerRequestSchema,
   AutomationsRunnerResponseSchema,
@@ -26,6 +28,8 @@ import {
   type AgentApprovalsRunnerRequest,
   type AgentApprovalsRunnerResponse,
   type AgentPoliciesRunnerRequest,
+  type ApprovalFeedRunnerRequest,
+  type ApprovalFeedRunnerResponse,
   type AgentPoliciesRunnerResponse,
   type AutomationsRunnerRequest,
   type AutomationsRunnerResponse,
@@ -99,6 +103,13 @@ export class RunnerClient {
   /** Owner approvals of held coding workflow steps; principal scoping travels in the request. */
   async callAgentApprovals(request: AgentApprovalsRunnerRequest, signal?: AbortSignal): Promise<AgentApprovalsRunnerResponse> {
     return await this.requestJson('/v1/internal/agent-approvals', AgentApprovalsRunnerRequestSchema.parse(request), AgentApprovalsRunnerResponseSchema, () => ({
+      ok: false, error: { code: 'UNAVAILABLE', message: 'Runner is unavailable' }
+    }), signal);
+  }
+
+  /** The unified owner approval feed; principal scoping travels in the request. */
+  async callApprovalFeed(request: ApprovalFeedRunnerRequest, signal?: AbortSignal): Promise<ApprovalFeedRunnerResponse> {
+    return await this.requestJson('/v1/internal/approvals', ApprovalFeedRunnerRequestSchema.parse(request), ApprovalFeedRunnerResponseSchema, () => ({
       ok: false, error: { code: 'UNAVAILABLE', message: 'Runner is unavailable' }
     }), signal);
   }

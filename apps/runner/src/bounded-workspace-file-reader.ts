@@ -3,6 +3,14 @@ import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { HarnessError } from '@cloud-harness/contracts';
 
+/** The message of the FORBIDDEN error for a file the runner process is not permitted to open. */
+export const ARTIFACT_SOURCE_NOT_READABLE = 'artifact source is not readable by the runner';
+
+/** True for the error a host read raises when the runner process may not open the file at all. */
+export function isRunnerPermissionDenied(error: unknown): boolean {
+  return error instanceof HarnessError && error.code === 'FORBIDDEN' && error.message === ARTIFACT_SOURCE_NOT_READABLE;
+}
+
 function isInside(root: string, candidate: string): boolean {
   return candidate.startsWith(`${root}${sep}`);
 }
@@ -19,8 +27,13 @@ export async function openVerifiedWorkspaceFile(
 
   let handle: FileHandle;
   try {
-    handle = await open(requested, constants.O_RDONLY | constants.O_NOFOLLOW);
-  } catch {
+    // O_NONBLOCK keeps a FIFO planted at the path from blocking the open; it is refused below.
+    handle = await open(requested, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // A file the runner may not open exists; reporting it as missing would be wrong. Callers that can
+    // read as the workspace user catch this and retry that way.
+    if (code === 'EACCES' || code === 'EPERM') throw new HarnessError('FORBIDDEN', ARTIFACT_SOURCE_NOT_READABLE, 403, false);
     throw new HarnessError('NOT_FOUND', 'artifact source not found', 404, false);
   }
 

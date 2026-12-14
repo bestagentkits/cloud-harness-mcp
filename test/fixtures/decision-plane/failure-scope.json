@@ -1,0 +1,17 @@
+{
+  "description": "Golden failure cases beyond github_action: `exec` cases are command exits the deterministic exit classification can only call EXEC_NONZERO_EXIT, and `agent` cases are terminal reasons the agent terminal classifier calls UNCLASSIFIED. `expected` is the failure type a maintainer would assign by hand; the live benchmark compares the provider against it. The deterministic code stays authoritative in every case.",
+  "exec": [
+    { "exitCode": 1, "output": "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree\nnpm ERR! peer react@\"^17\" from react-dom@17.0.2", "expected": "dependency" },
+    { "exitCode": 1, "output": " FAIL  test/cart.test.ts > applies the discount\nAssertionError: expected 90 to be 81\nTest Files  1 failed | 12 passed (13)", "expected": "test_failure" },
+    { "exitCode": 2, "output": "src/cart.ts(14,7): error TS2322: Type 'string' is not assignable to type 'number'.", "expected": "code_error" },
+    { "exitCode": 1, "output": "curl: (6) Could not resolve host: registry.npmjs.org", "expected": "transient_network" },
+    { "exitCode": 1, "output": "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory", "expected": "resource_exhaustion" },
+    { "exitCode": 128, "output": "fatal: could not read Username for 'https://github.com': terminal prompts disabled", "expected": "auth" }
+  ],
+  "agent": [
+    { "runtime": "claude-code", "status": "FAILED", "terminalReason": "model output token limit exceeded", "expected": "resource_exhaustion" },
+    { "runtime": "codex", "status": "FAILED", "terminalReason": "tool result exceeds job byte limit", "expected": "resource_exhaustion" },
+    { "runtime": "claude-code", "status": "CANCELLED", "terminalReason": "operator cancelled: wrong branch", "expected": "unknown" },
+    { "runtime": "codex", "status": "FAILED", "terminalReason": "provider returned 401 invalid api key", "expected": "auth" }
+  ]
+}

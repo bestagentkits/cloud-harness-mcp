@@ -21,6 +21,8 @@ import type { ProviderHttpClient } from '../src/model-provider-http.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
 import type { WorkspaceService } from '../src/workspace-service.js';
+import { ActivationRequestStore, activationSubjectState } from '../src/approval-feed/activation-requests.js';
+import { activationSource } from '../src/approval-feed/feed-sources.js';
 
 const roots: string[] = [];
 const cleanups: (() => void)[] = [];
@@ -146,10 +148,26 @@ describe('MCP model profile saves', () => {
     const [event] = ctx.audit().filter((entry) => entry.action === 'model_profile.created');
     expect(event?.details).toMatchObject({ actor: 'mcp', credentialId, provider: 'openai' });
 
+    // The disabled save leaves an open activation request in the approval feed, written with the profile.
+    const principalA = ctx.principals.resolvePrincipal(ownerA);
+    const activation = activationSource(ctx.principals.database, (principal, type, id) => activationSubjectState(ctx.principals.database, principal, type, id));
+    expect(activation.list(principalA, Date.now())).toEqual([expect.objectContaining({
+      kind: 'activation', state: 'PENDING', decidable: false, subject: { type: 'model_profile', id: 'coding' }, dashboardUrl: '/dashboard/models'
+    })]);
+
     const activated = await ctx.dashboard<AgentModelProfileMetadata>('model_profile_activate', { profileId: 'coding', expectedGeneration: created.profile.generation });
     expect(activated.status).toBe('ACTIVE');
     expect(ctx.exported()).toEqual([activated.activeRevisionId]);
     expect(ctx.snapshots).toHaveLength(1);
+    expect(activation.list(principalA, Date.now())).toEqual([expect.objectContaining({ state: 'RESOLVED' })]);
+  });
+
+  it('records no activation request for a Dashboard create', async () => {
+    const ctx = setup();
+    const credentialId = await ctx.credential('openai');
+    await createActive(ctx, credentialId, 'dashboard-made');
+    const principalA = ctx.principals.resolvePrincipal(ownerA);
+    expect(new ActivationRequestStore(ctx.principals.database).list(principalA, 10)).toEqual([]);
   });
 
   it('replays a repeated create and refuses a reused key with other input', async () => {

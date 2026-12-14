@@ -153,3 +153,83 @@ describe('GitHub App user authorization readiness', () => {
     expect(() => loadRunnerConfigWithReadiness()).toThrow(/client ID and client secret must be configured together/);
   });
 });
+
+describe('deployment capability profile loading', () => {
+  it('loads today\'s defaults when CLOUD_HARNESS_PROFILE is unset', () => {
+    requiredEnvironment();
+    const loaded = loadRunnerConfigWithReadiness();
+    expect(loaded.profileDefaults).toEqual([]);
+    expect(loaded.config).toMatchObject({
+      deploymentProfile: 'minimal',
+      packagesEnabled: false,
+      notificationsEnabled: false,
+      automationsEnabled: false,
+      agentPoliciesEnabled: false,
+      agentCodingEnabled: false,
+      decisionPlanePurposes: [],
+      agentTraces: { enabled: false }
+    });
+    expect(loaded.config.agents).toBeUndefined();
+  });
+
+  it('applies the autonomous defaults and still leaves agents off unless their configuration is present', () => {
+    requiredEnvironment();
+    vi.stubEnv('CLOUD_HARNESS_PROFILE', 'autonomous');
+    const loaded = loadRunnerConfigWithReadiness();
+    expect(loaded.config).toMatchObject({
+      deploymentProfile: 'autonomous',
+      packagesEnabled: true,
+      notificationsEnabled: true,
+      automationsEnabled: true,
+      agentPoliciesEnabled: true,
+      agentCodingEnabled: true,
+      agentApprovalsEnabled: true,
+      agentCodingPackageInstallEnabled: false,
+      decisionPlanePurposes: ['failure-classification', 'mcp-routing', 'execution-risk'],
+      agentTraces: { enabled: true }
+    });
+    // AGENT_* switches are defaulted, but they never make the agent configuration present on their own.
+    expect(loaded.config.agents).toBeUndefined();
+    expect(loaded.config.networkProfile).toBe(RunnerConfigSchemaDefaultNetworkProfile());
+  });
+
+  it('applies the agent switches when the agent configuration is present', () => {
+    requiredEnvironment();
+    vi.stubEnv('CLOUD_HARNESS_PROFILE', 'standard');
+    vi.stubEnv('AGENT_IMAGE', 'cloud-harness-agent:local');
+    vi.stubEnv('AGENT_GATEWAY_URL', 'http://model-gateway:3210');
+    vi.stubEnv('AGENT_PROFILES_FILE', 'config/runner-agent-profiles.json');
+    const { config } = loadRunnerConfigWithReadiness();
+    expect(config.agents).toMatchObject({ sessionPersistenceEnabled: true, eventsV2Enabled: true, autonomyEnabled: false, missionsEnabled: false });
+  });
+
+  it('keeps an explicit false as a kill switch under any profile', () => {
+    requiredEnvironment();
+    vi.stubEnv('CLOUD_HARNESS_PROFILE', 'autonomous');
+    vi.stubEnv('AGENT_CODING_ENABLED', 'false');
+    vi.stubEnv('PACKAGES_ENABLED', 'false');
+    const loaded = loadRunnerConfigWithReadiness();
+    expect(loaded.config).toMatchObject({ agentCodingEnabled: false, packagesEnabled: false, agentApprovalsEnabled: false });
+    expect(loaded.profileDefaults).not.toContain('AGENT_CODING_ENABLED');
+  });
+
+  it('fails startup on an unknown profile', () => {
+    requiredEnvironment();
+    vi.stubEnv('CLOUD_HARNESS_PROFILE', 'everything');
+    expect(() => loadRunnerConfigWithReadiness()).toThrow(/CLOUD_HARNESS_PROFILE must be one of/);
+  });
+
+  it('still fails closed when an explicit dependent lacks its explicitly disabled prerequisite', () => {
+    requiredEnvironment();
+    vi.stubEnv('CLOUD_HARNESS_PROFILE', 'autonomous');
+    vi.stubEnv('AUTOMATIONS_ENABLED', 'false');
+    vi.stubEnv('AGENT_CODING_ENABLED', 'true');
+    expect(() => loadRunnerConfigWithReadiness()).toThrow(/AGENT_CODING_ENABLED requires/);
+  });
+});
+
+function RunnerConfigSchemaDefaultNetworkProfile(): string {
+  vi.unstubAllEnvs();
+  requiredEnvironment();
+  return loadRunnerConfigWithReadiness().config.networkProfile;
+}

@@ -154,6 +154,23 @@ describe('AgentStateRepository', () => {
     store.close();
   });
 
+  it('admits a dependency-access workspace only when the runner lists that profile for agents', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'cloud-harness-agent-state-'));
+    temporaryDirectories.push(directory);
+    const store = new StateStore(join(directory, 'state.db'));
+    openStores.push(store);
+    const ownerId = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+    const workspaceRecord = workspace(ownerId, 'dependency-access');
+    store.create(workspaceRecord);
+    const repository = new AgentStateRepository(store.database, limits(), undefined, { agentNetworkProfiles: ['network-none', 'dependency-access'] });
+    expect(() => repository.openWorkspaceAdmission(ownerId, workspaceRecord.id, workspaceRecord.generation, Date.now())).not.toThrow();
+    expect(repository.reserveSpawn(reservation(workspaceRecord)).record.status).toBe('SPAWNING');
+    // The default stays network-none only, so a repository built without the option refuses the same row.
+    const defaultRepository = new AgentStateRepository(store.database, limits());
+    expect(() => defaultRepository.reserveSpawn(reservation(workspaceRecord, 'b'))).toThrow('not eligible');
+    store.close();
+  });
+
 
   it('admits exactly one final capacity slot and frees it only after terminal transition', () => {
     const capped = limits({ globalActive: 1, principalActive: 1, workspaceActive: 1, parentActive: 1 });

@@ -267,7 +267,12 @@ export const AutomationRuleInputSchema = z.object({
   name,
   enabled: z.boolean().default(false),
   match: AutomationRuleMatchSchema,
-  action: AutomationRuleActionSchema
+  action: AutomationRuleActionSchema,
+  /**
+   * Set by the API for the MCP create, which always saves the rule disabled; the runner then records an
+   * open owner-activation request for it in the approval feed. A request without it records none.
+   */
+  requestedVia: z.literal('mcp').optional()
 }).strict().superRefine((input, context) => {
   const problem = automationRuleProblem(input.match, input.action);
   if (problem) context.addIssue({ code: 'custom', path: ['action', 'repository'], message: problem });

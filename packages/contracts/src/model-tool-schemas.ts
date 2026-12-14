@@ -138,7 +138,10 @@ export const ModelProviderListToolResultSchema = z.object({
 export type ModelProviderListToolResult = z.infer<typeof ModelProviderListToolResultSchema>;
 
 export const ModelProfileListToolResultSchema = z.object({
-  profiles: z.array(AgentModelProfileMetadataSchema)
+  profiles: z.array(AgentModelProfileMetadataSchema),
+  // The profile agent_spawn uses when it names none; null when the owner set no default. Optional so a
+  // result recorded before the default existed still parses.
+  defaultProfileId: ModelProfileIdSchema.nullable().optional()
 }).strict();
 export type ModelProfileListToolResult = z.infer<typeof ModelProfileListToolResultSchema>;
 

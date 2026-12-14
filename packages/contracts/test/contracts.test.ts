@@ -388,6 +388,23 @@ describe('contracts', () => {
     expect(() => TOOL_SCHEMA_BY_NAME.files_write_batch.parse({ files: [{ path: '../outside.txt', content: 'hack' }] })).toThrow();
   });
 
+  it('accepts a create-only batch entry only inside an atomic batch and without a content fence', () => {
+    const schema = TOOL_SCHEMA_BY_NAME.files_write_batch;
+    expect(schema.parse({ files: [{ path: 'src/new.ts', content: 'x', createOnly: true }] }).files[0])
+      .toEqual({ path: 'src/new.ts', content: 'x', createOnly: true });
+    // The flag is optional and omitted entries keep their previous meaning.
+    expect(schema.parse({ files: [{ path: 'src/new.ts', content: 'x' }] }).files[0]).not.toHaveProperty('createOnly');
+    expect(schema.safeParse({ files: [{ path: 'src/new.ts', content: 'x', createOnly: 'yes' }] }).success).toBe(false);
+    const nonAtomic = schema.safeParse({ atomic: false, files: [{ path: 'src/new.ts', content: 'x', createOnly: true }] });
+    expect(nonAtomic.success).toBe(false);
+    expect(nonAtomic.error?.issues[0]).toMatchObject({ path: ['files', 0, 'createOnly'], message: 'createOnly requires atomic' });
+    const fenced = schema.safeParse({ files: [{ path: 'src/new.ts', content: 'x', createOnly: true, expectedSha256: 'a'.repeat(64) }] });
+    expect(fenced.success).toBe(false);
+    expect(fenced.error?.issues[0]?.message).toBe('createOnly cannot be combined with expectedSha256');
+    // createOnly: false is the ordinary write and combines with either.
+    expect(schema.safeParse({ atomic: false, files: [{ path: 'a.ts', content: 'x', createOnly: false, expectedSha256: 'a'.repeat(64) }] }).success).toBe(true);
+  });
+
   it('validates workspace_finalize schemas and options', () => {
     const validFinalize = {
       commitMessage: 'feat(ux): improve developer experience',
@@ -962,7 +979,8 @@ describe('contracts', () => {
     expect(AgentProxyOperationSchema.options).toEqual([
       'files_list', 'files_read', 'files_write', 'files_apply_patch', 'files_delete',
       'files_move', 'files_mkdir', 'grep_search', 'symbols_search', 'symbols_references',
-      'exec_run', 'git_status', 'git_diff'
+      'exec_run', 'git_status', 'git_diff', 'files_write_batch', 'git_log', 'github_read',
+      'mission_spawn', 'mission_status'
     ]);
     // Every proxy operation has exactly one replay class, and nothing outside the enum is classified.
     expect(Object.keys(AGENT_PROXY_REPLAY_CLASS).sort()).toEqual([...AgentProxyOperationSchema.options].sort());
@@ -970,9 +988,9 @@ describe('contracts', () => {
       expect(AgentProxyReplayClassSchema.options).toContain(AGENT_PROXY_REPLAY_CLASS[operation]);
     }
     expect(Object.entries(AGENT_PROXY_REPLAY_CLASS).filter(([, replayClass]) => replayClass === 'read-safe').map(([operation]) => operation).sort())
-      .toEqual(['files_list', 'files_read', 'git_diff', 'git_status', 'grep_search', 'symbols_references', 'symbols_search']);
+      .toEqual(['files_list', 'files_read', 'git_diff', 'git_log', 'git_status', 'github_read', 'grep_search', 'mission_status', 'symbols_references', 'symbols_search']);
     expect(Object.entries(AGENT_PROXY_REPLAY_CLASS).filter(([, replayClass]) => replayClass === 'destructive').map(([operation]) => operation).sort())
-      .toEqual(['exec_run', 'files_delete', 'files_move']);
+      .toEqual(['exec_run', 'files_delete', 'files_move', 'files_write_batch', 'mission_spawn']);
     expect(AgentEffectErrorCodeSchema.options).toEqual(['EFFECT_UNKNOWN', 'EFFECT_NOT_APPLIED', 'EFFECT_RECEIPT_UNAVAILABLE']);
     expect(() => TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
       workspaceId,
@@ -1015,13 +1033,23 @@ describe('contracts', () => {
       proxyOperations: ['files_read'],
       ownerId: 'public-identity-is-forbidden'
     })).toThrow();
-    // profileId may be omitted only by a continuation, which inherits its predecessor's profile.
-    expect(() => TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
+    // An omitted profileId is valid input: the runner resolves the owner's default model profile and
+    // fails closed with a configure remediation when none is set (covered by the agent manager tests).
+    expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
       workspaceId, prompt: 'p', idempotencyKey: 'spawn-key-1234', proxyOperations: ['files_read']
-    })).toThrow(/profileId is required/);
+    })).not.toHaveProperty('profileId');
     expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse({
       workspaceId, prompt: 'p', idempotencyKey: 'spawn-key-1234', proxyOperations: ['files_read'], continueFrom: agentId
     })).not.toHaveProperty('profileId');
+    // dependencyBootstrap is optional with no default, so an omitted value keeps the idempotency payload unchanged.
+    const spawnBase = { workspaceId, prompt: 'p', idempotencyKey: 'spawn-key-1234', proxyOperations: ['files_read'] };
+    expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse(spawnBase)).not.toHaveProperty('dependencyBootstrap');
+    for (const mode of ['auto', 'lockfile', 'none']) {
+      expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse({ ...spawnBase, dependencyBootstrap: mode })).toMatchObject({ dependencyBootstrap: mode });
+    }
+    for (const mode of ['npm install', 'scripts', '', 'LOCKFILE']) {
+      expect(TOOL_SCHEMA_BY_NAME.agent_spawn.safeParse({ ...spawnBase, dependencyBootstrap: mode }).success, mode).toBe(false);
+    }
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, agentId })).not.toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, idempotencyKey: 'spawn-key-1234' })).not.toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, agentId, idempotencyKey: 'spawn-key-1234' })).toThrow();
@@ -1039,11 +1067,12 @@ describe('contracts', () => {
     const specs = Object.fromEntries(TOOL_SPECS.filter(({ name }) => name.startsWith('agent_')).map((spec) => [spec.name, spec]));
     expect(Object.keys(specs).sort()).toEqual([
       'agent_cancel', 'agent_events', 'agent_list', 'agent_logs', 'agent_message', 'agent_result', 'agent_spawn', 'agent_status',
-      'agent_trace_export', 'agent_trace_get', 'agent_trace_spans', 'agent_traces_list'
+      'agent_trace_export', 'agent_verify', 'agent_trace_get', 'agent_trace_spans', 'agent_traces_list'
     ].sort());
     expect(specs.agent_spawn).toMatchObject({ title: 'Spawn coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_message).toMatchObject({ title: 'Message coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     expect(specs.agent_cancel).toMatchObject({ title: 'Cancel coding agent', readOnly: false, destructive: true, idempotent: true, openWorld: false });
+    expect(specs.agent_verify).toMatchObject({ title: 'Verify coding agent mission', readOnly: false, destructive: true, idempotent: true, openWorld: true });
     for (const name of ['agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_list', 'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export']) {
       expect(specs[name]).toMatchObject({ readOnly: true, destructive: false, idempotent: true, openWorld: false });
     }
@@ -1105,6 +1134,10 @@ describe('contracts', () => {
     };
     expect(() => AgentStatusDataSchema.parse(data)).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'GATEWAY_BUDGET_REFUSED' })).not.toThrow();
+    // Provider throttling and transient failures have their own codes, apart from a budget refusal.
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'PROVIDER_RATE_LIMITED' })).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'PROVIDER_TRANSIENT' })).not.toThrow();
+    expect(() => AgentStatusDataSchema.parse({ ...data, terminalReasonCode: 'PROVIDER_THROTTLED' })).toThrow();
     // The ledger can hold no row for a lease, which the projection reports rather than inventing.
     expect(() => AgentStatusDataSchema.parse({ ...data, lease: null, lineageSpend: null })).not.toThrow();
     expect(() => AgentStatusDataSchema.parse({ ...data, lineageSpend: { ...data.lineageSpend, limitMicros: null, remainingMicros: null } })).not.toThrow();

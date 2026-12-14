@@ -27,7 +27,7 @@ const effects = [
 export const EFFECTIVE = {
   hardDeny: ['network'], mandatoryApproval: ['open_pr'], allowedActionClasses: ['read', 'edit', 'test', 'vcs_local', 'open_pr'], effects,
   scope: GLOBAL_DOCUMENT.scope, budget: GLOBAL_DOCUMENT.budget, approval: GLOBAL_DOCUMENT.approval, advisor: GLOBAL_DOCUMENT.advisor,
-  ignoredProjectFields: []
+  ignoredProjectFields: [], preset: null
 };
 
 export const globalView = {

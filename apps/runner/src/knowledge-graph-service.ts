@@ -17,6 +17,8 @@ export interface KnowledgeGraphQueryParams {
   maxNodes?: number;
   kinds?: KnowledgeKind[];
   projectId?: string | null;
+  /** Keeps repository-scoped items of other repositories out of the graph; other scopes are unaffected. */
+  repositoryKeys?: readonly string[];
 }
 
 export class KnowledgeGraphService {
@@ -34,6 +36,7 @@ export class KnowledgeGraphService {
       scope: KnowledgeScope;
       project_id: string | null;
       workspace_id: string | null;
+      repository_key: string | null;
       title: string;
       journal_type: JournalType | null;
       updated_at: number;
@@ -55,12 +58,13 @@ export class KnowledgeGraphService {
     const getNode = (id: string): KnowledgeGraphNode | null => {
       if (nodeMap.has(id)) return nodeMap.get(id)!;
       const row = this.database.prepare(`
-        SELECT id, principal_id, kind, scope, project_id, workspace_id, title, journal_type, updated_at
+        SELECT id, principal_id, kind, scope, project_id, workspace_id, repository_key, title, journal_type, updated_at
         FROM knowledge_items
         WHERE id = ? AND principal_id = ? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
       `).get(id, params.principalId, now) as unknown as RawNodeRow | undefined;
 
       if (!row) return null;
+      if (params.repositoryKeys !== undefined && row.scope === 'repository' && !params.repositoryKeys.includes(row.repository_key ?? '')) return null;
 
       // Filter by kinds if specified
       if (params.kinds && params.kinds.length > 0 && !params.kinds.includes(row.kind)) {
@@ -140,7 +144,7 @@ export class KnowledgeGraphService {
     } else {
       // Return top nodes and incident edges
       let sql = `
-        SELECT id, principal_id, kind, scope, project_id, workspace_id, title, journal_type, updated_at
+        SELECT id, principal_id, kind, scope, project_id, workspace_id, repository_key, title, journal_type, updated_at
         FROM knowledge_items
         WHERE principal_id = ? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
       `;
@@ -157,6 +161,10 @@ export class KnowledgeGraphService {
           sql += ' AND project_id = ?';
           args.push(params.projectId);
         }
+      }
+      if (params.repositoryKeys !== undefined) {
+        sql += ` AND (scope <> 'repository' OR repository_key IN (${params.repositoryKeys.map(() => '?').join(',') || 'NULL'}))`;
+        args.push(...params.repositoryKeys);
       }
       sql += ' ORDER BY updated_at DESC LIMIT ?';
       args.push(maxNodes + 1);

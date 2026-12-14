@@ -1,6 +1,6 @@
 import { apiClient } from '@/lib/api-client';
 import type {
-  CatalogSearchResult, GatewayStatus, ModelProfile, ModelProvider, ProviderCredential, SpendPolicy, SpendSummary, VerifyResult
+  CatalogSearchResult, DefaultModelProfile, GatewayStatus, ModelProfile, ModelProvider, ProviderCredential, SpendPolicy, SpendSummary, VerifyResult
 } from './models-types';
 
 /**
@@ -20,7 +20,9 @@ export const credentialGeneration = (credential: ProviderCredential) => credenti
 
 export type CredentialCreateInput = { label: string; provider: string; authMode: string; apiKey: string };
 
-export const MODELS_READS = ['/provider-credentials', '/agent-model-profiles', '/agent-model-config-status'] as const;
+export const DEFAULT_PROFILE_READ = '/agent-model-default-profile';
+// Every profile change can move the default (deleting a profile clears it), so it refreshes with them.
+export const MODELS_READS = ['/provider-credentials', '/agent-model-profiles', '/agent-model-config-status', DEFAULT_PROFILE_READ] as const;
 export const SPEND_READ = '/model-spend';
 
 export const modelsApi = {
@@ -47,6 +49,10 @@ export const modelsApi = {
     unwrap<ModelProfile>(await apiClient.request(`/agent-model-profiles/${enc(profile.id)}/${active ? 'activate' : 'disable'}`, {
       method: 'POST', body: { expectedGeneration: profile.generation }
     })),
+  defaultProfile: async () => unwrap<DefaultModelProfile>(await apiClient.request(DEFAULT_PROFILE_READ)),
+  /** Sets (or, with null, clears) the profile agent_spawn uses when it names none, fenced on its generation. */
+  setDefaultProfile: async (profileId: string | null, expectedGeneration: number) =>
+    unwrap<DefaultModelProfile>(await apiClient.request(DEFAULT_PROFILE_READ, { method: 'PUT', body: { profileId, expectedGeneration } })),
   deleteProfile: (profile: ModelProfile) =>
     apiClient.request(`/agent-model-profiles/${enc(profile.id)}`, { method: 'DELETE', body: { expectedGeneration: profile.generation } }),
 

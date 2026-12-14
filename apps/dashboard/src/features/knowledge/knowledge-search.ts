@@ -3,10 +3,17 @@
  * so the route's search validator and loader (part of the initial bundle) do not pull zod in.
  */
 
-export const KNOWLEDGE_KINDS = ['memory', 'journal'] as const;
-export const KNOWLEDGE_SCOPES = ['owner', 'project', 'workspace'] as const;
+export const KNOWLEDGE_KINDS = ['memory', 'journal', 'note', 'runbook'] as const;
+export const KNOWLEDGE_SCOPES = ['owner', 'project', 'workspace', 'repository'] as const;
+/**
+ * The scopes the Dashboard can create in. A repository item is keyed by a checkout's
+ * repository, which only a workspace tool call can name, so `knowledge_dashboard_create`
+ * refuses `repository`; the list still filters by it.
+ */
+export const CREATE_SCOPES = ['owner', 'project', 'workspace'] as const;
 export type KnowledgeKind = (typeof KNOWLEDGE_KINDS)[number];
 export type KnowledgeScope = (typeof KNOWLEDGE_SCOPES)[number];
+export type CreateScope = (typeof CREATE_SCOPES)[number];
 
 /** The list page's URL state. `view=graph` selects the graph tab (not a filter of the list). */
 export type KnowledgeSearch = {

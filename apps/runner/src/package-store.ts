@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { emitApprovalEvent, type ApprovalEventItem } from './event-outbox.js';
 import {
   HarnessError,
   PACKAGE_BINARY_NAME_PATTERN,
@@ -494,6 +495,18 @@ export const packageReleaseView = (release: PackageReleaseRecord, currentImageId
   };
 };
 
+const PACKAGE_EVENT_STATES = {
+  PENDING_APPROVAL: 'PENDING', APPROVED: 'APPROVED', REJECTED: 'DENIED', EXPIRED: 'EXPIRED', CONSUMED: 'CONSUMED'
+} as const;
+
+/** A package plan as an approval event item: ids and state only. */
+function packageEventItem(plan: PackagePlanRecord): ApprovalEventItem {
+  return {
+    approvalId: plan.id, kind: 'package_plan', subject: { type: 'workspace', id: plan.workspaceId ?? 'global' }, workspaceId: plan.workspaceId,
+    dashboardUrl: '/dashboard/approvals', state: PACKAGE_EVENT_STATES[plan.status]
+  };
+}
+
 export class PackageStore {
   constructor(private readonly database: DatabaseSync, private readonly audit: PackageAuditSink = () => undefined) {
     initializePackageSchema(database);
@@ -556,7 +569,10 @@ export class PackageStore {
           decidedBy: 'policy', ecosystem: input.ecosystem, name: input.packageName, version: input.version
         });
       }
-      return this.requirePlan(input.ownerId, id);
+      const created = this.requirePlan(input.ownerId, id);
+      // A plan the policy approved never waits on the owner, so only a pending one is announced.
+      if (!approved) emitApprovalEvent(this.database, created.ownerId, packageEventItem(created), input.now, input.now);
+      return created;
     });
   }
 
@@ -592,7 +608,9 @@ export class PackageStore {
       this.audit(this.database, plan.ownerId, 'package_plan.approved', 'package_plan', plan.id, plan.bindingGeneration, {
         decidedBy: input.decidedBy, ecosystem: plan.ecosystem, name: plan.packageName, version: plan.version
       });
-      return this.requirePlan(plan.ownerId, plan.id);
+      const decided = this.requirePlan(plan.ownerId, plan.id);
+      emitApprovalEvent(this.database, decided.ownerId, packageEventItem(decided), input.now, input.now);
+      return decided;
     });
   }
 
@@ -608,14 +626,25 @@ export class PackageStore {
       this.audit(this.database, plan.ownerId, 'package_plan.rejected', 'package_plan', plan.id, plan.bindingGeneration, {
         decidedBy: input.decidedBy, ecosystem: plan.ecosystem, name: plan.packageName, version: plan.version
       });
-      return this.requirePlan(plan.ownerId, plan.id);
+      const decided = this.requirePlan(plan.ownerId, plan.id);
+      emitApprovalEvent(this.database, decided.ownerId, packageEventItem(decided), input.now, input.now);
+      return decided;
     });
   }
 
   /** Marks every undecided or unused plan past its expiry as EXPIRED. Rejected and consumed plans keep their state. */
   expirePlans(now: number): number {
-    return transaction(this.database, () => Number(this.database.prepare(`UPDATE package_plans SET status = 'EXPIRED'
-      WHERE status IN ('PENDING_APPROVAL','APPROVED') AND expires_at <= ?`).run(now).changes));
+    return transaction(this.database, () => {
+      // Only a plan still waiting on the owner announces its expiry; an approved one was already decided.
+      const waiting = this.database.prepare(`SELECT * FROM package_plans WHERE status = 'PENDING_APPROVAL' AND expires_at <= ?`).all(now) as PlanRow[];
+      const changed = Number(this.database.prepare(`UPDATE package_plans SET status = 'EXPIRED'
+        WHERE status IN ('PENDING_APPROVAL','APPROVED') AND expires_at <= ?`).run(now).changes);
+      for (const row of waiting) {
+        const plan = { ...planRecord(row), status: 'EXPIRED' as const };
+        emitApprovalEvent(this.database, plan.ownerId, packageEventItem(plan), now, now);
+      }
+      return changed;
+    });
   }
 
   /* Applies. */

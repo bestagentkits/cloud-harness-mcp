@@ -45,9 +45,15 @@ const SERVER_DEEP_LINKS = [
   '/automations/runs/:workflowId',
   '/traces/:traceId',
   '/workspaces/:workspaceId/summary',
+  // agent_result knowledge suggestion cards (knowledgeSuggestionCard in the runner workspace service).
+  '/projects/:projectId',
   '/mcp-servers',
   '/mcp-servers/:serverId',
-  '/integrations/github'
+  '/integrations/github',
+  // Error remediation links (REMEDIATION_DASHBOARD_PATHS in the contracts package).
+  '/models',
+  // Approval feed item links (APPROVAL_DASHBOARD_PATHS in the contracts package); the rest are listed above.
+  '/automations'
 ];
 
 const SAMPLE_PARAMS: Record<string, string> = {

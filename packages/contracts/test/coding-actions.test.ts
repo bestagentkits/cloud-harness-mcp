@@ -10,7 +10,8 @@ import {
   CodingActionReceiptSchema,
   CodingActionRequestSchema,
   CodingRuleActionSchema,
-  CodingVerifyCommandSchema
+  CodingVerifyCommandSchema,
+  isMissionProxyOperation
 } from '../src/index.js';
 
 const PROJECT = `prj_${'c'.repeat(32)}`;
@@ -20,7 +21,12 @@ describe('coding action contracts', () => {
   it('grants a coding agent only known proxy operations, deletion excluded', () => {
     for (const operation of CODING_PROXY_OPERATIONS) expect(AgentProxyOperationSchema.safeParse(operation).success).toBe(true);
     expect(CODING_PROXY_OPERATIONS).not.toContain('files_delete');
-    for (const operation of BROKERED_ONLY_PROXY_OPERATIONS) expect(CODING_PROXY_OPERATIONS).toContain(operation);
+    // Every brokered-only operation is a coding tool except the mission operations, which only a preset agent's
+    // mission orchestrator reaches and which run in the runner, never in the executor.
+    for (const operation of BROKERED_ONLY_PROXY_OPERATIONS) {
+      if (isMissionProxyOperation(operation)) expect(CODING_PROXY_OPERATIONS).not.toContain(operation);
+      else expect(CODING_PROXY_OPERATIONS).toContain(operation);
+    }
   });
 
   it('accepts only argv-shaped verify commands', () => {
