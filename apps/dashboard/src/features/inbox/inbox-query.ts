@@ -33,7 +33,7 @@ export function inboxListQuery(queryClient: QueryClient, unreadOnly: boolean) {
         query: { limit: INBOX_PAGE_SIZE, ...(unreadOnly ? { unread: 'true' } : {}), ...(pageParam ? { cursor: pageParam } : {}) },
         signal
       }));
-      if (!pageParam) setInboxUnread(queryClient, page.unread);
+      if (!pageParam && !signal.aborted) setInboxUnread(queryClient, page.unread);
       return page;
     },
     initialPageParam: undefined as string | undefined,

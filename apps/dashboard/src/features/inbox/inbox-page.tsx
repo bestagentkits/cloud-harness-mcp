@@ -19,7 +19,10 @@ import { InboxPreferences } from './inbox-preferences';
  * A mark changes what the other filter's cached list would show (its rows and its count), so
  * that cache is dropped and the filter reads fresh when it is opened next.
  */
-function forgetOtherFilter(queryClient: QueryClient, unreadOnly: boolean): void {
+async function forgetOtherFilter(queryClient: QueryClient, unreadOnly: boolean): Promise<void> {
+  // Abort a read of the other filter still in flight (a hover prefetch, say): its answer may
+  // predate the mark and would otherwise write the old unread count back to the badge.
+  await queryClient.cancelQueries({ queryKey: inboxListKey(!unreadOnly), exact: true });
   queryClient.removeQueries({ queryKey: inboxListKey(!unreadOnly), exact: true });
 }
 
@@ -62,7 +65,7 @@ export function InboxPage({ unreadOnly }: { unreadOnly: boolean }) {
       const result = await inboxApi.markOne(id);
       queryClient.setQueryData(inboxListKey(unreadOnly), (data: Parameters<typeof markRowRead>[0]) => markRowRead(data, id, new Date().toISOString(), result.unread));
       setInboxUnread(queryClient, result.unread);
-      forgetOtherFilter(queryClient, unreadOnly);
+      await forgetOtherFilter(queryClient, unreadOnly);
       toast({ title: 'Notification marked read.', variant: 'success' });
     } catch (error) {
       toast({ title: 'The notification could not be marked read.', description: mutationErrorText(error), variant: 'destructive' });
@@ -82,7 +85,7 @@ export function InboxPage({ unreadOnly }: { unreadOnly: boolean }) {
     try {
       const result = await inboxApi.markAll(readThrough);
       setInboxUnread(queryClient, result.unread);
-      forgetOtherFilter(queryClient, unreadOnly);
+      await forgetOtherFilter(queryClient, unreadOnly);
       toast({ title: `${result.updated} notification(s) marked read.`, variant: 'success' });
       await rereadFirstPage(queryClient, unreadOnly);
     } catch (error) {
