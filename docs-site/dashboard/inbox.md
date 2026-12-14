@@ -47,9 +47,12 @@ The **Delivery** column shows every channel the notification went to and its sta
 | failed | The channel gave up after its retries; the error class is shown, for example `http_5xx`. |
 | stopped | You turned the channel off, or its MCP Events subscription ended, before it was delivered. |
 
-A notification's title opens its page only when the link is a Dashboard page; the
-**Source** and **Pull request** links open on GitHub in a new tab. A link that is
-anything else is not shown as a link. If marking fails, the notification stays unread
+A notification's title and its **Trace** link open only when they point to a
+Dashboard page (a relative `/dashboard/...` address); a page the new Dashboard serves
+opens in place, and any other Dashboard page loads normally. The **Source** and
+**Pull request** links open off-site in a new tab, and only when they are a plain
+`https://` address with no query, fragment or credentials; the Dashboard does not
+check which host they name. A link that is anything else is not shown as a link. If marking fails, the notification stays unread
 and the page says it could not be marked read.
 
 ## Delivery preferences
