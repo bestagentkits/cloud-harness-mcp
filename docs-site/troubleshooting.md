@@ -655,3 +655,14 @@ An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated
 5. For `FAILED_MEMBER_CHANGES`, review the checkout's changes yourself. Verifying again cannot clear it, so start a new mission for the work, and give children that may fail `isolation: "worktree"`.
 6. For a refused spawn, lower the child's caps, wait for running children to settle, or start a mission with a larger pool.
 7. For `STUCK_LOOP`, read the agent's logs for the repeated error and change the instructions or the environment before you spawn again.
+
+---
+
+### 52. A tool returns `UNAVAILABLE`, `TIMEOUT` or `INTERNAL_ERROR` mentioning the runner, or a batch of reads stops at the first failure
+**Cause:** The API could not get a usable answer from the runner. The message says which case it is: the connection was refused (the request was not delivered), the connection closed before an answer (a mutation may have been applied), the request timed out, an HTTP error came back without a runner answer (for example a proxy's 502), or the runner answered with a response that does not match the API's contract (`INTERNAL_ERROR`: the API and runner run different versions). A failed call is a tool result with `isError: true`; its code is in `structuredContent.error.code`. A client that shows it as an "invalid argument" error is mislabelling it.
+
+**Fix:**
+1. For a retryable `UNAVAILABLE` or `TIMEOUT`, wait `retryAfterMs` and retry. Retry reads freely; re-read the state before retrying a mutation when the message says the connection closed before an answer.
+2. In a concurrent batch, collect results with `Promise.allSettled` (or check each result's `ok`) so one failure does not discard the others, retry only the failed calls, and keep the batch small.
+3. For `INTERNAL_ERROR` about the runner contract, the operator redeploys so the API and runner run the same release. Retrying does not help.
+4. If `UNAVAILABLE` persists, the operator checks the runner container's health and restart history.

@@ -126,11 +126,7 @@ export class RunnerClient {
     schema: typeof RunnerResponseSchema,
     signal?: AbortSignal
   ): Promise<RunnerResponse> {
-    return await this.requestJson(path, body, schema, (error) => {
-      const timedOut = error instanceof Error && error.name === 'TimeoutError';
-      const message = timedOut ? 'Runner request timed out' : 'Runner is unavailable';
-      return { ok: false, message, error: { code: timedOut ? 'TIMEOUT' : 'UNAVAILABLE', message, retryable: true }, truncated: false };
-    }, signal);
+    return await this.requestJson(path, body, schema, (error) => runnerFailure(error), signal);
   }
 
   private async requestJson<T>(
@@ -142,8 +138,9 @@ export class RunnerClient {
   ): Promise<T> {
     const timeout = AbortSignal.timeout(this.config.requestTimeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let response: Response;
     try {
-      const response = await fetch(new URL(path, this.config.runnerUrl), {
+      response = await fetch(new URL(path, this.config.runnerUrl), {
         method: 'POST',
         headers: {
           authorization: `Bearer ${this.config.runnerToken}`,
@@ -154,10 +151,22 @@ export class RunnerClient {
         body: JSON.stringify(body),
         signal: combined
       });
-      const responseBody: unknown = await response.json();
+    } catch (error) {
+      return fallback(new RunnerTransportError(transportKind(error, signal), error));
+    }
+    let responseBody: unknown;
+    try {
+      responseBody = await response.json();
+    } catch (error) {
+      // An HTML or empty body comes from something in front of the runner (or a runner that died
+      // mid-answer), never from a runner that understood the request.
+      const kind = timedOut(error) ? 'timeout' : callerCancelled(signal) ? 'cancelled' : 'bad_gateway';
+      return fallback(new RunnerTransportError(kind, error, response.status, retryAfterMs(response)));
+    }
+    try {
       return schema.parse(responseBody);
     } catch (error) {
-      return fallback(error);
+      return fallback(new RunnerTransportError(response.ok ? 'contract_mismatch' : 'bad_gateway', error, response.status, retryAfterMs(response)));
     }
   }
 
@@ -166,5 +175,77 @@ export class RunnerClient {
       const response = await fetch(new URL('/healthz', this.config.runnerUrl), { signal: AbortSignal.timeout(2_000) });
       return response.ok;
     } catch { return false; }
+  }
+}
+
+/** Why an API-to-runner request produced no usable answer. */
+export type RunnerTransportKind =
+  | 'refused' | 'connection_lost' | 'timeout' | 'cancelled' | 'bad_gateway' | 'contract_mismatch';
+
+export class RunnerTransportError extends Error {
+  constructor(
+    readonly kind: RunnerTransportKind,
+    override readonly cause?: unknown,
+    readonly status?: number,
+    readonly retryAfterMs?: number
+  ) {
+    super(`Runner request failed: ${kind}`);
+    this.name = 'RunnerTransportError';
+  }
+}
+
+/** How long a caller waits before retrying a transient runner failure that sent no Retry-After. */
+export const RUNNER_RETRY_AFTER_MS = 1_000;
+const MAX_RETRY_AFTER_MS = 60_000;
+
+const REFUSED_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function timedOut(error: unknown): boolean {
+  return error instanceof Error && error.name === 'TimeoutError';
+}
+
+function callerCancelled(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function transportKind(error: unknown, signal: AbortSignal | undefined): RunnerTransportKind {
+  if (timedOut(error)) return 'timeout';
+  if (callerCancelled(signal)) return 'cancelled';
+  const cause = error instanceof Error ? (error as Error & { cause?: { code?: unknown } }).cause : undefined;
+  const code = typeof cause?.code === 'string' ? cause.code : undefined;
+  return code && REFUSED_CODES.has(code) ? 'refused' : 'connection_lost';
+}
+
+function retryAfterMs(response: Response): number | undefined {
+  const header = response.headers.get('retry-after');
+  if (!header || !/^\d+$/.test(header.trim())) return undefined;
+  return Math.min(Number(header.trim()) * 1_000, MAX_RETRY_AFTER_MS);
+}
+
+/**
+ * A typed result for a runner request that produced no usable answer. Only failures that a later
+ * attempt can fix are retryable, and they carry retryAfterMs. A response that is well-formed HTTP
+ * but does not match the runner contract is an API/runner version skew, never a runner outage.
+ */
+export function runnerFailure(error: unknown): RunnerResponse {
+  const failure = error instanceof RunnerTransportError ? error : new RunnerTransportError('connection_lost', error);
+  const retryAfter = failure.retryAfterMs ?? RUNNER_RETRY_AFTER_MS;
+  const result = (code: 'UNAVAILABLE' | 'TIMEOUT' | 'CANCELLED' | 'INTERNAL_ERROR', message: string, retryable: boolean): RunnerResponse => ({
+    ok: false, message, truncated: false,
+    error: { code, message, retryable, ...(retryable ? { retryAfterMs: retryAfter } : {}) }
+  });
+  switch (failure.kind) {
+    case 'refused':
+      return result('UNAVAILABLE', 'Runner is unavailable: the connection was refused, so the request was not delivered', true);
+    case 'connection_lost':
+      return result('UNAVAILABLE', 'Runner is unavailable: the connection closed before an answer; a mutation may have been applied, so re-read its state before retrying it', true);
+    case 'timeout':
+      return result('TIMEOUT', 'Runner request timed out', true);
+    case 'cancelled':
+      return result('CANCELLED', 'Runner request was cancelled by the caller', false);
+    case 'bad_gateway':
+      return result('UNAVAILABLE', `Runner is unavailable: HTTP ${failure.status ?? 'error'} without a runner answer`, true);
+    case 'contract_mismatch':
+      return result('INTERNAL_ERROR', 'Runner response does not match the API contract (API and runner versions differ)', false);
   }
 }

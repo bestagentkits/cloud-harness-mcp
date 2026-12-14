@@ -91,6 +91,24 @@ Act on it in this order:
 
 `retryable` still decides whether an unchanged retry can succeed.
 
+## Runner failures and batches
+
+A failed call is a result with `isError: true`; read
+`structuredContent.error.code` and `retryable`, never treat it as an argument
+error. When the API gets no usable answer from the runner:
+
+- `UNAVAILABLE` (retryable, with `retryAfterMs`): the connection was refused
+  (not delivered), closed before an answer (a mutation may have been applied:
+  re-read state before retrying it), or an HTTP error came back without a
+  runner answer.
+- `TIMEOUT` (retryable): the API's request deadline passed.
+- `INTERNAL_ERROR` (not retryable): the runner's answer does not match the API
+  contract; the API and runner run different versions.
+
+Run parallel reads in small batches and collect them with
+`Promise.allSettled`, so one failure keeps the other results; retry only the
+failed calls after `retryAfterMs`.
+
 ## Optional idempotency keys on interactive creates
 
 `workspace_open`, `shell_open`, `sessions_open`, and `tasks_run` accept an
