@@ -41,7 +41,7 @@ describe('skill run grant', () => {
     await grant.approveAndRun();
     await expect(grant.approveAndRun()).rejects.toBeInstanceOf(SkillGrantSpentError);
     await expect(grant.reject()).rejects.toBeInstanceOf(SkillGrantSpentError);
-    grant.discard();
+    await grant.discard();
     expect(request).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -67,9 +67,10 @@ describe('skill run grant', () => {
     await rejected.grant.reject();
     expect(rejected.request).toHaveBeenCalledExactlyOnceWith('/privilege-grants/pvg_1/reject', { method: 'POST', body: {} });
     const discarded = setup(async () => { throw new Error('offline'); });
-    discarded.grant.discard();
-    discarded.grant.discard();
-    expect(discarded.request).toHaveBeenCalledTimes(1);
+    // A failed best-effort reject settles quietly; it is sent with keepalive for `pagehide`.
+    await expect(discarded.grant.discard()).resolves.toBeUndefined();
+    await discarded.grant.discard();
+    expect(discarded.request).toHaveBeenCalledExactlyOnceWith('/privilege-grants/pvg_1/reject', { method: 'POST', body: {}, keepalive: true });
     expect(discarded.send).not.toHaveBeenCalled();
   });
 

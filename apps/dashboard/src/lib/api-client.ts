@@ -38,6 +38,8 @@ export type ApiRequestOptions = {
   rawBody?: { data: Blob | ArrayBuffer; contentType: string };
   query?: Record<string, string | number | boolean | undefined>;
   signal?: AbortSignal;
+  /** Lets the request finish after the page unloads (a best-effort reject on `pagehide`). */
+  keepalive?: boolean;
   headers?: Record<string, string>;
 };
 
@@ -219,7 +221,8 @@ export function createApiClient(fetchImpl: typeof fetch = (...args) => globalThi
       method,
       headers,
       ...(options.rawBody ? { body: options.rawBody.data } : options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-      ...(options.signal ? { signal: options.signal } : {})
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.keepalive ? { keepalive: true } : {})
     });
     if (response.status !== 401) return response;
     // Drop the token only if it is still the one this request saw: a concurrent request may

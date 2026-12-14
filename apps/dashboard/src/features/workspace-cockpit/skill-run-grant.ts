@@ -63,8 +63,13 @@ export type PendingSkillGrant = {
   approveAndRun: () => Promise<unknown>;
   /** Rejects the grant so it leaves the Approvals list. Usable once. */
   reject: () => Promise<void>;
-  /** Drops the token; a grant not yet approved is rejected on a best-effort basis. */
-  discard: () => void;
+  /**
+   * Drops the token; a grant not yet approved is rejected on a best-effort basis. The runner
+   * hands the same pending grant back for an identical run request, so a caller that may send
+   * that request again must await the returned promise first, or the late reject can land on
+   * the grant the new request is shown.
+   */
+  discard: () => Promise<void>;
 };
 
 type Requester = Pick<typeof apiClient, 'request'>;
@@ -80,8 +85,8 @@ export function pendingSkillGrant(
   client: Requester = apiClient
 ): PendingSkillGrant {
   let token: string | undefined = grant.grantId;
-  const decide = (grantId: string, decision: 'approve' | 'reject') =>
-    client.request(`/privilege-grants/${encodeURIComponent(grantId)}/${decision}`, { method: 'POST', body: {} });
+  const decide = (grantId: string, decision: 'approve' | 'reject', keepalive = false) =>
+    client.request(`/privilege-grants/${encodeURIComponent(grantId)}/${decision}`, { method: 'POST', body: {}, ...(keepalive ? { keepalive } : {}) });
   const take = () => {
     const taken = token;
     token = undefined;
@@ -100,10 +105,10 @@ export function pendingSkillGrant(
     async reject() {
       await decide(take(), 'reject');
     },
-    discard() {
+    async discard() {
       if (!token) return;
-      const grantId = take();
-      void decide(grantId, 'reject').catch(() => undefined);
+      // keepalive: the reject may be sent from `pagehide`, as the page unloads.
+      await decide(take(), 'reject', true).then(() => undefined, () => undefined);
     }
   };
 }
