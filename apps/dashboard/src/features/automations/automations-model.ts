@@ -335,11 +335,13 @@ export function matchSummary(rule: Pick<AutomationRule, 'match' | 'action'>): { 
 
 /**
  * Dashboard paths for correlated records. Each is built only from an id that matches its own
- * pattern, so a provider-supplied value can never become a link. Run, workspace, agent, project
- * and approvals pages are React routes; traces are a document link until #555 ports them.
+ * pattern, so a provider-supplied value can never become a link. Run, deliveries, workspace,
+ * agent, project and approvals pages are React routes; traces are a document link until #555
+ * ports them.
  */
 export const links = {
   run: (id: string) => (ID_PATTERNS.workflowId.test(id) ? id : undefined),
+  connection: (id: string) => (ID_PATTERNS.connectionId.test(id) ? id : undefined),
   workspace: (id: string | null | undefined) => (id && ID_PATTERNS.workspaceId.test(id) ? id : undefined),
   agent: (id: string | null | undefined) => (id && ID_PATTERNS.agentId.test(id) ? id : undefined),
   project: (id: string | null | undefined) => (id && ID_PATTERNS.projectId.test(id) ? id : undefined),

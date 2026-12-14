@@ -293,8 +293,8 @@ the page says which instead of showing an empty list.
 - **Connections** shows each connection's provider, webhook URL, last delivery, when
   its secret was last rotated, whether an outbound credential is set, and its health:
   deliveries by state over the last day and week, and the last quarantine reason. It
-  offers **Rotate secret**, **Outbound credentials** (Linear and Jira),
-  **Enable**/**Disable**, and **Delete**. Deleting a connection also removes its rules,
+  offers **Deliveries** (that connection's deliveries), **Rotate secret**,
+  **Outbound credentials** (Linear and Jira), **Enable**/**Disable**, and **Delete**. Deleting a connection also removes its rules,
   deliveries, and runs; it is refused while one of its runs is still active,
   publishing, or closing its workspace, so cancel those runs and wait for them to end
   first. If closing a run's workspace keeps failing, the run stops trying an hour after

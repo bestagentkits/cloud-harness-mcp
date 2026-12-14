@@ -3,7 +3,7 @@ import { deliveriesSearch } from '@/features/automations/automations-search';
 import { AutomationDeliveriesPage } from '@/features/automations/deliveries-page';
 import { compact } from '@/lib/search-params';
 
-/** `connectionId` and `state` are the classic filters; a connection card links here with its id. */
+/** `connectionId` and `state` are the classic filters; each connection card links here with its id. */
 export const Route = createFileRoute('/automations/deliveries')({
   staticData: { pageId: 'automations' },
   validateSearch: deliveriesSearch,

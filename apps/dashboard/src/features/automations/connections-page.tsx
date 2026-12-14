@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from '@tanstack/react-router';
 import { WebhookIcon } from 'lucide-react';
 import { lazy, Suspense, useRef, useState } from 'react';
 import { DetailList } from '@/components/data/detail-list';
@@ -16,7 +17,7 @@ import { reportActionError } from '../shared/report-error';
 import { Section } from '../shared/section';
 import { StatusBadge } from '../shared/status-badge';
 import { AUTOMATION_READS, automationQueries, automationsApi } from './automations-api';
-import { type AutomationConnection, type ConnectionHealth, deliveryCountsText, providerLabel, webhookUrl } from './automations-model';
+import { type AutomationConnection, type ConnectionHealth, deliveryCountsText, links, providerLabel, webhookUrl } from './automations-model';
 import { AutomationsFrame } from './automations-shell';
 import type { SecretOutcome } from './connection-dialogs';
 import { type SecretReveal, SecretRevealDialog } from './secret-reveal-dialog';
@@ -101,6 +102,7 @@ export function AutomationConnectionsPage() {
     const url = webhookUrl(origin, connection.webhookPath);
     const credentialed = connection.provider === 'linear' || connection.provider === 'jira';
     const entry = healthById.get(connection.id);
+    const connectionId = links.connection(connection.id);
     return (
       <li key={connection.id} className="grid gap-3 rounded-lg border bg-surface p-4" data-testid="automation-connection">
         <div className="flex flex-wrap items-start justify-between gap-2">
@@ -115,6 +117,11 @@ export function AutomationConnectionsPage() {
             <Button size="sm" variant="outline" disabled={busy === connection.id} aria-busy={busy === connection.id || undefined} aria-label={`${connection.enabled ? 'Disable' : 'Enable'} ${connection.name}`} onClick={() => { void toggle(connection); }}>
               {connection.enabled ? 'Disable' : 'Enable'}
             </Button>
+            {connectionId ? (
+              <Button asChild size="sm" variant="outline">
+                <Link to="/automations/deliveries" search={{ connectionId }} aria-label={`Deliveries of ${connection.name}`}>Deliveries</Link>
+              </Button>
+            ) : null}
             <Button size="sm" variant="outline" aria-haspopup="dialog" aria-label={`Rotate secret of ${connection.name}`} onClick={() => setRotating(connection)}>Rotate secret</Button>
             {credentialed ? <Button size="sm" variant="outline" aria-haspopup="dialog" aria-label={`Outbound credentials of ${connection.name}`} onClick={() => setEditingCredentials(connection)}>Outbound credentials</Button> : null}
             {credentialed && connection.outboundConfigured ? (
