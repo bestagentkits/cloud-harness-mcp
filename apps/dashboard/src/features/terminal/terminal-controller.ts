@@ -8,9 +8,6 @@
  * replayed, nothing is skipped and the operator does nothing. While no view shows a
  * terminal its read loop is paused, so a hidden terminal costs no requests.
  *
- * Several views can show one controller (the cockpit tab and the dock); only the newest mounted
- * view holds the emulator, reads and resizes, so one shell never has two readers or writers.
- *
  * Several views can show one controller (the cockpit Terminal tab and the dock); only the
  * newest mounted view holds the emulator, reads and resizes, so a shell never has two
  * readers, writers or resizers.
@@ -88,6 +85,9 @@ export class TerminalController {
   /** `start` calls waiting for a view: the emulator opens only in an element on the page. */
   private mountWaiters: Array<() => void> = [];
   private disposed = false;
+  private pendingTerminalId: string | undefined;
+  private openingShell = false;
+  private running: Promise<void> | undefined;
 
   constructor(workspaceId: string, client: TerminalClient = terminalClient(workspaceId), private readonly waitMs = TERMINAL_WAIT_MS) {
     this.workspaceId = workspaceId;
@@ -104,12 +104,32 @@ export class TerminalController {
   };
 
   private publish(next: Partial<TerminalSnapshot>) {
+    const owned = this.ownership();
     this.snapshot = { ...this.snapshot, ...next };
     for (const listener of this.listeners) listener();
+    if (this.ownership() !== owned) notifyOwners();
   }
 
+  private ownership(): string {
+    return this.live ? (this.terminalId ?? '') : '-';
+  }
+
+  /**
+   * The shell this controller reads, or is attaching to: an attach claims its terminal from the
+   * moment it is asked for, before the emulator loads, so a second request finds this owner.
+   */
   get terminalId(): string | undefined {
-    return this.session?.terminalId;
+    return this.session?.terminalId ?? this.pendingTerminalId;
+  }
+
+  /** True while a new shell's open request may be in flight: releasing now would end it unseen. */
+  get opening(): boolean {
+    return this.openingShell;
+  }
+
+  /** Resolves once no start is running. */
+  whenSettled(): Promise<void> {
+    return this.running ?? Promise.resolve();
   }
 
   /** True while this controller's shell is running or opening, so no other view may read it. */
@@ -210,13 +230,31 @@ export class TerminalController {
 
   /**
    * Open a new shell, or re-attach to `attachTo`, which is still running. A new shell in a
-   * multi-repository workspace starts in the checkout `repositoryId` names.
+   * multi-repository workspace starts in the checkout `repositoryId` names. Attaching a terminal
+   * that another controller reads or is attaching does nothing: callers show that owner instead.
    */
-  async start(attachTo?: TerminalView, { repositoryId }: { repositoryId?: string } = {}): Promise<void> {
-    if (this.snapshot.starting || this.disposed) return;
+  start(attachTo?: TerminalView, { repositoryId }: { repositoryId?: string } = {}): Promise<void> {
+    if (this.snapshot.starting || this.disposed) return this.whenSettled();
+    // One shell, one reader: never attach a terminal another controller reads or is attaching.
+    const owner = attachTo ? terminalOwner(attachTo.terminalId) : undefined;
+    if (owner && owner !== this) return Promise.resolve();
+    this.pendingTerminalId = attachTo?.terminalId;
     this.publish({ phase: 'connecting', starting: true, message: undefined, interrupted: false, terminal: attachTo, exitCode: undefined });
+    const run = this.run(attachTo, repositoryId).finally(() => {
+      this.pendingTerminalId = undefined;
+      this.openingShell = false;
+      this.running = undefined;
+      this.publish({ starting: false });
+    });
+    this.running = run;
+    return run;
+  }
+
+  private async run(attachTo: TerminalView | undefined, repositoryId: string | undefined): Promise<void> {
     try {
       await this.whenMounted();
+      if (this.disposed) return;
+      if (!attachTo) this.openingShell = true;
       const emulator = await this.ensureEmulator();
       if (this.disposed) return;
       const session = this.freshSession(emulator);
@@ -230,8 +268,6 @@ export class TerminalController {
       if (this.top) emulator.focus();
     } catch (error) {
       this.publish({ phase: 'error', message: error instanceof Error && error.message ? error.message : 'The terminal could not be opened.' });
-    } finally {
-      this.publish({ starting: false });
     }
   }
 
@@ -256,6 +292,7 @@ export class TerminalController {
     this.mounts.length = 0;
     for (const resolve of this.mountWaiters.splice(0)) resolve();
     this.listeners.clear();
+    notifyOwners();
   }
 }
 
@@ -266,6 +303,22 @@ export class TerminalController {
  */
 const controllers = new Map<string, TerminalController>();
 let extraControllers = 0;
+
+/** Bumped whenever a controller starts or stops owning a shell, so views can re-check the owner. */
+let ownersVersion = 0;
+const ownerListeners = new Set<() => void>();
+function notifyOwners() {
+  ownersVersion += 1;
+  for (const listener of ownerListeners) listener();
+}
+
+/** For `useSyncExternalStore`: re-render when any shell's owner changes. */
+export function subscribeTerminalOwners(listener: () => void): () => void {
+  ownerListeners.add(listener);
+  return () => { ownerListeners.delete(listener); };
+}
+
+export const terminalOwnersVersion = (): number => ownersVersion;
 
 const primaryKey = (workspaceId: string) => `ws:${workspaceId}`;
 

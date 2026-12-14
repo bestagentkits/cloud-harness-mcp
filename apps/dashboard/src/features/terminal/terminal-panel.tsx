@@ -9,7 +9,7 @@ import { toast } from '@/components/ui/toast-store';
 import { bffKey, bffPath, bffQuery } from '@/lib/bff-query';
 import { mutationErrorText } from '@/lib/bff-mutation';
 import { openTerminalDock } from '@/lib/terminal-dock';
-import { terminalController, terminalOwner } from './terminal-controller';
+import { subscribeTerminalOwners, terminalController, terminalOwner, terminalOwnersVersion } from './terminal-controller';
 import { PHASE_TONE, terminalAge, terminalIdleExpiry, terminalSize, terminalsOf } from './terminal-model';
 import { TERMINAL_RELEASE_SHORTCUT, terminalStatusDetail, terminalStatusLabel, type TerminalView } from './terminal-protocol';
 
@@ -34,6 +34,9 @@ type Pending = 'close' | 'new' | undefined;
 export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId: string; repositoryId?: string }) {
   const controller = terminalController(workspaceId);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  // Re-render when any controller (a dock tab) starts or stops owning a shell, so each offer
+  // says Show in dock or Re-attach as it is now.
+  useSyncExternalStore(subscribeTerminalOwners, terminalOwnersVersion);
   const listPath = `${bffPath('workspaces', workspaceId)}/terminals`;
   const list = useQuery(bffQuery<unknown>(listPath, {}));
   const queryClient = useQueryClient();
@@ -54,6 +57,13 @@ export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId:
   const offers = terminalsOf(list.data?.data).filter((terminal) => terminal.status === 'running' && terminal.terminalId !== controller.terminalId);
   const showOffers = offers.length > 0 && !running && !state.starting;
   const refreshList = () => { void queryClient.invalidateQueries({ queryKey: bffKey(listPath, {}) }); };
+
+  /** Re-attach a listed shell, or show it in the dock when a dock tab took it since the render. */
+  function reattach(terminal: TerminalView) {
+    const owner = terminalOwner(terminal.terminalId);
+    if (owner && owner !== controller) openTerminalDock({ workspaceId, terminalId: terminal.terminalId });
+    else void start(terminal);
+  }
 
   async function start(attachTo?: TerminalView) {
     await controller.start(attachTo, repositoryId ? { repositoryId } : {});
@@ -89,7 +99,7 @@ export function TerminalPanel({ workspaceId, repositoryId = '' }: { workspaceId:
                   </span>
                   {terminalOwner(terminal.terminalId)
                     ? <Button size="sm" variant="outline" onClick={() => openTerminalDock({ workspaceId, terminalId: terminal.terminalId })}>Show in dock<span className="sr-only"> {terminal.terminalId}</span></Button>
-                    : <Button size="sm" variant="outline" onClick={() => void start(terminal)}>Re-attach<span className="sr-only"> {terminal.terminalId}</span></Button>}
+                    : <Button size="sm" variant="outline" onClick={() => reattach(terminal)}>Re-attach<span className="sr-only"> {terminal.terminalId}</span></Button>}
                 </li>
               ))}
             </ul>

@@ -72,7 +72,7 @@ export function DockPane({ tab, label, labelledBy, panelId }: { tab: DockTab; la
               </Button>
             )
             : null}
-          <Button ref={primary ? undefined : firstAction} size="sm" variant="outline" onClick={() => { detachDockTab(tab.id); refreshLists(); }}>
+          <Button ref={primary ? undefined : firstAction} size="sm" variant="outline" onClick={() => { void detachDockTab(tab.id).then(refreshLists); }}>
             Detach<span className="sr-only"> {label}; the shell keeps running</span>
           </Button>
           {live

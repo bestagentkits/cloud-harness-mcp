@@ -4,10 +4,10 @@ import { type KeyboardEvent, type PointerEvent, useEffect, useRef, useState, use
 import { Button } from '@/components/ui/button';
 import { isInTerminal } from '@/app/use-global-shortcuts';
 import { cn } from '@/lib/utils';
-import { DOCK_SHORTCUT_LABEL, type DockRequest, dockSnapshot, hideTerminalDock, subscribeDock, takeDockRequests } from '@/lib/terminal-dock';
+import { DOCK_SHORTCUT_LABEL, dockSnapshot, hideTerminalDock, subscribeDock, takeDockRequests } from '@/lib/terminal-dock';
 import { activeWorkspacesOf, DockLauncher, dockWorkspacesQuery, workspaceLabel } from './dock-launcher';
 import { DockPane } from './dock-pane';
-import { attachTerminal, type DockTab, dockTabsSnapshot, selectDockTab, showDockLauncher, subscribeDockTabs, tabShowing } from './dock-tabs';
+import { type DockTab, dockTabsSnapshot, selectDockTab, showDockLauncher, showDockRequest, subscribeDockTabs } from './dock-tabs';
 
 const MIN_HEIGHT = 200;
 const STEP = 32;
@@ -55,7 +55,7 @@ export default function TerminalDock() {
   // never opens a new shell by itself.
   useEffect(() => {
     if (!dock.open) return;
-    for (const request of takeDockRequests()) handleRequest(request);
+    for (const request of takeDockRequests()) showDockRequest(request);
   }, [dock.open, dock.requests]);
 
   // Opening moves focus into the dock; hiding returns it to the header button.
@@ -178,11 +178,4 @@ export default function TerminalDock() {
       </div>
     </section>
   );
-}
-
-function handleRequest({ workspaceId, terminalId }: DockRequest) {
-  if (!terminalId) { showDockLauncher(); return; }
-  const existing = tabShowing(terminalId);
-  if (existing) { selectDockTab(existing.id); return; }
-  attachTerminal(workspaceId, { terminalId, workspaceId });
 }

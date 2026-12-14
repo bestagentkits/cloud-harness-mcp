@@ -22,6 +22,7 @@ import {
   terminalOwner
 } from '@/features/terminal/terminal-controller';
 import type { TerminalView } from '@/features/terminal/terminal-protocol';
+import type { DockRequest } from '@/lib/terminal-dock';
 
 /** `repositoryId` is the checkout a new shell in this tab starts in (`''` for the workspace root). */
 export type DockTab = { id: string; workspaceId: string; repositoryId: string; controller: TerminalController };
@@ -92,15 +93,38 @@ export function tabShowing(terminalId: string): DockTab | undefined {
   return state.tabs.find((tab) => tab.controller.terminalId === terminalId);
 }
 
-/** Drop a tab without ending its shell. */
-export function detachDockTab(id: string): void {
+/**
+ * A request from the Terminal Hub or the cockpit tab: show the tab already reading that shell, or
+ * attach it (the server checks the workspace and terminal on the first read). A request never
+ * opens a new shell by itself; one without a terminal shows the launcher.
+ */
+export function showDockRequest({ workspaceId, terminalId }: DockRequest): void {
+  if (!terminalId) { showDockLauncher(); return; }
+  const existing = tabShowing(terminalId);
+  if (existing) { selectDockTab(existing.id); return; }
+  attachTerminal(workspaceId, { terminalId, workspaceId });
+}
+
+const shownInTab = (controller: TerminalController) => state.tabs.some((tab) => tab.controller === controller);
+
+/**
+ * Drop a tab without ending its shell. Resolves once the tab's controller is released (or kept,
+ * because a tab shows it again), so callers can refresh the running-terminal lists then.
+ *
+ * A new shell whose open request is still in flight is released only after the open settles:
+ * releasing earlier would end the shell before anyone saw it. Until then it stays paused and
+ * owned, so attaching it again from the running list reuses this controller.
+ */
+export async function detachDockTab(id: string): Promise<void> {
   const index = state.tabs.findIndex((tab) => tab.id === id);
   if (index < 0) return;
-  const tab = state.tabs[index]!;
+  const { controller } = state.tabs[index]!;
   const tabs = state.tabs.filter((entry) => entry.id !== id);
   const activeId = state.activeId === id ? (tabs[index] ?? tabs[index - 1])?.id : state.activeId;
   publish({ tabs, activeId });
-  if (!tabs.some((entry) => entry.controller === tab.controller)) releaseController(tab.controller);
+  if (shownInTab(controller)) return;
+  if (controller.opening) await controller.whenSettled();
+  if (!shownInTab(controller)) releaseController(controller);
 }
 
 /** Test seam. */

@@ -4,14 +4,17 @@ vi.mock('@/features/terminal/xterm', () => ({
   createEmulator: () => ({ cols: 80, rows: 24, write: vi.fn(), reset: vi.fn(), focus: vi.fn(), fit: vi.fn(() => ({ cols: 80, rows: 24 })), dispose: vi.fn() })
 }));
 
-const { resetTerminalControllersForTests, terminalController, terminalOwner } = await import('@/features/terminal/terminal-controller');
-const { attachTerminal, detachDockTab, dockTabsSnapshot, openNewShell, resetDockTabsForTests, tabShowing } = await import('./dock-tabs');
+const { extraTerminalController, resetTerminalControllersForTests, terminalController, terminalOwner } = await import('@/features/terminal/terminal-controller');
+const { attachTerminal, detachDockTab, dockTabsSnapshot, openNewShell, resetDockTabsForTests, showDockRequest, tabShowing } = await import('./dock-tabs');
+const { openTerminalDock, resetTerminalDockForTests, takeDockRequests } = await import('@/lib/terminal-dock');
 
 const WS = 'ws_dockdockdockdockdock01';
 
 /** The BFF as the terminal router answers it; reads park until aborted. */
-function stubBff() {
-  const calls = { opens: [] as unknown[], reads: [] as string[], inFlight: 0, closes: [] as string[] };
+function stubBff({ holdOpens = false } = {}) {
+  const calls = { opens: [] as unknown[], reads: [] as string[], inFlight: 0, closes: [] as string[], releaseOpens: () => {} };
+  const heldOpens: Array<() => void> = [];
+  calls.releaseOpens = () => { for (const release of heldOpens.splice(0)) release(); };
   let next = 0;
   vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
     const url = new URL(input, 'http://localhost');
@@ -19,6 +22,7 @@ function stubBff() {
     if (path === '/session') return Response.json({ csrfToken: 'csrf-fixture' });
     if (init.method === 'POST' && path === `/workspaces/${WS}/terminals`) {
       calls.opens.push(JSON.parse(String(init.body)));
+      if (holdOpens) await new Promise<void>((resolve) => { heldOpens.push(resolve); });
       return Response.json({ data: { terminal: { terminalId: `term_new${++next}`, workspaceId: WS, status: 'running', cols: 80, rows: 24 } } });
     }
     if (path.endsWith('/output')) {
@@ -52,6 +56,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetTerminalDockForTests();
   resetDockTabsForTests();
   resetTerminalControllersForTests();
   document.body.replaceChildren();
@@ -129,5 +134,77 @@ describe('dock tabs', () => {
     await settle();
     expect(again.controller).not.toBe(terminalController(WS));
     expect(again.controller.terminalId).toBe(secondId);
+  });
+
+  it('attaches one shell once when two requests arrive before its emulator loads: one tab, one reader', async () => {
+    const calls = stubBff();
+    const terminal = { terminalId: 'term_x', workspaceId: WS };
+    const first = attachTerminal(WS, terminal);
+    // The first attach claims the shell at once, before any view mounted.
+    expect(terminalOwner('term_x')).toBe(first.controller);
+    expect(tabShowing('term_x')?.id).toBe(first.id);
+    const second = attachTerminal(WS, terminal);
+    expect(second.id).toBe(first.id);
+    show(first, 'dock-1');
+    await settle();
+    expect(dockTabsSnapshot().tabs).toHaveLength(1);
+    expect(calls.reads).toEqual(['term_x']);
+    expect(calls.inFlight).toBe(1);
+  });
+
+  it('turns two queued Open in dock requests for one shell into one tab before the dock loads', async () => {
+    const calls = stubBff();
+    openTerminalDock({ workspaceId: WS, terminalId: 'term_x' });
+    openTerminalDock({ workspaceId: WS, terminalId: 'term_x' });
+    for (const request of takeDockRequests()) showDockRequest(request);
+    const [tab] = dockTabsSnapshot().tabs;
+    expect(dockTabsSnapshot().tabs).toHaveLength(1);
+    show(tab!, 'dock-1');
+    await settle();
+    expect(calls.reads).toEqual(['term_x']);
+    expect(calls.inFlight).toBe(1);
+  });
+
+  it('refuses a second controller attaching a shell another one is attaching, so the cockpit cannot add a reader', async () => {
+    const calls = stubBff();
+    const tab = attachTerminal(WS, { terminalId: 'term_x', workspaceId: WS });
+    // The cockpit tab's Re-attach on another controller is a no-op while the dock owns the shell.
+    const other = extraTerminalController(WS);
+    show({ controller: other }, 'cockpit');
+    await other.start({ terminalId: 'term_x', workspaceId: WS });
+    expect(other.getSnapshot().phase).toBe('idle');
+    expect(other.terminalId).toBeUndefined();
+    show(tab, 'dock-1');
+    await settle();
+    expect(terminalOwner('term_x')).toBe(tab.controller);
+    expect(calls.reads).toEqual(['term_x']);
+  });
+
+  it('detaching a new shell while its open is in flight keeps the shell running and attachable', async () => {
+    const calls = stubBff({ holdOpens: true });
+    const first = openNewShell(WS);
+    show(first, 'dock-1');
+    const second = openNewShell(WS);
+    const leaveSecond = show(second, 'dock-2');
+    await settle();
+    expect(calls.opens).toHaveLength(2);
+    leaveSecond();
+    let released = false;
+    const detached = detachDockTab(second.id).then(() => { released = true; });
+    await settle();
+    expect(released).toBe(false);
+    expect(dockTabsSnapshot().tabs.map((tab) => tab.id)).toEqual([first.id]);
+
+    calls.releaseOpens();
+    await detached;
+    // The shell was never ended, and the dock let go of it: the running list offers it again.
+    expect(calls.closes).toEqual([]);
+    const secondId = 'term_new2';
+    expect(terminalOwner(secondId)).toBeUndefined();
+    const again = attachTerminal(WS, { terminalId: secondId, workspaceId: WS });
+    show(again, 'dock-3');
+    await settle();
+    expect(again.controller.terminalId).toBe(secondId);
+    expect(calls.reads).toContain(secondId);
   });
 });
