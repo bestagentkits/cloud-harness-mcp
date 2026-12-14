@@ -1564,7 +1564,11 @@ the grant id and expiry (`sendRunnerResponse` in
 [`apps/api/src/dashboard-response.ts`](../apps/api/src/dashboard-response.ts)),
 the owner confirms the named skill, script and digest, and the page approves the
 grant and retries with it. The grant id lives only in that confirm action's
-closure: never in browser storage, the URL, or a query cache. A script that exits
+closure: never in browser storage, the URL, or a query cache. In the React
+Dashboard that closure is `pendingSkillGrant` in
+[`apps/dashboard/src/features/workspace-cockpit/skill-run-grant.ts`](../apps/dashboard/src/features/workspace-cockpit/skill-run-grant.ts),
+which retries the frozen first request unchanged and rejects a grant still waiting
+when the dialog closes or the tab unmounts. A script that exits
 non-zero is answered with HTTP 422 carrying the same bounded, redacted projection
 as a successful run, never the runner's error text; other execution failures stay
 generic server errors. A skill-run grant record persists its request descriptor

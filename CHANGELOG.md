@@ -1,3 +1,15 @@
+# [2.9.0-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.1-beta.2...v2.9.0-beta.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **worker:** keep the file on a case-only files_move rename ([#781](https://github.com/bestagentkits/cloud-harness-mcp/issues/781)) ([0fe2c2f](https://github.com/bestagentkits/cloud-harness-mcp/commit/0fe2c2f6c84c39a107329936670f17314ac16875))
+
+
+### Features
+
+* **dashboard:** run a bounded Pi agent from the Dashboard ([#766](https://github.com/bestagentkits/cloud-harness-mcp/issues/766)) ([ba9cf94](https://github.com/bestagentkits/cloud-harness-mcp/commit/ba9cf94cfc4c72474c3b88c6146c104502ecdea1))
+
 ## [2.8.1-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.1-beta.1...v2.8.1-beta.2) (2026-12-14)
 
 

@@ -38,6 +38,8 @@ export type ApiRequestOptions = {
   rawBody?: { data: Blob | ArrayBuffer; contentType: string };
   query?: Record<string, string | number | boolean | undefined>;
   signal?: AbortSignal;
+  /** Lets the request finish after the page unloads (a best-effort reject on `pagehide`). */
+  keepalive?: boolean;
   headers?: Record<string, string>;
 };
 
@@ -49,13 +51,31 @@ export class ApiError extends Error {
    * a failure (a skill script exiting non-zero) answers with the same shape as its success.
    */
   readonly data: Record<string, unknown> | undefined;
-  constructor(status: number, message: string, code?: string, data?: Record<string, unknown>) {
+  /**
+   * The single-use privilege grant a 428 `privilege_approval_required` names (a skill run):
+   * only its id and expiry, which the BFF already narrows to. It is never stored or logged.
+   */
+  readonly grantRequest: GrantRequest | undefined;
+  /** A 422 run result whose output the server cut to its bound. */
+  readonly truncated: boolean;
+  constructor(status: number, message: string, code?: string, data?: Record<string, unknown>, extra: { grantRequest?: GrantRequest; truncated?: boolean } = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.data = data;
+    this.grantRequest = extra.grantRequest;
+    this.truncated = extra.truncated === true;
   }
+}
+/** The grant a 428 names: `grantId` is what the owner approves and the retry carries as `approvalGrantToken`. */
+export type GrantRequest = { grantId: string; expiresAt?: string };
+const GRANT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+function grantRequestOf(value: unknown): GrantRequest | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { grantId, expiresAt } = value as Record<string, unknown>;
+  if (typeof grantId !== 'string' || !GRANT_ID_PATTERN.test(grantId)) return undefined;
+  return { grantId, ...(typeof expiresAt === 'string' && Number.isFinite(Date.parse(expiresAt)) ? { expiresAt } : {}) };
 }
 /** 401: the Access assertion or dashboard session ended; the operator must reload or sign in. */
 export class UnauthorizedError extends ApiError { override name = 'UnauthorizedError'; }
@@ -97,7 +117,7 @@ function retryAfter(response: Response): number | undefined {
 }
 
 async function toError(response: Response): Promise<ApiError> {
-  let body: { message?: unknown; error?: unknown; data?: unknown } = {};
+  let body: { message?: unknown; error?: unknown; data?: unknown; grantRequest?: unknown; truncated?: unknown } = {};
   try { body = await response.json() as typeof body; } catch { /* sanitised fallback */ }
   const message = typeof body.message === 'string' && body.message ? body.message : GENERIC_MESSAGE;
   const code = typeof body.error === 'string' ? body.error : undefined;
@@ -108,7 +128,8 @@ async function toError(response: Response): Promise<ApiError> {
   if (status === 429) return new RateLimitedError(status, message, code, retryAfter(response));
   if (status >= 500) return new ServerError(status, message, code);
   const data = status === 422 && body.data && typeof body.data === 'object' && !Array.isArray(body.data) ? body.data as Record<string, unknown> : undefined;
-  return new ApiError(status, message, code, data);
+  const grantRequest = status === 428 && code === 'privilege_approval_required' ? grantRequestOf(body.grantRequest) : undefined;
+  return new ApiError(status, message, code, data, { ...(grantRequest ? { grantRequest } : {}), truncated: data !== undefined && body.truncated === true });
 }
 
 /** Matches by name: the abort reason may come from another realm (iframe, test DOM). */
@@ -200,7 +221,8 @@ export function createApiClient(fetchImpl: typeof fetch = (...args) => globalThi
       method,
       headers,
       ...(options.rawBody ? { body: options.rawBody.data } : options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-      ...(options.signal ? { signal: options.signal } : {})
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.keepalive ? { keepalive: true } : {})
     });
     if (response.status !== 401) return response;
     // Drop the token only if it is still the one this request saw: a concurrent request may
