@@ -106,24 +106,39 @@ async function placeEntryExclusively(source, target) {
 
 // True when the destination name is only another spelling of the source's own entry, as on a
 // case- or normalization-insensitive file system (Foo -> foo, NFC -> NFD): both names resolve to
-// one inode, and the destination name is not listed in its directory. A real second hard link is
-// listed under its own name, so it stays a separate entry whatever its link count.
+// one inode, and they are not two names listed in the directory. Either spelling may be the one
+// the caller typed, so a destination that is listed is still an alias when the source is not.
+// Two listed names are separate hard links, whatever their link count.
 async function isAliasOfSource(source, destination, destinationMetadata) {
   const sourceMetadata = await lstat(source);
   if (sourceMetadata.dev !== destinationMetadata.dev || sourceMetadata.ino !== destinationMetadata.ino) return false;
-  return !(await readdir(dirname(destination))).includes(basename(destination));
+  const names = await readdir(dirname(destination));
+  if (!names.includes(basename(destination))) return true;
+  return dirname(source) === dirname(destination) && !names.includes(basename(source));
 }
 
-// Renames an entry to another spelling of its own name through a temporary name. A direct
-// rename between two names of one entry is a no-op on some file systems (Linux casefold
-// directories), which would report a move that never changed the name.
+// Renames an entry to another spelling of its own name through a temporary name, because a
+// direct rename between two names of one entry is a no-op on some file systems (Linux casefold
+// directories). The temporary is named after the destination so a crash between the two steps
+// leaves a recognisable entry, and a file is placed with link(), which refuses to replace an
+// entry another writer created at the destination meanwhile. If placing fails, the entry goes
+// back to its source name.
 async function renameAlias(source, destination) {
-  const temporary = join(dirname(source), `.cloud-harness-${process.pid}-${randomBytes(8).toString('hex')}.tmp`);
+  const temporary = join(dirname(destination), `.${basename(destination)}.cloud-harness-rename-${randomBytes(6).toString('hex')}`);
   await rename(source, temporary);
   try {
+    if ((await lstat(temporary)).isFile()) {
+      try {
+        await link(temporary, destination);
+        await rm(temporary, { force: false });
+        return;
+      } catch (error) {
+        if (!LINK_UNSUPPORTED.includes(error?.code)) throw error;
+      }
+    }
     await rename(temporary, destination);
   } catch (error) {
-    await rename(temporary, source).catch(() => undefined);
+    await rename(temporary, source);
     throw error;
   }
 }
@@ -1554,20 +1569,22 @@ const handlers = {
     const source = await safeEntryPath(input.source);
     const destination = await safeEntryPath(input.destination, true);
     if (source === destination) return ok('Path already at destination', { source: input.source, destination: input.destination });
+    let alias = false;
     try {
       const destinationMetadata = await lstat(destination);
       // On a case-insensitive file system a case-only rename (Foo -> foo) finds the source
       // itself at the destination; removing it as an existing destination would delete the
       // only copy. A destination that is only another name of the source is renamed in place.
-      if (await isAliasOfSource(source, destination, destinationMetadata)) {
-        await renameAlias(source, destination);
-        return ok('Path moved', { source: input.source, destination: input.destination });
-      }
-      if (!input.overwrite) return fail('CONFLICT', 'destination already exists');
-      if (destinationMetadata.isDirectory()) return fail('CONFLICT', 'overwrite does not replace directories');
-      await rm(destination, { force: false });
+      alias = await isAliasOfSource(source, destination, destinationMetadata);
+      if (!alias && !input.overwrite) return fail('CONFLICT', 'destination already exists');
+      if (!alias && destinationMetadata.isDirectory()) return fail('CONFLICT', 'overwrite does not replace directories');
+      if (!alias) await rm(destination, { force: false });
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
+    }
+    if (alias) {
+      await renameAlias(source, destination);
+      return ok('Path moved', { source: input.source, destination: input.destination });
     }
     if (input.overwrite) {
       await rename(source, destination);

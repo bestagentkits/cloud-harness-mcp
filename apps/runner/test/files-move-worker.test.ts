@@ -43,6 +43,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       return actual.link(...args);
     },
     rename: async (...args: Parameters<typeof actual.rename>) => {
+      if (race.caseAlias && String(args[0]) === race.caseAlias.alias && existsCaseEntry()) return actual.rename(race.caseAlias.entry, args[1]);
       if (race.renameRace && String(args[0]) === race.renameRace.source) {
         if (race.renameRace.action === 'fill') await actual.writeFile(join(String(args[1]), 'claimed.txt'), 'written by a running agent');
         else await actual.rm(race.renameRace.source, { recursive: true });
@@ -333,6 +334,24 @@ describe('files_move placement', () => {
     expect(await move(composed, decomposed, true)).toMatchObject({ ok: true });
     expect(readdirSync(directory)).toEqual([decomposed]);
     expect(readFileSync(join(directory, decomposed), 'utf8')).toBe('source bytes');
+  });
+
+  it('keeps the file when the caller spells the source differently from the name on disk', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'Foo.txt'), 'source bytes');
+    race.caseAlias = { alias: join(directory, 'foo.txt'), entry: join(directory, 'Foo.txt') };
+    expect(await move('foo.txt', 'Foo.txt', true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual(['Foo.txt']);
+    expect(readFileSync(join(directory, 'Foo.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('puts the entry back under its source name when placing the new spelling fails', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'Foo.txt'), 'source bytes');
+    race.caseAlias = { alias: join(directory, 'foo.txt'), entry: join(directory, 'Foo.txt') };
+    race.linkError = 'EACCES';
+    expect(await move('Foo.txt', 'foo.txt', true)).toMatchObject({ ok: false });
+    expect(readdirSync(directory)).toEqual(['Foo.txt']);
   });
 
   it('renames a case-only change in place without overwrite', async () => {
