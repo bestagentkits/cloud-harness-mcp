@@ -1,3 +1,12 @@
+## [2.8.1-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.1-beta.1...v2.8.1-beta.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **api:** parse gateway runner payloads with the contract schemas ([#825](https://github.com/bestagentkits/cloud-harness-mcp/issues/825)) ([d4db025](https://github.com/bestagentkits/cloud-harness-mcp/commit/d4db025574ab7b8afdd41f6f6e6f8587d395425a))
+* **oauth:** harden the redirect URI allowlist checks and show the panel in visual baselines ([#827](https://github.com/bestagentkits/cloud-harness-mcp/issues/827)) ([df57f03](https://github.com/bestagentkits/cloud-harness-mcp/commit/df57f03e4c57c9b47efa2eb6455a1ed3a2a20a43))
+* **runner:** bound the repository listing per row and say why it is cut ([#826](https://github.com/bestagentkits/cloud-harness-mcp/issues/826)) ([e1d2646](https://github.com/bestagentkits/cloud-harness-mcp/commit/e1d26466b10ccfe123fdbcd6eb4e211012738728))
+
 ## [2.8.1-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.0...v2.8.1-beta.1) (2026-12-14)
 
 

@@ -285,6 +285,7 @@ claim "nothing here" as an absolute.
 | GET | `/agents/:agentId`, `/agents/:agentId/logs` | router | cursor | — | agent detail | `agents` | P3 |
 | POST | `/agents/:agentId/messages` | router | **idem** (R5), bounded message | yes | agent detail | `agents` | P3 |
 | POST | `/agents/:agentId/cancel` | router | bounded reason, confirm | yes | agent detail | `agents` | P3 |
+| POST | `/workspaces/:workspaceId/agents` | router (`agent_spawn`, whitelisted body: a root run in the path workspace with its budgets; no parent, continuation, preset, ship, runtime or repository-context override) | **idem** (R5), strict `agent_spawn` body with explicit `proxyOperations`, preview before spawn | yes | Run Pi agent dialog (agents page primary action, cockpit agents tab) | `agents` | P4c (#393) |
 | GET | `/agents/:agentId/result` | router | — | — | React only: agent detail Mission section (`features/agents/agent-mission.tsx`) | `agents` | React-first |
 | POST | `/agents/:agentId/verify` | router | **idem** (R5), new key when the remediation choice changes | yes | React only: Verify mission on a mission root whose runner verdict asks for VERIFY or REMEDIATE | `agents` | React-first |
 | POST | `/workspaces/:workspaceId/missions` | router (`agent_spawn`, strict body: a root mission in the path workspace only, `proxyOperations` exactly the read or the edit set the assistant offers; no parent, continuation, preset, ship, remediate, project or isolation) | **idem** (R5), one key per prepared request | — | React only: the assistant's `prepare_mission_start` on Home and the workspace cockpit, confirmed in the prepared-request dialog (`features/assistant/assistant-mission.ts`) | `agents` | React-first |
@@ -891,7 +892,7 @@ registry placeholders and the classic hand-off dialog for these tabs are gone.
 | Open workspace (D5) | D5, R4, section 4.7 skill-set preview and toolkit rows | done (P4b, #484) | `features/workspaces/open-workspace-*.ts(x)`; `e2e/complex-pages.spec.ts`. `POST /workspaces` with one `idempotencyKey` per intent, kept across retries and a reload; skill sets with `expectedGeneration`, conflict overrides, owner-scope toolkits (licensed kits only when ready). Draft restore drops a URL with user info, a query or a fragment |
 | Artifacts page | route `/dashboard/artifacts`, section 4.8 | done (P4b, #484) | `features/artifacts/`; `?cursor=` paging, snapshot create (`expectedGeneration: 0`), delete with `{expectedGeneration}` confirm |
 | Packages page | route `/dashboard/packages`, section 4.9 package rows | done (P4b, #484) | `features/packages/`; roll back and uninstall confirm with the binding generation. Plan approval (`planDigest`) stays on the Approvals page (P4a) |
-| Agent spawn | dashboard agent spawn | defer (#393) | No BFF route spawns an agent; the Agents page keeps follow-up only |
+| Agent spawn | section 4.3 `POST /workspaces/:workspaceId/agents` | done (#393) | `features/agents/run-agent-dialog.tsx`, `run-agent-model.ts`: an isolated (`network-none`) workspace and an ACTIVE profile, a permission preset narrowed to the profile ceiling, caps, then a preview of permissions and cost ceiling before the spawn. The body pins the profile's active revision and keeps one `idempotencyKey` per intent. React only: Classic never had a spawn UI. Tests: `run-agent-dialog.test.tsx`, `run-agent-model.test.ts`, `apps/api/test/dashboard-agent-spawn.test.ts` |
 | Write security | section 1 CSRF and Origin rows for P4b writes | done (P4b, #484) | `e2e/complex-write-security.spec.ts` against the real in-process BFF, one pair per area |
 | Layout and a11y | P4b tabs and pages at 1280, 768 and 375 px, light and dark | done (P4b, #484) | axe in `e2e/workspace-tabs.spec.ts` and `e2e/complex-pages.spec.ts`; `e2e/visual.spec.ts` adds Files, Git, Automation, Deploy, Artifacts and Packages baselines |
 
@@ -987,8 +988,9 @@ parity:
 | Neither shell lets the open-workspace wizard request a lifetime (`workspace_open` accepts one up to the ceiling) | add to React only; not a cutover blocker | [#704](https://github.com/bestagentkits/cloud-harness-mcp/issues/704) |
 | React profile id `pattern` has an unescaped `-`, ignored under the `v` flag (the JavaScript check still refuses bad ids) | fix | [#705](https://github.com/bestagentkits/cloud-harness-mcp/issues/705) |
 | No Playwright case for partial or binary file reads | add | [#706](https://github.com/bestagentkits/cloud-harness-mcp/issues/706) |
-| Agent runtime settings (#681), event subscriptions and decision-plane status (#494), agent spawn (#393) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
+| Agent runtime settings (#681), event subscriptions and decision-plane status (#494) | not Classic gaps: Classic has no UI either; stay with their issues | as listed |
 | Artifact restore (#512) | not a Classic gap (Classic has no UI); added to React only | `features/artifacts/restore-dialog.tsx` |
+| Agent spawn (#393) | not a Classic gap (Classic has no UI); added to React only | `features/agents/run-agent-dialog.tsx` |
 | Supervision advice (#333): `agent_status.supervision.advice`, projected by `supervisionProjection` in `apps/api/src/dashboard-response.ts` | not a Classic gap (Classic has no UI); added to React only as an advisory label with no action | `features/agents/agent-mission.tsx` |
 
 Server-produced Dashboard links (`SERVER_DEEP_LINKS` in

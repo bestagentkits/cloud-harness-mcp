@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { SearchXIcon, UsersIcon } from 'lucide-react';
+import { useCallback, useState } from 'react';
 import { RESOURCE_ID_PATTERNS } from '@/app/page-registry';
 import { FilterBar, SelectFilter } from '@/components/data/filter-bar';
 import { Section } from '@/components/data/section';
@@ -8,10 +9,12 @@ import { AsyncStatus } from '@/components/feedback/async-status';
 import { EmptyState } from '@/components/feedback/empty-state';
 import { Button } from '@/components/ui/button';
 import { type BffEnvelope, bffQuery } from '@/lib/bff-query';
+import { usePagePrimaryAction } from '@/lib/page-primary-action';
 import { AgentHierarchy } from './agent-hierarchy';
 import { AGENT_STATUSES, agentListQuery, PROFILE_FILTER_MAX, agentsOf, agentStatusLabel, type AgentFilters } from './agent-model';
 import { AgentsTable } from './agents-table';
 import { IdFilter } from './id-filter';
+import { RunAgentLauncher } from './run-agent-launcher';
 
 export type AgentsSearch = AgentFilters;
 
@@ -28,8 +31,11 @@ const ATTENTION_OPTIONS = [{ value: 'needs-attention', label: 'Needs attention' 
 export function AgentsPage({ search, onSearch }: { search: AgentsSearch; onSearch: (next: AgentsSearch) => void }) {
   const read = useQuery(bffQuery<{ agents?: unknown }>('/agents', agentListQuery(search)));
   const active = Object.keys(agentListQuery(search)).length > 0;
+  const [running, setRunning] = useState(false);
+  usePagePrimaryAction('agents', { onSelect: useCallback(() => setRunning(true), []) });
   return (
     <div className="grid gap-(--stack-gap)">
+      <RunAgentLauncher open={running} onOpenChange={setRunning} />
       <p className="text-sm text-muted-foreground">
         Every agent runs as your identity in an isolated executor with its own TTL, token, output and cost budgets. Child agents appear under the agent that spawned them.
       </p>
@@ -47,7 +53,7 @@ export function AgentsPage({ search, onSearch }: { search: AgentsSearch; onSearc
           const truncated = envelope.truncated === true;
           const empty = active
             ? <EmptyState icon={SearchXIcon} title={truncated ? 'No agents match these filters in the returned window' : 'No agents match these filters'} action={<Button variant="outline" size="sm" onClick={() => onSearch({})}>Clear filters</Button>} />
-            : <EmptyState icon={UsersIcon} title={truncated ? 'No agents in the returned window' : 'No agents yet'} description="An agent appears here when an MCP client spawns one in a workspace." />;
+            : <EmptyState icon={UsersIcon} title={truncated ? 'No agents in the returned window' : 'No agents yet'} description="Start a bounded Pi run with Run Pi agent, or spawn one from an MCP client." action={<Button size="sm" onClick={() => setRunning(true)}>Run Pi agent</Button>} />;
           return (
             <div className="grid gap-(--stack-gap) animate-in fade-in-0 duration-(--motion-base)">
               <TruncationNotice truncated={truncated} what="agents" />

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type * as FsPromises from 'node:fs/promises';
@@ -16,14 +16,33 @@ const race = vi.hoisted(() => ({
   linkErrorSource: undefined as string | undefined,
   linkCalls: [] as Array<[string, string]>,
   renameRace: undefined as { source: string; action: 'fill' | 'remove-source' } | undefined,
-  rmError: undefined as { path: string; code: string; replace?: string } | undefined
+  rmError: undefined as { path: string; code: string; replace?: string } | undefined,
+  caseAlias: undefined as { alias: string; entry: string } | undefined,
+  // A parent directory spelled differently on a casefold directory: realpath keeps the typed spelling.
+  dirAlias: undefined as { alias: string; entry: string } | undefined
 }));
+
+function viaDir(path: unknown): string {
+  const value = String(path);
+  const alias = race.dirAlias;
+  if (!alias) return value;
+  if (value === alias.alias) return alias.entry;
+  return value.startsWith(`${alias.alias}/`) ? `${alias.entry}${value.slice(alias.alias.length)}` : value;
+}
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof FsPromises>();
   return {
     ...actual,
+    realpath: async (...args: Parameters<typeof actual.realpath>) => {
+      if (race.dirAlias && String(args[0]) === race.dirAlias.alias) return race.dirAlias.alias;
+      return actual.realpath(...args);
+    },
+    stat: async (...args: Parameters<typeof actual.stat>) => actual.stat(viaDir(args[0]), args[1]),
+    readdir: async (...args: Parameters<typeof actual.readdir>) => actual.readdir(viaDir(args[0]), args[1] as never),
     lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      if (race.dirAlias) return actual.lstat(viaDir(args[0]), args[1]);
+      if (race.caseAlias && String(args[0]) === race.caseAlias.alias && existsCaseEntry()) return actual.lstat(race.caseAlias.entry);
       try {
         return await actual.lstat(...args);
       } catch (error) {
@@ -37,10 +56,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     },
     link: async (...args: Parameters<typeof actual.link>) => {
       race.linkCalls.push([String(args[0]), String(args[1])]);
+      if (race.dirAlias) return actual.link(viaDir(args[0]), viaDir(args[1]));
       if (race.linkError && (!race.linkErrorSource || String(args[0]) === race.linkErrorSource)) throw Object.assign(new Error(`${race.linkError}: link refused`), { code: race.linkError });
       return actual.link(...args);
     },
     rename: async (...args: Parameters<typeof actual.rename>) => {
+      if (race.dirAlias) return actual.rename(viaDir(args[0]), viaDir(args[1]));
+      if (race.caseAlias && String(args[0]) === race.caseAlias.alias && existsCaseEntry()) return actual.rename(race.caseAlias.entry, args[1]);
       if (race.renameRace && String(args[0]) === race.renameRace.source) {
         if (race.renameRace.action === 'fill') await actual.writeFile(join(String(args[1]), 'claimed.txt'), 'written by a running agent');
         else await actual.rm(race.renameRace.source, { recursive: true });
@@ -49,6 +71,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       return actual.rename(...args);
     },
     rm: async (...args: Parameters<typeof actual.rm>) => {
+      if (race.dirAlias) return actual.rm(viaDir(args[0]), args[1]);
+      if (race.caseAlias && String(args[0]) === race.caseAlias.alias) return actual.rm(race.caseAlias.entry, args[1]);
       if (race.rmError && String(args[0]) === race.rmError.path) {
         if (race.rmError.replace) {
           await actual.unlink(race.rmError.replace);
@@ -60,6 +84,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }
   };
 });
+
+// A case-insensitive file system is simulated by resolving the alias name to the entry.
+function existsCaseEntry() {
+  try { lstatSync(race.caseAlias!.entry); return true; } catch { return false; }
+}
 
 const { executeWorkerRequest } = await import('../../../worker/harness-worker.mjs');
 
@@ -76,6 +105,8 @@ afterEach(() => {
   if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
   race.renameRace = undefined;
   race.rmError = undefined;
+  race.caseAlias = undefined;
+  race.dirAlias = undefined;
   for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
@@ -295,5 +326,102 @@ describe('files_move placement', () => {
     expect(await move('src', 'dst')).toMatchObject({ ok: true });
     expect(readFileSync(join(directory, 'dst', 'file.txt'), 'utf8')).toBe('inside');
     expect(readdirSync(directory)).toEqual(['dst']);
+  });
+  it('keeps the file on a case-only rename where the file system ignores case', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'Foo.txt'), 'source bytes');
+    race.caseAlias = { alias: join(directory, 'foo.txt'), entry: join(directory, 'Foo.txt') };
+    expect(await move('Foo.txt', 'foo.txt', true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual(['foo.txt']);
+    expect(readFileSync(join(directory, 'foo.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it.skipIf(isWindows)('keeps a file with another hard link on a case-only rename where the file system ignores case', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'Foo.txt'), 'source bytes');
+    linkSync(join(directory, 'Foo.txt'), join(directory, 'other.txt'));
+    race.caseAlias = { alias: join(directory, 'foo.txt'), entry: join(directory, 'Foo.txt') };
+    expect(await move('Foo.txt', 'foo.txt', true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory).sort()).toEqual(['foo.txt', 'other.txt']);
+    expect(readFileSync(join(directory, 'foo.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it.skipIf(isWindows)('refuses a hard link in another directory that only differs in case without overwrite', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'A'));
+    mkdirSync(join(directory, 'B'));
+    writeFileSync(join(directory, 'A', 'Foo.txt'), 'source bytes');
+    linkSync(join(directory, 'A', 'Foo.txt'), join(directory, 'B', 'foo.txt'));
+    race.caseAlias = { alias: join(directory, 'B', 'FOO.TXT'), entry: join(directory, 'B', 'foo.txt') };
+    expect(await move('A/Foo.txt', 'B/FOO.TXT')).toMatchObject({ ok: false, error: { code: 'CONFLICT' } });
+    expect(readdirSync(join(directory, 'A'))).toEqual(['Foo.txt']);
+    expect(readdirSync(join(directory, 'B'))).toEqual(['foo.txt']);
+  });
+
+  it('keeps the file when a normalization-only rename resolves to the source', async () => {
+    const directory = workspace();
+    const composed = 'caf\u00e9.txt';
+    const decomposed = 'cafe\u0301.txt';
+    writeFileSync(join(directory, composed), 'source bytes');
+    race.caseAlias = { alias: join(directory, decomposed), entry: join(directory, composed) };
+    expect(await move(composed, decomposed, true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual([decomposed]);
+    expect(readFileSync(join(directory, decomposed), 'utf8')).toBe('source bytes');
+  });
+
+  it('keeps the file when the caller spells the source differently from the name on disk', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'Foo.txt'), 'source bytes');
+    race.caseAlias = { alias: join(directory, 'foo.txt'), entry: join(directory, 'Foo.txt') };
+    expect(await move('foo.txt', 'Foo.txt', true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual(['Foo.txt']);
+    expect(readFileSync(join(directory, 'Foo.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('puts the entry back under its source name when placing the new spelling fails', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'Foo.txt'), 'source bytes');
+    race.caseAlias = { alias: join(directory, 'foo.txt'), entry: join(directory, 'Foo.txt') };
+    race.linkError = 'EACCES';
+    expect(await move('Foo.txt', 'foo.txt', true)).toMatchObject({ ok: false });
+    expect(readdirSync(directory)).toEqual(['Foo.txt']);
+  });
+
+  it('keeps the file when only a parent directory is spelled differently on a casefold directory', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'A'));
+    writeFileSync(join(directory, 'A', 'x.txt'), 'source bytes');
+    race.dirAlias = { alias: join(directory, 'a'), entry: join(directory, 'A') };
+    expect(await move('A/x.txt', 'a/x.txt', true)).toMatchObject({ ok: true, message: 'Path already at destination' });
+    race.dirAlias = undefined;
+    expect(readFileSync(join(directory, 'A', 'x.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it('keeps a case-only rename of a long name within name limits', async () => {
+    const directory = workspace();
+    const name = `${'F'.repeat(240)}.txt`;
+    writeFileSync(join(directory, name), 'source bytes');
+    race.caseAlias = { alias: join(directory, name.toLowerCase()), entry: join(directory, name) };
+    expect(await move(name, name.toLowerCase(), true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual([name.toLowerCase()]);
+  });
+
+  it('renames a case-only change in place without overwrite', async () => {
+    const directory = workspace();
+    mkdirSync(join(directory, 'Src'));
+    writeFileSync(join(directory, 'Src', 'file.txt'), 'inside');
+    race.caseAlias = { alias: join(directory, 'src'), entry: join(directory, 'Src') };
+    expect(await move('Src', 'src')).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual(['src']);
+    expect(readFileSync(join(directory, 'src', 'file.txt'), 'utf8')).toBe('inside');
+  });
+
+  it.skipIf(isWindows)('still replaces a hard link whose name differs only by case', async () => {
+    const directory = workspace();
+    writeFileSync(join(directory, 'Foo.txt'), 'source bytes');
+    linkSync(join(directory, 'Foo.txt'), join(directory, 'foo.txt'));
+    expect(await move('Foo.txt', 'foo.txt', true)).toMatchObject({ ok: true });
+    expect(readdirSync(directory)).toEqual(['foo.txt']);
+    expect(readFileSync(join(directory, 'foo.txt'), 'utf8')).toBe('source bytes');
   });
 });
