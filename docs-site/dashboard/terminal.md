@@ -15,23 +15,39 @@ network profile, and environment. It does not run on the host or in the harness'
 services, and it gives you no more access than an agent working in that workspace has.
 
 
-## Dashboard-wide dock
+## Terminal dock
 
-In the Classic Dashboard, the header's **Terminals** button opens a persistent dock from any page
-(or use **Ctrl+Shift+Backquote** outside an active terminal). Pick an **ACTIVE**
-workspace and select **Open tab**. Each dock tab can open a new PTY (including multiple tabs in one workspace) or
-re-attach to a running one. The dock remains mounted when you navigate to another
-Dashboard page; **Hide** only hides the dock, and **Detach selected tab** detaches
-the browser without ending the shell. Use **Close** inside the terminal to
-terminate that shell. **Expand** makes the dock fill the viewport.
+The **Terminal dock** button in the header (the terminal icon), **Ctrl+Shift+Backquote**
+(the key left of 1) or **Toggle terminal dock** in the command palette shows a
+dock at the bottom of every Dashboard page. The dock stays where it is when you move
+to another page, and it never ends a shell by itself.
 
-The dock also appears as a **Terminals** navigation item, linking to the
-operator-wide terminal list. It does not create a host shell: like the existing
-Workspace Terminal page, every dock session runs inside the selected workspace
-executor with its existing ownership checks, resource limits, and redaction.
-There is not yet an instance-scoped interactive shell that works without a
-workspace. Such a shell and a separately authorized host-maintenance mode are
-tracked in issue #421 and require an explicit security-boundary review.
+- **New or attach** shows the launcher. Pick an **ACTIVE** workspace (and, in a
+  multi-repository workspace, a repository or the workspace root) and choose
+  **Open terminal** to start a new shell in a new tab. You can have several tabs,
+  including several in one workspace. **Running terminals** lists the shells that are
+  still running, so after a reload you can **Attach** one again; the dock replays the
+  output the harness still holds.
+- **Hide** (the close icon, Escape outside the terminal, or the shortcut again) only
+  hides the dock. Its shells keep running and pick up where they stopped when you show
+  it again.
+- **Detach** removes a tab and keeps its shell running; it appears under **Running
+  terminals** again. **Close** ends the shell and every process it started, after a
+  confirmation.
+- **Full page** opens the workspace's Terminal tab with the same shell. **Expand**
+  makes the dock fill the window, and the bar at its top edge changes its height (drag
+  it, or focus it and use the arrow keys).
+
+A shell has one view at a time: if the dock and the workspace's Terminal tab show the
+same shell, the one you opened last shows it and the other offers **Show here**. The
+shortcut is ignored while the terminal has focus, because those keys belong to the
+shell; press **Ctrl+Shift+F6** first to leave the terminal.
+
+The dock does not create a host shell: every dock shell runs inside the selected
+workspace's executor with the same ownership checks, limits and redaction as the
+Terminal tab. There is no instance-scoped shell that works without a workspace; that
+and a separately authorized host-maintenance mode are tracked in issue #421 and need
+an explicit security-boundary review. The Classic Dashboard has the same dock.
 
 ## Opening and re-attaching
 
@@ -70,12 +86,13 @@ Terminals are not resumed. If the harness restarts, every open terminal ends and
 **No longer available**; start a new session to continue. Use a background task (for
 example `tasks_run` from an AI tool) for long-running work that must survive a restart.
 
-## All terminals
+## Terminal Hub
 
-`/dashboard/terminals` lists your terminals across workspaces with their size, age, and
-idle expiry. Ended terminals stay listed briefly with their final status. Each row links
-to the workspace's Terminal tab, and **Close** ends a running terminal after a
-confirmation.
+**Terminals** in the sidebar (`/dashboard/terminals`) is the Terminal Hub: it lists your
+terminals across workspaces with their size, age, and idle expiry. Ended terminals stay
+listed briefly with their final status. Each row links to the workspace's Terminal tab,
+**Open in dock** shows a running terminal in the dock (the tab already showing it, if
+there is one), and **Close** ends a running terminal after a confirmation.
 
 ## Privacy and audit
 
