@@ -34,6 +34,8 @@ import { Route as McpServersServerIdRouteImport } from './routes/mcp-servers.$se
 import { Route as ProjectsIndexRouteImport } from './routes/projects.index'
 import { Route as ProjectsProjectIdRouteImport } from './routes/projects.$projectId'
 import { Route as SettingsAgentPoliciesRouteImport } from './routes/settings_.agent-policies'
+import { Route as TracesIndexRouteImport } from './routes/traces.index'
+import { Route as TracesTraceIdRouteImport } from './routes/traces.$traceId'
 import { Route as WorkspacesIndexRouteImport } from './routes/workspaces.index'
 import { Route as ProjectsProjectIdAgentPoliciesRouteImport } from './routes/projects.$projectId_.agent-policies'
 import { Route as WorkspacesWorkspaceIdIndexRouteImport } from './routes/workspaces.$workspaceId.index'
@@ -164,6 +166,16 @@ const SettingsAgentPoliciesRoute = SettingsAgentPoliciesRouteImport.update({
   path: '/settings/agent-policies',
   getParentRoute: () => rootRouteImport,
 } as any)
+const TracesIndexRoute = TracesIndexRouteImport.update({
+  id: '/traces/',
+  path: '/traces/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TracesTraceIdRoute = TracesTraceIdRouteImport.update({
+  id: '/traces/$traceId',
+  path: '/traces/$traceId',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const WorkspacesIndexRoute = WorkspacesIndexRouteImport.update({
   id: '/workspaces/',
   path: '/workspaces/',
@@ -209,11 +221,13 @@ export interface FileRoutesByFullPath {
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents/': typeof AgentsIndexRoute
   '/integrations/': typeof IntegrationsIndexRoute
   '/knowledge/': typeof KnowledgeIndexRoute
   '/mcp-servers/': typeof McpServersIndexRoute
   '/projects/': typeof ProjectsIndexRoute
+  '/traces/': typeof TracesIndexRoute
   '/workspaces/': typeof WorkspacesIndexRoute
   '/projects/$projectId/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
@@ -240,11 +254,13 @@ export interface FileRoutesByTo {
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents': typeof AgentsIndexRoute
   '/integrations': typeof IntegrationsIndexRoute
   '/knowledge': typeof KnowledgeIndexRoute
   '/mcp-servers': typeof McpServersIndexRoute
   '/projects': typeof ProjectsIndexRoute
+  '/traces': typeof TracesIndexRoute
   '/workspaces': typeof WorkspacesIndexRoute
   '/projects/$projectId/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
@@ -272,11 +288,13 @@ export interface FileRoutesById {
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings_/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents/': typeof AgentsIndexRoute
   '/integrations/': typeof IntegrationsIndexRoute
   '/knowledge/': typeof KnowledgeIndexRoute
   '/mcp-servers/': typeof McpServersIndexRoute
   '/projects/': typeof ProjectsIndexRoute
+  '/traces/': typeof TracesIndexRoute
   '/workspaces/': typeof WorkspacesIndexRoute
   '/projects/$projectId_/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
@@ -305,11 +323,13 @@ export interface FileRouteTypes {
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings/agent-policies'
+    | '/traces/$traceId'
     | '/agents/'
     | '/integrations/'
     | '/knowledge/'
     | '/mcp-servers/'
     | '/projects/'
+    | '/traces/'
     | '/workspaces/'
     | '/projects/$projectId/agent-policies'
     | '/workspaces/$workspaceId/$tab'
@@ -336,11 +356,13 @@ export interface FileRouteTypes {
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings/agent-policies'
+    | '/traces/$traceId'
     | '/agents'
     | '/integrations'
     | '/knowledge'
     | '/mcp-servers'
     | '/projects'
+    | '/traces'
     | '/workspaces'
     | '/projects/$projectId/agent-policies'
     | '/workspaces/$workspaceId/$tab'
@@ -367,11 +389,13 @@ export interface FileRouteTypes {
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings_/agent-policies'
+    | '/traces/$traceId'
     | '/agents/'
     | '/integrations/'
     | '/knowledge/'
     | '/mcp-servers/'
     | '/projects/'
+    | '/traces/'
     | '/workspaces/'
     | '/projects/$projectId_/agent-policies'
     | '/workspaces/$workspaceId/$tab'
@@ -399,11 +423,13 @@ export interface RootRouteChildren {
   McpServersServerIdRoute: typeof McpServersServerIdRoute
   ProjectsProjectIdRoute: typeof ProjectsProjectIdRoute
   SettingsAgentPoliciesRoute: typeof SettingsAgentPoliciesRoute
+  TracesTraceIdRoute: typeof TracesTraceIdRoute
   AgentsIndexRoute: typeof AgentsIndexRoute
   IntegrationsIndexRoute: typeof IntegrationsIndexRoute
   KnowledgeIndexRoute: typeof KnowledgeIndexRoute
   McpServersIndexRoute: typeof McpServersIndexRoute
   ProjectsIndexRoute: typeof ProjectsIndexRoute
+  TracesIndexRoute: typeof TracesIndexRoute
   WorkspacesIndexRoute: typeof WorkspacesIndexRoute
   ProjectsProjectIdAgentPoliciesRoute: typeof ProjectsProjectIdAgentPoliciesRoute
   WorkspacesWorkspaceIdTabRoute: typeof WorkspacesWorkspaceIdTabRoute
@@ -587,6 +613,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsAgentPoliciesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/traces/': {
+      id: '/traces/'
+      path: '/traces'
+      fullPath: '/traces/'
+      preLoaderRoute: typeof TracesIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/traces/$traceId': {
+      id: '/traces/$traceId'
+      path: '/traces/$traceId'
+      fullPath: '/traces/$traceId'
+      preLoaderRoute: typeof TracesTraceIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/workspaces/': {
       id: '/workspaces/'
       path: '/workspaces'
@@ -639,11 +679,13 @@ const rootRouteChildren: RootRouteChildren = {
   McpServersServerIdRoute: McpServersServerIdRoute,
   ProjectsProjectIdRoute: ProjectsProjectIdRoute,
   SettingsAgentPoliciesRoute: SettingsAgentPoliciesRoute,
+  TracesTraceIdRoute: TracesTraceIdRoute,
   AgentsIndexRoute: AgentsIndexRoute,
   IntegrationsIndexRoute: IntegrationsIndexRoute,
   KnowledgeIndexRoute: KnowledgeIndexRoute,
   McpServersIndexRoute: McpServersIndexRoute,
   ProjectsIndexRoute: ProjectsIndexRoute,
+  TracesIndexRoute: TracesIndexRoute,
   WorkspacesIndexRoute: WorkspacesIndexRoute,
   ProjectsProjectIdAgentPoliciesRoute: ProjectsProjectIdAgentPoliciesRoute,
   WorkspacesWorkspaceIdTabRoute: WorkspacesWorkspaceIdTabRoute,

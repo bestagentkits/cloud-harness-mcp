@@ -2,7 +2,7 @@ import { expect, type Page, test } from '@playwright/test';
 import { ACTIVITY, AGENT_ID, EMPTY_ACTIVITY, GRANTS, PLANS } from './fixtures/activity';
 import { NO_AGENT_APPROVALS } from './fixtures/agent-approvals';
 import { workspacesList } from './fixtures/workspaces';
-import { answer, expectNoSeriousA11yViolations, expectPage, stubReads, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, expectPage, SHELL_READ_PATHS, stubReads, watchConsole } from './support';
 
 // Activity Center: the server-composed timeline, its URL-bound category filter, the live vs
 // retained labelling, safe in-app links, and the read-only approvals summary.
@@ -14,7 +14,7 @@ function recordReads(page: Page): string[] {
   const reads: string[] = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (request.method() === 'GET' && url.pathname.startsWith(API) && !['/session', '/profile', '/preferences'].includes(url.pathname.slice(API.length))) {
+    if (request.method() === 'GET' && url.pathname.startsWith(API) && !SHELL_READ_PATHS.includes(url.pathname.slice(API.length))) {
       reads.push(`${url.pathname.slice(API.length)}${url.search}`);
     }
   });

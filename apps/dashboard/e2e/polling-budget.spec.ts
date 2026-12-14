@@ -1,14 +1,20 @@
 import { expect, test, type Page } from '@playwright/test';
-import { expectPage, stubReads, type VisitedPage } from './support';
+import { TRACE_ID, TRACES_ON, TRACES_PAGE_1, traceDetail, traceSpans } from './fixtures/traces';
+import { answer, expectPage, type ReadHandler, SHELL_READ_PATHS, stubReads, type VisitedPage } from './support';
 
 // Poller and query-count budget for the migrated pages. The classic Dashboard polls nothing on
 // these pages at rest, so with a settled page and two minutes of fake time every BFF read must
 // have been made exactly once: no duplicate fetch on load and no idle poller.
 
 const API = '/dashboard/api/v1';
-const SHELL_READS = new Set(['/session', '/profile', '/preferences']);
+// `/traces/status` is the shell's once-per-document read for the Traces entry (classic
+// `tracesAvailable`); it is budgeted separately below.
+const SHELL_READS = new Set(SHELL_READ_PATHS);
 
-type PageCase = { path: string; pageId: VisitedPage | 'audit' | 'profile'; title: string };
+type PageCase = { path: string; pageId: VisitedPage | 'audit' | 'profile'; title: string; reads?: Record<string, ReadHandler> };
+
+// The Traces pages need the feature on, or their nav entry is hidden. Finished traces: nothing polls.
+const TRACES_READS = { '/traces/status': answer(200, TRACES_ON), '/traces': answer(200, TRACES_PAGE_1), [`/traces/${TRACE_ID}`]: answer(200, traceDetail()), [`/traces/${TRACE_ID}/spans`]: answer(200, traceSpans()) };
 
 const PAGES: PageCase[] = [
   { path: '/dashboard', pageId: 'overview', title: 'Overview' },
@@ -17,6 +23,10 @@ const PAGES: PageCase[] = [
   { path: '/dashboard/workspaces/ws_pollingpollingpoll01/agents', pageId: 'workspace', title: 'Workspace' },
   { path: '/dashboard/workspaces/ws_pollingpollingpoll01/activity', pageId: 'workspace', title: 'Workspace' },
   { path: '/dashboard/agents', pageId: 'agents', title: 'Agents' },
+  { path: '/dashboard/traces', pageId: 'traces', title: 'Traces', reads: TRACES_READS },
+  { path: `/dashboard/traces/${TRACE_ID}`, pageId: 'trace', title: 'Trace', reads: TRACES_READS },
+  // The agent detail with traces on: its Traces panel reads once and never polls.
+  { path: `/dashboard/agents/agent_${'p1'.repeat(12)}?workspaceId=ws_${'w1'.repeat(12)}`, pageId: 'agent', title: 'Agent', reads: TRACES_READS },
   { path: `/dashboard/agents/agent_${'p1'.repeat(12)}`, pageId: 'agent', title: 'Agent' },
   { path: '/dashboard/activity', pageId: 'activity', title: 'Activity' },
   { path: '/dashboard/audit', pageId: 'audit', title: 'Audit' },
@@ -39,17 +49,27 @@ function trackReads(page: Page): string[] {
   return reads;
 }
 
+/** The shell's `/traces/status` reads, counted apart from the page reads: once per document, never polled. */
+function countStatusReads(page: Page): { count: number } {
+  const status = { count: 0 };
+  page.on('request', (request) => {
+    if (request.method() === 'GET' && new URL(request.url()).pathname === `${API}/traces/status`) status.count += 1;
+  });
+  return status;
+}
+
 function duplicates(reads: readonly string[]): string[] {
   const counts = new Map<string, number>();
   for (const read of reads) counts.set(read, (counts.get(read) ?? 0) + 1);
   return [...counts].filter(([, count]) => count > 1).map(([read, count]) => `${read} ×${count}`);
 }
 
-for (const { path, pageId, title } of PAGES) {
+for (const { path, pageId, title, reads: handlers } of PAGES) {
   test(`${path} reads each endpoint once and polls nothing at rest`, async ({ page }) => {
     await page.clock.install();
     const reads = trackReads(page);
-    await stubReads(page);
+    const status = countStatusReads(page);
+    await stubReads(page, handlers);
     await page.goto(path);
     if (pageId === 'audit' || pageId === 'profile') await expect(page.getByTestId('page-title')).toHaveText(title);
     else await expectPage(page, pageId);
@@ -63,5 +83,6 @@ for (const { path, pageId, title } of PAGES) {
     await page.clock.runFor(120_000);
     await page.waitForLoadState('networkidle');
     expect(reads.slice(settled)).toEqual([]);
+    expect(status.count, '/traces/status reads in one page load').toBe(1);
   });
 }

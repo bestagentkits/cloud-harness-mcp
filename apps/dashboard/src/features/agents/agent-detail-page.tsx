@@ -8,6 +8,7 @@ import { StatusBadge } from '@/components/data/status-badge';
 import { AsyncStatus } from '@/components/feedback/async-status';
 import { EmptyState } from '@/components/feedback/empty-state';
 import { Button } from '@/components/ui/button';
+import { AgentTracesPanel } from '@/features/traces/agent-traces-panel';
 import { ApiError } from '@/lib/api-client';
 import { POLL_INTERVALS } from '@/lib/query-client';
 import { formatDateTime } from '@/lib/format';
@@ -22,7 +23,8 @@ import { AgentUsage } from './agent-usage';
 
 /**
  * One agent: overview, usage against its budget, its mission (pool, worktree, verification),
- * the retained log, and the message and cancel controls. The classic page had no poll; here
+ * its run traces (when traces are on), the retained log, and the message and cancel
+ * controls. The classic page had no poll; here
  * Follow (off by default, so a plain visit costs the classic page's two reads) keeps the
  * status and the log tail live while the agent can still change, at the live interval, one
  * owner each: this detail query and the log tail query. Both stop on a terminal state, when Follow is turned off and when the
@@ -76,6 +78,7 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
             <AgentOverview agent={current} />
             <AgentUsage agent={current} />
             <AgentMissionSection agent={current} workspaceId={workspaceId} invalidate={invalidate} />
+            <AgentTracesPanel agentId={agentId} />
             <AgentLogs logs={logs} live={live} follow={follow} onFollowChange={setFollow} />
             <Section title="Messages" id="agent-messages" description={isControllableAgent(current.status) ? 'Send the running agent a steering message or queue a follow-up.' : undefined}>
               {isControllableAgent(current.status)

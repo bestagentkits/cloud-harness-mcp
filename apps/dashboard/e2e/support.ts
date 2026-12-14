@@ -13,6 +13,25 @@ const SERVED_BY_API = new Set(['/session', '/profile', '/preferences']);
 
 export type ReadHandler = (route: Route) => Promise<void> | void;
 
+/**
+ * The shell reads `/traces/status` once per document for the feature-gated Traces entry.
+ * Suites that do not exercise traces answer it as turned off, so the sidebar matches an
+ * instance without agent traces (the default) and an empty-list stub never reveals the entry.
+ */
+export const TRACES_STATUS_OFF = { data: { enabled: false } };
+
+/**
+ * The shell's own reads, made once per document whatever the page: the session, profile and
+ * preferences the API serves itself, and the Traces status (classic `tracesAvailable`).
+ * Read-budget checks count page reads only.
+ */
+export const SHELL_READ_PATHS: readonly string[] = ['/session', '/profile', '/preferences', '/traces/status'];
+
+/** The default answer of a stubbed read: an empty list, or traces turned off for the status read. */
+export function defaultRead(path: string): ReadHandler {
+  return path === '/traces/status' ? answer(200, TRACES_STATUS_OFF) : answer(200);
+}
+
 /** A read answer: `delayMs` holds it back, and a route aborted meanwhile is left alone. */
 export function answer(status: number, body: unknown = { data: { items: [] } }, { delayMs = 0, headers = {} }: { delayMs?: number; headers?: Record<string, string> } = {}): ReadHandler {
   return async (route) => {
@@ -31,8 +50,8 @@ export async function stubReads(page: Page, handlers: Record<string, ReadHandler
   await page.route(`**${API}/**`, async (route) => {
     const path = new URL(route.request().url()).pathname.slice(API.length);
     if (SERVED_BY_API.has(path) || path.startsWith('/dewee/')) return route.fallback();
-    seen.push(path);
-    return (handlers[path] ?? answer(200))(route);
+    if (!SHELL_READ_PATHS.includes(path)) seen.push(path);
+    return (handlers[path] ?? defaultRead(path))(route);
   });
   return seen;
 }
@@ -67,7 +86,9 @@ export const PAGES = {
   knowledge: { title: 'Knowledge', nav: 'knowledge' },
   artifacts: { title: 'Artifacts', nav: 'artifacts' },
   'api-keys': { title: 'API Access', nav: 'api-keys' },
-  settings: { title: 'Settings', nav: 'settings' }
+  settings: { title: 'Settings', nav: 'settings' },
+  traces: { title: 'Traces', nav: 'traces' },
+  trace: { title: 'Trace', nav: 'traces' }
 } as const;
 export type VisitedPage = keyof typeof PAGES;
 

@@ -10,6 +10,7 @@ import { PROFILE_BODY } from './fixtures/profile';
 import { projectsList } from './fixtures/projects';
 import { OAUTH_REDIRECT_URIS, oauthBody, settingsBody, TYPESAFE_CREDENTIALS, TYPESAFE_STATUS } from './fixtures/settings';
 import { skillsBody } from './fixtures/skills';
+import { TRACE_ID, traceDetail, TRACES_ON, TRACES_PAGE_1, traceSpans } from './fixtures/traces';
 import { ARTIFACT, PACKAGES } from './fixtures/artifacts-packages';
 import { cockpitTabReads } from './fixtures/cockpit-tabs';
 import { activeWorkspace, contextProjection, runtimeProjection, WORKSPACE_ID, workspaceActivity, workspaceAgents, workspacesList } from './fixtures/workspaces';
@@ -66,8 +67,16 @@ const READS: Record<string, ReadHandler> = {
   '/integration-credentials': answer(200, TYPESAFE_CREDENTIALS)
 };
 
-/** Each migrated page, by screenshot name. */
-const PAGES: { name: string; path: string }[] = [
+// The Traces pages need traces turned on (every other page shows the default: off, no entry).
+const TRACE_READS: Record<string, ReadHandler> = {
+  '/traces/status': answer(200, TRACES_ON),
+  '/traces': answer(200, TRACES_PAGE_1),
+  [`/traces/${TRACE_ID}`]: answer(200, traceDetail()),
+  [`/traces/${TRACE_ID}/spans`]: answer(200, traceSpans())
+};
+
+/** Each migrated page, by screenshot name, with any reads of its own. */
+const PAGES: { name: string; path: string; reads?: Record<string, ReadHandler> }[] = [
   { name: 'overview', path: '/dashboard' },
   { name: 'workspaces', path: '/dashboard/workspaces' },
   { name: 'workspace-summary', path: `/dashboard${workspace}` },
@@ -78,6 +87,8 @@ const PAGES: { name: string; path: string }[] = [
   { name: 'workspace-deploy', path: `/dashboard${workspace}/deploy` },
   { name: 'agents', path: '/dashboard/agents' },
   { name: 'agent', path: `/dashboard/agents/${PARENT_ID}` },
+  { name: 'traces', path: '/dashboard/traces', reads: TRACE_READS },
+  { name: 'trace', path: `/dashboard/traces/${TRACE_ID}`, reads: TRACE_READS },
   { name: 'activity', path: '/dashboard/activity' },
   { name: 'audit', path: '/dashboard/audit' },
   { name: 'projects', path: '/dashboard/projects' },
@@ -92,14 +103,14 @@ const PAGES: { name: string; path: string }[] = [
 const WIDTHS = [1280, 768, 375] as const;
 const THEMES = ['light', 'dark'] as const;
 
-for (const { name, path } of PAGES) {
+for (const { name, path, reads } of PAGES) {
   for (const theme of THEMES) {
     for (const width of WIDTHS) {
       test(`${name} looks right in ${theme} at ${width}px`, async ({ page }) => {
         await page.clock.setFixedTime(VISUAL_NOW);
         await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
         await page.setViewportSize({ width, height: 900 });
-        await stubReads(page, READS);
+        await stubReads(page, { ...READS, ...reads });
         await page.route(`**${API}/profile`, (route) => (route.request().method() === 'GET' ? answer(200, PROFILE)(route) : route.fallback()));
         await page.route('**/dashboard**', async (route) => {
           if (route.request().resourceType() !== 'document') return route.fallback();

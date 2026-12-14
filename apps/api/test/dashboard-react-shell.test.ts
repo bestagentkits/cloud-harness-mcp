@@ -175,7 +175,7 @@ describe('React Dashboard rollout flag', () => {
       expect(response.headers.get('vary')).toBe('Cookie');
     }
     // Every Dashboard page, including deep links, is a React route.
-    for (const path of ['/dashboard/workspaces', '/dashboard/workspaces/ws_aaaaaaaaaaaaaaaaaaaaaa/files', '/dashboard/settings', '/dashboard/integrations/github']) {
+    for (const path of ['/dashboard/workspaces', '/dashboard/workspaces/ws_aaaaaaaaaaaaaaaaaaaaaa/files', '/dashboard/settings', '/dashboard/integrations/github', '/dashboard/traces', `/dashboard/traces/trc_${'a'.repeat(26)}`]) {
       const response = await get(origin, path);
       expectReactShell(response, await response.text());
     }
