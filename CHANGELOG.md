@@ -1,3 +1,10 @@
+## [2.8.1-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.0...v2.8.1-beta.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **api:** type runner transport failures instead of reporting every one as an outage ([#824](https://github.com/bestagentkits/cloud-harness-mcp/issues/824)) ([731ff3a](https://github.com/bestagentkits/cloud-harness-mcp/commit/731ff3ae47fbc3f65375c2ec4e83597b0c4ddba8))
+
 # [2.8.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0...v2.8.0) (2026-12-07)
 
 
