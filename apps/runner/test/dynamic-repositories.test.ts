@@ -452,8 +452,9 @@ describe('workspace_repo_remove', () => {
   it('refuses while an agent runs in the workspace', async () => {
     const { service, store } = fixture();
     const { workspaceId } = await openMulti(service);
-    (service as unknown as { agentManager: { hasActiveAgents(ownerId: string, workspaceId: string): boolean } }).agentManager = {
-      hasActiveAgents: () => true
+    (service as unknown as { agentManager: { hasActiveAgents(ownerId: string, workspaceId: string): boolean; hasParkedAgents(ownerId: string, workspaceId: string): boolean } }).agentManager = {
+      hasActiveAgents: () => true,
+      hasParkedAgents: () => false
     };
     await expect(service.execute(principal, 'workspace_repo_remove', { workspaceId, repositoryId: 'web', idempotencyKey: 'rm-agent' }))
       .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringContaining('agents running in the workspace') });

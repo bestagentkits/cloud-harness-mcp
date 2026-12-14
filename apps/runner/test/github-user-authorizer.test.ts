@@ -243,6 +243,29 @@ describe('GitHub user repository listing', () => {
     expect(beyond.complete).toBe(false);
   });
 
+  it('holds the 10,000 bound per row when it is crossed mid-page in a later installation', async () => {
+    const pages = (id: number, owner: string, count: number) => Object.fromEntries(Array.from({ length: Math.ceil(count / 100) }, (_, index) => [
+      `GET /user/installations/${id}/repositories?per_page=100&page=${index + 1}`,
+      { body: { total_count: count, repositories: Array.from({ length: Math.min(100, count - index * 100) }, (_, offset) => (
+        { name: `r${index * 100 + offset}`, owner: { login: owner }, permissions: { push: false, pull: true } }
+      )) } }
+    ]));
+    const listing = await github({
+      'GET /user/installations?per_page=100&page=1': { body: { total_count: 2, installations: [
+        { ...installation(456, { id: 789, login: 'alice', type: 'User' }), permissions: { contents: 'read' } },
+        { ...installation(457, { id: 790, login: 'acme', type: 'Organization' }), permissions: { contents: 'read' } }
+      ] } },
+      'GET /users/alice/orgs?per_page=100&page=1': { body: [] },
+      ...pages(456, 'alice', 9_950),
+      ...pages(457, 'acme', 60)
+    }).authorizer.userRepositoryListing(TOKEN, 'alice');
+    const total = listing.installations.reduce((sum, entry) => sum + entry.repositories.length, 0);
+    expect(total).toBe(10_000);
+    expect(listing.installations[1]).toMatchObject({ complete: false, failure: 'the repository listing stopped at its bound' });
+    expect(listing.installations[1]!.repositories).toHaveLength(50);
+    expect(listing.complete).toBe(false);
+  });
+
   it('keeps installations already discovered when a later discovery page fails, and gives no completeness claim', async () => {
     const first = Array.from({ length: 100 }, (_, index) => ({ ...installation(1_000 + index, { id: 2_000 + index, login: `org${index}`, type: 'Organization' }), permissions: { contents: 'none' } }));
     const listing = await github({

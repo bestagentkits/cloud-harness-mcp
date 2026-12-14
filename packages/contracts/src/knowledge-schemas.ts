@@ -5,11 +5,27 @@ export const KnowledgeItemIdSchema = z.string().regex(/^kn_[A-Za-z0-9_-]{10,80}$
 export const KnowledgeLinkIdSchema = z.string().regex(/^knl_[A-Za-z0-9_-]{10,80}$/, 'invalid knowledge link identifier');
 export const ProjectIdSchema = z.string().regex(/^prj_[A-Za-z0-9_-]{20,80}$/, 'invalid project identifier');
 
-export const KnowledgeKindSchema = z.enum(['memory', 'journal']);
+/**
+ * `memory` is a titled note that is unique per scope, `journal` a dated entry, `note` a reference note
+ * (an accepted post-run suggestion is saved as one) and `runbook` a hand-written procedure. Titles of
+ * `note`, `runbook` and `journal` items are not unique, so two notes with the same title never collide.
+ */
+export const KnowledgeKindSchema = z.enum(['memory', 'journal', 'note', 'runbook']);
 export type KnowledgeKind = z.infer<typeof KnowledgeKindSchema>;
+export const KNOWLEDGE_KINDS = KnowledgeKindSchema.options;
 
-export const KnowledgeScopeSchema = z.enum(['owner', 'project', 'workspace']);
+/**
+ * `repository` items belong to one repository checkout: the runner keys them by the SHA-256 of the
+ * lower-cased checkout URL, the same key the legacy `memories_*` repository scope uses, so a
+ * multi-repository workspace never mixes one repository's notes into another's.
+ */
+export const KnowledgeScopeSchema = z.enum(['owner', 'project', 'workspace', 'repository']);
 export type KnowledgeScope = z.infer<typeof KnowledgeScopeSchema>;
+
+/** The runner-derived repository key: lower-case hex SHA-256. Never accepted from a caller. */
+export const KnowledgeRepositoryKeySchema = z.string().regex(/^[a-f0-9]{64}$/, 'invalid repository key');
+/** The legacy memory note a knowledge item was copied from by the memories-to-knowledge migration. */
+export const KnowledgeSourceMemoryIdSchema = z.string().regex(/^mem_[A-Za-z0-9_-]{10,80}$/, 'invalid memory identifier');
 
 export const JournalTypeSchema = z.enum(['engineering-log', 'decision-record', 'session-reflection']);
 export type JournalType = z.infer<typeof JournalTypeSchema>;
@@ -29,6 +45,8 @@ export const KnowledgeItemSchema = z.object({
   scope: KnowledgeScopeSchema,
   projectId: z.string().nullable().optional(),
   workspaceId: z.string().nullable().optional(),
+  repositoryKey: KnowledgeRepositoryKeySchema.nullable().optional(),
+  sourceMemoryId: KnowledgeSourceMemoryIdSchema.nullable().optional(),
   title: z.string().min(1).max(120),
   content: z.string().max(262_144),
   contentSha256: z.string().length(64),
@@ -51,11 +69,17 @@ export const KnowledgeItemSchema = z.object({
   if (val.scope === 'workspace' && !val.workspaceId) {
     ctx.addIssue({ code: 'custom', message: 'workspace-scoped item must have workspaceId' });
   }
+  if (val.scope === 'repository' && (!val.repositoryKey || val.projectId || val.workspaceId)) {
+    ctx.addIssue({ code: 'custom', message: 'repository-scoped item must have repositoryKey and no projectId or workspaceId' });
+  }
+  if (val.scope !== 'repository' && val.repositoryKey) {
+    ctx.addIssue({ code: 'custom', message: 'only a repository-scoped item has repositoryKey' });
+  }
   if (val.kind === 'journal' && (!val.journalType || !val.occurredAt)) {
     ctx.addIssue({ code: 'custom', message: 'journal item must have journalType and occurredAt' });
   }
-  if (val.kind === 'memory' && val.journalType) {
-    ctx.addIssue({ code: 'custom', message: 'memory item cannot have journalType' });
+  if (val.kind !== 'journal' && val.journalType) {
+    ctx.addIssue({ code: 'custom', message: `${val.kind} item cannot have journalType` });
   }
 });
 export type KnowledgeItem = z.infer<typeof KnowledgeItemSchema>;
@@ -120,3 +144,39 @@ export const KnowledgeConflictStateSchema = z.object({
   updatedAt: z.number()
 }).strict();
 export type KnowledgeConflictState = z.infer<typeof KnowledgeConflictStateSchema>;
+
+/**
+ * The owner-initiated copy of legacy `memories_*` notes into knowledge items. It is bounded per call
+ * (`limit` notes after `cursor`), idempotent (a note maps to one deterministic item, so a rerun
+ * reports it unchanged), never deletes or edits a source note, and redacts secret values before
+ * anything is written. `dryRun` reports the same counts without writing.
+ */
+export const KNOWLEDGE_MEMORY_MIGRATION_LIMITS = { defaultBatch: 100, maxBatch: 500, maxReportedConflicts: 50 } as const;
+
+export const KnowledgeMemoryMigrationInputSchema = z.object({
+  dryRun: z.boolean().default(true),
+  limit: z.number().int().min(1).max(KNOWLEDGE_MEMORY_MIGRATION_LIMITS.maxBatch).default(KNOWLEDGE_MEMORY_MIGRATION_LIMITS.defaultBatch),
+  cursor: KnowledgeSourceMemoryIdSchema.optional()
+}).strict();
+export type KnowledgeMemoryMigrationInput = z.infer<typeof KnowledgeMemoryMigrationInputSchema>;
+
+export const KnowledgeMemoryMigrationConflictSchema = z.object({
+  memoryId: KnowledgeSourceMemoryIdSchema,
+  scope: z.enum(['owner', 'repository', 'workspace']),
+  reason: z.enum(['title_in_use', 'invalid_title', 'workspace_gone'])
+}).strict();
+export type KnowledgeMemoryMigrationConflict = z.infer<typeof KnowledgeMemoryMigrationConflictSchema>;
+
+export const KnowledgeMemoryMigrationResultSchema = z.object({
+  dryRun: z.boolean(),
+  scanned: z.number().int().nonnegative(),
+  copied: z.number().int().nonnegative(),
+  updated: z.number().int().nonnegative(),
+  unchanged: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  redacted: z.number().int().nonnegative(),
+  conflicts: z.array(KnowledgeMemoryMigrationConflictSchema).max(KNOWLEDGE_MEMORY_MIGRATION_LIMITS.maxReportedConflicts),
+  pendingBefore: z.number().int().nonnegative(),
+  nextCursor: KnowledgeSourceMemoryIdSchema.optional()
+}).strict();
+export type KnowledgeMemoryMigrationResult = z.infer<typeof KnowledgeMemoryMigrationResultSchema>;

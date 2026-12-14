@@ -259,13 +259,14 @@ export class GitHubRepositoryLister {
     }
 
     const repositories = new Map<string, GitHubListedRepository>();
-    const counts = new Map<string, number>();
+    // The installation each listed repository came through, by its lowercase full name.
+    const installationOf = new Map<string, string>();
     const add = ({ installationId, ...candidate }: Candidate) => {
       const fullName = `${candidate.owner}/${candidate.name}`;
       const key = fullName.toLowerCase();
       if (repositories.has(key)) return;
       repositories.set(key, { fullName, repositoryUrl: `https://github.com/${fullName}.git`, ...candidate });
-      counts.set(installationId, (counts.get(installationId) ?? 0) + 1);
+      installationOf.set(key, installationId);
     };
 
     if (!filterByUser) {
@@ -274,16 +275,29 @@ export class GitHubRepositoryLister {
       incomplete = this.mergeUserLane(user, installationLane, add, accounts, warn) || incomplete;
     }
 
-    for (const account of accounts) account.repositoryCount = counts.get(account.installationId) ?? 0;
-
     const unreachableAccounts = user ? this.unreachableAccounts(principalId, user, warn) : [];
     if (user && user.installationsComplete && !user.organizationsComplete) incomplete = true;
     const sorted = [...repositories.values()].sort((left, right) => left.fullName.toLowerCase().localeCompare(right.fullName.toLowerCase()));
-    if (sorted.length > GITHUB_REPOSITORY_LISTING_MAX || accounts.length > MAX_ACCOUNTS || unreachableAccounts.length > MAX_ACCOUNTS) incomplete = true;
+    if (sorted.length > GITHUB_REPOSITORY_LISTING_MAX) {
+      incomplete = true;
+      warn(`The listing holds the first ${GITHUB_REPOSITORY_LISTING_MAX} of ${sorted.length} repositories by name; narrow it with a filter to see the rest.`);
+    }
+    if (accounts.length > MAX_ACCOUNTS || unreachableAccounts.length > MAX_ACCOUNTS) {
+      incomplete = true;
+      warn(`The listing shows the first ${MAX_ACCOUNTS} accounts; more were reachable.`);
+    }
+    const retained = sorted.slice(0, GITHUB_REPOSITORY_LISTING_MAX);
+    // Counts describe the repositories this listing holds, so they add up to its length.
+    const counts = new Map<string, number>();
+    for (const repository of retained) {
+      const installationId = installationOf.get(repository.fullName.toLowerCase());
+      if (installationId !== undefined) counts.set(installationId, (counts.get(installationId) ?? 0) + 1);
+    }
+    for (const account of accounts) account.repositoryCount = counts.get(account.installationId) ?? 0;
 
     return {
       listing: {
-        repositories: sorted.slice(0, GITHUB_REPOSITORY_LISTING_MAX),
+        repositories: retained,
         accounts: accounts.slice(0, MAX_ACCOUNTS),
         unreachableAccounts: unreachableAccounts.slice(0, MAX_ACCOUNTS),
         userAuthorization,
@@ -390,6 +404,10 @@ export class GitHubRepositoryLister {
     const { installation } = discovered;
     if (installation.status !== 'active') {
       warn(`The configured GitHub App installation on ${installation.accountLogin} is ${installation.status}.`);
+      return true;
+    }
+    if (installation.contents === 'none') {
+      warn(`The GitHub App installation on ${installation.accountLogin} lacks the Contents permission; an owner must approve it.`);
       return true;
     }
     const id = String(installation.installationId);

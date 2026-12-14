@@ -27,7 +27,12 @@ export const AgentProxyOperationSchema = z.enum([
   'symbols_references',
   'exec_run',
   'git_status',
-  'git_diff'
+  'git_diff',
+  'files_write_batch',
+  'git_log',
+  'github_read',
+  'mission_spawn',
+  'mission_status'
 ]);
 
 function isBoundedJson(value: unknown): boolean {
@@ -95,10 +100,16 @@ export const StartRecordSchema = z.object({
     name: z.string().min(1).max(200),
     api: z.enum(['openai-completions', 'openai-responses']),
     reasoning: z.boolean(),
+    // Opt-in reasoning effort; absent is off. Reasoning tokens are output tokens, bounded by maxTokens.
+    thinkingLevel: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
+    // Present only when the model may receive images; absent is text only.
+    input: z.tuple([z.literal('text'), z.literal('image')]).optional(),
     contextWindow: z.number().int().min(1).max(2_000_000),
     maxTokens: z.number().int().min(1).max(1_000_000),
     cost: CostSchema
-  }).strict().refine((model) => model.maxTokens <= model.contextWindow, 'model maxTokens exceeds contextWindow'),
+  }).strict()
+    .refine((model) => model.maxTokens <= model.contextWindow, 'model maxTokens exceeds contextWindow')
+    .refine((model) => model.reasoning === (model.thinkingLevel !== undefined), 'model reasoning must match its thinking level'),
   limits: z.object({
     deadlineMs: z.number().int().min(1_000).max(86_400_000),
     maxEvents: z.number().int().min(1).max(100_000),

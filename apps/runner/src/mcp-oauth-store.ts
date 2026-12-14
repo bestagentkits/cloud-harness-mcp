@@ -6,6 +6,7 @@ import type {
 } from '@cloud-harness/contracts';
 import { appendAudit, opaqueId, transaction } from './metadata-records.js';
 import type { EncryptedSecret, SecretKeyring } from './secret-keyring.js';
+import { emitReauthorizationRequested } from './approval-feed/reauthorization.js';
 
 /**
  * Principal-scoped, encrypted storage for downstream MCP OAuth state.
@@ -344,6 +345,10 @@ export class McpOAuthStore {
         state === 'reauthorization_required' ? 'mcp_oauth.reauthorization_required' : 'mcp_oauth.authorization_failed',
         'mcp_server', serverId, row.generation, { issuer: row.issuer, state: next }, now
       );
+      // A grant that just broke waits for the owner to reconnect it; the approval feed announces it once per break.
+      if ((next === 'reauthorization_required' || next === 'error') && row.state !== next) {
+        emitReauthorizationRequested(this.database, principalId, { type: 'mcp', serverId }, now);
+      }
       return true;
     });
   }

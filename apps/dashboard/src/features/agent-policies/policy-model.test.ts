@@ -1,7 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { rec } from '@/lib/format';
 import {
+  applyPreset, autoMergeSummary, POLICY_PRESET_CLASSES, presetSummary, readEffective,
   actionFromSimulation, advisorSummary, confirmation, decisionAdvisorSummary, documentFromForm, EMPTY_SIMULATION, expectedVersion,
-  formFromDocument, linesToList, readHistory, readOverview, readPolicyView, readValidation, savedDocument, unconfirmable
+  formFromDocument, linesToList, PLATFORM_EXEC_ENV_KEYS, readHistory, readOverview, readPolicyView, readValidation, savedDocument, unconfirmable
 } from './policy-model';
 
 const GLOBAL = {
@@ -10,7 +15,7 @@ const GLOBAL = {
   mandatoryApproval: ['open_pr'],
   allowedActionClasses: ['read', 'edit', 'test', 'open_pr'],
   defaults: { read: { effect: 'allow', delegable: false }, edit: { effect: 'advisor_or_approval', delegable: true } },
-  scope: { repositories: ['owner/*'], branchPrefixes: ['agent/'], pathScopes: ['*'], commands: ['npm test'], packages: [], registries: [], networkHosts: [] },
+  scope: { repositories: ['owner/*'], branchPrefixes: ['agent/'], pathScopes: ['*'], commands: ['npm test'], packages: [], registries: [], networkHosts: [], envKeys: ['CI', 'VITEST_*'] },
   budget: { maxCostMicrosPerRun: 5000000, maxInputTokensPerRun: 100, maxOutputTokensPerRun: 50, maxRunSeconds: 600, maxConcurrentRuns: 2 },
   approval: { ttlSeconds: 900, approverRoles: ['owner'] },
   advisor: { enabled: true, riskThreshold: 0.4, minConfidence: 0.8, fallback: 'deny' }
@@ -19,6 +24,35 @@ const GLOBAL = {
 describe('policy form', () => {
   it('round-trips a global policy through the form', () => {
     expect(documentFromForm('global', formFromDocument('global', GLOBAL))).toEqual(GLOBAL);
+  });
+
+  it('pins the platform environment list to the contracts package', () => {
+    // Read as source: the contracts package cannot load here without being built.
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../../../../packages/contracts/src/exec-env.ts'), 'utf8');
+    const list = /DEFAULT_EXEC_ENV_KEYS: readonly string\[\] = Object\.freeze\(\[([^\]]*)\]\)/u.exec(source)?.[1] ?? '';
+    expect([...list.matchAll(/'([^']*)'/gu)].map((match) => match[1])).toEqual([...PLATFORM_EXEC_ENV_KEYS]);
+  });
+
+  it('shows the platform environment list for a global policy that never set envKeys, and saves it unchanged by leaving envKeys out', () => {
+    const scope: Record<string, unknown> = { ...GLOBAL.scope };
+    delete scope.envKeys;
+    const form = formFromDocument('global', { ...GLOBAL, scope });
+    expect(linesToList(form.scope.envKeys)).toEqual([...PLATFORM_EXEC_ENV_KEYS]);
+    expect(rec(documentFromForm('global', form).scope).envKeys).toBeUndefined();
+    form.scope.envKeys = 'CI';
+    expect(rec(documentFromForm('global', form).scope).envKeys).toEqual(['CI']);
+  });
+
+  it('keeps an emptied global envKeys list as none and leaves an untouched project envKeys inherited', () => {
+    const form = formFromDocument('global', GLOBAL);
+    form.scope.envKeys = '';
+    expect(rec(documentFromForm('global', form).scope).envKeys).toEqual([]);
+    const project = formFromDocument('project', { version: 1 });
+    expect(project.scope.envKeys).toBe('');
+    expect(rec(documentFromForm('project', project).scope).envKeys).toBeUndefined();
+    project.scopeOverride.envKeys = true;
+    project.scope.envKeys = 'CI';
+    expect(rec(documentFromForm('project', project).scope).envKeys).toEqual(['CI']);
   });
 
   it('keeps a delegation on a class without a default as an explicit Require approval default', () => {
@@ -123,5 +157,84 @@ describe('runner answers', () => {
     expect(decisionAdvisorSummary(null)).toBe('Not required');
     expect(decisionAdvisorSummary({ consulted: true, effect: 'escalate', risk: 0.9 })).toBe('Jev consulted: escalated to a human (risk 0.9)');
     expect(decisionAdvisorSummary({ consulted: false, fallbackReason: 'unconfigured', fallback: 'require_approval' })).toBe('Jev not consulted (no TypeSafe key), falls back to Require approval');
+  });
+});
+
+describe('capability presets', () => {
+  it('round-trips a bound preset on both scopes and leaves it out when none is bound', () => {
+    expect(documentFromForm('global', formFromDocument('global', { ...GLOBAL, preset: 'ship-pr' }))).toEqual({ ...GLOBAL, preset: 'ship-pr' });
+    expect(documentFromForm('project', formFromDocument('project', { version: 1, preset: 'research' }))).toEqual({ version: 1, preset: 'research' });
+    expect(documentFromForm('global', formFromDocument('global', GLOBAL))).not.toHaveProperty('preset');
+    // A value the runner does not know is dropped rather than sent on.
+    expect(formFromDocument('global', { ...GLOBAL, preset: 'root' }).preset).toBe('');
+  });
+
+  it('pins the classes each preset admits, matching the runner contract', () => {
+    expect(POLICY_PRESET_CLASSES).toEqual({
+      research: ['read', 'test'],
+      'safe-coding': ['read', 'edit', 'test', 'vcs_local'],
+      'ship-pr': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'update_branch'],
+      'full-autonomy': ['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'merge', 'update_branch']
+    });
+  });
+
+  it('activates a global preset with explicit allow rules and keeps the rest of the policy', () => {
+    const form = applyPreset('global', formFromDocument('global', GLOBAL), 'safe-coding', null);
+    const document = documentFromForm('global', form);
+    expect(document.preset).toBe('safe-coding');
+    expect(document.allowedActionClasses).toEqual(['read', 'edit', 'test', 'vcs_local', 'open_pr']);
+    expect(document.hardDeny).toEqual(['network']);
+    expect(document.mandatoryApproval).toEqual(['open_pr']);
+    expect(document.defaults).toMatchObject({ read: { effect: 'allow' }, edit: { effect: 'allow', delegable: true }, test: { effect: 'allow' }, vcs_local: { effect: 'allow' } });
+    expect(document.scope).toEqual(GLOBAL.scope);
+    expect(document.budget).toEqual(GLOBAL.budget);
+  });
+
+  it('activates a project preset by narrowing to the classes the global policy also allows', () => {
+    const form = applyPreset('project', formFromDocument('project', { version: 1 }), 'ship-pr', GLOBAL);
+    expect(documentFromForm('project', form)).toEqual({ version: 1, allowedActionClasses: ['read', 'edit', 'test', 'open_pr'], preset: 'ship-pr' });
+    const kept = applyPreset('project', formFromDocument('project', { version: 1, allowedActionClasses: ['read', 'edit'] }), 'research', GLOBAL);
+    expect(documentFromForm('project', kept).allowedActionClasses).toEqual(['read']);
+  });
+
+  it('reads the effective preset and names it', () => {
+    expect(readEffective({ preset: 'research' })?.preset).toBe('research');
+    expect(readEffective({ preset: 'anything' })?.preset).toBeNull();
+    expect(presetSummary('research')).toMatch(/^Research: /u);
+    expect(presetSummary(null)).toMatch(/^None/u);
+  });
+});
+
+describe('project auto-merge opt-in', () => {
+  it('round-trips the opt-in on a project and never writes one on the global policy', () => {
+    expect(documentFromForm('project', formFromDocument('project', { version: 1, autoMerge: { method: 'squash' } }))).toEqual({ version: 1, autoMerge: { method: 'squash' } });
+    expect(documentFromForm('project', formFromDocument('project', { version: 1 }))).not.toHaveProperty('autoMerge');
+    // Only a project can opt in: a global document carrying one is not echoed back.
+    expect(formFromDocument('global', { ...GLOBAL, autoMerge: { method: 'merge' } }).autoMerge).toBe('');
+    expect(documentFromForm('global', formFromDocument('global', { ...GLOBAL, autoMerge: { method: 'merge' } }))).not.toHaveProperty('autoMerge');
+    // An unknown method is dropped rather than sent on.
+    expect(formFromDocument('project', { version: 1, autoMerge: { method: 'force' } }).autoMerge).toBe('');
+  });
+
+  it('requires an approving review unless the owner turns it off, and writes only the off setting', () => {
+    expect(formFromDocument('project', { version: 1, autoMerge: { method: 'squash' } }).autoMergeRequireReview).toBe(true);
+    expect(formFromDocument('project', { version: 1 }).autoMergeRequireReview).toBe(true);
+    const off = { version: 1, autoMerge: { method: 'merge', requireApprovingReview: false } };
+    expect(formFromDocument('project', off).autoMergeRequireReview).toBe(false);
+    expect(documentFromForm('project', formFromDocument('project', off))).toEqual(off);
+    expect(documentFromForm('project', formFromDocument('project', { version: 1, autoMerge: { method: 'merge', requireApprovingReview: true } })))
+      .toEqual({ version: 1, autoMerge: { method: 'merge' } });
+    // Without the opt-in the review setting writes nothing.
+    expect(documentFromForm('project', { ...formFromDocument('project', { version: 1 }), autoMergeRequireReview: false })).not.toHaveProperty('autoMerge');
+  });
+
+  it('reads the effective opt-in and describes it without claiming a merge is guaranteed', () => {
+    expect(readEffective({ autoMerge: { method: 'rebase' } })?.autoMerge).toEqual({ method: 'rebase', requireApprovingReview: true });
+    expect(readEffective({ autoMerge: { method: 'rebase', requireApprovingReview: false } })?.autoMerge).toEqual({ method: 'rebase', requireApprovingReview: false });
+    expect(readEffective({ autoMerge: { method: 'yolo' } })?.autoMerge).toBeNull();
+    expect(readEffective({})?.autoMerge).toBeNull();
+    expect(autoMergeSummary(null)).toMatch(/^Off/u);
+    expect(autoMergeSummary({ method: 'squash', requireApprovingReview: true })).toMatch(/^On \(Squash\): .*only after someone else approves its head commit, every required check is green/u);
+    expect(autoMergeSummary({ method: 'squash', requireApprovingReview: false })).toMatch(/^On \(Squash\), without review: .*with no human approval$/u);
   });
 });

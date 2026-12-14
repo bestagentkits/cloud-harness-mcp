@@ -16,7 +16,9 @@ import { ApiError, apiClient } from '@/lib/api-client';
 import { type BffEnvelope, bffKey, bffQuery } from '@/lib/bff-query';
 import { formatDateTime, formatRelative } from '@/lib/format';
 import { pageReadQuery } from '@/lib/page-read';
+import { KnowledgeSuggestionsSection } from './knowledge-suggestions-section';
 import { NameDialog } from './name-dialog';
+import { ProjectDefaultsSection } from './project-defaults-section';
 import {
   createBody, displayName, type Environment, environmentPath, environmentsFrom, fencedGeneration, type Project,
   projectEnvironmentsPath, projectPath, PROJECTS_PATH, projectsFrom
@@ -42,9 +44,10 @@ function ProjectNotFound() {
 }
 
 /**
- * One project and its environments. It makes the same two reads as the classic page
- * (`/projects` for the project record, `/projects/:id/environments` for its environments) and
- * not the per-environment secret reads: write-only secret references move with the secrets
+ * One project, its launch defaults, its pending knowledge suggestions and its environments. It
+ * makes the same two reads as the classic page (`/projects` for the project record,
+ * `/projects/:id/environments` for its environments), plus the defaults and suggestion reads its
+ * sections own, and not the per-environment secret reads: write-only secret references move with the secrets
  * pages. Every rename and delete sends the generation shown here; a 409 refetches both
  * reads and raises "This changed elsewhere" instead of overwriting.
  */
@@ -151,6 +154,8 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
           </Section>
         ) : null)}
       </AsyncStatus>
+      <ProjectDefaultsSection projectId={projectId} environments={environmentsFrom(environmentsRead.data)} />
+      <KnowledgeSuggestionsSection projectId={projectId} />
       <Section
         title="Environments"
         description={<>Environment secret references are write-only and are managed separately. Instance-wide secrets live on the <Link to="/secrets" className="underline hover:text-foreground">Secrets</Link> page.</>}

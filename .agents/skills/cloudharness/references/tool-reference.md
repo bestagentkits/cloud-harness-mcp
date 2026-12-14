@@ -29,13 +29,13 @@ See [files and search](files-and-search.md).
 
 See [execution and tasks](execution-and-tasks.md).
 
-`exec_run` `bash` `shell_open` `shell_io` `shell_close` `sessions_list`
+`exec_run` `task_recipe` `bash` `shell_open` `shell_io` `shell_close` `sessions_list`
 `sessions_open` `sessions_io` `sessions_close` `tasks_list` `tasks_run`
 `tasks_status` `tasks_cancel` `tasks_graph` `operation_status`
 `operation_cancel` `operation_wait`
 
 Coding agents: `agent_spawn` `agent_status` `agent_logs` `agent_message`
-`agent_cancel` `agent_list` (see [workspace lifecycle](workspace-lifecycle-and-results.md) for `agent_result`).
+`agent_cancel` `agent_list` `agent_verify` (see [subagents](subagents.md); [workspace lifecycle](workspace-lifecycle-and-results.md) for `agent_result`).
 
 ## Agent traces and events
 
@@ -106,6 +106,12 @@ See [retained artifacts](artifacts.md).
 
 `artifacts_snapshot` `artifacts_list` `artifacts_read` `artifacts_restore`
 `artifacts_delete`
+
+## Inline workspace explorer (MCP Apps)
+
+See [workspace explorer app](workspace-explorer-app.md). Remote endpoints only.
+
+`workspace_show_ui`
 
 ## Shared input rules
 

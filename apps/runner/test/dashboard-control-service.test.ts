@@ -9,6 +9,7 @@ import {
 } from '@cloud-harness/contracts';
 import { ArtifactStore } from '../src/artifact-store.js';
 import { DashboardControlService } from '../src/dashboard-control-service.js';
+import { DecisionPlane } from '../src/decision-plane/decision-plane.js';
 import { GitHubAuthorizationStateStore, GitHubBindingService, GitHubSetupStateStore } from '../src/github-binding-service.js';
 import { InMemoryGitHubInstallationStore } from '../src/github-installation-store.js';
 import { SqliteGitHubInstallationStore } from '../src/github-installation-sqlite-store.js';
@@ -464,6 +465,40 @@ describe('integration credentials and typesafe', () => {
     await expect(controls.execute(request('integration_credential_create', {
       integration: 'typesafe', label: 'TypeSafe', value: 'ts_live_key', expectedGeneration: 0
     }))).rejects.toMatchObject({ code: 'UNAVAILABLE', status: 503 });
+  });
+});
+
+
+describe('decision_select_tests', () => {
+  const input = { changedPaths: ['apps/runner/src/a.ts'], hunks: ['+x'], candidates: ['test/a.test.ts', 'test/b.test.ts', 'test/c.test.ts'] };
+
+  it('keeps the caller order when no Decision Plane is attached', async () => {
+    const { controls } = setup();
+    const result = await controls.execute(request('decision_select_tests', input));
+    expect(result.data).toEqual({ applied: false, decisionId: null, ordering: input.candidates, likelyAffected: [], relevance: {}, reason: 'purpose_disabled' });
+  });
+
+  it('ranks only the caller tests through the plane and refuses a malformed request', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cloud-harness-select-')); roots.push(root);
+    const databasePath = join(root, 'state.db'); const principals = new StateStore(databasePath);
+    const metadata = new MetadataStore(databasePath);
+    cleanups.push(() => { metadata.database.close(); principals.close(); });
+    const artifacts = new ArtifactStore(principals.database, { root: join(root, 'artifacts'), maxArtifactBytes: 1024, maxPrincipalBytes: 4096, defaultRetentionMs: 60_000, maxRetentionMs: 120_000 });
+    const provider = {
+      name: 'static',
+      evaluate: async () => ({
+        ok: true as const, model: 'jev-test', inputTokens: 1, outputTokens: 1, inputBytes: 1, redactionCount: 0,
+        answers: { affected_c0: { kind: 'boolean' as const, probability: 0.1 }, affected_c1: { kind: 'boolean' as const, probability: 0.2 }, affected_c2: { kind: 'boolean' as const, probability: 0.9 } }
+      })
+    };
+    const plane = new DecisionPlane({ purposes: ['test-selection'], providerFor: () => provider });
+    const controls = new DashboardControlService(
+      { artifactRetentionSeconds: 60 } as RunnerConfig, principals, metadata, artifacts, {} as unknown as WorkspaceService,
+      undefined, undefined, undefined, undefined, undefined, plane
+    );
+    const result = await controls.execute(request('decision_select_tests', input));
+    expect(result.data).toMatchObject({ applied: true, ordering: ['test/c.test.ts', 'test/b.test.ts', 'test/a.test.ts'], likelyAffected: ['test/c.test.ts'] });
+    await expect(controls.execute(request('decision_select_tests', { ...input, candidates: ['only-one'] }))).rejects.toThrow();
   });
 });
 

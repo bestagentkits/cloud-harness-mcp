@@ -24,7 +24,7 @@ const action = { version: 1, actionClass: 'edit', repository: 'acme/widgets', pa
 
 describe('agent policy contract', () => {
   it('keeps the enums stable', () => {
-    expect(AGENT_ACTION_CLASSES).toEqual(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install']);
+    expect(AGENT_ACTION_CLASSES).toEqual(['read', 'edit', 'test', 'vcs_local', 'publish_branch', 'open_pr', 'network', 'package_install', 'merge', 'update_branch']);
     expect(AGENT_PLATFORM_EFFECTS).toEqual(['credential_access', 'docker_access', 'network_escalation', 'outside_workspace', 'privilege_escalation']);
     expect(PolicyRuleEffectSchema.options).toEqual(['allow', 'advisor_or_approval', 'require_approval']);
     expect(GateDecisionValueSchema.options).toEqual(['ALLOW', 'REQUIRE_APPROVAL', 'DENY']);

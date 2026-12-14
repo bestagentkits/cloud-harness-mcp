@@ -10,9 +10,11 @@
     fontScale: ['sm', 'md', 'lg', 'xl'],
     density: ['comfortable', 'compact'],
     contrast: ['standard', 'high'],
-    sidebar: ['expanded', 'collapsed']
+    sidebar: ['expanded', 'collapsed'],
+    // Not reflected on <html>; listed so the server-theme mirror below keeps it.
+    assistantLayout: ['floating', 'docked']
   };
-  var defaults = { theme: 'system', fontScale: 'md', density: 'comfortable', contrast: 'standard', sidebar: 'expanded' };
+  var defaults = { theme: 'system', fontScale: 'md', density: 'comfortable', contrast: 'standard', sidebar: 'expanded', assistantLayout: 'floating' };
   var stored = {};
   try {
     var parsed = JSON.parse(window.localStorage.getItem('ch-dashboard-preferences') || '{}');

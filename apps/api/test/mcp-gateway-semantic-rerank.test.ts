@@ -8,7 +8,7 @@ const principal: RunnerPrincipalSelector = { kind: 'owner', ownerId: 'owner' };
 
 const server: McpGatewayServerView = {
   id: `mcps_${'a'.repeat(24)}`, principalId: 'owner', name: 'fleet', description: null, transport: 'streamable-http',
-  endpoint: 'https://upstream.test/mcp', headers: [], enabled: true, status: 'unknown', toolCount: 0,
+  endpoint: 'https://upstream.test/mcp', headers: [], oauth: null, enabled: true, status: 'unknown', toolCount: 0,
   lastConnectedAt: null, lastError: null, lastCheckedAt: null, permissionDefault: 'allow', generation: 1, createdAt: 1, updatedAt: 1
 };
 

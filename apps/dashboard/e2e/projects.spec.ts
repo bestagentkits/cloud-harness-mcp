@@ -1,6 +1,6 @@
 import { expect, test, type Page, type Request, type Route } from '@playwright/test';
 import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, stubReads, watchConsole } from './support';
-import { ENVIRONMENT_ID, environmentsList, OTHER_PROJECT_ID, PROJECT_ID, projectsList } from './fixtures/projects';
+import { ENVIRONMENT_ID, environmentsList, OTHER_PROJECT_ID, PROJECT_ID, projectsList, STAGING_ID } from './fixtures/projects';
 
 // Projects and environments: one primary action, strict create bodies, generation fences on
 // rename/delete, confirmations naming the target, and the 409 "changed elsewhere" path.
@@ -113,7 +113,7 @@ test.describe('project detail', () => {
     await expect(page.getByRole('heading', { name: 'Rocket' })).toBeVisible();
   }
 
-  test('shows the project and its environments from the same two reads as the classic page', async ({ page }) => {
+  test('shows the project and its environments from the classic page\'s two reads plus the launch defaults and suggestion reads', async ({ page }) => {
     const problems = watchConsole(page);
     const requests = trackRequests(page);
     await openDetail(page);
@@ -121,7 +121,14 @@ test.describe('project detail', () => {
     await expect(table.getByRole('row', { name: /Production/ })).toContainText('3');
     // No page-level primary action here, and no secret reads: those move with the secrets pages.
     await expect(page.getByTestId('primary-action')).toHaveCount(0);
-    expect([...requests].sort()).toEqual(['GET /projects', `GET /projects/${PROJECT_ID}/environments`]);
+    await expect(page.getByText('No launch defaults')).toBeVisible();
+    await expect(page.getByText('No pending suggestions')).toBeVisible();
+    expect([...requests].sort()).toEqual([
+      'GET /projects',
+      `GET /projects/${PROJECT_ID}/defaults`,
+      `GET /projects/${PROJECT_ID}/environments`,
+      `GET /projects/${PROJECT_ID}/knowledge-suggestions?status=pending`
+    ]);
     expect(await page.locator('main [style]').count()).toBe(0);
     await expectNoSeriousA11yViolations(page);
     await page.setViewportSize({ width: 375, height: 800 });
@@ -196,6 +203,71 @@ test.describe('project detail', () => {
     expect(writes).toEqual([
       { method: 'DELETE', body: { expectedGeneration: 2 }, csrf: true },
       { method: 'DELETE', body: { expectedGeneration: 2 }, csrf: true }
+    ]);
+    expect(problems).toEqual([]);
+  });
+
+  test('launch defaults: a new environment pin needs the owner authorization before a fenced PUT with CSRF', async ({ page }) => {
+    const problems = watchConsole(page);
+    const writes: Array<{ method: string; body: unknown; csrf: boolean }> = [];
+    const saved = { repositoryUrl: 'https://github.com/acme/rocket', environmentId: ENVIRONMENT_ID, preset: 'safe-coding' };
+    await openDetail(page, {
+      [`/projects/${PROJECT_ID}/defaults`]: byMethod(answer(200, { data: { projectId: PROJECT_ID, generation: 4, defaults: saved, environmentConfirmedAt: Date.now() - 60_000, updatedAt: Date.now() - 60_000 } }), writes)
+    });
+    const section = page.getByRole('region', { name: 'Launch defaults' });
+    await expect(section.getByText('https://github.com/acme/rocket')).toBeVisible();
+    await expect(section.getByText(/Production \(authorized/)).toBeVisible();
+    await expectNoSeriousA11yViolations(page);
+
+    await section.getByRole('button', { name: 'Edit defaults' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Edit project defaults' });
+    await expect(dialog).toBeVisible();
+    // Keeping the authorized pin asks nothing.
+    await expect(dialog.getByTestId('environment-pin-confirmation')).toHaveCount(0);
+    await dialog.getByLabel('Defaults (JSON)').fill(JSON.stringify({ ...saved, environmentId: STAGING_ID }));
+    await expect(dialog.getByTestId('environment-pin-confirmation')).toContainText('Staging');
+    const save = dialog.getByRole('button', { name: 'Save defaults' });
+    await expect(save).toBeDisabled();
+    await dialog.getByRole('checkbox', { name: 'I authorize injecting this environment into project workspaces' }).click();
+    await save.click();
+    await expect(dialog).toBeHidden();
+    expect(writes).toEqual([
+      { method: 'PUT', body: { defaults: { ...saved, environmentId: STAGING_ID }, expectedGeneration: 4, confirmEnvironmentInjection: true }, csrf: true }
+    ]);
+    expect(problems).toEqual([]);
+  });
+
+  test('knowledge suggestions: the owner saves an edited suggestion or dismisses one, each a POST with CSRF', async ({ page }) => {
+    const problems = watchConsole(page);
+    const writes: Array<{ method: string; body: unknown; csrf: boolean }> = [];
+    const suggestion = (id: string, title: string) => ({
+      suggestionId: `kns_${id.repeat(24)}`, projectId: PROJECT_ID, workspaceId: `ws_${'w'.repeat(24)}`, agentId: `agent_${'c'.repeat(24)}`, generation: 1,
+      trigger: 'failure', title, content: 'Agent ended FAILED. Failing tools: exec_run.', status: 'pending', knowledgeItemId: null,
+      createdAt: new Date(Date.now() - 120_000).toISOString(), decidedAt: null
+    });
+    const first = suggestion('s', 'Runbook: agent run ended FAILED');
+    // A hostile title is data: it renders as text.
+    const second = suggestion('t', '<img src=x onerror=alert(1)>');
+    await openDetail(page, {
+      [`/projects/${PROJECT_ID}/knowledge-suggestions`]: answer(200, { data: { suggestions: [first, second] } }),
+      [`/knowledge-suggestions/${first.suggestionId}/review`]: byMethod(answer(404, {}), writes, answer(200, { data: { ...first, status: 'accepted' } })),
+      [`/knowledge-suggestions/${second.suggestionId}/review`]: byMethod(answer(404, {}), writes, answer(200, { data: { ...second, status: 'dismissed' } }))
+    });
+    const list = page.getByRole('list', { name: 'Pending knowledge suggestions' });
+    await expect(list.getByRole('listitem')).toHaveCount(2);
+    await expect(page.locator('main img')).toHaveCount(0);
+
+    await list.getByRole('button', { name: `Save ${first.title} as knowledge` }).click();
+    const dialog = page.getByRole('dialog', { name: 'Save as project knowledge' });
+    await dialog.getByLabel('Note').fill('Run npm ci before the tests.');
+    await dialog.getByRole('button', { name: 'Save knowledge' }).click();
+    await expect(dialog).toBeHidden();
+
+    await list.getByRole('button', { name: `Dismiss ${second.title}` }).click();
+    await expect.poll(() => writes.length).toBe(2);
+    expect(writes).toEqual([
+      { method: 'POST', body: { decision: 'accept', title: first.title, content: 'Run npm ci before the tests.' }, csrf: true },
+      { method: 'POST', body: { decision: 'dismiss' }, csrf: true }
     ]);
     expect(problems).toEqual([]);
   });

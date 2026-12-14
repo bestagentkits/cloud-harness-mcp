@@ -1,5 +1,5 @@
 import { type BffEnvelope, bffPath, bffQuery } from '@/lib/bff-query';
-import type { Agent } from './agent-model';
+import type { Agent, AgentResult } from './agent-model';
 
 /**
  * The agent detail read. Without a workspace scope its key is the page registry's
@@ -11,3 +11,8 @@ export function agentDetailQuery(agentId: string, workspaceId: string | undefine
 }
 
 export type AgentDetailEnvelope = BffEnvelope<Agent>;
+
+/** The runner verdict and mission verification evidence of one agent. */
+export function agentResultQuery(agentId: string, workspaceId: string | undefined) {
+  return bffQuery<AgentResult>(bffPath('agents', agentId, 'result'), workspaceId ? { workspaceId } : {});
+}

@@ -199,6 +199,7 @@ Model profiles define how subagents interact with LLMs:
 - **Custom upstream URL:** Required for a Custom credential. Editing the profile keeps its current URL unless you enter a new one; changing the API mode or switching to a different Custom credential requires entering the URL again.
 - **Token Pricing:** Input and output token pricing in USD per 1M tokens, plus optional cache prices and long-prompt tiers (see [Revision pricing and provenance](#revision-pricing-and-provenance)).
 - **Budget Limits:** Hard limits for maximum input tokens, output tokens, and cost per agent execution.
+- **Thinking and image input (Advanced settings):** Thinking is off unless you choose a level (minimal, low, medium or high); reasoning tokens are charged as output tokens against the per-run limits. **Allow image input** has no effect today: no agent tool returns images yet, so an agent has nothing to send. Once one does, images reach the model only when the model catalog reports vision for that model, and each image is reserved against the input limit before the request. Changing either is not an escalation, because neither raises a limit.
 - **Allowed Proxy Operations:** Hard ceiling on permitted file and search operations from the exact 10 safe tools (`files_list`, `files_read`, `files_write`, `files_apply_patch`, `files_delete`, `files_move`, `files_mkdir`, `grep_search`, `symbols_search`, `symbols_references`).
 
 ### Revision pricing and provenance
@@ -367,11 +368,16 @@ Before saving, the wizard shows the full permission change: operations added, re
 kept compared with the saved revision (or with nothing, for a new or duplicated profile).
 
 A profile used by [coding automations](/dashboard/automations#coding-runs) also needs the
-three policy-gated operations `exec_run`, `git_status`, and `git_diff`. The wizard does not
+policy-gated operations `exec_run`, `git_status`, `git_diff`, `files_write_batch`, `git_log`,
+and `github_read`. The wizard does not
 offer them; they are added with the `model_profile_create` or `model_profile_update` MCP
 tools. Editing such a profile in the wizard keeps them and lists them on the review step;
 a duplicate drops them. Only an agent a coding automation starts can use them, and the
 execution policy decides each call.
+
+The brokered mission operations `mission_spawn` and `mission_status` are added the same way.
+Only a mission agent spawned with a capability preset can use them, to spawn and inspect
+children of its own mission; the execution policy decides each call.
 
 **Saving is gated.** The wizard refuses to save until:
 
@@ -414,6 +420,18 @@ MCP create: the limits, prices, and proxy operations are whatever the agent chos
 update that would move the profile to another key, raise spend, or widen permissions is
 refused with `OWNER_APPROVAL_REQUIRED`; make that change here instead. See
 [API and MCP examples](/reference/model-providers#api-and-mcp-examples) for the MCP tools.
+
+#### Default for subagent spawns
+
+Above the list, **Default for subagent spawns** picks the profile a subagent runs on when
+`agent_spawn` names no `profileId`. Only **Active** profiles can be chosen; choose **No default
+(profileId required)** to clear it, then **Save default**. Without a default, such a spawn is
+refused, with a next step that points back here; it is never sent to another profile. If the saved
+default is later disabled, a warning badge says so and spawns without `profileId` are refused until
+you pick another one. Deleting the default profile clears the setting. Each change, including that one, is recorded in
+the [Audit log](/dashboard/audit) as `model_default_profile.set` or `model_default_profile.cleared`.
+Agents can read the current default (`defaultProfileId` in `model_profile_list`) but cannot change
+it.
 
 The **Price per 1M (in / out)** column shows the revision's pinned prices as saved:
 

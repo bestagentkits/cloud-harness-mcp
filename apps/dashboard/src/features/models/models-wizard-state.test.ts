@@ -471,9 +471,25 @@ describe('buildProfileRequest', () => {
         apiMode: 'chat-completions',
         pricing: { inputMicrosPerMillionTokens: 400_000, outputMicrosPerMillionTokens: 1_600_000 },
         limits: { maxInputTokens: 1000, maxOutputTokens: 500, maxCostMicros: 2_000_000 },
-        maxProxyOperations: ['files_list', 'files_read', 'grep_search', 'symbols_search', 'symbols_references']
+        maxProxyOperations: ['files_list', 'files_read', 'grep_search', 'symbols_search', 'symbols_references'],
+        thinkingLevel: 'off',
+        imageInput: false
       }
     });
+  });
+
+  it('keeps a saved thinking and image opt-in on edit, sends an explicit clear, and restores only known values', () => {
+    const opted = profile({ activeRevision: revision({ thinkingLevel: 'high', imageInput: true }) });
+    const edit = initialWizardState({ mode: 'edit', profile: opted, profiles: [opted], credentials });
+    expect(buildProfileRequest(edit, openai).request?.body).toMatchObject({ thinkingLevel: 'high', imageInput: true });
+    expect(buildProfileRequest({ ...edit, thinkingLevel: 'off', imageInput: false }, openai).request?.body)
+      .toMatchObject({ thinkingLevel: 'off', imageInput: false });
+    const plain = initialWizardState({ mode: 'edit', profile: profile(), profiles: [profile()], credentials });
+    expect(plain).toMatchObject({ thinkingLevel: 'off', imageInput: false });
+    const stored = parseStoredWizard(JSON.parse(JSON.stringify(storedWizard(edit, opted.id))));
+    expect(stored?.state).toMatchObject({ thinkingLevel: 'high', imageInput: true });
+    const forged = parseStoredWizard({ open: true, mode: 'create', sourceProfileId: null, state: { thinkingLevel: 'max', imageInput: 'yes' } });
+    expect(forged?.state).toMatchObject({ thinkingLevel: 'off', imageInput: false });
   });
 
   it('builds an update body from the profile generation and leaves the profile ID out', () => {

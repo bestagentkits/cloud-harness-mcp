@@ -18,7 +18,7 @@ describe('MCP Events contract', () => {
 
   it('defines the notification event with a kind filter and an ids-only payload', () => {
     const definition = MCP_EVENT_DEFINITIONS.find((entry) => entry.name === 'cloudharness.notification.created');
-    expect(MCP_EVENT_NAMES.at(-1)).toBe('cloudharness.notification.created');
+    expect(MCP_EVENT_NAMES).toContain('cloudharness.notification.created');
     expect(definition?.arguments.safeParse({ kind: 'automation.failed' }).success).toBe(true);
     expect(definition?.arguments.safeParse({ kind: 'not-a-kind' }).success).toBe(false);
     const payload = {

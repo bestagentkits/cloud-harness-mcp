@@ -5,7 +5,7 @@ import { CopyButton } from '@/components/ui/copy-button';
 import { Callout } from '@/features/shared/callout';
 import { cn } from '@/lib/utils';
 import {
-  actionLabel, advisorSummary, classOutcome, DECISION_LABELS, DECISION_TONES, decisionAdvisorSummary, type EffectivePolicy, effectLabel,
+  actionLabel, advisorSummary, autoMergeSummary, presetSummary, classOutcome, DECISION_LABELS, DECISION_TONES, decisionAdvisorSummary, type EffectivePolicy, effectLabel,
   POLICY_ACTION_CLASSES, POLICY_ADVISOR_DEFAULTS, POLICY_ADVISOR_FALLBACK_LABELS, POLICY_BUDGET_FIELDS, POLICY_SCOPE_FIELDS,
   type PolicyChange, type PolicyDocument, type PolicyValidation
 } from './policy-model';
@@ -105,7 +105,9 @@ export function EffectivePolicyView({ effective, title }: { effective: Effective
         ...POLICY_SCOPE_FIELDS.map((field): [string, ReactNode] => [field.label, <Entries key={field.key} values={effective.scope[field.key]} />]),
         ...POLICY_BUDGET_FIELDS.map((field): [string, ReactNode] => [field.label, str(effective.budget[field.key])]),
         ['Approval expiry (seconds)', str(effective.approval.ttlSeconds)],
-        ['Execution-risk advisor', advisorSummary(effective.advisor)]
+        ['Execution-risk advisor', advisorSummary(effective.advisor)],
+        ['Capability preset', presetSummary(effective.preset)],
+        ['Auto-merge', autoMergeSummary(effective.autoMerge)]
       ]} />
       {effective.ignoredProjectFields.length ? (
         <Callout tone="warning" title="Ignored project fields">

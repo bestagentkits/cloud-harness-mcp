@@ -71,7 +71,16 @@ Atomically create or update multiple workspace files in one operation with paren
 
 - Required: `files` array of 1–100 path/content objects.
 - Optional: `workspaceId`, `createParents` (default true), `atomic` (default true), `idempotencyKey`.
-- Returns created/updated counts, hashes, and per-file write details.
+- Per file: optional `expectedSha256` (refuse unless the file has that hash) or
+  `createOnly: true` (refuse unless the path does not exist yet), not both.
+  Either refusal is a `CONFLICT` that writes nothing. `expectedSha256` is
+  checked before the write starts, so a change made after that check can still
+  be replaced; only `createOnly` also refuses a path that appears mid-write.
+  `createOnly` requires `atomic`.
+- Two entries for the same path are refused with `INVALID_INPUT`.
+- Returns created/updated counts, hashes, and per-file write details. An entry
+  written create-only carries `createOnly: true`; if it is missing, the
+  executor predates the flag and did not enforce it.
 - With `idempotencyKey`, a successful batch is cached and a same-key retry
   replays that stored result instead of writing again — use it only to recover a
   lost response. This replay is not fingerprint-checked: reusing the key with
@@ -119,7 +128,15 @@ Move or rename one entry below the workspace root.
 - Required: `workspaceId`, `source`, `destination`; `overwrite` defaults to
   `false`.
 - Existing destinations cause `CONFLICT` unless file overwrite is explicitly
-  allowed. Directory overwrite is not supported.
+  allowed. Directory overwrite is not supported. Without `overwrite`, an entry
+  that appears at the destination during the move is never replaced; for a
+  directory move this guard is POSIX-only (a worker on a Windows host renames
+  straight onto the destination found free).
+- A move without `overwrite` that is interrupted (for example by a runner
+  restart) can leave both names; for a directory move the leftover at the
+  destination can be an empty directory. A retry then returns `CONFLICT`, so
+  check both paths before retrying (remove an empty leftover directory first
+  with `files_delete` and `recursive: true`).
 - Moving an entry to the same path succeeds without changing it.
 
 <!-- cloudharness-tool:files_mkdir -->

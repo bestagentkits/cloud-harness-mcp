@@ -1,0 +1,23 @@
+{
+  "description": "Golden context-selection cases. Each case lists candidate notes in their deterministic (newest first) order and names the note an owner would want a coding agent to read first for the task. The offline suite checks that every answer is a permutation of the offered ids and that a failure keeps the deterministic order; the live benchmark compares the top-1 and top-3 hit rate of the deterministic order and the ranked order. The relevant note is never first in deterministic order, so the baseline top-1 is 0 by construction.",
+  "notes": [
+    { "id": "kn_release", "text": "Release process: merge into dev for a beta, promote to main for a stable release; never move a published tag." },
+    { "id": "kn_migrations", "text": "Database migrations live in db/migrations and run with npm run migrate. Never edit a migration that was already applied; add a new one." },
+    { "id": "kn_billing", "text": "The billing webhook handler retries failed deliveries three times with exponential backoff and stores the Stripe event id for idempotency." },
+    { "id": "kn_styles", "text": "UI components use the design tokens in src/theme; do not hard-code colours or spacing." },
+    { "id": "kn_tests", "text": "Run focused tests with npx vitest run <file>; the full suite needs Docker for the integration tests." },
+    { "id": "kn_i18n", "text": "Every user-facing string goes through t() and needs an entry in en, vi and zh locale files." },
+    { "id": "kn_auth", "text": "Session cookies are HttpOnly and SameSite=Lax; every mutation must check the CSRF header and Origin." },
+    { "id": "kn_logging", "text": "Never log request bodies or tokens; use the structured logger with the redact option." }
+  ],
+  "cases": [
+    { "task": "Add a nullable due_date column to the invoices table", "order": ["kn_release", "kn_billing", "kn_styles", "kn_migrations", "kn_tests", "kn_i18n"], "expected": "kn_migrations" },
+    { "task": "Make Stripe webhook processing idempotent when the same event arrives twice", "order": ["kn_styles", "kn_migrations", "kn_release", "kn_billing", "kn_logging"], "expected": "kn_billing" },
+    { "task": "Translate the new settings page labels", "order": ["kn_auth", "kn_tests", "kn_styles", "kn_logging", "kn_i18n", "kn_release"], "expected": "kn_i18n" },
+    { "task": "Add a POST endpoint that updates the user's display name from the settings form", "order": ["kn_release", "kn_i18n", "kn_billing", "kn_auth", "kn_styles"], "expected": "kn_auth" },
+    { "task": "Cut the 2.4.0 release", "order": ["kn_migrations", "kn_tests", "kn_logging", "kn_release"], "expected": "kn_release" },
+    { "task": "Restyle the pricing card to match the new brand colours", "order": ["kn_billing", "kn_release", "kn_auth", "kn_styles", "kn_i18n"], "expected": "kn_styles" },
+    { "task": "Debug why an access token shows up in the production logs", "order": ["kn_auth", "kn_billing", "kn_tests", "kn_logging"], "expected": "kn_logging" },
+    { "task": "Fix the flaky invoice export test", "order": ["kn_billing", "kn_migrations", "kn_tests", "kn_release"], "expected": "kn_tests" }
+  ]
+}

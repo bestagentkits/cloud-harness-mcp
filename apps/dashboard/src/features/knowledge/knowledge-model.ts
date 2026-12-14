@@ -2,7 +2,7 @@ import type { BffEnvelope } from '@/lib/bff-query';
 import type { CreateKnowledgeValues } from './knowledge-form-schema';
 import type { KnowledgeKind, KnowledgeScope } from './knowledge-search';
 
-export { KNOWLEDGE_KINDS, KNOWLEDGE_SCOPES, type KnowledgeKind, type KnowledgeScope, type KnowledgeSearch, listQuery, searchBody } from './knowledge-search';
+export { CREATE_SCOPES, type CreateScope, KNOWLEDGE_KINDS, KNOWLEDGE_SCOPES, type KnowledgeKind, type KnowledgeScope, type KnowledgeSearch, listQuery, searchBody } from './knowledge-search';
 
 /**
  * Knowledge projections (`knowledgeItemKeys`, `knowledgeLinkKeys` and the graph mapping in
@@ -13,8 +13,8 @@ export { KNOWLEDGE_KINDS, KNOWLEDGE_SCOPES, type KnowledgeKind, type KnowledgeSc
 export const JOURNAL_TYPES = ['engineering-log', 'decision-record', 'session-reflection'] as const;
 export type JournalType = (typeof JOURNAL_TYPES)[number];
 
-export const KIND_LABELS: Record<KnowledgeKind, string> = { memory: 'Memory', journal: 'Journal' };
-export const SCOPE_LABELS: Record<KnowledgeScope, string> = { owner: 'Owner', project: 'Project', workspace: 'Workspace' };
+export const KIND_LABELS: Record<KnowledgeKind, string> = { memory: 'Memory', journal: 'Journal', note: 'Note', runbook: 'Runbook' };
+export const SCOPE_LABELS: Record<KnowledgeScope, string> = { owner: 'Owner', project: 'Project', workspace: 'Workspace', repository: 'Repository' };
 export const JOURNAL_TYPE_LABELS: Record<JournalType, string> = { 'engineering-log': 'Engineering log', 'decision-record': 'Decision record', 'session-reflection': 'Session reflection' };
 
 export type KnowledgeLink = { id: string; sourceId?: string; targetId?: string; relation?: string; origin?: string; generation?: number; createdAt?: number };
@@ -25,6 +25,10 @@ export type KnowledgeItem = {
   scope?: string;
   projectId?: string | null;
   workspaceId?: string | null;
+  /** A repository item's key: the SHA-256 of its lower-cased repository URL, never the URL. */
+  repositoryKey?: string | null;
+  /** Set on the copy of a legacy memory note (memories_* or the memory migration). */
+  sourceMemoryId?: string | null;
   title?: string;
   content?: string;
   journalType?: string | null;
@@ -100,4 +104,57 @@ export function createBody(values: CreateKnowledgeValues) {
     tags: parseTags(values.tags),
     expectedGeneration: 0 as const
   };
+}
+
+/** The `POST /knowledge/memory-migration` answer (`KnowledgeMemoryMigrationResultSchema`). */
+export type MemoryMigrationConflict = { memoryId: string; scope: string; reason: string };
+export type MemoryMigrationResult = {
+  dryRun: boolean;
+  scanned: number;
+  copied: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  redacted: number;
+  pendingBefore: number;
+  conflicts: MemoryMigrationConflict[];
+  nextCursor?: string;
+};
+export type MemoryMigrationInput = { dryRun: boolean; limit?: number; cursor?: string };
+export const MEMORY_MIGRATION_PATH = '/knowledge/memory-migration';
+export const MEMORY_MIGRATION_BATCH = 100;
+
+export const MIGRATION_REASON_LABELS: Record<string, string> = {
+  title_in_use: 'Another active memory in the same scope already has this title. Rename one, then run again.',
+  invalid_title: 'The title is empty once secrets are removed. Rename the note, then run again.',
+  workspace_gone: 'Its workspace no longer exists, so a workspace copy has nowhere to live.'
+};
+
+const COUNT_KEYS = ['scanned', 'copied', 'updated', 'unchanged', 'skipped', 'redacted', 'pendingBefore'] as const;
+
+/** The migration answer, or undefined when the body is not one (every count present and whole). */
+export function memoryMigrationResult(body: unknown): MemoryMigrationResult | undefined {
+  const data = (body as BffEnvelope<Record<string, unknown>> | undefined)?.data;
+  if (!data || typeof data !== 'object' || typeof data.dryRun !== 'boolean') return undefined;
+  if (!COUNT_KEYS.every((key) => Number.isInteger(data[key]) && (data[key] as number) >= 0)) return undefined;
+  const conflicts = Array.isArray(data.conflicts)
+    ? (data.conflicts as unknown[]).filter((entry): entry is MemoryMigrationConflict =>
+      Boolean(entry) && typeof (entry as MemoryMigrationConflict).memoryId === 'string' && typeof (entry as MemoryMigrationConflict).reason === 'string')
+    : [];
+  return {
+    dryRun: data.dryRun, conflicts,
+    ...Object.fromEntries(COUNT_KEYS.map((key) => [key, data[key] as number])) as Pick<MemoryMigrationResult, (typeof COUNT_KEYS)[number]>,
+    ...(typeof data.nextCursor === 'string' ? { nextCursor: data.nextCursor } : {})
+  };
+}
+
+/** One plain sentence for a migration answer. */
+export function memoryMigrationSummary(result: MemoryMigrationResult): string {
+  const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+  const written = result.copied + result.updated;
+  if (result.dryRun) {
+    if (result.pendingBefore === 0 && written === 0) return 'Every memory note already has a knowledge copy.';
+    return `This batch would copy ${plural(result.copied, 'note')} and refresh ${result.updated}. ${plural(result.pendingBefore, 'note')} still need a copy.`;
+  }
+  return `Copied ${plural(result.copied, 'note')} and refreshed ${result.updated}; ${result.unchanged} were already up to date.`;
 }

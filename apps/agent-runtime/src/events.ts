@@ -37,7 +37,7 @@ export function classifyModelError(message: string): NonNullable<TurnErrorClass>
   if (/\b40[13]\b|unauthori[sz]ed|forbidden|invalid[\s_-]api[\s_-]key|authentication/iu.test(message)) return 'auth';
   if (/timed?[\s_-]?out|timeout|deadline exceeded/iu.test(message)) return 'timeout';
   if (/\b5\d\d\b|internal server error|bad gateway|service unavailable|overloaded/iu.test(message)) return 'server';
-  if (/econnreset|econnrefused|enotfound|socket hang up|fetch failed|network|terminated/iu.test(message)) return 'network';
+  if (/econnreset|econnrefused|enotfound|socket hang up|fetch failed|connection error|network|terminated/iu.test(message)) return 'network';
   if (/\b400\b|\b422\b|bad request|invalid request/iu.test(message)) return 'invalid_request';
   return 'other';
 }
@@ -105,6 +105,14 @@ export function projectAgentEvent(
       return { kind: 'queue', steering: event.steering.length, followUp: event.followUp.length };
     case 'auto_retry_start':
       return { kind: 'notice', message: redactor.text(event.errorMessage, maxEventBytes) };
+    case 'compaction_start':
+      return { kind: 'notice', message: `context compaction started (${event.reason})` };
+    case 'compaction_end':
+      if (event.aborted) return { kind: 'notice', message: `context compaction aborted (${event.reason})` };
+      if (event.errorMessage) {
+        return { kind: 'notice', message: redactor.text(`context compaction failed (${event.reason}): ${event.errorMessage}`, maxEventBytes) };
+      }
+      return { kind: 'notice', message: `context compaction finished (${event.reason})` };
     default:
       return undefined;
   }

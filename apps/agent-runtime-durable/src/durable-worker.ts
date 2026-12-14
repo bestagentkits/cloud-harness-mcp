@@ -26,6 +26,7 @@ import {
 } from './protocol.js';
 import { DurableToolBroker, ToolResultLimitError } from './proxy-tools.js';
 import { RemoteStorage, StorageRpcError, type RemoteStorageOptions } from './remote-storage.js';
+import { compactionPolicy, isGatewayLimitError, providerFailureReason, providerRetryPolicy } from './session-policy.js';
 
 export const CONTROLLED_SYSTEM_PROMPT = [
   'You are a bounded coding agent.',
@@ -54,9 +55,6 @@ export interface DurableWorkerOptions {
   readonly partialIntervalMs?: number;
 }
 
-function isLimitExceeded(text: string): boolean {
-  return /\b(?:413|429)\b|model_(?:budget_exhausted|bound_exceeded)|(?:budget|quota|token|cost|output|rate)[\s_-]*(?:limit|exhaust|exceed)/i.test(text);
-}
 
 function detailText(detail: unknown): string | undefined {
   if (typeof detail === 'string') return detail;
@@ -184,7 +182,10 @@ class DurableAgentWorker implements DurableWorker {
       });
       if (this.#stopping) return;
       const root = await harness.root(context, {
-        agent: { model: this.#options.model ?? { provider: GATEWAY_PROVIDER_ID, modelId: this.#start.model.id } }
+        agent: {
+          model: this.#options.model ?? { provider: GATEWAY_PROVIDER_ID, modelId: this.#start.model.id },
+          thinkingLevel: this.#start.model.thinkingLevel ?? 'off'
+        }
       });
       this.#root = root;
       this.#baseline = usageFromState(await harness.usage(context));
@@ -240,9 +241,10 @@ class DurableAgentWorker implements DurableWorker {
       models,
       registry,
       settings: {
-        stream: { timeoutMs: this.#start.limits.deadlineMs, maxRetries: 0, maxRetryDelayMs: 0 },
+        stream: providerRetryPolicy(this.#start.limits.deadlineMs),
         retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 },
-        compaction: { enabled: false },
+        // Background compaction would race the run's own requests for the same lease, so it stays off.
+        compaction: { ...compactionPolicy(this.#start.model.contextWindow, this.#start.model.maxTokens), backgroundTokens: 0 },
         progress: { partialIntervalMs: this.#options.partialIntervalMs ?? PROGRESS_INTERVAL_MS, outputIntervalMs: PROGRESS_INTERVAL_MS }
       },
       onReport: () => undefined
@@ -258,7 +260,7 @@ class DurableAgentWorker implements DurableWorker {
     }
     if (settled.status === 'unanswered') {
       const error = detailText(settled.detail) ?? `agent input was not answered: ${settled.reason}`;
-      return { state: isLimitExceeded(error) ? 'LIMIT_EXCEEDED' : 'FAILED', error };
+      return isGatewayLimitError(error) ? { state: 'LIMIT_EXCEEDED', error } : { state: 'FAILED', error: providerFailureReason(error) };
     }
     return { state: 'FAILED', error: 'agent input settled without an answer' };
   }

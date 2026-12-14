@@ -353,6 +353,8 @@ describe('model gateway security boundary', () => {
     // narrowing its requests without guessing from `remaining` alone.
     expect(body.error).toMatchObject({ limit: 10, used: 0 });
     expect(providerCalls).toBe(0);
+    // A lease budget refusal is final: a model client must not retry it as provider throttling.
+    expect(refused.headers.get('x-should-retry')).toBe('false');
   });
 
   itWithTls('rejects hostile routing headers without consuming the lease', async () => {
@@ -650,6 +652,69 @@ describe('model gateway security boundary', () => {
     expect(response.headers.get('retry-after')).toBe(expected);
     expect(response.headers.get('x-provider-secret-header')).toBeNull();
     expect(await response.text()).toBe('{"error":{"message":"slow down"}}');
+  });
+
+  itWithTls.each([
+    [429, 'true'],
+    [502, 'true'],
+    [503, 'true'],
+    [500, 'false'],
+    [400, 'false'],
+    [401, 'false']
+  ] as const)('marks a provider %s response retryable only when it is transient', async (status, expected) => {
+    const provider = await fakeProvider((_request, response) => {
+      response.writeHead(status, { 'content-type': 'application/json', 'x-should-retry': 'true' });
+      response.end('{"error":{"message":"provider said no"}}');
+    });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[]}'
+    });
+    expect(response.status).toBe(status);
+    // The gateway decides; a provider's own retry marker is never forwarded.
+    expect(response.headers.get('x-should-retry')).toBe(expected);
+    await response.text();
+  });
+
+  itWithTls('leaves a successful provider response without a retry marker', async () => {
+    const provider = await fakeProvider((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"choices":[]}');
+    });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[]}'
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-should-retry')).toBeNull();
+    await response.text();
+  });
+
+  itWithTls('marks a provider connection that fails before any response retryable', async () => {
+    const provider = await fakeProvider((request) => { request.socket.destroy(); });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: '{"messages":[]}'
+    });
+    expect(response.status).toBe(502);
+    expect(response.headers.get('x-should-retry')).toBe('true');
+    expect(await response.json()).toMatchObject({ error: { code: 'model_gateway_failed' } });
+  });
+
+  itWithTls('marks gateway refusals of a malformed request final', async () => {
+    let providerCalls = 0;
+    const provider = await fakeProvider((_request, response) => { providerCalls += 1; response.end(); });
+    const running = await gateway(profile(provider.upstream));
+    const grant = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/chat/completions`, {
+      method: 'POST', headers: headers(grant), body: 'not json'
+    });
+    expect(response.status).toBe(400);
+    expect(response.headers.get('x-should-retry')).toBe('false');
+    expect(providerCalls).toBe(0);
   });
 
   itWithTls.each([

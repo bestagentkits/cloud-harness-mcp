@@ -44,6 +44,7 @@ export const AgentEventTypeSchema = z.enum([
   'queue',
   'notice',
   'repository_context',
+  'project_knowledge',
   'stderr',
   'gate_decision',
   'unknown'

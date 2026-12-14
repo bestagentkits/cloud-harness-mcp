@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { RESOURCE_ID_PATTERNS } from '@/app/page-registry';
-import { CONTENT_MAX, JOURNAL_TYPES, KNOWLEDGE_KINDS, KNOWLEDGE_SCOPES, parseTags, TAGS_MAX, TITLE_MAX } from './knowledge-model';
+import { CONTENT_MAX, CREATE_SCOPES, JOURNAL_TYPES, KNOWLEDGE_KINDS, parseTags, TAGS_MAX, TITLE_MAX } from './knowledge-model';
 
 /**
  * The new-entry form's schema. Only the create dialog imports this module, and it loads on
@@ -11,7 +11,7 @@ const TAG = /^[A-Za-z0-9._/-]{1,50}$/;
 
 export const createKnowledgeSchema = z.object({
   kind: z.enum(KNOWLEDGE_KINDS),
-  scope: z.enum(KNOWLEDGE_SCOPES),
+  scope: z.enum(CREATE_SCOPES),
   projectId: z.string(),
   workspaceId: z.string(),
   journalType: z.enum(JOURNAL_TYPES),

@@ -64,20 +64,21 @@ export class JevDecisionProvider implements DecisionProvider {
       return outcome.outcome.text;
     };
 
+    // Every caller-supplied text, question wording included, gets this second redaction pass.
     const questions: Record<string, TypesafeQuestion> = {};
     for (const question of request.questions) {
       if (question.kind === 'choice') {
         questions[question.key] = {
           type: 'choice',
-          question: question.question,
+          question: redact(question.question),
           criteria: Object.fromEntries(Object.entries(question.options).map(([option, text]) => [option, redact(text, CRITERION_MAX_BYTES)]))
         };
       } else if (question.kind === 'boolean') {
-        questions[question.key] = { type: 'noul', question: question.question, criteria: { true: 'yes', false: 'no' } };
+        questions[question.key] = { type: 'noul', question: redact(question.question), criteria: { true: 'yes', false: 'no' } };
       } else {
         questions[question.key] = {
           type: 'score',
-          question: question.question,
+          question: redact(question.question),
           criteria: [redact(question.low, CRITERION_MAX_BYTES), redact(question.high, CRITERION_MAX_BYTES)]
         };
       }

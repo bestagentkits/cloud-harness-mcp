@@ -2,6 +2,8 @@ import {
   AgentApprovalsRunnerRequestSchema,
   AgentApprovalsRunnerResponseSchema,
   AgentPoliciesRunnerRequestSchema,
+  ApprovalFeedRunnerRequestSchema,
+  ApprovalFeedRunnerResponseSchema,
   AgentPoliciesRunnerResponseSchema,
   AutomationsRunnerRequestSchema,
   AutomationsRunnerResponseSchema,
@@ -26,6 +28,8 @@ import {
   type AgentApprovalsRunnerRequest,
   type AgentApprovalsRunnerResponse,
   type AgentPoliciesRunnerRequest,
+  type ApprovalFeedRunnerRequest,
+  type ApprovalFeedRunnerResponse,
   type AgentPoliciesRunnerResponse,
   type AutomationsRunnerRequest,
   type AutomationsRunnerResponse,
@@ -103,6 +107,13 @@ export class RunnerClient {
     }), signal);
   }
 
+  /** The unified owner approval feed; principal scoping travels in the request. */
+  async callApprovalFeed(request: ApprovalFeedRunnerRequest, signal?: AbortSignal): Promise<ApprovalFeedRunnerResponse> {
+    return await this.requestJson('/v1/internal/approvals', ApprovalFeedRunnerRequestSchema.parse(request), ApprovalFeedRunnerResponseSchema, () => ({
+      ok: false, error: { code: 'UNAVAILABLE', message: 'Runner is unavailable' }
+    }), signal);
+  }
+
   async callNotifications(request: NotificationsRunnerRequest, signal?: AbortSignal): Promise<NotificationsRunnerResponse> {
     return await this.requestJson('/v1/internal/notifications', NotificationsRunnerRequestSchema.parse(request), NotificationsRunnerResponseSchema, () => ({
       ok: false, error: { code: 'UNAVAILABLE', message: 'Runner is unavailable' }
@@ -115,11 +126,7 @@ export class RunnerClient {
     schema: typeof RunnerResponseSchema,
     signal?: AbortSignal
   ): Promise<RunnerResponse> {
-    return await this.requestJson(path, body, schema, (error) => {
-      const timedOut = error instanceof Error && error.name === 'TimeoutError';
-      const message = timedOut ? 'Runner request timed out' : 'Runner is unavailable';
-      return { ok: false, message, error: { code: timedOut ? 'TIMEOUT' : 'UNAVAILABLE', message, retryable: true }, truncated: false };
-    }, signal);
+    return await this.requestJson(path, body, schema, (error) => runnerFailure(error), signal);
   }
 
   private async requestJson<T>(
@@ -131,8 +138,9 @@ export class RunnerClient {
   ): Promise<T> {
     const timeout = AbortSignal.timeout(this.config.requestTimeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let response: Response;
     try {
-      const response = await fetch(new URL(path, this.config.runnerUrl), {
+      response = await fetch(new URL(path, this.config.runnerUrl), {
         method: 'POST',
         headers: {
           authorization: `Bearer ${this.config.runnerToken}`,
@@ -143,10 +151,22 @@ export class RunnerClient {
         body: JSON.stringify(body),
         signal: combined
       });
-      const responseBody: unknown = await response.json();
+    } catch (error) {
+      return fallback(new RunnerTransportError(transportKind(error, signal), error));
+    }
+    let responseBody: unknown;
+    try {
+      responseBody = await response.json();
+    } catch (error) {
+      // A body that is not JSON came from something in front of the runner; a body that stopped
+      // mid-read (undici "terminated") means the runner answered, so the operation ran.
+      const kind = timedOut(error) ? 'timeout' : callerCancelled(signal) ? 'cancelled' : error instanceof SyntaxError ? 'bad_gateway' : 'connection_lost';
+      return fallback(new RunnerTransportError(kind, error, response.status, retryAfterMs(response)));
+    }
+    try {
       return schema.parse(responseBody);
     } catch (error) {
-      return fallback(error);
+      return fallback(new RunnerTransportError(unparsedKind(response.status), error, response.status, retryAfterMs(response)));
     }
   }
 
@@ -155,5 +175,86 @@ export class RunnerClient {
       const response = await fetch(new URL('/healthz', this.config.runnerUrl), { signal: AbortSignal.timeout(2_000) });
       return response.ok;
     } catch { return false; }
+  }
+}
+
+/** Why an API-to-runner request produced no usable answer. */
+export type RunnerTransportKind =
+  | 'refused' | 'connection_lost' | 'timeout' | 'cancelled' | 'bad_gateway' | 'contract_mismatch' | 'unauthorized';
+
+export class RunnerTransportError extends Error {
+  constructor(
+    readonly kind: RunnerTransportKind,
+    override readonly cause?: unknown,
+    readonly status?: number,
+    readonly retryAfterMs?: number
+  ) {
+    super(`Runner request failed: ${kind}`);
+    this.name = 'RunnerTransportError';
+  }
+}
+
+/** How long a caller waits before retrying a transient runner failure that sent no Retry-After. */
+export const RUNNER_RETRY_AFTER_MS = 1_000;
+const MAX_RETRY_AFTER_MS = 60_000;
+
+const REFUSED_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function timedOut(error: unknown): boolean {
+  return error instanceof Error && error.name === 'TimeoutError';
+}
+
+function callerCancelled(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function transportKind(error: unknown, signal: AbortSignal | undefined): RunnerTransportKind {
+  if (timedOut(error)) return 'timeout';
+  if (callerCancelled(signal)) return 'cancelled';
+  const cause = error instanceof Error ? (error as Error & { cause?: { code?: unknown } }).cause : undefined;
+  const code = typeof cause?.code === 'string' ? cause.code : undefined;
+  return code && REFUSED_CODES.has(code) ? 'refused' : 'connection_lost';
+}
+
+// A JSON answer outside the runner contract: the runner refusing the API's token (a persistent
+// misconfiguration), a version skew on success, or an error page from something in front of it.
+function unparsedKind(status: number): RunnerTransportKind {
+  if (status === 401 || status === 403) return 'unauthorized';
+  return status >= 200 && status < 300 ? 'contract_mismatch' : 'bad_gateway';
+}
+
+function retryAfterMs(response: Response): number | undefined {
+  const header = response.headers.get('retry-after');
+  if (!header || !/^\d+$/.test(header.trim())) return undefined;
+  return Math.min(Number(header.trim()) * 1_000, MAX_RETRY_AFTER_MS);
+}
+
+/**
+ * A typed result for a runner request that produced no usable answer. Only failures that a later
+ * attempt can fix are retryable, and they carry retryAfterMs. A response that is well-formed HTTP
+ * but does not match the runner contract is an API/runner version skew, never a runner outage.
+ */
+export function runnerFailure(error: unknown): RunnerResponse {
+  const failure = error instanceof RunnerTransportError ? error : new RunnerTransportError('connection_lost', error);
+  const retryAfter = failure.retryAfterMs ?? RUNNER_RETRY_AFTER_MS;
+  const result = (code: 'UNAVAILABLE' | 'TIMEOUT' | 'CANCELLED' | 'INTERNAL_ERROR', message: string, retryable: boolean): RunnerResponse => ({
+    ok: false, message, truncated: false,
+    error: { code, message, retryable, ...(retryable ? { retryAfterMs: retryAfter } : {}) }
+  });
+  switch (failure.kind) {
+    case 'refused':
+      return result('UNAVAILABLE', 'Runner is unavailable: the connection was refused, so the request was not delivered', true);
+    case 'connection_lost':
+      return result('UNAVAILABLE', 'Runner is unavailable: the connection closed before an answer; a mutation may have been applied, so re-read its state before retrying it', true);
+    case 'timeout':
+      return result('TIMEOUT', 'Runner request timed out', true);
+    case 'cancelled':
+      return result('CANCELLED', 'Runner request was cancelled by the caller', false);
+    case 'bad_gateway':
+      return result('UNAVAILABLE', `Runner is unavailable: HTTP ${failure.status ?? 'error'} without a runner answer`, true);
+    case 'unauthorized':
+      return result('INTERNAL_ERROR', 'Runner refused the API credential (the API and runner tokens differ)', false);
+    case 'contract_mismatch':
+      return result('INTERNAL_ERROR', 'Runner response does not match the API contract (API and runner versions differ)', false);
   }
 }

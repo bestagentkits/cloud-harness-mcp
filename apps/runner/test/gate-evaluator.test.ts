@@ -311,6 +311,44 @@ describe('evaluateGate decision matrix', () => {
   });
 });
 
+describe('update_branch: the update push of a remediation run', () => {
+  const allowUpdate = (patch: Partial<GlobalExecutionPolicy> = {}) => global({
+    defaults: { ...GLOBAL.defaults, update_branch: { effect: 'allow', delegable: false } }, ...patch
+  });
+
+  it('allows an update of an agent/ branch the policy admits', () => {
+    expect(evaluate(action('update_branch', { branch: 'agent/preset-0123456789ab' }), { global: allowUpdate() })).toMatchObject({ decision: 'ALLOW', reasonCode: 'RULE_ALLOW' });
+  });
+
+  it('confines the update to agent/ branches whatever the policy branch scope says', () => {
+    const wide = allowUpdate({ scope: { ...GLOBAL.scope, branchPrefixes: ['agent/', 'release/'] } });
+    const decision = evaluate(action('update_branch', { branch: 'release/1' }), { global: wide });
+    expect(decision).toMatchObject({ decision: 'DENY', reasonCode: 'BRANCH_OUT_OF_SCOPE' });
+    expect(decision.reasons[0]?.source).toBe('platform');
+    expect(evaluate(action('update_branch', { branch: 'main' }), { global: wide }).reasonCode).toBe('BRANCH_OUT_OF_SCOPE');
+    expect(evaluate(action('update_branch'), { global: wide }).reasonCode).toBe('BRANCH_OUT_OF_SCOPE');
+  });
+
+  it('never carries a command or paths of its own', () => {
+    const policy = allowUpdate();
+    expect(evaluate(action('update_branch', { branch: 'agent/x', command: ['git', 'push', '--force', 'origin', 'agent/x'] }), { global: policy }).reasonCode).toBe('BRANCH_OUT_OF_SCOPE');
+    expect(evaluate(action('update_branch', { branch: 'agent/x', paths: ['src/a.ts'] }), { global: policy }).reasonCode).toBe('BRANCH_OUT_OF_SCOPE');
+  });
+
+  it('is admitted only by presets that list it, and the narrower preset wins', () => {
+    const descriptor = action('update_branch', { branch: 'agent/x' });
+    expect(evaluate(descriptor, { global: allowUpdate({ preset: 'ship-pr' }) }, { preset: 'ship-pr' }).decision).toBe('ALLOW');
+    expect(evaluate(descriptor, { global: allowUpdate({ preset: 'full-autonomy' }) }, { preset: 'full-autonomy' }).decision).toBe('ALLOW');
+    expect(evaluate(descriptor, { global: allowUpdate({ preset: 'ship-pr' }) }, { preset: 'safe-coding' }).reasonCode).toBe('PRESET_CLASS_EXCLUDED');
+    expect(evaluate(descriptor, { global: allowUpdate({ preset: 'safe-coding' }) }, { preset: 'ship-pr' }).reasonCode).toBe('PRESET_CLASS_EXCLUDED');
+  });
+
+  it('is denied by a policy that does not allow the class', () => {
+    const without = allowUpdate({ allowedActionClasses: AGENT_ACTION_CLASSES.filter((entry) => entry !== 'update_branch') });
+    expect(evaluate(action('update_branch', { branch: 'agent/x' }), { global: without }).decision).toBe('DENY');
+  });
+});
+
 describe('combineAdvisor', () => {
   const required = () => evaluate(action('open_pr'), {}, undefined, true);
 

@@ -14,9 +14,11 @@ Cursor supports Cloud Harness MCP via **Streamable HTTP** (for remote cloud work
 3. Fill in the server details:
    - **Name:** `cloud-harness`
    - **Type:** `sse` or `http`
-   - **Server URL:** `https://api.harness.zuey.me/mcp`
+   - **Server URL:** `https://api.harness.zuey.me/mcp?profile=core`
    - **Headers:** `{"Authorization": "Bearer <YOUR_DASHBOARD_API_KEY>"}`
-4. Click **Save** and verify the status indicator turns green with 52 tools active.
+4. Click **Save** and verify the status indicator turns green with the core tools active.
+
+`?profile=core` lists a short core tool set plus `tools_discover`, which finds every other tool; drop it to list all tools. See [Tool profiles](/ai-tools/overview#tool-profiles).
 
 ---
 

@@ -24,6 +24,18 @@ Cloud Harness MCP provides two distinct connection lanes over **Streamable HTTP 
 
 The two lanes are non-interchangeable: an API key is rejected on the Managed OAuth URL, and an OAuth token is rejected on the API-key URL. On the Managed OAuth lane, Cloudflare Access is the OAuth authorization server and GitHub or Google only sign you in to Access; see [Security & Threat Model](/security-model#public-authentication-cloudflare-access-managed-oauth).
 
+## Generate a client configuration
+
+On a self-hosted instance, `cloudharness connect <client>` prints the exact configuration for `claude`, `codex`, `cursor`, `gemini` or `chatgpt`, using this instance's public host and the right lane:
+
+```bash
+cloudharness connect claude          # lane chosen from AUTH_MODE and API_KEY_AUTH_ENABLED
+cloudharness connect codex --lane oauth
+cloudharness connect cursor --url https://api.example.com --full
+```
+
+It targets `/mcp?profile=core` unless you pass `--full`. On a Cloudflare Access instance it picks the Managed OAuth lane for clients that can complete the browser sign-in and the API-key lane for Cursor and Gemini, which need `API_KEY_AUTH_ENABLED=true`; an `owner-bearer` instance gets the bearer lane. `--lane oauth|api-key|bearer` and `--url <origin>` override the choice, and `--json` prints the plan as JSON. The command never reads or prints a token: the configuration refers to a `CLOUD_HARNESS_MCP_TOKEN` environment variable that you set on your own machine, for example to an API key from [API Access](/dashboard/api-keys).
+
 ## Protocol Lane Comparison
 
 | Feature | Managed OAuth Lane | Static API Key Lane |

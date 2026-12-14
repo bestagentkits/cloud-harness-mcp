@@ -54,9 +54,10 @@ For non-interactive or static-header usage, use the dedicated API key gateway:
    ```toml
    [mcp_servers.cloudharness]
    enabled = true
-   url = "https://api.harness.zuey.me/mcp"
+   url = "https://api.harness.zuey.me/mcp?profile=core"
    bearer_token_env_var = "CLOUD_HARNESS_MCP_TOKEN"
    ```
+   `?profile=core` lists a short core tool set plus `tools_discover`, which finds every other tool; drop it to list all tools. See [Tool profiles](/ai-tools/overview#tool-profiles).
 4. Verify the server in Codex:
    ```bash
    codex mcp list
