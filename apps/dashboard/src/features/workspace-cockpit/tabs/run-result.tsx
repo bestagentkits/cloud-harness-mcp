@@ -22,6 +22,7 @@ export function RunResultView({ title, result, failed = false }: { title: string
         ...(result.status ? [{ label: 'Status', value: result.status }] : [])
       ]} />
       <pre className={preClass} tabIndex={0} aria-label={`${title} output`}>{result.output || 'No output.'}</pre>
+      {result.truncated ? <p className="text-xs text-muted-foreground">Output is truncated.</p> : null}
     </section>
   );
 }

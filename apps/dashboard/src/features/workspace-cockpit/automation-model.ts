@@ -7,12 +7,20 @@
 import { ApiError } from '@/lib/api-client';
 import { arr, text } from '@/lib/format';
 
-/** `contentSha256` is the skill bundle digest `skills_run` verifies (`expectedContentSha256`). */
-export type WorkspaceSkill = { name: string; tier?: string; description?: string; contentSha256?: string };
+/**
+ * `contentSha256` is the skill bundle digest `skills_run` verifies (`expectedContentSha256`);
+ * `source` is the provenance the listing resolved it from, which a run names so it cannot pick
+ * a shadowed candidate instead.
+ */
+export type WorkspaceSkill = { name: string; tier?: string; source?: SkillSource; description?: string; contentSha256?: string };
+/** `ProvenanceSourceSchema` in `packages/contracts/src/runner-api.ts`. */
+export type SkillSource = 'built-in' | 'owner' | 'workspace' | 'repository';
+const SKILL_SOURCES: readonly string[] = ['built-in', 'owner', 'workspace', 'repository'];
 /** `active` is absent when the runner does not report it (an older runner): the UI then shows no activation state. */
 export type WorkspaceHook = { name: string; events: string[]; active?: boolean; description?: string; sha256?: string };
 export type DeploymentTarget = { name: string; cwd: string; lastResult: string; duration: string; failure: string };
-export type RunResult = { exitCode?: number; durationMs?: number; output: string; status?: string; executionMode?: string; signal?: string };
+/** `truncated` is the envelope's flag: the server cut the output to its bound. */
+export type RunResult = { exitCode?: number; durationMs?: number; output: string; status?: string; executionMode?: string; signal?: string; truncated?: boolean };
 
 /** The lifecycle events hooks can run on, in pipeline order (`HookEventSchema`). */
 export const HOOK_LIFECYCLE = [
@@ -34,7 +42,8 @@ export function skillsOf(data: unknown): WorkspaceSkill[] {
     .filter((skill) => text(skill.name) !== '')
     .map((skill) => {
       const tier = optional(skill.tier); const description = optional(skill.description); const contentSha256 = digest(skill.contentSha256);
-      return { name: text(skill.name), ...(tier ? { tier } : {}), ...(description ? { description } : {}), ...(contentSha256 ? { contentSha256 } : {}) };
+      const source = typeof skill.source === 'string' && SKILL_SOURCES.includes(skill.source) ? skill.source as SkillSource : undefined;
+      return { name: text(skill.name), ...(tier ? { tier } : {}), ...(source ? { source } : {}), ...(description ? { description } : {}), ...(contentSha256 ? { contentSha256 } : {}) };
     });
 }
 
@@ -118,11 +127,19 @@ export function runResultOf(data: unknown): RunResult {
   };
 }
 
+/** A run's result from its BFF envelope `{data, truncated}`, keeping whether the output was cut. */
+export function runResultOfEnvelope(body: unknown): RunResult {
+  const envelope = (body ?? {}) as { data?: unknown; truncated?: unknown };
+  return { ...runResultOf(envelope.data), ...(envelope.truncated === true ? { truncated: true } : {}) };
+}
+
 /**
  * The result a failed skill run still reports: a script that ran and exited non-zero is a 422
  * `execution_failed` carrying the run's projection, so the operator sees its exit code and
  * output. Any other error has no run to show.
  */
 export function skillRunFailure(error: unknown): RunResult | undefined {
-  return error instanceof ApiError && error.code === 'execution_failed' && error.data ? runResultOf(error.data) : undefined;
+  return error instanceof ApiError && error.code === 'execution_failed' && error.data
+    ? { ...runResultOf(error.data), ...(error.truncated ? { truncated: true } : {}) }
+    : undefined;
 }

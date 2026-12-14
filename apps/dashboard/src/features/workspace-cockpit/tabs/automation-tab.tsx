@@ -1,26 +1,22 @@
 import { useQuery } from '@tanstack/react-query';
 import { SparklesIcon } from 'lucide-react';
-import { useId, useState } from 'react';
+import { useState } from 'react';
 import { Section } from '@/components/data/section';
 import { StatusBadge } from '@/components/data/status-badge';
 import { AsyncStatus } from '@/components/feedback/async-status';
 import { EmptyState } from '@/components/feedback/empty-state';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
-import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Field } from '@/components/ui/field';
-import { Input } from '@/components/ui/input';
-import { ManagedDialog } from '@/components/ui/managed-dialog';
-import { toast } from '@/components/ui/toast-store';
 import { apiClient } from '@/lib/api-client';
 import { type BffEnvelope, bffPath, bffQuery } from '@/lib/bff-query';
-import { mutationErrorText, useBffMutation } from '@/lib/bff-mutation';
+import { useBffMutation } from '@/lib/bff-mutation';
 import type { CockpitTabProps } from '../cockpit-tab-registry';
 import {
-  groupHooksByLifecycle, hookRunBody, hooksOf, type ListedRepository, listedRepositoryOf, type RunResult, runResultOf,
-  SCRIPT_PATTERN, skillRunFailure, skillsOf, type WorkspaceHook, type WorkspaceSkill
+  groupHooksByLifecycle, hookRunBody, hooksOf, type ListedRepository, listedRepositoryOf, type RunResult, runResultOfEnvelope,
+  skillsOf, type WorkspaceHook, type WorkspaceSkill
 } from '../automation-model';
 import { RunResultView } from './run-result';
+import { SkillRunDialog } from './skill-run-dialog';
 
 const dataOf = (body: unknown) => (body as BffEnvelope<unknown>).data;
 
@@ -41,7 +37,7 @@ export default function AutomationTab({ workspaceId }: CockpitTabProps) {
       <p className="text-sm text-muted-foreground"><strong className="font-medium text-foreground">Workspace automation.</strong> Skills resolve from your library and pinned sets; hooks run at lifecycle events inside the executor.</p>
       <Section title="Skills" description="A script runs inside the workspace executor under the runner's verified-bytes contract. Nothing runs unless you name it here.">
         <AsyncStatus query={skills} label="skills">
-          {(body) => <SkillList workspaceId={workspaceId} skills={skillsOf(dataOf(body))} repository={listedRepositoryOf(dataOf(body))} invalidate={[skillsPath]} />}
+          {(body) => <SkillList workspaceId={workspaceId} skills={skillsOf(dataOf(body))} repository={listedRepositoryOf(dataOf(body))} skillsPath={skillsPath} />}
         </AsyncStatus>
       </Section>
       <Section title="Hooks" description="Activation and deactivation stay with the runner's manifest contract. Running a hook here is a one-off manual run you confirm first; it does not activate the hook.">
@@ -56,8 +52,9 @@ export default function AutomationTab({ workspaceId }: CockpitTabProps) {
   );
 }
 
-function SkillList({ workspaceId, skills, repository, invalidate }: { workspaceId: string; skills: WorkspaceSkill[]; repository: ListedRepository | undefined; invalidate: string[] }) {
+function SkillList({ workspaceId, skills, repository, skillsPath }: { workspaceId: string; skills: WorkspaceSkill[]; repository: ListedRepository | undefined; skillsPath: string }) {
   const [running, setRunning] = useState<WorkspaceSkill>();
+  // A new attempt clears the last result, so it is never read as that attempt's outcome.
   const [result, setResult] = useState<{ title: string; result: RunResult; failed: boolean }>();
   if (!skills.length) return <EmptyState icon={SparklesIcon} title="No skills are resolved for this workspace" />;
   return (
@@ -71,7 +68,7 @@ function SkillList({ workspaceId, skills, repository, invalidate }: { workspaceI
               {skill.description ? <p className="text-sm text-muted-foreground">{skill.description}</p> : null}
               {skill.contentSha256 ? <code className="font-mono text-xs break-all text-muted-foreground">{skill.contentSha256.slice(0, 16)}</code> : null}
             </div>
-            <Button size="sm" variant="outline" disabled={!skill.contentSha256} onClick={() => setRunning(skill)}>
+            <Button size="sm" variant="outline" disabled={!skill.contentSha256} onClick={() => { setResult(undefined); setRunning(skill); }}>
               Run script<span className="sr-only"> of {skill.name}</span>
             </Button>
           </li>
@@ -83,77 +80,11 @@ function SkillList({ workspaceId, skills, repository, invalidate }: { workspaceI
         workspaceId={workspaceId}
         skill={running}
         repository={repository}
-        invalidate={invalidate}
+        skillsPath={skillsPath}
         onOpenChange={(open) => { if (!open) setRunning(undefined); }}
         onResult={(title, next, failed) => setResult({ title, result: next, failed })}
       />
     </>
-  );
-}
-
-/**
- * Runs one named script of a skill. The body carries the skill's content digest; the runner
- * may also ask for an owner privilege grant, which the Dashboard cannot attach, so that
- * refusal surfaces as the error it is. A script that ran and exited non-zero is not a
- * dialog error: its exit code and output are shown like a finished run's.
- */
-function SkillRunDialog({ workspaceId, skill, repository, invalidate, onOpenChange, onResult }: {
-  workspaceId: string;
-  skill: WorkspaceSkill | undefined;
-  repository: ListedRepository | undefined;
-  invalidate: string[];
-  onOpenChange: (open: boolean) => void;
-  onResult: (title: string, result: RunResult, failed: boolean) => void;
-}) {
-  const formId = useId();
-  const [script, setScript] = useState('');
-  const [error, setError] = useState('');
-  const open = skill !== undefined;
-  const changeOpen = (next: boolean) => { if (!next) { setScript(''); setError(''); } onOpenChange(next); };
-  const run = useBffMutation<{ name: string; script: string; contentSha256: string }, unknown>({
-    mutationFn: ({ name, script: chosen, contentSha256 }) => apiClient.request(`${bffPath('workspaces', workspaceId, 'skills', name)}/run`, {
-      method: 'POST', body: { script: chosen, expectedContentSha256: contentSha256, ...(repository ? { repositoryId: repository.repositoryId } : {}) }
-    }),
-    invalidate,
-    successToast: 'Skill script finished.',
-    onSuccess: (data, vars) => onResult(`${vars.name} · ${vars.script}`, runResultOf((data as BffEnvelope<unknown> | undefined)?.data), false)
-  });
-
-  async function submit() {
-    if (!skill?.contentSha256) return;
-    const chosen = script.trim();
-    if (!SCRIPT_PATTERN.test(chosen)) { setError('Use the script name only: letters, digits, dot, dash or underscore, at most 120 characters.'); return; }
-    setError('');
-    try {
-      await run.mutateAsync({ name: skill.name, script: chosen, contentSha256: skill.contentSha256 });
-      changeOpen(false);
-    } catch (failure) {
-      const ran = skillRunFailure(failure);
-      if (!ran) { setError(mutationErrorText(failure)); return; }
-      onResult(`${skill.name} · ${chosen}`, ran, true);
-      toast({ title: 'Skill script exited with an error.', variant: 'destructive' });
-      changeOpen(false);
-    }
-  }
-
-  return (
-    <ManagedDialog open={open} onOpenChange={changeOpen} guard={{ dirty: script !== '' && !run.isPending, locked: run.isPending }}>
-      <DialogHeader>
-        <DialogTitle>Run a skill script</DialogTitle>
-        <DialogDescription>
-          The script runs inside the workspace executor for <span className="font-mono">{skill?.name}</span>, against the content digest shown on this page.
-        </DialogDescription>
-      </DialogHeader>
-      <form id={formId} className="grid gap-4" noValidate onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-        <Field label="Script" description="The script's name inside the skill, for example check.sh." error={error || undefined}>
-          <Input autoFocus autoComplete="off" maxLength={120} className="font-mono" value={script} onChange={(event) => setScript(event.target.value)} />
-        </Field>
-      </form>
-      <DialogFooter>
-        <Button type="button" variant="outline" disabled={run.isPending} onClick={() => changeOpen(false)}>Cancel</Button>
-        <Button type="submit" form={formId} disabled={run.isPending} aria-busy={run.isPending || undefined}>{run.isPending ? 'Running…' : 'Run script'}</Button>
-      </DialogFooter>
-    </ManagedDialog>
   );
 }
 
@@ -183,7 +114,7 @@ function HookPipeline({ workspaceId, hooks, manifestSha256, repository, invalida
     invalidate,
     successToast: 'Hooks finished.',
     errorTitle: 'The hooks did not run',
-    onSuccess: (data, vars) => setResult({ title: `${vars.hook.name} · ${vars.eventLabel}`, result: runResultOf((data as BffEnvelope<unknown> | undefined)?.data) })
+    onSuccess: (data, vars) => setResult({ title: `${vars.hook.name} · ${vars.eventLabel}`, result: runResultOfEnvelope(data) })
   });
 
   return (
