@@ -81,5 +81,5 @@ external collector. Import the OTLP JSON file into any OpenTelemetry-compatible 
 
 An agent's detail page shows a **Traces** panel with its recent runs and the newest
 run's waterfall. The panel reads once and does not refresh; open the trace to follow a
-running one. A trace links back to its agent, its parent trace, and every trace of the
+running one. An automation run links to its agent's traces. A trace links back to its agent, its parent trace, and every trace of the
 same agent.
