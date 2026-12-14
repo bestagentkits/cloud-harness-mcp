@@ -419,7 +419,8 @@ The rule's model profile must allow the coding tools, including the policy-gated
 
 ## Not yet supported
 
-Approvals before a run continues; coding runs for Linear, Jira, or custom rules;
+Approval holds outside a coding run's own steps (an agent's own tool call that needs
+approval fails instead of waiting); coding runs for Linear, Jira, or custom rules;
 Linear or Jira OAuth apps; and custom payload mappings other than the fixed envelope.
 
 If deliveries fail or runs do not start, see
