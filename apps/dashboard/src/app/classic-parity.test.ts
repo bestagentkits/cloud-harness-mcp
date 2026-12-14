@@ -21,13 +21,7 @@ import { createAppRouter } from './router';
  */
 const CLASSIC_ONLY_ROUTES: Readonly<Record<string, number>> = {
   '/traces': 555,
-  '/traces/:traceId': 555,
-  '/automations': 556,
-  '/automations/rules': 556,
-  '/automations/connections': 556,
-  '/automations/deliveries': 556,
-  '/automations/metrics': 556,
-  '/automations/runs/:workflowId': 556
+  '/traces/:traceId': 555
 };
 
 /**
