@@ -155,7 +155,6 @@ describe('dashboard agent spawn route', () => {
     ['an operation agents cannot hold', { ...validBody, proxyOperations: ['files_read', 'bash'] }],
     ['a repeated operation', { ...validBody, proxyOperations: ['files_read', 'files_read'] }],
     ['no idempotency key', { ...validBody, idempotencyKey: undefined }],
-    ['no profile', { ...validBody, profileId: undefined }],
     ['an empty prompt', { ...validBody, prompt: '' }],
     ['a cost cap above the contract bound', { ...validBody, maxCostMicros: 1_000_000_001 }],
     ['a TTL below the contract bound', { ...validBody, ttlSeconds: 5 }],
@@ -165,6 +164,13 @@ describe('dashboard agent spawn route', () => {
     expect(response.status).toBe(400);
     expect(response.json.error).toBe('invalid_request');
     expect(calls).toEqual([]);
+  });
+
+  it('leaves the profile choice to the runner when the body names none, so the owner default applies', async () => {
+    const response = await spawn({ ...validBody, profileId: undefined });
+    expect(response.status).toBeLessThan(400);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.input).not.toHaveProperty('profileId');
   });
 
   it('passes a runner admission refusal through with its remedy and no expansion of what was asked', async () => {
