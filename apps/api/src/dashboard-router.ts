@@ -107,6 +107,21 @@ const MissionStartBodySchema = z.object({
   maxCostMicros: z.unknown().optional()
 }).strict();
 
+// The Run Pi agent dialog's body: a root run in the path's workspace with its own budgets. Like the
+// mission start, it is a whitelist, so a Dashboard call cannot name a parent, continuation, preset,
+// ship, runtime or repository-context override; `call` then applies the strict `agent_spawn` schema.
+const PiRunBodySchema = z.object({
+  workspaceId: z.string(),
+  prompt: z.unknown(),
+  idempotencyKey: z.unknown(),
+  proxyOperations: z.unknown(),
+  profileId: z.unknown().optional(),
+  ttlSeconds: z.unknown().optional(),
+  maxInputTokens: z.unknown().optional(),
+  maxOutputTokens: z.unknown().optional(),
+  maxCostMicros: z.unknown().optional()
+}).strict();
+
 function input(operation: RunnerOperation, value: unknown): Record<string, unknown> {
   return TOOL_SCHEMA_BY_NAME[operation].parse(value) as Record<string, unknown>;
 }
@@ -638,13 +653,15 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
     }));
   });
 
-  // Starts a bounded Pi run in this workspace. The body is the `agent_spawn` contract (strict, with
-  // explicit proxyOperations and a caller idempotency key); the runner alone decides eligibility
+  // Starts a bounded Pi run in this workspace. The body is the dialog whitelist above, checked again
+  // against the strict `agent_spawn` contract (explicit proxyOperations and a caller idempotency
+  // key); the runner alone decides eligibility
   // (network-none workspace, ACTIVE profile, operations and budget within the profile and policy).
   router.post('/api/v1/workspaces/:workspaceId/agents', async (request: DashboardRequest, response, next) => {
-    await call(runner, request, response, next, 'agent_spawn', withPathIds(request.body, {
-      workspaceId: workspaceId.parse(request.params.workspaceId)
-    }));
+    try {
+      const merged = withPathIds(request.body, { workspaceId: workspaceId.parse(request.params.workspaceId) });
+      await call(runner, request, response, next, 'agent_spawn', PiRunBodySchema.parse(merged));
+    } catch (error) { next(error); }
   });
 
   // Mission start from the Dashboard assistant. The owner confirms the prepared request first;

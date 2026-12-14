@@ -158,7 +158,13 @@ describe('dashboard agent spawn route', () => {
     ['an empty prompt', { ...validBody, prompt: '' }],
     ['a cost cap above the contract bound', { ...validBody, maxCostMicros: 1_000_000_001 }],
     ['a TTL below the contract bound', { ...validBody, ttlSeconds: 5 }],
-    ['an unknown field', { ...validBody, ownerId: 'someone-else' }]
+    ['an unknown field', { ...validBody, ownerId: 'someone-else' }],
+    ['a parent agent', { ...validBody, parentAgentId: 'agent_0123456789abcdef0123' }],
+    ['a continuation', { ...validBody, continueFrom: 'agent_0123456789abcdef0123' }],
+    ['a capability preset', { ...validBody, preset: 'full-autonomy' }],
+    ['a ship request', { ...validBody, ship: { verifyCommand: 'npm test', baseBranch: 'main' } }],
+    ['a runtime override', { ...validBody, runtime: 'pi-durable' }],
+    ['a repository-context override', { ...validBody, repositoryContext: 'all' }]
   ])('refuses %s before the runner sees it', async (_label, body) => {
     const response = await spawn(body);
     expect(response.status).toBe(400);
