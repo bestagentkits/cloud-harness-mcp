@@ -76,7 +76,10 @@ dashboard can read: a lease inside its threshold, a failed workspace, a quaranti
   names the skill, script and digest, and **Approve and run** grants that one run and
   executes it in a disposable helper container. The approval expires after about a
   minute and is used up by the run, even one that fails, so a later run asks again.
-  **Cancel** rejects the approval so it does not wait on the Approvals page. If the skill changed
+  **Cancel**, closing the dialog, leaving the tab, reloading or closing the page, or the
+  Dashboard session ending rejects the approval so it does not wait on the Approvals page
+  (a reject that cannot reach the server, for example after the session ended, leaves the
+  approval to expire unused). If the skill changed
   since the list loaded, the run is refused; reload the tab and try again. When the run
   ends, its exit code, where it ran, the signal that stopped it on a timeout, and its
   bounded, redacted output appear below the
@@ -148,10 +151,14 @@ its output, and close it after a confirmation.
   holds: skill, script, full content digest, the source it resolved from, the repository
   in a multi-repository workspace, and when the approval expires. **Approve and run**
   approves that grant and sends the same request once more with it; **Reject** rejects
-  it, and **Cancel**, closing the dialog or leaving the tab rejects it too. The approval
+  it, and **Cancel**, closing the dialog, leaving the tab, reloading or closing the page,
+  or the Dashboard session ending rejects it too; when that reject cannot reach the server
+  (for example after the session ended), the approval simply expires unused. The approval
   is never kept in the address or browser storage. The dialog says why a run did not
   happen: the approval expired or was already decided, the script is missing, or the
-  skill changed since the list loaded (the list reloads). A script that ran and failed
+  skill changed since the list loaded (the list reloads). If the approval was recorded but
+  the run's answer never arrived (a network or server error), it says the script may have
+  run, so check the workspace before running it again. A script that ran and failed
   shows its exit code and output, and a note when the output was truncated.
 - **Deploy** is a two-step wizard: choose a target, review it, then confirm the run.
   The chosen target survives a reload; the run output does not.
