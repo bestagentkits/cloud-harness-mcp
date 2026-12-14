@@ -1,5 +1,5 @@
 import { expect, type Page, type Request } from '@playwright/test';
-import { answer, type ReadHandler } from './support';
+import { answer, INBOX_STATUS_OFF, type ReadHandler } from './support';
 
 /**
  * Helpers for the write-path suites. `stubBff` answers runner-backed reads and writes like
@@ -46,7 +46,7 @@ export async function stubBff(page: Page, { reads = {}, writes = {} }: {
     if (SERVED_BY_API.has(path) || path.startsWith('/dewee/')) return route.fallback();
     const method = request.method();
     if (method === 'GET') {
-      return (pick(reads[path], path) ?? answer(200))(route);
+      return (pick(reads[path], path) ?? (path === '/inbox/status' ? answer(200, INBOX_STATUS_OFF) : answer(200)))(route);
     }
     recorded.push({ method, path, body: parseBody(request), csrf: request.headers()['x-csrf-token'] });
     const key = `${method} ${path}`;

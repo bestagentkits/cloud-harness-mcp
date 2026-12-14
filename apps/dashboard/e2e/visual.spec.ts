@@ -4,6 +4,7 @@ import { expect, test } from '@playwright/test';
 import { ACTIVITY, GRANTS, PLANS } from './fixtures/activity';
 import { AGENTS, LOGS_FIRST, PARENT, PARENT_ID } from './fixtures/agents';
 import { AUDIT_PAGE_1 } from './fixtures/audit';
+import { FIRST_PAGE as INBOX_FIRST_PAGE, PREFERENCES as INBOX_PREFERENCES, STATUS_ON as INBOX_STATUS_ON } from './fixtures/inbox';
 import { knowledgeList } from './fixtures/knowledge';
 import { metricsProjection, overviewProjection, reliabilityProjection, serverInfo } from './fixtures/overview';
 import { PROFILE_BODY } from './fixtures/profile';
@@ -66,9 +67,16 @@ const READS: Record<string, ReadHandler> = {
   '/integration-credentials': answer(200, TYPESAFE_CREDENTIALS)
 };
 
-/** Each migrated page, by screenshot name. */
-const PAGES: { name: string; path: string }[] = [
+/**
+ * Each migrated page, by screenshot name. `reads` adds answers for that page only: the Inbox
+ * turns notifications on, which every other page keeps off so its sidebar stays unchanged.
+ */
+const PAGES: { name: string; path: string; reads?: Record<string, ReadHandler> }[] = [
   { name: 'overview', path: '/dashboard' },
+  {
+    name: 'inbox', path: '/dashboard/inbox',
+    reads: { '/inbox/status': answer(200, INBOX_STATUS_ON), '/inbox': answer(200, INBOX_FIRST_PAGE), '/notification-preferences': answer(200, INBOX_PREFERENCES) }
+  },
   { name: 'workspaces', path: '/dashboard/workspaces' },
   { name: 'workspace-summary', path: `/dashboard${workspace}` },
   { name: 'workspace-runtime', path: `/dashboard${workspace}/runtime` },
@@ -92,14 +100,14 @@ const PAGES: { name: string; path: string }[] = [
 const WIDTHS = [1280, 768, 375] as const;
 const THEMES = ['light', 'dark'] as const;
 
-for (const { name, path } of PAGES) {
+for (const { name, path, reads } of PAGES) {
   for (const theme of THEMES) {
     for (const width of WIDTHS) {
       test(`${name} looks right in ${theme} at ${width}px`, async ({ page }) => {
         await page.clock.setFixedTime(VISUAL_NOW);
         await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
         await page.setViewportSize({ width, height: 900 });
-        await stubReads(page, READS);
+        await stubReads(page, { ...READS, ...reads });
         await page.route(`**${API}/profile`, (route) => (route.request().method() === 'GET' ? answer(200, PROFILE)(route) : route.fallback()));
         await page.route('**/dashboard**', async (route) => {
           if (route.request().resourceType() !== 'document') return route.fallback();

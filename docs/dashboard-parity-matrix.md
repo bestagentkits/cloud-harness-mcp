@@ -98,7 +98,7 @@ are never answered by the fallback.
 | `/dashboard/workspaces` | workspaces / `loadIndex` | `workspaces` | P3 | `q`, `status`, `expiring` | `/workspaces` | Fix R1: the filter must stay on this route | `dashboard-ui-behavior` (b) |
 | `/dashboard/workspaces/:ws_id[/tab]` | cockpit / `loadWorkspace` | `workspace-cockpit` | P3 (summary, agents, runtime, automation, deploy, artifacts, activity), P4 (terminal, files, git), P4c (repository scope #559, skill grant #565) | `path`, `file` (files), `staged` (git), `repository` (files, git, terminal) | `/workspaces/:id`, `/context`, `/agents`, `/runtime`, `/tasks/graph`, `/skills`, `/hooks`, `/deployments`, `/artifacts`, `/activity`, `/files`, `/files/content`, `/git/status`, `/git/diff`, `/git/log`, `/worktrees`, `/terminals`, `/repositories` (all under `/workspaces/:id`) | Tabs and id pattern: `pathMatch` regexes in `performLoad`; multi-repository reads and writes carry `repositoryId` (`withRepository`, `inRepository` in `dashboard.js`) | `dashboard-cockpit` (a/b), `dashboard-runtime` (b), `dashboard-automation` (b), `dashboard-git` (a+b), `dashboard-multi-repository` (a+b), `dashboard-skill-run-approval` (b) |
 | `/dashboard/agents[/:agent_id]` | agents / `loadAgents` | `agents` | P3 | `status`, `workspaceId`, `profileId`, `parentAgentId`, `attention` | `/agents`, `/agents/:id`, `/agents/:id/logs`; the detail's Traces panel (P4c, #555) reads `/traces?agentId=` | Fan-out without `workspaceId` (F5) | `dashboard-agents` (b) |
-| `/dashboard/inbox` | inbox / `loadInbox` | `inbox` | P4c (#554) | `unread=1` | `/inbox?limit=…`, `/notification-preferences`; the shell reads `/inbox/status` once per document for the nav entry and unread badge | Nav entry hidden until notifications are available; a notification link is followed only when it is a relative `/dashboard` path (`safeNotificationLink`) | `dashboard-inbox-ui` (b), `dashboard-inbox-router` (a) |
+| `/dashboard/inbox` | inbox / `loadInbox` | `inbox` | P4c (#554), done | `unread=1` | `/inbox?limit=…`, `/notification-preferences`; the shell reads `/inbox/status` once per document for the nav entry and unread badge | Nav entry hidden until notifications are available (an answer that they are off hides it, a failed read keeps it); a notification link is followed only when it is a relative `/dashboard` path (`safeNotificationLink`), related links only when canonical https or a relative `/dashboard` path; React: "Load more" appends pages, "Mark all read" sends the first page's `readThrough` and re-reads the first page; a fresh first-page read and every mark-read answer keep the badge count, a mark drops the other filter's cached list, and the list does not re-read on window focus | `dashboard-inbox-ui` (b), `dashboard-inbox-router` (a); React `features/inbox/inbox-model.test.ts`, `inbox-page.test.tsx`, `lib/inbox-status.test.ts`, `e2e/inbox.spec.ts`, `e2e/complex-write-security.spec.ts` (CSRF and Origin) |
 | `/dashboard/traces[/:trc_id]` | traces / `loadTraces`, `loadTraceDetail` | `traces` | P4c (#555) | `state`, `profileId`, `agentId`, `workspaceId`, `window` | `/traces`, `/traces/:id`, `/traces/:id/spans`; the shell reads `/traces/status` once per document for the nav entry; export is a native download of `/traces/:id/export?format=` | Nav entry hidden until traces are enabled; unobserved figures read "unknown", never 0; waterfall uses SVG geometry, no inline style | `dashboard-traces-ui` (b), `dashboard-traces-router` (a), `agent-traces-http` (a, integration) |
 | `/dashboard/automations[/rules\|/connections\|/deliveries\|/runs/:wfl_id]` | automations / `loadAutomations` | `automations` | P4c (#556) | `ruleId`, `state` (runs), `connectionId` (deliveries) | `/automations/workflows`, `/automations/workflows/:id` (`actionsCursor`), `/automations/rules`, `/automations/connections`, `/automations/deliveries` | Connection signing secret is a one-time reveal (section 8); the runner's notification links point at `/dashboard/automations/runs/:id`; a disabled or unavailable runner renders a blocked state | `dashboard-automations-ui` (b), `dashboard-automations-router` (a), `dashboard-automation-bff` (a), `automations-webhook-http` (a, integration) |
 | `/dashboard/activity` | activity / `loadActivity` | `activity` | P3 | `filter` | `/activity`; approvals badge reads `/privilege-grants`, `/package-plans` and `/agent-approvals` | Fan-out | `dashboard-activity` (b) |
@@ -120,7 +120,7 @@ are never answered by the fallback.
 | `/dashboard/changelog` | changelog / `loadChangelog` | `changelog` | P3 | none | `/changelog`; the sidebar version foot links here | Release notes arrive as structured segments; only `https://github.com/` links render, never raw Markdown or HTML | `dashboard-changelog` (a+b), `features/changelog/changelog-model.test.ts` |
 | `/dashboard/profile` | profile / `loadProfile` | `profile` | P3 | none | `/profile` | Display name via server cookie | `dashboard-ui-behavior` (b) |
 
-The P4c rows exist only in the legacy shell. In React mode `/inbox`,
+The open P4c rows exist only in the legacy shell. In React mode
 `/traces` and `/automations` are not in `DASHBOARD_REACT_ROUTES`
 (`apps/api/src/dashboard-react-assets.ts`), so the server answers with the
 not-found shell and status 404. The agent-policies paths match the `/settings`
@@ -498,9 +498,9 @@ legend as in section 4. In the Override column, **reject** means a conflicting b
 
 | Method | Path | Owner | Fence / idem | Override | UI caller | Feature | Phase | Note |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/inbox/status`, `/inbox` | inbox router | — | — | shell nav badge, inbox page | `inbox` | P4c (#554) | |
-| POST | `/inbox/read` | inbox router | schema parse | — | inbox page | `inbox` | P4c (#554) | |
-| GET / PUT | `/notification-preferences` | inbox router | schema parse | — | inbox page | `inbox` | P4c (#554) | The inbox channel cannot be turned off |
+| GET | `/inbox/status`, `/inbox` | inbox router | — | — | shell nav badge, inbox page | `inbox` | P4c (#554), done | `503 feature_disabled` means off (entry hidden, page says so); any other failure keeps the entry |
+| POST | `/inbox/read` | inbox router | schema parse | — | inbox page | `inbox` | P4c (#554), done | `{notificationIds}` or `{all: true, through}`; mark-all is never sent without a watermark |
+| GET / PUT | `/notification-preferences` | inbox router | schema parse | — | inbox page | `inbox` | P4c (#554), done | The inbox channel cannot be turned off; PUT sends the whole matrix |
 | GET | `/traces/status` | traces router | — | — | shell nav entry | `traces` | P4c (#555) | A disabled feature answers `enabled: false`, not an error |
 | GET | `/traces`, `/traces/:traceId/spans` | traces router | strict query | — | traces page, agent detail panel | `traces` | P4c (#555) | Unknown query parameters are refused |
 | GET | `/traces/:traceId` | traces router | trace id schema | — | traces page, agent detail panel | `traces` | P4c (#555) | Reads only the path id; the query is ignored |
@@ -564,7 +564,7 @@ named owners. In React each poller has exactly one owner (a query
 | T11–T13 | toast removal, update cue, copy chip revert | one-shot timeouts | — | keep (Motion only for dialogs and toasts) | P2 |
 | T15 | `refreshApprovalsBadge` | no timer; only on Overview, Activity and Approvals loads | stale badge (R13) | invalidate after approve/reject and on window focus | P3 |
 | T16 | `createTracesView` (trace list and detail; the agent panel reads once and does not poll) | the shell's one polling controller, only while a shown trace is `RUNNING`; a failed read stops it | — | query `refetchInterval` while running, stop on a terminal state and unmount | P4c |
-| T17 | `inboxStatus` / `updateInboxBadge` | no timer; read once per document and updated by the inbox page | — | one query shared by the nav badge and the page, invalidated after mark-read | P4c |
+| T17 | `inboxStatus` / `updateInboxBadge` | no timer; read once per document and updated by the inbox page | — | done: one query (`lib/inbox-status.ts`, no refetch on focus, no retry) shared by the nav badge and the page; every list and mark-read answer writes its unread count | P4c |
 
 Navigation read baseline. `apps/dashboard/e2e/navigation-budget.spec.ts` tours
 Overview → Workspaces → Agents → Agent detail (Follow on) → Activity → Skills
@@ -699,7 +699,7 @@ tests; nothing is removed without a replacement.
 | `dashboard-typesafe` | P4 | Its (a) part stays |
 | `dashboard-git` | P4 | Git parsers (a) stay |
 | `dashboard-cockpit` | P3 | |
-| `dashboard-inbox-ui` | P4c | Link and label helpers can stay unit tests |
+| `dashboard-inbox-ui` | P4c | Ported: `e2e/inbox.spec.ts`; link and label helpers are unit tests in `features/inbox/inbox-model.test.ts`. The classic suite stays while the classic shell does |
 | `dashboard-traces-ui` | P4c | Query and formatting helpers can stay unit tests |
 | `dashboard-automations-ui` | P4c | Rule input parsing can stay a unit test |
 | `dashboard-policies-ui` | P4c | Form-to-document mapping can stay a unit test |
@@ -935,7 +935,7 @@ for all of them.
 
 | Area | Rows | Status | Port issue |
 | --- | --- | --- | --- |
-| Inbox and notification preferences | route `/dashboard/inbox`, section 4.14 inbox rows, T17 | open | [#554](https://github.com/bestagentkits/cloud-harness-mcp/issues/554) |
+| Inbox and notification preferences | route `/dashboard/inbox`, section 4.14 inbox rows, T17 | done: `apps/dashboard/src/features/inbox/`, `lib/inbox-status.ts`; `e2e/inbox.spec.ts` (safe links, mark read and mark-all watermark with CSRF, preferences, disabled vs unavailable, reload, no polling at rest; axe), `e2e/complex-write-security.spec.ts` (CSRF and Origin) | [#554](https://github.com/bestagentkits/cloud-harness-mcp/issues/554) |
 | Traces | route `/dashboard/traces[/:trc_id]`, the agent detail Traces panel, section 4.14 trace rows, T16 | open | [#555](https://github.com/bestagentkits/cloud-harness-mcp/issues/555) |
 | Automations | route `/dashboard/automations[/…]`, section 4.14 automation rows, section 8 signing secret row; the write-only Linear `signingSecret` field on connection create and rotate (BFF and runner accept it; no Dashboard offers it yet) | open | [#556](https://github.com/bestagentkits/cloud-harness-mcp/issues/556) |
 | Agent policies | routes `/dashboard/settings/agent-policies`, `/dashboard/projects/:prj_id/agent-policies`, section 4.14 policy rows | done: `apps/dashboard/src/features/agent-policies/`; `e2e/agent-policies.spec.ts` (`expectedVersion` on save, remove and rollback; 409 keeps the draft; `weakeningDigest` confirmation and the 428 re-prompt; validate and simulate before save; history paging and diff; axe), `e2e/complex-write-security.spec.ts` (CSRF and Origin) | [#558](https://github.com/bestagentkits/cloud-harness-mcp/issues/558) |

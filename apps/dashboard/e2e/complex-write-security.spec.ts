@@ -30,6 +30,9 @@ const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; 
   { area: 'agent policy check', method: 'POST', path: '/agent-policies/global/validate', body: { document: { version: 1 }, intent: 'save' } },
   { area: 'agent policy remove', method: 'DELETE', path: `/agent-policies/projects/prj_${'a'.repeat(24)}`, body: { expectedVersion: 1, confirmWeakening: false } },
   { area: 'agent policy rollback', method: 'POST', path: '/agent-policies/revisions/apr_11111111111111111111111111111111/rollback', body: { expectedVersion: 1, confirmWeakening: false } },
+  { area: 'inbox mark read', method: 'POST', path: '/inbox/read', body: { notificationIds: [`ntf_${'a'.repeat(32)}`] } },
+  { area: 'inbox mark all', method: 'POST', path: '/inbox/read', body: { all: true, through: 1 } },
+  { area: 'notification preferences', method: 'PUT', path: '/notification-preferences', body: { preferences: [{ channel: 'github', kind: 'agent.failed', enabled: false }] } },
   { area: 'agent policy simulate', method: 'POST', path: '/agent-policies/simulate', body: { action: { version: 1, actionClass: 'read', repository: 'acme/rocket' } } }
 ];
 

@@ -19,11 +19,13 @@ async function expectNoSeriousA11yViolations(page: Page) {
 }
 
 // The sidebar approvals badge reads three runner-backed endpoints on Overview; the e2e server
-// has no runner, so answer them with an empty inbox rather than a 503 in the console.
+// has no runner, so answer them with an empty inbox rather than a 503 in the console. The
+// shell's Inbox status gets the runner's answer for an instance with notifications off.
 test.beforeEach(async ({ page }) => {
   for (const path of ['/privilege-grants', '/package-plans', '/agent-approvals']) {
     await page.route(`**/dashboard/api/v1${path}`, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { grants: [], plans: [], approvals: [], enabled: true } }) }));
   }
+  await page.route('**/dashboard/api/v1/inbox/status', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { enabled: false, unread: 0 } }) }));
 });
 
 test('renders the shell under a strict per-response CSP', async ({ page }) => {

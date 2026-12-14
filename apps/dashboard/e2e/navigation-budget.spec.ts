@@ -11,7 +11,9 @@ import { answer, expectPage, sidebarLink, stubReads, type VisitedPage } from './
 // pollers stop the moment it is left, so a client-side tour never stacks duplicate pollers.
 
 const API = '/dashboard/api/v1';
-const SHELL_READS = new Set(['/session', '/profile', '/preferences']);
+// `/inbox/status` is the shell's once-per-document read for the Inbox entry (classic `inboxStatus`);
+// it is budgeted separately below: one read for the whole client-side tour.
+const SHELL_READS = new Set(['/session', '/profile', '/preferences', '/inbox/status']);
 
 /**
  * The page reads of each classic loader (`apps/api/dashboard/dashboard.js`), without the
@@ -47,6 +49,15 @@ function trackReads(page: Page): Read[] {
   return reads;
 }
 
+/** The shell's `/inbox/status` reads, counted apart from the page reads: once per document, never polled. */
+function countStatusReads(page: Page): { count: number } {
+  const status = { count: 0 };
+  page.on('request', (request) => {
+    if (request.method() === 'GET' && new URL(request.url()).pathname === `${API}/inbox/status`) status.count += 1;
+  });
+  return status;
+}
+
 function duplicates(reads: readonly Read[]): string[] {
   const counts = new Map<string, number>();
   for (const { url } of reads) counts.set(url, (counts.get(url) ?? 0) + 1);
@@ -77,6 +88,7 @@ test('a client-side tour reads no more than the classic loaders and leaves no po
   test.setTimeout(90_000);
   await page.clock.install();
   const reads = trackReads(page);
+  const status = countStatusReads(page);
   await stubReads(page, READS);
   await page.route(`**${API}/skill-imports`, (route) => (route.request().method() === 'POST' ? answer(200, importJob('queued'))(route) : route.fallback()));
 
@@ -153,6 +165,8 @@ test('a client-side tour reads no more than the classic loaders and leaves no po
   expectNoLeftoverPolls(mark);
   expect(await rest()).toEqual([]);
   expectNoLeftoverPolls(mark);
+  // One document, one status read: no navigation and no rest period read it again.
+  expect(status.count, '/inbox/status reads across the tour').toBe(1);
 });
 
 test('hovering a filtered link preloads exactly the filtered read the page renders', async ({ page }) => {

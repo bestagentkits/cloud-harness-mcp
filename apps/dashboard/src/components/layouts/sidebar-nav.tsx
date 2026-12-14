@@ -1,7 +1,9 @@
 import { navGroups, type PageId } from '@/app/page-registry';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { navPageShown, useInboxStatus } from '@/lib/inbox-status';
 import { cn } from '@/lib/utils';
 import { ApprovalsBadge } from './approvals-badge';
+import { InboxBadge } from './inbox-badge';
 import { NavLink } from './nav-link';
 
 /**
@@ -12,13 +14,14 @@ import { NavLink } from './nav-link';
  * (Audit, under Activity in the nav), which decides whether the approvals badge reads.
  */
 export function SidebarNav({ currentId, pageId, collapsed = false, onNavigate }: { currentId: PageId | undefined; pageId: PageId | undefined; collapsed?: boolean; onNavigate?: () => void }) {
+  const inbox = useInboxStatus().data;
   return (
     <nav aria-label="Primary" className="flex-1 overflow-y-auto p-2">
       {navGroups().map((group) => (
         <div key={group.id} className="mb-3 last:mb-0">
           <p className={cn('px-3 pb-1 text-[0.6875rem] font-medium tracking-wide text-muted-foreground uppercase', collapsed && 'sr-only')}>{group.label}</p>
           <ul className="grid gap-0.5">
-            {group.pages.map((page) => {
+            {group.pages.filter((page) => navPageShown(page, inbox)).map((page) => {
               const current = page.id === currentId;
               const link = (
                 <NavLink
@@ -35,6 +38,7 @@ export function SidebarNav({ currentId, pageId, collapsed = false, onNavigate }:
                   <page.icon className="size-4 shrink-0" aria-hidden="true" />
                   <span className={cn(collapsed && 'sr-only')}>{page.label}</span>
                   {page.id === 'approvals' && <ApprovalsBadge pageId={pageId} collapsed={collapsed} />}
+                  {page.id === 'inbox' && <InboxBadge collapsed={collapsed} />}
                 </NavLink>
               );
               return (

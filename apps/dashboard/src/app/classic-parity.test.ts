@@ -20,7 +20,6 @@ import { createAppRouter } from './router';
  * already serves fails this test, so the list cannot go stale.
  */
 const CLASSIC_ONLY_ROUTES: Readonly<Record<string, number>> = {
-  '/inbox': 554,
   '/traces': 555,
   '/traces/:traceId': 555,
   '/automations': 556,
