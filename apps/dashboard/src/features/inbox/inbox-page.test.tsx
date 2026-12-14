@@ -145,6 +145,27 @@ describe('InboxPage', () => {
     expect(reads('/inbox')).toHaveLength(1);
   });
 
+  it('opens a page React serves as a client navigation and any other page as a document link', async () => {
+    const user = userEvent.setup();
+    handler = (url) => {
+      if (url.pathname.endsWith('/inbox/status')) return json({ data: { enabled: true, unread: 2 } });
+      if (url.pathname.endsWith('/inbox')) return json({ data: { notifications: [
+        row('a', { link: '/dashboard/approvals' }),
+        row('b', { link: '/dashboard/automations/runs/wfl_1', links: { trace: '/dashboard/traces/trc_1' } })
+      ], nextCursor: null, unread: 2, readThrough: 3 } });
+      return undefined;
+    };
+    renderInbox();
+    expect(await screen.findByRole('link', { name: 'Agent b failed' })).toHaveAttribute('href', '/dashboard/automations/runs/wfl_1');
+    expect(screen.getByRole('link', { name: 'Trace' })).toHaveAttribute('href', '/dashboard/traces/trc_1');
+    const approvals = screen.getByRole('link', { name: 'Agent a failed' });
+    expect(approvals).toHaveAttribute('href', '/dashboard/approvals');
+    await user.click(approvals);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Approvals' })).toBeInTheDocument();
+    // A client navigation keeps the document, so the shell's status is still the one read.
+    expect(reads('/inbox/status')).toHaveLength(1);
+  });
+
   it('keeps a row unread and says so when marking it fails', async () => {
     const user = userEvent.setup();
     handler = (url, init) => {

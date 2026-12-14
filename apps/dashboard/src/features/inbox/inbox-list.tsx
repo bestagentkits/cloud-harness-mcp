@@ -1,4 +1,6 @@
+import { Link, useRouter } from '@tanstack/react-router';
 import { InboxIcon } from 'lucide-react';
+import type { ReactNode } from 'react';
 import { EmptyState } from '@/components/feedback/empty-state';
 import { Button } from '@/components/ui/button';
 import { DataTable } from '@/components/ui/data-table';
@@ -9,14 +11,24 @@ import { DELIVERY_TONES, deliveryText, markableId, type Notification, notificati
 const LINK = 'underline underline-offset-2 hover:text-foreground';
 
 /**
- * The title opens the notification's page only when its link is a relative `/dashboard` path.
- * It is a document link, not a client route: a page React does not serve yet (an automation
- * run) still opens, and the server answers it.
+ * A link already proven safe (a relative `/dashboard` path, see `safeNotificationLink`). A page
+ * React serves opens as a client navigation; any other page (an automation run) stays a
+ * document link, so it still opens and the server answers it.
  */
+function DashboardLink({ href, className, children }: { href: string; className: string; children: ReactNode }) {
+  const router = useRouter();
+  const path = href.slice(router.basepath.length) || '/';
+  const served = href.startsWith(`${router.basepath}/`) && router.getMatchedRoutes(path)[2] !== undefined;
+  return served
+    ? <Link to={path as never} className={className}>{children}</Link>
+    : <a className={className} href={href}>{children}</a>;
+}
+
+/** The title opens the notification's page only when its link is a relative `/dashboard` path. */
 function NotificationTitle({ notification }: { notification: Notification }) {
   const title = notification.title || 'Notification';
   const href = safeNotificationLink(notification.link);
-  return href ? <a className={`font-medium ${LINK}`} href={href}>{title}</a> : <span className="font-medium">{title}</span>;
+  return href ? <DashboardLink className={`font-medium ${LINK}`} href={href}>{title}</DashboardLink> : <span className="font-medium">{title}</span>;
 }
 
 function NotificationCell({ notification }: { notification: Notification }) {
@@ -34,7 +46,7 @@ function NotificationCell({ notification }: { notification: Notification }) {
             <li key={link.label}>
               {link.external
                 ? <a className={LINK} href={link.href} target="_blank" rel="noopener noreferrer">{link.label}</a>
-                : <a className={LINK} href={link.href}>{link.label}</a>}
+                : <DashboardLink className={LINK} href={link.href}>{link.label}</DashboardLink>}
             </li>
           ))}
         </ul>
