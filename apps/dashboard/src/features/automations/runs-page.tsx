@@ -29,7 +29,9 @@ export function PublishStateBadge({ state }: { state: string }) {
 
 /**
  * Runs, newest first, filtered by state, rule and publish state through search params, so a
- * triage view ("Failed", "Publish failed") is a link. The rules read only names the rule column.
+ * triage view ("Failed", "Publish failed") is a link. The rules read only names the rule column
+ * and the rule filter, so it is not passed to the frame: if only that read fails, the runs still
+ * show, with the rule id in place of its name.
  */
 export function AutomationRunsPage({ search, onSearch }: { search: RunsSearch; onSearch: (next: RunsSearch) => void }) {
   const runs = useQuery({ ...automationQueries.workflows(search), select: (body) => body.data.workflows ?? [] });
@@ -37,7 +39,7 @@ export function AutomationRunsPage({ search, onSearch }: { search: RunsSearch; o
   const ruleNames = new Map((rules.data ?? []).map((rule) => [rule.id, rule.name]));
   const filtered = Boolean(search.state || search.ruleId || search.publishState);
   return (
-    <AutomationsFrame section="runs" reads={[runs, rules]} testId="automation-runs">
+    <AutomationsFrame section="runs" reads={[runs]} testId="automation-runs">
       <Section
         title="Runs"
         description="Each run opens one workspace and runs one agent for a delivery that matched a rule. Filter by Failed or Publish failed to triage runs that need attention."
@@ -51,6 +53,7 @@ export function AutomationRunsPage({ search, onSearch }: { search: RunsSearch; o
           <SelectFilter label="Publish" allLabel="Any publish state" value={search.publishState} onChange={(publishState) => onSearch({ ...search, publishState })}
             options={PUBLISH_STATES.map((state) => ({ value: state, label: publishStateLabel(state)[0] }))} />
         </FilterBar>
+        {rules.isError ? <p className="text-xs text-muted-foreground" data-testid="automation-rule-names-unavailable">Rule names could not be loaded, so runs show the rule ID.</p> : null}
         <AsyncStatus query={runs} label="automation runs">
           {(list) => (
             <DataTable<AutomationWorkflow>

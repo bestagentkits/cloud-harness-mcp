@@ -33,7 +33,9 @@ export function replayAnnouncement(answer: { outcome?: string | undefined; workf
 /**
  * Signed inbound webhooks, newest first, filtered by connection and state through search params.
  * Replay sends the state the row showed, so a delivery that changed since the list was read is
- * refused with a 409 and the list reloads.
+ * refused with a 409 and the list reloads. The connections read only names the connection column
+ * and the connection filter, so it is not passed to the frame: if only that read fails, the
+ * deliveries still show, with the connection id in place of its name.
  */
 export function AutomationDeliveriesPage({ search, onSearch }: { search: DeliveriesSearch; onSearch: (next: DeliveriesSearch) => void }) {
   const queryClient = useQueryClient();
@@ -45,7 +47,7 @@ export function AutomationDeliveriesPage({ search, onSearch }: { search: Deliver
   const refresh = () => queryClient.invalidateQueries({ queryKey: bffPrefix(AUTOMATION_READS.deliveries) });
   const empty = search.state ? 'No deliveries in this state.' : 'No deliveries received yet.';
   return (
-    <AutomationsFrame section="deliveries" reads={[deliveries, connections]} testId="automation-deliveries">
+    <AutomationsFrame section="deliveries" reads={[deliveries]} testId="automation-deliveries">
       <Section
         title="Recent deliveries"
         description="Signed inbound webhooks, newest first. Deliveries are kept for 30 days. Quarantined deliveries verified but could not be read. Replay matches a stored event against the rules as they are now; a rule that already ran for that delivery is skipped."
@@ -57,6 +59,7 @@ export function AutomationDeliveriesPage({ search, onSearch }: { search: Deliver
           <SelectFilter label="State" allLabel="All states" value={search.state} onChange={(state) => onSearch({ ...search, state })}
             options={DELIVERY_STATES.map((state) => ({ value: state, label: deliveryFilterLabel(state) }))} />
         </FilterBar>
+        {connections.isError ? <p className="text-xs text-muted-foreground" data-testid="automation-connection-names-unavailable">Connection names could not be loaded, so deliveries show the connection ID.</p> : null}
         <AsyncStatus query={deliveries} label="automation deliveries">
           {(list) => (
             <DataTable<AutomationDelivery>
