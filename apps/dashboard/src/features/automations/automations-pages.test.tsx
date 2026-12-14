@@ -5,14 +5,18 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, ConflictError, ServerError } from '@/lib/api-client';
 import { resetSessionStateForTests } from '@/lib/session-state';
-import type { AutomationConnection, AutomationDelivery, AutomationWorkflow, CodingReceipt, WorkflowDetail } from './automations-model';
+import type { AutomationConnection, AutomationDelivery, AutomationRule, AutomationWorkflow, CodingReceipt, WorkflowDetail } from './automations-model';
 import { AutomationConnectionsPage } from './connections-page';
 import { AutomationDeliveriesPage } from './deliveries-page';
+import { RuleDialog } from './rule-dialog';
 import { AutomationRunDetailPage } from './run-detail-page';
+import { AutomationRunsPage } from './runs-page';
 
 // Obviously fake placeholders in the shape of real values, never real credentials.
 const GENERATED_SECRET = `whsec_fixture_${'g'.repeat(32)}`;
 const LINEAR_SECRET = `lin_wh_fixture_${'l'.repeat(24)}`;
+const LINEAR_API_KEY = `lin_api_fixture_${'k'.repeat(24)}`;
+const JIRA_API_TOKEN = `jira_fixture_${'j'.repeat(24)}`;
 const CONNECTION_ID = `whc_${'a'.repeat(32)}`;
 const WORKFLOW_ID = `wfl_${'c'.repeat(32)}`;
 const DELIVERY_ID = `dlv_${'d'.repeat(32)}`;
@@ -20,6 +24,8 @@ const PROJECT_ID = `prj_${'p'.repeat(24)}`;
 const APPROVAL_ID = `apv_${'e'.repeat(32)}`;
 const TRACE_ID = `trc_${'t'.repeat(26)}`;
 const NOW = '2026-12-01T10:00:00.000Z';
+const RULE_ID = `arl_${'b'.repeat(32)}`;
+const UNAVAILABLE = new ServerError(503, 'Automations are temporarily unavailable.');
 
 function connection(overrides: Partial<AutomationConnection> = {}): AutomationConnection {
   return {
@@ -136,6 +142,13 @@ describe('Automations connections', () => {
     expect(screen.queryByTestId('automation-secret-reveal')).toBeNull();
   });
 
+  it('tells a Linear owner that a pasted secret is stored and not shown', async () => {
+    stubReads({ '/automations/connections': { connections: [connection({ provider: 'linear', name: 'Linear' }), connection({ id: `whc_${'f'.repeat(32)}` })] }, '/automations/health': { health: [] } });
+    renderPage(<AutomationConnectionsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Rotate secret of Linear' }));
+    expect(await screen.findByTestId('automation-rotate-dialog')).toHaveTextContent('Paste the secret Linear issued below to store it; nothing is shown.');
+  });
+
   it('keeps a 409 in the rotate dialog and refetches the connections', async () => {
     const get = stubReads({ '/automations/connections': { connections: [connection()] }, '/automations/health': { health: [] } });
     vi.spyOn(apiClient, 'request').mockRejectedValue(new ConflictError(409, 'Changed elsewhere', 'conflict'));
@@ -149,11 +162,90 @@ describe('Automations connections', () => {
     expect(screen.queryByTestId('automation-secret-reveal')).toBeNull();
   });
 
+  it.each([
+    ['linear', 'Linear', { apiKey: LINEAR_API_KEY }],
+    ['jira', 'Jira', { email: 'bot@example.com', apiToken: JIRA_API_TOKEN }]
+  ] as const)('sends %s outbound credentials fenced on the generation and clears the write-only input first', async (provider, name, fields) => {
+    const target = connection({ provider, name, generation: 5, ...(provider === 'jira' ? { config: { baseUrl: 'https://example.atlassian.net' } } : {}) });
+    stubReads({ '/automations/connections': { connections: [target] }, '/automations/health': { health: [] } });
+    let settle: (value: unknown) => void = () => undefined;
+    const request = vi.spyOn(apiClient, 'request').mockImplementation(() => new Promise((resolve) => { settle = resolve; }) as never);
+    renderPage(<AutomationConnectionsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: `Outbound credentials of ${name}` }));
+    const dialog = await screen.findByTestId('automation-credentials-dialog');
+    const secretField = within(dialog).getByLabelText(provider === 'jira' ? 'API token' : 'API key');
+    if (provider === 'jira') fireEvent.change(within(dialog).getByLabelText('Account email'), { target: { value: 'bot@example.com' } });
+    fireEvent.change(secretField, { target: { value: provider === 'jira' ? JIRA_API_TOKEN : LINEAR_API_KEY } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save credentials' }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith(`/automations/connections/${CONNECTION_ID}`, { method: 'PATCH', body: { expectedGeneration: 5, ...fields } }));
+    // While the request is in flight the credential is already gone from the form.
+    expect(secretField).toHaveValue('');
+    expect(document.body.innerHTML).not.toContain(provider === 'jira' ? JIRA_API_TOKEN : LINEAR_API_KEY);
+    settle({ data: { connection: { ...target, generation: 6, outboundConfigured: true } } });
+    await waitFor(() => expect(screen.queryByTestId('automation-credentials-dialog')).toBeNull());
+  });
+
+  it('links each connection card to its deliveries', async () => {
+    stubReads({ '/automations/connections': { connections: [connection()] }, '/automations/health': { health: [] } });
+    renderPage(<AutomationConnectionsPage />);
+    expect(await screen.findByRole('link', { name: 'Deliveries of acme GitHub' })).toHaveAttribute('href', `/automations/deliveries?connectionId=${CONNECTION_ID}`);
+  });
+
   it('shows the disabled state page-wide', async () => {
     stubReads({ '/automations/connections': new ServerError(503, 'Automations are disabled on this instance (set AUTOMATIONS_ENABLED=true on api and runner).'), '/automations/health': { health: [] } });
     renderPage(<AutomationConnectionsPage />);
     expect(await screen.findByTestId('automations-blocked')).toHaveTextContent('Automations are disabled on this instance');
     expect(screen.queryByRole('button', { name: 'New connection' })).toBeNull();
+  });
+});
+
+describe('Automations rule dialog', () => {
+  function rule(overrides: Partial<AutomationRule> = {}): AutomationRule {
+    return {
+      id: RULE_ID, connectionId: CONNECTION_ID, name: 'Triage', enabled: false, generation: 4,
+      match: { repository: 'acme/app', events: ['issues'], label: 'agent' },
+      action: { profileId: 'default', instructions: 'Fix it.', proxyOperations: ['files_read'] },
+      createdAt: NOW, updatedAt: NOW, ...overrides
+    } as AutomationRule;
+  }
+
+  it('re-seeds an edit from the latest rule after a 409 and fences the retry on its generation', async () => {
+    const latest = rule({ name: 'Triage (edited elsewhere)', generation: 5, action: { profileId: 'default', instructions: 'Newer instructions.', proxyOperations: ['files_read'] } } as Partial<AutomationRule>);
+    stubReads({ '/automations/rules': { rules: [latest] } });
+    const request = vi.spyOn(apiClient, 'request')
+      .mockRejectedValueOnce(new ConflictError(409, 'The rule changed since you opened it.', 'conflict'))
+      .mockResolvedValueOnce({ data: { rule: { ...latest, generation: 6 } } } as never);
+    const onOpenChange = vi.fn();
+    renderPage(<RuleDialog open rule={rule()} connections={[connection()]} profiles={[{ id: 'default', displayName: 'Default' }]} onOpenChange={onOpenChange} />);
+    const dialog = await screen.findByTestId('automation-rule-dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save rule' }));
+    await waitFor(() => expect(request).toHaveBeenNthCalledWith(1, `/automations/rules/${RULE_ID}`, expect.objectContaining({ method: 'PATCH', body: expect.objectContaining({ expectedGeneration: 4, name: 'Triage' }) })));
+    // The form now shows the rule as it is, and the conflict message stays until the next save.
+    await waitFor(() => expect(within(dialog).getByLabelText('Rule name')).toHaveValue('Triage (edited elsewhere)'));
+    expect(within(dialog).getByLabelText('Instructions')).toHaveValue('Newer instructions.');
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('This item changed after you opened it.');
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save rule' }));
+    await waitFor(() => expect(request).toHaveBeenNthCalledWith(2, `/automations/rules/${RULE_ID}`, expect.objectContaining({
+      method: 'PATCH', body: expect.objectContaining({ expectedGeneration: 5, name: 'Triage (edited elsewhere)', action: expect.objectContaining({ instructions: 'Newer instructions.' }) })
+    })));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
+});
+
+describe('Automations runs', () => {
+  it('still lists runs when only the rules read fails, showing the rule id', async () => {
+    stubReads({ '/automations/workflows': { workflows: [workflow()] }, '/automations/rules': UNAVAILABLE });
+    renderPage(<AutomationRunsPage search={{}} onSearch={() => undefined} />);
+    expect(await screen.findByText(RULE_ID)).toBeInTheDocument();
+    expect(screen.getByTestId('automation-rule-names-unavailable')).toBeInTheDocument();
+    expect(screen.queryByTestId('automations-blocked')).toBeNull();
+  });
+
+  it('blocks the page when the runs read itself is unavailable', async () => {
+    stubReads({ '/automations/workflows': UNAVAILABLE, '/automations/rules': { rules: [] } });
+    renderPage(<AutomationRunsPage search={{}} onSearch={() => undefined} />);
+    expect(await screen.findByTestId('automations-blocked')).toHaveTextContent('Automations are temporarily unavailable');
   });
 });
 
@@ -219,6 +311,14 @@ describe('Automations deliveries', () => {
     const confirm = await screen.findByRole('alertdialog');
     fireEvent.click(within(confirm).getByRole('button', { name: 'Replay delivery' }));
     await waitFor(() => expect(request).toHaveBeenCalledWith(`/automations/deliveries/${DELIVERY_ID}/replay`, { method: 'POST', body: { expectedState: 'PROCESSED' } }));
+  });
+
+  it('still lists deliveries when only the connections read fails, showing the connection id', async () => {
+    stubReads({ '/automations/deliveries': { deliveries: [delivery] }, '/automations/connections': UNAVAILABLE });
+    renderPage(<AutomationDeliveriesPage search={{}} onSearch={() => undefined} />);
+    expect(await screen.findByText(CONNECTION_ID)).toBeInTheDocument();
+    expect(screen.getByTestId('automation-connection-names-unavailable')).toBeInTheDocument();
+    expect(screen.queryByTestId('automations-blocked')).toBeNull();
   });
 
   it('offers no replay for a delivery the runner marks not replayable', async () => {

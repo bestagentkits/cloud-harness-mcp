@@ -80,6 +80,12 @@ describe('automations model', () => {
     expect(links.project(PROJECT)).toBe(PROJECT);
     expect(links.traceHref(`trc_${'a'.repeat(26)}`)).toBe(`/dashboard/traces/trc_${'a'.repeat(26)}`);
     expect(links.traceHref('javascript:alert(1)')).toBeUndefined();
+    expect(links.traceHref(`trc_${'a'.repeat(26)}/../x`)).toBeUndefined();
+    expect(links.agentTracesHref(`agent_${'a'.repeat(24)}`)).toBe(`/dashboard/traces?agentId=agent_${'a'.repeat(24)}`);
+    expect(links.agentTracesHref('agent_x&workspaceId=1')).toBeUndefined();
+    expect(links.agentTracesHref(null)).toBeUndefined();
+    expect(links.connection(`whc_${'a'.repeat(32)}`)).toBe(`whc_${'a'.repeat(32)}`);
+    expect(links.connection('whc_../x')).toBeUndefined();
     expect(webhookUrl('https://harness.example', '/webhooks/automations/x')).toBe('https://harness.example/webhooks/automations/x');
   });
 
