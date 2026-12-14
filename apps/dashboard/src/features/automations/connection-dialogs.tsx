@@ -142,7 +142,9 @@ export function RotateSecretDialog({ connection, onOpenChange, onRotated }: { co
       open={connection !== undefined}
       onOpenChange={setOpen}
       title="Rotate signing secret?"
-      description="The current secret stops verifying deliveries immediately. A new generated secret is shown once; update the provider's webhook with it."
+      description={connection?.provider === 'linear'
+        ? 'The current secret stops verifying deliveries immediately. Paste the secret Linear issued below to store it; nothing is shown. Leave it empty and a new generated secret is shown once; update the Linear webhook with it.'
+        : 'The current secret stops verifying deliveries immediately. A new generated secret is shown once; update the provider\'s webhook with it.'}
       submitLabel="Rotate secret"
       pendingLabel="Rotating…"
       pending={mutation.isPending}
