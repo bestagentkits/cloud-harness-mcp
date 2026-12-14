@@ -127,6 +127,7 @@ function serverView(overrides: Partial<McpGatewayServerView> = {}): McpGatewaySe
     transport: 'streamable-http',
     endpoint: ENDPOINT,
     headers: [],
+    oauth: null,
     enabled: true,
     status: 'unknown',
     toolCount: 0,

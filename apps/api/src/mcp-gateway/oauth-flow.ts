@@ -9,6 +9,7 @@ import type { GatewayConnectionManager } from './connection-manager.js';
 import { createOAuthFetch, type OAuthFetchOptions } from './oauth-fetch.js';
 import { DownstreamOAuthProvider, hashState } from './oauth-provider.js';
 import { sanitizeGatewayText } from './redaction.js';
+import { parseGatewayCredentials } from './runner-views.js';
 
 /**
  * Orchestrates the explicit, user-driven parts of downstream MCP OAuth: starting an
@@ -90,7 +91,7 @@ export class McpOAuthCoordinator {
 
   private async credentials(principal: RunnerPrincipalSelector, serverId: string, signal?: AbortSignal) {
     const response = await this.runner.callInternal('mcp_server_get_credentials', { serverId, purpose: 'connect' }, principal, signal);
-    const data = response.data as McpGatewayResolvedCredentials | undefined;
+    const data = parseGatewayCredentials(response);
     if (!response.ok || !data || data.allowed !== true || !data.endpoint) {
       throw new HarnessError('INVALID_INPUT', 'the MCP server is unknown, disabled, or not configured for OAuth', 400, false);
     }
@@ -212,7 +213,9 @@ export class McpOAuthCoordinator {
   async disconnect(principal: RunnerPrincipalSelector, serverId: string, signal?: AbortSignal): Promise<{ disconnected: boolean; revocation: 'attempted' | 'unsupported' | 'failed' | null }> {
     let revocation: 'attempted' | 'unsupported' | 'failed' | null = null;
     const response = await this.runner.callInternal('mcp_server_get_credentials', { serverId, purpose: 'connect' }, principal, signal).catch(() => undefined);
-    const creds = response?.data as McpGatewayResolvedCredentials | undefined;
+    // Disconnecting is best-effort upstream: credentials it cannot read skip revocation only.
+    let creds: ReturnType<typeof parseGatewayCredentials>;
+    try { creds = response ? parseGatewayCredentials(response) : undefined; } catch { creds = undefined; }
     if (creds?.allowed === true && creds.oauth) {
       const provider = this.background(principal, serverId, creds.oauth);
       try {
