@@ -612,6 +612,12 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   requested proxy-tool subset before launch. Its result is an acknowledgement
   with an opaque ID, generation, status, and replay flag—not prompt
   completion.
+  `profileId` names an ACTIVE model profile of the caller by its profile id,
+  which runs the profile's current revision, or by that revision's id
+  (`activeRevisionId` in `model_profile_list`), which pins the run to that
+  revision: once the profile is edited or disabled, a spawn naming a
+  superseded revision is refused with `INVALID_INPUT` (`unknown agent model
+  profile`) instead of running a different revision.
   The proxy-tool enum also lists the brokered operations `exec_run`,
   `git_status`, `git_diff`, `files_write_batch`, `git_log`, `github_read`,
   `mission_spawn` and `mission_status`, and a profile's `maxProxyOperations` may hold every entry of the enum, so an
