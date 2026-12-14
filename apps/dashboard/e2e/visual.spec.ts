@@ -1,6 +1,6 @@
 // The clock must freeze before any fixture module evaluates; keep these two imports first and last.
 import { VISUAL_NOW } from './visual/freeze-time';
-import { expect, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
 import { ACTIVITY, GRANTS, PLANS } from './fixtures/activity';
 import { AGENTS, LOGS_FIRST, PARENT, PARENT_ID } from './fixtures/agents';
 import { AUDIT_PAGE_1 } from './fixtures/audit';
@@ -64,14 +64,18 @@ const READS: Record<string, ReadHandler> = {
   '/settings': answer(200, settingsBody()),
   '/settings/oauth': answer(200, oauthBody({ redirectUris: OAUTH_REDIRECT_URIS })),
   '/typesafe/status': answer(200, TYPESAFE_STATUS),
-  '/integration-credentials': answer(200, TYPESAFE_CREDENTIALS)
+  '/integration-credentials': answer(200, TYPESAFE_CREDENTIALS),
+  '/terminals': answer(200, { data: { terminals: [
+    { terminalId: 'term_visualvisualvisual0001', workspaceId: WORKSPACE_ID, status: 'running', cols: 120, rows: 32, createdAt: new Date(VISUAL_NOW - 42 * 60_000).toISOString(), idleExpiresAt: new Date(VISUAL_NOW + 30 * 60_000).toISOString() },
+    { terminalId: 'term_visualvisualvisual0002', workspaceId: WORKSPACE_ID, status: 'exited', exitCode: 0, cols: 80, rows: 24, createdAt: new Date(VISUAL_NOW - 130 * 60_000).toISOString(), idleExpiresAt: new Date(VISUAL_NOW + 10 * 60_000).toISOString() }
+  ] } })
 };
 
 /**
  * Each migrated page, by screenshot name. `reads` adds answers for that page only: the Inbox
  * turns notifications on, which every other page keeps off so its sidebar stays unchanged.
  */
-const PAGES: { name: string; path: string; reads?: Record<string, ReadHandler> }[] = [
+const PAGES: { name: string; path: string; reads?: Record<string, ReadHandler>; open?: (page: Page) => Promise<void>; viewportOnly?: true }[] = [
   { name: 'overview', path: '/dashboard' },
   {
     name: 'inbox', path: '/dashboard/inbox',
@@ -94,13 +98,23 @@ const PAGES: { name: string; path: string; reads?: Record<string, ReadHandler> }
   { name: 'profile', path: '/dashboard/profile' },
   { name: 'settings', path: '/dashboard/settings' },
   { name: 'artifacts', path: '/dashboard/artifacts' },
-  { name: 'packages', path: '/dashboard/packages' }
+  { name: 'packages', path: '/dashboard/packages' },
+  { name: 'terminals', path: '/dashboard/terminals' },
+  {
+    // The terminal dock's launcher over a page: workspace picker and the running terminal to attach.
+    // The dock sticks to the viewport's bottom edge, so it is captured as the operator sees it.
+    name: 'terminal-dock', path: '/dashboard/agents', viewportOnly: true,
+    open: async (page) => {
+      await page.getByRole('button', { name: 'Terminal dock', exact: true }).click();
+      await expect(page.getByTestId('dock-launcher')).toContainText('term_visualvisualvisual0001');
+    }
+  }
 ];
 
 const WIDTHS = [1280, 768, 375] as const;
 const THEMES = ['light', 'dark'] as const;
 
-for (const { name, path, reads } of PAGES) {
+for (const { name, path, reads, open, viewportOnly } of PAGES) {
   for (const theme of THEMES) {
     for (const width of WIDTHS) {
       test(`${name} looks right in ${theme} at ${width}px`, async ({ page }) => {
@@ -121,9 +135,13 @@ for (const { name, path, reads } of PAGES) {
         await page.goto(path);
         await expect(page.getByTestId('page-frame')).toBeVisible();
         await page.waitForLoadState('networkidle');
+        if (open) {
+          await open(page);
+          await page.waitForLoadState('networkidle');
+        }
         // Settled: no skeleton and no background refetch left on the page.
         await expect(page.locator('[data-slot=skeleton], [data-testid=page-skeleton], [aria-busy=true]')).toHaveCount(0);
-        await expect(page).toHaveScreenshot(`${name}-${theme}-${width}.png`, { fullPage: true, animations: 'disabled', caret: 'hide' });
+        await expect(page).toHaveScreenshot(`${name}-${theme}-${width}.png`, { fullPage: !viewportOnly, animations: 'disabled', caret: 'hide' });
       });
     }
   }
