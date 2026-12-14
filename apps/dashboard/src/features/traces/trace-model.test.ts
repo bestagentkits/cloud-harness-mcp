@@ -104,6 +104,16 @@ describe('span tree and waterfall', () => {
     expect(rows.map((row) => row.depth)).toEqual([0, 1, 1, 0, 0, 1]);
   });
 
+  it('orders siblings by parsed start time and puts a missing start after timed ones by sequence', () => {
+    const root = span(0, { kind: 'agent_run', name: 'agent.run' });
+    const unknownLate = span(4, { parentSpanId: root.spanId, startedAt: null });
+    const unknownEarly = span(3, { parentSpanId: root.spanId, startedAt: null });
+    const timed = span(2, { parentSpanId: root.spanId, startedAt: '2026-10-19T10:00:09.000Z' });
+    // A non-UTC offset that sorts first as text but last as a time.
+    const offset = span(1, { parentSpanId: root.spanId, startedAt: '2026-10-19T08:00:10.000-02:00' });
+    expect(buildSpanTree([unknownLate, offset, unknownEarly, timed, root]).map((row) => row.span.spanSeq)).toEqual([0, 2, 1, 3, 4]);
+  });
+
   it('caps the depth of a deep chain', () => {
     const chain = Array.from({ length: 10 }, (_, index) => span(index, {
       spanId: `spn_${String(index).padStart(16, 'a')}`,

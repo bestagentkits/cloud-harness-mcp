@@ -234,7 +234,15 @@ export function buildSpanTree(spans: readonly TraceSpan[]): SpanRow[] {
     if (parent === null) roots.push(span);
     else children.set(parent, [...(children.get(parent) ?? []), span]);
   }
-  const order = (list: readonly TraceSpan[]) => [...list].sort((left, right) => String(left.startedAt).localeCompare(String(right.startedAt)) || left.spanSeq - right.spanSeq);
+  // A span without a parseable start sorts after its timed siblings; ties fall back to the span sequence.
+  const startOf = (span: TraceSpan) => {
+    const start = Date.parse(span.startedAt ?? '');
+    return Number.isFinite(start) ? start : Number.POSITIVE_INFINITY;
+  };
+  const order = (list: readonly TraceSpan[]) => [...list].sort((left, right) => {
+    const byStart = startOf(left) - startOf(right);
+    return (Number.isNaN(byStart) ? 0 : byStart) || left.spanSeq - right.spanSeq;
+  });
   const rows: SpanRow[] = [];
   const seen = new Set<string>();
   const visit = (span: TraceSpan, depth: number) => {
