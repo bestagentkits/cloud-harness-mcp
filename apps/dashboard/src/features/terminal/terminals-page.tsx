@@ -50,9 +50,9 @@ export function TerminalsPage() {
       )
     },
     { id: 'status', header: 'Status', cell: (terminal) => <StatusBadge status={terminal.status} label={terminalStatusLabel({ phase: terminal.status, exitCode: terminal.exitCode })} /> },
-    { id: 'size', header: 'Size', cell: terminalSize, className: 'tabular-nums' },
-    { id: 'age', header: 'Age', cell: (terminal) => terminalAge(terminal.createdAt), className: 'whitespace-nowrap' },
-    { id: 'idle', header: 'Idle expiry', cell: terminalIdleExpiry, className: 'hidden md:table-cell whitespace-nowrap' },
+    { id: 'size', header: 'Size', cell: terminalSize, className: 'hidden lg:table-cell tabular-nums' },
+    { id: 'age', header: 'Age', cell: (terminal) => terminalAge(terminal.createdAt), className: 'hidden lg:table-cell whitespace-nowrap' },
+    { id: 'idle', header: 'Idle expiry', cell: terminalIdleExpiry, className: 'hidden lg:table-cell whitespace-nowrap' },
     {
       id: 'actions', header: <span className="sr-only">Actions</span>, cell: (terminal) => (
         <div className="flex justify-end gap-2">

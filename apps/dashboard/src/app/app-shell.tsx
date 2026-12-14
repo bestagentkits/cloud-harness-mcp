@@ -182,7 +182,8 @@ export function AppShell({ children }: { children: ReactNode }) {
               </TooltipTrigger>
               <TooltipContent>Workspace terminals ({DOCK_SHORTCUT_LABEL}); hiding keeps them running</TooltipContent>
             </Tooltip>
-            <ThemeToggle />
+            {/* On phones the theme control moves into the navigation drawer, so the header keeps room for the product name. */}
+            <div className="hidden sm:contents"><ThemeToggle /></div>
             <DisplayPreferencesButton />
             <DisplayNameChip current={page?.id === 'profile'} />
           </div>

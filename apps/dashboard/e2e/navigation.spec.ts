@@ -356,3 +356,22 @@ test('reports cold route-chunk navigation timing (no gate)', async ({ page }, te
   testInfo.annotations.push({ type: 'nav-cold', description: line });
   await expectNoMismatches(page);
 });
+
+test('on a phone the header keeps the product name and the theme control moves into the navigation drawer', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 800 });
+  await stubReads(page, {});
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.goto('/dashboard');
+  await expectPage(page, 'overview');
+  const header = page.locator('header').first();
+  await expect(header.getByText('Cloud Harness', { exact: true })).toBeVisible();
+  await expect(header.getByRole('group', { name: 'Theme' })).toBeHidden();
+  const name = await header.getByText('Cloud Harness', { exact: true }).boundingBox();
+  const search = await header.getByRole('button', { name: /Search/ }).boundingBox();
+  expect((name?.x ?? 0) + (name?.width ?? 0)).toBeLessThanOrEqual(search?.x ?? 0);
+
+  await header.getByRole('button', { name: 'Open navigation' }).click();
+  const drawer = page.getByRole('dialog');
+  await drawer.getByRole('button', { name: 'Dark theme' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+});
