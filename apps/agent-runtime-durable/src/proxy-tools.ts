@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import type { Context, JsonValue } from '@earendil-works/chord';
-import { Type, type TSchema } from '@earendil-works/pi-ai';
+import type { Context } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
 import { defineTool, type ToolExecutionResult, type ToolRegistration } from '@earendil-works/pi-durable';
+import { arr, bool, int, obj, opt, str, union, unsafe, type Schema } from '@earendil-works/pi-schema';
 import {
   type DurableOutputRecord,
   type DurableRedactor,
@@ -9,144 +10,152 @@ import {
   type ToolResultRecord
 } from './protocol.js';
 
-// The same parameter schemas the default runtime offers; a test keeps the two in step.
-const PATH = Type.String({ minLength: 1, maxLength: 1_024, description: 'Workspace-relative path' });
-const SHA256 = Type.Optional(Type.String({ minLength: 64, maxLength: 64 }));
+// The same parameter schemas the default runtime offers, built with pi-schema, which the engine
+// types and validates tools with; a test keeps the two in step.
+const PATH = str({ minLength: 1, maxLength: 1_024, description: 'Workspace-relative path' });
+const SHA256 = opt(str({ minLength: 64, maxLength: 64 }));
+/** A string constant, typed as the default runtime's TypeBox literal is (`lit()` leaves out `type`). */
+const literal = <const V extends string>(value: V): Schema<V> => unsafe<V>({ type: 'string', const: value });
 /** Read-only GitHub actions an agent may ask for; the runner re-validates each one against its own list. */
 export const GITHUB_READ_ACTIONS = [
   'pr_list', 'pr_view', 'pr_review_threads', 'pr_reviews', 'issue_list', 'issue_view', 'commit_list', 'compare', 'release_list', 'tag_list',
   'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view', 'pr_diff', 'file_read'
 ] as const;
-export const PROXY_PARAMETERS: Record<ProxyOperation, TSchema> = {
-  files_list: Type.Object({
-    path: Type.Optional(PATH),
-    cursor: Type.Optional(Type.String({ maxLength: 256 })),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 }))
-  }, { additionalProperties: false }),
-  files_read: Type.Object({
+export const PROXY_PARAMETERS: Record<ProxyOperation, Schema> = {
+  files_list: obj({
+    path: opt(PATH),
+    cursor: opt(str({ maxLength: 256 })),
+    limit: opt(int({ minimum: 1, maximum: 500 }))
+  }),
+  files_read: obj({
     path: PATH,
-    offset: Type.Optional(Type.Integer({ minimum: 0 })),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 262_144 }))
-  }, { additionalProperties: false }),
-  files_write: Type.Object({
+    offset: opt(int({ minimum: 0 })),
+    limit: opt(int({ minimum: 1, maximum: 262_144 }))
+  }),
+  files_write: obj({
     path: PATH,
-    content: Type.String({ maxLength: 1_048_576 }),
+    content: str({ maxLength: 1_048_576 }),
     expectedSha256: SHA256
-  }, { additionalProperties: false }),
-  files_apply_patch: Type.Object({
+  }),
+  files_apply_patch: obj({
     path: PATH,
-    oldText: Type.String({ maxLength: 262_144 }),
-    newText: Type.String({ maxLength: 262_144 }),
+    oldText: str({ maxLength: 262_144 }),
+    newText: str({ maxLength: 262_144 }),
     expectedSha256: SHA256
-  }, { additionalProperties: false }),
-  files_delete: Type.Object({
+  }),
+  files_delete: obj({
     path: PATH,
-    recursive: Type.Optional(Type.Boolean()),
+    recursive: opt(bool()),
     expectedSha256: SHA256
-  }, { additionalProperties: false }),
-  files_move: Type.Object({
+  }),
+  files_move: obj({
     source: PATH,
     destination: PATH,
-    overwrite: Type.Optional(Type.Boolean())
-  }, { additionalProperties: false }),
-  files_mkdir: Type.Object({
+    overwrite: opt(bool())
+  }),
+  files_mkdir: obj({
     path: PATH,
-    recursive: Type.Optional(Type.Boolean())
-  }, { additionalProperties: false }),
-  grep_search: Type.Object({
-    pattern: Type.String({ minLength: 1, maxLength: 4_096 }),
-    path: Type.Optional(PATH),
-    glob: Type.Optional(Type.String({ maxLength: 512 })),
-    maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 }))
-  }, { additionalProperties: false }),
-  symbols_search: Type.Object({
-    query: Type.String({ minLength: 1, maxLength: 256 }),
-    path: Type.Optional(PATH),
-    language: Type.Optional(Type.String({ maxLength: 40 })),
-    maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 }))
-  }, { additionalProperties: false }),
-  symbols_references: Type.Object({
-    symbol: Type.String({ minLength: 1, maxLength: 256 }),
-    path: Type.Optional(PATH),
-    glob: Type.Optional(Type.String({ maxLength: 512 })),
-    maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 }))
-  }, { additionalProperties: false }),
+    recursive: opt(bool())
+  }),
+  grep_search: obj({
+    pattern: str({ minLength: 1, maxLength: 4_096 }),
+    path: opt(PATH),
+    glob: opt(str({ maxLength: 512 })),
+    maxResults: opt(int({ minimum: 1, maximum: 500 }))
+  }),
+  symbols_search: obj({
+    query: str({ minLength: 1, maxLength: 256 }),
+    path: opt(PATH),
+    language: opt(str({ maxLength: 40 })),
+    maxResults: opt(int({ minimum: 1, maximum: 500 }))
+  }),
+  symbols_references: obj({
+    symbol: str({ minLength: 1, maxLength: 256 }),
+    path: opt(PATH),
+    glob: opt(str({ maxLength: 512 })),
+    maxResults: opt(int({ minimum: 1, maximum: 500 }))
+  }),
   // The runner brokers these: every command is gated by policy before it reaches the executor.
-  exec_run: Type.Object({
-    command: Type.Optional(Type.String({ minLength: 1, maxLength: 4_096, description: 'Space-separated build or test command of plain tokens. Provide exactly one of command, argv or recipe.' })),
-    argv: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 512 }), {
+  exec_run: obj({
+    command: opt(str({ minLength: 1, maxLength: 4_096, description: 'Space-separated build or test command of plain tokens. Provide exactly one of command, argv or recipe.' })),
+    argv: opt(arr(str({ minLength: 1, maxLength: 512 }), {
       minItems: 1, maxItems: 64,
       description: 'Program and arguments run with no shell; each element is one literal argument, so use it for arguments with spaces or quotes. Provide exactly one of command, argv or recipe.'
     })),
-    recipe: Type.Optional(Type.String({
+    // A string limited to the recipe names, in the shape the default runtime offers it.
+    recipe: opt(unsafe<'test' | 'lint' | 'typecheck' | 'build'>({
+      type: 'string',
       enum: ['test', 'lint', 'typecheck', 'build'],
       description: 'Run the project recipe of this name (npm run <name> or make <name>, detected from the repository root). It runs without approval only when the owner approved it for the current manifest. Provide exactly one of command, argv or recipe; omit cwd.'
     })),
-    env: Type.Optional(Type.Record(Type.String({ pattern: '^[A-Z][A-Z0-9_]{0,63}$' }), Type.String({ maxLength: 1_024 }), {
+    // Names matched by pattern, which pi-schema's map() cannot express.
+    env: opt(unsafe<Record<string, string>>({
+      type: 'object',
+      patternProperties: { '^[A-Z][A-Z0-9_]{0,63}$': { type: 'string', maxLength: 1_024 } },
       maxProperties: 16,
       description: 'Environment variables for the command, from NODE_ENV, CI, FORCE_COLOR, GOFLAGS, PYTEST_ADDOPTS and VITEST_* only; policy may narrow this list.'
     })),
-    cwd: Type.Optional(PATH),
-    timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 300_000 })),
-    maxOutputBytes: Type.Optional(Type.Integer({ minimum: 1_024, maximum: 1_048_576 }))
-  }, { additionalProperties: false }),
-  git_status: Type.Object({}, { additionalProperties: false }),
-  git_diff: Type.Object({
-    staged: Type.Optional(Type.Boolean()),
-    path: Type.Optional(PATH),
-    cursor: Type.Optional(Type.String({ maxLength: 256 })),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500_000 }))
-  }, { additionalProperties: false }),
+    cwd: opt(PATH),
+    timeoutMs: opt(int({ minimum: 100, maximum: 300_000 })),
+    maxOutputBytes: opt(int({ minimum: 1_024, maximum: 1_048_576 }))
+  }),
+  git_status: obj({}),
+  git_diff: obj({
+    staged: opt(bool()),
+    path: opt(PATH),
+    cursor: opt(str({ maxLength: 256 })),
+    limit: opt(int({ minimum: 1, maximum: 500_000 }))
+  }),
   // At most 50 files, so every path fits one policy decision.
-  files_write_batch: Type.Object({
-    files: Type.Array(Type.Object({
+  files_write_batch: obj({
+    files: arr(obj({
       path: PATH,
-      content: Type.String({ maxLength: 1_048_576 }),
+      content: str({ maxLength: 1_048_576 }),
       expectedSha256: SHA256
-    }, { additionalProperties: false }), { minItems: 1, maxItems: 50 }),
-    createParents: Type.Optional(Type.Boolean())
-  }, { additionalProperties: false }),
-  git_log: Type.Object({
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
-    cursor: Type.Optional(Type.String({ maxLength: 256 }))
-  }, { additionalProperties: false }),
-  github_read: Type.Object({
-    action: Type.Union(GITHUB_READ_ACTIONS.map((action) => Type.Literal(action))),
-    prNumber: Type.Optional(Type.Integer({ minimum: 1 })),
-    issueNumber: Type.Optional(Type.Integer({ minimum: 1 })),
-    sha: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
-    ref: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
-    base: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
-    head: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
-    path: Type.Optional(PATH),
-    state: Type.Optional(Type.Union([Type.Literal('open'), Type.Literal('closed'), Type.Literal('all')])),
-    checkName: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
-    runId: Type.Optional(Type.Integer({ minimum: 1 })),
-    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
-    cursor: Type.Optional(Type.String({ maxLength: 256 }))
-  }, { additionalProperties: false }),
+    }), { minItems: 1, maxItems: 50 }),
+    createParents: opt(bool())
+  }),
+  git_log: obj({
+    limit: opt(int({ minimum: 1, maximum: 500 })),
+    cursor: opt(str({ maxLength: 256 }))
+  }),
+  github_read: obj({
+    action: union(GITHUB_READ_ACTIONS.map((action) => literal(action))),
+    prNumber: opt(int({ minimum: 1 })),
+    issueNumber: opt(int({ minimum: 1 })),
+    sha: opt(str({ minLength: 1, maxLength: 255 })),
+    ref: opt(str({ minLength: 1, maxLength: 255 })),
+    base: opt(str({ minLength: 1, maxLength: 255 })),
+    head: opt(str({ minLength: 1, maxLength: 255 })),
+    path: opt(PATH),
+    state: opt(union([literal('open'), literal('closed'), literal('all')])),
+    checkName: opt(str({ minLength: 1, maxLength: 255 })),
+    runId: opt(int({ minimum: 1 })),
+    limit: opt(int({ minimum: 1, maximum: 100 })),
+    cursor: opt(str({ maxLength: 256 }))
+  }),
   // Runner-side mission operations: the runner forces the child's parent, profile and runtime, and the
   // owner's policy decides each call.
-  mission_spawn: Type.Object({
-    prompt: Type.String({ minLength: 1, maxLength: 131_072, description: 'Task for the child agent' }),
-    proxyOperations: Type.Array(Type.String({ minLength: 1, maxLength: 64 }), {
+  mission_spawn: obj({
+    prompt: str({ minLength: 1, maxLength: 131_072, description: 'Task for the child agent' }),
+    proxyOperations: arr(str({ minLength: 1, maxLength: 64 }), {
       minItems: 1, maxItems: 32, description: 'Tools for the child: a subset of your own tools'
     }),
-    ttlSeconds: Type.Integer({ minimum: 30, maximum: 86_400, description: 'At most your own TTL' }),
-    maxOutputBytes: Type.Integer({ minimum: 1_024, maximum: 10_485_760, description: 'At most your own output byte cap' }),
-    maxInputTokens: Type.Integer({ minimum: 1, maximum: 2_000_000, description: 'At most your own input token cap' }),
-    maxOutputTokens: Type.Integer({ minimum: 1, maximum: 2_000_000, description: 'At most your own output token cap' }),
-    maxCostMicros: Type.Integer({ minimum: 0, maximum: 1_000_000_000, description: 'At most your own cost cap; reserved from the mission pool' }),
-    isolation: Type.Optional(Type.Union([Type.Literal('shared'), Type.Literal('worktree')], {
+    ttlSeconds: int({ minimum: 30, maximum: 86_400, description: 'At most your own TTL' }),
+    maxOutputBytes: int({ minimum: 1_024, maximum: 10_485_760, description: 'At most your own output byte cap' }),
+    maxInputTokens: int({ minimum: 1, maximum: 2_000_000, description: 'At most your own input token cap' }),
+    maxOutputTokens: int({ minimum: 1, maximum: 2_000_000, description: 'At most your own output token cap' }),
+    maxCostMicros: int({ minimum: 0, maximum: 1_000_000_000, description: 'At most your own cost cap; reserved from the mission pool' }),
+    isolation: opt(union([literal('shared'), literal('worktree')], {
       description: 'worktree gives the child its own linked worktree and branch; shared (default) works in your checkout'
     })),
-    preset: Type.Optional(Type.Union(['research', 'safe-coding', 'ship-pr', 'full-autonomy'].map((preset) => Type.Literal(preset)), {
+    preset: opt(union(['research', 'safe-coding', 'ship-pr', 'full-autonomy'].map((preset) => literal(preset)), {
       description: 'Capability preset at or below your own; omitted inherits yours'
     }))
-  }, { additionalProperties: false }),
-  mission_status: Type.Object({
-    agentId: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: 'A member of your mission; omitted lists every member' }))
-  }, { additionalProperties: false })
+  }),
+  mission_status: obj({
+    agentId: opt(str({ minLength: 1, maxLength: 128, description: 'A member of your mission; omitted lists every member' }))
+  })
 };
 
 /**

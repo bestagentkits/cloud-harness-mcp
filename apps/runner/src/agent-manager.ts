@@ -104,7 +104,7 @@ import {
   type AgentToolOutcome
 } from './agent-protocol.js';
 import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeSession } from './agent-runtime-adapter.js';
-import { DurableSessionStore } from './durable-session-store.js';
+import { DurableSessionStore, sealedLineageError } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
 import type { StateStore, WorkspaceRecord } from './state-store.js';
 import { truncateUtf8, type AgentTraceHooks } from './agent-trace-recorder.js';
@@ -833,6 +833,14 @@ export class AgentManager {
     const runtime = this.spawnRuntime(ownerId, workspace.id, continueFrom, input.runtime as AgentRuntimeKind | undefined);
     if (runtime === 'pi-durable' && !this.config.durableRuntimeEnabled) {
       throw new HarnessError('NOT_SUPPORTED', 'the pi-durable agent runtime is off on this instance', 400, false);
+    }
+    // A lineage the previous durable engine wrote is sealed; its files stay as that engine left them.
+    // A retry of a continuation accepted before the upgrade is left to the reservation, which
+    // replays the agent it created (or refuses a different payload) instead of refusing the lineage.
+    if (continueFrom !== undefined && runtime === 'pi-durable'
+      && !this.repository.findByIdempotency(ownerId, workspace.id, input.idempotencyKey as string)
+      && await this.durableSessions.isSealed(this.repository.lineageRoot(continueFrom))) {
+      throw sealedLineageError();
     }
     if (continueFrom !== undefined && runtime === 'pi-coding' && !this.config.sessionPersistenceEnabled) {
       throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
@@ -3587,17 +3595,20 @@ export class AgentManager {
   private sessionStatus(record: AgentRecord) {
     const session = this.repository.findSession(record.id);
     if (!session) return {};
+    // A durable lineage the previous engine wrote is sealed on this release, though its row is kept
+    // as it was, so that a rollback to that engine can still continue it.
+    const sealed = record.runtime === 'pi-durable' && this.durableSessions.sealedLineage(this.repository.lineageRoot(record.id));
     return {
       session: {
         persisted: session.state !== 'PURGED',
-        continuable: session.state === 'SEALED' && session.continuable,
+        continuable: session.state === 'SEALED' && session.continuable && !sealed,
         messages: session.messageCount,
         bytes: session.bytes
       },
       // A run is never resumed in place; a sealed session is continued by a new agent. Only a
       // durable agent can leave unfinished work that the continuation resumes, and only while the
       // session can still be continued.
-      run: { resumable: record.runtime === 'pi-durable' && session.runResumable && session.continuable },
+      run: { resumable: record.runtime === 'pi-durable' && session.runResumable && session.continuable && !sealed },
       continuedFrom: session.continuedFrom
     };
   }

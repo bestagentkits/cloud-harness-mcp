@@ -5,14 +5,13 @@ import {
   defineExtension,
   Harness,
   section,
-  watchEvents,
-  type AgentEvent,
-  type AgentEventStream,
   type Conversation,
+  type ConversationView,
+  type ConversationWatch,
   type ModelRef,
   type SettledSubmissionRecord
 } from '@earendil-works/pi-durable';
-import { DurableEventProjector, usageFromState, usageSince } from './events.js';
+import { DurableViewProjector, usageFromState, usageSince } from './events.js';
 import { createGatewayProvider, GATEWAY_PROVIDER_ID } from './gateway-provider.js';
 import {
   ZERO_USAGE,
@@ -38,8 +37,11 @@ const EXTENSION_NAME = 'cloud-harness-proxy';
 const SHUTDOWN_STEP_MS = 5_000;
 const MAX_PENDING_MESSAGES = 64;
 const MAX_PENDING_MESSAGE_BYTES = 512 * 1024;
-// Every progress commit is a storage round trip to the runner.
+// Progress commits (a streaming answer, running tool output) are deferred by the engine: they reach
+// storage, one round trip to the runner each, together with the next commit of the run or after
+// PROGRESS_PERSIST_WITHIN_MS, so a crash loses at most about that much streamed content.
 const PROGRESS_INTERVAL_MS = 500;
+const PROGRESS_PERSIST_WITHIN_MS = 1_000;
 
 export interface DurableWorkerOptions {
   /** Model access; defaults to a catalog holding only the gateway provider. Tests pass a faux provider. */
@@ -49,7 +51,8 @@ export interface DurableWorkerOptions {
   readonly storage?: RemoteStorageOptions;
   /**
    * Minimum time between commits of a streaming response's partial message; defaults to
-   * `PROGRESS_INTERVAL_MS`. How many land depends on how long the stream takes, so a caller that
+   * `PROGRESS_INTERVAL_MS`. Such a commit is stored once `PROGRESS_PERSIST_WITHIN_MS` passed without
+   * another commit of the run, so how many land depends on how long the stream takes; a caller that
    * counts storage rows raises it past any stream to count only the commits every run makes.
    */
   readonly partialIntervalMs?: number;
@@ -93,11 +96,11 @@ class DurableAgentWorker implements DurableWorker {
   readonly #storage: RemoteStorage;
   readonly #broker: DurableToolBroker;
   readonly #run: { readonly context: Context; readonly cancel: (reason?: unknown) => void };
-  readonly #projector: DurableEventProjector;
+  readonly #projector: DurableViewProjector;
   #deadline: NodeJS.Timeout | undefined;
   #harness: Harness | undefined;
   #root: Conversation | undefined;
-  #events: AgentEventStream | undefined;
+  #watch: ConversationWatch | undefined;
   #sequence = 0;
   #baseline: Usage | undefined;
   #lastUsage: Usage = ZERO_USAGE;
@@ -114,7 +117,7 @@ class DurableAgentWorker implements DurableWorker {
     this.#start = start;
     this.#options = options;
     this.#run = withCancel(BACKGROUND_CONTEXT);
-    this.#projector = new DurableEventProjector(io.redactor, Math.max(1, Math.floor((start.limits.maxEventBytes - 192) / 6)));
+    this.#projector = new DurableViewProjector(io.redactor, Math.max(1, Math.floor((start.limits.maxEventBytes - 192) / 6)));
     this.#storage = new RemoteStorage((record) => io.sendStorage(record), options.storage);
     this.#broker = new DurableToolBroker((record) => this.#emit(record), io.redactor, start.limits.maxToolResultBytes);
   }
@@ -172,7 +175,7 @@ class DurableAgentWorker implements DurableWorker {
       const harness = await this.#open(context);
       this.#harness = harness;
       void harness.closed.then((end) => {
-        if (end.reason !== 'failed') return;
+        if (end.kind !== 'failed') return;
         // The runner refuses commits once the session store is over its size cap.
         if (this.#storage.lastError instanceof StorageRpcError && this.#storage.lastError.code === 'limit') {
           void this.#stop('LIMIT_EXCEEDED', 'agent session storage exceeded its size limit');
@@ -189,9 +192,13 @@ class DurableAgentWorker implements DurableWorker {
       });
       this.#root = root;
       this.#baseline = usageFromState(await harness.usage(context));
-      const events = await watchEvents(harness, root.id, context);
-      this.#events = events;
-      events.start(async (batch) => this.#onEvents(batch));
+      // The first revision is the baseline: what a continued session holds already is history.
+      const watch = await root.watch(context);
+      this.#watch = watch;
+      this.#projector.project(watch.value);
+      watch.start(async (call) => {
+        if (call.kind === 'value') await this.#onView(call.value);
+      });
       if (this.#stopping) return;
       // A continuation opens its predecessor's session. A cancelled predecessor's unfinished tasks
       // are cancelled, never continued; any other predecessor's resume, and the new prompt follows.
@@ -245,7 +252,11 @@ class DurableAgentWorker implements DurableWorker {
         retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 },
         // Background compaction would race the run's own requests for the same lease, so it stays off.
         compaction: { ...compactionPolicy(this.#start.model.contextWindow, this.#start.model.maxTokens), backgroundTokens: 0 },
-        progress: { partialIntervalMs: this.#options.partialIntervalMs ?? PROGRESS_INTERVAL_MS, outputIntervalMs: PROGRESS_INTERVAL_MS }
+        progress: {
+          partialIntervalMs: this.#options.partialIntervalMs ?? PROGRESS_INTERVAL_MS,
+          outputIntervalMs: PROGRESS_INTERVAL_MS,
+          persistWithinMs: PROGRESS_PERSIST_WITHIN_MS
+        }
       },
       onReport: () => undefined
     }, context);
@@ -297,17 +308,21 @@ class DurableAgentWorker implements DurableWorker {
     });
   }
 
-  async #onEvents(batch: readonly AgentEvent[]): Promise<void> {
-    for (const event of batch) {
+  async #onView(view: ConversationView): Promise<void> {
+    if (this.#stopping) return;
+    const { events, usageAfter } = this.#projector.project(view);
+    for (const [index, projected] of events.entries()) {
+      if (index === usageAfter) await this.#emitUsage();
       if (this.#stopping) return;
-      for (const projected of this.#projector.project(event)) {
-        this.#emit({ type: 'event', sequence: ++this.#sequence, event: projected });
-      }
-      if (event.type === 'turn_end' || event.type === 'run_end') {
-        await this.#refreshUsage();
-        if (!this.#stopping) this.#emit({ type: 'usage', sequence: ++this.#sequence, usage: this.#lastUsage });
-      }
+      this.#emit({ type: 'event', sequence: ++this.#sequence, event: projected });
     }
+    if (usageAfter === events.length) await this.#emitUsage();
+  }
+
+  /** The run's usage so far, after the turn that just ended. */
+  async #emitUsage(): Promise<void> {
+    await this.#refreshUsage();
+    if (!this.#stopping) this.#emit({ type: 'usage', sequence: ++this.#sequence, usage: this.#lastUsage });
   }
 
   async #refreshUsage(): Promise<void> {
@@ -348,7 +363,7 @@ class DurableAgentWorker implements DurableWorker {
     clearTimeout(this.#deadline);
     this.#broker.cancelAll(error ?? 'agent session ended');
     await bounded(this.#refreshUsage(), SHUTDOWN_STEP_MS);
-    if (this.#events) await bounded(this.#events.stop(), SHUTDOWN_STEP_MS);
+    if (this.#watch) await bounded(this.#watch.stop(), SHUTDOWN_STEP_MS);
     if (this.#harness) await bounded(this.#harness.close(BACKGROUND_CONTEXT), SHUTDOWN_STEP_MS);
     this.#run.cancel(new Error('agent session ended'));
     this.#storage.shutdown(new Error('agent session ended'));
