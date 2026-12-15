@@ -1,3 +1,10 @@
+# [2.9.0-beta.5](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.4...v2.9.0-beta.5) (2026-12-15)
+
+
+### Bug Fixes
+
+* **dashboard:** darken the light-theme warning tone to reach AA contrast ([#834](https://github.com/bestagentkits/cloud-harness-mcp/issues/834)) ([b1e7ed8](https://github.com/bestagentkits/cloud-harness-mcp/commit/b1e7ed82e11c5f4c802a6120a6a93f32ab27be50))
+
 # [2.9.0-beta.4](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.3...v2.9.0-beta.4) (2026-12-15)
 
 
