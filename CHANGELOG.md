@@ -1,3 +1,10 @@
+# [2.9.0-beta.4](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.3...v2.9.0-beta.4) (2026-12-15)
+
+
+### Features
+
+* **dashboard:** port the persistent terminal dock and Terminal Hub to React ([#833](https://github.com/bestagentkits/cloud-harness-mcp/issues/833)) ([b336229](https://github.com/bestagentkits/cloud-harness-mcp/commit/b336229d9bb463ef70febfdd92b75e8a4ff9583e)), closes [#701](https://github.com/bestagentkits/cloud-harness-mcp/issues/701)
+
 # [2.9.0-beta.3](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.2...v2.9.0-beta.3) (2026-12-15)
 
 
