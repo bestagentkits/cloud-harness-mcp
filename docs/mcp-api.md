@@ -1138,6 +1138,12 @@ agent keeps its session in a runner-side store shared by its whole
   because of the write-ahead log does not count. A run ended by an aggregate
   session byte budget stays continuable; its continuation succeeds once the
   budget frees up.
+- A durable agent whose session an earlier durable engine release wrote
+  (Pi Durable 1.3.0) is sealed: it reports `session.continuable: false` and
+  `run.resumable: false`, and a `continueFrom` of it is `NOT_SUPPORTED`; start
+  a new agent instead. Its store is kept until its workspace closes or
+  retention purges it, so a runner rollback can still continue it
+  ([operations](operations.md#durable-engine-upgrade-pi-durable-130-to-17-and-rollback)).
 - A continuation resumes that unfinished work before the new `prompt`. A tool
   call the run left in flight is asked of the runner again under its original
   request ID, so the effect ledger below settles it: the model gets the stored

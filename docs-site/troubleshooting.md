@@ -505,6 +505,7 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 1. Without the flag, spawn a new agent and include what it needs from the earlier one in its prompt. Omit `runtime` to use the default engine.
 2. Otherwise ask the operator to enable the flag; see [Environment Variables](/reference/environment-variables). An agent that ran while persistence was off has no stored session and cannot be continued later (`CONFLICT`).
 3. A durable agent that ends `FAILED` with `the durable agent runtime is not installed in this agent image` needs an agent image built with `INCLUDE_DURABLE_RUNTIME=true`; this is an operator fix.
+4. `this durable agent session was written by an earlier durable engine (Pi Durable 1.3.0) and is sealed on this release` means the agent ran before the instance upgraded its durable engine. Its session cannot be continued; its `agent_status` reports `session.continuable: false`. Spawn a new agent and restate the context in its prompt.
 
 ---
 

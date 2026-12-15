@@ -30,7 +30,8 @@ The production defaults place:
   and audit state at
   `/var/lib/cloud-harness/state/cloud-harness.db`, with the session databases
   of the opt-in [durable agent engine](#durable-agent-engine) beside it in
-  `agent-sessions/`;
+  `agent-sessions-v2/` (and, from releases before the engine upgrade, the
+  sealed lineages in `agent-sessions/`);
 - active workspace clones below `/var/lib/cloud-harness/jobs`;
 - retained artifact payloads below `/var/lib/cloud-harness/artifacts`;
 - release-time recovery sets below `/var/lib/cloud-harness/backups`; and
@@ -566,7 +567,7 @@ flags are described in [configuration](configuration.md#managed-agents).
 Enable a flag on one instance before any other, in this order:
 
 1. Back up the runner state as for any upgrade; the flags write new rows and,
-   for the durable engine, files under `agent-sessions/`.
+   for the durable engine, files under `agent-sessions-v2/`.
 2. Set `AGENT_SESSION_PERSISTENCE_ENABLED=true` (and, only when durable agents
    are wanted, follow the durable steps below), then restart the runner.
 3. In a disposable `network-none` workspace, run a small agent on a cheap
@@ -577,7 +578,7 @@ Enable a flag on one instance before any other, in this order:
 4. Cancel a running agent and confirm that it ends `CANCELLED` (or
    `INTERRUPTED` after a runner restart), never `SUCCEEDED`.
 5. Close the workspace and confirm that its sessions and, for durable agents,
-   its `agent-sessions/<lineage>.sqlite` files are gone.
+   its `agent-sessions-v2/<lineage>.sqlite` files are gone.
 
 The live benchmark run recorded in the ADR exercised steps 2 to 4 on a local
 Compose stack. A production canary is an owner decision and follows the
@@ -620,8 +621,8 @@ still blocks v14, and a durable agent's record still blocks v16. To step down
 without data loss, turn the flags off, close the affected workspaces (which
 deletes their sessions, receipts, and lineage databases), and wait until their
 agent records are compacted after `AGENT_RETENTION_SECONDS`. Otherwise the
-downgrade needs data loss allowed. Delete `agent-sessions/` after a downgrade
-below v17.
+downgrade needs data loss allowed. Delete `agent-sessions/` and
+`agent-sessions-v2/` after a downgrade below v17.
 
 ### Durable agent engine
 
@@ -642,7 +643,7 @@ image. To offer it:
 
 With the flag on but the default image, each durable run fails at start with an
 error that names the build argument. Lineage databases live in
-`agent-sessions/` beside the state database, are part of runner state, and
+`agent-sessions-v2/` beside the state database, are part of runner state, and
 follow its backup; closing a workspace deletes them. Turning the engine off
 follows the [kill switch](#kill-switch-and-rollback).
 
@@ -651,8 +652,61 @@ unfinished work. A rollback to a v16 runner needs
 `downgradeStateSchemaToV16` from
 [`apps/runner/src/principal-store.ts`](../apps/runner/src/principal-store.ts),
 which refuses while durable agents exist unless data loss is allowed; the
-older runner would treat them as coding agents. Delete `agent-sessions/` after
-such a downgrade.
+older runner would treat them as coding agents. Delete `agent-sessions/` and
+`agent-sessions-v2/` after such a downgrade.
+
+### Durable engine upgrade (Pi Durable 1.3.0 to 1.7) and rollback
+
+Releases up to the engine upgrade ran Pi Durable 1.3.0 and kept each lineage
+database in `agent-sessions/`. The upgraded runner runs Pi Durable 1.7 and keeps
+new lineages in `agent-sessions-v2/`, whose `store-version.json` marker names
+store version 2. Pi Durable 1.7 migrates a SQLite database it opens to a schema
+that 1.3.0 refuses to open, so the runner never opens a 1.3.0 database. The
+store, its marker check, and the refusals are owned by
+[`apps/runner/src/durable-session-store.ts`](../apps/runner/src/durable-session-store.ts).
+
+- **1.3.0 lineages are sealed, not migrated.** The runner measures them toward
+  the session byte budgets and deletes them when their workspace closes or
+  retention purges them, but it never opens, copies, or writes them. Their
+  agents report `session.continuable: false` and `run.resumable: false`, and a
+  `continueFrom` of one is refused with `NOT_SUPPORTED`. The runner does not
+  write this to the state database, so a rolled-back runner sees the rows as
+  they were.
+- **Unknown stores fail closed.** With the durable engine on, the runner refuses
+  to start when `agent-sessions-v2/` carries a marker of another format or
+  version, and refuses to open databases there that have no marker. The error
+  names the directory. With the engine off it only measures the files, as for
+  any store.
+
+Copying each 1.3.0 lineage into the new store was not chosen. It could only be
+verified against the schema, not against continuing a real 1.3.0 session on
+1.7, and a lineage is a single agent's session, so starting a new agent is a
+cheap replacement.
+
+**Before deploying (owner).** Check production for live durable lineages and
+drain or seal them first. The engine is off by default, so this matters only
+where `AGENT_DURABLE_RUNTIME_ENABLED=true`.
+
+1. List durable agents that are not terminal, or whose sessions are still
+   continuable, from the state database. For example:
+   `SELECT id, status FROM agents WHERE runtime='pi-durable' AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED','TIMED_OUT','LIMIT_EXCEEDED','INTERRUPTED');`
+   Also check `ls /var/lib/cloud-harness/state/agent-sessions/` for lineage
+   databases.
+2. Let running durable agents finish, or cancel them with `agent_cancel`. A
+   lineage whose work must go on is continued before the deploy. After the
+   deploy it can no longer be continued; start a new agent for that work.
+3. Back up the state database and `agent-sessions/` as for any upgrade.
+
+**Rollback.** Redeploy the previous release. Its runner reads `agent-sessions/`
+only, so every 1.3.0 lineage that was not deleted (by its workspace closing or
+by retention) is continuable again, byte for byte as before. Lineages created
+on 1.7 stay in `agent-sessions-v2/` and are invisible to the older runner: it
+neither counts them toward the session budgets nor deletes them with their
+workspace, and a `continueFrom` of such an agent starts an empty session rather
+than resuming it. Drain durable agents before rolling back for the same reason.
+After a roll-forward, remove `agent-sessions-v2/` lineages of workspaces closed
+while rolled back by hand, or leave them to the next workspace close or purge
+that names them.
 
 State schema v18 adds the `note` and `runbook` kinds, the `repository` scope
 and the link from a knowledge copy to its legacy memory note
