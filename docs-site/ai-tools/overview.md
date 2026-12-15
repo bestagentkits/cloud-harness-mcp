@@ -129,7 +129,8 @@ follow-up is a new agent that your AI tool briefs again. When the operator turns
 persistence, your tool can pass `continueFrom` with an ended agent's ID, and the new agent starts
 with that agent's conversation on the same model profile. An opt-in durable engine
 (`runtime: "pi-durable"`) is available for long tasks that may be interrupted; leave `runtime`
-out otherwise. Both are off unless the operator enables them, and a stopped agent is never
+out otherwise. After a crash, the streamed text and tool output in a durable agent's logs can be
+up to about one second ahead of its stored session, so a continuation may not repeat it exactly. Both are off unless the operator enables them, and a stopped agent is never
 reported as successful. Field details are in the [tool reference](/reference/tools#agent-spawn),
 and the errors you may see are in [Troubleshooting](/troubleshooting#_32-agent-spawn-returns-not-supported-for-continuefrom-or-runtime-pi-durable).
 

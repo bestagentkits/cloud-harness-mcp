@@ -1144,6 +1144,13 @@ agent keeps its session in a runner-side store shared by its whole
   a new agent instead. Its store is kept until its workspace closes or
   retention purges it, so a runner rollback can still continue it
   ([operations](operations.md#durable-engine-upgrade-pi-durable-130-to-17-and-rollback)).
+- Streamed progress (answer text and running tool output) is stored in
+  batches, at most about 1 s after it was streamed, while tool calls, their
+  results, and anything else that changes the session are stored before they
+  take effect. After a runner or agent crash, `agent_logs` and the agent's
+  events can therefore show up to about 1 s of streamed text or tool output
+  that the stored session lacks, and a continuation may answer differently
+  from what was already streamed.
 - A continuation resumes that unfinished work before the new `prompt`. A tool
   call the run left in flight is asked of the runner again under its original
   request ID, so the effect ledger below settles it: the model gets the stored

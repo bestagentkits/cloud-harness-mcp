@@ -690,7 +690,10 @@ where `AGENT_DURABLE_RUNTIME_ENABLED=true`.
 1. List durable agents that are not terminal, or whose sessions are still
    continuable, from the state database. For example:
    `SELECT id, status FROM agents WHERE runtime='pi-durable' AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED','TIMED_OUT','LIMIT_EXCEEDED','INTERRUPTED');`
-   Also check `ls /var/lib/cloud-harness/state/agent-sessions/` for lineage
+   lists the unfinished ones, and
+   `SELECT a.id, a.status FROM agents a JOIN agent_sessions s ON s.agent_id = a.id WHERE a.runtime='pi-durable' AND s.state='SEALED' AND s.continuable=1 AND NOT EXISTS (SELECT 1 FROM agent_sessions c WHERE c.continued_from = a.id);`
+   lists the finished ones that can still be continued (a sealed session with
+   no successor yet). These are the lineages the upgrade seals. Also check `ls /var/lib/cloud-harness/state/agent-sessions/` for lineage
    databases.
 2. Let running durable agents finish, or cancel them with `agent_cancel`. A
    lineage whose work must go on is continued before the deploy. After the
