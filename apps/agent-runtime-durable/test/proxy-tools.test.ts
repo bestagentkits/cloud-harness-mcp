@@ -63,7 +63,8 @@ describe('durable view projection', () => {
   const toolResult = (toolCallId: string, toolName: string, isError: boolean) => ({
     role: 'toolResult' as const, toolCallId, toolName, content: [{ type: 'text' as const, text: 'out' }], isError, timestamp: 0
   });
-  const entry = (id: number, message: unknown) => ({ id, conversationId: 1, kind: 'pi.entry', model: [message] });
+  /** An appended entry; `byTaskId` is the task that wrote it: the run task for answers, a tool task for results. */
+  const entry = (id: number, message: unknown, byTaskId?: number) => ({ id, conversationId: 1, kind: 'pi.entry', model: [message], ...(byTaskId === undefined ? {} : { byTaskId }) });
   /** One revision of the root conversation's view, as `Conversation.watch()` delivers it. */
   const view = (entries: unknown[], live: Record<string, unknown> = {}, inbox: unknown[] = []) => ({
     conversation: { id: 1 },
@@ -145,7 +146,7 @@ describe('durable view projection', () => {
     const slot = (callId: string) => ({ callId, name: 'exec_run', status: 'running' });
     p.project(view([], { run: run(5), tools: [slot('call-1'), slot('call-2')] }));
     // call-1 has a result; call-2 left the round without one. The new turn has already answered.
-    const next = p.project(view([entry(2, toolResult('call-1', 'exec_run', false)), entry(3, assistant('Next step.'))], { run: run(9) }));
+    const next = p.project(view([entry(2, toolResult('call-1', 'exec_run', false), 6), entry(3, assistant('Next step.'), 9)], { run: run(9) }));
     expect(next).toEqual({
       events: [
         { kind: 'tool', phase: 'ended', toolCallId: 'call-1', name: 'exec_run', isError: false },
@@ -155,6 +156,48 @@ describe('durable view projection', () => {
         { kind: 'text_delta', text: 'Next step.' }
       ],
       usageAfter: 3
+    });
+  });
+
+  it('starts the new turn at its own answer when a fold also carries that answer\'s tool round', () => {
+    const p = projector();
+    const run = (taskId: number) => ({ taskId, inputs: [], turns: 0 });
+    p.project(view([], { run: run(9) }));
+    p.project(view([], { run: run(9), tools: [{ callId: 'call-1', name: 'exec_run', status: 'running' }] }));
+    // The run task changes only after a tool round, so the next answer and its whole round can be
+    // appended before the listener sees the new task: the answer and call-2 belong to turn 14.
+    const toolCall = { ...assistant('turn M says'), content: [{ type: 'text', text: 'turn M says' }, { type: 'toolCall', id: 'call-2', name: 'exec_run', arguments: {} }] };
+    const next = p.project(view([
+      entry(13, toolResult('call-1', 'exec_run', false), 12),
+      entry(15, toolCall, 14),
+      entry(17, toolResult('call-2', 'exec_run', false), 16)
+    ], { run: run(14), tools: [{ callId: 'call-2', name: 'exec_run', status: 'done', entry: 17 }] }));
+    expect(next).toEqual({
+      events: [
+        { kind: 'tool', phase: 'ended', toolCallId: 'call-1', name: 'exec_run', isError: false },
+        { kind: 'lifecycle', phase: 'turn_ended' },
+        { kind: 'lifecycle', phase: 'turn_started' },
+        { kind: 'text_delta', text: 'turn M says' },
+        { kind: 'tool', phase: 'started', toolCallId: 'call-2', name: 'exec_run' },
+        { kind: 'tool', phase: 'ended', toolCallId: 'call-2', name: 'exec_run', isError: false }
+      ],
+      usageAfter: 2
+    });
+  });
+
+  it('closes a text-only turn with its answer when queued input starts the next task', () => {
+    const p = projector();
+    const run = (taskId: number) => ({ taskId, inputs: [], turns: 0 });
+    p.project(view([], { run: run(5) }));
+    // Turn 5 answered without tools; the new task 9 has written nothing yet.
+    const next = p.project(view([entry(6, assistant('turn N answer'), 5)], { run: run(9) }));
+    expect(next).toEqual({
+      events: [
+        { kind: 'text_delta', text: 'turn N answer' },
+        { kind: 'lifecycle', phase: 'turn_ended' },
+        { kind: 'lifecycle', phase: 'turn_started' }
+      ],
+      usageAfter: 2
     });
   });
 

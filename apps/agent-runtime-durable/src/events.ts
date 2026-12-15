@@ -37,16 +37,15 @@ function queueCounts(view: ConversationView): { steering: number; followUp: numb
 }
 
 /**
- * How many leading appended entries belong to the turn that just ended: up to its last tool result.
- * A turn ends with its tool round, so results always close the previous turn; what follows them
- * (the next answer) belongs to the turn that started.
+ * How many leading appended entries belong to the turn that just ended. The run task changes only
+ * after a turn's tool round, so that round's results are appended under their tool tasks while the
+ * old run task still runs, and the next turn's answer is appended under the new run task, together
+ * with that answer's own tool round. The new turn therefore begins at the first entry the new run
+ * task wrote; when it has written none, every appended entry closes the previous turn.
  */
-function closingEntries(entries: readonly EntryRecord[]): number {
-  let split = 0;
-  entries.forEach((entry, index) => {
-    if (entry.model?.some((message) => message.role === 'toolResult')) split = index + 1;
-  });
-  return split;
+function closingEntries(entries: readonly EntryRecord[], runTask: number): number {
+  const index = entries.findIndex((entry) => entry.byTaskId === runTask);
+  return index === -1 ? entries.length : index;
 }
 
 /** What the projector has already reported of one tool call. */
@@ -116,9 +115,9 @@ export class DurableViewProjector {
     if (this.#runTask === undefined && (running !== undefined || answered)) {
       events.push({ kind: 'lifecycle', phase: 'started' }, { kind: 'lifecycle', phase: 'turn_started' });
     } else if (this.#runTask !== undefined && running !== undefined && running !== this.#runTask) {
-      // A folded revision can carry the end of the previous turn's tool round: its result entries,
-      // and calls that left the round without one. They close inside the turn that ran them.
-      const split = closingEntries(appended);
+      // A folded revision can carry the end of the previous turn: its answer, its tool round's result
+      // entries, and calls that left the round without one. They close inside the turn that ran them.
+      const split = closingEntries(appended, running);
       for (const entry of appended.slice(0, split)) events.push(...this.#entry(entry));
       this.#endUnlisted(listed, events);
       events.push({ kind: 'lifecycle', phase: 'turn_ended' });
