@@ -36,6 +36,19 @@ function queueCounts(view: ConversationView): { steering: number; followUp: numb
   };
 }
 
+/**
+ * How many leading appended entries belong to the turn that just ended: up to its last tool result.
+ * A turn ends with its tool round, so results always close the previous turn; what follows them
+ * (the next answer) belongs to the turn that started.
+ */
+function closingEntries(entries: readonly EntryRecord[]): number {
+  let split = 0;
+  entries.forEach((entry, index) => {
+    if (entry.model?.some((message) => message.role === 'toolResult')) split = index + 1;
+  });
+  return split;
+}
+
 /** What the projector has already reported of one tool call. */
 interface ToolProgress {
   readonly name: ProxyOperation;
@@ -43,10 +56,15 @@ interface ToolProgress {
   ended: boolean;
 }
 
-/** What one view revision projected to: caller-safe events, and whether a turn or the run ended. */
+/**
+ * What one view revision projected to: caller-safe events, and, when a turn or the run ended, how
+ * many of them come before the usage record. The usage of an ended turn goes right after its
+ * `turn_ended`, before the next `turn_started` or `settled`, so a reader that charges usage to the
+ * model call that just ended (the trace recorder) sees it before the next call opens.
+ */
 export interface ViewProjection {
   readonly events: SafeEvent[];
-  readonly boundary: boolean;
+  readonly usageAfter: number | undefined;
 }
 
 /**
@@ -86,29 +104,32 @@ export class DurableViewProjector {
       this.#retryAt = live.generation?.retry?.at;
       for (const slot of live.tools ?? []) this.#trackSlot(slot, []);
       this.#streamed = assistantText(live.generation?.message as Message | undefined) ?? '';
-      return { events: [], boundary: false };
+      return { events: [], usageAfter: undefined };
     }
     const events: SafeEvent[] = [];
     const appended = view.entries.filter((entry) => entry.id > this.#lastEntry);
     if (appended.length > 0) this.#lastEntry = appended.at(-1)!.id;
     const running = live.run?.taskId;
+    const listed = new Set((live.tools ?? []).map((slot) => slot.callId));
     const answered = appended.some((entry) => entry.model?.some((message) => message.role === 'assistant'));
-    let boundary = false;
+    let usageAfter: number | undefined;
     if (this.#runTask === undefined && (running !== undefined || answered)) {
       events.push({ kind: 'lifecycle', phase: 'started' }, { kind: 'lifecycle', phase: 'turn_started' });
     } else if (this.#runTask !== undefined && running !== undefined && running !== this.#runTask) {
-      events.push({ kind: 'lifecycle', phase: 'turn_ended' }, { kind: 'lifecycle', phase: 'turn_started' });
-      boundary = true;
+      // A folded revision can carry the end of the previous turn's tool round: its result entries,
+      // and calls that left the round without one. They close inside the turn that ran them.
+      const split = closingEntries(appended);
+      for (const entry of appended.slice(0, split)) events.push(...this.#entry(entry));
+      this.#endUnlisted(listed, events);
+      events.push({ kind: 'lifecycle', phase: 'turn_ended' });
+      usageAfter = events.length;
+      events.push({ kind: 'lifecycle', phase: 'turn_started' });
+      appended.splice(0, split);
     }
     for (const entry of appended) events.push(...this.#entry(entry));
     for (const slot of live.tools ?? []) this.#trackSlot(slot, events);
     // A call whose slot left the round without a result (an aborted run) still ends for the caller.
-    const listed = new Set((live.tools ?? []).map((slot) => slot.callId));
-    for (const [callId, progress] of this.#tools) {
-      if (listed.has(callId)) continue;
-      if (!progress.ended) events.push({ kind: 'tool', phase: 'ended', toolCallId: boundedEventId(callId), name: progress.name });
-      this.#tools.delete(callId);
-    }
+    this.#endUnlisted(listed, events);
     events.push(...this.#partial(live.generation?.message as Message | undefined));
     const retry = live.generation?.retry;
     if (retry && retry.at !== this.#retryAt) events.push({ kind: 'notice', message: this.#redactor.text(retry.error, this.#maxEventBytes) });
@@ -117,11 +138,21 @@ export class DurableViewProjector {
     if (queue.steering !== this.#queue.steering || queue.followUp !== this.#queue.followUp) events.push({ kind: 'queue', ...queue });
     this.#queue = queue;
     if ((this.#runTask !== undefined || events.some((event) => event.kind === 'lifecycle' && event.phase === 'started')) && running === undefined) {
-      events.push({ kind: 'lifecycle', phase: 'turn_ended' }, { kind: 'lifecycle', phase: 'settled' });
-      boundary = true;
+      events.push({ kind: 'lifecycle', phase: 'turn_ended' });
+      usageAfter = events.length;
+      events.push({ kind: 'lifecycle', phase: 'settled' });
     }
     this.#runTask = running;
-    return { events, boundary };
+    return { events, usageAfter };
+  }
+
+  /** Ends every reported call whose slot is no longer in the round. */
+  #endUnlisted(listed: ReadonlySet<string>, events: SafeEvent[]): void {
+    for (const [callId, progress] of this.#tools) {
+      if (listed.has(callId)) continue;
+      if (!progress.ended) events.push({ kind: 'tool', phase: 'ended', toolCallId: boundedEventId(callId), name: progress.name });
+      this.#tools.delete(callId);
+    }
   }
 
   /** An appended entry: an answer's text not streamed yet, and the end of the tool call a result settles. */

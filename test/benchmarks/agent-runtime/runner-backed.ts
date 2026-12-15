@@ -31,7 +31,7 @@ import type { AgentGatewayControl, AgentLeaseGrant, AgentLeaseRevocation, Gatewa
 import type { AgentLaunchSpec, AgentLauncher, AgentRuntimeProcess } from '../../../apps/runner/src/agent-launcher.js';
 import { AgentManager, type AgentToolExecutor } from '../../../apps/runner/src/agent-manager.js';
 import { AgentStateRepository } from '../../../apps/runner/src/agent-state-repository.js';
-import { DurableSessionStore } from '../../../apps/runner/src/durable-session-store.js';
+import { DURABLE_STORE_DIRECTORY, DurableSessionStore } from '../../../apps/runner/src/durable-session-store.js';
 import { ModelSpendLedger } from '../../../apps/runner/src/model-spend-ledger.js';
 import { StateStore, type WorkspaceRecord } from '../../../apps/runner/src/state-store.js';
 import {
@@ -300,7 +300,7 @@ async function settle(condition: () => boolean, what: string): Promise<void> {
 /** One runner state database and the runner processes that use it, for one workspace. */
 class BenchRunner {
   readonly directory = mkdtempSync(join(tmpdir(), 'agent-runtime-bench-'));
-  readonly sessionsDir = join(this.directory, 'agent-sessions');
+  readonly sessionsDir = join(this.directory, DURABLE_STORE_DIRECTORY);
   readonly store = new StateStore(join(this.directory, 'state.db'));
   readonly ownerId = this.store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
   readonly record = workspaceRecord(this.ownerId);

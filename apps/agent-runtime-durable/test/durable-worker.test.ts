@@ -127,6 +127,30 @@ describe('durable worker', () => {
     expect(JSON.stringify(records)).not.toContain(LEASE);
   });
 
+  it('reports each turn\'s usage after it ends and before the next turn starts', async () => {
+    const { worker, records, terminal } = await run(startRecord(), [
+      fauxAssistantMessage(fauxToolCall('files_read', { path: 'a.md' }, { id: 'call-1' }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage(fauxToolCall('files_read', { path: 'b.md' }, { id: 'call-2' }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage('Both files read.')
+    ], (request, deliver) => {
+      deliver({ type: 'tool_result', requestId: request.requestId as string, final: true, isError: false, content: [{ type: 'text', text: 'text' }] });
+    });
+    expect((await terminal).state).toBe('SUCCEEDED');
+    await worker.completion;
+    const sequence = records.flatMap((record) => {
+      if (record.type === 'usage') return ['usage'];
+      if (record.type !== 'event') return [];
+      const event = record.event as { kind: string; phase?: string; toolCallId?: string };
+      if (event.kind === 'lifecycle') return [event.phase as string];
+      return event.kind === 'tool' && event.phase !== 'updated' ? [`tool:${event.phase}:${event.toolCallId}`] : [];
+    });
+    expect(sequence).toEqual([
+      'started', 'turn_started', 'tool:started:call-1', 'tool:ended:call-1', 'turn_ended', 'usage',
+      'turn_started', 'tool:started:call-2', 'tool:ended:call-2', 'turn_ended', 'usage',
+      'turn_started', 'turn_ended', 'usage', 'settled'
+    ]);
+  });
+
   it('reports a failed tool call to the model and still completes', async () => {
     const { terminal, records } = await run(startRecord(), [
       fauxAssistantMessage(fauxToolCall('files_write', { path: 'a.txt', content: 'x' }, { id: 'call-1' }), { stopReason: 'toolUse' }),

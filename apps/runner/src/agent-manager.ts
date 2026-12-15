@@ -835,7 +835,11 @@ export class AgentManager {
       throw new HarnessError('NOT_SUPPORTED', 'the pi-durable agent runtime is off on this instance', 400, false);
     }
     // A lineage the previous durable engine wrote is sealed; its files stay as that engine left them.
-    if (continueFrom !== undefined && runtime === 'pi-durable' && await this.durableSessions.isSealed(this.repository.lineageRoot(continueFrom))) {
+    // A retry of a continuation accepted before the upgrade is left to the reservation, which
+    // replays the agent it created (or refuses a different payload) instead of refusing the lineage.
+    if (continueFrom !== undefined && runtime === 'pi-durable'
+      && !this.repository.findByIdempotency(ownerId, workspace.id, input.idempotencyKey as string)
+      && await this.durableSessions.isSealed(this.repository.lineageRoot(continueFrom))) {
       throw sealedLineageError();
     }
     if (continueFrom !== undefined && runtime === 'pi-coding' && !this.config.sessionPersistenceEnabled) {

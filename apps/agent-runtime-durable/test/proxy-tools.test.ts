@@ -74,7 +74,7 @@ describe('durable view projection', () => {
 
   it('treats the first revision as history, so a continued session reports only new work', () => {
     const projection = projector().project(view([entry(1, assistant('earlier answer'))], { run: { taskId: 5, inputs: [], turns: 0 } }));
-    expect(projection).toEqual({ events: [], boundary: false });
+    expect(projection).toEqual({ events: [], usageAfter: undefined });
   });
 
   it('sends a streamed answer once and the unstreamed rest when it is committed', () => {
@@ -89,7 +89,7 @@ describe('durable view projection', () => {
     const settled = p.project(view([entry(2, assistant('Hello world'))]));
     expect(settled).toEqual({
       events: [{ kind: 'text_delta', text: 'world' }, { kind: 'lifecycle', phase: 'turn_ended' }, { kind: 'lifecycle', phase: 'settled' }],
-      boundary: true
+      usageAfter: 2
     });
   });
 
@@ -111,7 +111,7 @@ describe('durable view projection', () => {
         { kind: 'lifecycle', phase: 'turn_ended' },
         { kind: 'lifecycle', phase: 'settled' }
       ],
-      boundary: true
+      usageAfter: 6
     });
   });
 
@@ -129,12 +129,32 @@ describe('durable view projection', () => {
     const next = p.project(view([entry(2, toolResult('call-1', 'exec_run', false))], { run: run(9) }, [{ id: 7, mode: 'steer', content: 'x' }]));
     expect(next).toEqual({
       events: [
+        { kind: 'tool', phase: 'ended', toolCallId: 'call-1', name: 'exec_run', isError: false },
         { kind: 'lifecycle', phase: 'turn_ended' },
         { kind: 'lifecycle', phase: 'turn_started' },
-        { kind: 'tool', phase: 'ended', toolCallId: 'call-1', name: 'exec_run', isError: false },
         { kind: 'queue', steering: 1, followUp: 0 }
       ],
-      boundary: true
+      usageAfter: 2
+    });
+  });
+
+  it('closes the previous turn\'s tool round before a folded turn change, and its next answer after it', () => {
+    const p = projector();
+    const run = (taskId: number) => ({ taskId, inputs: [], turns: 0 });
+    p.project(view([], { run: run(5) }));
+    const slot = (callId: string) => ({ callId, name: 'exec_run', status: 'running' });
+    p.project(view([], { run: run(5), tools: [slot('call-1'), slot('call-2')] }));
+    // call-1 has a result; call-2 left the round without one. The new turn has already answered.
+    const next = p.project(view([entry(2, toolResult('call-1', 'exec_run', false)), entry(3, assistant('Next step.'))], { run: run(9) }));
+    expect(next).toEqual({
+      events: [
+        { kind: 'tool', phase: 'ended', toolCallId: 'call-1', name: 'exec_run', isError: false },
+        { kind: 'tool', phase: 'ended', toolCallId: 'call-2', name: 'exec_run' },
+        { kind: 'lifecycle', phase: 'turn_ended' },
+        { kind: 'lifecycle', phase: 'turn_started' },
+        { kind: 'text_delta', text: 'Next step.' }
+      ],
+      usageAfter: 3
     });
   });
 

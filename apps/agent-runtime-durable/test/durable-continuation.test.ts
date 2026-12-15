@@ -721,6 +721,31 @@ describe('durable agent runtime through the runner', () => {
     expect(upgraded.sessions.totalBytes()).toBe(0);
   }, 60_000);
 
+  it('replays a continuation accepted before the upgrade, while refusing a new one of the sealed lineage', async () => {
+    const context = setup();
+    const first = context.runner({ responses: [[fauxAssistantMessage('first answer')], [fauxAssistantMessage('second answer')]] });
+    const rootId = await spawn(context, first, 'replay-root', { runtime: 'pi-durable' });
+    expect(await settled(context, first, rootId)).toBe('SUCCEEDED');
+    const successorId = await spawn(context, first, 'replay-continue', { continueFrom: rootId });
+    expect(await settled(context, first, successorId)).toBe('SUCCEEDED');
+    await first.manager.stop();
+    mkdirSync(context.legacySessionsDir, { recursive: true, mode: 0o700 });
+    for (const suffix of ['.sqlite', '.owner.json']) {
+      renameSync(join(context.sessionsDir, `${rootId}${suffix}`), join(context.legacySessionsDir, `${rootId}${suffix}`));
+    }
+
+    const upgraded = context.runner({ responses: [[fauxAssistantMessage('never runs')]] });
+    await upgraded.manager.start();
+    const retried = await upgraded.manager.dispatch(context.record.ownerId, context.record, 'agent_spawn',
+      spawnInput(context, 'replay-continue', { continueFrom: rootId }));
+    expect(retried.data).toMatchObject({ agentId: successorId, replayed: true });
+    await expect(spawn(context, upgraded, 'replay-continue', { continueFrom: rootId, prompt: 'another prompt' }))
+      .rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(spawn(context, upgraded, 'sealed-next', { continueFrom: successorId }))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringContaining('earlier durable engine') });
+    expect(upgraded.launcher.launches).toHaveLength(0);
+  }, 60_000);
+
   it('leaves the default engine\'s start record and status unchanged', async () => {
     const context = setup();
     const runner = context.runner();

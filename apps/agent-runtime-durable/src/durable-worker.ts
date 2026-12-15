@@ -310,15 +310,19 @@ class DurableAgentWorker implements DurableWorker {
 
   async #onView(view: ConversationView): Promise<void> {
     if (this.#stopping) return;
-    const { events, boundary } = this.#projector.project(view);
-    for (const projected of events) {
+    const { events, usageAfter } = this.#projector.project(view);
+    for (const [index, projected] of events.entries()) {
+      if (index === usageAfter) await this.#emitUsage();
       if (this.#stopping) return;
       this.#emit({ type: 'event', sequence: ++this.#sequence, event: projected });
     }
-    if (boundary) {
-      await this.#refreshUsage();
-      if (!this.#stopping) this.#emit({ type: 'usage', sequence: ++this.#sequence, usage: this.#lastUsage });
-    }
+    if (usageAfter === events.length) await this.#emitUsage();
+  }
+
+  /** The run's usage so far, after the turn that just ended. */
+  async #emitUsage(): Promise<void> {
+    await this.#refreshUsage();
+    if (!this.#stopping) this.#emit({ type: 'usage', sequence: ++this.#sequence, usage: this.#lastUsage });
   }
 
   async #refreshUsage(): Promise<void> {
