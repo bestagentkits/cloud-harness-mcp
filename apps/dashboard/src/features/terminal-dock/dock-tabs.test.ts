@@ -165,6 +165,31 @@ describe('dock tabs', () => {
     expect(calls.inFlight).toBe(1);
   });
 
+  it('turns two queued requests into one tab when the primary controller holds an ended earlier shell', async () => {
+    const calls = stubBff();
+    // The cockpit tab opened a shell on the primary controller, ended it, then unmounted.
+    const primary = terminalController(WS);
+    const element = document.createElement('div');
+    document.body.append(element);
+    const leaveCockpit = primary.mount(element, () => {}, 'cockpit');
+    await primary.start();
+    await settle();
+    const oldId = primary.terminalId!;
+    await primary.close();
+    leaveCockpit();
+    await settle();
+
+    // Two Open in dock requests for another shell arrive before the dock pane mounts.
+    showDockRequest({ workspaceId: WS, terminalId: 'term_x' });
+    showDockRequest({ workspaceId: WS, terminalId: 'term_x' });
+    expect(dockTabsSnapshot().tabs).toHaveLength(1);
+    const [tab] = dockTabsSnapshot().tabs;
+    show(tab!, 'dock-1');
+    await settle();
+    expect(calls.reads.filter((id) => id !== oldId)).toEqual(['term_x']);
+    expect(calls.inFlight).toBe(1);
+  });
+
   it('refuses a second controller attaching a shell another one is attaching, so the cockpit cannot add a reader', async () => {
     const calls = stubBff();
     const tab = attachTerminal(WS, { terminalId: 'term_x', workspaceId: WS });

@@ -119,7 +119,7 @@ export class TerminalController {
    * moment it is asked for, before the emulator loads, so a second request finds this owner.
    */
   get terminalId(): string | undefined {
-    return this.session?.terminalId ?? this.pendingTerminalId;
+    return this.pendingTerminalId ?? this.session?.terminalId;
   }
 
   /** True while a new shell's open request may be in flight: releasing now would end it unseen. */
