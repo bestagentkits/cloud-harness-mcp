@@ -1,3 +1,12 @@
+# [2.9.0-beta.3](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.2...v2.9.0-beta.3) (2026-12-15)
+
+
+### Features
+
+* **dashboard:** port agent traces pages and the agent traces panel to React ([#831](https://github.com/bestagentkits/cloud-harness-mcp/issues/831)) ([ac66960](https://github.com/bestagentkits/cloud-harness-mcp/commit/ac66960820e9ab14715cf8f971c9fd46bb04aa72))
+* **dashboard:** port the Inbox and notification preferences to Dashboard 2.0 ([#829](https://github.com/bestagentkits/cloud-harness-mcp/issues/829)) ([13fc47f](https://github.com/bestagentkits/cloud-harness-mcp/commit/13fc47f417175347e8a6d2476deb42be8b166469))
+* **dashboard:** port the webhook Automations pages to Dashboard 2.0 ([#830](https://github.com/bestagentkits/cloud-harness-mcp/issues/830)) ([a5694ea](https://github.com/bestagentkits/cloud-harness-mcp/commit/a5694ea6a10cb2abfa82a2bb93f2fc39dd15c7af))
+
 # [2.9.0-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.1...v2.9.0-beta.2) (2026-12-14)
 
 
