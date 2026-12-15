@@ -178,17 +178,30 @@ describe('durable worker', () => {
     expect(result.error).toContain('cannot replay');
   });
 
-  it('commits a slow stream\'s partial message only once the partial interval elapses', async () => {
-    // 16 tokens at 20 tokens per second stream for at least 800 ms, past the default 500 ms interval.
+  it('shows a slow stream\'s partials at once but stores them only with the run\'s next storage round trip', async () => {
+    // 16 tokens at 10 tokens per second stream for at least 1.6 s, past the default 500 ms partial
+    // interval. The engine defers partial commits: watches see each at once, and storage gets them
+    // with the run's next commit or once the 1 s persistence interval passes, so the partials of
+    // one stream add no round trip of their own and a crash loses at most about a second of it.
     const reply = 'The README describes a remote coding harness and its deployment.';
-    const commits = async (tuning: { tokensPerSecond?: number; partialIntervalMs?: number }) => {
-      const { worker, storageRequests, terminal } = await run(startRecord(), [fauxAssistantMessage(reply)], () => undefined, tuning);
+    const measure = async (tuning: { tokensPerSecond?: number; partialIntervalMs?: number }) => {
+      const { worker, records, storageRequests, terminal } = await run(startRecord(), [fauxAssistantMessage(reply)], () => undefined, tuning);
       expect((await terminal).state).toBe('SUCCEEDED');
       await worker.completion;
-      return storageRequests();
+      const texts = records.filter((record) => record.type === 'event' && (record.event as { kind: string }).kind === 'text_delta');
+      expect(texts.map((record) => (record.event as { text: string }).text).join('')).toBe(reply);
+      return { storage: storageRequests(), deltas: texts.length };
     };
-    const fast = await commits({});
-    expect(await commits({ tokensPerSecond: 20 })).toBeGreaterThan(fast);
-    expect(await commits({ tokensPerSecond: 20, partialIntervalMs: 60_000 })).toBe(fast);
+    const fast = await measure({});
+    const slow = await measure({ tokensPerSecond: 10 });
+    const slowWithoutPartials = await measure({ tokensPerSecond: 10, partialIntervalMs: 60_000 });
+    // The partials reached the caller while the answer streamed, before it was stored whole.
+    expect(slow.deltas).toBeGreaterThan(slowWithoutPartials.deltas);
+    expect(slowWithoutPartials.deltas).toBe(1);
+    // Their storage cost is that of the same stream without partials: the persistence deadline,
+    // at most one round trip per elapsed second, not one per partial.
+    expect(slow.storage).toBe(slowWithoutPartials.storage);
+    expect(slow.storage - fast.storage).toBeGreaterThanOrEqual(0);
+    expect(slow.storage - fast.storage).toBeLessThanOrEqual(2);
   }, 20_000);
 });

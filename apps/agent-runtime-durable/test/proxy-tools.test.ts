@@ -3,7 +3,8 @@ import { AgentProxyOperationSchema } from '../../agent-runtime/src/protocol-sche
 import { GITHUB_READ_ACTIONS as RUNTIME_GITHUB_READ_ACTIONS, PROXY_DESCRIPTIONS as RUNTIME_DESCRIPTIONS, ProxyToolBroker } from '../../agent-runtime/src/proxy-tools.js';
 import { BROKERED_ONLY_PROXY_OPERATIONS, GITHUB_READ_ACTIONS } from '@cloud-harness/contracts';
 import { createRedactor } from '../../agent-runtime/src/redaction.js';
-import { DurableEventProjector } from '../src/events.js';
+import type { ConversationView } from '@earendil-works/pi-durable';
+import { DurableViewProjector } from '../src/events.js';
 import { PROXY_OPERATIONS } from '../src/protocol.js';
 import { DurableToolBroker, GITHUB_READ_ACTIONS as DURABLE_GITHUB_READ_ACTIONS, PROXY_DESCRIPTIONS as DURABLE_DESCRIPTIONS } from '../src/proxy-tools.js';
 
@@ -47,31 +48,104 @@ describe('durable proxy tools', () => {
       .toEqual(Object.fromEntries(PROXY_OPERATIONS.map((operation) => [operation, 'safe'])));
   });
 });
-describe('durable event projection', () => {
+describe('durable view projection', () => {
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   const assistant = (text: string) => ({
     role: 'assistant' as const,
     content: [{ type: 'text' as const, text }],
     api: 'faux',
     provider: 'faux',
     model: 'faux',
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    usage,
     stopReason: 'stop' as const,
     timestamp: 0
   });
+  const toolResult = (toolCallId: string, toolName: string, isError: boolean) => ({
+    role: 'toolResult' as const, toolCallId, toolName, content: [{ type: 'text' as const, text: 'out' }], isError, timestamp: 0
+  });
+  const entry = (id: number, message: unknown) => ({ id, conversationId: 1, kind: 'pi.entry', model: [message] });
+  /** One revision of the root conversation's view, as `Conversation.watch()` delivers it. */
+  const view = (entries: unknown[], live: Record<string, unknown> = {}, inbox: unknown[] = []) => ({
+    conversation: { id: 1 },
+    entries,
+    docs: { 'pi.live': live, 'pi.inbox': { items: inbox } }
+  }) as unknown as ConversationView;
+  const projector = () => new DurableViewProjector(createRedactor(['lease-secret-value']), 1_024);
 
-  it('sends a streamed answer once and the unstreamed rest when it is committed', () => {
-    const projector = new DurableEventProjector(createRedactor(['lease-secret-value']), 1_024);
-    const texts = [
-      ...projector.project({ type: 'message_start', message: assistant('') } as never),
-      ...projector.project({ type: 'message_update', usage: assistant('').usage, changes: [{ type: 'text_delta', contentIndex: 0, delta: 'Hello ' }] } as never),
-      ...projector.project({ type: 'message_end', entry: { id: 1, conversationId: 1, kind: 'pi.assistant', model: [assistant('Hello world')] } } as never)
-    ];
-    expect(texts).toEqual([{ kind: 'text_delta', text: 'Hello ' }, { kind: 'text_delta', text: 'world' }]);
+  it('treats the first revision as history, so a continued session reports only new work', () => {
+    const projection = projector().project(view([entry(1, assistant('earlier answer'))], { run: { taskId: 5, inputs: [], turns: 0 } }));
+    expect(projection).toEqual({ events: [], boundary: false });
   });
 
-  it('redacts secrets in answer text', () => {
-    const projector = new DurableEventProjector(createRedactor(['lease-secret-value']), 1_024);
-    const [event] = projector.project({ type: 'message_start', message: assistant('key lease-secret-value') } as never);
-    expect(JSON.stringify(event)).not.toContain('lease-secret-value');
+  it('sends a streamed answer once and the unstreamed rest when it is committed', () => {
+    const p = projector();
+    p.project(view([]));
+    const streaming = p.project(view([], { run: { taskId: 5, inputs: [], turns: 0 }, generation: { attempt: 1, message: assistant('Hello ') } }));
+    expect(streaming.events).toEqual([
+      { kind: 'lifecycle', phase: 'started' },
+      { kind: 'lifecycle', phase: 'turn_started' },
+      { kind: 'text_delta', text: 'Hello ' }
+    ]);
+    const settled = p.project(view([entry(2, assistant('Hello world'))]));
+    expect(settled).toEqual({
+      events: [{ kind: 'text_delta', text: 'world' }, { kind: 'lifecycle', phase: 'turn_ended' }, { kind: 'lifecycle', phase: 'settled' }],
+      boundary: true
+    });
+  });
+
+  it('reports a run that started and ended between two revisions, tool call included', () => {
+    const p = projector();
+    p.project(view([]));
+    const folded = p.project(view([
+      entry(2, toolResult('call-1', 'files_read', true)),
+      entry(3, toolResult('call-2', 'not_a_proxy_tool', false)),
+      entry(4, assistant('Done.'))
+    ]));
+    expect(folded).toEqual({
+      events: [
+        { kind: 'lifecycle', phase: 'started' },
+        { kind: 'lifecycle', phase: 'turn_started' },
+        { kind: 'tool', phase: 'started', toolCallId: 'call-1', name: 'files_read' },
+        { kind: 'tool', phase: 'ended', toolCallId: 'call-1', name: 'files_read', isError: true },
+        { kind: 'text_delta', text: 'Done.' },
+        { kind: 'lifecycle', phase: 'turn_ended' },
+        { kind: 'lifecycle', phase: 'settled' }
+      ],
+      boundary: true
+    });
+  });
+
+  it('reports running tool output as it grows, a new turn, and the queue', () => {
+    const p = projector();
+    const run = (taskId: number) => ({ taskId, inputs: [], turns: 0 });
+    p.project(view([], { run: run(5) }));
+    const slot = (output?: string) => ({ callId: 'call-1', name: 'exec_run', status: 'running', ...(output === undefined ? {} : { output }) });
+    expect(p.project(view([], { run: run(5), tools: [slot()] })).events)
+      .toEqual([{ kind: 'tool', phase: 'started', toolCallId: 'call-1', name: 'exec_run' }]);
+    expect(p.project(view([], { run: run(5), tools: [slot('line 1\n')] })).events)
+      .toEqual([{ kind: 'tool', phase: 'updated', toolCallId: 'call-1', name: 'exec_run', text: 'line 1\n' }]);
+    expect(p.project(view([], { run: run(5), tools: [slot('line 1\nline 2\n')] })).events)
+      .toEqual([{ kind: 'tool', phase: 'updated', toolCallId: 'call-1', name: 'exec_run', text: 'line 2\n' }]);
+    const next = p.project(view([entry(2, toolResult('call-1', 'exec_run', false))], { run: run(9) }, [{ id: 7, mode: 'steer', content: 'x' }]));
+    expect(next).toEqual({
+      events: [
+        { kind: 'lifecycle', phase: 'turn_ended' },
+        { kind: 'lifecycle', phase: 'turn_started' },
+        { kind: 'tool', phase: 'ended', toolCallId: 'call-1', name: 'exec_run', isError: false },
+        { kind: 'queue', steering: 1, followUp: 0 }
+      ],
+      boundary: true
+    });
+  });
+
+  it('redacts secrets in answer text and retry notices', () => {
+    const p = projector();
+    p.project(view([]));
+    const { events } = p.project(view([], {
+      run: { taskId: 5, inputs: [], turns: 0 },
+      generation: { attempt: 1, message: assistant('key lease-secret-value'), retry: { at: 1, error: 'upstream saw lease-secret-value' } }
+    }));
+    expect(events.map((event) => event.kind)).toEqual(['lifecycle', 'lifecycle', 'text_delta', 'notice']);
+    expect(JSON.stringify(events)).not.toContain('lease-secret-value');
   });
 });

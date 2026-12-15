@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -239,6 +239,8 @@ function setup() {
   store.create(record);
   const fs = new FakeWorkspace();
   const sessionsDir = join(directory, 'agent-sessions');
+  // Where the previous engine (Pi Durable 1.3.0) kept its lineages: sealed, never opened.
+  const legacySessionsDir = join(directory, 'legacy-agent-sessions');
   /** Starts a runner process on the shared state, as a restart would. */
   const runner = (options: RunnerOptions = {}): Runner => {
     const config = agentsConfig({
@@ -249,7 +251,7 @@ function setup() {
     const launcher = new InProcessLauncher(options.responses ?? []);
     const gateway = new FakeGateway();
     const sessions = new DurableSessionStore({
-      stateDir: sessionsDir, enabled: config.durableRuntimeEnabled, rate: { burst: 100_000, perSecond: 100_000 },
+      stateDir: sessionsDir, legacyStateDir: legacySessionsDir, enabled: config.durableRuntimeEnabled, rate: { burst: 100_000, perSecond: 100_000 },
       ...(options.maxLineageBytes ? { maxLineageBytes: options.maxLineageBytes } : {})
     });
     const manager = new AgentManager(config, store, {
@@ -260,7 +262,7 @@ function setup() {
     return { manager, launcher, repository, gateway, sessions };
   };
   cleanups.push(async () => { store.close(); });
-  return { store, record, fs, runner, sessionsDir };
+  return { store, record, fs, runner, sessionsDir, legacySessionsDir };
 }
 
 type Context = ReturnType<typeof setup>;
@@ -683,6 +685,40 @@ describe('durable agent runtime through the runner', () => {
     await vi.waitFor(() => expect(on.launcher.launches).toHaveLength(2));
     await expect(spawn(context, on, 'switch-to-durable', { continueFrom: codingId, runtime: 'pi-durable' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
     await on.manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId: codingId });
+  }, 60_000);
+
+  it('seals a lineage the previous engine wrote: not continuable, never opened, its files left for a rollback', async () => {
+    const context = setup();
+    const first = context.runner({ responses: [[fauxAssistantMessage('first answer')]] });
+    const agentId = await spawn(context, first, 'sealed-root', { runtime: 'pi-durable' });
+    expect(await settled(context, first, agentId)).toBe('SUCCEEDED');
+    await first.manager.stop();
+    // Stand the lineage where the previous engine kept it, as an upgrade finds it: the same agent
+    // record and session row, and its database only in the previous engine's directory.
+    mkdirSync(context.legacySessionsDir, { recursive: true, mode: 0o700 });
+    for (const suffix of ['.sqlite', '.owner.json']) {
+      renameSync(join(context.sessionsDir, `${agentId}${suffix}`), join(context.legacySessionsDir, `${agentId}${suffix}`));
+    }
+    const legacyDatabase = join(context.legacySessionsDir, `${agentId}.sqlite`);
+    const digest = () => createHash('sha256').update(readFileSync(legacyDatabase)).digest('hex');
+    const before = digest();
+
+    const upgraded = context.runner({ responses: [[fauxAssistantMessage('never runs')]] });
+    await upgraded.manager.start();
+    expect(await status(context, upgraded, agentId)).toMatchObject({ session: { persisted: true, continuable: false }, run: { resumable: false } });
+    await expect(spawn(context, upgraded, 'sealed-continue', { continueFrom: agentId }))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringContaining('earlier durable engine') });
+    expect(upgraded.launcher.launches).toHaveLength(0);
+    // Its store still counts toward the session budgets, and is never opened or copied.
+    expect(upgraded.sessions.lineageBytes(agentId)).toBeGreaterThan(0);
+    expect(existsSync(lineageFile(context, agentId))).toBe(false);
+    expect(digest()).toBe(before);
+    expect(readdirSync(context.legacySessionsDir).sort()).toEqual([`${agentId}.owner.json`, `${agentId}.sqlite`]);
+
+    // Closing the workspace ends its retention like any other lineage's.
+    await upgraded.manager.stopWorkspace(context.record.ownerId, context.record.id, 'workspace closed');
+    expect(existsSync(legacyDatabase)).toBe(false);
+    expect(upgraded.sessions.totalBytes()).toBe(0);
   }, 60_000);
 
   it('leaves the default engine\'s start record and status unchanged', async () => {
