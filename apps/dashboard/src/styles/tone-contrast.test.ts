@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 // Status tones are used as text colour (badges, inline warnings), so each one must reach WCAG AA
-// (4.5:1) against the page background and the muted surface of its own theme.
+// (4.5:1) against the page background, cards, popovers and the muted fill of its own theme.
 const css = readFileSync(join(__dirname, 'tokens.css'), 'utf8');
 
 function block(selector: string): string {
@@ -40,8 +40,8 @@ describe.each([
   ['light', block(':root')],
   ['dark', block(":root[data-theme='dark']")]
 ])('%s theme status tones', (_theme, source) => {
-  it.each(['success', 'warning', 'info', 'destructive'])('%s reads at AA on the background and muted surface', (tone) => {
-    for (const surface of ['background', 'muted']) {
+  it.each(['success', 'warning', 'info', 'destructive'])('%s reads at AA on the background, surface, popover and muted fills', (tone) => {
+    for (const surface of ['background', 'surface', 'popover', 'muted']) {
       expect(contrast(token(source, tone), token(source, surface))).toBeGreaterThanOrEqual(4.5);
     }
   });
