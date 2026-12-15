@@ -30,9 +30,8 @@ describe('page registry', () => {
       if (CLASSIC_ONLY_PAGES.has(old.id)) continue;
       const page = pageById(old.id as never);
       expect(page, old.id).toBeDefined();
-      if (old.id === 'terminals') expect(old.nav).toBe(true);
       expect({ label: page.label, title: page.title, group: page.group, nav: page.nav }, old.id).toEqual({
-        label: old.label, title: old.title, group: old.group, nav: old.id !== 'terminals' && old.nav !== false
+        label: old.label, title: old.title, group: old.group, nav: old.nav !== false
       });
     }
   });
@@ -57,6 +56,8 @@ describe('page registry', () => {
     expect(navOwner(pageById('workspace'))).toBe('workspaces');
     expect(navOwner(pageById('github'))).toBe('integrations');
     expect(navOwner(pageById('agents'))).toBe('agents');
+    // The Terminal Hub is a sidebar entry of its own, as in the classic Dashboard.
+    expect(navOwner(pageById('terminals'))).toBe('terminals');
   });
 
   it('formats document titles', () => {

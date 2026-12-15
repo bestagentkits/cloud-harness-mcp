@@ -11,6 +11,7 @@ const API = '/dashboard/api/v1';
 const ws = `/workspaces/${WORKSPACE_ID}`;
 // A well-formed id, so these writes pass the route's own validation and reach the runner.
 const ARTIFACT_ID = `art_${'a'.repeat(24)}`;
+const TERMINAL = `${ws}/terminals/term_${'a'.repeat(24)}`;
 const CONNECTION_ID = `whc_${'a'.repeat(32)}`;
 const RULE_ID = `arl_${'a'.repeat(32)}`;
 const WORKFLOW_ID = `wfl_${'a'.repeat(32)}`;
@@ -37,6 +38,12 @@ const AREAS: Array<{ area: string; method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; 
   { area: 'inbox mark read', method: 'POST', path: '/inbox/read', body: { notificationIds: [`ntf_${'a'.repeat(32)}`] } },
   { area: 'inbox mark all', method: 'POST', path: '/inbox/read', body: { all: true, through: 1 } },
   { area: 'notification preferences', method: 'PUT', path: '/notification-preferences', body: { preferences: [{ channel: 'github', kind: 'agent.failed', enabled: false }] } },
+  // The terminal dock, the cockpit Terminal tab and the Terminal Hub share these writes.
+  { area: 'terminal open', method: 'POST', path: `${ws}/terminals`, body: { cols: 80, rows: 24 } },
+  { area: 'terminal open in a repository', method: 'POST', path: `${ws}/terminals`, body: { cols: 80, rows: 24, repositoryId: 'api' } },
+  { area: 'terminal input', method: 'POST', path: `${TERMINAL}/input`, body: { data: 'bHMK' } },
+  { area: 'terminal resize', method: 'POST', path: `${TERMINAL}/resize`, body: { cols: 100, rows: 30 } },
+  { area: 'terminal close', method: 'POST', path: `${TERMINAL}/close`, body: {} },
   { area: 'automation connection create', method: 'POST', path: '/automations/connections', body: { provider: 'github', name: 'acme' } },
   { area: 'automation connection update', method: 'PATCH', path: `/automations/connections/${CONNECTION_ID}`, body: { expectedGeneration: 1, enabled: false } },
   { area: 'automation connection rotate', method: 'POST', path: `/automations/connections/${CONNECTION_ID}/rotate-secret`, body: { expectedGeneration: 1 } },
