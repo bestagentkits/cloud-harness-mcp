@@ -2,6 +2,7 @@ import {
   ActivityIcon,
   BookOpenIcon,
   BoxIcon,
+  ChartGanttIcon,
   CpuIcon,
   FolderKanbanIcon,
   HistoryIcon,
@@ -49,7 +50,7 @@ export const PAGE_GROUPS = [
 export type PageGroupId = (typeof PAGE_GROUPS)[number]['id'];
 
 export const PAGE_IDS = [
-  'overview', 'inbox', 'workspaces', 'workspace', 'agents', 'agent', 'automations', 'automation-run', 'activity', 'approvals', 'packages', 'terminals', 'audit',
+  'overview', 'inbox', 'workspaces', 'workspace', 'agents', 'agent', 'automations', 'automation-run', 'traces', 'trace', 'activity', 'approvals', 'packages', 'terminals', 'audit',
   'projects', 'project', 'project-agent-policies', 'secrets', 'models', 'skills', 'integrations', 'github', 'mcp-servers', 'mcp-server',
   'knowledge', 'knowledge-entry', 'artifacts', 'api-keys', 'settings', 'agent-policies', 'changelog', 'profile'
 ] as const;
@@ -83,9 +84,10 @@ export type DashboardPage = {
   detailParam?: string;
   /**
    * A server feature the sidebar entry waits for (classic `data-feature`): the entry stays
-   * hidden until the feature answers and is hidden when it reports off (`navPageShown`).
+   * hidden until the feature answers and is hidden when it reports off (`navPageShown` for
+   * notifications, `tracesShown` for agent traces).
    */
-  feature?: 'notifications';
+  feature?: 'notifications' | 'agentTraces';
 };
 
 export const DASHBOARD_PAGES: readonly DashboardPage[] = [
@@ -128,6 +130,16 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
     id: 'automation-run', path: '/automations/runs/$workflowId', label: 'Automation run', group: 'operate', title: 'Automation run', icon: ZapIcon, nav: false, navParent: 'automations', palette: false,
     help: 'One webhook automation run: state, result, transitions, and the coding receipts it recorded.',
     detailParam: 'workflowId'
+  },
+  {
+    id: 'traces', path: '/traces', label: 'Traces', group: 'operate', title: 'Traces', icon: ChartGanttIcon, nav: true, palette: true,
+    help: 'Agent run traces: model and tool calls, latency, tokens, cost, and reconciliation with usage.', paletteHint: 'Agent run traces, latency, tokens, and cost',
+    read: { path: '/traces', query: { limit: 50 } }, feature: 'agentTraces'
+  },
+  {
+    id: 'trace', path: '/traces/$traceId', label: 'Trace', group: 'operate', title: 'Trace', icon: ChartGanttIcon, nav: false, navParent: 'traces', palette: false,
+    help: 'One agent run trace: span waterfall, usage and cost, reconciliation, and export.',
+    read: { path: '/traces/:traceId' }, detailParam: 'traceId'
   },
   {
     id: 'activity', path: '/activity', label: 'Activity', group: 'operate', title: 'Activity', icon: ActivityIcon, nav: true, palette: true,
@@ -291,6 +303,7 @@ export const RESOURCE_ID_PATTERNS = {
   projectId: /^prj_[A-Za-z0-9_-]{20,80}$/,
   serverId: /^mcps_[A-Za-z0-9_-]{20,80}$/,
   knowledgeId: /^kn_[A-Za-z0-9_-]{10,80}$/,
+  traceId: /^trc_[a-z2-7]{26}$/,
   workflowId: /^wfl_[a-f0-9]{32}$/
 } as const;
 

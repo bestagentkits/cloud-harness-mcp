@@ -25,7 +25,9 @@ test.beforeEach(async ({ page }) => {
   for (const path of ['/privilege-grants', '/package-plans', '/agent-approvals']) {
     await page.route(`**/dashboard/api/v1${path}`, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { grants: [], plans: [], approvals: [], enabled: true } }) }));
   }
+  // The shell's Inbox and Traces status reads get the runner's answer for an instance with both off.
   await page.route('**/dashboard/api/v1/inbox/status', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { enabled: false, unread: 0 } }) }));
+  await page.route('**/dashboard/api/v1/traces/status', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { enabled: false } }) }));
 });
 
 test('renders the shell under a strict per-response CSP', async ({ page }) => {

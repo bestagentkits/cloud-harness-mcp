@@ -29,13 +29,18 @@ profile** table compares model profiles that have at least 20 traces; smaller pr
 read "Too few traces to compare".
 
 Filter by state, time window, profile, agent, or workspace. Filters live in the URL, so
-a filtered view can be shared or reloaded. **Load more** pages further back; if
-retention removed the page a cursor pointed to, reload the list.
+a filtered view can be shared or reloaded. A time window is fixed when the list opens,
+so **Load more** keeps paging the same window however long the page stays open. **Load
+more** pages further back, up to the newest 500 traces in the new dashboard; narrow the
+filters or the window to reach older ones. If retention removed the page a cursor pointed
+to, reload the list.
 
 While a listed trace is still running, the rows refresh every few seconds and stop as
 soon as no trace is running or you navigate away. A refresh leaves the filter form and
 the KPI strip as they are, so a filter you are typing is not lost; the strip is labelled
-with the time it was computed.
+with the time it was computed. Returning to the browser tab does not read the list
+again. Refreshing stops after 10 minutes, on the list and on an open trace; reload the
+page to follow a longer run.
 
 ## One trace
 
@@ -77,4 +82,6 @@ external collector. Import the OTLP JSON file into any OpenTelemetry-compatible 
 ## From other pages
 
 An agent's detail page shows a **Traces** panel with its recent runs and the newest
-run's waterfall. An automation run links to its agent's traces.
+run's waterfall. The panel reads once and does not refresh; open the trace to follow a
+running one. An automation run links to its agent's traces. A trace links back to its agent, its parent trace, and every trace of the
+same agent.

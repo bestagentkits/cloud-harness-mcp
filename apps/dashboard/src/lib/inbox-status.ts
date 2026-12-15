@@ -66,7 +66,7 @@ export function setInboxDisabled(queryClient: QueryClient): void {
  * the Inbox stays hidden while `/inbox/status` is unanswered or reports notifications off, and
  * a transient failure keeps it, so an outage never looks like the feature was turned off.
  */
-export function navPageShown(page: { feature?: 'notifications' | undefined }, inbox: InboxStatus | undefined): boolean {
+export function navPageShown(page: { feature?: 'notifications' | 'agentTraces' | undefined }, inbox: InboxStatus | undefined): boolean {
   if (page.feature !== 'notifications') return true;
   return inbox !== undefined && inbox.availability !== 'disabled';
 }

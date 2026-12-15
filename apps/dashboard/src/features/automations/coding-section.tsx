@@ -17,10 +17,10 @@ function ProjectPolicyLink({ projectId }: { projectId: string | null | undefined
   return <Link to="/projects/$projectId/agent-policies" params={{ projectId: id }} className="font-mono text-xs break-all underline" aria-label={`Open the agent policy of project ${id}`}>{id}</Link>;
 }
 
-/** The trace a step or run recorded; a document link to the traces page (a React port is tracked in #555). */
+/** The trace a step or run recorded, as a router link to its trace page when the id is well formed. */
 function TraceLink({ traceId }: { traceId: string | null | undefined }) {
-  const href = links.traceHref(traceId);
-  return href ? <a className="font-mono text-xs underline" href={href} aria-label={`Open trace ${traceId ?? ''}`}>{traceId}</a> : <span className="text-muted-foreground">—</span>;
+  const id = links.trace(traceId);
+  return id ? <Link className="font-mono text-xs underline" to="/traces/$traceId" params={{ traceId: id }} aria-label={`Open trace ${id}`}>{id}</Link> : <span className="text-muted-foreground">—</span>;
 }
 
 /**

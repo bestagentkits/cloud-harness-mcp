@@ -23,6 +23,7 @@ const DELIVERY_ID = `dlv_${'d'.repeat(32)}`;
 const PROJECT_ID = `prj_${'p'.repeat(24)}`;
 const APPROVAL_ID = `apv_${'e'.repeat(32)}`;
 const TRACE_ID = `trc_${'t'.repeat(26)}`;
+const AGENT_ID = `agent_${'g'.repeat(24)}`;
 const NOW = '2026-12-01T10:00:00.000Z';
 const RULE_ID = `arl_${'b'.repeat(32)}`;
 const UNAVAILABLE = new ServerError(503, 'Automations are temporarily unavailable.');
@@ -255,7 +256,7 @@ describe('Automations run detail', () => {
   }
 
   it('shows a waiting run with its approval, coding summary and receipts, and pages older receipts', async () => {
-    const waiting = workflow({ state: 'WAITING_FOR_HUMAN', approvalId: APPROVAL_ID, coding: { projectId: PROJECT_ID, phase: 'verifying', branch: 'agent/fix-7', commitSha: null, prNumber: 12, prUrl: 'https://github.com/acme/app/pull/12', traceId: TRACE_ID } });
+    const waiting = workflow({ state: 'WAITING_FOR_HUMAN', approvalId: APPROVAL_ID, agentId: AGENT_ID, coding: { projectId: PROJECT_ID, phase: 'verifying', branch: 'agent/fix-7', commitSha: null, prNumber: 12, prUrl: 'https://github.com/acme/app/pull/12', traceId: TRACE_ID } });
     const get = stubReads({
       [`/automations/workflows/${WORKFLOW_ID}`]: (path: string) => path,
       '/automations/rules': { rules: [] }
@@ -272,6 +273,10 @@ describe('Automations run detail', () => {
     const coding = screen.getByTestId('automation-coding');
     expect(within(coding).getByRole('link', { name: '#12' })).toHaveAttribute('href', 'https://github.com/acme/app/pull/12');
     expect(within(coding).getByText('policy.approval')).toBeInTheDocument();
+    // Traces are React routes: the coding trace opens its trace page, the run's trace link the
+    // agent's filtered traces list.
+    expect(within(coding).getByRole('link', { name: `Open trace ${TRACE_ID}` })).toHaveAttribute('href', `/traces/${TRACE_ID}`);
+    expect(within(screen.getByTestId('automation-run-facts')).getByRole('link', { name: 'View trace' })).toHaveAttribute('href', `/traces?agentId=${AGENT_ID}`);
     expect(screen.getByRole('button', { name: 'Cancel run' })).toBeInTheDocument();
     fireEvent.click(within(coding).getByRole('button', { name: 'Show older actions' }));
     expect(await within(coding).findByText('policy.deny')).toBeInTheDocument();
@@ -287,6 +292,16 @@ describe('Automations run detail', () => {
     const confirm = await screen.findByRole('alertdialog');
     fireEvent.click(within(confirm).getByRole('button', { name: /Cancel run/ }));
     await waitFor(() => expect(request).toHaveBeenCalledWith(`/automations/workflows/${WORKFLOW_ID}/cancel`, { method: 'POST', body: {} }));
+  });
+
+  it('links no trace for a malformed trace or agent id', async () => {
+    const odd = workflow({ agentId: 'agent_x&workspaceId=1', coding: { projectId: PROJECT_ID, phase: 'verifying', branch: 'agent/fix-7', commitSha: null, prNumber: null, prUrl: null, traceId: 'javascript:alert(1)' } });
+    stubReads({ [`/automations/workflows/${WORKFLOW_ID}`]: detail({ workflow: odd }), '/automations/rules': { rules: [] } });
+    renderPage(<AutomationRunDetailPage workflowId={WORKFLOW_ID} />);
+    const facts = await screen.findByTestId('automation-run-facts');
+    expect(within(facts).queryByRole('link', { name: 'View trace' })).toBeNull();
+    expect(within(facts).getByText('Trace', { selector: 'dt' }).nextElementSibling).toHaveTextContent('Not started');
+    expect(within(screen.getByTestId('automation-coding')).queryByRole('link', { name: /Open trace/ })).toBeNull();
   });
 
   it('offers no cancel on a finished run and renders the result as plain text', async () => {
