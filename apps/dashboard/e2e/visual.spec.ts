@@ -4,6 +4,7 @@ import { expect, test } from '@playwright/test';
 import { ACTIVITY, GRANTS, PLANS } from './fixtures/activity';
 import { AGENTS, LOGS_FIRST, PARENT, PARENT_ID } from './fixtures/agents';
 import { AUDIT_PAGE_1 } from './fixtures/audit';
+import { FIRST_PAGE as INBOX_FIRST_PAGE, PREFERENCES as INBOX_PREFERENCES, STATUS_ON as INBOX_STATUS_ON } from './fixtures/inbox';
 import { knowledgeList } from './fixtures/knowledge';
 import { metricsProjection, overviewProjection, reliabilityProjection, serverInfo } from './fixtures/overview';
 import { PROFILE_BODY } from './fixtures/profile';
@@ -75,9 +76,17 @@ const TRACE_READS: Record<string, ReadHandler> = {
   [`/traces/${TRACE_ID}/spans`]: answer(200, traceSpans())
 };
 
-/** Each migrated page, by screenshot name, with any reads of its own. */
+/**
+ * Each migrated page, by screenshot name. `reads` adds answers for that page only: the Inbox
+ * turns notifications on and the Traces pages turn traces on, which every other page keeps off
+ * so its sidebar stays unchanged.
+ */
 const PAGES: { name: string; path: string; reads?: Record<string, ReadHandler> }[] = [
   { name: 'overview', path: '/dashboard' },
+  {
+    name: 'inbox', path: '/dashboard/inbox',
+    reads: { '/inbox/status': answer(200, INBOX_STATUS_ON), '/inbox': answer(200, INBOX_FIRST_PAGE), '/notification-preferences': answer(200, INBOX_PREFERENCES) }
+  },
   { name: 'workspaces', path: '/dashboard/workspaces' },
   { name: 'workspace-summary', path: `/dashboard${workspace}` },
   { name: 'workspace-runtime', path: `/dashboard${workspace}/runtime` },

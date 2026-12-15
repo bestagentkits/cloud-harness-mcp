@@ -6,6 +6,7 @@ import {
   CpuIcon,
   FolderKanbanIcon,
   HistoryIcon,
+  InboxIcon,
   KeyRoundIcon,
   LayoutDashboardIcon,
   type LucideIcon,
@@ -20,7 +21,8 @@ import {
   UserIcon,
   UsersIcon,
   VaultIcon,
-  WaypointsIcon
+  WaypointsIcon,
+  ZapIcon
 } from 'lucide-react';
 
 /**
@@ -48,7 +50,7 @@ export const PAGE_GROUPS = [
 export type PageGroupId = (typeof PAGE_GROUPS)[number]['id'];
 
 export const PAGE_IDS = [
-  'overview', 'workspaces', 'workspace', 'agents', 'agent', 'traces', 'trace', 'activity', 'approvals', 'packages', 'terminals', 'audit',
+  'overview', 'inbox', 'workspaces', 'workspace', 'agents', 'agent', 'automations', 'automation-run', 'traces', 'trace', 'activity', 'approvals', 'packages', 'terminals', 'audit',
   'projects', 'project', 'project-agent-policies', 'secrets', 'models', 'skills', 'integrations', 'github', 'mcp-servers', 'mcp-server',
   'knowledge', 'knowledge-entry', 'artifacts', 'api-keys', 'settings', 'agent-policies', 'changelog', 'profile'
 ] as const;
@@ -82,9 +84,10 @@ export type DashboardPage = {
   detailParam?: string;
   /**
    * A server feature the sidebar entry waits for (classic `data-feature`): the entry stays
-   * hidden until the feature answers and is hidden when it reports off.
+   * hidden until the feature answers and is hidden when it reports off (`navPageShown` for
+   * notifications, `tracesShown` for agent traces).
    */
-  feature?: 'agentTraces';
+  feature?: 'notifications' | 'agentTraces';
 };
 
 export const DASHBOARD_PAGES: readonly DashboardPage[] = [
@@ -92,6 +95,11 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
     id: 'overview', path: '/', label: 'Overview', group: 'home', title: 'Overview', icon: LayoutDashboardIcon, nav: true, palette: true,
     help: 'Attention, running work, usage, and workspace expiry for your signed-in identity.', paletteHint: 'Page',
     read: { path: '/overview' }
+  },
+  {
+    id: 'inbox', path: '/inbox', label: 'Inbox', group: 'home', title: 'Inbox', icon: InboxIcon, nav: true, palette: true,
+    help: 'Notifications about finished automations and agents, approvals that need you, and where each one was delivered.',
+    paletteHint: 'Notifications and delivery preferences', feature: 'notifications'
   },
   {
     id: 'workspaces', path: '/workspaces', label: 'Workspaces', group: 'operate', title: 'Workspaces', icon: BoxIcon, nav: true, palette: true,
@@ -112,6 +120,16 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
     id: 'agent', path: '/agents/$agentId', label: 'Agent', group: 'operate', title: 'Agent', icon: UsersIcon, nav: false, navParent: 'agents', palette: false,
     help: 'One coding agent: status, usage, budget, logs and control.',
     read: { path: '/agents/:agentId' }, detailParam: 'agentId'
+  },
+  {
+    id: 'automations', path: '/automations', label: 'Automations', group: 'operate', title: 'Automations', icon: ZapIcon, nav: true, palette: true,
+    help: 'Webhook-triggered agent runs: webhook connections (GitHub, Linear, Jira and custom senders), matching rules, runs, and inbound deliveries.', paletteHint: 'Webhook rules, runs, connections, and deliveries',
+    read: { path: '/automations/workflows', query: { limit: 100 } }
+  },
+  {
+    id: 'automation-run', path: '/automations/runs/$workflowId', label: 'Automation run', group: 'operate', title: 'Automation run', icon: ZapIcon, nav: false, navParent: 'automations', palette: false,
+    help: 'One webhook automation run: state, result, transitions, and the coding receipts it recorded.',
+    detailParam: 'workflowId'
   },
   {
     id: 'traces', path: '/traces', label: 'Traces', group: 'operate', title: 'Traces', icon: ChartGanttIcon, nav: true, palette: true,
@@ -285,7 +303,8 @@ export const RESOURCE_ID_PATTERNS = {
   projectId: /^prj_[A-Za-z0-9_-]{20,80}$/,
   serverId: /^mcps_[A-Za-z0-9_-]{20,80}$/,
   knowledgeId: /^kn_[A-Za-z0-9_-]{10,80}$/,
-  traceId: /^trc_[a-z2-7]{26}$/
+  traceId: /^trc_[a-z2-7]{26}$/,
+  workflowId: /^wfl_[a-f0-9]{32}$/
 } as const;
 
 /** Workspace cockpit tabs, in display order; `summary` is the bare workspace URL. */

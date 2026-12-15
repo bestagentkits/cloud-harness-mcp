@@ -11,6 +11,7 @@ import { registeredPrimaryAction } from '@/lib/page-primary-action';
 import { readRecentWorkspaces } from '@/lib/recent-workspaces';
 import type { ThemePreference } from '@/lib/preferences';
 import { chooseTheme } from '@/lib/theme-preference';
+import { navPageShown, useInboxStatus } from '@/lib/inbox-status';
 import { tracesShown, useTracesStatus } from '@/lib/traces-status';
 
 type PaletteItem = ComboboxItem & { run: () => void; section: 'Recent' | 'Pages' | 'Workspaces' | 'Actions' };
@@ -51,6 +52,7 @@ export default function CommandPalette({ open, onOpenChange, onToggleSidebar, on
   const [navigated, setNavigated] = useState(false);
   const workspaces = useQuery({ ...pageReadQuery('workspaces', {}), enabled: open });
   // Feature-gated pages follow the sidebar (classic `data-feature`): the shell's cached status read, no new request.
+  const inbox = useInboxStatus().data;
   const traces = tracesShown(useTracesStatus().data);
   const items = useMemo<PaletteItem[]>(() => {
     const go = (to: string) => { setNavigated(true); onOpenChange(false); void router.navigate({ to }); };
@@ -58,7 +60,7 @@ export default function CommandPalette({ open, onOpenChange, onToggleSidebar, on
       onOpenChange(false);
       void chooseTheme(theme);
     };
-    const pages = DASHBOARD_PAGES.filter((page) => page.palette && (page.feature !== 'agentTraces' || traces)).map<PaletteItem>((page) => ({
+    const pages = DASHBOARD_PAGES.filter((page) => page.palette && navPageShown(page, inbox) && (page.feature !== 'agentTraces' || traces)).map<PaletteItem>((page) => ({
       value: `page:${page.id}`, label: page.title, hint: groupLabel(page.group), keywords: page.paletteHint, section: 'Pages', run: () => go(page.path)
     }));
     const close = (run: () => void) => () => { onOpenChange(false); run(); };
@@ -89,7 +91,7 @@ export default function CommandPalette({ open, onOpenChange, onToggleSidebar, on
     return [...recent, ...pages, ...workspaceItems(workspaces.data, go), ...actions];
     // `registryVersion` re-reads the page registrations when a page registers or leaves.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onOpenChange, onToggleSidebar, onOpenAssistant, router, workspaces.data, traces, page, detail, open, registryVersion]);
+  }, [onOpenChange, onToggleSidebar, onOpenAssistant, router, workspaces.data, inbox, traces, page, detail, open, registryVersion]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

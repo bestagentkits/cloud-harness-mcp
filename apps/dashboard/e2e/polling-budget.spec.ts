@@ -1,14 +1,15 @@
 import { expect, test, type Page } from '@playwright/test';
 import { TRACE_ID, TRACES_ON, TRACES_PAGE_1, traceDetail, traceSpans } from './fixtures/traces';
-import { answer, expectPage, type ReadHandler, SHELL_READ_PATHS, stubReads, type VisitedPage } from './support';
+import { answer, expectPage, type ReadHandler, SHELL_READ_PATHS, SHELL_STATUS_PATHS, stubReads, type VisitedPage } from './support';
 
 // Poller and query-count budget for the migrated pages. The classic Dashboard polls nothing on
 // these pages at rest, so with a settled page and two minutes of fake time every BFF read must
 // have been made exactly once: no duplicate fetch on load and no idle poller.
 
 const API = '/dashboard/api/v1';
-// `/traces/status` is the shell's once-per-document read for the Traces entry (classic
-// `tracesAvailable`); it is budgeted separately below.
+// `/inbox/status` and `/traces/status` are the shell's once-per-document reads for the Inbox and
+// Traces entries (classic `inboxStatus`, `tracesAvailable`); they are budgeted separately below:
+// exactly one read each per page load.
 const SHELL_READS = new Set(SHELL_READ_PATHS);
 
 type PageCase = { path: string; pageId: VisitedPage | 'audit' | 'profile'; title: string; reads?: Record<string, ReadHandler> };
@@ -49,11 +50,12 @@ function trackReads(page: Page): string[] {
   return reads;
 }
 
-/** The shell's `/traces/status` reads, counted apart from the page reads: once per document, never polled. */
-function countStatusReads(page: Page): { count: number } {
-  const status = { count: 0 };
+/** The shell's status reads (`/inbox/status`, `/traces/status`), counted apart from the page reads: once per document each, never polled. */
+function countStatusReads(page: Page): Record<string, number> {
+  const status: Record<string, number> = Object.fromEntries(SHELL_STATUS_PATHS.map((path) => [path, 0]));
   page.on('request', (request) => {
-    if (request.method() === 'GET' && new URL(request.url()).pathname === `${API}/traces/status`) status.count += 1;
+    const path = new URL(request.url()).pathname.slice(API.length);
+    if (request.method() === 'GET' && path in status) status[path] = (status[path] ?? 0) + 1;
   });
   return status;
 }
@@ -83,6 +85,6 @@ for (const { path, pageId, title, reads: handlers } of PAGES) {
     await page.clock.runFor(120_000);
     await page.waitForLoadState('networkidle');
     expect(reads.slice(settled)).toEqual([]);
-    expect(status.count, '/traces/status reads in one page load').toBe(1);
+    for (const statusPath of SHELL_STATUS_PATHS) expect(status[statusPath], `${statusPath} reads in one page load`).toBe(1);
   });
 }
