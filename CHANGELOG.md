@@ -1,3 +1,10 @@
+# [2.9.0-beta.6](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.5...v2.9.0-beta.6) (2026-12-15)
+
+
+### Bug Fixes
+
+* **durable:** upgrade Pi Durable to 1.7 and seal 1.3.0 session stores ([#835](https://github.com/bestagentkits/cloud-harness-mcp/issues/835)) ([4409e36](https://github.com/bestagentkits/cloud-harness-mcp/commit/4409e3621eb9e6a15acd30283ec2c41dab1b51d8))
+
 # [2.9.0-beta.5](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.4...v2.9.0-beta.5) (2026-12-15)
 
 
