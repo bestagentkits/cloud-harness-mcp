@@ -17,7 +17,7 @@ vi.mock('@/lib/query-client', async (importOriginal) => ({
   POLL_INTERVALS: { live: 40, standard: 40, slow: 40 }
 }));
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={`#${to}`}>{children}</a>
+  Link: ({ children, to, params }: { children: ReactNode; to: string; params?: Record<string, string> }) => <a href={`#${to}`} data-params={params ? JSON.stringify(params) : undefined}>{children}</a>
 }));
 
 const TRACE = `trc_${'a'.repeat(26)}`;
@@ -96,6 +96,21 @@ describe('trace detail', () => {
     expect(container.querySelector('img')).toBeNull();
     expect(screen.getAllByText(hostile).length).toBeGreaterThan(0);
     expect(container.querySelectorAll('[style]')).toHaveLength(0);
+  });
+
+  it('links the automation run that started the trace only when its id is a run id', async () => {
+    const RUN = `wfl_${'0'.repeat(32)}`;
+    setup((path) => (path.endsWith('/spans') ? spanPage(true) : detail({ workflowId: RUN })));
+    const run = await screen.findByRole('link', { name: RUN });
+    expect(run).toHaveAttribute('href', '#/automations/runs/$workflowId');
+    expect(run).toHaveAttribute('data-params', JSON.stringify({ workflowId: RUN }));
+  });
+
+  it('shows a malformed automation run id as text, never as a link', async () => {
+    const odd = 'wfl_../../settings';
+    setup((path) => (path.endsWith('/spans') ? spanPage(true) : detail({ workflowId: odd })));
+    expect(await screen.findByText(odd)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: odd })).toBeNull();
   });
 
   it('polls a running trace and its spans, then stops and reads the spans once more at the end', async () => {

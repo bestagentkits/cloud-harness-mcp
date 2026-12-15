@@ -63,7 +63,7 @@ export function AutomationRunDetailPage({ workflowId }: { workflowId: string }) 
     const actions = detail.data?.pages.flatMap((page) => page.actions) ?? [];
     const ruleName = rules.data?.find((rule) => rule.id === workflow.ruleId)?.name;
     const terminal = workflowIsTerminal(workflow.state);
-    const traceHref = links.agentTracesHref(workflow.agentId);
+    const traceAgentId = links.agentTraces(workflow.agentId);
     body = (
       <>
         {detail.isError ? <ErrorState error={detail.error} onRetry={() => detail.refetch()} /> : null}
@@ -88,7 +88,7 @@ export function AutomationRunDetailPage({ workflowId }: { workflowId: string }) 
             { label: 'Delivery', value: workflow.deliveryId, mono: true },
             { label: 'Workspace / agent', value: <WorkspaceLinks workflow={workflow} full /> },
             { label: 'Agent status', value: workflow.agentStatus ?? 'Not started', mono: true },
-            { label: 'Trace', value: traceHref ? <a className="underline" href={traceHref}>View trace</a> : 'Not started' },
+            { label: 'Trace', value: traceAgentId ? <Link className="underline" to="/traces" search={{ agentId: traceAgentId }}>View trace</Link> : 'Not started' },
             { label: 'Error', value: workflow.errorCode ?? 'None', mono: true },
             ...(workflow.approvalId ? [{ label: 'Approval', value: <span className="grid"><span className="font-mono text-xs break-all">{workflow.approvalId}</span><Link className="underline" to="/approvals">Approvals</Link></span> }] : []),
             { label: 'Publish', value: <PublishStateBadge state={workflow.publishState} /> },

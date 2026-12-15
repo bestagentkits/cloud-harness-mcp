@@ -334,10 +334,9 @@ export function matchSummary(rule: Pick<AutomationRule, 'match' | 'action'>): { 
 }
 
 /**
- * Dashboard paths for correlated records. Each is built only from an id that matches its own
+ * Ids of correlated records, for router links. Each is returned only when it matches its own
  * pattern, so a provider-supplied value can never become a link. Run, deliveries, workspace,
- * agent, project and approvals pages are React routes; traces are a document link until #555
- * ports them.
+ * agent, project, approvals and traces pages are all React routes.
  */
 export const links = {
   run: (id: string) => (ID_PATTERNS.workflowId.test(id) ? id : undefined),
@@ -345,6 +344,8 @@ export const links = {
   workspace: (id: string | null | undefined) => (id && ID_PATTERNS.workspaceId.test(id) ? id : undefined),
   agent: (id: string | null | undefined) => (id && ID_PATTERNS.agentId.test(id) ? id : undefined),
   project: (id: string | null | undefined) => (id && ID_PATTERNS.projectId.test(id) ? id : undefined),
-  traceHref: (traceId: string | null | undefined) => (traceId && ID_PATTERNS.traceId.test(traceId) ? `/dashboard/traces/${traceId}` : undefined),
-  agentTracesHref: (agentId: string | null | undefined) => (agentId && ID_PATTERNS.agentId.test(agentId) ? `/dashboard/traces?agentId=${encodeURIComponent(agentId)}` : undefined)
+  /** A trace id, for `/traces/$traceId`. */
+  trace: (traceId: string | null | undefined) => (traceId && ID_PATTERNS.traceId.test(traceId) ? traceId : undefined),
+  /** An agent id, for the traces list filtered by that agent (`/traces?agentId=`). */
+  agentTraces: (agentId: string | null | undefined) => (agentId && ID_PATTERNS.agentId.test(agentId) ? agentId : undefined)
 };

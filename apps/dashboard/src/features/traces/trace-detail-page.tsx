@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { DownloadIcon, PowerOffIcon, SearchXIcon } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { RESOURCE_ID_PATTERNS } from '@/app/page-registry';
 import { DetailList } from '@/components/data/detail-list';
 import { Section } from '@/components/data/section';
 import { AsyncStatus } from '@/components/feedback/async-status';
@@ -18,6 +19,13 @@ import {
 import { TraceLink, TraceStateBadges } from './trace-parts';
 import { traceDetailQuery, traceReadOptions, traceSpansQuery } from './trace-queries';
 import { TraceWaterfall } from './trace-waterfall';
+
+/** The automation run that started this trace: a router link only when the id is a well-formed run id. */
+function AutomationRunValue({ workflowId }: { workflowId: string | null | undefined }) {
+  if (!workflowId) return <>None</>;
+  if (!RESOURCE_ID_PATTERNS.workflowId.test(workflowId)) return <span className="break-all">{workflowId}</span>;
+  return <Link to="/automations/runs/$workflowId" params={{ workflowId }} className="hover:underline" aria-label={`Open automation run ${workflowId}`}>{workflowId}</Link>;
+}
 
 const time = (value: string | null | undefined) => (value ? <time dateTime={value}>{formatDateTime(value)}</time> : UNKNOWN);
 
@@ -144,7 +152,7 @@ function TraceFacts({ trace }: { trace: TraceDetail }) {
         },
         { label: 'Run', value: trace.runId ?? 'Not reported', mono: Boolean(trace.runId) },
         { label: 'Parent trace', value: trace.parentTraceId ? <TraceLink traceId={trace.parentTraceId} /> : 'None' },
-        { label: 'Automation run', value: trace.workflowId ?? 'None', mono: Boolean(trace.workflowId) },
+        { label: 'Automation run', value: <AutomationRunValue workflowId={trace.workflowId} />, mono: Boolean(trace.workflowId) },
         { label: 'Profile', value: trace.profileRevisionId ? `${trace.profileId ?? UNKNOWN} (${trace.profileRevisionId})` : trace.profileId ?? UNKNOWN },
         { label: 'Started', value: time(trace.startedAt) },
         { label: 'Ended', value: trace.endedAt ? time(trace.endedAt) : 'Still running' },
