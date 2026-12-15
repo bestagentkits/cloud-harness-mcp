@@ -26,6 +26,11 @@ import { Route as SkillsRouteImport } from './routes/skills'
 import { Route as TerminalsRouteImport } from './routes/terminals'
 import { Route as AgentsIndexRouteImport } from './routes/agents.index'
 import { Route as AgentsAgentIdRouteImport } from './routes/agents.$agentId'
+import { Route as AutomationsIndexRouteImport } from './routes/automations.index'
+import { Route as AutomationsConnectionsRouteImport } from './routes/automations.connections'
+import { Route as AutomationsDeliveriesRouteImport } from './routes/automations.deliveries'
+import { Route as AutomationsMetricsRouteImport } from './routes/automations.metrics'
+import { Route as AutomationsRulesRouteImport } from './routes/automations.rules'
 import { Route as IntegrationsIndexRouteImport } from './routes/integrations.index'
 import { Route as IntegrationsGithubRouteImport } from './routes/integrations.github'
 import { Route as KnowledgeIndexRouteImport } from './routes/knowledge.index'
@@ -35,7 +40,10 @@ import { Route as McpServersServerIdRouteImport } from './routes/mcp-servers.$se
 import { Route as ProjectsIndexRouteImport } from './routes/projects.index'
 import { Route as ProjectsProjectIdRouteImport } from './routes/projects.$projectId'
 import { Route as SettingsAgentPoliciesRouteImport } from './routes/settings_.agent-policies'
+import { Route as TracesIndexRouteImport } from './routes/traces.index'
+import { Route as TracesTraceIdRouteImport } from './routes/traces.$traceId'
 import { Route as WorkspacesIndexRouteImport } from './routes/workspaces.index'
+import { Route as AutomationsRunsWorkflowIdRouteImport } from './routes/automations.runs.$workflowId'
 import { Route as ProjectsProjectIdAgentPoliciesRouteImport } from './routes/projects.$projectId_.agent-policies'
 import { Route as WorkspacesWorkspaceIdIndexRouteImport } from './routes/workspaces.$workspaceId.index'
 import { Route as WorkspacesWorkspaceIdTabRouteImport } from './routes/workspaces.$workspaceId.$tab'
@@ -125,6 +133,31 @@ const AgentsAgentIdRoute = AgentsAgentIdRouteImport.update({
   path: '/agents/$agentId',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AutomationsIndexRoute = AutomationsIndexRouteImport.update({
+  id: '/automations/',
+  path: '/automations/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AutomationsConnectionsRoute = AutomationsConnectionsRouteImport.update({
+  id: '/automations/connections',
+  path: '/automations/connections',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AutomationsDeliveriesRoute = AutomationsDeliveriesRouteImport.update({
+  id: '/automations/deliveries',
+  path: '/automations/deliveries',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AutomationsMetricsRoute = AutomationsMetricsRouteImport.update({
+  id: '/automations/metrics',
+  path: '/automations/metrics',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AutomationsRulesRoute = AutomationsRulesRouteImport.update({
+  id: '/automations/rules',
+  path: '/automations/rules',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const IntegrationsIndexRoute = IntegrationsIndexRouteImport.update({
   id: '/integrations/',
   path: '/integrations/',
@@ -170,11 +203,27 @@ const SettingsAgentPoliciesRoute = SettingsAgentPoliciesRouteImport.update({
   path: '/settings/agent-policies',
   getParentRoute: () => rootRouteImport,
 } as any)
+const TracesIndexRoute = TracesIndexRouteImport.update({
+  id: '/traces/',
+  path: '/traces/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TracesTraceIdRoute = TracesTraceIdRouteImport.update({
+  id: '/traces/$traceId',
+  path: '/traces/$traceId',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const WorkspacesIndexRoute = WorkspacesIndexRouteImport.update({
   id: '/workspaces/',
   path: '/workspaces/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AutomationsRunsWorkflowIdRoute =
+  AutomationsRunsWorkflowIdRouteImport.update({
+    id: '/automations/runs/$workflowId',
+    path: '/automations/runs/$workflowId',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ProjectsProjectIdAgentPoliciesRoute =
   ProjectsProjectIdAgentPoliciesRouteImport.update({
     id: '/projects/$projectId_/agent-policies',
@@ -211,17 +260,25 @@ export interface FileRoutesByFullPath {
   '/skills': typeof SkillsRoute
   '/terminals': typeof TerminalsRoute
   '/agents/$agentId': typeof AgentsAgentIdRoute
+  '/automations/connections': typeof AutomationsConnectionsRoute
+  '/automations/deliveries': typeof AutomationsDeliveriesRoute
+  '/automations/metrics': typeof AutomationsMetricsRoute
+  '/automations/rules': typeof AutomationsRulesRoute
   '/integrations/github': typeof IntegrationsGithubRoute
   '/knowledge/$knowledgeId': typeof KnowledgeKnowledgeIdRoute
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents/': typeof AgentsIndexRoute
+  '/automations/': typeof AutomationsIndexRoute
   '/integrations/': typeof IntegrationsIndexRoute
   '/knowledge/': typeof KnowledgeIndexRoute
   '/mcp-servers/': typeof McpServersIndexRoute
   '/projects/': typeof ProjectsIndexRoute
+  '/traces/': typeof TracesIndexRoute
   '/workspaces/': typeof WorkspacesIndexRoute
+  '/automations/runs/$workflowId': typeof AutomationsRunsWorkflowIdRoute
   '/projects/$projectId/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
   '/workspaces/$workspaceId/': typeof WorkspacesWorkspaceIdIndexRoute
@@ -243,17 +300,25 @@ export interface FileRoutesByTo {
   '/skills': typeof SkillsRoute
   '/terminals': typeof TerminalsRoute
   '/agents/$agentId': typeof AgentsAgentIdRoute
+  '/automations/connections': typeof AutomationsConnectionsRoute
+  '/automations/deliveries': typeof AutomationsDeliveriesRoute
+  '/automations/metrics': typeof AutomationsMetricsRoute
+  '/automations/rules': typeof AutomationsRulesRoute
   '/integrations/github': typeof IntegrationsGithubRoute
   '/knowledge/$knowledgeId': typeof KnowledgeKnowledgeIdRoute
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents': typeof AgentsIndexRoute
+  '/automations': typeof AutomationsIndexRoute
   '/integrations': typeof IntegrationsIndexRoute
   '/knowledge': typeof KnowledgeIndexRoute
   '/mcp-servers': typeof McpServersIndexRoute
   '/projects': typeof ProjectsIndexRoute
+  '/traces': typeof TracesIndexRoute
   '/workspaces': typeof WorkspacesIndexRoute
+  '/automations/runs/$workflowId': typeof AutomationsRunsWorkflowIdRoute
   '/projects/$projectId/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
   '/workspaces/$workspaceId': typeof WorkspacesWorkspaceIdIndexRoute
@@ -276,17 +341,25 @@ export interface FileRoutesById {
   '/skills': typeof SkillsRoute
   '/terminals': typeof TerminalsRoute
   '/agents/$agentId': typeof AgentsAgentIdRoute
+  '/automations/connections': typeof AutomationsConnectionsRoute
+  '/automations/deliveries': typeof AutomationsDeliveriesRoute
+  '/automations/metrics': typeof AutomationsMetricsRoute
+  '/automations/rules': typeof AutomationsRulesRoute
   '/integrations/github': typeof IntegrationsGithubRoute
   '/knowledge/$knowledgeId': typeof KnowledgeKnowledgeIdRoute
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings_/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents/': typeof AgentsIndexRoute
+  '/automations/': typeof AutomationsIndexRoute
   '/integrations/': typeof IntegrationsIndexRoute
   '/knowledge/': typeof KnowledgeIndexRoute
   '/mcp-servers/': typeof McpServersIndexRoute
   '/projects/': typeof ProjectsIndexRoute
+  '/traces/': typeof TracesIndexRoute
   '/workspaces/': typeof WorkspacesIndexRoute
+  '/automations/runs/$workflowId': typeof AutomationsRunsWorkflowIdRoute
   '/projects/$projectId_/agent-policies': typeof ProjectsProjectIdAgentPoliciesRoute
   '/workspaces/$workspaceId/$tab': typeof WorkspacesWorkspaceIdTabRoute
   '/workspaces/$workspaceId/': typeof WorkspacesWorkspaceIdIndexRoute
@@ -310,17 +383,25 @@ export interface FileRouteTypes {
     | '/skills'
     | '/terminals'
     | '/agents/$agentId'
+    | '/automations/connections'
+    | '/automations/deliveries'
+    | '/automations/metrics'
+    | '/automations/rules'
     | '/integrations/github'
     | '/knowledge/$knowledgeId'
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings/agent-policies'
+    | '/traces/$traceId'
     | '/agents/'
+    | '/automations/'
     | '/integrations/'
     | '/knowledge/'
     | '/mcp-servers/'
     | '/projects/'
+    | '/traces/'
     | '/workspaces/'
+    | '/automations/runs/$workflowId'
     | '/projects/$projectId/agent-policies'
     | '/workspaces/$workspaceId/$tab'
     | '/workspaces/$workspaceId/'
@@ -342,17 +423,25 @@ export interface FileRouteTypes {
     | '/skills'
     | '/terminals'
     | '/agents/$agentId'
+    | '/automations/connections'
+    | '/automations/deliveries'
+    | '/automations/metrics'
+    | '/automations/rules'
     | '/integrations/github'
     | '/knowledge/$knowledgeId'
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings/agent-policies'
+    | '/traces/$traceId'
     | '/agents'
+    | '/automations'
     | '/integrations'
     | '/knowledge'
     | '/mcp-servers'
     | '/projects'
+    | '/traces'
     | '/workspaces'
+    | '/automations/runs/$workflowId'
     | '/projects/$projectId/agent-policies'
     | '/workspaces/$workspaceId/$tab'
     | '/workspaces/$workspaceId'
@@ -374,17 +463,25 @@ export interface FileRouteTypes {
     | '/skills'
     | '/terminals'
     | '/agents/$agentId'
+    | '/automations/connections'
+    | '/automations/deliveries'
+    | '/automations/metrics'
+    | '/automations/rules'
     | '/integrations/github'
     | '/knowledge/$knowledgeId'
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings_/agent-policies'
+    | '/traces/$traceId'
     | '/agents/'
+    | '/automations/'
     | '/integrations/'
     | '/knowledge/'
     | '/mcp-servers/'
     | '/projects/'
+    | '/traces/'
     | '/workspaces/'
+    | '/automations/runs/$workflowId'
     | '/projects/$projectId_/agent-policies'
     | '/workspaces/$workspaceId/$tab'
     | '/workspaces/$workspaceId/'
@@ -407,17 +504,25 @@ export interface RootRouteChildren {
   SkillsRoute: typeof SkillsRoute
   TerminalsRoute: typeof TerminalsRoute
   AgentsAgentIdRoute: typeof AgentsAgentIdRoute
+  AutomationsConnectionsRoute: typeof AutomationsConnectionsRoute
+  AutomationsDeliveriesRoute: typeof AutomationsDeliveriesRoute
+  AutomationsMetricsRoute: typeof AutomationsMetricsRoute
+  AutomationsRulesRoute: typeof AutomationsRulesRoute
   IntegrationsGithubRoute: typeof IntegrationsGithubRoute
   KnowledgeKnowledgeIdRoute: typeof KnowledgeKnowledgeIdRoute
   McpServersServerIdRoute: typeof McpServersServerIdRoute
   ProjectsProjectIdRoute: typeof ProjectsProjectIdRoute
   SettingsAgentPoliciesRoute: typeof SettingsAgentPoliciesRoute
+  TracesTraceIdRoute: typeof TracesTraceIdRoute
   AgentsIndexRoute: typeof AgentsIndexRoute
+  AutomationsIndexRoute: typeof AutomationsIndexRoute
   IntegrationsIndexRoute: typeof IntegrationsIndexRoute
   KnowledgeIndexRoute: typeof KnowledgeIndexRoute
   McpServersIndexRoute: typeof McpServersIndexRoute
   ProjectsIndexRoute: typeof ProjectsIndexRoute
+  TracesIndexRoute: typeof TracesIndexRoute
   WorkspacesIndexRoute: typeof WorkspacesIndexRoute
+  AutomationsRunsWorkflowIdRoute: typeof AutomationsRunsWorkflowIdRoute
   ProjectsProjectIdAgentPoliciesRoute: typeof ProjectsProjectIdAgentPoliciesRoute
   WorkspacesWorkspaceIdTabRoute: typeof WorkspacesWorkspaceIdTabRoute
   WorkspacesWorkspaceIdIndexRoute: typeof WorkspacesWorkspaceIdIndexRoute
@@ -544,6 +649,41 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AgentsAgentIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/automations/': {
+      id: '/automations/'
+      path: '/automations'
+      fullPath: '/automations/'
+      preLoaderRoute: typeof AutomationsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/automations/connections': {
+      id: '/automations/connections'
+      path: '/automations/connections'
+      fullPath: '/automations/connections'
+      preLoaderRoute: typeof AutomationsConnectionsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/automations/deliveries': {
+      id: '/automations/deliveries'
+      path: '/automations/deliveries'
+      fullPath: '/automations/deliveries'
+      preLoaderRoute: typeof AutomationsDeliveriesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/automations/metrics': {
+      id: '/automations/metrics'
+      path: '/automations/metrics'
+      fullPath: '/automations/metrics'
+      preLoaderRoute: typeof AutomationsMetricsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/automations/rules': {
+      id: '/automations/rules'
+      path: '/automations/rules'
+      fullPath: '/automations/rules'
+      preLoaderRoute: typeof AutomationsRulesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/integrations/': {
       id: '/integrations/'
       path: '/integrations'
@@ -607,11 +747,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsAgentPoliciesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/traces/': {
+      id: '/traces/'
+      path: '/traces'
+      fullPath: '/traces/'
+      preLoaderRoute: typeof TracesIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/traces/$traceId': {
+      id: '/traces/$traceId'
+      path: '/traces/$traceId'
+      fullPath: '/traces/$traceId'
+      preLoaderRoute: typeof TracesTraceIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/workspaces/': {
       id: '/workspaces/'
       path: '/workspaces'
       fullPath: '/workspaces/'
       preLoaderRoute: typeof WorkspacesIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/automations/runs/$workflowId': {
+      id: '/automations/runs/$workflowId'
+      path: '/automations/runs/$workflowId'
+      fullPath: '/automations/runs/$workflowId'
+      preLoaderRoute: typeof AutomationsRunsWorkflowIdRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/projects/$projectId_/agent-policies': {
@@ -655,17 +816,25 @@ const rootRouteChildren: RootRouteChildren = {
   SkillsRoute: SkillsRoute,
   TerminalsRoute: TerminalsRoute,
   AgentsAgentIdRoute: AgentsAgentIdRoute,
+  AutomationsConnectionsRoute: AutomationsConnectionsRoute,
+  AutomationsDeliveriesRoute: AutomationsDeliveriesRoute,
+  AutomationsMetricsRoute: AutomationsMetricsRoute,
+  AutomationsRulesRoute: AutomationsRulesRoute,
   IntegrationsGithubRoute: IntegrationsGithubRoute,
   KnowledgeKnowledgeIdRoute: KnowledgeKnowledgeIdRoute,
   McpServersServerIdRoute: McpServersServerIdRoute,
   ProjectsProjectIdRoute: ProjectsProjectIdRoute,
   SettingsAgentPoliciesRoute: SettingsAgentPoliciesRoute,
+  TracesTraceIdRoute: TracesTraceIdRoute,
   AgentsIndexRoute: AgentsIndexRoute,
+  AutomationsIndexRoute: AutomationsIndexRoute,
   IntegrationsIndexRoute: IntegrationsIndexRoute,
   KnowledgeIndexRoute: KnowledgeIndexRoute,
   McpServersIndexRoute: McpServersIndexRoute,
   ProjectsIndexRoute: ProjectsIndexRoute,
+  TracesIndexRoute: TracesIndexRoute,
   WorkspacesIndexRoute: WorkspacesIndexRoute,
+  AutomationsRunsWorkflowIdRoute: AutomationsRunsWorkflowIdRoute,
   ProjectsProjectIdAgentPoliciesRoute: ProjectsProjectIdAgentPoliciesRoute,
   WorkspacesWorkspaceIdTabRoute: WorkspacesWorkspaceIdTabRoute,
   WorkspacesWorkspaceIdIndexRoute: WorkspacesWorkspaceIdIndexRoute,

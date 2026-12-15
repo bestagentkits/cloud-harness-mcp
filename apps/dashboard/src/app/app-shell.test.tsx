@@ -331,6 +331,56 @@ describe('AppShell', () => {
     expect(screen.queryByRole('dialog', { name: 'Command palette' })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['lists', true],
+    ['hides', false]
+  ])('%s Traces in the command palette as the sidebar does when traces are %s', async (_verb, enabled) => {
+    const base = vi.mocked(fetch).getMockImplementation() as unknown as (url: string) => Promise<Response>;
+    vi.mocked(fetch).mockImplementation((async (url: string) => (
+      String(url).endsWith('/traces/status') ? Response.json({ data: { enabled } }) : base(url)
+    )) as unknown as typeof fetch);
+    const user = userEvent.setup();
+    renderAt('/dashboard/');
+    await screen.findByRole('heading', { level: 1, name: 'Overview' });
+    const nav = screen.getByRole('navigation', { name: 'Primary' });
+    if (enabled) await within(nav).findByRole('link', { name: 'Traces' });
+    else {
+      await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/traces/status'))).toBe(true));
+      expect(within(nav).queryByRole('link', { name: 'Traces' })).not.toBeInTheDocument();
+    }
+    await user.keyboard('{Control>}k{/Control}');
+    const palette = await screen.findByRole('dialog', { name: 'Command palette' });
+    await user.type(within(palette).getByRole('combobox'), 'traces');
+    if (enabled) expect(await within(palette).findByRole('option', { name: /^Pages\s*Traces/ })).toBeInTheDocument();
+    else expect(within(palette).queryByRole('option', { name: /^Pages\s*Traces/ })).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/traces/status'))).toHaveLength(1);
+  });
+
+  it.each([
+    ['lists', true],
+    ['hides', false]
+  ])('%s the Inbox in the command palette as the sidebar does when notifications are %s', async (_verb, enabled) => {
+    const base = vi.mocked(fetch).getMockImplementation() as unknown as (url: string) => Promise<Response>;
+    vi.mocked(fetch).mockImplementation((async (url: string) => (
+      String(url).endsWith('/inbox/status') ? Response.json({ data: { enabled, unread: 0 } }) : base(url)
+    )) as unknown as typeof fetch);
+    const user = userEvent.setup();
+    renderAt('/dashboard/');
+    await screen.findByRole('heading', { level: 1, name: 'Overview' });
+    const nav = screen.getByRole('navigation', { name: 'Primary' });
+    if (enabled) await within(nav).findByRole('link', { name: /^Inbox/ });
+    else {
+      await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/inbox/status'))).toBe(true));
+      expect(within(nav).queryByRole('link', { name: /^Inbox/ })).not.toBeInTheDocument();
+    }
+    await user.keyboard('{Control>}k{/Control}');
+    const palette = await screen.findByRole('dialog', { name: 'Command palette' });
+    await user.type(within(palette).getByRole('combobox'), 'inbox');
+    if (enabled) expect(await within(palette).findByRole('option', { name: /^Pages\s*Inbox/ })).toBeInTheDocument();
+    else expect(within(palette).queryByRole('option', { name: /^Pages\s*Inbox/ })).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/inbox/status'))).toHaveLength(1);
+  });
+
   it('collapses the sidebar into an icon rail and remembers it', async () => {
     const user = userEvent.setup();
     renderAt('/dashboard/');

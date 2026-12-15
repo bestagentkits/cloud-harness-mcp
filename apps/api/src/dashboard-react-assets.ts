@@ -32,7 +32,7 @@ const COMPAT_REDIRECT_PATHS = new Set(Object.keys(DASHBOARD_COMPAT_REDIRECTS).ma
  * Every other navigation gets the shell with status 404, so it renders the not-found page.
  */
 export const DASHBOARD_REACT_ROUTES: readonly string[] = [
-  '/', '/inbox', '/workspaces', '/agents', '/activity', '/approvals', '/packages', '/terminals', '/audit', '/projects', '/secrets', '/models',
+  '/', '/inbox', '/workspaces', '/agents', '/automations', '/traces', '/activity', '/approvals', '/packages', '/terminals', '/audit', '/projects', '/secrets', '/models',
   '/skills', '/integrations', '/mcp-servers', '/knowledge', '/artifacts', '/api-keys', '/settings', '/changelog', '/profile'
 ];
 

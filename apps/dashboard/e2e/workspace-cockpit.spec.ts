@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Request } from '@playwright/test';
-import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, stubReads, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, SHELL_READ_PATHS, stubReads, watchConsole } from './support';
 import {
   activeWorkspace, CLOSED_ID, closedWorkspace, contextProjection, runtimeProjection, SESSION_ID, sessionIo, TASK_ID, taskStatus, taskStatusNext,
   WORKSPACE_ID, workspaceActivity, workspaceAgents
@@ -26,7 +26,7 @@ function trackReads(page: Page): string[] {
   const reads: string[] = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (request.method() === 'GET' && url.pathname.startsWith(`${API}/`) && !['/session', '/profile', '/preferences'].includes(url.pathname.slice(API.length))) {
+    if (request.method() === 'GET' && url.pathname.startsWith(`${API}/`) && !SHELL_READ_PATHS.includes(url.pathname.slice(API.length))) {
       reads.push(`${url.pathname.slice(API.length)}${url.search}`);
     }
   });

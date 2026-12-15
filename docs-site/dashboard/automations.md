@@ -59,8 +59,9 @@ The dialog shows the **Payload URL** and the signing **Secret** once; copy both 
 choosing **I saved the secret**. The secret cannot be shown again; **Rotate secret**
 issues a new one. GitHub, Jira and custom senders use the secret Cloud Harness
 generated, so you paste it into the provider rather than the other way round. A Linear
-connection can instead store the secret Linear issued (see
-[Linear](#_2-register-the-webhook-with-the-provider) below).
+connection can instead store the secret Linear issued in the optional **Linear signing
+secret** field (see [Linear](#_2-register-the-webhook-with-the-provider) below); the
+dialog then shows no secret.
 
 ### 2. Register the webhook with the provider
 
@@ -71,8 +72,12 @@ first `ping` should appear on **Deliveries** as ignored.
 
 **Linear.** A webhook created on Linear's settings page signs with a secret Linear
 generates; the page has no field to set your own. A Linear connection can store that
-secret instead of the generated one, as a write-only `signingSecret` (16 to 256
-printable ASCII characters, no spaces) on the Dashboard API routes
+secret instead of the generated one: paste it into **Linear signing secret** when you
+create the connection, or into the same field of **Rotate secret** on its card. Leave
+the field empty to get a generated secret instead. The field is write-only (16 to 256
+printable ASCII characters, no spaces): it is cleared as soon as you submit, sealed like
+the generated secret and never shown again, and the card shows **Signing secret: Issued
+by Linear**. The same value is the write-only `signingSecret` on the Dashboard API routes
 `POST /dashboard/api/v1/automations/connections` (create, with `"provider": "linear"`)
 and `POST /dashboard/api/v1/automations/connections/<connection id>/rotate-secret`
 (with `expectedGeneration`). Both need a signed-in Dashboard session and its CSRF
@@ -82,10 +87,7 @@ you. The connection then reports `secretSource: "supplied"`; the generated secre
 working, and rotating without a value goes back to a new generated secret
 (`secretSource: "generated"`).
 
-The Dashboard's connection form does not offer this field yet; it arrives with the
-Dashboard 2.0 Automations page
-([#556](https://github.com/bestagentkits/cloud-harness-mcp/issues/556)). Until then, the
-practical path without the Dashboard API is to create the webhook through
+To keep the generated secret instead, create the webhook through
 [Linear's GraphQL API](https://linear.app/developers/webhooks), which accepts
 the connection's secret. Only a workspace
 admin (or an OAuth app with the `admin` scope) can create webhooks. With an admin's
@@ -104,7 +106,8 @@ returned webhook id: after **Rotate secret**, set the new secret with
 `webhookUpdate(id: "<webhook id>", input: { secret: "<new secret>" })`. The same call
 works for a webhook created on Linear's settings page. If you would rather keep a
 secret Linear generates, call `webhookRotateSecret(id: "<webhook id>")` and store the
-returned secret on the connection as `signingSecret` through the rotate route.
+returned secret on the connection with **Rotate secret** (or the rotate route's
+`signingSecret`).
 
 **Jira.** As a Jira administrator, open **Settings → System → WebHooks** and choose
 **Create a WebHook**. Paste the payload URL, paste the secret into the **Secret** field
@@ -264,21 +267,34 @@ runs keep completing but stop posting their answer back.
 
 ## Pages
 
+Each section has its own address, so a filtered view can be bookmarked or shared:
+`/dashboard/automations` (runs, with `?state=`, `?ruleId=` and `?publishState=`),
+`/dashboard/automations/rules`, `/dashboard/automations/connections`,
+`/dashboard/automations/deliveries` (with `?connectionId=` and `?state=`),
+`/dashboard/automations/metrics` (with `?windowDays=1`, `7` or `30`), and
+`/dashboard/automations/runs/<run id>`, the run page that notifications link to. If
+automations are off, your identity may not manage them, or the runner does not answer,
+the page says which instead of showing an empty list.
+
 - **Runs** lists every run with its state, source issue or ticket, rule, workspace and
   agent, error code, publish status, and usage. A run's page shows its facts, the
   agent's answer, and the timeline of state changes, and offers **Cancel run** while
   it is still active. A coding run's page adds a **Coding** section: its phase,
   branch, commit, pull request, and every action the policy decided, with the
   decision, reason, and outcome, newest first, with **Show older actions** for
-  earlier pages. These receipts stay readable after the workspace closes. They show
+  earlier pages. Each action names the policy it was decided under (the global and
+  project policy revisions, the advisor decision when one was consulted, and the
+  approval that let a held step run) and links to its trace when it recorded one. A run
+  waiting for your decision says so at the top and links to the
+  [Approvals](/dashboard/approvals#agent-actions) page. These receipts stay readable after the workspace closes. They show
   commands and paths exactly as decided, so keep secrets out of verify commands.
 - **Rules** lists rules with **Edit**, **Test event**, **Enable**/**Disable**, and
   **Delete**. A rule stays on the connection it was created for.
 - **Connections** shows each connection's provider, webhook URL, last delivery, when
   its secret was last rotated, whether an outbound credential is set, and its health:
   deliveries by state over the last day and week, and the last quarantine reason. It
-  offers **Rotate secret**, **Outbound credentials** (Linear and Jira),
-  **Enable**/**Disable**, and **Delete**. Deleting a connection also removes its rules,
+  offers **Deliveries** (that connection's deliveries), **Rotate secret**,
+  **Outbound credentials** (Linear and Jira), **Enable**/**Disable**, and **Delete**. Deleting a connection also removes its rules,
   deliveries, and runs; it is refused while one of its runs is still active,
   publishing, or closing its workspace, so cancel those runs and wait for them to end
   first. If closing a run's workspace keeps failing, the run stops trying an hour after
@@ -403,7 +419,8 @@ The rule's model profile must allow the coding tools, including the policy-gated
 
 ## Not yet supported
 
-Approvals before a run continues; coding runs for Linear, Jira, or custom rules;
+Approval holds outside a coding run's own steps (an agent's own tool call that needs
+approval fails instead of waiting); coding runs for Linear, Jira, or custom rules;
 Linear or Jira OAuth apps; and custom payload mappings other than the fixed envelope.
 
 If deliveries fail or runs do not start, see
