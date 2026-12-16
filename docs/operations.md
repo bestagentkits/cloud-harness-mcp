@@ -563,7 +563,8 @@ With `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on, the runner creates the
 per admitted agent generation with the connection, its owner, the grant
 revision, the pool and generation, the quota observation time and the run's
 project. It holds no secret. No existing table or column changes, and with the
-flag off the table is neither created nor written. Back up the state database
+flag off the table is neither created nor written. A workspace purge removes
+its rows together with the workspace's agent rows. Back up the state database
 before enabling it, as in [Backup and restore](#backup-and-restore).
 
 To roll back, turn the flag off and restart the runner. Spawns go back to the

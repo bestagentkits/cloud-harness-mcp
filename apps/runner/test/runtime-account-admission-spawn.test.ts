@@ -1,9 +1,10 @@
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema } from '@cloud-harness/contracts';
+import { ModelProfileIdSchema, RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ACCOUNT_REVOKED_REASON, NATIVE_LOGIN_REVOKED_REASON, AgentManager } from '../src/agent-manager.js';
 import { nativeLoginPort } from '../src/native-login.js';
@@ -15,9 +16,11 @@ import type { AgentGatewayControl, AgentLeaseGrant } from '../src/agent-gateway-
 import type { AgentLaunchSpec, AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
 import { AgentStateRepository } from '../src/agent-state-repository.js';
 import { CredentialBroker } from '../src/credential-broker.js';
+import { ModelProfileStateRepository } from '../src/model-profile-state-repository.js';
 import { ModelSpendLedger } from '../src/model-spend-ledger.js';
 import { RuntimeAccountConnectionStore } from '../src/runtime-account-connection-store.js';
 import { RuntimeAccountAdmission } from '../src/runtime-account-admission.js';
+import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore, type WorkspaceRecord } from '../src/state-store.js';
 
 const directories: string[] = [];
@@ -71,7 +74,15 @@ class FakeLauncher implements AgentLauncher {
 const PROJECT_A = 'prj_account_owner_project_a_000';
 const PROJECT_B = 'prj_account_owner_project_b_000';
 
-function setup(options: { capacity?: number; beforeCommit?: (connections: RuntimeAccountConnectionStore, ownerId: string) => void } = {}) {
+interface SetupOptions {
+  capacity?: number;
+  // Runs inside the reservation transaction, just before the commit.
+  beforeCommit?: (connections: RuntimeAccountConnectionStore, ownerId: string) => void;
+  // Runs after evaluation returned and before the reservation transaction opens.
+  afterAdmit?: (connections: RuntimeAccountConnectionStore, ownerId: string) => void;
+}
+
+function setup(options: SetupOptions = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'account-admission-spawn-'));
   directories.push(directory);
   const store = new StateStore(join(directory, 'state.db'));
@@ -86,13 +97,10 @@ function setup(options: { capacity?: number; beforeCommit?: (connections: Runtim
     gitAuthorName: null, gitAuthorEmail: null, mutationLockedUntil: null, generation: 1, error: null
   };
   store.create(record);
-  const lookup = {
-    getCredentialProvider: () => undefined,
-    decryptCredentialSecret: (): never => { throw new Error('a native run resolves no API key'); }
-  };
+  const models = new ModelProfileStateRepository(store.database, new SecretKeyring(1, [{ version: 1, key: randomBytes(32) }]));
   const flags = RuntimeAccountFlagsSchema.parse({ accountAdmission: true, nativeSubscriptionAuth: { codex: true } });
-  const connections = new RuntimeAccountConnectionStore(store.database, lookup);
-  const broker = new CredentialBroker({ connections, credentials: lookup, nativeHomeRoot: join(directory, 'homes'), flags });
+  const connections = new RuntimeAccountConnectionStore(store.database, models);
+  const broker = new CredentialBroker({ connections, credentials: models, nativeHomeRoot: join(directory, 'homes'), flags });
   const ensureEgress = vi.fn(async () => {});
   const nativeLogin = nativeLoginPort(flags, broker, ensureEgress);
   const capacity = options.capacity;
@@ -112,10 +120,14 @@ function setup(options: { capacity?: number; beforeCommit?: (connections: Runtim
   const manager = new AgentManager(config, store, {
     repository, launcher, gateway: gateway as unknown as AgentGatewayControl, spendLedger: new ModelSpendLedger(store.database),
     toolExecutor: vi.fn(async () => ({ ok: true as const, message: 'read', data: {}, truncated: false })),
-    runtimes, durableSessions: sessions, nativeLogin,
+    runtimes, durableSessions: sessions, nativeLogin, modelProfiles: models,
     accountAdmission: {
       admission: {
-        admit: (request) => admission.admit(request),
+        admit: (request) => {
+          const admitted = admission.admit(request);
+          options.afterAdmit?.(connections, ownerId);
+          return admitted;
+        },
         // The test's interleaving lands after evaluation and every spawn check, just before the commit.
         commit: (admitted, run) => {
           options.beforeCommit?.(connections, ownerId);
@@ -135,6 +147,19 @@ function setup(options: { capacity?: number; beforeCommit?: (connections: Runtim
     });
     return connections.recordCheck(ownerId, connection.connectionId, 'active', true);
   };
+  // An API-key account and a saved pi-coding profile; `paying` decides whether the profile pays with the account's key.
+  const apiKeyAccount = (profileId: string, paying = true) => {
+    const credentialId = models.createCredential(ownerId, { label: 'OpenAI', provider: 'openai', apiKey: `sk-${randomBytes(12).toString('hex')}` }).id;
+    const profileCredential = paying ? credentialId : models.createCredential(ownerId, { label: 'Other', provider: 'openai', apiKey: 'sk-other-key' }).id;
+    models.createProfile(ownerId, {
+      profileId: ModelProfileIdSchema.parse(profileId), displayName: profileId, credentialId: profileCredential, model: 'openai/gpt-5',
+      apiMode: 'chat-completions', pricing: { inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 1 },
+      limits: { maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 }, maxProxyOperations: ['files_read']
+    });
+    return connections.connect(ownerId, {
+      provider: 'openai', runtimeKinds: ['pi-coding'], authMode: 'api-key', credentialRef: credentialId, displayLabel: 'Key'
+    });
+  };
   const spawn = async (key: string, overrides: Record<string, unknown>) => await manager.dispatch(ownerId, record, 'agent_spawn', {
     workspaceId: record.id, prompt: 'inspect the repository', idempotencyKey: key, profileId: 'default',
     proxyOperations: ['files_read'], ttlSeconds: 60, maxOutputBytes: 262_144,
@@ -149,7 +174,7 @@ function setup(options: { capacity?: number; beforeCommit?: (connections: Runtim
     return { status: (response.data as { status: string }).status, text: JSON.stringify(response.data) };
   };
   const pinned = () => store.database.prepare('SELECT agent_id, connection_id, project_id, grant_revision FROM agent_account_admissions ORDER BY admitted_at, agent_id').all();
-  return { store, ownerId, record, manager, launcher, gateway, repository, connections, broker, project, connect, spawn, agentFor, statusOf, pinned };
+  return { store, ownerId, record, manager, launcher, gateway, repository, connections, broker, project, connect, apiKeyAccount, spawn, agentFor, statusOf, pinned };
 }
 
 describe('agent_spawn with runtime account admission on', () => {
@@ -192,21 +217,64 @@ describe('agent_spawn with runtime account admission on', () => {
     expect(seen).toEqual([[connection.connectionId, undefined]]);
   });
 
-  it('refuses the stale admission when the connection is revoked between evaluation and commit, leaving no lease', async () => {
+  it('admits an API-key account that is the profile\'s credential, keeps API-key mode and ends the run on revocation', async () => {
+    const context = setup();
+    const connection = context.apiKeyAccount('keyed');
+    await context.spawn('spawn-key', { runtime: 'pi-coding', profileId: 'keyed', accountConnectionId: connection.connectionId });
+    await vi.waitFor(() => expect(context.launcher.launches).toHaveLength(1));
+    const agentId = await context.agentFor('spawn-key');
+    expect(context.launcher.launches[0]!.nativeLogin).toBeUndefined();
+    expect(context.pinned()).toEqual([{ agent_id: agentId, connection_id: connection.connectionId, project_id: PROJECT_A, grant_revision: 1 }]);
+    // A pi engine writes no managed CLI run record; the attribution lives only in the admission row.
+    expect(context.repository.findRunRecord(context.ownerId, context.record.id, agentId, 1)).toBeUndefined();
+    context.broker.revoke(context.ownerId, connection.connectionId, connection.grantRevision);
+    await vi.waitFor(async () => expect((await context.statusOf(agentId)).status).toBe('CANCELLED'));
+    expect((await context.statusOf(agentId)).text).toContain(ACCOUNT_REVOKED_REASON);
+  });
+
+  it('refuses an API-key account the profile does not pay with, creating nothing', async () => {
+    const context = setup();
+    const connection = context.apiKeyAccount('other', false);
+    await expect(context.spawn('spawn-key', { runtime: 'pi-coding', profileId: 'other', accountConnectionId: connection.connectionId }))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT', message: expect.stringMatching(/^REQUEST_INVALID: /u) });
+    expect(context.repository.findByIdempotency(context.ownerId, context.record.id, 'spawn-key')).toBeUndefined();
+    expect(context.pinned()).toEqual([]);
+  });
+
+  it('refuses the stale admission when the account is revoked between evaluation and commit, leaving no lease', async () => {
     let interleave = true;
     const context = setup({
-      beforeCommit: (connections, ownerId) => {
+      afterAdmit: (connections, ownerId) => {
         if (!interleave) return;
         interleave = false;
         for (const connection of connections.list(ownerId)) connections.revoke(ownerId, connection.connectionId, connection.grantRevision);
       }
     });
-    const connection = context.connect();
-    await expect(context.spawn('spawn-key', { accountConnectionId: connection.connectionId }))
-      .rejects.toMatchObject({ code: 'FORBIDDEN', details: { reason: 'REVOKED' } });
+    const connection = context.apiKeyAccount('keyed');
+    await expect(context.spawn('spawn-key', { runtime: 'pi-coding', profileId: 'keyed', accountConnectionId: connection.connectionId }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN', message: expect.stringMatching(/^REVOKED: /u), details: { reason: 'REVOKED' } });
     expect(context.repository.findByIdempotency(context.ownerId, context.record.id, 'spawn-key')).toBeUndefined();
+    expect(context.store.database.prepare('SELECT count(*) AS count FROM agents').get()).toEqual({ count: 0 });
     expect(context.gateway.issued).toHaveLength(0);
     expect(context.launcher.launches).toHaveLength(0);
+    expect(context.pinned()).toEqual([]);
+  });
+
+  it('refuses a grant revision changed inside the reservation, rolling the whole reservation back', async () => {
+    let interleave = true;
+    const context = setup({
+      beforeCommit: (connections, ownerId) => {
+        if (!interleave) return;
+        interleave = false;
+        for (const connection of connections.list(ownerId)) {
+          connections.reconnect(ownerId, connection.connectionId, connection.grantRevision, { credentialRef: connection.credentialRef });
+        }
+      }
+    });
+    const connection = context.apiKeyAccount('keyed');
+    await expect(context.spawn('spawn-key', { runtime: 'pi-coding', profileId: 'keyed', accountConnectionId: connection.connectionId }))
+      .rejects.toMatchObject({ details: { reason: 'REVOKED' } });
+    expect(context.repository.findByIdempotency(context.ownerId, context.record.id, 'spawn-key')).toBeUndefined();
     expect(context.pinned()).toEqual([]);
   });
 

@@ -1513,7 +1513,8 @@ as the model tools above, and its strict result schema
 is enforced before it returns. Each account has these fields:
 
 - an opaque `connectionId`, which is what `agent_spawn.accountConnectionId`
-  takes;
+  takes (an API-key account only with
+  [account admission](#runtime-accounts-and-admission) on);
 - `provider`, `runtimeKinds` and `authMode` (`api-key` or
   `native-subscription`);
 - `credentialId`, the id of the stored key behind an API-key account, never

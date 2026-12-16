@@ -2,10 +2,11 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AdmissionDecisionSchema, RuntimeAccountFlagsSchema, type AccountConnectionId, type QuotaObservation } from '@cloud-harness/contracts';
+import { AdmissionDecisionSchema, RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema, type AccountConnectionId, type QuotaObservation } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CredentialBroker } from '../src/credential-broker.js';
 import { ModelProfileStateRepository } from '../src/model-profile-state-repository.js';
+import { accountAdmissionWiring } from '../src/native-login.js';
 import { RuntimeAccountAdmission, type AccountAdmissionRequest, type RuntimeAccountAdmissionOptions } from '../src/runtime-account-admission.js';
 import { RuntimeAccountConnectionStore } from '../src/runtime-account-connection-store.js';
 import { RuntimeAccountPoolStore } from '../src/runtime-account-pool-store.js';
@@ -274,6 +275,31 @@ describe('runtime account admission', () => {
     });
     expect(context.admission.preview(context.request({ runtimeKind: 'codex', target: { kind: 'pool', poolId: constrained.poolId } })))
       .toMatchObject({ step: 'compatibility', reason: { code: 'MODEL_UNAVAILABLE' } });
+  });
+
+  it('builds nothing and creates no table while the owner has not enabled admission', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'account-admission-off-'));
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const store = new StateStore(join(directory, 'state.sqlite'));
+    cleanups.push(() => store.close());
+    const models = new ModelProfileStateRepository(store.database, new SecretKeyring(1, [{ version: 1, key: randomBytes(32) }]));
+    const connections = new RuntimeAccountConnectionStore(store.database, models);
+    const agents = RunnerAgentsConfigSchema.parse({
+      image: 'agent:test', gatewayUrl: 'http://model-gateway:3210',
+      profiles: [{
+        id: 'default', displayName: 'Default', provider: 'test', model: 'test/model', apiMode: 'responses',
+        inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 1,
+        maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000, maxProxyOperations: ['files_read']
+      }]
+    });
+    expect(agents.runtimeAccountAdmissionEnabled).toBe(false);
+    const broker = new CredentialBroker({ connections, credentials: models, nativeHomeRoot: join(directory, 'homes') });
+    expect(accountAdmissionWiring(agents, store.database, connections, broker, { projectOfWorkspace: () => null })).toBeUndefined();
+    expect(store.database.prepare("SELECT name FROM sqlite_master WHERE name = 'agent_account_admissions'").get()).toBeUndefined();
+    const on = accountAdmissionWiring({ ...agents, runtimeAccountAdmissionEnabled: true }, store.database, connections, broker, { projectOfWorkspace: () => null });
+    expect(on).toBeDefined();
+    expect(() => accountAdmissionWiring({ ...agents, runtimeAccountAdmissionEnabled: true }, store.database, undefined, broker, { projectOfWorkspace: () => null }))
+      .toThrow(/MODEL_CREDENTIAL_KEYRING/u);
   });
 
   it('refuses a pool while pools are off', () => {

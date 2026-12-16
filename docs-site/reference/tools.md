@@ -1537,7 +1537,7 @@ Read your estimated model spend for the current UTC day and month windows (settl
 
 **List runtime accounts**
 
-List your runtime account connections for the managed coding CLIs: opaque connectionId (agent_spawn accepts an active native-subscription one as accountConnectionId), provider, runtime kinds, auth mode, status (active, auth_required, revoked, disabled), grantRevision and last check, plus whether native sign-in is available per CLI on this instance. Read-only; no key or login is ever returned. Accounts are created, signed in, revoked and deleted by the owner on the Dashboard. Optional runtime narrows the list.
+List your runtime account connections for the managed coding CLIs: opaque connectionId (agent_spawn accepts an active native-subscription one as accountConnectionId, and, where the owner enabled runtime account admission, the API-key one whose credential the model profile pays with), provider, runtime kinds, auth mode, status (active, auth_required, revoked, disabled), grantRevision and last check, plus whether native sign-in is available per CLI on this instance. Read-only; no key or login is ever returned. Accounts are created, signed in, revoked and deleted by the owner on the Dashboard. Optional runtime narrows the list.
 
 **Attributes:** <span class="badge-ro">readOnly</span> · `idempotent`
 

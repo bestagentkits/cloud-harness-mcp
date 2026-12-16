@@ -87,7 +87,7 @@ export interface RuntimeAccountAdmissionOptions {
   connections: Pick<RuntimeAccountConnectionStore, 'find' | 'getUsable'>;
   pools?: Pick<RuntimeAccountPoolStore, 'find'> | undefined;
   flags: RuntimeAccountFlags;
-  /** The freshest quota observation of a connection; absent means none is known (phase 4 owns sources). */
+  /** The freshest quota observation of a connection; absent means none is known, so every admission is labelled quota-unknown. */
   quota?: ((connectionId: AccountConnectionId) => QuotaObservation | undefined) | undefined;
   /** Consumed, never computed here: absent means no budget decision refuses, and the spawn's own lease reservation still bounds spend. */
   budget?: AccountBudgetCheck | undefined;
@@ -298,13 +298,6 @@ export class RuntimeAccountAdmission {
           WHERE x.owner_id = ? AND x.connection_id = ? AND x.project_id = ? AND a.status IN ('SPAWNING','RUNNING','CANCELLING')
           ORDER BY a.created_at ASC, a.id ASC`).all(principalId, connectionId, scope.projectId)) as Array<{ owner_id: string; workspace_id: string; agent_id: string }>;
     return rows.map((row) => ({ ownerId: row.owner_id, workspaceId: row.workspace_id, agentId: row.agent_id }));
-  }
-
-  /** The pinned attribution of one admitted run, for readers that report what a run used. */
-  attributionOf(ownerId: string, agentId: string): { connectionId: string; projectId: string | null; grantRevision: number } | undefined {
-    const row = this.database.prepare(`SELECT connection_id, project_id, grant_revision FROM agent_account_admissions
-      WHERE owner_id = ? AND agent_id = ? AND generation = 1`).get(ownerId, agentId) as { connection_id: string; project_id: string | null; grant_revision: number } | undefined;
-    return row ? { connectionId: row.connection_id, projectId: row.project_id, grantRevision: Number(row.grant_revision) } : undefined;
   }
 
   private activeCount(connectionId: string): number {
