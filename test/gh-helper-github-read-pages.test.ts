@@ -333,3 +333,57 @@ describe('gh-helper tree_list', () => {
     }
   });
 });
+
+describe('gh-helper code_search', () => {
+  const hit = (fullName = 'acme/widgets', id = 4242) => ({
+    name: 'a.ts', path: 'src/a.ts', sha: blob, html_url: 'https://github.com/acme/widgets/blob/main/src/a.ts', score: 1,
+    repository: { id, full_name: fullName, private: true, owner: { login: 'acme' } },
+    text_matches: [{ property: 'content', fragment: 'const needle = 1;' }, { property: 'path', fragment: 'src/a.ts' }]
+  });
+  const respond = (body: unknown) => `echo '${JSON.stringify(body)}'`;
+
+  it('searches only the bound repository through the download cap and returns selected fields', () => {
+    const result = run(['code_search', 'needle path:src', '2', '20', cap], respond({ total_count: 21, incomplete_results: false, items: [hit()] }));
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      totalCount: 21, incompleteResults: false,
+      items: [{ path: 'src/a.ts', name: 'a.ts', sha: blob, url: 'https://github.com/acme/widgets/blob/main/src/a.ts', repositoryId: 4242, fragments: ['const needle = 1;'] }]
+    });
+    expect(result.calls).toHaveLength(1);
+    expect(result.calls[0]).toEqual([
+      'api', '-X', 'GET', '-H', 'Accept: application/vnd.github.text-match+json', 'search/code',
+      '-f', 'q=repo:acme/widgets needle path:src', '-f', 'per_page=20', '-f', 'page=2'
+    ]);
+  });
+
+  it('refuses a result from any other repository instead of filtering it', () => {
+    const result = run(['code_search', 'needle', '1', '20', cap], respond({ total_count: 2, incomplete_results: false, items: [hit(), hit('evil/x', 1)] }));
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('outside acme/widgets');
+  });
+
+  it('refuses widening qualifiers and out-of-range pages before calling gh', () => {
+    for (const query of ['needle repo:evil/x', 'needle OR x', '(needle)', 'needle "open', 'path:src', 'needle org:evil', 'x'.repeat(201), 'needle\u0001', 'foo \\" repo:evil/x "', 'foo \\"" repo:evil/x', 'needle\\']) {
+      const refused = run(['code_search', query, '1', '20', cap]);
+      expect(refused.status, query).toBe(1);
+      expect(refused.calls).toHaveLength(0);
+    }
+    for (const [page, perPage] of [['0', '20'], ['1', '101'], ['51', '20'], ['x', '20']] as const) {
+      const refused = run(['code_search', 'needle', page, perPage, cap]);
+      expect(refused.status).toBe(1);
+      expect(refused.calls).toHaveLength(0);
+    }
+    const literal = run(['code_search', '"repo:evil/x" -path:test language:c++', '50', '20', cap], respond({ total_count: 0, incomplete_results: false, items: [] }));
+    expect(literal.status).toBe(0);
+  });
+
+  it('reports a response over the download cap and passes GitHub errors through', () => {
+    const big = run(['code_search', 'needle', '1', '20', '10'], respond({ total_count: 1, incomplete_results: false, items: [hit()] }));
+    expect(big.status).toBe(3);
+    expect(big.stderr).toContain('GITHUB_READ_DOWNLOAD_CAP_EXCEEDED');
+    const limited = run(['code_search', 'needle', '1', '20', cap], 'echo "gh: You have exceeded a secondary rate limit (HTTP 403)" >&2; exit 1');
+    expect(limited.status).toBe(1);
+    expect(limited.stderr).toContain('secondary rate limit');
+  });
+});

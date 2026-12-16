@@ -133,6 +133,7 @@ export class LocalWorkspaceBackend implements OperationBackend {
         fileRead: false,
         treeList: false,
         repositoryInfo: false,
+        codeSearch: false,
         releaseList: false,
         tagList: false,
         execRun: true,

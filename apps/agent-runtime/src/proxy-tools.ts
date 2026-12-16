@@ -8,7 +8,7 @@ const SHA256 = Type.Optional(Type.String({ minLength: 64, maxLength: 64 }));
 /** Read-only GitHub actions an agent may ask for; the runner re-validates each one against its own list. */
 export const GITHUB_READ_ACTIONS = [
   'pr_list', 'pr_view', 'pr_review_threads', 'pr_reviews', 'issue_list', 'issue_view', 'commit_list', 'compare', 'release_list', 'tag_list',
-  'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view', 'pr_diff', 'file_read', 'tree_list', 'repository_info'
+  'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view', 'pr_diff', 'file_read', 'tree_list', 'repository_info', 'code_search'
 ] as const;
 const PROXY_PARAMETERS: Record<AgentProxyOperation, TSchema> = {
   files_list: Type.Object({
@@ -117,6 +117,7 @@ const PROXY_PARAMETERS: Record<AgentProxyOperation, TSchema> = {
     runId: Type.Optional(Type.Integer({ minimum: 1 })),
     limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
     maxEntries: Type.Optional(Type.Integer({ minimum: 1, maximum: 10_000 })),
+    query: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
     cursor: Type.Optional(Type.String({ maxLength: 256 }))
   }, { additionalProperties: false }),
   // Runner-side mission operations: the runner forces the child's parent, profile and runtime, and the

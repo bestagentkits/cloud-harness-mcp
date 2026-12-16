@@ -31,6 +31,7 @@ import {
   DEFAULT_RECOVERABLE_GRACE_SECONDS,
   GITHUB_READ_ACTIONS,
   TREE_LIST_DEFAULT_MAX_ENTRIES,
+  CODE_SEARCH_DEFAULT_LIMIT,
   WORKSPACE_LIFECYCLE_BOUNDS,
   WORKSPACE_LIFECYCLE_SETTING_NAMES,
   GITHUB_WRITE_ACTIONS,
@@ -112,6 +113,7 @@ import {
   GITHUB_REPOSITORY_ID_CHANGED_LINE,
   type GitHubRepositoryIdentity
 } from './github-pull-request-diff-and-file-pages.js';
+import { codeSearchWindow, decodeCodeSearchCursor, parseCodeSearchHelperOutput, shapeCodeSearchPage } from './github-code-search-page.js';
 import type { GitHubBindingService } from './github-binding-service.js';
 import { ArtifactStoreError, type ArtifactMetadata, type ArtifactStore } from './artifact-store.js';
 import {
@@ -3575,6 +3577,7 @@ export class WorkspaceService {
         fileRead: isGitHub && contentsRead,
         treeList: isGitHub && contentsRead,
         repositoryInfo: isGitHub && contentsRead,
+        codeSearch: isGitHub && contentsRead,
         releaseList: isGitHub && contentsRead,
         tagList: isGitHub && contentsRead,
         pullRequestReviewList: pullRequestsRead,
@@ -5556,7 +5559,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
   }
 
   /**
-   * github_read pr_diff, file_read, and tree_list: the helper reads each GitHub response through a download
+   * github_read pr_diff, file_read, tree_list, and code_search: the helper reads each GitHub response through a download
    * cap, and the runner cuts one page whose serialized JSON stays within the output budget. With
    * `repositoryIdentity`, every helper call first resolves the repository's numeric ID, and cursors carry it.
    */
@@ -5573,6 +5576,21 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     const helperStdout = ({ data }: RunnerResponse): string =>
       data && typeof data === 'object' && 'output' in data && typeof data.output === 'string' ? data.output : '';
     const withIdentity = (identity: GitHubRepositoryIdentity | undefined) => (identity ? { repositoryIdentity: identity } : {});
+    if (validated.action === 'code_search') {
+      const query = validated.query as string;
+      const limit = (validated.limit as number | undefined) ?? CODE_SEARCH_DEFAULT_LIMIT;
+      const cursor = decodeCodeSearchCursor(validated.cursor as string | undefined, scope, query, limit);
+      const startIndex = cursor?.i ?? 0;
+      const { page, perPage, skip } = codeSearchWindow(startIndex, limit);
+      const { result, repositoryIdentity } = await this.runBrokeredGitHubAction(record, 'code_search', [query, String(page), String(perPage), cap], signal, capped);
+      if (!result.ok) return { result, ...withIdentity(repositoryIdentity) };
+      const parsed = parseCodeSearchHelperOutput(helperStdout(result));
+      const output = shapeCodeSearchPage({
+        scope, query, limit, startIndex, cursor, output: { ...parsed, items: parsed.items.slice(skip) }, budgetBytes,
+        ...(repositoryIdentity ? { repositoryId: repositoryIdentity.id } : {})
+      });
+      return { result: { ok: true, message: 'GitHub code_search successful', data: { output }, truncated: false }, ...withIdentity(repositoryIdentity) };
+    }
     if (validated.action === 'tree_list') {
       const path = (validated.path as string | undefined) ?? '';
       const revision = (validated.sha as string | undefined) ?? 'HEAD';
@@ -9158,7 +9176,7 @@ function workspaceBrokerTarget(record: WorkspaceRecord): GitHubBrokerTarget {
 
 /** github_read actions the runner pages and bounds itself, from helper output read through a download cap. */
 function isGitHubPagedRead(action: string): boolean {
-  return action === 'pr_diff' || action === 'file_read' || action === 'tree_list';
+  return action === 'pr_diff' || action === 'file_read' || action === 'tree_list' || action === 'code_search';
 }
 
 /** The gh helper arguments of one validated GitHub action, shared by workspace and repository-context calls. */
