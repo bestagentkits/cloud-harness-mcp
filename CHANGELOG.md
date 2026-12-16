@@ -1,3 +1,10 @@
+# [2.9.0-beta.9](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.8...v2.9.0-beta.9) (2026-12-16)
+
+
+### Features
+
+* **runtimes:** managed coding CLI ADR, contracts and compatibility manifest ([#846](https://github.com/bestagentkits/cloud-harness-mcp/issues/846)) ([43ba658](https://github.com/bestagentkits/cloud-harness-mcp/commit/43ba6582d0e358e3f1a047ae325a3a0e56ad92aa))
+
 # [2.9.0-beta.8](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.7...v2.9.0-beta.8) (2026-12-16)
 
 
