@@ -73,6 +73,30 @@ describe('brokered GitHub helper', () => {
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('Pull request number and comment body required');
   });
+
+  it('ships the repository reads and refuses their unsafe input before calling GitHub', () => {
+    const helper = (args: string[], env: string[] = []) => spawnSync('docker', [
+      'run', '-i', '--rm', '--network', 'none', '--user', '10001:10001', '--read-only', '--tmpfs', '/tmp:rw,size=8m',
+      '--env', 'HOME=/tmp/home', '--env', 'GH_REPO=owner/repo', ...env,
+      '--entrypoint', '/opt/harness/gh-helper.sh',
+      'cloud-harness-executor:local',
+      ...args
+    ], { input: 'dummy_token\n', encoding: 'utf8' });
+
+    const traversal = helper(['tree_list', '../x', 'main', '10', '1000']);
+    expect(traversal.status).toBe(1);
+    expect(traversal.stderr).toContain("Path must name a repository entry without empty, '.', or '..' segments");
+    const optionLike = helper(['repository_info', '--jq=.']);
+    expect(optionLike.status).toBe(1);
+    expect(optionLike.stderr).toContain('Revision must be a branch, tag, or commit SHA');
+    // Without network the identity preflight cannot resolve the repository, so it fails before the action
+    // and never prints an identity line the runner would accept.
+    const offline = helper(['tag_list', '5'], ['--env', 'GH_REPOSITORY_IDENTITY=required']);
+    expect(offline.status).not.toBe(0);
+    expect(offline.stderr).not.toContain('GITHUB_REPOSITORY_IDENTITY');
+    expect(offline.stdout).toBe('');
+    expect(`${offline.stdout}${offline.stderr}`).not.toContain('dummy_token');
+  });
 });
 
 describe('brokered GitHub helper Git trust boundary', () => {
