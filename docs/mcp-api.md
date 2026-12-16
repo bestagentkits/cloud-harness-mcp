@@ -2468,13 +2468,16 @@ concurrency small: the runner does not queue or limit parallel calls.
   `repository` (the `repository_info` fields), and `items` in request order,
   each `{ index, action, path, ok: true, result }` or
   `{ index, action, path, ok: false, error: { code, message, retryable } }`.
-  - **Bounds.** Each item's `result` is the single action's response, cut to an
-    equal share of `maxOutputBytes`, so a large file reports `contentStatus:
+  - **Bounds.** Each item's `result` is the single action's response, cut to
+    what is left of `maxOutputBytes` divided by the items still to shape (at least
+    an equal share; a small item leaves the rest to later ones), so a large file reports `contentStatus:
     "text"` with a `nextCursor` that `file_read` continues at `sha: commitSha`,
     and a long tree reports `truncation.byteLimit`. Items share one 8 MiB
     download cap (each file is still at most 4 MiB): an item over what is left
     fails with `LIMIT_EXCEEDED`, and once it is used up the remaining items
-    fail with `LIMIT_EXCEEDED` without being read; read those on their own.
+    fail with `LIMIT_EXCEEDED` without being read. The helper also starts no item
+    after 40 seconds, inside the 60-second helper timeout, and reports the rest as
+    `LIMIT_EXCEEDED` (\"ran out of time\"); read those on their own.
   - **Failures.** One item's failure (a GitHub error, a rate limit as
     `GITHUB_RATE_LIMITED`, a path that is not a directory as `INVALID_INPUT`,
     or content holding the read's credential as `FORBIDDEN`) is that item's
@@ -2492,7 +2495,8 @@ concurrency small: the runner does not queue or limit parallel calls.
   - **Cost compared with single reads.** N single repository-context reads run
     N helper containers, mint N tokens, and make 2N identity calls (one before
     and one after each action); a batch of N items runs one container, mints
-    one token, and makes 2 identity calls plus one revision lookup. The runner
+    one token, and makes 4 fixed GitHub calls (the identity read before and after,
+    and the repository and commit reads that pin the revision) plus the items' own. The runner
     tests (`apps/runner/test/github-repository-context-reads.test.ts`) assert
     the one container and one mint with a fake helper. No wall-clock latency
     was measured: the fake helper has no container start or network cost, so

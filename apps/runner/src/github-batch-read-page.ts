@@ -14,7 +14,7 @@ import {
  *
  * The helper resolves the requested revision to one commit and runs every item against that commit in the
  * same container, so the items agree with each other. Each item is shaped exactly as its single action would
- * be, within an equal share of the response budget: a file cut to its share carries the same `nextCursor` a
+ * be, within what is left of the response budget divided by the items still to shape: a file cut to its share carries the same `nextCursor` a
  * file_read at `commitSha` continues. One item's failure is that item's `error`; only a failure to resolve the
  * revision or the repository identity fails the batch.
  */
@@ -31,7 +31,7 @@ const BatchReadHelperOutputSchema = z.object({
   items: z.array(z.discriminatedUnion('status', [
     z.object({ status: z.literal('ok'), output: z.unknown() }),
     z.object({ status: z.literal('error'), exitCode: z.number().int(), stderr: z.string(), stdout: z.string() }),
-    z.object({ status: z.literal('skipped') })
+    z.object({ status: z.literal('skipped'), reason: z.enum(['download_cap', 'time']) })
   ]))
 });
 export type BatchReadHelperOutput = z.infer<typeof BatchReadHelperOutputSchema>;
@@ -89,7 +89,7 @@ function shapeItem(input: {
   return JSON.parse(page) as unknown;
 }
 
-/** The batch_read response within `budgetBytes`, each item within an equal share of it. */
+/** The batch_read response within `budgetBytes`; each item gets at least an equal share of it. */
 export function shapeBatchReadPage(input: {
   scope: string;
   /** The revision the caller asked for, or undefined for the default branch. */
@@ -108,12 +108,15 @@ export function shapeBatchReadPage(input: {
   const commit = output.commitSha;
   const head = { revision: revision ?? null, commitSha: commit, repository: output.repository };
   const render = (entries: ItemEntry[]) => JSON.stringify({ ...head, items: entries });
-  const envelope = byteLength(render([]));
-  // Commas between items count too, so the shares and the envelope add up to at most the budget.
-  const share = Math.floor((budgetBytes - envelope - (items.length - 1)) / items.length);
-  if (share <= 0) throw new HarnessError('LIMIT_EXCEEDED', `${items.length} batch items do not fit the ${budgetBytes}-byte response limit; read fewer at once`);
+  // Each item may use what is left divided by the items still to shape, so a small item leaves its unused bytes to
+  // the next ones, and every item gets at least an equal share. Commas between items count too.
+  let remaining = budgetBytes - byteLength(render([])) - (items.length - 1);
+  const tooMany = () => new HarnessError('LIMIT_EXCEEDED', `${items.length} batch items do not fit the ${budgetBytes}-byte response limit; read fewer at once`);
+  if (remaining < items.length) throw tooMany();
 
-  const entries = items.map((item, index): ItemEntry => {
+  const entries: ItemEntry[] = [];
+  for (const [index, item] of items.entries()) {
+    const share = Math.floor(remaining / (items.length - index));
     const at = { index, action: item.action, path: item.path ?? null };
     const fail = (error: ItemError): ItemEntry => {
       // An error is cut to the share: the message is shortened until the entry fits.
@@ -121,33 +124,39 @@ export function shapeBatchReadPage(input: {
       for (;;) {
         const entry: ItemEntry = { ...at, ok: false, error: { ...error, message } };
         if (byteLength(JSON.stringify(entry)) <= share) return entry;
-        if (message === '') throw new HarnessError('LIMIT_EXCEEDED', `${items.length} batch items do not fit the ${budgetBytes}-byte response limit; read fewer at once`);
+        if (message === '') throw tooMany();
         message = message.slice(0, Math.floor(message.length / 2));
       }
     };
-    const helperEntry = output.items[index]!;
-    if (helperEntry.status === 'skipped') {
-      return fail({ code: 'LIMIT_EXCEEDED', message: 'not read: earlier items used the batch download cap; read it on its own', retryable: false });
-    }
-    if (helperEntry.status === 'error') return fail(helperItemError(item, helperEntry));
-    // Every item must have read the pinned commit; anything else would mix revisions in one answer, so it fails the batch.
-    const itemCommit = (helperEntry.output as { commitSha?: unknown } | null)?.commitSha;
-    if (itemCommit !== commit) {
-      throw new HarnessError('UNAVAILABLE', `GitHub batch_read item ${index} did not read the pinned commit ${commit}`, 502, true);
-    }
-    const overhead = byteLength(JSON.stringify({ ...at, ok: true, result: null })) - 'null'.length;
-    try {
-      const result = shapeItem({
-        item, scope, commit, output: helperEntry.output, budgetBytes: share - overhead, credentials,
-        ...(repositoryId !== undefined ? { repositoryId } : {})
-      });
-      return { ...at, ok: true, result };
-    } catch (error) {
-      if (!(error instanceof HarnessError)) throw error;
-      return fail({ code: error.code, message: error.message, retryable: error.retryable });
-    }
-  });
-  const page = render(entries);
+    const shaped = ((): ItemEntry => {
+      const helperEntry = output.items[index]!;
+      if (helperEntry.status === 'skipped') {
+        const message = helperEntry.reason === 'time'
+          ? 'not read: the batch ran out of time before this item; read it on its own'
+          : 'not read: earlier items used the batch download cap; read it on its own';
+        return fail({ code: 'LIMIT_EXCEEDED', message, retryable: false });
+      }
+      if (helperEntry.status === 'error') return fail(helperItemError(item, helperEntry));
+      // Every item must have read the pinned commit; anything else would mix revisions in one answer, so it fails the batch.
+      const itemCommit = (helperEntry.output as { commitSha?: unknown } | null)?.commitSha;
+      if (itemCommit !== commit) {
+        throw new HarnessError('UNAVAILABLE', `GitHub batch_read item ${index} did not read the pinned commit ${commit}`, 502, true);
+      }
+      const overhead = byteLength(JSON.stringify({ ...at, ok: true, result: null })) - 'null'.length;
+      try {
+        const result = shapeItem({
+          item, scope, commit, output: helperEntry.output, budgetBytes: share - overhead, credentials,
+          ...(repositoryId !== undefined ? { repositoryId } : {})
+        });
+        return { ...at, ok: true, result };
+      } catch (error) {
+        if (!(error instanceof HarnessError)) throw error;
+        return fail({ code: error.code, message: error.message, retryable: error.retryable });
+      }
+    })();
+    entries.push(shaped);
+    remaining -= byteLength(JSON.stringify(shaped));
+  }  const page = render(entries);
   if (byteLength(page) > budgetBytes) throw new HarnessError('LIMIT_EXCEEDED', `the batch does not fit the ${budgetBytes}-byte response limit; read fewer items at once`);
   return page;
 }

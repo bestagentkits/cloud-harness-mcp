@@ -764,22 +764,25 @@ describe('github_read with a repository reference', () => {
         text('fine'),
         { status: 'error', exitCode: 1, stderr: 'gh: API rate limit exceeded (HTTP 403)\n', stdout: '' },
         { status: 'error', exitCode: 3, stderr: 'GITHUB_READ_DOWNLOAD_CAP_EXCEEDED: a GitHub response exceeded 100 bytes\n', stdout: '' },
-        { status: 'skipped' },
+        { status: 'skipped', reason: 'download_cap' },
+        { status: 'skipped', reason: 'time' },
         { status: 'ok', output: { exists: true, commitSha: commit, type: 'not_directory' } },
         { status: 'ok', output: { exists: false, commitSha: commit } }
       ])];
 
       const page = output(await service.execute(alice.selector, 'github_read', read([
         { action: 'file_read', path: 'a.ts' }, { action: 'file_read', path: 'b.ts' }, { action: 'file_read', path: 'huge.bin' },
-        { action: 'file_read', path: 'later.ts' }, { action: 'tree_list', path: 'README.md' }, { action: 'file_read', path: 'gone.ts' }
+        { action: 'file_read', path: 'later.ts' }, { action: 'file_read', path: 'slow.ts' }, { action: 'tree_list', path: 'README.md' }, { action: 'file_read', path: 'gone.ts' }
       ])));
 
       expect(page.revision).toBeNull();
       expect(page.items.map((item: { ok: boolean; error?: { code: string } }) => item.ok ? 'ok' : item.error!.code)).toEqual([
-        'ok', 'GITHUB_RATE_LIMITED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'INVALID_INPUT', 'ok'
+        'ok', 'GITHUB_RATE_LIMITED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'INVALID_INPUT', 'ok'
       ]);
+      expect(page.items[3].error.message).toContain('download cap');
+      expect(page.items[4].error.message).toContain('ran out of time');
       expect(page.items[1].error).toMatchObject({ retryable: true, retryAfterMs: expect.any(Number) });
-      expect(page.items[5].result).toMatchObject({ exists: false, commitSha: commit });
+      expect(page.items[6].result).toMatchObject({ exists: false, commitSha: commit });
     });
 
     it('fits every item into an equal share of the response and continues a cut file with file_read at commitSha', async () => {

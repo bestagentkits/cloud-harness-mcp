@@ -681,6 +681,8 @@ case "$action" in
     fi
     results=$(mktemp)
     used=0
+    # The runner stops the helper after 60 seconds; no item starts after 40, so a slow batch still answers.
+    item_deadline=$((SECONDS + 40))
     count=$(jq 'length' <<<"$items")
     for ((index = 0; index < count; index++)); do
       item_action=$(jq -r --argjson i "$index" '.[$i].action' <<<"$items")
@@ -689,7 +691,11 @@ case "$action" in
       path=${path%x}
       remaining=$((cap - used))
       if (( remaining <= 0 )); then
-        jq -cn '{ status: "skipped" }' >> "$results"
+        jq -cn '{ status: "skipped", reason: "download_cap" }' >> "$results"
+        continue
+      fi
+      if (( SECONDS >= item_deadline )); then
+        jq -cn '{ status: "skipped", reason: "time" }' >> "$results"
         continue
       fi
       if [ "$item_action" = "file_read" ]; then

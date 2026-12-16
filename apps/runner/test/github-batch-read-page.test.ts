@@ -30,6 +30,13 @@ describe('shapeBatchReadPage', () => {
     expect(parsed.items.every((item: { ok: boolean; result: { nextCursor: unknown } }) => item.ok && typeof item.result.nextCursor === 'string')).toBe(true);
   });
 
+  it('lets a small item leave its unused share to the items after it', () => {
+    const list = items(2);
+    const page = JSON.parse(shape(helper([file('tiny'), file('z'.repeat(3_000))]), list, 4_000));
+    // An equal split would give each item under 2,000 bytes and cut the second file.
+    expect(page.items[1].result).toMatchObject({ content: 'z'.repeat(3_000), nextCursor: null });
+  });
+
   it('shortens a long item error to its share and refuses a budget too small for the batch', () => {
     const list = items(2);
     const raw = helper([{ status: 'error', exitCode: 1, stderr: `gh: ${'x'.repeat(1_900)} (HTTP 500)`, stdout: '' }, file('ok')]);

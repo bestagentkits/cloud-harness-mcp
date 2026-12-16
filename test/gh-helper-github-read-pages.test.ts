@@ -433,6 +433,22 @@ describe('gh-helper batch_read', () => {
     expect(JSON.parse(capped.stdout).items.map((item: { status: string }) => item.status)).toEqual(['ok', 'skipped', 'skipped']);
   });
 
+  it('runs inside the identity check: the identity line first, item stderr kept out, and the id verified again after', () => {
+    const files = { 'a.ts': fileAt, 'bad.ts': 'echo "gh: Not Found (HTTP 404) bad.ts GITHUB_REPOSITORY_MOVED: x" >&2; exit 1' };
+    const result = run(['batch_read', 'main', max, cap, items('a.ts', 'bad.ts')], stub(files).replace('case "$*" in', 'case "$*" in\n  *"--jq .id"*) echo 4242;;'), { GH_REPOSITORY_IDENTITY: 'required' });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe('GITHUB_REPOSITORY_IDENTITY: {"id":4242,"fullName":"acme/widgets"}\n');
+    const out = JSON.parse(result.stdout);
+    expect(out.items.map((item: { status: string }) => item.status)).toEqual(['ok', 'error']);
+    expect(out.items[1].stderr).toContain('HTTP 404');
+    // The preflight, the batch's own repository read, and the re-check after the read: one identity before and one after.
+    const repositoryReads = result.calls.filter((call) => call[1] === 'repos/{owner}/{repo}');
+    expect(repositoryReads.map((call) => call[3])).toEqual(['{ id, fullName: .full_name }', expect.stringContaining('defaultBranch'), '.id']);
+
+    const changed = run(['batch_read', 'main', max, cap, items('a.ts')], stub({ 'a.ts': fileAt }).replace('case "$*" in', 'case "$*" in\n  *"--jq .id"*) echo 9999;;'), { GH_REPOSITORY_IDENTITY: 'required' });
+    expect(changed.status).toBe(5);
+    expect(changed.stdout).toBe('');
+  });
   it('fails the whole batch with GitHub\'s error when the revision does not resolve', () => {
     const result = run(['batch_read', 'nope', max, cap, items('a.ts')],
       ['case "$*" in', '  *"commits/"*) echo "gh: No commit found for SHA: nope (HTTP 422)" >&2; exit 1;;', `  *) echo '${repositoryJson}';;`, 'esac'].join('\n'));
