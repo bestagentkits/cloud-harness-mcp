@@ -2266,6 +2266,33 @@ describe('AgentManager agent runtime registry', () => {
     await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('"type":"cancel"'));
   });
 
+  it('starts Claude Code on an Anthropic Messages profile and refuses that profile to the Pi engine', async () => {
+    const config = RunnerAgentsConfigSchema.parse({
+      ...agentsConfig,
+      profiles: agentsConfig.profiles.map((profile) => ({ ...profile, apiMode: 'messages' }))
+    });
+    const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
+    const runtimes = new AgentRuntimeRegistry([
+      piCodingAdapter({ sessionPersistenceEnabled: false }),
+      piDurableAdapter(sessions, { durableRuntimeEnabled: false }),
+      ...managedCliAdapters({ enabled: { codex: false, 'claude-code': true }, readVersion: async () => '2.1.348 (Claude Code)' })
+    ], 'pi-coding');
+    const { manager, record, launcher, repository } = setup('network-none', config, undefined, { runtimes, durableSessions: sessions });
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { idempotencyKey: 'pi-spawn-key' })))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/speaks openai-completions, openai-responses and the profile uses anthropic-messages/) });
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'pi-spawn-key')).toBeUndefined();
+    expect(launcher.launches).toHaveLength(0);
+
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { runtime: 'claude-code' }));
+    const agentId = await waitForRunning(manager, record);
+    const chunks: Buffer[] = [];
+    launcher.inputs[0]!.on('data', (chunk: Buffer) => chunks.push(chunk));
+    await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('"type":"start"'));
+    const start = JSON.parse(Buffer.concat(chunks).toString('utf8').split('\n')[0]!) as Record<string, unknown>;
+    expect(start).toMatchObject({ type: 'start', runtime: 'claude-code', model: { api: 'anthropic-messages' } });
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
+  });
+
   it('projects and finishes an agent whose stored runtime this release does not know, as before', async () => {
     // Persistence on, so the status also projects the session and the run.
     const { manager, record, store } = setup('network-none', RunnerAgentsConfigSchema.parse({ ...agentsConfig, sessionPersistenceEnabled: true }));

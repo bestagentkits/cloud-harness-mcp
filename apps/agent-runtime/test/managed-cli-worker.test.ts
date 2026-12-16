@@ -8,7 +8,14 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { claudeCodeEventTranslator, codexEventTranslator, usageFromCliTokens } from '../src/managed-cli/cli-events.js';
-import { CODEX_DISABLED_FEATURES, CODEX_DISABLED_FEATURES_CHECKED_FOR, CODEX_FORBIDDEN_TOOL_PATTERN, MANAGED_CLI_DESCRIPTORS } from '../src/managed-cli/descriptors.js';
+import {
+  CLAUDE_CODE_ALLOWED_TOOL_PATTERN,
+  CLAUDE_CODE_TOOL_LOCKDOWN_CHECKED_FOR,
+  CODEX_DISABLED_FEATURES,
+  CODEX_DISABLED_FEATURES_CHECKED_FOR,
+  CODEX_FORBIDDEN_TOOL_PATTERN,
+  MANAGED_CLI_DESCRIPTORS
+} from '../src/managed-cli/descriptors.js';
 import { startGatewayRelay } from '../src/managed-cli/gateway-relay.js';
 import { ManagedCliWorker, splitUtf8 } from '../src/managed-cli/managed-cli-worker.js';
 import { serveMcpTools } from '../src/managed-cli/mcp-tool-server.js';
@@ -76,6 +83,11 @@ afterEach(async () => {
 function codexStart(prompt: string, overrides: Partial<StartRecord> = {}): StartRecord {
   const base = createStartRecord({ prompt, runtime: 'codex', gateway: { profile: 'test-profile', lease: LEASE } });
   return StartRecordSchema.parse({ ...base, model: { ...base.model, api: 'openai-responses' }, ...overrides });
+}
+
+function claudeStart(prompt: string): StartRecord {
+  const base = createStartRecord({ prompt, runtime: 'claude-code', gateway: { profile: 'test-profile', lease: LEASE } });
+  return StartRecordSchema.parse({ ...base, model: { ...base.model, api: 'anthropic-messages' } });
 }
 
 function harness(env: Record<string, string> = {}) {
@@ -208,7 +220,34 @@ describe('managed CLI driver', () => {
     expect(terminal(run.records())).toMatchObject({ state: 'TIMED_OUT', error: 'agent deadline exceeded' });
   }, 30_000);
 
-  it('refuses a Claude Code run, which has no Model Gateway route yet, and a profile on the wrong API', async () => {
+  it('runs one Claude Code turn through the Messages relay with vetted headers and the harness tools', async () => {
+    const run = harness();
+    run.worker.receive(claudeStart('use-tool please'));
+    const request = await until(() => run.records().find((record) => record.type === 'tool_request'));
+    if (request.type !== 'tool_request') throw new Error('unreachable');
+    run.worker.receive({ type: 'tool_result', requestId: request.requestId, final: true, isError: false, content: [{ type: 'text', text: 'readme body' }] });
+    await run.worker.completion;
+
+    const records = run.records();
+    expect(terminal(records)).toMatchObject({ state: 'SUCCEEDED', usage: { input: 120, cacheRead: 20, cacheWrite: 10, output: 30 } });
+    expect(texts(records)).toContain('gateway:200:{"ok":true}');
+    expect(texts(records)).toContain('tools:files_read result:readme body');
+    // The CLI's query string is dropped, its key and session header stay in the relay, and the
+    // lease and Anthropic protocol headers reach the gateway.
+    expect(gatewayRequests).toHaveLength(1);
+    expect(gatewayRequests[0]).toMatchObject({
+      url: '/v1/messages',
+      headers: {
+        authorization: `Bearer ${LEASE}`, 'x-model-profile': 'test-profile', 'x-agent-id': claudeStart('x').agentId,
+        'anthropic-version': '2023-06-01', 'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14'
+      }
+    });
+    expect(gatewayRequests[0]?.headers['x-api-key']).toBeUndefined();
+    expect(gatewayRequests[0]?.headers['x-claude-code-session-id']).toBeUndefined();
+    expect(run.raw()).not.toContain(LEASE);
+  }, 30_000);
+
+  it('refuses a managed CLI run on a profile whose API the CLI does not speak', async () => {
     const claude = harness();
     claude.worker.receive(createStartRecord({ runtime: 'claude-code' }));
     await claude.worker.completion;
@@ -232,6 +271,37 @@ describe('managed CLI gateway relay', () => {
       const ok = await post('/v1/responses', 'relay-key');
       expect(ok.status).toBe(200);
       expect(gatewayRequests[0]?.headers).toMatchObject({ authorization: `Bearer ${LEASE}`, 'x-model-profile': 'p', 'x-agent-id': 'agent_x' });
+    } finally {
+      await relay.close();
+    }
+  });
+
+  it('accepts the Messages route with a query string and passes the gateway retry headers back', async () => {
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+    gateway = createHttpServer((request, response) => {
+      request.resume();
+      request.on('end', () => {
+        gatewayRequests.push({ url: request.url, headers: request.headers, body: '' });
+        response.writeHead(429, { 'content-type': 'application/json', 'x-should-retry': 'false', 'retry-after': '7', 'x-internal': 'dropped' });
+        response.end('{"error":{"code":"model_cost_budget_exhausted"}}');
+      });
+    });
+    await new Promise<void>((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+    const relay = await startGatewayRelay({
+      gatewayBaseUrl: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}/v1`, path: '/v1/messages', relayKey: 'relay-key', profile: 'p', agentId: 'agent_x', lease: LEASE
+    });
+    try {
+      const response = await fetch(`${relay.baseUrl}/v1/messages?beta=true`, {
+        method: 'POST', headers: { 'x-api-key': 'relay-key', 'content-type': 'application/json', 'anthropic-version': '2023-06-01', cookie: 'c=1' }, body: '{}'
+      });
+      expect(response.status).toBe(429);
+      expect(response.headers.get('x-should-retry')).toBe('false');
+      expect(response.headers.get('retry-after')).toBe('7');
+      expect(response.headers.get('x-internal')).toBeNull();
+      expect(gatewayRequests[0]?.url).toBe('/v1/messages');
+      expect(gatewayRequests[0]?.headers['anthropic-version']).toBe('2023-06-01');
+      expect(gatewayRequests[0]?.headers.cookie).toBeUndefined();
+      expect((await fetch(`${relay.baseUrl}/v1/messages/count_tokens`, { method: 'POST', headers: { 'x-api-key': 'relay-key' }, body: '{}' })).status).toBe(404);
     } finally {
       await relay.close();
     }
@@ -260,6 +330,24 @@ describe('managed CLI event translation', () => {
     expect(translator.translate('not an object')).toEqual([]);
     expect(translator.translate({ type: 'item.completed', item: { type: 'agent_message', text: 'hello' } })).toEqual([{ kind: 'event', event: { kind: 'text_delta', text: 'hello' } }]);
     expect(translator.translate({ type: 'error', message: 'stream disconnected' })).toEqual([{ kind: 'result', ok: false, error: 'stream disconnected', errorClass: 'network' }]);
+  });
+
+  it('translates the stream-json the pinned Claude Code 2.1.348 wrote for a tool call and an answer', () => {
+    // Captured from the real CLI run with the driver's argv against a loopback stub provider.
+    const lines = readFileSync(fileURLToPath(new URL('./fixtures/claude-code-2.1.348-stream.jsonl', import.meta.url)), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as unknown);
+    const init = lines[0] as { tools: string[] };
+    for (const name of init.tools) expect(CLAUDE_CODE_ALLOWED_TOOL_PATTERN.test(name), name).toBe(true);
+    const translator = claudeCodeEventTranslator();
+    expect(lines.flatMap((line) => translator.translate(line))).toEqual([
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'started' } },
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_started' } },
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'unknown' } },
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_started' } },
+      { kind: 'event', event: { kind: 'text_delta', text: 'ok' } },
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'unknown' } },
+      { kind: 'usage', usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 } },
+      { kind: 'result', ok: true }
+    ]);
   });
 
   it('maps Claude Code stream-json records', () => {
@@ -320,6 +408,18 @@ describe('managed CLI launch descriptors', () => {
       expect(CODEX_FORBIDDEN_TOOL_PATTERN.test(name)).toBe(false);
     }
     for (const name of ['shell', 'exec_command', 'apply_patch', 'web_search', 'view_image']) expect(CODEX_FORBIDDEN_TOOL_PATTERN.test(name)).toBe(true);
+  });
+
+  it('pins the Claude Code tool lockdown to the manifest range it was checked against', () => {
+    // A manifest bump must revisit the lockdown flags (and the image build re-checks them).
+    const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../../runner/managed-cli-runtimes.json', import.meta.url)), 'utf8')) as {
+      runtimes: Array<{ id: string; supportedVersions: { min: string; maxExclusive: string } }>;
+    };
+    expect(manifest.runtimes.find((runtime) => runtime.id === 'claude-code')?.supportedVersions).toEqual(CLAUDE_CODE_TOOL_LOCKDOWN_CHECKED_FOR);
+    for (const name of ['mcp__cloudharness__files_read', 'mcp__cloudharness__git_status']) expect(CLAUDE_CODE_ALLOWED_TOOL_PATTERN.test(name)).toBe(true);
+    for (const name of ['Bash', 'Read', 'WebFetch', 'mcp__other__files_read', 'mcp__cloudharness']) expect(CLAUDE_CODE_ALLOWED_TOOL_PATTERN.test(name)).toBe(false);
+    const descriptor = MANAGED_CLI_DESCRIPTORS['claude-code'];
+    expect([descriptor.gatewayPath, descriptor.modelApi]).toEqual(['/v1/messages', 'anthropic-messages']);
   });
 
   it('turns off Codex built-in tools and Claude Code built-in tools, leaving only the harness tools', () => {

@@ -161,6 +161,15 @@ const AGENT_START_PROMPT_MAX_BYTES = 256 * 1024;
 /** Room kept in a start record for every field other than the prompt and the replayed session. */
 const START_RECORD_FIXED_RESERVE_BYTES = 16 * 1024;
 
+/** The Model Gateway wire API an engine must speak for a profile's API mode. */
+function modelApiForMode(apiMode: 'chat-completions' | 'responses' | 'messages'): AgentStartRecord['model']['api'] {
+  switch (apiMode) {
+    case 'chat-completions': return 'openai-completions';
+    case 'responses': return 'openai-responses';
+    case 'messages': return 'anthropic-messages';
+  }
+}
+
 /**
  * Bytes left in a start record after the replayed session (each stored message's JSON plus its
  * array separator) and the JSON-encoded prompt. Negative means the record cannot be sent.
@@ -854,7 +863,7 @@ export class AgentManager {
     const dashboardManaged = this.modelProfiles !== undefined
       && (profile.id.startsWith('rev_') || this.config.profiles.every((p) => p.id !== profile.id));
     if (dashboardManaged) await this.ensureGatewaySynced();
-    const modelApi = profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions';
+    const modelApi = modelApiForMode(profile.apiMode);
     if (engine.capabilities.modelApis !== undefined && !engine.capabilities.modelApis.includes(modelApi)) {
       throw new HarnessError('NOT_SUPPORTED', `the ${runtime} agent runtime cannot use model profile ${profile.id}: it speaks ${engine.capabilities.modelApis.join(', ') || 'no Model Gateway API'} and the profile uses ${modelApi}`, 400, false);
     }
@@ -3663,7 +3672,7 @@ export class AgentManager {
       type: 'start', requestId: randomUUID(), agentId: record.id, prompt, tools: record.proxyOperations,
       gateway: { profile: profile.id, lease },
       model: {
-        id: profile.model, name: profile.displayName, api: profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions',
+        id: profile.model, name: profile.displayName, api: modelApiForMode(profile.apiMode),
         // A model marked reasoning is sent an explicit effort even when thinking is off, which
         // some providers refuse, so it is marked only when the profile opted in.
         reasoning: thinkingLevel !== 'off',

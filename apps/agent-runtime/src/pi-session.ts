@@ -125,6 +125,8 @@ export function createPiSessionFactory(gatewayBaseUrl: string): AgentSessionFact
     throw new Error('model gateway URL cannot contain credentials, query parameters, or fragments');
   }
   return async (start, broker, history) => {
+    // The runner refuses this pairing before launch; a start record that still carries it fails here.
+    if (start.model.api === 'anthropic-messages') throw new Error('the Pi engines speak only the OpenAI APIs; this model profile uses the Anthropic Messages API');
     const credentials = new InMemoryCredentialStore();
     const modelRuntime = await ModelRuntime.create({
       credentials,

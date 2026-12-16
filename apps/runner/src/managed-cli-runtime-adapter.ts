@@ -25,14 +25,12 @@ import { assertManagedCliVersionSupported, ManagedCliVersionRefusedError } from 
 export const MANAGED_CLI_BIN_DIR = '/opt/managed-cli-runtimes/node_modules/.bin';
 
 /**
- * The Model Gateway wire APIs each managed CLI can drive in API-key mode. Codex speaks the
- * Responses API. Claude Code speaks only the Anthropic Messages API, which the gateway does not
- * route yet, so every Claude Code spawn is refused until it does, rather than handing it a
- * gateway it cannot use.
+ * The Model Gateway wire API each managed CLI drives in API-key mode: Codex the Responses API,
+ * Claude Code the Anthropic Messages API. A spawn on a profile with another API mode is refused.
  */
 export const MANAGED_CLI_MODEL_APIS: Readonly<Record<ManagedCliRuntimeId, readonly AgentModelApi[]>> = Object.freeze({
   codex: Object.freeze(['openai-responses'] as const),
-  'claude-code': Object.freeze([] as const)
+  'claude-code': Object.freeze(['anthropic-messages'] as const)
 });
 
 /** How long a refused version check is reused before the agent image is checked again. */
@@ -165,11 +163,7 @@ export function managedCliAdapter(
       return accepted;
     }
     refused = undefined;
-    const acceptedVersion = accepted;
-    if (MANAGED_CLI_MODEL_APIS[kind].length === 0) {
-      return unavailable('unavailable', `${entry.displayName} needs an Anthropic Messages route on the Model Gateway, which this release does not provide`, acceptedVersion);
-    }
-    return { kind, available: true, version: acceptedVersion };
+    return { kind, available: true, version: accepted };
   };
 
   return {

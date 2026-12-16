@@ -265,6 +265,7 @@ function resolveRevisionUpstreamUrl(provider: ModelProviderKind, apiMode: AgentM
 function resolveDownstreamPath(apiMode: string): string {
   if (apiMode === 'chat-completions') return '/v1/chat/completions';
   if (apiMode === 'responses') return '/v1/responses';
+  if (apiMode === 'messages') return '/v1/messages';
   throw new HarnessError('INVALID_INPUT', `unsupported apiMode ${apiMode}`);
 }
 

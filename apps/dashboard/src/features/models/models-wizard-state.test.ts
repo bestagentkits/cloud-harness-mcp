@@ -155,7 +155,8 @@ describe('providerApiModes and draftRouteKey', () => {
     expect(providerApiModes(null)).toEqual([]);
     expect(providerApiModes(anthropic)).toEqual(['chat-completions']);
     expect(providerApiModes(openai)).toEqual(['chat-completions', 'responses']);
-    expect(providerApiModes(custom)).toEqual(['chat-completions', 'responses']);
+    expect(providerApiModes(custom)).toEqual(['chat-completions', 'responses', 'messages']);
+    expect(providerApiModes({ ...anthropic, endpoints: { 'chat-completions': {}, messages: {} } })).toEqual(['chat-completions', 'messages']);
   });
 
   it('ignores surrounding space in the model and upstream when keying a route', () => {
@@ -668,6 +669,10 @@ describe('parseStoredWizard', () => {
     const restored = parseStoredWizard(stored({ credentialChoice: 'admin', apiMode: 'legacy' }));
     expect(restored?.state.credentialChoice).toBe('saved');
     expect(restored?.state.apiMode).toBe('chat-completions');
+  });
+
+  it('restores the Anthropic Messages API mode', () => {
+    expect(parseStoredWizard(stored({ apiMode: 'messages' }))?.state.apiMode).toBe('messages');
   });
 
   it('drops an injected apiKey, secret or unknown field at the top level', () => {

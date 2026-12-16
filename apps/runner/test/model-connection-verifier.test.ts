@@ -468,6 +468,43 @@ describe('model connection verifier', () => {
     expect(ctx.requests[3]?.headers).toEqual({ 'x-api-key': SECRET });
   });
 
+  it('verifies an Anthropic Messages draft with x-api-key, the Messages stream and a tool_use answer', async () => {
+    const messagesStream = [
+      { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 11, output_tokens: 1 } } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
+      { type: 'message_stop' }
+    ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+    const ctx = setup((request) => {
+      if (request.method === 'GET') return { status: 200, body: listing(['claude-test']) };
+      const body = JSON.parse(request.body ?? '{}') as Record<string, unknown>;
+      if (Array.isArray(body.tools)) {
+        return { status: 200, body: json({ type: 'message', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'report_status', input: { status: 'ok' } }], usage: { input_tokens: 40, output_tokens: 8 } }) };
+      }
+      return { status: 200, body: messagesStream };
+    });
+    // A bearer Anthropic credential still authenticates the native Messages API with x-api-key.
+    const cred = ctx.credential('anthropic');
+    const result = await ctx.verifier.verify(ctx.p1, { credentialId: cred.id, model: 'claude-test', apiMode: 'messages', checks: { tools: true } });
+    expect(result.outcome).toBe('verified');
+    expect(byName(result, 'streaming_inference').outcome).toBe('verified');
+    expect(byName(result, 'tool_call').outcome).toBe('verified');
+    expect(ctx.requests[1]).toMatchObject({ url: 'https://api.anthropic.com/v1/messages', headers: { 'x-api-key': SECRET, 'anthropic-version': '2023-06-01' } });
+    expect(JSON.parse(ctx.requests[1]?.body ?? '')).toEqual({ model: 'claude-test', messages: [{ role: 'user', content: 'Reply with OK.' }], max_tokens: 16, stream: true });
+    const toolRequest = JSON.parse(ctx.requests[2]?.body ?? '{}') as Record<string, unknown>;
+    expect(toolRequest.tool_choice).toEqual({ type: 'tool', name: 'report_status' });
+    expect(toolRequest.tools).toEqual([expect.objectContaining({ name: 'report_status', input_schema: expect.any(Object) })]);
+    expect(result.usage).toEqual({ inputTokens: 51, outputTokens: 10 });
+
+    // A stream that never reaches message_stop proves the protocol but not a finished answer.
+    const cut = setup((request) => request.method === 'GET'
+      ? { status: 200, body: listing(['claude-test']) }
+      : { status: 200, body: messagesStream.split('event: message_delta')[0] ?? '' });
+    const cutResult = await cut.verifier.verify(cut.p1, { credentialId: cut.credential('anthropic').id, model: 'claude-test', apiMode: 'messages' });
+    expect(byName(cutResult, 'protocol').outcome).toBe('verified');
+    expect(byName(cutResult, 'streaming_inference').outcome).toBe('failed');
+  });
+
   it('checks an OpenRouter key against its key endpoint and reads the public list without the key', async () => {
     const ctx = setup((request) => {
       if (request.url.endsWith('/api/v1/key')) return { status: 200, body: json({ data: { label: 'k' } }) };

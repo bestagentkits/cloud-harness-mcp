@@ -117,7 +117,8 @@ export const ModelProviderDefinitionSchema = z.object({
   defaultAuthMode: ProviderAuthModeSchema,
   endpoints: z.object({
     'chat-completions': z.string().optional(),
-    responses: z.string().optional()
+    responses: z.string().optional(),
+    messages: z.string().optional()
   }).strict(),
   modelsEndpoint: z.object({
     url: z.string(),

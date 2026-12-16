@@ -74,7 +74,7 @@ function gatewayParsePricing(value: unknown): void {
 describe('resolveEffectivePricing', () => {
   it('declares which providers bill cache writes', () => {
     const expected: Record<ModelProviderKind, boolean> = {
-      openai: false, anthropic: false, google: false, deepseek: false, openrouter: true, 'opencode-go': true, custom: true
+      openai: false, anthropic: true, google: false, deepseek: false, openrouter: true, 'opencode-go': true, custom: true
     };
     for (const provider of ModelProviderKindSchema.options) {
       expect(getModelProvider(provider).billsCacheWrites, provider).toBe(expected[provider]);
@@ -137,7 +137,7 @@ describe('resolveEffectivePricing', () => {
     const statedBaseWrite = resolveEffectivePricing({
       inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000, cacheWriteMicrosPerMillionTokens: 3_750_000,
       tiers: [{ minPromptTokens: 200_000, inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000 }]
-    }, 'anthropic');
+    }, { billsCacheWrites: false });
     expect(statedBaseWrite.tiers?.[0]?.cacheWriteMicrosPerMillionTokens).toBe(3_750_000);
     for (const effective of [gemini, openrouter, statedBaseWrite]) expect(() => gatewayParsePricing(effective)).not.toThrow();
   });

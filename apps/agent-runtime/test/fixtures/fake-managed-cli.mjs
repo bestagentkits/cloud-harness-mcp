@@ -2,9 +2,10 @@
 /* global process, setInterval, fetch */
 // A stand-in for a managed coding CLI in tests: no credentials, no network beyond the loopback
 // relay and tool bridge the driver hands it. It reads its task from standard input and acts on
-// keywords in it, writing events in the pinned Codex CLI `exec --json` format.
+// keywords in it, writing events in the pinned Codex CLI `exec --json` format, or, when started
+// with Claude Code's `--mcp-config`, in the pinned Claude Code `stream-json` format.
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 const config = new Map();
@@ -22,9 +23,14 @@ let prompt = '';
 process.stdin.setEncoding('utf8');
 for await (const chunk of process.stdin) prompt += chunk;
 
+const mcpConfigPath = args.includes('--mcp-config') ? args[args.indexOf('--mcp-config') + 1] : undefined;
+const toolServer = mcpConfigPath === undefined
+  ? { command: toml(config.get('mcp_servers.cloudharness.command')), args: toml(config.get('mcp_servers.cloudharness.args')), env: toml(config.get('mcp_servers.cloudharness.env')) }
+  : JSON.parse(readFileSync(mcpConfigPath, 'utf8')).mcpServers.cloudharness;
+
 async function callTool(name, input) {
-  const server = spawn(toml(config.get('mcp_servers.cloudharness.command')), toml(config.get('mcp_servers.cloudharness.args')), {
-    env: { ...toml(config.get('mcp_servers.cloudharness.env')), PATH: process.env.PATH },
+  const server = spawn(toolServer.command, toolServer.args, {
+    env: { ...toolServer.env, PATH: process.env.PATH },
     stdio: ['pipe', 'pipe', 'inherit']
   });
   const replies = new Map();
@@ -46,8 +52,30 @@ async function callTool(name, input) {
   server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
   const list = await request(2, 'tools/list', {});
   const call = await request(3, 'tools/call', { name, arguments: input });
+  const closed = new Promise((resolve) => server.on('close', resolve));
   server.stdin.end();
+  await closed;
   return { tools: list.result.tools.map((tool) => tool.name), call: call.result };
+}
+
+if (mcpConfigPath !== undefined) {
+  // Claude Code: one Messages call through the relay, as the real CLI makes it, then its events.
+  emit({ type: 'system', subtype: 'init', tools: ['mcp__cloudharness__files_read'] });
+  const response = await fetch(`${process.env.ANTHROPIC_BASE_URL}/v1/messages?beta=true`, {
+    method: 'POST',
+    headers: {
+      'x-api-key': process.env.ANTHROPIC_API_KEY, 'content-type': 'application/json',
+      'anthropic-version': '2023-06-01', 'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+      'x-claude-code-session-id': 'fake-session'
+    },
+    body: JSON.stringify({ model: 'fake', max_tokens: 32000, stream: true, messages: [{ role: 'user', content: prompt }] })
+  });
+  const gateway = await response.text();
+  const tool = prompt.includes('use-tool') ? await callTool('files_read', { path: 'README.md' }) : undefined;
+  emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `gateway:${response.status}:${gateway}` }], stop_reason: null } });
+  if (tool) emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: ` tools:${tool.tools.join(',')} result:${tool.call.content[0].text}` }], stop_reason: null } });
+  emit({ type: 'result', subtype: 'success', is_error: false, result: 'done', usage: { input_tokens: 120, cache_creation_input_tokens: 10, cache_read_input_tokens: 20, output_tokens: 30 } });
+  process.exit(0);
 }
 
 emit({ type: 'thread.started', thread_id: 'thread-fake' });

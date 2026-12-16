@@ -102,7 +102,7 @@ export type AgentStartRecord = {
   model: {
     id: string;
     name: string;
-    api: 'openai-completions' | 'openai-responses';
+    api: 'openai-completions' | 'openai-responses' | 'anthropic-messages';
     /** True exactly when the profile opted in to a thinking level. */
     reasoning: boolean;
     /** The profile's thinking level; absent is off. */

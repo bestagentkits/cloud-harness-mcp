@@ -8,7 +8,7 @@ const MAX_RELAY_BODY_BYTES = 8 * 1024 * 1024;
 export interface GatewayRelayOptions {
   /** The Model Gateway base URL ending in `/v1`, as the agent container receives it. */
   readonly gatewayBaseUrl: string;
-  /** The only route the relay forwards, for example `/v1/responses`. */
+  /** The only route the relay forwards, for example `/v1/responses`. A query string on it is dropped. */
   readonly path: string;
   /** The key the CLI presents; any other caller is refused. */
   readonly relayKey: string;
@@ -21,6 +21,21 @@ export interface GatewayRelay {
   /** `http://127.0.0.1:<port>`, with no trailing slash. */
   readonly baseUrl: string;
   close(): Promise<void>;
+}
+
+/**
+ * Client headers the relay passes to the gateway, which vets them again: only Anthropic's
+ * protocol version and beta flags. Every other client header, including its credential, stays here.
+ */
+const FORWARDED_REQUEST_HEADERS = ['anthropic-version', 'anthropic-beta'] as const;
+/** Gateway response headers a model client needs to decide whether and when to retry. */
+const FORWARDED_RESPONSE_HEADERS = ['x-should-retry', 'retry-after'] as const;
+
+/** The request path without its query string; Claude Code calls `/v1/messages?beta=true`. */
+function routeOf(url: string | undefined): string {
+  const path = url ?? '';
+  const query = path.indexOf('?');
+  return query < 0 ? path : path.slice(0, query);
 }
 
 function presentedKey(request: IncomingMessage): string {
@@ -55,7 +70,7 @@ export async function startGatewayRelay(options: GatewayRelayOptions): Promise<G
   const sockets = new Set<Socket>();
 
   const handle = (request: IncomingMessage, response: ServerResponse): void => {
-    if (request.method !== 'POST' || request.url !== options.path) return refuse(response, 404, 'unsupported_relay_route');
+    if (request.method !== 'POST' || routeOf(request.url) !== options.path) return refuse(response, 404, 'unsupported_relay_route');
     if (!sameKey(presentedKey(request), options.relayKey)) return refuse(response, 401, 'invalid_relay_key');
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -74,12 +89,18 @@ export async function startGatewayRelay(options: GatewayRelayOptions): Promise<G
     request.on('end', () => {
       if (tooLarge) return;
       const body = Buffer.concat(chunks, bytes);
+      const protocolHeaders: Record<string, string> = {};
+      for (const name of FORWARDED_REQUEST_HEADERS) {
+        const value = request.headers[name];
+        if (typeof value === 'string') protocolHeaders[name] = value;
+      }
       const forward = httpRequest(upstream, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'content-length': String(body.length),
           accept: request.headers.accept ?? 'application/json',
+          ...protocolHeaders,
           authorization: `Bearer ${options.lease}`,
           'x-model-profile': options.profile,
           'x-agent-id': options.agentId
@@ -88,6 +109,10 @@ export async function startGatewayRelay(options: GatewayRelayOptions): Promise<G
         const headers: Record<string, string> = { 'cache-control': 'no-store' };
         const contentType = upstreamResponse.headers['content-type'];
         if (typeof contentType === 'string') headers['content-type'] = contentType;
+        for (const name of FORWARDED_RESPONSE_HEADERS) {
+          const value = upstreamResponse.headers[name];
+          if (typeof value === 'string') headers[name] = value;
+        }
         response.writeHead(upstreamResponse.statusCode ?? 502, headers);
         upstreamResponse.pipe(response);
         upstreamResponse.on('error', () => response.destroy());
