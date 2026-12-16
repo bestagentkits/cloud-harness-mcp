@@ -287,6 +287,12 @@ export const RunnerAgentsConfigSchema = z.object({
   // Owner opt-in for member grants on organization runtime accounts (ADR 0016 section 2), off by
   // default. Off, no grant can be created or used. Read at runner start.
   runtimeAccountGrantsEnabled: enabled,
+  // Owner opt-in for quota-aware runtime account admission (ADR 0016 section 4), off by default. On,
+  // `agent_spawn.accountConnectionId` may also name an API-key account (admitted when it is the stored
+  // credential of the run's model profile) or a granted organization account, every named account is
+  // admitted through the ordered ADR checks, and each admitted run pins its account and project, so
+  // revoking a grant ends only that project's runs. Off keeps the native-login-only path. Read at runner start.
+  runtimeAccountAdmissionEnabled: enabled,
   // Where the runner keeps per-connection native credential homes. The runner bind-mounts a home into
   // an agent container by host path, so the host and runner paths must be equal (like PACKAGES_ROOT).
   nativeLoginHomeRoot: z.string().min(2).max(1_024)

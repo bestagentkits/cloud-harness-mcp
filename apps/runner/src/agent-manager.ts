@@ -113,7 +113,8 @@ import type { AgentRuntimeSession } from './agent-runtime-adapter.js';
 import { productionRuntimeRegistry, type AgentRuntimeRegistry } from './agent-runtime-registry.js';
 import { DurableSessionStore, sealedLineageError } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
-import type { NativeCredentialHome } from './credential-broker.js';
+import type { NativeCredentialHome, RuntimeConnectionEndedListener } from './credential-broker.js';
+import type { AccountAdmission, RuntimeAccountAdmission } from './runtime-account-admission.js';
 
 /**
  * Native subscription login for managed CLI agents (ADR 0016 section 1a), the owner's opt-in
@@ -133,8 +134,26 @@ export interface AgentNativeLoginPort {
   /** Attests that the provider egress profile can be provided; throws DEPENDENCY_EGRESS_UNAVAILABLE. */
   ensureEgress(): Promise<void>;
   /** Registers the callback run whenever a connection is revoked or deleted. */
-  onConnectionEnded?(listener: (ownerId: string, connectionId: string) => void): void;
+  onConnectionEnded?(listener: RuntimeConnectionEndedListener): void;
 }
+
+/**
+ * Quota-aware account admission (ADR 0016 section 4). `admissionEnabled` is the owner's
+ * `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED`: off, `accountConnectionId` keeps the native-login-only
+ * path exactly as before, while runs admitted when it was on are still re-checked at launch and ended
+ * when their account or grant is revoked.
+ */
+export interface AgentAccountAdmissionPort {
+  admissionEnabled: boolean;
+  admission: Pick<RuntimeAccountAdmission, 'admit' | 'commit' | 'assertStillUsable' | 'activeRuns'>;
+  /** The run's admitted project: the active project the workspace was opened from, or null. */
+  projectOfWorkspace(ownerId: string, workspaceId: string): string | null;
+  /** Registers the callback run whenever a connection or a grant on it ends; the broker's own. */
+  onConnectionEnded?(listener: RuntimeConnectionEndedListener): void;
+}
+
+/** The cleanup reason of an agent ended because its admitted runtime account or grant was revoked. */
+export const ACCOUNT_REVOKED_REASON = 'the runtime account or grant this agent was admitted on was revoked';
 
 /** The cleanup reason of an agent ended because its native login was revoked or deleted. */
 export const NATIVE_LOGIN_REVOKED_REASON = 'the native login connection this agent ran on was revoked';
@@ -389,8 +408,10 @@ export type AgentManagerDependencies = {
   durableSessions?: DurableSessionStore | undefined;
   /** The engines agents start on; absent means the production Pi registry built from this config. */
   runtimes?: AgentRuntimeRegistry | undefined;
-  /** Native subscription login; absent refuses `accountConnectionId`. */
+  /** Native subscription login; absent refuses `accountConnectionId` on a native-subscription connection. */
   nativeLogin?: AgentNativeLoginPort | undefined;
+  /** Account admission; absent keeps today's behaviour, where `accountConnectionId` names only a native login. */
+  accountAdmission?: AgentAccountAdmissionPort | undefined;
   now?: (() => number) | undefined;
   /** Durable trace recording; absent when agent traces are disabled. Its failures never fail an agent. */
   traceRecorder?: AgentTraceHooks | undefined;
@@ -630,8 +651,11 @@ export class AgentManager {
     this.launcher = dependencies.launcher ?? new DockerAgentLauncher(this.gateway, store.instanceId());
     this.now = dependencies.now ?? Date.now;
     // A revoked or deleted login ends every agent still running on it, through the normal cancel path.
-    dependencies.nativeLogin?.onConnectionEnded?.((ownerId, connectionId) => {
-      void this.cancelForConnection(ownerId, connectionId).catch(() => undefined);
+    // With account admission on, its port carries the same broker's listener, which also reaches
+    // API-key runs and scopes a grant revocation to the grant's project; it is registered once.
+    const endedSource = dependencies.accountAdmission?.onConnectionEnded !== undefined ? dependencies.accountAdmission : dependencies.nativeLogin;
+    endedSource?.onConnectionEnded?.((ownerId, connectionId, scope) => {
+      void this.cancelForConnection(ownerId, connectionId, scope).catch(() => undefined);
     });
     // The ledger shares the state database so that admission commits atomically with the spawn.
     this.spendLedger = dependencies.spendLedger ?? new ModelSpendLedger(store.database);
@@ -889,7 +913,9 @@ export class AgentManager {
     // creates no row, lease, network or container.
     const accountConnectionId = input.accountConnectionId as string | undefined;
     let nativeLogin: { connectionId: string } | undefined;
-    if (accountConnectionId !== undefined) {
+    const accountAdmission = this.dependencies.accountAdmission?.admissionEnabled === true ? this.dependencies.accountAdmission : undefined;
+    // With account admission on, the account is admitted after the engine and the profile (below).
+    if (accountConnectionId !== undefined && accountAdmission === undefined) {
       const port = this.dependencies.nativeLogin;
       if (!port) throw nativeLoginDisabled();
       port.assertEnabled(runtime);
@@ -916,6 +942,27 @@ export class AgentManager {
     const dashboardManaged = this.modelProfiles !== undefined
       && (profile.id.startsWith('rev_') || this.config.profiles.every((p) => p.id !== profile.id));
     if (dashboardManaged) await this.ensureGatewaySynced();
+    // Account admission (ADR 0016 section 4) runs after the runtime registry admitted the engine and
+    // before anything is reserved. It only evaluates; the reservation transaction below commits it.
+    let admittedAccount: AccountAdmission | undefined;
+    if (accountConnectionId !== undefined && accountAdmission !== undefined) {
+      admittedAccount = accountAdmission.admission.admit({
+        principalId: ownerId,
+        runtimeKind: runtime,
+        target: { kind: 'connection', connectionId: accountConnectionId },
+        projectId: accountAdmission.projectOfWorkspace(ownerId, workspace.id),
+        profileCredentialId: this.profileCredentialId(ownerId, profile.id),
+        profileModel: profile.model
+      });
+      if (admittedAccount.connection.authMode === 'native-subscription') {
+        const port = this.dependencies.nativeLogin;
+        if (!port) throw nativeLoginDisabled();
+        port.assertEnabled(runtime);
+        port.homeForRun(ownerId, accountConnectionId, runtime);
+        await port.ensureEgress();
+        nativeLogin = { connectionId: accountConnectionId };
+      }
+    }
     const modelApi = modelApiForMode(profile.apiMode);
     // A native-login run talks to its provider directly, never through the Model Gateway, so the
     // profile names only its model; its token and cost caps are not enforced by the gateway.
@@ -1044,6 +1091,9 @@ export class AgentManager {
       // still enforces the cap itself; a policy only bounds how many caps may be outstanding.
       lookupSpendLineageRoot: (leaseId: string) => this.spendLedger.find(leaseId)?.lineageRootId ?? null,
       admit: ({ lineageRootId }) => {
+        // The account is committed first: a grant revision, pool generation or capacity that changed
+        // since evaluation refuses here and rolls the whole reservation back, so no lease is left.
+        if (admittedAccount !== undefined) accountAdmission?.admission.commit(admittedAccount, { ownerId, workspaceId: workspace.id, agentId });
         // A new agent row is always generation 1.
         if (runRecord) this.repository.recordRun({ ownerId, workspaceId: workspace.id, agentId, generation: 1, record: runRecord, now });
         const resume = options.resume;
@@ -1391,6 +1441,9 @@ export class AgentManager {
         await session.seal();
         return;
       }
+      // An admitted account is re-checked at launch, so a revoked grant, connection or sign-out since
+      // the spawn stops the run here, before any lease or container.
+      this.dependencies.accountAdmission?.admission.assertStillUsable(record.ownerId, record.id);
       if (nativeLogin !== undefined) {
         // Resolved again at launch, so a revocation or sign-out since the spawn stops the run here,
         // before any lease or container; the home goes into this agent's container only.
@@ -2833,11 +2886,28 @@ export class AgentManager {
     return settlement;
   }
 
-  /** Cancels, terminates and cleans up every unfinished agent bound to one native-login connection. */
-  async cancelForConnection(ownerId: string, connectionId: string): Promise<void> {
-    for (const record of this.repository.listActiveNativeRuns(ownerId, connectionId)) {
-      await this.cancelOne(record, NATIVE_LOGIN_REVOKED_REASON, 'CANCELLED');
+  /**
+   * Cancels, terminates and cleans up every unfinished agent of one principal bound to a connection:
+   * its native-login runs and, with account admission on, every run admitted on it. With `scope`
+   * (a revoked grant), only the runs admitted in that project end; native runs are never granted.
+   */
+  async cancelForConnection(ownerId: string, connectionId: string, scope?: { projectId: string }): Promise<void> {
+    if (scope === undefined) {
+      for (const record of this.repository.listActiveNativeRuns(ownerId, connectionId)) {
+        await this.cancelOne(record, NATIVE_LOGIN_REVOKED_REASON, 'CANCELLED');
+      }
     }
+    for (const run of this.dependencies.accountAdmission?.admission.activeRuns(ownerId, connectionId, scope) ?? []) {
+      const record = this.repository.findAgent(run.ownerId, run.workspaceId, run.agentId);
+      if (record && !terminalStatuses.has(record.status)) await this.cancelOne(record, ACCOUNT_REVOKED_REASON, 'CANCELLED');
+    }
+  }
+
+  /** The stored credential an owner's dashboard model profile revision pays with; null for a static profile. */
+  private profileCredentialId(ownerId: string, profileId: string): string | null {
+    const matched = this.modelProfiles?.listProfiles(ownerId)
+      .find((candidate) => (candidate.id === profileId || candidate.activeRevisionId === profileId) && candidate.status === 'ACTIVE');
+    return matched?.activeRevision?.credentialId ?? null;
   }
 
   private async cancelOne(

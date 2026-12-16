@@ -30,7 +30,7 @@ import { WorkspaceService } from './workspace-service.js';
 import { DockerAgentGatewayControl } from './agent-gateway-control.js';
 import { ModelProfileStateRepository } from './model-profile-state-repository.js';
 import { DockerAgentLauncher } from './agent-launcher.js';
-import { nativeLoginWiring, runtimeAccountConnectionsWiring } from './native-login.js';
+import { accountAdmissionWiring, nativeLoginWiring, runtimeAccountBroker, runtimeAccountConnectionsWiring } from './native-login.js';
 import { runtimeAccountServiceWiring } from './runtime-account-service.js';
 import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { CloudflareAccessOAuthProvider } from './cloudflare-access-oauth-provider.js';
@@ -140,6 +140,16 @@ const runtimeAccountConnections = config.agents && modelProfiles
 const nativeLogin = config.agents
   ? nativeLoginWiring(config.agents, runtimeAccountConnections, modelProfiles, store.instanceId())
   : undefined;
+// One broker for the runtime account surface and the agent manager, so every revocation reaches running agents.
+const accountBroker = config.agents && modelProfiles && runtimeAccountConnections
+  ? runtimeAccountBroker(config.agents, runtimeAccountConnections, modelProfiles, nativeLogin)
+  : undefined;
+// Quota-aware account admission (ADR 0016 section 4); built only when the owner enabled it.
+const accountAdmission = config.agents
+  ? accountAdmissionWiring(config.agents, store.database, runtimeAccountConnections, accountBroker, {
+    projectOfWorkspace: (ownerId, workspaceId) => metadata.projectDefaults.projectOfWorkspace(ownerId, workspaceId)
+  })
+  : undefined;
 // The catalog lives in the control service, which is built after the workspace service, so the lookup binds late.
 const catalogLookup: { capabilities?: (provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined } = {};
 const service = new WorkspaceService(config, store, metadata, githubInstallations, githubBinding, artifacts, {
@@ -148,7 +158,8 @@ const service = new WorkspaceService(config, store, metadata, githubInstallation
   ...(gatewayControl !== undefined ? { gateway: gatewayControl } : {}),
   ...(nativeLogin !== undefined && gatewayControl !== undefined
     ? { nativeLogin: nativeLogin.port, launcher: new DockerAgentLauncher(gatewayControl, store.instanceId(), nativeLogin.egress) }
-    : {})
+    : {}),
+  ...(accountAdmission !== undefined ? { accountAdmission } : {})
 });
 const decisionPlane = createRunnerDecisionPlane({
   purposes: config.decisionPlanePurposes,
@@ -165,7 +176,7 @@ catalogLookup.capabilities = (provider, model) => controls.cachedModelCapabiliti
 controls.useDiagnosticLog((record) => logger.warn(record, 'skill library operation failed'));
 // Runtime account connections and native sign-in (ADR 0016 section 7); needs the model credential store.
 const runtimeAccounts = config.agents && modelProfiles && runtimeAccountConnections
-  ? runtimeAccountServiceWiring(config.agents, runtimeAccountConnections, modelProfiles, nativeLogin, store.instanceId())
+  ? runtimeAccountServiceWiring(config.agents, runtimeAccountConnections, modelProfiles, nativeLogin, store.instanceId(), accountBroker)
   : undefined;
 if (runtimeAccounts) controls.useRuntimeAccounts(runtimeAccounts);
 // A job row outlives the process that wrote it, so startup is where an import interrupted by a restart is

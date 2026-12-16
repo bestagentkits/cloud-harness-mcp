@@ -254,7 +254,9 @@ owner. No MCP tool sets or clears the default.
 - No key, token or login is ever returned. An API-key account names its stored
   credential only by `credentialId`.
 - Pass an `active` native connection's `connectionId` to `agent_spawn` as
-  `accountConnectionId`, only when the owner named it. Creating, signing in,
+  `accountConnectionId`, only when the owner named it. Where the owner enabled
+  runtime account admission, an `api-key` account also works, but only with the
+  `profileId` whose stored credential is that account's `credentialId`. Creating, signing in,
   revoking and deleting accounts are owner actions on the Dashboard Runtime
   accounts page; no MCP tool does them.
 - Optional `runtime` narrows the list to accounts serving that runtime kind.

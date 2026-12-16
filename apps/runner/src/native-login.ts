@@ -1,8 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { HarnessError, ManagedCliRuntimeIdSchema, RuntimeAccountFlagsSchema, type AgentRuntimeKind, type ManagedCliRuntimeId, type RunnerAgentsConfig, type RuntimeAccountFlags } from '@cloud-harness/contracts';
-import type { AgentNativeLoginPort } from './agent-manager.js';
+import type { AgentAccountAdmissionPort, AgentNativeLoginPort } from './agent-manager.js';
 import { CredentialBroker, type ModelCredentialResolver } from './credential-broker.js';
 import { NativeLoginEgress } from './native-login-egress.js';
+import { RuntimeAccountAdmission } from './runtime-account-admission.js';
 import { RuntimeAccountConnectionStore, type ModelCredentialLookup, type RuntimeAccountAuditSink, type RuntimeAccountProjectLookup } from './runtime-account-connection-store.js';
 
 /** The uid and gid every agent container runs as (`agent-launcher.ts`); a mounted home is handed to it. */
@@ -78,5 +79,54 @@ export function nativeLoginPort(
     homeForRun: (ownerId, connectionId, runtime) => broker.nativeHomeForRun(ownerId, connectionId, enabledRuntime(runtime)),
     ensureEgress,
     onConnectionEnded: (listener) => broker.onConnectionEnded?.(listener)
+  };
+}
+
+/**
+ * The one credential broker of the runtime account surface: the native-login broker when the owner
+ * enabled native login, otherwise one with every native flag off. Sharing it means a revoke, delete or
+ * grant revocation on the operator surface reaches the agent manager's listener.
+ */
+export function runtimeAccountBroker(
+  agents: RunnerAgentsConfig,
+  connections: RuntimeAccountConnectionStore,
+  credentials: ModelCredentialResolver,
+  nativeLogin: NativeLoginWiring | undefined
+): CredentialBroker {
+  return nativeLogin?.broker ?? new CredentialBroker({
+    connections,
+    credentials,
+    nativeHomeRoot: agents.nativeLoginHomeRoot,
+    flags: RuntimeAccountFlagsSchema.parse({ accountGrants: agents.runtimeAccountGrantsEnabled })
+  });
+}
+
+/**
+ * Builds account admission (ADR 0016 section 4). With `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on it
+ * admits spawns. Off, and with the runtime account store present, it builds only a reader that never
+ * admits and never creates its table: runs admitted before the flag was turned off are still re-checked
+ * at launch and ended on revocation. Without the store there is nothing to read. Pools stay off: no
+ * model profile binds a pool yet, so no spawn names one.
+ */
+export function accountAdmissionWiring(
+  agents: RunnerAgentsConfig,
+  database: DatabaseSync,
+  connections: RuntimeAccountConnectionStore | undefined,
+  broker: Pick<CredentialBroker, 'onConnectionEnded'> | undefined,
+  projects: { projectOfWorkspace(ownerId: string, workspaceId: string): string | null }
+): AgentAccountAdmissionPort | undefined {
+  const enabled = agents.runtimeAccountAdmissionEnabled;
+  if (!enabled && (!connections || !broker)) return undefined;
+  if (!connections || !broker) throw new Error('runtime account admission needs the model credential store (MODEL_CREDENTIAL_KEYRING)');
+  const flags = RuntimeAccountFlagsSchema.parse({
+    accountAdmission: enabled,
+    accountGrants: agents.runtimeAccountGrantsEnabled,
+    nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
+  });
+  return {
+    admissionEnabled: enabled,
+    admission: new RuntimeAccountAdmission({ database, connections, flags, createSchema: enabled }),
+    projectOfWorkspace: (ownerId, workspaceId) => projects.projectOfWorkspace(ownerId, workspaceId),
+    onConnectionEnded: (listener) => { broker.onConnectionEnded(listener); }
   };
 }

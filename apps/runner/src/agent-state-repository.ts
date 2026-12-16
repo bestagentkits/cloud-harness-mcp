@@ -1785,6 +1785,10 @@ export class AgentStateRepository {
       this.database.prepare('DELETE FROM agent_messages WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
       this.database.prepare('DELETE FROM agent_cleanup_retries WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
       this.database.prepare('DELETE FROM agent_run_records WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
+      // Account admission's pinned attribution exists only once the owner enabled admission.
+      if (this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_account_admissions'").get()) {
+        this.database.prepare('DELETE FROM agent_account_admissions WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
+      }
       this.deleteSessionRows(ownerId, workspaceId);
       this.database.prepare('DELETE FROM agents WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
       this.database.prepare('DELETE FROM agent_workspace_admission WHERE owner_id=? AND workspace_id=? AND workspace_generation=?')

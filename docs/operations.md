@@ -554,6 +554,31 @@ legacy single-credential model profiles keep working. Upgrading again restores
 the organization connections and their grants as they were. Do not drop the
 table or delete the rows by hand while a rollback is possible.
 
+### Runtime account admission migration and rollback
+
+With `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on, the runner creates the
+`agent_account_admissions` table in its state database at start
+(`initializeAccountAdmissionSchema` in
+`apps/runner/src/runtime-account-admission.ts`). It is a side table: one row
+per admitted agent generation with the connection, its owner, the grant
+revision, the pool and generation, the quota observation time and the run's
+project. It holds no secret. No existing table or column changes, and with the
+flag off the table is neither created nor written. A workspace purge removes
+its rows together with the workspace's agent rows. Back up the state database
+before enabling it, as in [Backup and restore](#backup-and-restore).
+
+To roll back, turn the flag off and restart the runner. Spawns go back to the
+native-login-only path and no new row is written. The pinned rows stay
+readable. A run admitted while the flag was on is still re-checked at launch
+and is still ended when its account is revoked, so it does not have to be
+drained first. A release before admission does not end them on revocation,
+so before rolling back to one, cancel the runs listed in the table that are
+still unfinished. A release before admission never
+reads the table either, and its agent rows and run records are unchanged, so
+nothing has to be migrated back. Do not drop the table by hand while a
+rollback is possible: re-enabling the flag resumes per-project revocation for
+the runs it lists.
+
 ## Managed CLI upgrade, canary and rollback
 
 The Codex and Claude Code CLIs are pinned twice: the exact version in

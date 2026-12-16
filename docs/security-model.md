@@ -3078,19 +3078,23 @@ Limits of this release:
 
 - There is no member or team entity yet. A grant names the grantee's
   principal id directly.
-- No run can use an organization connection yet. `agent_spawn` accepts only a
-  native-login `accountConnectionId`, and no caller supplies a run's project to
-  the broker. Grant resolution becomes reachable with account admission
-  (ADR 0016 phase 3). Until then, the cancel path ends only native-login runs,
-  so a grant revocation has no running agent to end.
-- Revoking one project grant cannot yet be limited to that project's runs.
-  The only runs that name a connection are native-login runs, and a native
-  connection can never be granted. Their run record (`AgentRunRecordSchema` in
-  `agent-state-repository.ts`) has no project field, and an API-key run records
-  no connection at all. The cancel path therefore ends the member's agents on
-  that connection in every project. Today there are none. Recording the
-  admitted project on the run lands with account admission, which creates the
-  first runs that use a grant.
+- No run can pay with an organization connection yet. With
+  `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on, account admission
+  (`apps/runner/src/runtime-account-admission.ts`) checks a grant against the
+  run's project, which the runner derives from the workspace's project binding
+  and never takes from the caller. It then refuses an entitled grantee
+  explicitly with `GRANTEE_NOT_YET_SUPPORTED` (`NOT_SUPPORTED`). Grantees
+  cannot be admitted until two things exist: the Model Gateway paying with a
+  granted credential, and a shared project model. Today the gateway pays only
+  with the run's own model profile credential, and a grantee's workspace is
+  bound to the grantee's own projects, never the account owner's
+  ([#868](https://github.com/bestagentkits/cloud-harness-mcp/issues/868)).
+- Admission pins every admitted run's connection, grant revision and project
+  in `agent_account_admissions`. A grant revocation passes its project, so it
+  will end only the member's runs in that project once grantees can be
+  admitted; today no admitted run uses a grant. Revoking or deleting the
+  connection, or removing the member, ends every run on it. This includes runs
+  admitted before the owner turned admission off.
 - There is no MCP tool or Dashboard surface for grants. The Dashboard UI is
   tracked as #397 PR 5.
 

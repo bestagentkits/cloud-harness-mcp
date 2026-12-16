@@ -22,10 +22,13 @@ The page shows, for each CLI, whether sign-in is available on this instance.
 - **Stored provider key.** The account points at an OpenAI or Anthropic key
   you already added on the [Models](/dashboard/models) page. You choose the key
   from a list. A key is never typed, shown or sent on this page. The key stays
-  encrypted on the runner and is used only through the Model Gateway. An
-  agent cannot be launched on a stored-key account by its id yet:
+  encrypted on the runner and is used only through the Model Gateway. By
+  default an agent cannot be launched on a stored-key account by its id:
   `agent_spawn` `accountConnectionId` accepts only a signed-in subscription
-  account. A stored-key agent keeps using its model profile's key.
+  account. When the owner turns on runtime account admission
+  (`AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED`), it also accepts a stored-key
+  account, but only together with a model profile that uses that same key,
+  and revoking the account then stops the agents launched on it.
 - **Subscription sign-in.** The CLI signs in to your own subscription. Its
   login is kept in an isolated home on the runner and mounted only into this
   account's agent containers. Code those agents run can read the login while

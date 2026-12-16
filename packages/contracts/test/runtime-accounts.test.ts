@@ -184,7 +184,7 @@ describe('runtime account contracts', () => {
   it('proposes only account reasons and redefines no lifecycle status', () => {
     expect(AccountReasonCodeSchema.options).toEqual([
       'AUTH_REQUIRED', 'REVOKED', 'QUOTA_LOW', 'QUOTA_EXHAUSTED', 'RATE_LIMITED', 'BILLING_EXHAUSTED',
-      'REQUEST_INVALID', 'MODEL_UNAVAILABLE', 'PROVIDER_UNAVAILABLE', 'QUOTA_UNKNOWN'
+      'REQUEST_INVALID', 'MODEL_UNAVAILABLE', 'PROVIDER_UNAVAILABLE', 'QUOTA_UNKNOWN', 'GRANTEE_NOT_YET_SUPPORTED'
     ]);
     const exported = Object.keys(accounts);
     expect(exported.filter((name) => /Status|Budget|Lifecycle/u.test(name) && !name.startsWith('AccountConnectionStatus'))).toEqual([]);
@@ -253,6 +253,19 @@ describe('runtime account contracts', () => {
     expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [refusedCandidate], wouldAdmit: null, step: 'health-quota', reason: { owner: 'account', code: 'QUOTA_EXHAUSTED' } }).success).toBe(true);
     expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [refusedCandidate], wouldAdmit: null, step: null, reason: null }).success).toBe(false);
     expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [], wouldAdmit: null, step: 'budget', reason: { owner: 'account', code: 'QUOTA_LOW' } }).success).toBe(false);
+  });
+
+  it('records no binding for a connection named directly under a profile that binds no credential', () => {
+    const eligible = { connectionId: acct(2), step: 'preference', outcome: 'eligible', reason: null, quotaUnknown: true };
+    const admitted = {
+      outcome: 'admitted', runtimeKind: 'codex', binding: null,
+      attribution: { connectionId: acct(2), grantRevision: 1, poolId: null, poolGeneration: null, quotaObservedAt: null },
+      quotaUnknown: true, candidates: [eligible], decidedAt: now
+    };
+    expect(AdmissionDecisionSchema.safeParse(admitted).success).toBe(true);
+    // Without a pool binding, no pool can be pinned.
+    expect(AdmissionDecisionSchema.safeParse({ ...admitted, attribution: { ...admitted.attribution, poolId: pool, poolGeneration: 1 } }).success).toBe(false);
+    expect(AdmissionRoutePreviewSchema.safeParse({ runtimeKind: 'codex', binding: null, candidates: [eligible], wouldAdmit: acct(2), step: null, reason: null, previewedAt: now }).success).toBe(true);
   });
 
   it('defaults every rollout flag off', () => {
