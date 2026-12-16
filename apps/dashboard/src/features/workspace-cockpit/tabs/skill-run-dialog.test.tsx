@@ -148,12 +148,20 @@ describe('skill run approval', () => {
   });
 
   it('stops offering a grant at its expiry and does not approve it', async () => {
-    const soon = new Date(Date.now() + 200).toISOString();
-    const { request } = renderTab({ runs: [async () => { throw needsApproval(soon); }] });
-    await requestRun();
-    expect(await screen.findByText(EXPIRED_APPROVAL_MESSAGE, {}, { timeout: 2000 })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Approve and run' })).toBeNull();
-    expect(calls(request).some(([path]) => String(path).endsWith('/approve'))).toBe(false);
+    // Controlled clock: the grant is offered first, then expires only when the test moves time past it.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    try {
+      const soon = new Date(Date.now() + 60_000).toISOString();
+      const { request } = renderTab({ runs: [async () => { throw needsApproval(soon); }] });
+      const approval = await requestRun();
+      expect(within(approval).getByRole('button', { name: 'Approve and run' })).toBeInTheDocument();
+      act(() => { vi.advanceTimersByTime(60_000); });
+      expect(await screen.findByText(EXPIRED_APPROVAL_MESSAGE)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Approve and run' })).toBeNull();
+      expect(calls(request).some(([path]) => String(path).endsWith('/approve'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports an approval the runner no longer accepts and does not run', async () => {
