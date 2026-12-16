@@ -66,11 +66,19 @@ export function cliVersionText(view: LaunchRuntime): string | undefined {
   return `${ENGINE_LABELS[view.runtime]} ${view.cliVersion} is installed, within the supported range.${supported}${view.adapterRevision ? ` Adapter revision ${view.adapterRevision}.` : ''}`;
 }
 
-/** An engine is selectable when it can start a run now; otherwise its reason is shown. */
+/**
+ * An engine is selectable when it can start a run now. A refused managed CLI still names the version
+ * it found and the supported range, so the operator sees why without opening anything else.
+ */
 export function engineState(view: LaunchRuntime): { selectable: boolean; label: string } {
-  if (view.available) return { selectable: true, label: isManagedCli(view.runtime) && view.cliVersion ? `${ENGINE_LABELS[view.runtime]} ${view.cliVersion}` : ENGINE_LABELS[view.runtime] };
-  if (view.unavailableReason === 'unsupported-version') return { selectable: false, label: `${ENGINE_LABELS[view.runtime]} (unsupported CLI version)` };
-  return { selectable: false, label: `${ENGINE_LABELS[view.runtime]} (unavailable)` };
+  const name = ENGINE_LABELS[view.runtime];
+  if (view.available) return { selectable: true, label: isManagedCli(view.runtime) && view.cliVersion ? `${name} ${view.cliVersion}` : name };
+  const range = rangeText(view.supportedVersions);
+  const supported = range ? `; supported ${range}` : '';
+  if (view.unavailableReason === 'unsupported-version') {
+    return { selectable: false, label: `${name} ${view.cliVersion ?? ''}`.trimEnd() + ` (unsupported CLI version${supported})` };
+  }
+  return { selectable: false, label: `${name} (unavailable: the CLI could not be checked${supported})` };
 }
 
 const PROFILE_GATEWAY_API: Record<string, GatewayApi> = {
@@ -95,11 +103,11 @@ export function profileFitsEngine(view: LaunchRuntime | undefined, profile: Mode
 export type AccountOption = { account: RuntimeAccount; usable: boolean; reason?: string };
 
 /**
- * Whether a spawn on this engine may name a runtime account: a managed CLI always may (a native
- * subscription, or an API-key account under admission); a Pi engine only under account admission.
+ * Whether the dialog offers a runtime account for this engine: only a managed CLI, whose run record
+ * names the account on the agent page (a native subscription, or an API-key account under admission).
  */
-export function accountsApply(runtime: EngineKind, options: LaunchOptions | undefined): boolean {
-  return isManagedCli(runtime) || options?.accountAdmission === true;
+export function accountsApply(runtime: EngineKind): boolean {
+  return isManagedCli(runtime);
 }
 
 /**
@@ -109,7 +117,7 @@ export function accountsApply(runtime: EngineKind, options: LaunchOptions | unde
  * credential, that same credential.
  */
 export function accountOptions(accounts: readonly RuntimeAccount[], runtime: EngineKind, options: LaunchOptions | undefined, profile: ModelProfile | undefined): AccountOption[] {
-  if (!accountsApply(runtime, options)) return [];
+  if (!accountsApply(runtime)) return [];
   const profileCredential = profile?.activeRevision?.credentialId ?? profile?.credentialId;
   return accounts.filter((account) => account.runtimeKinds.includes(runtime)).map((account) => {
     if (account.status !== 'active') return { account, usable: false, reason: STATUS_LABELS[account.status].toLowerCase() };

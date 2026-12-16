@@ -40,7 +40,8 @@ describe('launch engine rules', () => {
     expect(engineState(codex())).toEqual({ selectable: true, label: 'Codex CLI 0.178.0' });
     expect(cliVersionText(codex())).toMatch(/Codex CLI 0\.178\.0 is installed, within the supported range\. Supported: 0\.170\.0 up to, not including, 0\.180\.0\. Adapter revision 3\./);
     const outdated = codex({ available: false, unavailableReason: 'unsupported-version', cliVersion: '0.160.0' });
-    expect(engineState(outdated)).toEqual({ selectable: false, label: 'Codex CLI (unsupported CLI version)' });
+    expect(engineState(outdated)).toEqual({ selectable: false, label: 'Codex CLI 0.160.0 (unsupported CLI version; supported 0.170.0 up to, not including, 0.180.0)' });
+    expect(engineState(codex({ available: false, unavailableReason: 'unavailable', cliVersion: null }))).toEqual({ selectable: false, label: 'Codex CLI (unavailable: the CLI could not be checked; supported 0.170.0 up to, not including, 0.180.0)' });
     expect(cliVersionText(outdated)).toMatch(/0\.160\.0 is installed, outside the supported range/);
     expect(cliVersionText(pi())).toBeUndefined();
   });
@@ -68,9 +69,9 @@ describe('launch engine rules', () => {
     expect(accountOptions([apiKey], 'codex', options({ accountAdmission: true }), profile('responses'))[0]).toMatchObject({ usable: true });
     expect(accountOptions([native], 'codex', options({ nativeLogin: { codex: false } }), undefined)[0]).toMatchObject({ usable: false, reason: 'subscription runs are off on this instance' });
     expect(accountOptions([native], 'pi-coding', options(), undefined)).toEqual([]);
-    // Under account admission a Pi run may name an API-key account that serves Pi.
+    // The dialog offers accounts only for a managed CLI, even under account admission.
     const piKey = account({ connectionId: `acct_${'p'.repeat(24)}`, authMode: 'api-key', credentialId: 'cred_a', runtimeKinds: ['pi-coding'] });
-    expect(accountOptions([piKey], 'pi-coding', options({ accountAdmission: true }), profile('chat-completions'))).toEqual([{ account: piKey, usable: true }]);
+    expect(accountOptions([piKey], 'pi-coding', options({ accountAdmission: true }), profile('chat-completions'))).toEqual([]);
   });
 
   it('re-checks the choice at review', () => {

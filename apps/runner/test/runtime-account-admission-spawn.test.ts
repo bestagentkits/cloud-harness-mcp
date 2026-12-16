@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { ModelProfileIdSchema, RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema } from '@cloud-harness/contracts';
+import { AgentStatusDataSchema, ModelProfileIdSchema, RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ACCOUNT_REVOKED_REASON, NATIVE_LOGIN_REVOKED_REASON, AgentManager } from '../src/agent-manager.js';
 import { nativeLoginPort } from '../src/native-login.js';
@@ -151,16 +151,16 @@ function setup(options: SetupOptions = {}) {
     return connections.recordCheck(ownerId, connection.connectionId, 'active', true);
   };
   // An API-key account and a saved pi-coding profile; `paying` decides whether the profile pays with the account's key.
-  const apiKeyAccount = (profileId: string, paying = true) => {
+  const apiKeyAccount = (profileId: string, paying = true, engine: { runtimeKinds: Array<'pi-coding' | 'codex'>; apiMode: 'chat-completions' | 'responses' } = { runtimeKinds: ['pi-coding'], apiMode: 'chat-completions' }) => {
     const credentialId = models.createCredential(ownerId, { label: 'OpenAI', provider: 'openai', apiKey: `sk-${randomBytes(12).toString('hex')}` }).id;
     const profileCredential = paying ? credentialId : models.createCredential(ownerId, { label: 'Other', provider: 'openai', apiKey: 'sk-other-key' }).id;
     models.createProfile(ownerId, {
       profileId: ModelProfileIdSchema.parse(profileId), displayName: profileId, credentialId: profileCredential, model: 'openai/gpt-5',
-      apiMode: 'chat-completions', pricing: { inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 1 },
+      apiMode: engine.apiMode, pricing: { inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 1 },
       limits: { maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 }, maxProxyOperations: ['files_read']
     });
     return connections.connect(ownerId, {
-      provider: 'openai', runtimeKinds: ['pi-coding'], authMode: 'api-key', credentialRef: credentialId, displayLabel: 'Key'
+      provider: 'openai', runtimeKinds: engine.runtimeKinds, authMode: 'api-key', credentialRef: credentialId, displayLabel: 'Key'
     });
   };
   const spawn = async (key: string, overrides: Record<string, unknown>) => await manager.dispatch(ownerId, record, 'agent_spawn', {
@@ -191,7 +191,7 @@ describe('agent_spawn with runtime account admission on', () => {
     expect(context.launcher.launches[0]!.nativeLogin?.runtime).toBe('codex');
     // The status names what the run ran on: version, revision, mode and the opaque account only.
     const status = await context.manager.dispatch(context.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId });
-    expect((status.data as { runRecord?: unknown }).runRecord).toEqual({
+    expect((AgentStatusDataSchema.parse(status.data) as { runRecord?: unknown }).runRecord).toEqual({
       runtime: 'codex', cliVersion: '0.178.0', adapterRevision: expect.any(Number), credentialMode: 'native-subscription', accountConnectionId: connection.connectionId
     });
     expect(JSON.stringify(status.data)).not.toContain(context.ownerId);
@@ -240,6 +240,19 @@ describe('agent_spawn with runtime account admission on', () => {
     context.broker.revoke(context.ownerId, connection.connectionId, connection.grantRevision);
     await vi.waitFor(async () => expect((await context.statusOf(agentId)).status).toBe('CANCELLED'));
     expect((await context.statusOf(agentId)).text).toContain(ACCOUNT_REVOKED_REASON);
+  });
+
+  it('names the admitted API-key account in a managed CLI run\'s status record', async () => {
+    const context = setup();
+    const connection = context.apiKeyAccount('codex-keyed', true, { runtimeKinds: ['codex'], apiMode: 'responses' });
+    await context.spawn('spawn-key', { runtime: 'codex', profileId: 'codex-keyed', accountConnectionId: connection.connectionId });
+    await vi.waitFor(() => expect(context.launcher.launches).toHaveLength(1));
+    const agentId = await context.agentFor('spawn-key');
+    expect(context.launcher.launches[0]!.nativeLogin).toBeUndefined();
+    const status = AgentStatusDataSchema.parse(JSON.parse((await context.statusOf(agentId)).text)) as { runRecord?: unknown };
+    expect(status.runRecord).toEqual({
+      runtime: 'codex', cliVersion: '0.178.0', adapterRevision: expect.any(Number), credentialMode: 'api-key', accountConnectionId: connection.connectionId
+    });
   });
 
   it('refuses an API-key account the profile does not pay with, creating nothing', async () => {

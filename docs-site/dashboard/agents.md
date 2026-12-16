@@ -34,8 +34,7 @@ The dialog asks for:
   checked, is listed but cannot be chosen. Codex CLI needs a profile on the Responses
   API and Claude Code one on the Anthropic Messages API (unless it runs on a
   subscription sign-in), and the dialog says so before anything is sent.
-- **Runtime account.** For Codex CLI or Claude Code, and for any engine when the owner
-  turned on runtime account admission. **None** runs on the profile's API key through
+- **Runtime account.** For Codex CLI or Claude Code. **None** runs on the profile's API key through
   the Model Gateway. Otherwise choose one of your
   [runtime accounts](./runtime-accounts.md). Accounts that cannot be used are listed
   with the reason: not signed in, revoked or disabled, subscription runs off on this

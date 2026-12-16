@@ -87,8 +87,8 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
   const launchRead = useQuery({ ...bffQuery<LaunchOptions>(LAUNCH_OPTIONS_READ), enabled: open, retry: false });
   const launchOptions = launchRead.data?.data;
   const engines = offeredEngines(launchOptions);
-  // Accounts are read only when the chosen engine may name one: a managed CLI, or any engine under account admission.
-  const managed = accountsApply(draft.runtime, launchOptions);
+  // Accounts are read only once a managed CLI engine is chosen; a Pi run is offered none.
+  const managed = accountsApply(draft.runtime);
   const accountsRead = useQuery({ ...bffQuery<RuntimeAccountList>(RUNTIME_ACCOUNTS_READ), enabled: open && managed, retry: false });
   const accounts = useMemo(() => accountsRead.data?.data?.accounts ?? [], [accountsRead.data]);
 
@@ -113,7 +113,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
     mutationFn: ({ workspaceId, body }: { workspaceId: string; body: RunAgentBody }) =>
       apiClient.request<SpawnResult>(`${bffPath('workspaces', workspaceId)}/agents`, { method: 'POST', body }),
     invalidate: ({ workspaceId }) => ['/agents', `${bffPath('workspaces', workspaceId)}/agents`],
-    successToast: (result) => (result.data?.replayed ? 'This run had already started' : 'Pi agent started'),
+    successToast: (result, { body }) => (result.data?.replayed ? 'This run had already started' : `${ENGINE_LABELS[body.runtime ?? DEFAULT_ENGINE]} agent started`),
     onSuccess: (result, { workspaceId }) => {
       idempotency.renew();
       keyedFor.current = null;
@@ -216,7 +216,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
   return (
     <ManagedDialog open={open} onOpenChange={onOpenChange} guard={{ dirty: dirty && !spawn.isPending, locked: spawn.isPending }} contentProps={{ className: 'sm:max-w-2xl' }}>
       <DialogHeader>
-        <DialogTitle>Run Pi agent</DialogTitle>
+        <DialogTitle>{engines.length > 1 ? 'Run agent' : 'Run Pi agent'}</DialogTitle>
         <DialogDescription>
           A bounded run, not a persistent session: the agent works on one task within its time, token and cost caps, then stops.
           While it runs you can steer it or queue a follow-up message from its page; once it ends, start a new run.

@@ -2873,6 +2873,10 @@ version the probe accepted, the manifest adapter revision, the credential mode
 connection id. It holds no secret and no path, and is removed with the
 workspace's agent rows
 ([`agent-state-repository.ts`](../apps/runner/src/agent-state-repository.ts)).
+`agent_status` reports it to the agent's own principal as `runRecord`, adding
+the account an API-key run was admitted on; the Dashboard BFF projects only
+those five fields (`agentProjection` in
+[`dashboard-response.ts`](../apps/api/src/dashboard-response.ts)).
 
 #### Native subscription login: the second owner opt-in credential exception
 

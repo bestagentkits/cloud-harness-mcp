@@ -211,7 +211,8 @@ describe('Run Pi agent dialog', () => {
     const workspace = within(await screen.findByRole('dialog')).getByLabelText('Workspace');
     await waitFor(() => expect(workspace).toHaveValue(isolated));
     expect(within(workspace).queryByRole('option', { name: /acme\/networked/ })).toBeNull();
-    expect(get.mock.calls.map(([path]) => path).filter((path) => String(path).startsWith('/workspaces'))).toEqual([`/workspaces/${isolated}`]);
+    // The workspace itself and the instance's launch options; never the workspace list.
+    await waitFor(() => expect(get.mock.calls.map(([path]) => path).sort()).toEqual(['/agent-launch-options', `/workspaces/${isolated}`]));
   });
 
   it('reloads the profiles and returns to the form when the chosen revision is no longer active', async () => {
@@ -294,7 +295,7 @@ describe('Run Pi agent dialog', () => {
     expect(within(engine).queryByRole('option', { name: /Pi Durable/ })).toBeNull();
     expect(within(engine).getByRole('option', { name: 'Pi' })).toBeEnabled();
     expect(within(engine).getByRole('option', { name: 'Codex CLI 0.178.0' })).toBeEnabled();
-    expect(within(engine).getByRole('option', { name: 'Claude Code (unsupported CLI version)' })).toBeDisabled();
+    expect(within(engine).getByRole('option', { name: 'Claude Code 1.0.0 (unsupported CLI version; supported 2.0.0 up to, not including, 3.0.0)' })).toBeDisabled();
     fireEvent.change(engine, { target: { value: 'codex' } });
     expect(within(dialog).getByText(/Codex CLI 0\.178\.0 is installed, within the supported range\. Supported: 0\.170\.0 up to, not including, 0\.180\.0/)).toBeInTheDocument();
   });

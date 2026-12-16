@@ -29,7 +29,7 @@ export function AgentRunRecordSection({ record }: { record: AgentRunRecord }) {
     ? 'None'
     : account
       ? `${account.displayLabel} (${AUTH_MODE_LABELS[account.authMode]})`
-      : accounts.isPending ? connectionId : `${connectionId} (no longer in your runtime accounts)`;
+      : accounts.isSuccess ? `${connectionId} (no longer in your runtime accounts)` : connectionId;
   return (
     <Section title="Run record" id="agent-run-record" description="What this run ran on, recorded when it started.">
       <DetailList items={[

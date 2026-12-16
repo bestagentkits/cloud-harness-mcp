@@ -46,7 +46,8 @@ The page shows, for each CLI, whether sign-in is available on this instance.
    account and enter the code. The page checks for the result every few
    seconds.
 4. When the provider confirms, the account turns **Active**. Choose it as the
-   **Runtime account** in the [Run agent dialog](/dashboard/agents#run-a-pi-agent),
+   **Runtime account** when you start a Codex CLI or Claude Code agent from the
+   [Agents page](/dashboard/agents#run-a-pi-agent),
    or pass its connection id as `accountConnectionId` to `agent_spawn`.
 
 Only the link and the code reach your browser, and only while the sign-in is
