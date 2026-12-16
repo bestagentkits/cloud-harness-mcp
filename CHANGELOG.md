@@ -1,3 +1,10 @@
+# [2.9.0-beta.8](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.7...v2.9.0-beta.8) (2026-12-16)
+
+
+### Features
+
+* **runner:** versioned agent runtime registry with Pi engines as adapters ([#842](https://github.com/bestagentkits/cloud-harness-mcp/issues/842)) ([95c5d94](https://github.com/bestagentkits/cloud-harness-mcp/commit/95c5d94a1336394e46b9a8a379f345607002fd37))
+
 # [2.9.0-beta.7](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.6...v2.9.0-beta.7) (2026-12-16)
 
 
