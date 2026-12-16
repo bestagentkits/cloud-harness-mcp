@@ -286,6 +286,8 @@ const githubCodeSearchQuery = z.string().min(1).superRefine((value, context) => 
 // batch_read runs several file_read and tree_list reads of one repository at one commit in one helper container.
 // Neither an item nor the batch takes a cursor: a file cut to its share of the response continues with file_read.
 export const BATCH_READ_MAX_ITEMS = 20;
+/** The only actions a batch_read item may name; the agent runtimes' proxied schemas mirror this list. */
+export const BATCH_READ_ITEM_ACTIONS = ['file_read', 'tree_list'] as const;
 const githubBatchReadItem = z.discriminatedUnion('action', [
   z.object({ action: z.literal('file_read'), path: githubContentPath }).strict(),
   z.object({

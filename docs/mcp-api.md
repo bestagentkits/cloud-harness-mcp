@@ -2473,11 +2473,19 @@ concurrency small: the runner does not queue or limit parallel calls.
     an equal share; a small item leaves the rest to later ones), so a large file reports `contentStatus:
     "text"` with a `nextCursor` that `file_read` continues at `sha: commitSha`,
     and a long tree reports `truncation.byteLimit`. Items share one 8 MiB
-    download cap (each file is still at most 4 MiB): an item over what is left
-    fails with `LIMIT_EXCEEDED`, and once it is used up the remaining items
-    fail with `LIMIT_EXCEEDED` without being read. The helper also starts no item
-    after 40 seconds, inside the 60-second helper timeout, and reports the rest as
-    `LIMIT_EXCEEDED` (\"ran out of time\"); read those on their own.
+    download cap (each file is still at most 4 MiB), counted in bytes
+    downloaded from GitHub, the lookups, trees, and responses of failed items
+    included: an item whose download would pass what is left fails with
+    `LIMIT_EXCEEDED`, and once the cap is reached no further item starts and
+    the rest fail with `LIMIT_EXCEEDED` without being read.
+  - **Deadline.** One deadline runs from the helper's start, inside the
+    runner's 60-second helper timeout: no item starts after 40 seconds (the
+    rest fail with `LIMIT_EXCEEDED`, "ran out of time"), an item still running
+    at 50 seconds is stopped (`LIMIT_EXCEEDED`, "was stopped"), and the
+    identity re-check must finish by 57 seconds. When the revision lookup or
+    the re-check has no time left, the whole call fails with a retryable
+    `UNAVAILABLE` instead of returning output whose repository was not
+    verified again. Read items that ran out of time on their own.
   - **Failures.** One item's failure (a GitHub error, a rate limit as
     `GITHUB_RATE_LIMITED`, a path that is not a directory as `INVALID_INPUT`,
     or content holding the read's credential as `FORBIDDEN`) is that item's

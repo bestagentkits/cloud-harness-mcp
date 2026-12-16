@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { AgentProxyOperationSchema } from '../../agent-runtime/src/protocol-schemas.js';
-import { GITHUB_READ_ACTIONS as RUNTIME_GITHUB_READ_ACTIONS, PROXY_DESCRIPTIONS as RUNTIME_DESCRIPTIONS, ProxyToolBroker } from '../../agent-runtime/src/proxy-tools.js';
-import { BROKERED_ONLY_PROXY_OPERATIONS, GITHUB_READ_ACTIONS } from '@cloud-harness/contracts';
+import { GITHUB_BATCH_READ_ITEM_ACTIONS as RUNTIME_BATCH_ITEM_ACTIONS, GITHUB_BATCH_READ_MAX_ITEMS as RUNTIME_BATCH_MAX_ITEMS, GITHUB_READ_ACTIONS as RUNTIME_GITHUB_READ_ACTIONS, PROXY_DESCRIPTIONS as RUNTIME_DESCRIPTIONS, ProxyToolBroker } from '../../agent-runtime/src/proxy-tools.js';
+import { BATCH_READ_ITEM_ACTIONS, BATCH_READ_MAX_ITEMS, BROKERED_ONLY_PROXY_OPERATIONS, GITHUB_READ_ACTIONS } from '@cloud-harness/contracts';
 import { createRedactor } from '../../agent-runtime/src/redaction.js';
 import type { ConversationView } from '@earendil-works/pi-durable';
 import { DurableViewProjector } from '../src/events.js';
 import { PROXY_OPERATIONS } from '../src/protocol.js';
-import { DurableToolBroker, GITHUB_READ_ACTIONS as DURABLE_GITHUB_READ_ACTIONS, PROXY_DESCRIPTIONS as DURABLE_DESCRIPTIONS } from '../src/proxy-tools.js';
+import { DurableToolBroker, GITHUB_BATCH_READ_ITEM_ACTIONS as DURABLE_BATCH_ITEM_ACTIONS, GITHUB_BATCH_READ_MAX_ITEMS as DURABLE_BATCH_MAX_ITEMS, GITHUB_READ_ACTIONS as DURABLE_GITHUB_READ_ACTIONS, PROXY_DESCRIPTIONS as DURABLE_DESCRIPTIONS } from '../src/proxy-tools.js';
 
 /** Schema JSON without library-internal markers, which differ between schema library versions. */
 function schemaJson(value: unknown): unknown {
@@ -39,6 +39,9 @@ describe('durable proxy tools', () => {
   it('offers only the read-only GitHub actions the runner serves through github_read', () => {
     expect([...RUNTIME_GITHUB_READ_ACTIONS]).toEqual([...GITHUB_READ_ACTIONS]);
     expect([...DURABLE_GITHUB_READ_ACTIONS]).toEqual([...GITHUB_READ_ACTIONS]);
+    // batch_read items: both runtimes offer exactly the contract's item actions and item limit.
+    for (const actions of [RUNTIME_BATCH_ITEM_ACTIONS, DURABLE_BATCH_ITEM_ACTIONS]) expect([...actions]).toEqual([...BATCH_READ_ITEM_ACTIONS]);
+    for (const max of [RUNTIME_BATCH_MAX_ITEMS, DURABLE_BATCH_MAX_ITEMS]) expect(max).toBe(BATCH_READ_MAX_ITEMS);
   });
 
   it('reruns every operation after a crash, so the runner\'s effect ledger sees the original request id', () => {

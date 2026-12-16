@@ -21,6 +21,9 @@ export const GITHUB_READ_ACTIONS = [
   'pr_list', 'pr_view', 'pr_review_threads', 'pr_reviews', 'issue_list', 'issue_view', 'commit_list', 'compare', 'release_list', 'tag_list',
   'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view', 'pr_diff', 'file_read', 'tree_list', 'repository_info', 'code_search', 'batch_read'
 ] as const;
+/** batch_read item actions and item limit; a test keeps them equal to the contract's. */
+export const GITHUB_BATCH_READ_ITEM_ACTIONS = ['file_read', 'tree_list'] as const;
+export const GITHUB_BATCH_READ_MAX_ITEMS = 20;
 export const PROXY_PARAMETERS: Record<ProxyOperation, Schema> = {
   files_list: obj({
     path: opt(PATH),
@@ -135,10 +138,10 @@ export const PROXY_PARAMETERS: Record<ProxyOperation, Schema> = {
     maxEntries: opt(int({ minimum: 1, maximum: 10_000 })),
     query: opt(str({ minLength: 1, maxLength: 200 })),
     items: opt(arr(obj({
-      action: union([literal('file_read'), literal('tree_list')]),
+      action: union(GITHUB_BATCH_READ_ITEM_ACTIONS.map((action) => literal(action))),
       path: opt(PATH),
       maxEntries: opt(int({ minimum: 1, maximum: 10_000 }))
-    }), { minItems: 1, maxItems: 20 })),
+    }), { minItems: 1, maxItems: GITHUB_BATCH_READ_MAX_ITEMS })),
     cursor: opt(str({ maxLength: 256 }))
   }),
   // Runner-side mission operations: the runner forces the child's parent, profile and runtime, and the

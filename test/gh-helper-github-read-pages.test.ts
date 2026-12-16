@@ -449,6 +449,43 @@ describe('gh-helper batch_read', () => {
     expect(changed.status).toBe(5);
     expect(changed.stdout).toBe('');
   });
+  it('counts downloaded bytes, failed items included, and starts no item once they reach the cap', () => {
+    const big = `echo '${JSON.stringify({ errors: [{ message: 'x'.repeat(600) }] })}'; echo "gh: GraphQL error" >&2; exit 1`;
+    const result = run(['batch_read', 'main', max, '500', items('bad.ts', 'a.ts')], stub({ 'bad.ts': big, 'a.ts': fileAt }));
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).items).toEqual([
+      expect.objectContaining({ status: 'error' }), { status: 'skipped', reason: 'download_cap' }
+    ]);
+    expect(result.calls.filter((call) => call.includes('path=a.ts'))).toHaveLength(0);
+  });
+
+  const startedAgo = (seconds: number) => ({ CHM_HELPER_STARTED: String(Math.floor(Date.now() / 1000) - seconds) });
+
+  it('starts no item 40 seconds after the helper started, and fails retryably when the re-check has no time left', () => {
+    const late = run(['batch_read', 'main', max, cap, items('a.ts')], stub({ 'a.ts': fileAt }), startedAgo(45));
+    expect(late.status).toBe(0);
+    expect(JSON.parse(late.stdout).items).toEqual([{ status: 'skipped', reason: 'time' }]);
+
+    // Too late to even resolve the revision: the batch fails retryably before reading anything.
+    const resolve = run(['batch_read', 'main', max, cap, items('a.ts')], stub({ 'a.ts': fileAt }), startedAgo(55));
+    expect(resolve.status).toBe(1);
+    expect(resolve.stdout).toBe('');
+    expect(resolve.stderr).toContain('ran out of time; temporary failure');
+  });
+
+  it('withholds the batch when the identity re-check cannot finish before its deadline', () => {
+    const recheck = run(['batch_read', 'main', max, cap, items('a.ts')], stub({ 'a.ts': fileAt }).replace('case "$*" in', 'case "$*" in\n  *"--jq .id"*) sleep 30;;'),
+      { GH_REPOSITORY_IDENTITY: 'required', ...startedAgo(47) });
+    expect(recheck.status).toBe(1);
+    expect(recheck.stdout).toBe('');
+    expect(recheck.stderr).toContain('ran out of time; temporary failure');
+  }, 25_000);
+
+  it('stops an item still running at the item deadline with timeout\'s exit 124', () => {
+    const result = run(['batch_read', 'main', max, cap, items('slow.ts')], stub({ 'slow.ts': 'sleep 30' }), startedAgo(39));
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).items).toEqual([expect.objectContaining({ status: 'error', exitCode: 124 })]);
+  }, 20_000);
   it('fails the whole batch with GitHub\'s error when the revision does not resolve', () => {
     const result = run(['batch_read', 'nope', max, cap, items('a.ts')],
       ['case "$*" in', '  *"commits/"*) echo "gh: No commit found for SHA: nope (HTTP 422)" >&2; exit 1;;', `  *) echo '${repositoryJson}';;`, 'esac'].join('\n'));

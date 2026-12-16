@@ -14,7 +14,8 @@ import {
  *
  * The helper resolves the requested revision to one commit and runs every item against that commit in the
  * same container, so the items agree with each other. Each item is shaped exactly as its single action would
- * be, within what is left of the response budget divided by the items still to shape: a file cut to its share carries the same `nextCursor` a
+ * be, within what is left of the response budget divided by the items still to shape: a file cut to its share
+ * carries the same `nextCursor` a
  * file_read at `commitSha` continues. One item's failure is that item's `error`; only a failure to resolve the
  * revision or the repository identity fails the batch.
  */
@@ -60,6 +61,10 @@ const capLine = new RegExp(`^${GITHUB_READ_DOWNLOAD_CAP_MARKER}: `, 'm');
 function helperItemError(item: BatchReadItem, entry: { exitCode: number; stderr: string; stdout: string }): ItemError {
   if (entry.exitCode === 3 && capLine.test(entry.stderr)) {
     return { code: 'LIMIT_EXCEEDED', message: `${item.action} exceeded the batch download cap; read it on its own`, retryable: false };
+  }
+  // timeout's exit status: the item ran past the batch's item deadline and was stopped.
+  if (entry.exitCode === 124) {
+    return { code: 'LIMIT_EXCEEDED', message: ` ran out of the batch's time and was stopped; read it on its own`, retryable: false };
   }
   const classified = classifyGitHubFailure(entry.stderr, entry.stdout, item.action);
   return {
@@ -156,7 +161,8 @@ export function shapeBatchReadPage(input: {
     })();
     entries.push(shaped);
     remaining -= byteLength(JSON.stringify(shaped));
-  }  const page = render(entries);
+  }
+  const page = render(entries);
   if (byteLength(page) > budgetBytes) throw new HarnessError('LIMIT_EXCEEDED', `the batch does not fit the ${budgetBytes}-byte response limit; read fewer items at once`);
   return page;
 }

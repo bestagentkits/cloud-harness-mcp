@@ -766,23 +766,25 @@ describe('github_read with a repository reference', () => {
         { status: 'error', exitCode: 3, stderr: 'GITHUB_READ_DOWNLOAD_CAP_EXCEEDED: a GitHub response exceeded 100 bytes\n', stdout: '' },
         { status: 'skipped', reason: 'download_cap' },
         { status: 'skipped', reason: 'time' },
+        { status: 'error', exitCode: 124, stderr: '', stdout: '' },
         { status: 'ok', output: { exists: true, commitSha: commit, type: 'not_directory' } },
         { status: 'ok', output: { exists: false, commitSha: commit } }
       ])];
 
       const page = output(await service.execute(alice.selector, 'github_read', read([
         { action: 'file_read', path: 'a.ts' }, { action: 'file_read', path: 'b.ts' }, { action: 'file_read', path: 'huge.bin' },
-        { action: 'file_read', path: 'later.ts' }, { action: 'file_read', path: 'slow.ts' }, { action: 'tree_list', path: 'README.md' }, { action: 'file_read', path: 'gone.ts' }
+        { action: 'file_read', path: 'later.ts' }, { action: 'file_read', path: 'slow.ts' }, { action: 'file_read', path: 'stuck.ts' }, { action: 'tree_list', path: 'README.md' }, { action: 'file_read', path: 'gone.ts' }
       ])));
 
       expect(page.revision).toBeNull();
       expect(page.items.map((item: { ok: boolean; error?: { code: string } }) => item.ok ? 'ok' : item.error!.code)).toEqual([
-        'ok', 'GITHUB_RATE_LIMITED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'INVALID_INPUT', 'ok'
+        'ok', 'GITHUB_RATE_LIMITED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'INVALID_INPUT', 'ok'
       ]);
       expect(page.items[3].error.message).toContain('download cap');
       expect(page.items[4].error.message).toContain('ran out of time');
+      expect(page.items[5].error.message).toContain('was stopped');
       expect(page.items[1].error).toMatchObject({ retryable: true, retryAfterMs: expect.any(Number) });
-      expect(page.items[6].result).toMatchObject({ exists: false, commitSha: commit });
+      expect(page.items[7].result).toMatchObject({ exists: false, commitSha: commit });
     });
 
     it('fits every item into an equal share of the response and continues a cut file with file_read at commitSha', async () => {
@@ -839,6 +841,16 @@ describe('github_read with a repository reference', () => {
         .rejects.toMatchObject({ code: 'UNAVAILABLE', retryable: true, message: expect.stringContaining('executor image') });
     });
 
+    it('returns a batch that ran out of time as a retryable UNAVAILABLE, never unverified output', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [{ stdout: '', exitCode: 1, truncated: false, stderr: 'GitHub batch_read ran out of time; temporary failure, retry with fewer items\n' }];
+
+      const result = await service.execute(alice.selector, 'github_read', read([{ action: 'file_read', path: 'a.ts' }]));
+      expect(result).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', retryable: true } });
+      expect(JSON.stringify(result.data)).not.toContain('commitSha');
+    });
     it('fails the batch with GitHub\'s error when the revision cannot be resolved', async () => {
       const { service, principal, grant } = fixture();
       const alice = principal('alice');

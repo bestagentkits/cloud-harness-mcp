@@ -6,6 +6,16 @@ set -euo pipefail
 if [ "${CHM_IDENTITY_CHILD:-}" != "1" ]; then read -r GH_TOKEN; fi
 export GH_TOKEN
 
+# The runner kills the helper container 60 seconds after it starts. batch_read keeps one deadline from the helper's
+# own start, inherited by every child: no item starts after 40 seconds, item calls stop by 50, and the identity
+# re-check must finish by 57, so a slow batch answers (or fails retryably) before the runner's kill.
+export CHM_HELPER_STARTED="${CHM_HELPER_STARTED:-$EPOCHSECONDS}"
+BATCH_ITEM_START_LIMIT=40
+BATCH_ITEM_STOP=50
+BATCH_RECHECK_STOP=57
+helper_elapsed() { echo $((EPOCHSECONDS - CHM_HELPER_STARTED)); }
+BATCH_OUT_OF_TIME="GitHub batch_read ran out of time; temporary failure, retry with fewer items"
+
 # gh may spawn git. The runner mounts no checkout, and this pins Git to a fixed configuration
 # anyway, so no repository, system, or global config can run a command while the token is held.
 # GIT_CONFIG_COUNT entries outrank repository config, and GIT_CEILING_DIRECTORIES stops discovery.
@@ -141,10 +151,25 @@ if [ "${GH_REPOSITORY_IDENTITY:-}" = "required" ]; then
   set -e
   if (( status == 5 )); then status=1; fi
   if (( status == 0 )); then
+    # A batch's re-check runs within what is left of its deadline; without time for it the batch fails retryably
+    # instead of returning output whose repository was never verified again.
+    recheck=()
+    if [ "$action" = "batch_read" ]; then
+      recheck_budget=$((BATCH_RECHECK_STOP - $(helper_elapsed)))
+      if (( recheck_budget < 1 )); then
+        echo "$BATCH_OUT_OF_TIME" >&2
+        exit 1
+      fi
+      recheck=(timeout "$recheck_budget")
+    fi
     set +e
-    after_id=$(gh api "repos/{owner}/{repo}" --jq '.id' 2>/dev/null)
+    after_id=$("${recheck[@]}" gh api "repos/{owner}/{repo}" --jq '.id' 2>/dev/null)
     after_status=$?
     set -e
+    if (( after_status == 124 )) && [ "$action" = "batch_read" ]; then
+      echo "$BATCH_OUT_OF_TIME" >&2
+      exit 1
+    fi
     if (( after_status != 0 )) || ! [[ $after_id =~ ^[1-9][0-9]{0,18}$ ]]; then
       echo "GitHub repository identity of $GH_REPO could not be verified again after the read" >&2
       exit 1
@@ -673,16 +698,28 @@ case "$action" in
     fi
     # The revision is resolved to one commit first, and every item reads that commit, so the results agree.
     # A failure here (a missing revision, a rejected token) fails the whole batch with GitHub's error.
-    repository=$(CHM_IDENTITY_CHILD=1 GH_REPOSITORY_IDENTITY= bash "$0" repository_info "$revision")
+    resolve_budget=$((BATCH_ITEM_STOP - $(helper_elapsed)))
+    if (( resolve_budget < 1 )); then
+      echo "$BATCH_OUT_OF_TIME" >&2
+      exit 1
+    fi
+    set +e
+    repository=$(CHM_IDENTITY_CHILD=1 GH_REPOSITORY_IDENTITY= timeout "$resolve_budget" bash "$0" repository_info "$revision")
+    status=$?
+    set -e
+    if (( status == 124 )); then
+      echo "$BATCH_OUT_OF_TIME" >&2
+      exit 1
+    fi
+    if (( status != 0 )); then exit "$status"; fi
     commit=$(jq -r '.headSha // ""' <<<"$repository")
     if ! [[ $commit =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
       echo "Revision ${revision:-of the default branch} has no commit to read in $GH_REPO (HTTP 404)" >&2
       exit 1
     fi
     results=$(mktemp)
+    # Bytes downloaded from GitHub by the items so far, failed items included, against the batch's download cap.
     used=0
-    # The runner stops the helper after 60 seconds; no item starts after 40, so a slow batch still answers.
-    item_deadline=$((SECONDS + 40))
     count=$(jq 'length' <<<"$items")
     for ((index = 0; index < count; index++)); do
       item_action=$(jq -r --argjson i "$index" '.[$i].action' <<<"$items")
@@ -690,11 +727,12 @@ case "$action" in
       path=$(jq -j --argjson i "$index" '.[$i].path // ""' <<<"$items"; printf x)
       path=${path%x}
       remaining=$((cap - used))
+      # Once the downloads reach the cap no further item starts.
       if (( remaining <= 0 )); then
         jq -cn '{ status: "skipped", reason: "download_cap" }' >> "$results"
         continue
       fi
-      if (( SECONDS >= item_deadline )); then
+      if (( $(helper_elapsed) >= BATCH_ITEM_START_LIMIT )); then
         jq -cn '{ status: "skipped", reason: "time" }' >> "$results"
         continue
       fi
@@ -707,11 +745,15 @@ case "$action" in
       # failure or download cap stays that item's result. Its stderr never reaches this helper's stderr.
       item_dir=$(mktemp -d)
       set +e
-      CHM_IDENTITY_CHILD=1 GH_REPOSITORY_IDENTITY= TMPDIR="$item_dir" bash "$0" "${item_args[@]}" > "$item_dir/stdout" 2> "$item_dir/stderr"
+      # An item that runs past the item stop is killed, and reports timeout's exit 124.
+      CHM_IDENTITY_CHILD=1 GH_REPOSITORY_IDENTITY= TMPDIR="$item_dir" timeout "$((BATCH_ITEM_STOP - $(helper_elapsed)))" \
+        bash "$0" "${item_args[@]}" > "$item_dir/stdout" 2> "$item_dir/stderr"
       item_status=$?
       set -e
+      # Every GitHub response an item reads goes to a file in its temporary directory (a capped one stops at the cap
+      # plus one byte), so their sizes are the bytes it downloaded, whether or not the item succeeded.
+      used=$((used + $(find "$item_dir" -type f ! -name stdout ! -name stderr -exec cat {} + | wc -c)))
       if (( item_status == 0 )) && jq -e . "$item_dir/stdout" >/dev/null 2>&1; then
-        used=$((used + $(wc -c < "$item_dir/stdout")))
         jq -c '{ status: "ok", output: . }' "$item_dir/stdout" >> "$results"
       else
         if (( item_status == 0 )); then item_status=1; fi

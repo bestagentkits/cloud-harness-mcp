@@ -10,6 +10,9 @@ export const GITHUB_READ_ACTIONS = [
   'pr_list', 'pr_view', 'pr_review_threads', 'pr_reviews', 'issue_list', 'issue_view', 'commit_list', 'compare', 'release_list', 'tag_list',
   'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view', 'pr_diff', 'file_read', 'tree_list', 'repository_info', 'code_search', 'batch_read'
 ] as const;
+/** batch_read item actions and item limit; a test keeps them equal to the contract's. */
+export const GITHUB_BATCH_READ_ITEM_ACTIONS = ['file_read', 'tree_list'] as const;
+export const GITHUB_BATCH_READ_MAX_ITEMS = 20;
 const PROXY_PARAMETERS: Record<AgentProxyOperation, TSchema> = {
   files_list: Type.Object({
     path: Type.Optional(PATH),
@@ -119,10 +122,10 @@ const PROXY_PARAMETERS: Record<AgentProxyOperation, TSchema> = {
     maxEntries: Type.Optional(Type.Integer({ minimum: 1, maximum: 10_000 })),
     query: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
     items: Type.Optional(Type.Array(Type.Object({
-      action: Type.Union([Type.Literal('file_read'), Type.Literal('tree_list')]),
+      action: Type.Union(GITHUB_BATCH_READ_ITEM_ACTIONS.map((action) => Type.Literal(action))),
       path: Type.Optional(PATH),
       maxEntries: Type.Optional(Type.Integer({ minimum: 1, maximum: 10_000 }))
-    }, { additionalProperties: false }), { minItems: 1, maxItems: 20 })),
+    }, { additionalProperties: false }), { minItems: 1, maxItems: GITHUB_BATCH_READ_MAX_ITEMS })),
     cursor: Type.Optional(Type.String({ maxLength: 256 }))
   }, { additionalProperties: false }),
   // Runner-side mission operations: the runner forces the child's parent, profile and runtime, and the
