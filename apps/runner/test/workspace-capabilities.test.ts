@@ -167,7 +167,7 @@ describe('Workspace Capabilities and Authorization Preflight', () => {
     for (const op of ['pullRequestUpdate', 'pullRequestComment', 'pullRequestReview', 'pullRequestReviewComment', 'pullRequestReviewThread', 'pullRequestReviewerManage', 'pullRequestReady', 'pullRequestMerge', 'pullRequestAutoMerge']) {
       expect(operations[op], op).toBe(true);
     }
-    for (const op of ['pullRequestReviewList', 'refGet', 'refCreateIfAbsent', 'refCompareAndSwap', 'refDeleteIfMatch', 'commitStatusRead', 'commitStatusCreate', 'checkRunList', 'workflowRunRead', 'workflowDispatch', 'workflowRunRerun', 'fileRead', 'treeList', 'repositoryInfo', 'codeSearch']) {
+    for (const op of ['pullRequestReviewList', 'refGet', 'refCreateIfAbsent', 'refCompareAndSwap', 'refDeleteIfMatch', 'commitStatusRead', 'commitStatusCreate', 'checkRunList', 'workflowRunRead', 'workflowDispatch', 'workflowRunRerun', 'fileRead', 'treeList', 'repositoryInfo', 'codeSearch', 'batchRead']) {
       expect(operations[op], op).toBe(true);
     }
     const githubActions = data.githubActions as { readOnly: string[]; gated: string[]; repositoryReference?: boolean };

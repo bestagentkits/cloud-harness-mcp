@@ -114,6 +114,7 @@ import {
   type GitHubRepositoryIdentity
 } from './github-pull-request-diff-and-file-pages.js';
 import { codeSearchWindow, decodeCodeSearchCursor, parseCodeSearchHelperOutput, shapeCodeSearchPage } from './github-code-search-page.js';
+import { parseBatchReadHelperOutput, shapeBatchReadPage, type BatchReadItem } from './github-batch-read-page.js';
 import type { GitHubBindingService } from './github-binding-service.js';
 import { ArtifactStoreError, type ArtifactMetadata, type ArtifactStore } from './artifact-store.js';
 import {
@@ -3578,6 +3579,7 @@ export class WorkspaceService {
         treeList: isGitHub && contentsRead,
         repositoryInfo: isGitHub && contentsRead,
         codeSearch: isGitHub && contentsRead,
+        batchRead: isGitHub && contentsRead,
         releaseList: isGitHub && contentsRead,
         tagList: isGitHub && contentsRead,
         pullRequestReviewList: pullRequestsRead,
@@ -5559,7 +5561,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
   }
 
   /**
-   * github_read pr_diff, file_read, tree_list, and code_search: the helper reads each GitHub response through a download
+   * github_read pr_diff, file_read, tree_list, code_search, and batch_read: the helper reads each GitHub response through a download
    * cap, and the runner cuts one page whose serialized JSON stays within the output budget. With
    * `repositoryIdentity`, every helper call first resolves the repository's numeric ID, and cursors carry it.
    */
@@ -5590,6 +5592,20 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         ...(repositoryIdentity ? { repositoryId: repositoryIdentity.id } : {})
       });
       return { result: { ok: true, message: 'GitHub code_search successful', data: { output }, truncated: false }, ...withIdentity(repositoryIdentity) };
+    }
+    if (validated.action === 'batch_read') {
+      // One helper container resolves the revision once and reads every item at that commit.
+      const items = validated.items as BatchReadItem[];
+      const revision = validated.sha as string | undefined;
+      const { result, usedTokens, repositoryIdentity } = await this.runBrokeredGitHubAction(
+        record, 'batch_read', [revision ?? '', String(FILE_READ_MAX_BYTES), String(GITHUB_READ_RESPONSE_MAX_BYTES), JSON.stringify(items)], signal, capped
+      );
+      if (!result.ok) return { result, ...withIdentity(repositoryIdentity) };
+      const output = shapeBatchReadPage({
+        scope, revision, items, output: parseBatchReadHelperOutput(helperStdout(result), items.length), budgetBytes, credentials: usedTokens ?? [],
+        ...(repositoryIdentity ? { repositoryId: repositoryIdentity.id } : {})
+      });
+      return { result: { ok: true, message: 'GitHub batch_read successful', data: { output }, truncated: false }, ...withIdentity(repositoryIdentity) };
     }
     if (validated.action === 'tree_list') {
       const path = (validated.path as string | undefined) ?? '';
@@ -9176,7 +9192,7 @@ function workspaceBrokerTarget(record: WorkspaceRecord): GitHubBrokerTarget {
 
 /** github_read actions the runner pages and bounds itself, from helper output read through a download cap. */
 function isGitHubPagedRead(action: string): boolean {
-  return action === 'pr_diff' || action === 'file_read' || action === 'tree_list' || action === 'code_search';
+  return action === 'pr_diff' || action === 'file_read' || action === 'tree_list' || action === 'code_search' || action === 'batch_read';
 }
 
 /** The gh helper arguments of one validated GitHub action, shared by workspace and repository-context calls. */

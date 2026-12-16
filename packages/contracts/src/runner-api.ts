@@ -193,6 +193,7 @@ export const RepositoryOperationsSchema = z.object({
   treeList: z.boolean().optional(),
   repositoryInfo: z.boolean().optional(),
   codeSearch: z.boolean().optional(),
+  batchRead: z.boolean().optional(),
   releaseList: z.boolean().optional(),
   tagList: z.boolean().optional(),
   pullRequestReviewList: z.boolean().optional(),

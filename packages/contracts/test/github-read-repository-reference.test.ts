@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { codeSearchQueryProblem, GITHUB_READ_ACTIONS, GitHubListedRepositorySchema, parseGitHubRepositoryReference, TOOL_SCHEMA_BY_NAME } from '../src/index.js';
+import { BATCH_READ_MAX_ITEMS, codeSearchQueryProblem, GITHUB_READ_ACTIONS, GitHubListedRepositorySchema, parseGitHubRepositoryReference, TOOL_SCHEMA_BY_NAME } from '../src/index.js';
 
 const required: Record<string, Record<string, unknown>> = {
   pr_view: { prNumber: 1 }, pr_reviews: { prNumber: 1 }, pr_review_threads: { prNumber: 1 }, pr_diff: { prNumber: 1 },
   issue_view: { issueNumber: 1 }, compare: { base: 'main', head: 'dev' }, ref_get: { ref: 'refs/heads/main' },
   commit_status_get: { sha: 'main' }, check_runs_list: { sha: 'main' }, workflow_run_view: { runId: 1 },
-  file_read: { path: 'README.md', sha: 'main' }, code_search: { query: 'needle' }
+  file_read: { path: 'README.md', sha: 'main' }, code_search: { query: 'needle' }, batch_read: { items: [{ action: 'file_read', path: 'README.md' }] }
 };
 
 describe('github_read repository reference', () => {
@@ -110,6 +110,34 @@ describe('github_read repository reference', () => {
       ]) {
         expect(() => search(query), JSON.stringify(query)).toThrow();
       }
+    });
+  });
+  describe('batch_read', () => {
+    const read = () => TOOL_SCHEMA_BY_NAME.github_read;
+    const batch = (items: unknown[], extra: Record<string, unknown> = {}) => read().parse({ repository: 'acme/widgets', action: 'batch_read', items, ...extra });
+    const file = { action: 'file_read', path: 'src/a.ts' };
+
+    it('is a github_read-only action taking 1 to 20 file_read and tree_list items at one optional sha', () => {
+      expect(GITHUB_READ_ACTIONS).toContain('batch_read');
+      expect(BATCH_READ_MAX_ITEMS).toBe(20);
+      expect(() => TOOL_SCHEMA_BY_NAME.github_action.parse({ workspaceId: `ws_${'a'.repeat(24)}`, action: 'batch_read', items: [file] })).toThrow();
+      expect(batch([file, { action: 'tree_list' }], { sha: 'v1.0.0' })).toEqual({
+        repository: 'acme/widgets', action: 'batch_read', sha: 'v1.0.0', items: [file, { action: 'tree_list', maxEntries: 1_000 }]
+      });
+      expect(batch(Array.from({ length: 20 }, () => file)).items).toHaveLength(20);
+      expect(read().parse({ workspaceId: `ws_${'a'.repeat(24)}`, action: 'batch_read', items: [file] })).toMatchObject({ action: 'batch_read' });
+    });
+
+    it('refuses empty or oversized batches, other actions, per-item revisions or cursors, and traversal', () => {
+      for (const items of [
+        [], Array.from({ length: 21 }, () => file), [{ action: 'code_search', query: 'x' }], [{ action: 'pr_diff', prNumber: 1 }],
+        [{ action: 'repository_info' }], [{ ...file, sha: 'main' }], [{ ...file, cursor: 'abc' }], [{ action: 'file_read' }],
+        [{ action: 'file_read', path: '../x' }], [{ action: 'tree_list', path: 'a/./b' }], [{ action: 'tree_list', maxEntries: 10_001 }]
+      ]) {
+        expect(() => batch(items), JSON.stringify(items)).toThrow();
+      }
+      expect(() => batch([file], { sha: 'main..dev' })).toThrow();
+      expect(() => read().parse({ repository: 'acme/widgets', action: 'batch_read' })).toThrow();
     });
   });
 });
