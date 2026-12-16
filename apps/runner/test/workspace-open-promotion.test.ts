@@ -1,10 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RunnerConfig } from '@cloud-harness/contracts';
 import { InMemoryGitHubInstallationStore } from '../src/github-installation-store.js';
 import { MetadataStore } from '../src/metadata-store.js';
+import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
 
 type HelperOutcome = { stdout: string; stderr: string; exitCode: number; truncated: boolean };
@@ -20,6 +21,8 @@ const docker = vi.hoisted(() => ({
   ghOutcome: null as HelperOutcome | null,
   // What `git rev-parse HEAD^{commit}` reports after the clone.
   checkoutHead: 'a'.repeat(40),
+  // The env file each executor was created with.
+  envFiles: [] as string[],
   runDocker: vi.fn<(args: string[], options?: { stdin?: string }) => Promise<HelperOutcome>>(async (args) => {
     const done = (stdout = ''): HelperOutcome => ({ stdout, stderr: '', exitCode: 0, truncated: false });
     if (args.includes('/opt/harness/gh-helper.sh')) {
@@ -41,7 +44,11 @@ const docker = vi.hoisted(() => ({
     }
     if (args.includes('rev-parse') && args.includes('HEAD^{commit}')) return done(`${docker.checkoutHead}\n`);
     if (args.includes('/usr/bin/du')) return done('0\t/workspace\n');
-    if (args[0] === 'create') return done('container-created\n');
+    if (args[0] === 'create') {
+      const envFile = args[args.indexOf('--env-file') + 1];
+      docker.envFiles.push(args.includes('--env-file') && envFile ? readFileSync(envFile, 'utf8') : '');
+      return done('container-created\n');
+    }
     return done();
   }),
   removeContainer: vi.fn(async () => undefined),
@@ -70,6 +77,7 @@ afterEach(() => {
   docker.headSha = COMMIT;
   docker.ghOutcome = null;
   docker.checkoutHead = COMMIT;
+  docker.envFiles = [];
   vi.clearAllMocks();
   appAuth.createAppAuth.mockImplementation(() => appAuth.installation);
   for (const close of closers.splice(0)) close();
@@ -89,7 +97,7 @@ function fixture() {
   } as RunnerConfig;
   mkdirSync(config.jobsRoot, { recursive: true });
   const store = new StateStore(config.stateDb);
-  const metadata = new MetadataStore(config.stateDb);
+  const metadata = new MetadataStore(config.stateDb, new SecretKeyring(1, [{ version: 1, key: Buffer.alloc(32, 1) }]));
   closers.push(() => store.close(), () => metadata.database.close());
   const installations = new InMemoryGitHubInstallationStore();
   const selector = { kind: 'external' as const, issuer: 'https://access.example.com', subject: 'alice' };
@@ -98,6 +106,7 @@ function fixture() {
     appId: 123, installationId: 888, accountId: 789, accountLogin: OWNER, status: 'active',
     repositories: [{ owner: OWNER, repository: REPOSITORY, contents: 'read' as const }]
   }, 1_000);
+  metadata.createGlobalSecret(ownerId, 'GLOBAL_CONFIG', 'global_secret_value_123', 0, 'Global config');
   const service = new WorkspaceService(config, store, metadata, installations);
   return { service, store, selector, ownerId };
 }
@@ -128,6 +137,18 @@ describe('workspace_open promoteFrom', () => {
     expect(docker.runDocker.mock.invocationCallOrder[docker.runDocker.mock.calls.indexOf(helper[0]!)])
       .toBeLessThan(docker.runDocker.mock.invocationCallOrder[docker.runDocker.mock.calls.indexOf(clone[0]!)]!);
     expect(JSON.stringify(result)).not.toContain('installation-read-token');
+    // The owner has an active global secret, and the unconfirmed promotion still injects nothing.
+    expect(docker.envFiles).toHaveLength(1);
+    expect(docker.envFiles[0]).not.toContain('global_secret_value_123');
+  });
+
+  it('injects the global secrets only when the promotion confirms injection', async () => {
+    const { service, selector } = fixture();
+
+    const result = await service.execute(selector, 'workspace_open', { promoteFrom: promoteFrom(), confirmEnvironmentInjection: true, idempotencyKey: 'promote-secrets' });
+
+    expect(result.data).toMatchObject({ promotedFrom: { secretInjectionConfirmed: true } });
+    expect(docker.envFiles[0]).toContain('global_secret_value_123');
   });
 
   it('replays the same key and refuses the key with another commit', async () => {
@@ -156,6 +177,15 @@ describe('workspace_open promoteFrom', () => {
 
     await expect(service.execute(selector, 'workspace_open', { promoteFrom: promoteFrom(), idempotencyKey: 'promote-moved' }))
       .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringMatching(/^REPOSITORY_MOVED:/) });
+    expect(store.list(ownerId)).toHaveLength(0);
+  });
+
+  it('refuses a commit an empty repository cannot hold, without retrying', async () => {
+    const { service, store, selector, ownerId } = fixture();
+    docker.headSha = null as unknown as string;
+
+    await expect(service.execute(selector, 'workspace_open', { promoteFrom: promoteFrom(), idempotencyKey: 'promote-empty' }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND', retryable: false });
     expect(store.list(ownerId)).toHaveLength(0);
   });
 

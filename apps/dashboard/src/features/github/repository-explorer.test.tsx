@@ -65,6 +65,17 @@ describe('RepositoryExplorer', () => {
     expect(reads).toContainEqual(['/repository-explorer/tree', { repository: 'acme/widgets', sha: SHA, path: 'src' }]);
   });
 
+  it('says an incomplete root may miss top-level entries and opens a directory by path', async () => {
+    renderExplorer();
+    expect(await screen.findByText(/top-level entries may be missing/)).toBeTruthy();
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Directory path' }), { target: { value: '/src/' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+
+    expect(await screen.findByText('index.ts')).toBeTruthy();
+    expect(api.get).toHaveBeenCalledWith('/repository-explorer/tree', expect.objectContaining({ query: { repository: 'acme/widgets', sha: SHA, path: 'src' } }));
+  });
+
   it('pages a long file with the cursor and shows the joined text', async () => {
     renderExplorer();
     fireEvent.click(await screen.findByText('README.md'));

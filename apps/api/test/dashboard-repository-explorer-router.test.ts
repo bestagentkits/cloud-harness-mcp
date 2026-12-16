@@ -87,7 +87,7 @@ describe('Dashboard repository explorer BFF', () => {
 
     const reply = await get(`/tree?repository=acme/widgets&sha=${SHA}`);
 
-    expect(call).toHaveBeenCalledWith('github_read', { repository: 'acme/widgets', action: 'tree_list', sha: SHA, maxEntries: 1_000 }, principal);
+    expect(call).toHaveBeenCalledWith('github_read', { repository: 'acme/widgets', action: 'tree_list', sha: SHA, maxEntries: 10_000 }, principal);
     expect(reply.json.data.tree).toEqual({
       path: '', commitSha: SHA, exists: true, truncated: true,
       entries: [{ name: 'src', path: 'src', type: 'dir', size: null }, { name: 'README.md', path: 'README.md', type: 'file', size: 5 }]

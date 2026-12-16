@@ -67,6 +67,7 @@ function PinnedExplorer({ repository, info, commitSha, githubRepositoryId }: { r
 function TreePanel({ repository, commitSha, directory, onDirectory, onFile, selected }: {
   repository: string; commitSha: string; directory: string; onDirectory: (path: string) => void; onFile: (path: string) => void; selected: string | undefined;
 }) {
+  const [pathDraft, setPathDraft] = useState('');
   const tree = useQuery({
     ...bffQuery<Read<{ tree: ExplorerTree }>>(`${EXPLORER_PATH}/tree`, { repository, sha: commitSha, path: directory || undefined }),
     select: (body) => body.data.tree
@@ -82,7 +83,13 @@ function TreePanel({ repository, commitSha, directory, onDirectory, onFile, sele
         {(listing) => (
           <div className="grid gap-1">
             {!listing.exists ? <p className="text-muted-foreground">This directory does not exist at the pinned commit.</p> : null}
-            {listing.truncated ? <p className="rounded-md border border-warning/60 bg-warning/10 p-2" role="status">This listing is incomplete. Open a subdirectory to see all of its entries.</p> : null}
+            {listing.truncated ? (
+              <p className="rounded-md border border-warning/60 bg-warning/10 p-2" role="status">
+                {listing.path === ''
+                  ? 'This listing is incomplete: GitHub lists the whole tree and it stopped early, so some top-level entries may be missing. Open a directory by its path below.'
+                  : 'This listing is incomplete. Open a subdirectory, or a directory by its path below.'}
+              </p>
+            ) : null}
             <ul className="grid gap-0.5">
               {sortEntries(listing.entries).map((entry) => (
                 <li key={entry.path}>
@@ -95,9 +102,14 @@ function TreePanel({ repository, commitSha, directory, onDirectory, onFile, sele
               ))}
             </ul>
             {listing.exists && listing.entries.length === 0 ? <p className="text-muted-foreground">Empty directory.</p> : null}
+            {listing.notDirectory ? <p className="text-muted-foreground">This path is a file, not a directory.</p> : null}
           </div>
         )}
       </AsyncStatus>
+      <form className="flex flex-wrap items-center gap-2" onSubmit={(event) => { event.preventDefault(); onDirectory(pathDraft.trim().replace(/^\/+|\/+$/g, '')); }}>
+        <Input className="max-w-xs" aria-label="Directory path" placeholder="path/to/directory" maxLength={4_096} value={pathDraft} onChange={(event) => setPathDraft(event.target.value)} />
+        <Button size="sm" type="submit" variant="outline">Open</Button>
+      </form>
     </nav>
   );
 }

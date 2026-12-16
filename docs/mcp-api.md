@@ -2717,7 +2717,9 @@ concurrency small: the runner does not queue or limit parallel calls.
     `REPOSITORY_ID_CHANGED:`, a repository without a grant fails with
     `REPOSITORY_OPERATION_NOT_AUTHORIZED`, and an unknown commit fails with
     `NOT_FOUND`. The clone helper then moves the cloned branch to that commit
-    (fetching it when the branch has moved on since the read), and the runner
+    (fetching it when the branch has moved on since the read) and records the
+    remote-tracking branch at it too, so the fresh checkout reports nothing
+    unpushed; a later `git_fetch` moves that to the remote's tip. The runner
     checks the checkout's `HEAD` before the executor starts. A checkout at any
     other commit, which is what an executor image older than the pin produces,
     fails the open with a retryable `UNAVAILABLE` and removes it. A promoted

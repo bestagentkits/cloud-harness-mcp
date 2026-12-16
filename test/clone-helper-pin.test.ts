@@ -52,6 +52,9 @@ describe.skipIf(process.platform === 'win32')('clone-helper commit pin', () => {
     expect(git(destination, 'rev-parse', 'HEAD')).toBe(first);
     expect(git(destination, 'branch', '--show-current')).toBe('main');
     expect(git(destination, 'status', '--porcelain')).toBe('');
+    // The shallow checkout is not reported as diverged or as holding an unpushed commit.
+    expect(git(destination, 'status', '-sb')).toBe('## main...origin/main');
+    expect(git(destination, 'rev-list', '--count', '@{u}..HEAD')).toBe('0');
   });
 
   it('leaves a clone already at the pinned commit unchanged', () => {

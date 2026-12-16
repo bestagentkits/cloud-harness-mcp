@@ -3,8 +3,11 @@ import { z } from 'zod';
 import { GitHubRepositoryReferenceSchema, TOOL_SCHEMA_BY_NAME, type RunnerPrincipalSelector, type RunnerResponse } from '@cloud-harness/contracts';
 import type { DashboardRequest, DashboardRunnerClient } from './dashboard-types.js';
 
-/** Entries one tree read lists; a deeper tree is narrowed by opening a directory, as `tree_list` asks. */
-export const EXPLORER_TREE_MAX_ENTRIES = 1_000;
+/**
+ * Entries the root listing asks for: `tree_list`'s ceiling. GitHub lists the tree depth first, so a cut listing can
+ * miss later top-level entries, and the page says so; every other directory is listed exactly by `file_read`.
+ */
+export const EXPLORER_TREE_MAX_ENTRIES = 10_000;
 /** Results per code search page; GitHub allows only a few searches a minute, so pages stay small. */
 export const EXPLORER_SEARCH_PAGE_SIZE = 20;
 

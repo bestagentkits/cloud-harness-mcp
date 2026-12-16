@@ -150,6 +150,15 @@ describe('GitHub Error Classifier', () => {
     );
     expect(error2.code).toBe('NOT_FOUND');
     expect(error2.retryable).toBe(false);
+
+    // A commit SHA the repository does not hold, as the commits API answers it.
+    const error3 = classifyGitHubFailure(
+      'gh: No commit found for SHA: 0123456789abcdef0123456789abcdef01234567 (HTTP 422)',
+      '',
+      'repository_info'
+    );
+    expect(error3.code).toBe('NOT_FOUND');
+    expect(error3.retryable).toBe(false);
   });
 
   it('classifies docker / 5xx infrastructure errors as UNAVAILABLE with retryable: true', () => {

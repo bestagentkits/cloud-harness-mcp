@@ -59,6 +59,12 @@ export async function resolveWorkspacePromotion(
   }
   const info = helperOutput(result);
   const headSha = info && typeof info === 'object' && 'headSha' in info ? (info as { headSha: unknown }).headSha : undefined;
+  if (headSha === null) {
+    // GitHub reports no head only for an empty repository, which cannot hold the commit.
+    throw new HarnessError('NOT_FOUND', `promoteFrom: GitHub repository ${reference.fullName} has no commit ${promotion.commitSha}`, 404, false, {
+      operation: 'workspace_open', repository: reference.fullName
+    });
+  }
   if (typeof headSha !== 'string' || !FULL_SHA.test(headSha)) {
     throw new HarnessError('UNAVAILABLE', 'promoteFrom: GitHub did not report the commit; retry the open', 502, true);
   }
