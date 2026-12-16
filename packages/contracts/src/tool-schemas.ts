@@ -443,12 +443,14 @@ const githubReadActionSchemas = [
 const githubReadToolOnlyActionSchemas = [
   z.object({
     ...workspace,
+    ...repository,
     action: z.literal('pr_diff'),
     prNumber: z.number().int().positive(),
     cursor: githubReadCursor.optional()
   }),
   z.object({
     ...workspace,
+    ...repository,
     action: z.literal('file_read'),
     path: githubContentPath,
     sha: githubRevision,
