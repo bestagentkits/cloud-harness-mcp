@@ -535,6 +535,21 @@ per connection and runtime.
   The bridge stays and can be removed with `docker network rm` once no
   native-login agent runs.
 
+### Runtime account grants rollback
+
+Member grants on organization connections live in the
+`runtime_account_grants` table of the runner state database. The runner
+creates the table on startup. Organization connections are rows in
+`runtime_account_connections` with `organization` ownership. Back up the state
+database before upgrading, as in [Backup and restore](#backup-and-restore).
+
+On a rollback to a release before grants, nothing has to be migrated back.
+That release never reads `runtime_account_grants`, and it skips organization
+connection rows without rewriting or deleting them. Personal connections and
+legacy single-credential model profiles keep working. Upgrading again restores
+the organization connections and their grants as they were. Do not drop the
+table or delete the rows by hand while a rollback is possible.
+
 ## Revision pricing columns rollback
 
 Revision cache prices, long-prompt tiers, and price provenance are columns added in place

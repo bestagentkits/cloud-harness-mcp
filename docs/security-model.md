@@ -2962,6 +2962,48 @@ data, to the same provider under another account. Other limits:
   wires that check or a login flow to an operator surface yet (#397 PR 5). So
   the mode cannot be reached yet even with the flag on.
 
+#### Runtime account ownership and member grants
+
+ADR 0016 section 2 separates personal from organization connections. The
+executable owners are
+[`runtime-account-connection-store.ts`](../apps/runner/src/runtime-account-connection-store.ts)
+and [`credential-broker.ts`](../apps/runner/src/credential-broker.ts), with
+negative tests in
+[`runtime-account-grants.test.ts`](../apps/runner/test/runtime-account-grants.test.ts).
+
+- **Personal connections are never shared.** An API-key or native-subscription
+  connection serves only its owner. A native login can never be granted, so
+  its home is never mounted into another member's session.
+- **Organization credentials are granted per project.** An organization
+  connection uses the `organization` auth mode. It references a credential in
+  the administering principal's encrypted model credential store. The
+  administrator grants it to a member for one project. Grants live in their own
+  table and carry identifiers only.
+- **API keys stay in the runner at run time.** The broker authorizes the
+  member's grant for the run's project first. It then decrypts the credential
+  as the administering principal, for the Model Gateway hand-off only. The key
+  is never copied to the member, never stored in the grant, and never enters an
+  agent container or a workspace executor.
+- **No existence leak.** A connection the caller neither owns nor holds a
+  grant on reads as `NOT_FOUND`, exactly like a missing one. This also covers a
+  grant for another project, a revoked grant and a removed member.
+  Administration (grant, revoke, delete, preflight, listing grants) is owner
+  only, and a grantee gets the same `NOT_FOUND`.
+- **Revocation.** Granting, revoking a grant, and removing a member each bump
+  the connection's grant revision in the same transaction, so every later
+  admission re-checks it. Revoking a grant or removing a member ends that
+  member's unfinished agents on the connection, through the same cancel path as
+  a connection revocation. Revoking or deleting the connection ends the agents
+  of the administrator and of every grantee.
+- **Audit.** Grant changes are audited as `runtime_account.grant_created`,
+  `runtime_account.grant_revoked` and `runtime_account.member_removed`, with
+  the connection id, grant revision, grantee and project. They never include
+  a secret.
+
+There is no member or team entity yet. A grant names the grantee's principal
+id directly. This release exposes no MCP tool or Dashboard surface for grants;
+the Dashboard UI is tracked as #397 PR 5.
+
 ### Agent tool effect receipts
 
 The runner records every proxied agent tool call in an owner- and

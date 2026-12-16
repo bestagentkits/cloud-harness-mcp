@@ -13,7 +13,7 @@ import {
   type ModelProviderKind,
   type RuntimeAccountFlags
 } from '@cloud-harness/contracts';
-import type { RuntimeAccountConnectionStore } from './runtime-account-connection-store.js';
+import type { RuntimeAccountConnectionStore, RuntimeAccountGrantInput, RuntimeAccountUseScope } from './runtime-account-connection-store.js';
 
 const REDACTED = '[REDACTED]';
 
@@ -148,16 +148,26 @@ export class CredentialBroker {
     this.homeOwner = options.homeOwner;
   }
 
-  /** Resolves an API-key connection for the Model Gateway. The result must stay runner-side. */
-  resolveGatewayCredential(principalId: string, connectionId: string, runtimeKind: AccountRuntimeKind): GatewayCredential {
-    const connection = this.connections.get(principalId, connectionId);
-    if (connection.authMode !== 'api-key' || connection.credentialRef === null) {
+  /**
+   * Resolves an API-key or organization connection for the Model Gateway. The result must stay
+   * runner-side. The caller must own the connection or hold a grant on it for the run's project;
+   * anything else reads as NOT_FOUND. A granted organization credential is decrypted as its
+   * administering principal, never copied to the member.
+   */
+  resolveGatewayCredential(
+    principalId: string,
+    connectionId: string,
+    runtimeKind: AccountRuntimeKind,
+    scope: RuntimeAccountUseScope = { projectId: null }
+  ): GatewayCredential {
+    const { connection, ownerPrincipalId } = this.connections.getUsable(principalId, connectionId, scope);
+    if (connection.authMode === 'native-subscription' || connection.credentialRef === null) {
       throw new HarnessError('INVALID_INPUT', 'runtime account connection does not use an API key', 400, false);
     }
     assertUsable(connection, runtimeKind);
     let resolved: { activeVersion: number; secret: string };
     try {
-      resolved = this.credentials.decryptCredentialSecret(principalId, connection.credentialRef);
+      resolved = this.credentials.decryptCredentialSecret(ownerPrincipalId, connection.credentialRef);
     } catch (error) {
       // Never echo the cause. Only a missing ACTIVE credential means re-authorize; a keyring
       // or storage failure is the runner's problem, not the connection's.
@@ -276,7 +286,7 @@ export class CredentialBroker {
 
   revoke(principalId: string, connectionId: string, expectedGrantRevision: number): RuntimeConnectionRevocation {
     const revoked = this.connections.revoke(principalId, connectionId, expectedGrantRevision);
-    this.notifyEnded(principalId, revoked.connectionId);
+    this.notifyEndedForAll(principalId, revoked.connectionId, this.connections.granteesOf(revoked.connectionId));
     try {
       this.removeNativeHome(principalId, revoked.connectionId);
       return { connection: revoked, cleanupPending: false };
@@ -295,9 +305,38 @@ export class CredentialBroker {
     // The home goes first: if its removal fails, the record stays so the delete can be retried
     // and no home is left without an owner.
     const current = this.connections.getAtRevision(principalId, connectionId, expectedGrantRevision);
+    const grantees = this.connections.granteesOf(current.connectionId);
     this.removeNativeHome(principalId, current.connectionId);
     this.connections.delete(principalId, connectionId, expectedGrantRevision);
-    this.notifyEnded(principalId, current.connectionId);
+    this.notifyEndedForAll(principalId, current.connectionId, grantees);
+  }
+
+  /** Grants a member an owned organization connection in one project (see the store). */
+  grant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
+    return this.connections.grant(principalId, connectionId, expectedGrantRevision, input);
+  }
+
+  /**
+   * Revokes one member grant. Every agent that member still runs on the connection is ended
+   * through the same path as a connection revocation, also in projects where another grant
+   * remains, because a run does not pin the project it was admitted in; the member starts again.
+   */
+  revokeGrant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
+    const next = this.connections.revokeGrant(principalId, connectionId, expectedGrantRevision, input);
+    this.notifyEnded(input.granteePrincipalId, next.connectionId);
+    return next;
+  }
+
+  /** Removes a member from every organization connection this principal administers and ends their runs on them. */
+  removeMember(principalId: string, granteePrincipalId: string): AccountConnection[] {
+    const affected = this.connections.removeMember(principalId, granteePrincipalId);
+    for (const connection of affected) this.notifyEnded(granteePrincipalId, connection.connectionId);
+    return affected;
+  }
+
+  private notifyEndedForAll(ownerId: string, connectionId: string, grantees: readonly string[]): void {
+    this.notifyEnded(ownerId, connectionId);
+    for (const grantee of grantees) this.notifyEnded(grantee, connectionId);
   }
 
   private assertNativeEnabled(runtime: ManagedCliRuntimeId): void {

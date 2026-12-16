@@ -7,6 +7,7 @@ import {
   type AccountConnection,
   type AccountConnectionId,
   type AccountConnectionStatus,
+  type AccountOwnership,
   type AccountRuntimeKind,
   type ModelProviderKind
 } from '@cloud-harness/contracts';
@@ -16,6 +17,9 @@ import {
  * metadata; it has no secret column. An API-key connection references a credential in the
  * existing encrypted model credential store, so this table adds no ciphertext and nothing
  * here needs rekeying.
+ *
+ * Member grants (ADR 0016 section 2) live in their own table: a release that predates them
+ * never reads it, so a rollback leaves the connection records it understands untouched.
  */
 export function initializeRuntimeAccountConnectionSchema(database: DatabaseSync): void {
   database.exec(`
@@ -27,6 +31,16 @@ export function initializeRuntimeAccountConnectionSchema(database: DatabaseSync)
     );
     CREATE INDEX IF NOT EXISTS runtime_account_connections_principal_idx
       ON runtime_account_connections(principal_id);
+    CREATE TABLE IF NOT EXISTS runtime_account_grants (
+      connection_id TEXT NOT NULL,
+      grantee_principal_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      granted_by TEXT NOT NULL,
+      granted_at INTEGER NOT NULL,
+      PRIMARY KEY (connection_id, grantee_principal_id, project_id)
+    );
+    CREATE INDEX IF NOT EXISTS runtime_account_grants_grantee_idx
+      ON runtime_account_grants(grantee_principal_id, connection_id);
   `);
 }
 
@@ -36,6 +50,43 @@ export interface RuntimeAccountConnectInput {
   authMode: AccountAuthMode;
   credentialRef: string | null;
   displayLabel: string;
+  /**
+   * Personal (the default) or organization ownership. An organization connection is administered
+   * by the principal who creates it and reaches members only through project grants.
+   */
+  ownership?: Extract<AccountOwnership, { kind: 'organization' }> | undefined;
+}
+
+/** A member's grant on an organization connection, scoped to one project. */
+export interface RuntimeAccountGrant {
+  connectionId: AccountConnectionId;
+  granteePrincipalId: string;
+  projectId: string;
+  grantedAt: number;
+}
+
+export interface RuntimeAccountGrantInput {
+  granteePrincipalId: string;
+  projectId: string;
+}
+
+/** The project a run uses a connection in; `null` when the run belongs to no project. */
+export interface RuntimeAccountUseScope {
+  projectId: string | null;
+}
+
+/** A connection the caller may use, and the principal whose stored credential backs it. */
+export interface RuntimeAccountUsableConnection {
+  connection: AccountConnection;
+  ownerPrincipalId: string;
+}
+
+/**
+ * Audit events of grant changes. Details carry identifiers and revisions only; a connection
+ * record holds no secret, so none can reach the audit trail from here.
+ */
+export interface RuntimeAccountAuditSink {
+  record(principalId: string, action: string, subjectId: string, generation: number, details: Record<string, string | number>): void;
 }
 
 /** What the store needs from the model credential store to accept a reference. */
@@ -44,7 +95,7 @@ export interface ModelCredentialLookup {
 }
 
 function notFound(): HarnessError {
-  // A missing row and another owner's row read the same, so the error reveals nothing.
+  // A missing row, another owner's row and an ungranted row read the same, so the error reveals nothing.
   return new HarnessError('NOT_FOUND', 'runtime account connection was not found', 404, false);
 }
 
@@ -52,25 +103,39 @@ function newConnectionId(): AccountConnectionId {
   return `acct_${randomBytes(18).toString('base64url')}` as AccountConnectionId;
 }
 
+// eslint-disable-next-line no-control-regex -- control characters are exactly what this refuses
+const controlCharacters = /[\u0000-\u001f\u007f]/u;
+
+function validId(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 200 || value.trim() !== value || controlCharacters.test(value)) {
+    throw new HarnessError('INVALID_INPUT', `invalid ${field}`, 400, false);
+  }
+  return value;
+}
+
 export class RuntimeAccountConnectionStore {
   constructor(
     private readonly database: DatabaseSync,
     private readonly credentials: ModelCredentialLookup,
-    private readonly now: () => number = Date.now
+    private readonly now: () => number = Date.now,
+    private readonly audit?: RuntimeAccountAuditSink | undefined
   ) {
     initializeRuntimeAccountConnectionSchema(database);
   }
 
   /**
-   * Creates a personal connection. Organization ownership and the organization auth mode
-   * need member grants, which do not exist yet, so both are refused rather than half-built.
-   * A native subscription starts `auth_required`: only a provider result can make it active.
+   * Creates a connection. A personal one serves only its owner. An organization one uses the
+   * `organization` auth mode, references a credential of the administering principal and reaches
+   * members only through project grants. A native subscription is always personal: its login is
+   * never shared (ADR 0016 sections 1a and 2), and it starts `auth_required`, because only a
+   * provider result can make it active.
    */
   connect(principalId: string, input: RuntimeAccountConnectInput): AccountConnection {
-    if (input.authMode === 'organization') {
-      throw new HarnessError('NOT_SUPPORTED', 'organization runtime credentials are not supported yet', 400, false);
+    const organization = input.ownership?.kind === 'organization';
+    if (organization !== (input.authMode === 'organization')) {
+      throw new HarnessError('INVALID_INPUT', 'organization ownership and the organization auth mode go together', 400, false);
     }
-    if (input.authMode === 'api-key') {
+    if (input.authMode !== 'native-subscription') {
       const provider = input.credentialRef === null ? undefined : this.credentials.getCredentialProvider(principalId, input.credentialRef);
       if (provider === undefined) {
         throw new HarnessError('INVALID_INPUT', 'the referenced model credential was not found', 400, false);
@@ -86,7 +151,7 @@ export class RuntimeAccountConnectionStore {
       runtimeKinds: input.runtimeKinds,
       authMode: input.authMode,
       credentialRef: input.credentialRef,
-      ownership: { kind: 'personal', principalId },
+      ownership: input.ownership ?? { kind: 'personal', principalId },
       status: input.authMode === 'native-subscription' ? 'auth_required' : 'active',
       grantRevision: 1,
       lastVerifiedAt: null,
@@ -118,6 +183,27 @@ export class RuntimeAccountConnectionStore {
   }
 
   /**
+   * A connection the caller may use in this scope: one they own, or an organization connection
+   * they hold a grant on for the run's project. Anything else reads as NOT_FOUND, exactly like a
+   * missing row, so the check never reveals that a connection exists.
+   */
+  getUsable(principalId: string, connectionId: string, scope: RuntimeAccountUseScope): RuntimeAccountUsableConnection {
+    const owned = this.find(principalId, connectionId);
+    if (owned) return { connection: owned, ownerPrincipalId: principalId };
+    if (scope.projectId === null) throw notFound();
+    const granted = this.database.prepare(`SELECT 1 AS granted FROM runtime_account_grants
+      WHERE connection_id = ? AND grantee_principal_id = ? AND project_id = ?`).get(connectionId, principalId, scope.projectId);
+    if (!granted) throw notFound();
+    const row = this.database.prepare('SELECT principal_id, record_json FROM runtime_account_connections WHERE connection_id = ?')
+      .get(connectionId) as { principal_id: string; record_json: string } | undefined;
+    if (!row) throw notFound();
+    const connection = parseRecord(row.principal_id, row.record_json);
+    // A grant only ever reaches an organization connection, inside its own project scope.
+    if (!connection || !projectInScope(connection, scope.projectId)) throw notFound();
+    return { connection, ownerPrincipalId: row.principal_id };
+  }
+
+  /**
    * Every connection of one owner this release understands. A row written by a newer release
    * (an unknown status or field) is skipped, never rewritten or deleted, so a rollback leaves
    * it intact for the release that wrote it.
@@ -128,6 +214,90 @@ export class RuntimeAccountConnectionStore {
     return rows.flatMap((row) => {
       const record = parseRecord(principalId, row.record_json);
       return record ? [record] : [];
+    });
+  }
+
+  /** The grants on one owned connection; another principal's connection reads as NOT_FOUND. */
+  listGrants(principalId: string, connectionId: string): RuntimeAccountGrant[] {
+    const connection = this.get(principalId, connectionId);
+    const rows = this.database.prepare(`SELECT grantee_principal_id, project_id, granted_at FROM runtime_account_grants
+      WHERE connection_id = ? ORDER BY grantee_principal_id, project_id`)
+      .all(connection.connectionId) as { grantee_principal_id: string; project_id: string; granted_at: number }[];
+    return rows.map((row) => ({
+      connectionId: connection.connectionId, granteePrincipalId: row.grantee_principal_id, projectId: row.project_id, grantedAt: row.granted_at
+    }));
+  }
+
+  /** The distinct principals holding any grant on a connection, so a revocation can reach their runs. */
+  granteesOf(connectionId: string): string[] {
+    const rows = this.database.prepare(`SELECT DISTINCT grantee_principal_id FROM runtime_account_grants
+      WHERE connection_id = ? ORDER BY grantee_principal_id`).all(connectionId) as { grantee_principal_id: string }[];
+    return rows.map((row) => row.grantee_principal_id);
+  }
+
+  /**
+   * Grants a member the use of an owned organization connection in one project. The grant
+   * revision is bumped in the same transaction, so every later admission re-checks it.
+   * Granting an existing grant changes nothing.
+   */
+  grant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
+    const grantee = validId(input.granteePrincipalId, 'grantee principal');
+    const projectId = validId(input.projectId, 'project id');
+    const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
+    if (current.ownership.kind !== 'organization') {
+      throw new HarnessError('INVALID_INPUT', 'only an organization connection can be granted to members', 400, false);
+    }
+    if (current.status === 'revoked' || current.status === 'disabled') {
+      throw new HarnessError('INVALID_INPUT', `a ${current.status} connection cannot be granted`, 400, false);
+    }
+    if (grantee === principalId) throw new HarnessError('INVALID_INPUT', 'the administering principal needs no grant', 400, false);
+    if (!projectInScope(current, projectId)) {
+      throw new HarnessError('INVALID_INPUT', 'the grant project is outside the connection scope', 400, false);
+    }
+    return this.inTransaction(() => {
+      const stamp = this.now();
+      const inserted = this.database.prepare(`INSERT OR IGNORE INTO runtime_account_grants
+        (connection_id, grantee_principal_id, project_id, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)`)
+        .run(current.connectionId, grantee, projectId, principalId, stamp);
+      if (Number(inserted.changes) === 0) return current;
+      const next = this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: stamp });
+      this.audit?.record(principalId, 'runtime_account.grant_created', current.connectionId, next.grantRevision, { granteePrincipalId: grantee, projectId });
+      return next;
+    });
+  }
+
+  /** Revokes one member grant and bumps the grant revision. A grant that does not exist reads as NOT_FOUND. */
+  revokeGrant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
+    const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
+    return this.inTransaction(() => {
+      const removed = this.database.prepare(`DELETE FROM runtime_account_grants
+        WHERE connection_id = ? AND grantee_principal_id = ? AND project_id = ?`)
+        .run(current.connectionId, input.granteePrincipalId, input.projectId);
+      if (Number(removed.changes) === 0) throw new HarnessError('NOT_FOUND', 'runtime account grant was not found', 404, false);
+      const next = this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: this.now() });
+      this.audit?.record(principalId, 'runtime_account.grant_revoked', current.connectionId, next.grantRevision, {
+        granteePrincipalId: input.granteePrincipalId, projectId: input.projectId
+      });
+      return next;
+    });
+  }
+
+  /**
+   * Removes a member from every organization connection this principal administers, bumping each
+   * affected connection's grant revision. Returns the connections that lost a grant.
+   */
+  removeMember(principalId: string, granteePrincipalId: string): AccountConnection[] {
+    return this.inTransaction(() => {
+      const affected: AccountConnection[] = [];
+      for (const connection of this.list(principalId)) {
+        const removed = this.database.prepare('DELETE FROM runtime_account_grants WHERE connection_id = ? AND grantee_principal_id = ?')
+          .run(connection.connectionId, granteePrincipalId);
+        if (Number(removed.changes) === 0) continue;
+        const next = this.write(principalId, connection, { ...connection, grantRevision: connection.grantRevision + 1, updatedAt: this.now() });
+        this.audit?.record(principalId, 'runtime_account.member_removed', connection.connectionId, next.grantRevision, { granteePrincipalId });
+        affected.push(next);
+      }
+      return affected;
     });
   }
 
@@ -163,14 +333,18 @@ export class RuntimeAccountConnectionStore {
     });
   }
 
+  /** Deletes an owned connection together with every grant on it. */
   delete(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
     const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
-    const result = this.database.prepare('DELETE FROM runtime_account_connections WHERE principal_id = ? AND connection_id = ? AND record_json = ?')
-      .run(principalId, connectionId, JSON.stringify(current));
-    if (Number(result.changes) !== 1) {
-      throw new HarnessError('CONFLICT', 'runtime account connection changed concurrently', 409, true);
-    }
-    return current;
+    return this.inTransaction(() => {
+      const result = this.database.prepare('DELETE FROM runtime_account_connections WHERE principal_id = ? AND connection_id = ? AND record_json = ?')
+        .run(principalId, connectionId, JSON.stringify(current));
+      if (Number(result.changes) !== 1) {
+        throw new HarnessError('CONFLICT', 'runtime account connection changed concurrently', 409, true);
+      }
+      this.database.prepare('DELETE FROM runtime_account_grants WHERE connection_id = ?').run(current.connectionId);
+      return current;
+    });
   }
 
   private assertRevision(current: AccountConnection, expected: number): void {
@@ -189,6 +363,20 @@ export class RuntimeAccountConnectionStore {
     }
     return record;
   }
+
+  private inTransaction<T>(write: () => T): T {
+    // Joins a transaction the caller already opened instead of nesting one.
+    if (this.database.isTransaction) return write();
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const result = write();
+      this.database.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
 }
 
 function parseRecord(principalId: string, json: string): AccountConnection | undefined {
@@ -200,8 +388,16 @@ function parseRecord(principalId: string, json: string): AccountConnection | und
   }
   const parsed = AccountConnectionSchema.safeParse(value);
   if (!parsed.success) return undefined;
-  // The ownership inside the record must agree with the row's owner column.
+  // A personal record must name the row's owner. An organization record is administered by the
+  // row's principal and always uses the organization auth mode; a release that predates grants
+  // skips it, so a rollback ignores it neutrally.
   const ownership = parsed.data.ownership;
-  if (ownership.kind !== 'personal' || ownership.principalId !== principalId) return undefined;
+  if (ownership.kind === 'personal' && ownership.principalId !== principalId) return undefined;
+  if (ownership.kind === 'organization' && parsed.data.authMode !== 'organization') return undefined;
   return parsed.data;
+}
+
+function projectInScope(connection: AccountConnection, projectId: string): boolean {
+  return connection.ownership.kind === 'organization'
+    && (connection.ownership.projectId === undefined || connection.ownership.projectId === projectId);
 }
