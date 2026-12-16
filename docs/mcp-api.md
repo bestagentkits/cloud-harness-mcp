@@ -1583,13 +1583,30 @@ the first failure:
 5. Health and quota. A revoked or disabled connection is refused, one that is
    not signed in needs sign-in, and fresh documented quota evidence with
    nothing remaining refuses until its reset. Missing or stale quota never
-   refuses: the admission is labelled quota-unknown.
+   refuses: the admission is labelled quota-unknown. Upstream health comes
+   from the model turns of runs already admitted on an account, as
+   implemented in
+   [`apps/runner/src/runtime-account-health.ts`](../apps/runner/src/runtime-account-health.ts).
+   A reported rate limit puts that account in a short cooldown that grows
+   with each consecutive one (`RATE_LIMITED`); it is backoff, never
+   exhaustion. Several provider faults in a row open that provider's circuit
+   for every account of the provider (`PROVIDER_UNAVAILABLE`) until it
+   half-opens and lets one admission through. Local cancellation, the
+   harness's own budget, invalid requests, adapter faults and sign-in or
+   lease refusals never change health. Quota evidence is kept per window, such
+   as a five-hour and a weekly one, and an exhausted window refuses until its
+   own reset even while another window has room. A model-scoped window refuses
+   only that model. Health only gates new admissions; it never stops a run
+   that was already admitted. No provider quota interface is read yet, so
+   quota stays unknown unless a documented source reports it.
 
 A refusal creates nothing. Its error message starts with the account reason:
 `REVOKED` (`FORBIDDEN`), `AUTH_REQUIRED` (`AUTHORIZATION_REQUIRED`),
-`PROVIDER_UNAVAILABLE` (`FEATURE_DISABLED`), `REQUEST_INVALID`
-(`INVALID_INPUT`), `QUOTA_EXHAUSTED` (`LIMIT_EXCEEDED`) or `RATE_LIMITED`
-(`UNAVAILABLE`, retryable), or `GRANTEE_NOT_YET_SUPPORTED` (`NOT_SUPPORTED`).
+`PROVIDER_UNAVAILABLE` (`FEATURE_DISABLED` when the auth mode is not enabled,
+`UNAVAILABLE` and retryable when the provider's circuit is open),
+`REQUEST_INVALID` (`INVALID_INPUT`), `QUOTA_EXHAUSTED` (`LIMIT_EXCEEDED`) or
+`RATE_LIMITED` (`UNAVAILABLE`, retryable), or `GRANTEE_NOT_YET_SUPPORTED`
+(`NOT_SUPPORTED`).
 The spawn reservation re-evaluates the caller's entitlement in the same
 transaction that takes the run's lease: ownership or the project grant, the
 status, and the credential matched. A lost entitlement is refused with its

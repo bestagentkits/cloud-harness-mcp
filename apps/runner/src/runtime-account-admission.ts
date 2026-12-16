@@ -87,8 +87,16 @@ export interface RuntimeAccountAdmissionOptions {
   connections: Pick<RuntimeAccountConnectionStore, 'find' | 'getUsable'>;
   pools?: Pick<RuntimeAccountPoolStore, 'find'> | undefined;
   flags: RuntimeAccountFlags;
-  /** The freshest quota observation of a connection; absent means none is known, so every admission is labelled quota-unknown. */
-  quota?: ((connectionId: AccountConnectionId) => QuotaObservation | undefined) | undefined;
+  /**
+   * The quota observation admission decides on for a connection and the run's model, read at the
+   * current time; absent means none is known, so every admission is labelled quota-unknown.
+   */
+  quota?: ((connectionId: AccountConnectionId, model: string | null) => QuotaObservation | undefined) | undefined;
+  /**
+   * Upstream health of a candidate (ADR 0016 section 5): an open provider circuit or a connection in
+   * cooldown. Read-only; consulted for new admissions only, never to stop a run already admitted.
+   */
+  health?: ((connection: AccountConnection) => AccountReasonCode | undefined) | undefined;
   /** Consumed, never computed here: absent means no budget decision refuses, and the spawn's own lease reservation still bounds spend. */
   budget?: AccountBudgetCheck | undefined;
   /** A per-connection concurrent-run cap, when one is known; absent or undefined means none is enforced. */
@@ -156,7 +164,7 @@ export function admissionRefusal(step: AdmissionStep, reason: AdmissionReason): 
     case 'GRANTEE_NOT_YET_SUPPORTED':
       return refuse('NOT_SUPPORTED', 'a granted runtime account cannot run agents yet; use an account you own', 400);
     case 'RATE_LIMITED':
-      return refuse('UNAVAILABLE', 'the runtime account has no free capacity; retry later', 503, true);
+      return refuse('UNAVAILABLE', 'the runtime account is rate limited or has no free capacity; retry later', 503, true);
     default:
       return refuse('INVALID_INPUT', 'runtime account connection cannot serve this run with the selected runtime and model profile', 400);
   }
@@ -179,6 +187,14 @@ export class RuntimeAccountAdmission {
     const row = this.database.prepare('SELECT connection_id FROM agent_account_admissions WHERE owner_id = ? AND agent_id = ? AND generation = ?')
       .get(principalId, agentId, generation) as { connection_id: string } | undefined;
     return row?.connection_id;
+  }
+
+  /** The connection and its administering owner one agent generation was admitted on; undefined when none. */
+  admittedAccount(principalId: string, agentId: string, generation: number): { connectionId: string; connectionOwnerId: string } | undefined {
+    if (!this.hasTable()) return undefined;
+    const row = this.database.prepare(`SELECT connection_id, connection_owner_id FROM agent_account_admissions
+      WHERE owner_id = ? AND agent_id = ? AND generation = ?`).get(principalId, agentId, generation) as { connection_id: string; connection_owner_id: string } | undefined;
+    return row ? { connectionId: row.connection_id, connectionOwnerId: row.connection_owner_id } : undefined;
   }
 
   /** The admitted connections of a page of agents in one query, keyed `agentId:generation`. */
@@ -427,7 +443,9 @@ export class RuntimeAccountAdmission {
     // Health and quota.
     const health = healthReason(connection);
     if (health) return refusedCandidate(id, 'health-quota', health);
-    const observation = this.options.quota?.(id);
+    const upstream = this.options.health?.(connection);
+    if (upstream) return refusedCandidate(id, 'health-quota', account(upstream));
+    const observation = this.options.quota?.(id, request.profileModel);
     const now = this.now();
     const fresh = observation !== undefined && observation.freshness === 'fresh' && (observation.resetAt === null || observation.resetAt > now);
     if (fresh && observation.remaining === 0) return refusedCandidate(id, 'health-quota', account('QUOTA_EXHAUSTED'));

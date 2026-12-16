@@ -684,3 +684,10 @@ An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated
 2. Use only a connection id you own, and sign it in again when asked.
 3. For `DEPENDENCY_EGRESS_UNAVAILABLE`, the operator checks that the runner can create the `AGENT_NATIVE_LOGIN_EGRESS_NETWORK` bridge and run the agent image. The runner never falls back to another network.
 4. Leave native login off until the operator has accepted the exposure described in the security model: repository code in that agent container can read the login.
+
+### 54. `agent_spawn` with `accountConnectionId` returns `RATE_LIMITED` or `PROVIDER_UNAVAILABLE` as `UNAVAILABLE`
+**Cause:** The owner turned on runtime account admission, and the account's recent runs reported upstream trouble. `RATE_LIMITED` means a run on this account was throttled by the provider, so the account cools down for a short time that grows with each throttle in a row. `PROVIDER_UNAVAILABLE` means several runs in a row on that provider failed with server, network or timeout errors, so new runs on any account of that provider wait until the circuit half-opens. Both are retryable and created nothing. Cancelling an agent, an exhausted harness budget or an invalid request never causes them.
+
+**Fix:**
+1. Wait a few minutes and spawn again with the same account. One successful turn on the account ends its cooldown and closes the circuit.
+2. If it keeps happening, check the provider's status page and your provider rate limits. The harness does not guess vendor limits; it only reacts to what runs report.

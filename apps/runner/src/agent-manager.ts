@@ -157,6 +157,8 @@ export interface AgentAccountAdmissionPort {
   admittedConnectionId?(ownerId: string, agentId: string, generation: number): string | undefined;
   /** As `admittedConnectionId` for a page of agents in one read, keyed `agentId:generation`. */
   admittedConnectionIds?(ownerId: string, agentIds: readonly string[]): Map<string, string>;
+  /** Feeds a model turn's bounded end of an admitted run into its account's upstream health. */
+  observeTurn?(ownerId: string, agentId: string, generation: number, signal: { outcome: string | undefined; errorClass: string | undefined }): void;
 }
 
 /** Run records and admitted accounts of a listed page, read once for the whole page. */
@@ -2409,6 +2411,7 @@ export class AgentManager {
     if (output.type === 'event') {
       this.appendLogOrLimit(context.record, 'event', JSON.stringify(output.event));
       this.traced(context.record, (traces) => traces.observeEvent(traceKey(context.record), output.event, this.now()));
+      this.observeAccountHealth(context.record, output.event);
       return;
     }
     if (output.type === 'usage') {
@@ -3616,6 +3619,25 @@ export class AgentManager {
       redacted = undefined;
     }
     return truncateUtf8(redacted ?? 'terminal reason withheld: its secrets could not be redacted', AGENT_REASON_MAX_BYTES);
+  }
+
+  /**
+   * Feeds a turn end into the admitted account's health. Like a trace hook, a failure here is
+   * contained and never changes the agent's lifecycle.
+   */
+  private observeAccountHealth(record: AgentRecord, event: unknown): void {
+    const observe = this.dependencies.accountAdmission?.observeTurn;
+    if (!observe || typeof event !== 'object' || event === null) return;
+    const { kind, phase, outcome, errorClass } = event as Record<string, unknown>;
+    if (kind !== 'lifecycle' || phase !== 'turn_ended') return;
+    try {
+      observe(record.ownerId, record.id, record.generation, {
+        outcome: typeof outcome === 'string' ? outcome : undefined,
+        errorClass: typeof errorClass === 'string' ? errorClass : undefined
+      });
+    } catch {
+      // Health is advisory for later admissions; the run continues.
+    }
   }
 
   /**

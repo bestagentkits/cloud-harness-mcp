@@ -4,6 +4,7 @@ import type { AgentAccountAdmissionPort, AgentNativeLoginPort } from './agent-ma
 import { CredentialBroker, type ModelCredentialResolver } from './credential-broker.js';
 import { NativeLoginEgress } from './native-login-egress.js';
 import { RuntimeAccountAdmission } from './runtime-account-admission.js';
+import { RuntimeAccountHealth } from './runtime-account-health.js';
 import { RuntimeAccountConnectionStore, type ModelCredentialLookup, type RuntimeAccountAuditSink, type RuntimeAccountProjectLookup } from './runtime-account-connection-store.js';
 
 /** The uid and gid every agent container runs as (`agent-launcher.ts`); a mounted home is handed to it. */
@@ -123,10 +124,31 @@ export function accountAdmissionWiring(
     accountGrants: agents.runtimeAccountGrantsEnabled,
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
   });
-  const admission = new RuntimeAccountAdmission({ database, connections, flags, createSchema: enabled });
+  // Upstream health and quota (ADR 0016 section 5) are kept only while admission is on: off, nothing
+  // is created or written. The only production signal is a run's reported turn end; no quota source
+  // is polled until a provider's quota interface is verified (ADR 0016 open question 3).
+  const health = enabled ? new RuntimeAccountHealth({ database }) : undefined;
+  const admission = new RuntimeAccountAdmission({
+    database, connections, flags, createSchema: enabled,
+    ...(health ? { health: (connection) => health.reason(connection), quota: (connectionId, model) => health.quota(connectionId, model) } : {})
+  });
+  if (health) {
+    broker.onConnectionEnded((_principalId, connectionId, scope) => {
+      // A revoked grant leaves the connection itself as it was; a revoked or deleted connection's state goes.
+      if (scope === undefined) health.forgetConnection(connectionId);
+    });
+  }
   return {
     admissionEnabled: enabled,
     admission,
+    ...(health ? {
+      observeTurn: (ownerId: string, agentId: string, generation: number, signal: { outcome: string | undefined; errorClass: string | undefined }) => {
+        const admitted = admission.admittedAccount(ownerId, agentId, generation);
+        if (!admitted) return;
+        const connection = connections.find(admitted.connectionOwnerId, admitted.connectionId);
+        if (connection) health.recordTurn(connection, signal);
+      }
+    } : {}),
     projectOfWorkspace: (ownerId, workspaceId) => projects.projectOfWorkspace(ownerId, workspaceId),
     onConnectionEnded: (listener) => { broker.onConnectionEnded(listener); },
     admittedConnectionId: (ownerId, agentId, generation) => admission.admittedConnectionId(ownerId, agentId, generation),
