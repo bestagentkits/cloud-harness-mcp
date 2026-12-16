@@ -91,6 +91,28 @@ describe('state schema v17', () => {
     }
   });
 
+  it('counts and lists runner-side session stores only for the engines declared to host them', () => {
+    const { store } = open();
+    try {
+      const ids = workspace(store);
+      const repository = new AgentStateRepository(store.database, limits);
+      const root = `agent_${'d'.repeat(24)}`;
+      reserve(repository, ids, root, { runtime: 'pi-durable' });
+      const oversized = limits.workspaceSessionBytes + 1;
+      const usage = { lineageBytes: (lineage: string) => lineage === root ? oversized : 0, totalBytes: () => oversized };
+      repository.countDurableStorage(usage, ['pi-durable']);
+      expect(repository.durableLineageRoots(ids.ownerId, ids.workspaceId)).toEqual([root]);
+      expect(repository.exceededSessionBudget(ids.ownerId, ids.workspaceId, 0)).toBe('workspace');
+      // With no engine declared as hosting a store, the same rows own no store and count toward no workspace budget.
+      repository.countDurableStorage(usage, []);
+      expect(repository.durableLineageRoots(ids.ownerId, ids.workspaceId)).toEqual([]);
+      expect(repository.purgedDurableLineages([root])).toEqual([]);
+      expect(repository.exceededSessionBudget(ids.ownerId, ids.workspaceId, 0)).not.toBe('workspace');
+    } finally {
+      store.close();
+    }
+  });
+
   it('keeps a continuation on its predecessor\'s engine and walks the lineage', () => {
     const { store } = open();
     try {

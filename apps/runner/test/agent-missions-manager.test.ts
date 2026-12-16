@@ -8,7 +8,7 @@ import { MISSION_DEADLINE_TERMINAL_REASON, type AdmittedProjectRecipe, type Agen
 import { AgentOutputRecordSchema } from '../src/agent-protocol.js';
 import type { MissionGitPort, MissionRecipeRunner } from '../src/agent-mission-verifier.js';
 import { STUCK_LOOP_STEER_MESSAGE } from '../src/agent-stuck-loop.js';
-import { createAgentHarness, RecordScript, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
+import { createAgentHarness, RecordScript, spyingRuntimeRegistry, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
 
 const harnesses: AgentHarness[] = [];
 afterEach(async () => {
@@ -525,6 +525,18 @@ describe('stuck-loop supervision', () => {
     await writeFrom(harness, agentId, 'loop-c', 'same.txt');
     await harness.waitForStatus(agentId, 'LIMIT_EXCEEDED');
     expect((await result(harness, agentId)).terminalReasonCode).toBe('STUCK_LOOP');
+  });
+
+  it('sends the stuck-loop steer through the run\'s engine session', async () => {
+    const failing = async (): Promise<RunnerResponse> => ({
+      ok: false, message: 'patch failed', error: { code: 'CONFLICT', message: 'hunk 1 did not apply at line 12', retryable: false }, truncated: false
+    });
+    const { runtimes, command } = spyingRuntimeRegistry();
+    const { harness } = setup({ limits: { stuckLoopSteerAfter: 2, stuckLoopStopAfter: 3 }, toolExecutor: failing, dependencies: { runtimes } });
+    const agentId = await harness.spawn();
+    await harness.waitForStatus(agentId, 'RUNNING');
+    for (const call of ['loop-a', 'loop-b']) await writeFrom(harness, agentId, call, 'same.txt');
+    await vi.waitFor(() => expect(command).toHaveBeenCalledWith(expect.anything(), { type: 'message', behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE }), { timeout: 5_000, interval: 5 });
   });
 
   it('does not count failures of different calls', async () => {

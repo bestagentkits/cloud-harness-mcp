@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AgentRuntimeKindSchema } from '@cloud-harness/contracts';
-import type { AgentStartRecord } from '../src/agent-protocol.js';
-import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
+import { AgentOutputRecordSchema, type AgentInputRecord, type AgentStartRecord } from '../src/agent-protocol.js';
+import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeTransport } from '../src/agent-runtime-adapter.js';
 import { piRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { applySqliteMigrations, SQLITE_MIGRATIONS } from '@earendil-works/pi-durable/storage/sqlite';
 import { openNodeSqliteDatabase } from '@earendil-works/pi-durable/storage/sqlite/node';
@@ -27,6 +27,18 @@ const BASE: AgentStartRecord = {
   },
   limits: { deadlineMs: 1_000, maxEvents: 10, maxOutputBytes: 1_000, maxEventBytes: 100, maxToolResultBytes: 100 }
 };
+
+/** A transport that records what an engine sends, or fails every send as a closed channel does. */
+function transport(fail = false): AgentRuntimeTransport & { sent: AgentInputRecord[] } {
+  const sent: AgentInputRecord[] = [];
+  return {
+    sent,
+    async send(record) {
+      if (fail) throw new Error('agent channel closed');
+      sent.push(record);
+    }
+  };
+}
 
 const dirs: string[] = [];
 const stores: DurableSessionStore[] = [];
@@ -87,21 +99,24 @@ async function sealedDurableStore(lineageRootId: string): Promise<DurableSession
 type EngineFixture = {
   name: string;
   isDefault: boolean;
+  /** Whether the engine already speaks the runner protocol, so `observe` must leave records untouched. */
+  nativeProtocol: boolean;
   build: () => Promise<AgentRuntimeAdapter>;
   withPendingWork?: () => Promise<AgentRuntimeAdapter>;
   withSealedLineage?: (lineageRootId: string) => Promise<AgentRuntimeAdapter>;
 };
 const ENGINES: EngineFixture[] = [
-  { name: 'pi-coding', build: async () => piCodingAdapter({ sessionPersistenceEnabled: true }), isDefault: true },
+  { name: 'pi-coding', build: async () => piCodingAdapter({ sessionPersistenceEnabled: true }), isDefault: true, nativeProtocol: true },
   {
     name: 'pi-durable',
     isDefault: false,
+    nativeProtocol: true,
     build: async () => piDurableAdapter(await durableStore(), { durableRuntimeEnabled: true }),
     withPendingWork: async () => piDurableAdapter(await durableStore({ loader: pendingWorkLoader }), { durableRuntimeEnabled: true }),
     withSealedLineage: async (lineageRootId) => piDurableAdapter(await sealedDurableStore(lineageRootId), { durableRuntimeEnabled: true })
   }
 ];
-describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, build, isDefault, withPendingWork, withSealedLineage }) => {
+describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, build, isDefault, nativeProtocol, withPendingWork, withSealedLineage }) => {
   const fresh = { agentId: AGENT, lineageRootId: AGENT, epoch: 1, depth: 0 };
 
   it('declares the supported port version, a known kind, and a frozen, consistent capability set', async () => {
@@ -139,6 +154,71 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
     const { response, limitExceeded } = await session.handleStorage({ type: 'storage_request', id: 'r-1', method: 'mintId', args: [] });
     expect(response).toMatchObject({ type: 'storage_response', id: 'r-1', ok: engine.capabilities.sessionHost === 'runtime-store' });
     expect(limitExceeded).toBe(false);
+  });
+
+  it('probes as available while enabled, without claiming state, and names a lineage native session by its host', async () => {
+    const engine = await build();
+    const probe = await engine.probe();
+    expect(probe).toMatchObject({ kind: name, available: true });
+    // A reason is given exactly when the engine is unavailable.
+    expect(probe.reasonCode).toBeUndefined();
+    expect(probe.reason).toBeUndefined();
+    expect(probe.nativeSession).toBeUndefined();
+    expect(await engine.probe(AGENT)).toMatchObject({
+      kind: name, available: true, nativeSession: { host: engine.capabilities.sessionHost, lineageRootId: AGENT }
+    });
+    // Probing claims nothing: a run can still open the lineage afterwards.
+    const session = await engine.open(fresh);
+    await session.seal();
+  });
+
+  it('starts a run by delivering exactly its completed start record, and fails when delivery fails', async () => {
+    const session = await (await build()).open(fresh);
+    const start = session.startRecord(BASE);
+    const channel = transport();
+    await session.startRun(channel, start);
+    expect(channel.sent).toEqual([start]);
+    await expect(session.startRun(transport(true), start)).rejects.toThrow(/closed/);
+    await session.seal();
+  });
+
+  it('observes every record kind into one the runner pipeline accepts, of the same kind', async () => {
+    const session = await (await build()).open(fresh);
+    const usage = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3, cost: 0.01 };
+    const outputs = [
+      { type: 'event', sequence: 1, event: { type: 'agent_start' } },
+      { type: 'usage', sequence: 2, usage },
+      { type: 'session_message', seq: 0, message: { role: 'assistant', content: 'done' } },
+      { type: 'tool_cancel', requestId: 'req-2' },
+      { type: 'terminal', state: 'SUCCEEDED', usage }
+    ].map((record) => AgentOutputRecordSchema.parse(record));
+    for (const output of outputs) {
+      const observed = session.observe(output);
+      expect(AgentOutputRecordSchema.parse(observed).type).toBe(output.type);
+      // An engine whose wire format already is the runner protocol passes records through untouched.
+      if (nativeProtocol) expect(observed).toEqual(output);
+    }
+    await session.seal();
+  });
+
+  it('delivers a message or cancel command as one record with a fresh request ID, and fails when delivery fails', async () => {
+    const session = await (await build()).open(fresh);
+    const channel = transport();
+    await session.command(channel, { type: 'message', behavior: 'steer', text: 'look again' });
+    await session.command(channel, { type: 'message', behavior: 'followUp', text: 'then this' });
+    await session.command(channel, { type: 'cancel', reason: 'cancelled by owner' });
+    await session.command(channel, { type: 'cancel' });
+    expect(channel.sent).toMatchObject([
+      { type: 'message', behavior: 'steer', text: 'look again' },
+      { type: 'message', behavior: 'followUp', text: 'then this' },
+      { type: 'cancel', reason: 'cancelled by owner' },
+      { type: 'cancel' }
+    ]);
+    expect(channel.sent[3]).not.toHaveProperty('reason');
+    const ids = channel.sent.map((record) => record.type === 'storage_response' ? record.id : record.requestId);
+    expect(new Set(ids).size).toBe(ids.length);
+    await expect(session.command(transport(true), { type: 'cancel' })).rejects.toThrow(/closed/);
+    await session.seal();
   });
 
   it('seals a fresh run as neither resumable nor over its cap', async () => {
@@ -199,7 +279,8 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
   });
 });
 
-describe('Pi engine switches', () => {  it('lets the coding runtime be continued only while session persistence is on', () => {
+describe('Pi engine switches', () => {
+  it('lets the coding runtime be continued only while session persistence is on', () => {
     expect(piCodingAdapter({ sessionPersistenceEnabled: false }).capabilities).toMatchObject({ enabled: true, continuable: false });
     expect(piCodingAdapter({ sessionPersistenceEnabled: true }).capabilities).toMatchObject({ enabled: true, continuable: true });
   });
@@ -207,6 +288,9 @@ describe('Pi engine switches', () => {  it('lets the coding runtime be continued
   it('turns the durable engine on only when the instance opts in', async () => {
     const store = await durableStore();
     expect(piDurableAdapter(store, { durableRuntimeEnabled: false }).capabilities.enabled).toBe(false);
+    expect(await piDurableAdapter(store, { durableRuntimeEnabled: false }).probe()).toEqual({
+      kind: 'pi-durable', available: false, reasonCode: 'disabled', reason: 'the pi-durable agent runtime is off on this instance'
+    });
     expect(piDurableAdapter(store, { durableRuntimeEnabled: true }).capabilities).toMatchObject({ enabled: true, continuable: true, resumesUnfinishedWork: true });
   });
 });

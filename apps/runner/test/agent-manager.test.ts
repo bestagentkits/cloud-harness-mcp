@@ -10,6 +10,7 @@ import { AgentManager, type AgentManagerDependencies } from '../src/agent-manage
 import { DurableCleanupError, DurableSessionStore } from '../src/durable-session-store.js';
 import { piCodingAdapter, piDurableAdapter } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
+import { spyingRuntimeRegistry } from './support/agent-runtime-fakes.js';
 import { DockerAgentGatewayControl, type AgentGatewayControl, type AgentLeaseGrant, type AgentLeaseRevocation, type AgentLeaseSettlement } from '../src/agent-gateway-control.js';
 import * as dockerEngine from '../src/docker-engine.js';
 import type { AgentLaunchSpec, AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
@@ -2146,6 +2147,51 @@ describe('AgentManager agent runtime registry', () => {
     await waitForRunning(manager, record);
     expect(open).toHaveBeenCalledTimes(1);
     expect(open.mock.calls[0]?.[0]).toMatchObject({ depth: 0 });
+  });
+
+  it('starts and cancels every run through its engine session rather than writing the channel itself', async () => {
+    const { runtimes, startRun, command } = spyingRuntimeRegistry();
+    const { manager, record } = setup('network-none', agentsConfig, undefined, { runtimes });
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    expect(startRun).toHaveBeenCalledTimes(1);
+    expect(startRun.mock.calls[0]?.[1]).toMatchObject({ type: 'start', agentId });
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId, reason: 'stop now' });
+    expect(command).toHaveBeenCalledWith(expect.anything(), { type: 'cancel', reason: 'stop now' });
+  });
+
+  it('delivers owner steer and follow-up messages through the engine session', async () => {
+    const { runtimes, command } = spyingRuntimeRegistry();
+    const { manager, record, launcher } = setup('network-none', agentsConfig, undefined, { runtimes });
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    const chunks: Buffer[] = [];
+    launcher.inputs[0]!.on('data', (chunk: Buffer) => chunks.push(chunk));
+    for (const [key, mode, message] of [['steer-key', 'steer', 'focus on tests'], ['follow-key', 'followUp', 'then summarize']] as const) {
+      await manager.dispatch(record.ownerId, record, 'agent_message', { workspaceId: record.id, agentId, idempotencyKey: key, mode, message });
+    }
+    await vi.waitFor(() => expect(command).toHaveBeenCalledTimes(2));
+    expect(command.mock.calls.map((call) => call[1])).toEqual([
+      { type: 'message', behavior: 'steer', text: 'focus on tests' },
+      { type: 'message', behavior: 'followUp', text: 'then summarize' }
+    ]);
+    // The engine's delivery is what reaches the agent.
+    await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('then summarize'));
+  });
+
+  it('records what the engine session observes, not the raw record the engine wrote', async () => {
+    const { runtimes, observe } = spyingRuntimeRegistry();
+    const { manager, record, launcher } = setup('network-none', agentsConfig, undefined, { runtimes });
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    launcher.outputs[0]!.write(`${JSON.stringify({ type: 'event', sequence: 1, event: { kind: 'native', message: 'hello' } })}\n`);
+    await vi.waitFor(() => expect(observe).toHaveBeenCalledWith(expect.objectContaining({ type: 'event', event: { kind: 'native', message: 'hello' } })));
+    await vi.waitFor(async () => {
+      const logs = await manager.dispatch(record.ownerId, record, 'agent_logs', { workspaceId: record.id, agentId, cursor: '0', limitBytes: 65_536 });
+      const text = JSON.stringify(logs.data);
+      expect(text).toContain('translated');
+      expect(text).not.toContain('native');
+    });
   });
 
   it('refuses an engine its registry reports as off, even when the instance config turns it on', async () => {

@@ -1,5 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import type { AgentRuntimeKind } from '@cloud-harness/contracts';
-import type { AgentStartRecord, AgentStorageRequestRecord, AgentStorageResponseRecord } from './agent-protocol.js';
+import type {
+  AgentInputRecord,
+  AgentOutputRecord,
+  AgentStartRecord,
+  AgentStorageRequestRecord,
+  AgentStorageResponseRecord
+} from './agent-protocol.js';
 import type { DurableSessionBudget, DurableSessionStore } from './durable-session-store.js';
 
 /** What the runner knows about one run when it opens the run's engine session. */
@@ -22,11 +29,53 @@ export type AgentRunDescriptor = {
   sessionBudget?: DurableSessionBudget | undefined;
 };
 
-/** The engine side of one run: how its start record is shaped and where its session state lives. */
+/** Where an engine's native session for one lineage lives. Runner-internal: never projected to callers. */
+export type AgentNativeSessionRef = {
+  readonly host: AgentRuntimeCapabilities['sessionHost'];
+  readonly lineageRootId: string;
+  /** The engine's own id for the session, for an engine that names its sessions; the Pi engines key them by lineage. */
+  readonly sessionId?: string | undefined;
+};
+
+/** Why an engine cannot start a run: turned off, an installed version outside the supported range, or not reachable. */
+export type AgentRuntimeUnavailableCode = 'disabled' | 'unsupported-version' | 'unavailable';
+
+/**
+ * An engine's health as last checked: whether it can start a run on this instance now and, when a
+ * lineage is named, where that lineage's native session lives. Probing never claims or changes state.
+ */
+export type AgentRuntimeProbe = {
+  readonly kind: AgentRuntimeKind;
+  readonly available: boolean;
+  /** Why the engine is unavailable, as a code and as text; both absent when it is available. */
+  readonly reasonCode?: AgentRuntimeUnavailableCode | undefined;
+  readonly reason?: string | undefined;
+  /** The engine version the probe found, for an engine installed separately from the runner. */
+  readonly version?: string | undefined;
+  readonly nativeSession?: AgentNativeSessionRef | undefined;
+};
+
+/** The runner's side of a run's agent channel, as an engine sees it. A failed send rejects. */
+export interface AgentRuntimeTransport {
+  send(record: AgentInputRecord): Promise<void>;
+}
+
+/** An owner or runner command to a running agent, in engine-neutral terms. */
+export type AgentRuntimeCommand =
+  | { readonly type: 'message'; readonly behavior: 'steer' | 'followUp'; readonly text: string }
+  | { readonly type: 'cancel'; readonly reason?: string | undefined };
+
+/** The engine side of one run: how it starts, how its output is read, how it is commanded, and where its session state lives. */
 export interface AgentRuntimeSession {
   readonly kind: AgentRuntimeKind;
   /** Completes the engine-neutral start record for this engine. */
   startRecord(base: AgentStartRecord): AgentStartRecord;
+  /** Starts the run by delivering its completed start record; rejects when delivery fails. */
+  startRun(transport: AgentRuntimeTransport, start: AgentStartRecord): Promise<void>;
+  /** Normalizes one record the engine emitted into the runner's agent event pipeline. */
+  observe(output: AgentOutputRecord): AgentOutputRecord;
+  /** Delivers a message or cancel to the running engine; rejects when delivery fails. */
+  command(transport: AgentRuntimeTransport, command: AgentRuntimeCommand): Promise<void>;
   /**
    * Runs one session-storage request of the run. `limitExceeded` reports that the run's session
    * store is over its size cap or an aggregate session budget, so the run must end as LIMIT_EXCEEDED.
@@ -50,7 +99,7 @@ export interface AgentRuntimeSealResult {
  * The version of the adapter port. A breaking change to `AgentRuntimeAdapter` adds a new version
  * instead of changing this one, and the registry refuses an adapter built against another version.
  */
-export const AGENT_RUNTIME_ADAPTER_VERSION = 1 as const;
+export const AGENT_RUNTIME_ADAPTER_VERSION = 2 as const;
 
 /**
  * What an engine supports, so the agent manager decides by capability rather than by engine name.
@@ -73,6 +122,8 @@ export interface AgentRuntimeAdapter {
   readonly contractVersion: typeof AGENT_RUNTIME_ADAPTER_VERSION;
   readonly kind: AgentRuntimeKind;
   readonly capabilities: AgentRuntimeCapabilities;
+  /** Checks whether the engine can start a run now and, for a named lineage, where its native session lives. */
+  probe(lineageRootId?: string): Promise<AgentRuntimeProbe>;
   /** Prepares one run before any lease or container exists. */
   open(run: AgentRunDescriptor): Promise<AgentRuntimeSession>;
   /** For a run that ended with no open session, for example after a runner restart: whether a continuation would resume work. */
@@ -91,22 +142,62 @@ export interface PiRuntimeOptions {
   readonly durableRuntimeEnabled: boolean;
 }
 
+/** The engine a new agent starts on when it names none, and the engine of a stored record that names none. */
+export const PI_DEFAULT_RUNTIME: AgentRuntimeKind = 'pi-coding';
+
+/**
+ * Where each shipped engine keeps its sessions. Storage that runs before the registry is wired
+ * reads this; the registry's adapters declare the same values in their capabilities.
+ */
+export const PI_SESSION_HOSTS: Readonly<Record<AgentRuntimeKind, AgentRuntimeCapabilities['sessionHost']>> = Object.freeze({
+  'pi-coding': 'runner-log',
+  'pi-durable': 'runtime-store'
+});
+
+/** The kinds whose sessions live in a runner-side store, from a kind-to-session-host declaration. */
+export function runtimeStoreKindsOf(hosts: Readonly<Record<AgentRuntimeKind, AgentRuntimeCapabilities['sessionHost']>>): AgentRuntimeKind[] {
+  return (Object.keys(hosts) as AgentRuntimeKind[]).filter((kind) => hosts[kind] === 'runtime-store');
+}
+
+/** The run lifecycle both Pi engines share: one JSON-lines record per start, message or cancel, and events read as emitted. */
+const piRunLifecycle: Pick<AgentRuntimeSession, 'startRun' | 'observe' | 'command'> = Object.freeze({
+  startRun: (transport: AgentRuntimeTransport, start: AgentStartRecord) => transport.send(start),
+  observe: (output: AgentOutputRecord) => output,
+  command(transport: AgentRuntimeTransport, command: AgentRuntimeCommand) {
+    return transport.send(command.type === 'message'
+      ? { type: 'message', requestId: randomUUID(), behavior: command.behavior, text: command.text }
+      : { type: 'cancel', requestId: randomUUID(), ...(command.reason === undefined ? {} : { reason: command.reason }) });
+  }
+});
+
+function piProbe(kind: AgentRuntimeKind, capabilities: AgentRuntimeCapabilities, lineageRootId: string | undefined): AgentRuntimeProbe {
+  return {
+    kind,
+    available: capabilities.enabled,
+    ...(capabilities.enabled ? {} : { reasonCode: 'disabled', reason: `the ${kind} agent runtime is off on this instance` }),
+    ...(lineageRootId === undefined ? {} : { nativeSession: { host: capabilities.sessionHost, lineageRootId } })
+  };
+}
+
 /** The default engine: its session is the runner's message log, replayed through the start record. */
 export function piCodingAdapter(options: Pick<PiRuntimeOptions, 'sessionPersistenceEnabled'>): AgentRuntimeAdapter {
+  const capabilities: AgentRuntimeCapabilities = Object.freeze({
+    enabled: true,
+    continuable: options.sessionPersistenceEnabled,
+    sessionHost: PI_SESSION_HOSTS['pi-coding'],
+    resumesUnfinishedWork: false
+  });
   return {
     contractVersion: AGENT_RUNTIME_ADAPTER_VERSION,
     kind: 'pi-coding',
     // Always on: it is the production default every instance can start.
-    capabilities: Object.freeze({
-      enabled: true,
-      continuable: options.sessionPersistenceEnabled,
-      sessionHost: 'runner-log',
-      resumesUnfinishedWork: false
-    }),
+    capabilities,
+    probe: async (lineageRootId) => piProbe('pi-coding', capabilities, lineageRootId),
     async open(run) {
       const sessionLog = run.sessionLog;
       return {
         kind: 'pi-coding',
+        ...piRunLifecycle,
         // Appended last and only for a persisting agent, so every other start record is unchanged.
         startRecord: (base) => sessionLog ? { ...base, session: { messages: sessionLog.messages, headSha256: sessionLog.headSha256 } } : base,
         async handleStorage(request) {
@@ -132,21 +223,24 @@ export function piCodingAdapter(options: Pick<PiRuntimeOptions, 'sessionPersiste
  * continuations cannot claim.
  */
 export function piDurableAdapter(store: DurableSessionStore, options: Pick<PiRuntimeOptions, 'durableRuntimeEnabled'>): AgentRuntimeAdapter {
+  const capabilities: AgentRuntimeCapabilities = Object.freeze({
+    enabled: options.durableRuntimeEnabled,
+    continuable: true,
+    sessionHost: PI_SESSION_HOSTS['pi-durable'],
+    resumesUnfinishedWork: true
+  });
   return {
     contractVersion: AGENT_RUNTIME_ADAPTER_VERSION,
     kind: 'pi-durable',
     // A lineage the previous durable engine wrote is sealed, so continuation is refused per lineage.
-    capabilities: Object.freeze({
-      enabled: options.durableRuntimeEnabled,
-      continuable: true,
-      sessionHost: 'runtime-store',
-      resumesUnfinishedWork: true
-    }),
+    capabilities,
+    probe: async (lineageRootId) => piProbe('pi-durable', capabilities, lineageRootId),
     async open(run) {
       const claim = await store.claim(run.lineageRootId, run.agentId, run.epoch, run.depth);
       const resume = run.resume;
       return {
         kind: 'pi-durable',
+        ...piRunLifecycle,
         startRecord: (base) => ({ ...base, runtime: 'pi-durable', ...(resume ? { durableResume: resume } : {}) }),
         async handleStorage(request) {
           const response = await store.handle(claim, request, run.sessionBudget);

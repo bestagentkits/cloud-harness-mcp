@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { AgentRuntimeKindSchema } from '@cloud-harness/contracts';
-import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
+import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry, piRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { DurableSessionStore } from '../src/durable-session-store.js';
 
@@ -51,8 +51,17 @@ describe('AgentRuntimeRegistry', () => {
     // The casts build adapters the type system rejects on purpose: the registry must refuse them at runtime too.
     const unknownKind = { ...coding(), kind: 'other-runtime' } as unknown as AgentRuntimeAdapter;
     expect(() => new AgentRuntimeRegistry([coding(), durable(), unknownKind], 'pi-coding')).toThrow(/not a known agent runtime/);
-    const nextVersion = { ...coding(), contractVersion: 2 } as unknown as AgentRuntimeAdapter;
-    expect(() => new AgentRuntimeRegistry([nextVersion, durable()], 'pi-coding')).toThrow(/port version 2/);
+    const nextVersion = { ...coding(), contractVersion: AGENT_RUNTIME_ADAPTER_VERSION + 1 } as unknown as AgentRuntimeAdapter;
+    expect(() => new AgentRuntimeRegistry([nextVersion, durable()], 'pi-coding')).toThrow(`port version ${AGENT_RUNTIME_ADAPTER_VERSION + 1}`);
+    // An adapter built against the previous port, without the run-lifecycle methods, is refused too.
+    const previousVersion = { ...coding(), contractVersion: AGENT_RUNTIME_ADAPTER_VERSION - 1 } as unknown as AgentRuntimeAdapter;
+    expect(() => new AgentRuntimeRegistry([previousVersion, durable()], 'pi-coding')).toThrow(`port version ${AGENT_RUNTIME_ADAPTER_VERSION - 1}`);
+  });
+
+  it('lists the kinds hosting their sessions in each place by capability', () => {
+    const registry = new AgentRuntimeRegistry([coding(), durable()], 'pi-coding');
+    expect(registry.kindsWithSessionHost('runtime-store')).toEqual(['pi-durable']);
+    expect(registry.kindsWithSessionHost('runner-log')).toEqual(['pi-coding']);
   });
 
   it('refuses a default engine that is turned off', () => {

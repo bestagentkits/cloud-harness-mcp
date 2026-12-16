@@ -1,9 +1,11 @@
 import { AgentRuntimeKindSchema, HarnessError, type AgentRuntimeKind } from '@cloud-harness/contracts';
 import {
   AGENT_RUNTIME_ADAPTER_VERSION,
+  PI_DEFAULT_RUNTIME,
   piCodingAdapter,
   piDurableAdapter,
   type AgentRuntimeAdapter,
+  type AgentRuntimeCapabilities,
   type PiRuntimeOptions
 } from './agent-runtime-adapter.js';
 import type { DurableSessionStore } from './durable-session-store.js';
@@ -72,9 +74,14 @@ export class AgentRuntimeRegistry {
   kinds(): AgentRuntimeKind[] {
     return [...this.#adapters.keys()];
   }
+
+  /** The kinds whose sessions live in the given host, so storage can scope by capability rather than by name. */
+  kindsWithSessionHost(host: AgentRuntimeCapabilities['sessionHost']): AgentRuntimeKind[] {
+    return [...this.#adapters.values()].filter((adapter) => adapter.capabilities.sessionHost === host).map((adapter) => adapter.kind);
+  }
 }
 
 /** The production registry: the Pi coding runtime as the default, and the opt-in Pi durable engine. */
 export function piRuntimeRegistry(durableSessions: DurableSessionStore, options: PiRuntimeOptions): AgentRuntimeRegistry {
-  return new AgentRuntimeRegistry([piCodingAdapter(options), piDurableAdapter(durableSessions, options)], 'pi-coding');
+  return new AgentRuntimeRegistry([piCodingAdapter(options), piDurableAdapter(durableSessions, options)], PI_DEFAULT_RUNTIME);
 }

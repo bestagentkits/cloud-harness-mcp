@@ -17,6 +17,7 @@ import {
   type RunnerAgentLimits
 } from '@cloud-harness/contracts';
 import { emitAgentTerminalEvent, withEventSavepoint } from './event-outbox.js';
+import { PI_DEFAULT_RUNTIME, PI_SESSION_HOSTS, runtimeStoreKindsOf } from './agent-runtime-adapter.js';
 import type { EffectPreEntry } from './agent-effect-reconciler.js';
 
 const EFFECT_PRE_ENTRIES: ReadonlySet<string> = new Set<EffectPreEntry>(['file', 'directory', 'absent']);
@@ -448,7 +449,7 @@ function agentFromRow(row: AgentRow): AgentRecord {
     terminalReason: row.terminal_reason,
     cleanupReason: row.cleanup_reason,
     outcomeUnknown: row.outcome_unknown === 1,
-    runtime: row.runtime ?? 'pi-coding'
+    runtime: row.runtime ?? PI_DEFAULT_RUNTIME
   };
 }
 
@@ -631,6 +632,12 @@ export class AgentStateRepository {
   private durableStorage?: DurableStorageUsage | undefined;
 
   /**
+   * The engines whose sessions live in a runner-side store rather than the persisted message log.
+   * The shipped engines' declaration until the agent manager supplies its registry's.
+   */
+  private runtimeStoreKinds: readonly AgentRuntimeKind[] = runtimeStoreKindsOf(PI_SESSION_HOSTS);
+
+  /**
    * Network profiles whose workspaces may host agents. Only `network-none` unless the runner wires the
    * two-phase dependency bootstrap, which runs a dependency-access workspace's agent tools in a
    * network-disabled sandbox (docs/adr/0012).
@@ -646,9 +653,19 @@ export class AgentStateRepository {
     this.agentNetworkProfiles = new Set(options.agentNetworkProfiles ?? ['network-none']);
   }
 
-  /** Counts the durable runtime's lineage databases toward the aggregate session byte budgets. */
-  countDurableStorage(usage: DurableStorageUsage): void {
+  /**
+   * Counts the durable runtime's lineage databases toward the aggregate session byte budgets, and
+   * names the engines whose agents own those databases.
+   */
+  countDurableStorage(usage: DurableStorageUsage, runtimeStoreKinds: readonly AgentRuntimeKind[]): void {
     this.durableStorage = usage;
+    this.runtimeStoreKinds = [...runtimeStoreKinds];
+  }
+
+  /** An SQL `IN` list of the runtime-store engines; never empty, so the clause stays valid when none is registered. */
+  private runtimeStoreKindsClause(): { sql: string; params: string[] } {
+    const kinds = this.runtimeStoreKinds;
+    return kinds.length === 0 ? { sql: '(NULL)', params: [] } : { sql: `(${kinds.map(() => '?').join(',')})`, params: [...kinds] };
   }
 
   bumpEpoch(instanceId: string, now: number): number {
@@ -861,7 +878,7 @@ export class AgentStateRepository {
         ? undefined
         : this.requireContinuable(input.ownerId, input.workspaceId, input.workspaceGeneration, input.session.continuedFrom);
       if (predecessor) {
-        if (predecessor.predecessor.runtime !== (input.runtime ?? 'pi-coding')) {
+        if (predecessor.predecessor.runtime !== (input.runtime ?? PI_DEFAULT_RUNTIME)) {
           throw new HarnessError('INVALID_INPUT', 'a continuation runs on the agent engine of the agent it continues; omit runtime or pass that engine');
         }
         // A corrupted log is refused here rather than copied into the new agent's session.
@@ -902,7 +919,7 @@ export class AgentStateRepository {
           input.idempotencyKey, input.payloadHash, input.promptHash, input.profileId, JSON.stringify(proxyOperations),
           input.budget.ttlSeconds, input.budget.maxOutputBytes, input.budget.maxInputTokens, input.budget.maxOutputTokens,
           input.budget.maxCostMicros, input.containerName, input.networkName, input.gatewayLeaseId, input.runtimeEpoch ?? 1, input.now, input.expiresAt,
-          input.runtime ?? 'pi-coding'
+          input.runtime ?? PI_DEFAULT_RUNTIME
         );
       this.database.prepare(`INSERT INTO agent_usage
         (owner_id, workspace_id, agent_id, agent_generation) VALUES (?, ?, ?, 1)`)
@@ -1906,10 +1923,11 @@ export class AgentStateRepository {
     const storage = this.durableStorage;
     const global = storage?.totalBytes() ?? 0;
     if (!storage || global === 0) return { workspace: 0, principal: 0, global };
+    const kinds = this.runtimeStoreKindsClause();
     const rows = this.database.prepare(`SELECT DISTINCT agent_sessions.root_agent_id AS root, agent_sessions.workspace_id AS workspace_id
       FROM agent_sessions JOIN agents ON agents.id=agent_sessions.agent_id
-      WHERE agent_sessions.owner_id=? AND agents.runtime='pi-durable'`)
-      .all(ownerId) as Array<{ root: string; workspace_id: string }>;
+      WHERE agent_sessions.owner_id=? AND agents.runtime IN ${kinds.sql}`)
+      .all(ownerId, ...kinds.params) as Array<{ root: string; workspace_id: string }>;
     const counted = new Set<string>();
     let workspace = 0;
     let principal = 0;
@@ -1952,11 +1970,12 @@ export class AgentStateRepository {
       }
       if (purgedDurableLineages && rows.length > 0) {
         const placeholders = rows.map(() => '?').join(',');
+        const kinds = this.runtimeStoreKindsClause();
         const roots = this.database.prepare(`SELECT DISTINCT purged.root_agent_id AS root FROM agent_sessions purged
-          JOIN agents ON agents.id=purged.agent_id AND agents.runtime='pi-durable'
+          JOIN agents ON agents.id=purged.agent_id AND agents.runtime IN ${kinds.sql}
           WHERE purged.agent_id IN (${placeholders})
             AND NOT EXISTS (SELECT 1 FROM agent_sessions live WHERE live.root_agent_id=purged.root_agent_id AND live.state<>'PURGED')`)
-          .all(...rows.map((row) => row.agent_id)) as Array<{ root: string }>;
+          .all(...kinds.params, ...rows.map((row) => row.agent_id)) as Array<{ root: string }>;
         purgedDurableLineages.push(...roots.map((root) => root.root));
       }
       return rows.length;
@@ -2035,20 +2054,22 @@ export class AgentStateRepository {
    * session stores may be deleted. A root with no session row is left out.
    */
   purgedDurableLineages(lineageRootIds: readonly string[]): string[] {
+    const kinds = this.runtimeStoreKindsClause();
     const statement = this.database.prepare(`SELECT 1 FROM agent_sessions purged
-      JOIN agents ON agents.id=purged.agent_id AND agents.runtime='pi-durable'
+      JOIN agents ON agents.id=purged.agent_id AND agents.runtime IN ${kinds.sql}
       WHERE purged.root_agent_id=?
         AND NOT EXISTS (SELECT 1 FROM agent_sessions live WHERE live.root_agent_id=purged.root_agent_id AND live.state<>'PURGED')
       LIMIT 1`);
-    return [...new Set(lineageRootIds)].filter((lineageRootId) => statement.get(lineageRootId) !== undefined);
+    return [...new Set(lineageRootIds)].filter((lineageRootId) => statement.get(...kinds.params, lineageRootId) !== undefined);
   }
 
   /** The lineage roots of a workspace's durable-runtime agents, whose session stores live in the runner. */
   durableLineageRoots(ownerId: string, workspaceId: string): string[] {
+    const kinds = this.runtimeStoreKindsClause();
     const rows = this.database.prepare(`SELECT DISTINCT agent_sessions.root_agent_id AS root FROM agent_sessions
       JOIN agents ON agents.id=agent_sessions.agent_id
-      WHERE agent_sessions.owner_id=? AND agent_sessions.workspace_id=? AND agents.runtime='pi-durable'`)
-      .all(ownerId, workspaceId) as Array<{ root: string }>;
+      WHERE agent_sessions.owner_id=? AND agent_sessions.workspace_id=? AND agents.runtime IN ${kinds.sql}`)
+      .all(ownerId, workspaceId, ...kinds.params) as Array<{ root: string }>;
     return rows.map((row) => row.root);
   }
 
