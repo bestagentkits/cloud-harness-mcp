@@ -2334,8 +2334,8 @@ concurrency small: the runner does not queue or limit parallel calls.
 - `github_read` is a read-only, non-destructive tool sharing the same broker
   and handler as `github_action`, restricted to the read actions (`pr_list`,
   `pr_view`, `pr_diff`, `pr_review_threads`, `pr_reviews`, `issue_list`, `issue_view`,
-  `commit_list`, `compare`, `file_read`, `release_list`, `tag_list`, `ref_get`,
-  `commit_status_get`, `check_runs_list`, `workflow_runs_list`, and
+  `commit_list`, `compare`, `file_read`, `tree_list`, `repository_info`,
+  `release_list`, `tag_list`, `ref_get`, `commit_status_get`, `check_runs_list`, `workflow_runs_list`, and
   `workflow_run_view`). It exists because MCP client approval prompts key off tool-level
   annotations: `github_action` is annotated destructive as a whole (there is no
   per-action server approval gate), so every action on it — including reads —
@@ -2343,8 +2343,8 @@ concurrency small: the runner does not queue or limit parallel calls.
   which clients may use to group it or let the user pre-allow it; whether and how
   often a client prompts is the client's decision, not a server guarantee. Prefer
   `github_read` for any read; `github_action` still accepts the older read actions
-  for backward compatibility, but `pr_diff` and `file_read` exist only on
-  `github_read`. `commit_list` supports `limit`, `sha`, `path`, `since`, and
+  for backward compatibility, but `pr_diff`, `file_read`, `tree_list`, and
+  `repository_info` exist only on `github_read`. `commit_list` supports `limit`, `sha`, `path`, `since`, and
   `until` filters; `compare` returns commits and a changed-file summary (no patch
   text) between `base` and `head`. `workspace_capabilities` reports the current
   read/gated split under `githubActions`.
@@ -2400,6 +2400,27 @@ concurrency small: the runner does not queue or limit parallel calls.
     `contents: read`, like every pull request read) and `file_read` a
     `contents: read` token, through the same broker and credential lanes as every
     other read; neither can mint a write token.
+- `tree_list` walks a directory recursively at one commit without a checkout.
+  It takes an optional `path` (the whole tree when omitted), `sha` (default
+  `HEAD`, the default branch), and `maxEntries` (default 1,000, at most 10,000).
+  The helper resolves the directory at the commit as `file_read` does and reads
+  GitHub's recursive tree through the same 8 MiB download cap. Each entry has a
+  repository-relative `path`, `type` (`file`, `dir`, `symlink`, or `submodule`),
+  `sha`, and `size`. The response carries `commitSha`, `treeSha`,
+  `entriesListed`, `entriesReturned`, and `truncated`, with `truncation`
+  stating each cut: `upstream` (GitHub stopped the recursive listing),
+  `entryLimit` (more than `maxEntries` entries), and `byteLimit` (the next entry
+  did not fit `maxOutputBytes`). `truncated: false` means every entry under the
+  directory is in the response; otherwise narrow `path`. A path absent at the
+  commit returns `exists: false`, a path that is not a directory fails with
+  `INVALID_INPUT`, and a tree over the download cap returns `LIMIT_EXCEEDED`.
+  There is no cursor.
+- `repository_info` returns the repository's numeric `id`, `fullName`,
+  `defaultBranch`, `visibility`, `private`, `archived`, `disabled`, `fork`,
+  `isTemplate`, `language`, `sizeKb`, `pushedAt`, and `url`, plus `revision` and
+  its `headSha`: the commit of the optional `sha`, or of the default branch when
+  it is omitted, and `null` for an empty repository. Both actions mint a
+  `contents: read` token and exist only on `github_read`.
 - **Repository-context reads.** `github_read` also takes `repository`
   (`owner/name` or `https://github.com/owner/name[.git]`) in place of
   `workspaceId` and `repositoryId`; combining them fails validation. Every read
@@ -2417,14 +2438,26 @@ concurrency small: the runner does not queue or limit parallel calls.
     the user lane's own refusal). No credential is returned.
   - Every returned result, a success or a GitHub failure such as a rate limit,
     carries `data.repositoryContext` (`provider: "github"`, `fullName`,
-    `repositoryUrl`); a refusal raised before or after GitHub answers
-    (authorization, `INVALID_INPUT`, `STALE_HEAD`) does not. The reference is
-    the repository name, not GitHub's numeric repository id, so a rename or
-    transfer is followed by GitHub's redirect rather than detected. Commit pinning is the
-    action's own: `file_read` reports the resolved `commitSha` and its cursor is
-    bound to the blob, and `pr_diff` pages are bound to the base and head SHAs, so
-    a moved ref returns `STALE_HEAD` instead of mixing revisions. Cursors are bound
-    to the principal and repository; a cursor from another principal or from a
+    `repositoryUrl`, and `githubRepositoryId` once GitHub resolved the name); a
+    refusal raised before or after GitHub answers (authorization,
+    `INVALID_INPUT`, `STALE_HEAD`, `CONFLICT`) does not.
+  - The helper resolves the name to GitHub's immutable numeric repository id
+    before the action runs, in the same container and with the same credential.
+    GitHub answers a renamed or transferred repository's old name with a
+    redirect to the new one; the harness does not follow it. When the name now
+    resolves to another full name, the read fails with `CONFLICT`: its message
+    starts with `REPOSITORY_MOVED:` and names the current full name and id, and
+    `error.repository` carries that full name; read it again by that name. A helper image without this preflight fails closed with a
+    retryable `UNAVAILABLE`. Cite `githubRepositoryId` rather than the name when
+    a reference must survive a rename.
+  - Commit pinning is the action's own: `file_read` reports the resolved
+    `commitSha` and its cursor is bound to the blob, and `pr_diff` pages are
+    bound to the base and head SHAs, so a moved ref returns `STALE_HEAD` instead
+    of mixing revisions. Cursors are bound to the principal and carry the
+    numeric repository id: a cursor continues under the repository's new name
+    after a rename, a cursor whose id differs from the one the name resolves to
+    now (a name re-registered after a transfer) fails with `CONFLICT` whose
+    message starts with `REPOSITORY_ID_CHANGED:`, and a cursor from another principal or from a
     workspace is refused with `INVALID_INPUT`.
   - GitHub failures keep their typed codes (`GITHUB_RATE_LIMITED` with
     `retryable` and `retryAfterMs`, `NOT_FOUND`, `LIMIT_EXCEEDED`); an App mint

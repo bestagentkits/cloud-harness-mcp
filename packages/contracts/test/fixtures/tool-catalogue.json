@@ -875,7 +875,7 @@
     },
     {
       "name": "github_read",
-      "title": "Read GitHub pull requests and their diffs, reviews, review threads, issues, commits, comparisons, files at a revision, releases, tags, refs, commit statuses, check runs, and Actions workflow runs",
+      "title": "Read GitHub pull requests and their diffs, reviews, review threads, issues, commits, comparisons, files and recursive trees at a revision, repository metadata, releases, tags, refs, commit statuses, check runs, and Actions workflow runs",
       "readOnly": true,
       "destructive": false,
       "idempotent": true,

@@ -54,6 +54,8 @@ const GITHUB_ACTION_PERMISSIONS: Record<string, GitHubActionPermissions> = {
   commit_list: { scope: 'contents', write: false },
   compare: { scope: 'contents', write: false },
   file_read: { scope: 'contents', write: false },
+  tree_list: { scope: 'contents', write: false },
+  repository_info: { scope: 'contents', write: false },
   release_list: { scope: 'contents', write: false },
   tag_list: { scope: 'contents', write: false },
   ref_get: { scope: 'contents', write: false },

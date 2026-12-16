@@ -30,6 +30,7 @@ import {
   DEFAULT_MAX_WORKSPACE_REPOSITORIES,
   DEFAULT_RECOVERABLE_GRACE_SECONDS,
   GITHUB_READ_ACTIONS,
+  TREE_LIST_DEFAULT_MAX_ENTRIES,
   WORKSPACE_LIFECYCLE_BOUNDS,
   WORKSPACE_LIFECYCLE_SETTING_NAMES,
   GITHUB_WRITE_ACTIONS,
@@ -103,7 +104,13 @@ import {
   parseGitHubReadHelperOutput,
   pullRequestDiffPage,
   shapeFileReadPage,
-  shapePullRequestDiffPage
+  shapePullRequestDiffPage,
+  shapeTreeListPage,
+  parseTreeListHelperOutput,
+  parseGitHubRepositoryIdentity,
+  GITHUB_REPOSITORY_MOVED_LINE,
+  GITHUB_REPOSITORY_ID_CHANGED_LINE,
+  type GitHubRepositoryIdentity
 } from './github-pull-request-diff-and-file-pages.js';
 import type { GitHubBindingService } from './github-binding-service.js';
 import { ArtifactStoreError, type ArtifactMetadata, type ArtifactStore } from './artifact-store.js';
@@ -3566,6 +3573,8 @@ export class WorkspaceService {
         commitList: isGitHub && contentsRead,
         compare: isGitHub && contentsRead,
         fileRead: isGitHub && contentsRead,
+        treeList: isGitHub && contentsRead,
+        repositoryInfo: isGitHub && contentsRead,
         releaseList: isGitHub && contentsRead,
         tagList: isGitHub && contentsRead,
         pullRequestReviewList: pullRequestsRead,
@@ -5547,30 +5556,43 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
   }
 
   /**
-   * github_read pr_diff and file_read: the helper reads each GitHub response through a download cap, and
-   * the runner cuts one page whose serialized JSON stays within the output budget.
+   * github_read pr_diff, file_read, and tree_list: the helper reads each GitHub response through a download
+   * cap, and the runner cuts one page whose serialized JSON stays within the output budget. With
+   * `repositoryIdentity`, every helper call first resolves the repository's numeric ID, and cursors carry it.
    */
   private async readGitHubPage(
     record: GitHubBrokerTarget,
     scope: string,
     validated: Record<string, unknown>,
-    signal?: AbortSignal
-  ): Promise<RunnerResponse> {
+    signal?: AbortSignal,
+    options: { repositoryIdentity?: boolean } = {}
+  ): Promise<{ result: RunnerResponse; repositoryIdentity?: GitHubRepositoryIdentity }> {
     const budgetBytes = this.config.maxOutputBytes;
-    const capped = { downloadCapped: true };
+    const capped = { downloadCapped: true, ...(options.repositoryIdentity ? { repositoryIdentity: true } : {}) };
     const cap = String(GITHUB_READ_RESPONSE_MAX_BYTES);
     const helperStdout = ({ data }: RunnerResponse): string =>
       data && typeof data === 'object' && 'output' in data && typeof data.output === 'string' ? data.output : '';
+    const withIdentity = (identity: GitHubRepositoryIdentity | undefined) => (identity ? { repositoryIdentity: identity } : {});
+    if (validated.action === 'tree_list') {
+      const path = (validated.path as string | undefined) ?? '';
+      const revision = (validated.sha as string | undefined) ?? 'HEAD';
+      const limit = (validated.maxEntries as number | undefined) ?? TREE_LIST_DEFAULT_MAX_ENTRIES;
+      const { result, repositoryIdentity } = await this.runBrokeredGitHubAction(record, 'tree_list', [path, revision, String(limit), cap], signal, capped);
+      if (!result.ok) return { result, ...withIdentity(repositoryIdentity) };
+      const output = shapeTreeListPage({ path, revision, limit, output: parseTreeListHelperOutput(helperStdout(result)), budgetBytes });
+      return { result: { ok: true, message: 'GitHub tree_list successful', data: { output }, truncated: false }, ...withIdentity(repositoryIdentity) };
+    }
     if (validated.action === 'file_read') {
       const path = validated.path as string;
       const revision = validated.sha as string;
       const cursor = decodeFileReadCursor(validated.cursor as string | undefined, scope, path, revision);
-      const { result, usedTokens } = await this.runBrokeredGitHubAction(record, 'file_read', [path, revision, String(FILE_READ_MAX_BYTES), cap], signal, capped);
-      if (!result.ok) return result;
+      const { result, usedTokens, repositoryIdentity } = await this.runBrokeredGitHubAction(record, 'file_read', [path, revision, String(FILE_READ_MAX_BYTES), cap], signal, capped);
+      if (!result.ok) return { result, ...withIdentity(repositoryIdentity) };
       const output = shapeFileReadPage({
-        scope, path, revision, cursor, output: parseGitHubReadHelperOutput('file_read', helperStdout(result)), budgetBytes, credentials: usedTokens ?? []
+        scope, path, revision, cursor, output: parseGitHubReadHelperOutput('file_read', helperStdout(result)), budgetBytes, credentials: usedTokens ?? [],
+        ...(repositoryIdentity ? { repositoryId: repositoryIdentity.id } : {})
       });
-      return { ok: true, message: 'GitHub file_read successful', data: { output }, truncated: false };
+      return { result: { ok: true, message: 'GitHub file_read successful', data: { output }, truncated: false }, ...withIdentity(repositoryIdentity) };
     }
     const prNumber = validated.prNumber as number;
     const cursor = decodePullRequestDiffCursor(validated.cursor as string | undefined, scope, prNumber);
@@ -5578,13 +5600,14 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     // A page of large patches can exceed the download cap; the same file index is then read in smaller pages.
     for (const pageSize of PULL_REQUEST_DIFF_PAGE_SIZES) {
       const { page } = pullRequestDiffPage(startIndex, pageSize);
-      const { result } = await this.runBrokeredGitHubAction(record, 'pr_diff', [String(prNumber), String(page), String(pageSize), cap], signal, capped);
+      const { result, repositoryIdentity } = await this.runBrokeredGitHubAction(record, 'pr_diff', [String(prNumber), String(page), String(pageSize), cap], signal, capped);
       if (!result.ok && result.error?.code === 'LIMIT_EXCEEDED') continue;
-      if (!result.ok) return result;
+      if (!result.ok) return { result, ...withIdentity(repositoryIdentity) };
       const output = shapePullRequestDiffPage({
-        prNumber, scope, startIndex, pageSize, cursor, output: parseGitHubReadHelperOutput('pr_diff', helperStdout(result)), budgetBytes
+        prNumber, scope, startIndex, pageSize, cursor, output: parseGitHubReadHelperOutput('pr_diff', helperStdout(result)), budgetBytes,
+        ...(repositoryIdentity ? { repositoryId: repositoryIdentity.id } : {})
       });
-      return { ok: true, message: 'GitHub pr_diff successful', data: { output }, truncated: false };
+      return { result: { ok: true, message: 'GitHub pr_diff successful', data: { output }, truncated: false }, ...withIdentity(repositoryIdentity) };
     }
     throw new HarnessError('LIMIT_EXCEEDED', `file ${startIndex + 1} of pull request #${prNumber} exceeded the ${GITHUB_READ_RESPONSE_MAX_BYTES}-byte download cap`);
   }
@@ -5594,7 +5617,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
    * address policy as workspace_open, and every call goes through the same brokered credential resolution
    * as a workspace-bound read, so a revoked grant or another principal's repository is refused on the call
    * itself. Only the short-lived gh helper container runs; no workspace record, clone, or executor exists.
-   * Cursors are bound to the principal and repository, so they never cross principals or workspaces.
+   * That helper first resolves the name to GitHub's immutable numeric repository ID and refuses a renamed or
+   * transferred name instead of following GitHub's redirect. Cursors are bound to the principal and carry
+   * that ID, so they never cross principals, workspaces, or repositories, and they survive a rename.
    */
   private async readRepositoryContext(ownerId: string, validated: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
     const action = validated.action as string;
@@ -5605,21 +5630,26 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     if (!reference) throw new HarnessError('INVALID_INPUT', 'repository must be "owner/name" or https://github.com/owner/name');
     const repositoryUrl = (await validateRepositoryUrl(reference.repositoryUrl, this.config.allowedGitHosts)).toString();
     const target: GitHubBrokerTarget = { ownerId, repositoryUrl };
-    const result = action === 'pr_diff' || action === 'file_read'
-      ? await this.readGitHubPage(target, githubReadCursorScope(`repo:${ownerId}`, repositoryUrl.toLowerCase()), validated, signal)
-      : (await this.runBrokeredGitHubAction(target, action, githubActionArgs(action, validated), signal)).result;
-    const repositoryContext = { provider: 'github', fullName: reference.fullName, repositoryUrl: reference.repositoryUrl };
+    const identity = { repositoryIdentity: true };
+    const { result, repositoryIdentity } = isGitHubPagedRead(action)
+      ? await this.readGitHubPage(target, githubReadCursorScope(`repo:${ownerId}`, 'github'), validated, signal, identity)
+      : await this.runBrokeredGitHubAction(target, action, githubActionArgs(action, validated), signal, identity);
+    const repositoryContext = {
+      provider: 'github',
+      fullName: reference.fullName,
+      repositoryUrl: reference.repositoryUrl,
+      ...(repositoryIdentity ? { githubRepositoryId: repositoryIdentity.id } : {})
+    };
     const data = result.data !== null && typeof result.data === 'object' ? result.data : {};
     return { ...result, data: { ...data, repositoryContext } };
   }
-
   private async runBrokeredGitHubAction(
     target: GitHubBrokerTarget,
     action: string,
     args: string[],
     signal?: AbortSignal,
-    options: { downloadCapped?: boolean } = {}
-  ): Promise<{ result: RunnerResponse; credentialSource: RepositoryCredentialSource; usedTokens?: readonly string[] }> {
+    options: { downloadCapped?: boolean; repositoryIdentity?: boolean } = {}
+  ): Promise<{ result: RunnerResponse; credentialSource: RepositoryCredentialSource; usedTokens?: readonly string[]; repositoryIdentity?: GitHubRepositoryIdentity }> {
     const record = target.workspace;
     const requirement = requiredGitHubPermissions(action);
     if (!requirement) throw new HarnessError('INVALID_INPUT', `unsupported github_action: ${action}`);
@@ -5786,6 +5816,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
           '--workdir', '/tmp',
           '--env', 'HOME=/tmp/cloud-harness-home',
           '--env', `GH_REPO=${new URL(target.repositoryUrl).pathname.replace(/^\//, '').replace(/\.git$/, '')}`,
+          ...(options.repositoryIdentity ? ['--env', 'GH_REPOSITORY_IDENTITY=required'] : []),
           '--entrypoint', '/opt/harness/gh-helper.sh',
           this.config.executorImage,
           action,
@@ -5823,11 +5854,41 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
       result = await runHelper(activeToken);
     }
+    // The identity preflight runs before the action in the same helper. A rename or transfer is refused, and a
+    // success without the identity line (an executor image without the preflight) fails closed.
+    let repositoryIdentity: GitHubRepositoryIdentity | undefined;
+    if (options.repositoryIdentity) {
+      const moved = result.exitCode === 4 ? GITHUB_REPOSITORY_MOVED_LINE.exec(result.stderr.split('\n', 1)[0] ?? '') : null;
+      if (moved) {
+        throw new HarnessError('CONFLICT', `REPOSITORY_MOVED: GitHub repository ${repoStr ?? target.repositoryUrl} was renamed or transferred: the name now resolves to ${moved[1]} (repository id ${moved[2]}). Read it by its current name.`, 409, false, {
+          reason: 'REPOSITORY_MOVED', operation: `github_read.${action}`, repository: moved[1]!
+        });
+      }
+      // Exit 5 is reserved for the re-check after the action: the name resolved to another id during the read,
+      // so its output was withheld. The child's own exit 5 is reported as 1, so the last line is the helper's.
+      const changed = result.exitCode === 5 ? GITHUB_REPOSITORY_ID_CHANGED_LINE.exec(result.stderr.trimEnd().split('\n').at(-1) ?? '') : null;
+      if (changed) {
+        throw new HarnessError('CONFLICT', `REPOSITORY_ID_CHANGED: GitHub repository ${repoStr ?? target.repositoryUrl} resolved to repository id ${changed[1]} during the read; read it again`, 409, false, {
+          reason: 'REPOSITORY_ID_CHANGED', operation: `github_read.${action}`, repository: repoStr ?? undefined
+        });
+      }
+      const parsed = parseGitHubRepositoryIdentity(result.stderr);
+      repositoryIdentity = parsed?.identity;
+      if (parsed) result = { ...result, stderr: parsed.rest };
+      if (result.exitCode === 0 && !capExceeded(result) && !repositoryIdentity) {
+        throw new HarnessError('UNAVAILABLE', `GitHub ${action} returned no repository identity; the executor image may predate repository reads`, 502, true);
+      }
+    }
     if (capExceeded(result)) {
       const message = `GitHub ${action} exceeded the ${GITHUB_READ_RESPONSE_MAX_BYTES}-byte download cap`;
-      return { result: { ok: false, message, error: { code: 'LIMIT_EXCEEDED', message, retryable: false }, truncated: true }, credentialSource };
+      return { result: { ok: false, message, error: { code: 'LIMIT_EXCEEDED', message, retryable: false }, truncated: true }, credentialSource, ...(repositoryIdentity ? { repositoryIdentity } : {}) };
     }
 
+    // An executor image older than the runner refuses an action it does not know; that is a rollout gap, not a
+    // failed read, so it is retryable once the image catches up.
+    if (result.exitCode !== 0 && result.stderr.split('\n').includes(`Unsupported or forbidden GitHub action: ${action}`)) {
+      throw new HarnessError('UNAVAILABLE', `GitHub ${action} is not supported by the executor image yet; retry after the image is updated`, 503, true);
+    }
     if (result.exitCode === 0) {
       return {
         result: {
@@ -5838,7 +5899,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         },
         credentialSource,
         // Redaction runs on the helper's text; a caller that decodes content checks it against these.
-        usedTokens
+        usedTokens,
+        ...(repositoryIdentity ? { repositoryIdentity } : {})
       };
     }
 
@@ -5895,7 +5957,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         },
         truncated: result.truncated
       },
-      credentialSource
+      credentialSource,
+      ...(repositoryIdentity ? { repositoryIdentity } : {})
     };
   }
 
@@ -7307,8 +7370,8 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         throw new HarnessError('INVALID_INPUT', `github_read accepts read-only actions only; use github_action for ${action}`);
       }
       if (requiredGitHubPermissions(action)?.write !== false) assertRepositoryWritable(record, `github_action ${action}`);
-      if (action === 'pr_diff' || action === 'file_read') {
-        const result = await this.readGitHubPage(workspaceBrokerTarget(record), githubReadCursorScope(record.id, record.repositoryUrl), validated, signal);
+      if (isGitHubPagedRead(action)) {
+        const { result } = await this.readGitHubPage(workspaceBrokerTarget(record), githubReadCursorScope(record.id, record.repositoryUrl), validated, signal);
         await this.enforceActiveLimits(record);
         return result;
       }
@@ -9093,6 +9156,11 @@ function workspaceBrokerTarget(record: WorkspaceRecord): GitHubBrokerTarget {
   return { ownerId: record.ownerId, repositoryUrl: record.repositoryUrl, workspace: record };
 }
 
+/** github_read actions the runner pages and bounds itself, from helper output read through a download cap. */
+function isGitHubPagedRead(action: string): boolean {
+  return action === 'pr_diff' || action === 'file_read' || action === 'tree_list';
+}
+
 /** The gh helper arguments of one validated GitHub action, shared by workspace and repository-context calls. */
 function githubActionArgs(action: string, validated: Record<string, unknown>): string[] {
   let args: string[] = [];
@@ -9166,6 +9234,7 @@ function githubActionArgs(action: string, validated: Record<string, unknown>): s
     case 'tag_list': args = [String(validated.limit ?? 30)]; break;
     case 'pr_reviews': args = [String(validated.prNumber)]; break;
     case 'ref_get': args = [validated.ref as string]; break;
+    case 'repository_info': args = [(validated.sha as string | undefined) ?? '']; break;
     case 'commit_status_get': args = [validated.sha as string, String(validated.limit ?? 100)]; break;
     case 'check_runs_list': args = [validated.sha as string, String(validated.limit ?? 100), (validated.checkName as string) ?? '']; break;
     case 'workflow_runs_list': args = [

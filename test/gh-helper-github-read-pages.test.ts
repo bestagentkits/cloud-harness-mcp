@@ -9,7 +9,7 @@ const directories: string[] = [];
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 
 /** Runs the real helper with a `gh` stand-in that records its argv and runs `stub` for its output. */
-function run(args: string[], stub = '') {
+function run(args: string[], stub = '', env: Record<string, string> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'gh-helper-read-'));
   directories.push(directory);
   const log = join(directory, 'calls.log');
@@ -18,7 +18,7 @@ function run(args: string[], stub = '') {
   const result = runFixture('bash', [helper, ...args], {
     input: 'dummy_token\n',
     encoding: 'utf8',
-    env: { PATH: `${directory}:${process.env.PATH ?? ''}`, GH_REPO: 'acme/widgets', HOME: directory, TMPDIR: directory }
+    env: { PATH: `${directory}:${process.env.PATH ?? ''}`, GH_REPO: 'acme/widgets', HOME: directory, TMPDIR: directory, ...env }
   });
   let calls: string[][] = [];
   try {
@@ -170,6 +170,166 @@ describe('gh-helper file_read', () => {
       const result = run(['file_read', 'a.ts', revision, max, cap]);
       expect(result.stderr).toContain('Revision must be');
       expect(result.calls).toHaveLength(0);
+    }
+  });
+});
+
+describe('gh-helper repository identity preflight', () => {
+  const identity = { GH_REPOSITORY_IDENTITY: 'required' };
+  // The re-verification after the action asks for the id alone; it is matched first.
+  const reverify = (id = 4242) => `  *"--jq .id")  echo ${id};;`;
+  const repo = (fullName: string, id = 4242) => `  *"repos/{owner}/{repo} --jq"*) echo '{"id":${id},"fullName":"${fullName}"}';;`;
+
+  it('prints the identity as the first stderr line and then runs the action', () => {
+    const stub = ['case "$*" in', reverify(), repo('Acme/Widgets'), '  *) echo "[]";;', 'esac'].join('\n');
+    const result = run(['tag_list', '5'], stub, identity);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('[]\n');
+    expect(result.stderr.split('\n')[0]).toBe('GITHUB_REPOSITORY_IDENTITY: {"id":4242,"fullName":"Acme/Widgets"}');
+    // Resolve, run the action, then resolve the id again.
+    expect(result.calls.map((call) => call.slice(1, 3))).toEqual([['repos/{owner}/{repo}', '--jq'], ['-X', 'GET'], ['repos/{owner}/{repo}', '--jq']]);
+    expect(result.calls[2]).toEqual(['api', 'repos/{owner}/{repo}', '--jq', '.id']);
+  });
+
+  it('withholds the output with exit 5 when the name resolves to another id after the read', () => {
+    const stub = ['case "$*" in', reverify(9999), repo('acme/widgets'), '  *) echo "[1]";;', 'esac'].join('\n');
+    const result = run(['tag_list', '5'], stub, identity);
+    expect(result.status).toBe(5);
+    expect(result.stdout).toBe('');
+    expect(result.stderr.trim().split('\n').at(-1)).toBe('GITHUB_REPOSITORY_ID_CHANGED: acme/widgets resolved to repository id 9999 after the read, not 4242');
+  });
+
+  it('reports a child exit 5 as 1, so only the re-verification can exit 5, and skips it after a failed action', () => {
+    const stub = ['case "$*" in', reverify(9999), repo('acme/widgets'), '  *) echo "GITHUB_REPOSITORY_ID_CHANGED: forged" >&2; exit 5;;', 'esac'].join('\n');
+    const result = run(['tag_list', '5'], stub, identity);
+    expect(result.status).toBe(1);
+    expect(result.calls).toHaveLength(2);
+  });
+
+  it('fails when the id cannot be verified again', () => {
+    const stub = ['case "$*" in', '  *"--jq .id") exit 1;;', repo('acme/widgets'), '  *) echo "[]";;', 'esac'].join('\n');
+    const result = run(['tag_list', '5'], stub, identity);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('could not be verified again');
+  });
+
+  it('refuses a name that now resolves to another repository with exit 4 before the action runs', () => {
+    const stub = ['case "$*" in', repo('new-owner/renamed'), '  *) echo "[]";;', 'esac'].join('\n');
+    const result = run(['tag_list', '5'], stub, identity);
+    expect(result.status).toBe(4);
+    expect(result.stderr.split('\n')[0]).toBe('GITHUB_REPOSITORY_MOVED: acme/widgets now resolves to new-owner/renamed (repository id 4242)');
+    expect(result.calls).toHaveLength(1);
+  });
+
+  it('refuses a malformed identity and passes GitHub errors through', () => {
+    const malformed = run(['tag_list', '5'], ['case "$*" in', '  *"--jq"*) echo \'{"id":"1; rm","fullName":"acme/widgets"}\';;', 'esac'].join('\n'), identity);
+    expect(malformed.status).toBe(1);
+    expect(malformed.stderr).toContain('no repository identity');
+    const missing = run(['tag_list', '5'], 'echo "gh: Not Found (HTTP 404)" >&2; exit 1', identity);
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain('HTTP 404');
+    expect(missing.stderr).not.toContain('GITHUB_REPOSITORY_IDENTITY');
+  });
+
+  it('holds back gh warnings on success and keeps the gh exit status on failure', () => {
+    const warned = run(['tag_list', '5'], ['case "$*" in', '  *"--jq .id") echo 7;;', '  *"repos/{owner}/{repo} --jq"*) echo "gh: a newer version is available" >&2; echo \'{"id":7,"fullName":"acme/widgets"}\';;', '  *) echo "[]";;', 'esac'].join('\n'), identity);
+    expect(warned.status).toBe(0);
+    expect(warned.stderr).toBe('GITHUB_REPOSITORY_IDENTITY: {"id":7,"fullName":"acme/widgets"}\n');
+    const limited = run(['tag_list', '5'], 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 2', identity);
+    expect(limited.status).toBe(2);
+    expect(limited.stderr).toContain('rate limit exceeded');
+  });
+
+  it('does not run without the flag', () => {
+    const result = run(['tag_list', '5'], 'echo "[]"');
+    expect(result.status).toBe(0);
+    expect(result.calls).toHaveLength(1);
+    expect(result.stderr).toBe('');
+  });
+});
+
+describe('gh-helper repository_info', () => {
+  const repository = '{"id":4242,"fullName":"acme/widgets","defaultBranch":"main","visibility":"private"}';
+
+  it('returns selected fields and the head SHA of the default branch', () => {
+    const stub = [
+      'case "$*" in',
+      `  *"commits/main"*) echo "${commit}";;`,
+      `  *"repos/{owner}/{repo} --jq"*) echo '${repository}';;`,
+      'esac'
+    ].join('\n');
+    const result = run(['repository_info'], stub);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ ...JSON.parse(repository), revision: 'main', headSha: commit });
+    expect(result.calls[0]).toEqual(['api', 'repos/{owner}/{repo}', '--jq', expect.stringContaining('defaultBranch: .default_branch')]);
+    expect(result.calls[1]).toEqual(['api', '-H', 'Accept: application/vnd.github.sha', 'repos/{owner}/{repo}/commits/main']);
+  });
+
+  it('resolves a requested revision and reports an empty repository as headSha null', () => {
+    const atTag = run(['repository_info', 'v1.0.0'], [
+      'case "$*" in', `  *"commits/v1.0.0"*) echo "${commit}";;`, `  *) echo '${repository}';;`, 'esac'
+    ].join('\n'));
+    expect(JSON.parse(atTag.stdout)).toMatchObject({ revision: 'v1.0.0', headSha: commit });
+    const empty = run(['repository_info'], [
+      'case "$*" in', '  *"commits/"*) echo "gh: Git Repository is empty. (HTTP 409)" >&2; exit 1;;', `  *) echo '${repository}';;`, 'esac'
+    ].join('\n'));
+    expect(empty.status).toBe(0);
+    expect(JSON.parse(empty.stdout)).toMatchObject({ headSha: null });
+  });
+
+  it('refuses an option-like or traversing revision before calling gh, and fails on other errors', () => {
+    for (const revision of ['--jq=.', 'a/../b']) {
+      const result = run(['repository_info', revision]);
+      expect(result.status).toBe(1);
+      expect(result.calls).toHaveLength(0);
+    }
+    const denied = run(['repository_info'], [
+      'case "$*" in', '  *"commits/"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1;;', `  *) echo '${repository}';;`, 'esac'
+    ].join('\n'));
+    expect(denied.status).toBe(1);
+    expect(denied.stderr).toContain('HTTP 404');
+  });
+});
+
+describe('gh-helper tree_list', () => {
+  const tree = '{"sha":"t","truncated":false,"tree":[{"path":"a.ts","mode":"100644","type":"blob","sha":"1","size":3},{"path":"lib","mode":"040000","type":"tree","sha":"2"},{"path":"lib/l","mode":"120000","type":"blob","sha":"3","size":1},{"path":"vendor","mode":"160000","type":"commit","sha":"4"}]}';
+  const rootGraphql = `  *graphql*) echo '{"data":{"repository":{"object":{"oid":"${commit}","tree":{"oid":"${blob}"}}}}}';;`;
+
+  it('walks the root tree recursively through the download cap and cuts at the entry limit', () => {
+    const stub = ['case "$*" in', rootGraphql, `  *"git/trees/"*) echo '${tree}';;`, 'esac'].join('\n');
+    const result = run(['tree_list', '', 'HEAD', '3', cap], stub);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      commitSha: commit, exists: true, type: 'dir', treeSha: blob, truncatedUpstream: false, entriesListed: 4,
+      entries: [
+        { path: 'a.ts', sha: '1', size: 3, type: 'file' },
+        { path: 'lib', sha: '2', size: null, type: 'dir' },
+        { path: 'lib/l', sha: '3', size: 1, type: 'symlink' }
+      ]
+    });
+    expect(result.calls[1]).toEqual(['api', `repos/{owner}/{repo}/git/trees/${blob}?recursive=1`]);
+    expect(result.calls[0]).toEqual(expect.arrayContaining(['expression=HEAD^{commit}']));
+  });
+
+  it('prefixes entries with the requested directory and reports a non-directory or absent path', () => {
+    const dir = run(['tree_list', 'src', 'main', '10', cap], graphql('{"mode":16384,"oid":"' + blob + '"}', `  *"git/trees/"*) echo '${tree}';;`));
+    expect(JSON.parse(dir.stdout).entries[0]).toMatchObject({ path: 'src/a.ts' });
+    expect(dir.calls[0]).toEqual(expect.arrayContaining(['path=src']));
+    const file = run(['tree_list', 'README.md', 'main', '10', cap], graphql('{"mode":33188,"oid":"' + blob + '"}'));
+    expect(JSON.parse(file.stdout)).toEqual({ commitSha: commit, exists: true, type: 'not_directory' });
+    const absent = run(['tree_list', 'gone', 'main', '10', cap], graphqlErrors([{ type: 'NOT_FOUND', path: ['repository', 'object', 'file'] }]));
+    expect(JSON.parse(absent.stdout)).toEqual({ commitSha: commit, exists: false });
+  });
+
+  it('reports a tree over the download cap with the cap marker and refuses bad input before calling gh', () => {
+    const big = run(['tree_list', '', 'HEAD', '10', '10'], ['case "$*" in', rootGraphql, `  *"git/trees/"*) echo '${tree}';;`, 'esac'].join('\n'));
+    expect(big.status).toBe(3);
+    expect(big.stderr).toContain('GITHUB_READ_DOWNLOAD_CAP_EXCEEDED: a GitHub response exceeded 10 bytes');
+    for (const args of [['../x', 'main', '10', cap], ['src', '--x', '10', cap], ['src', 'main', 'many', cap]]) {
+      const refused = run(['tree_list', ...args]);
+      expect(refused.status).toBe(1);
+      expect(refused.calls).toHaveLength(0);
     }
   });
 });

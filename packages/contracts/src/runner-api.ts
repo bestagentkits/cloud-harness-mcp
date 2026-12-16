@@ -190,6 +190,8 @@ export const RepositoryOperationsSchema = z.object({
   compare: z.boolean().optional(),
   pullRequestDiff: z.boolean().optional(),
   fileRead: z.boolean().optional(),
+  treeList: z.boolean().optional(),
+  repositoryInfo: z.boolean().optional(),
   releaseList: z.boolean().optional(),
   tagList: z.boolean().optional(),
   pullRequestReviewList: z.boolean().optional(),
