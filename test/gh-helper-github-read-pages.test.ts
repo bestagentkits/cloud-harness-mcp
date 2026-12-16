@@ -352,7 +352,7 @@ describe('gh-helper code_search', () => {
     expect(result.calls).toHaveLength(1);
     expect(result.calls[0]).toEqual([
       'api', '-X', 'GET', '-H', 'Accept: application/vnd.github.text-match+json', 'search/code',
-      '-f', 'q=needle path:src repo:acme/widgets', '-f', 'per_page=20', '-f', 'page=2'
+      '-f', 'q=repo:acme/widgets needle path:src', '-f', 'per_page=20', '-f', 'page=2'
     ]);
   });
 
@@ -364,7 +364,7 @@ describe('gh-helper code_search', () => {
   });
 
   it('refuses widening qualifiers and out-of-range pages before calling gh', () => {
-    for (const query of ['needle repo:evil/x', 'needle OR x', '(needle)', 'needle "open', 'path:src', 'needle org:evil', 'x'.repeat(201), 'needle\u0001']) {
+    for (const query of ['needle repo:evil/x', 'needle OR x', '(needle)', 'needle "open', 'path:src', 'needle org:evil', 'x'.repeat(201), 'needle\u0001', 'foo \\" repo:evil/x "', 'foo \\"" repo:evil/x', 'needle\\']) {
       const refused = run(['code_search', query, '1', '20', cap]);
       expect(refused.status, query).toBe(1);
       expect(refused.calls).toHaveLength(0);

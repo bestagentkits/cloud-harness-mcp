@@ -20,17 +20,20 @@ const shape = (output: CodeSearchHelperOutput, extra: Partial<Parameters<typeof 
 }));
 
 describe('codeSearchWindow', () => {
-  it('requests the page that starts exactly at the index and ends within the first 1,000 results', () => {
-    expect(codeSearchWindow(0, 20)).toEqual({ page: 1, perPage: 20 });
-    expect(codeSearchWindow(40, 20)).toEqual({ page: 3, perPage: 20 });
-    // A byte cut left the index unaligned: the page shrinks to one that starts there.
-    expect(codeSearchWindow(27, 20)).toEqual({ page: 4, perPage: 9 });
-    expect(codeSearchWindow(997, 100)).toEqual({ page: 998, perPage: 1 });
-    for (const [index, limit] of [[0, 100], [13, 100], [990, 30], [999, 7], [500, 3]] as const) {
-      const { page, perPage } = codeSearchWindow(index, limit);
-      expect((page - 1) * perPage).toBe(index);
+  it('requests the usual page holding the index and skips the results before it', () => {
+    expect(codeSearchWindow(0, 20)).toEqual({ page: 1, perPage: 20, skip: 0 });
+    expect(codeSearchWindow(40, 20)).toEqual({ page: 3, perPage: 20, skip: 0 });
+    // A byte cut left the index unaligned: the full page is read again and its leading results dropped.
+    expect(codeSearchWindow(27, 20)).toEqual({ page: 2, perPage: 20, skip: 7 });
+    expect(codeSearchWindow(997, 100)).toEqual({ page: 10, perPage: 100, skip: 97 });
+    // Only a page reaching past GitHub's 1,000th result shrinks to one that starts at the index.
+    expect(codeSearchWindow(990, 30)).toEqual({ page: 100, perPage: 10, skip: 0 });
+    for (const [index, limit] of [[0, 100], [13, 100], [990, 30], [999, 7], [500, 3], [27, 20], [981, 30]] as const) {
+      const { page, perPage, skip } = codeSearchWindow(index, limit);
+      expect((page - 1) * perPage + skip, `${index}/${limit}`).toBe(index);
       expect(page * perPage).toBeLessThanOrEqual(CODE_SEARCH_UPSTREAM_LIMIT);
       expect(perPage).toBeLessThanOrEqual(limit);
+      expect(skip).toBeLessThan(perPage);
     }
   });
 });

@@ -5581,11 +5581,12 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       const limit = (validated.limit as number | undefined) ?? CODE_SEARCH_DEFAULT_LIMIT;
       const cursor = decodeCodeSearchCursor(validated.cursor as string | undefined, scope, query, limit);
       const startIndex = cursor?.i ?? 0;
-      const { page, perPage } = codeSearchWindow(startIndex, limit);
+      const { page, perPage, skip } = codeSearchWindow(startIndex, limit);
       const { result, repositoryIdentity } = await this.runBrokeredGitHubAction(record, 'code_search', [query, String(page), String(perPage), cap], signal, capped);
       if (!result.ok) return { result, ...withIdentity(repositoryIdentity) };
+      const parsed = parseCodeSearchHelperOutput(helperStdout(result));
       const output = shapeCodeSearchPage({
-        scope, query, limit, startIndex, cursor, output: parseCodeSearchHelperOutput(helperStdout(result)), budgetBytes,
+        scope, query, limit, startIndex, cursor, output: { ...parsed, items: parsed.items.slice(skip) }, budgetBytes,
         ...(repositoryIdentity ? { repositoryId: repositoryIdentity.id } : {})
       });
       return { result: { ok: true, message: 'GitHub code_search successful', data: { output }, truncated: false }, ...withIdentity(repositoryIdentity) };

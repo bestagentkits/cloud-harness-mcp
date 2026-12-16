@@ -105,7 +105,8 @@ describe('github_read repository reference', () => {
       for (const query of [
         '', '   ', 'needle repo:evil/x', 'needle REPO:evil/x', 'needle -repo:acme/widgets', 'needle org:evil', 'needle user:evil',
         'needle fork:true', 'needle in:file', 'needle OR repo', 'needle AND x', 'NOT needle', '(needle)', 'needle path:', 'needle path:"a b"',
-        'needle "unbalanced', 'path:src language:go', '""', 'needle\nrepo:x', 'needle\trepo:x', 'x'.repeat(201)
+        'needle "unbalanced', 'path:src language:go', '""', 'needle\nrepo:x', 'needle\trepo:x', 'x'.repeat(201),
+        'foo \\" repo:evil/x "', 'foo \\"" repo:evil/x', 'needle\\', 'path:src\\x needle'
       ]) {
         expect(() => search(query), JSON.stringify(query)).toThrow();
       }

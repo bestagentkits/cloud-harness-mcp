@@ -74,15 +74,18 @@ export function decodeCodeSearchCursor(cursor: string | undefined, scope: string
 }
 
 /**
- * The GitHub page to request for results starting at `index`. GitHub pages by number, so the page size is the
- * largest one up to `limit` that starts exactly at `index` and ends within the first 1,000 results; a page cut
- * short by the byte budget therefore resumes on its next result without skipping or repeating any.
+ * The GitHub page to request for results starting at `index`, and how many of its leading results to drop.
+ * GitHub pages by number, so a page cut short by the byte budget resumes by requesting the usual `limit`-sized
+ * page that holds `index` and skipping the results before it: nothing is skipped or repeated. Only where that
+ * page would reach past GitHub's first 1,000 results does the page size shrink to one that starts at `index`.
  */
-export function codeSearchWindow(index: number, limit: number): { page: number; perPage: number } {
+export function codeSearchWindow(index: number, limit: number): { page: number; perPage: number; skip: number } {
+  const page = Math.floor(index / limit) + 1;
+  if (page * limit <= CODE_SEARCH_UPSTREAM_LIMIT) return { page, perPage: limit, skip: index % limit };
   for (let perPage = Math.min(limit, CODE_SEARCH_UPSTREAM_LIMIT - index); perPage > 1; perPage -= 1) {
-    if (index % perPage === 0) return { page: index / perPage + 1, perPage };
+    if (index % perPage === 0) return { page: index / perPage + 1, perPage, skip: 0 };
   }
-  return { page: index + 1, perPage: 1 };
+  return { page: index + 1, perPage: 1, skip: 0 };
 }
 
 const byteLength = (value: string) => Buffer.byteLength(value, 'utf8');

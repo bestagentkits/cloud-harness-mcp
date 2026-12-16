@@ -2428,9 +2428,9 @@ concurrency small: the runner does not queue or limit parallel calls.
   `extension:`, and `filename:` (optionally negated with `-`) and must keep
   a search term; any other qualifier (`repo:`, `org:`, `user:`, `in:`, ...),
   `AND`/`OR`/`NOT`, a parenthesis outside double quotes, an unbalanced quote,
-  or a control character fails with `INVALID_INPUT`, and the helper checks
-  the same rules before it calls GitHub. The helper, not the caller, appends
-  `repo:<owner>/<name>`, and a result from any other repository fails the read
+  a backslash, or a control character fails with `INVALID_INPUT`, and the helper checks
+  the same rules before it calls GitHub. The helper, not the caller, puts
+  `repo:<owner>/<name>` first in the query, and a result from any other repository fails the read
   (on a repository-context read, so does a result whose numeric repository id
   differs from the resolved one). Each result has `path`, `name`, the
   matched blob `sha`, `url`, and up to three text-match `fragments` of at

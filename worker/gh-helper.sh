@@ -263,22 +263,23 @@ case "$action" in
       exit 1
     fi
     # The same rules as the runner's contract: only path:, language:, extension:, and filename: may narrow the
-    # search, and no other qualifier, boolean operator, or parenthesis can widen it past the repo: added below.
+    # search, and no other qualifier, boolean operator, parenthesis, or backslash escape can widen it past the repo:
+    # qualifier, which is placed first so no caller text can precede it.
     if ! jq -en --arg q "$query" '
       def tokens: [scan("\"[^\"]*\"|[^\\s\"]+")];
       def quoted: startswith("\"");
-      ($q | length) <= 200 and ($q | test("[[:cntrl:]]") | not)
+      ($q | length) <= 200 and ($q | test("[[:cntrl:]]") | not) and ($q | contains("\\") | not)
       and ($q | gsub("\"[^\"]*\"|[^\\s\"]+"; "") | test("^\\s*$"))
       and ($q | tokens | all(quoted or (
         . != "AND" and . != "OR" and . != "NOT" and (test("[()]") | not)
         and ((contains(":") | not) or test("^-?(path|language|extension|filename):[^\\s:\"()]+$")))))
       and ($q | tokens | any(if quoted then length > 2 else (contains(":") | not) end))' >/dev/null; then
-      echo "Search query must be at most 200 characters of search text narrowed only by path:, language:, extension:, or filename:" >&2
+      echo "Search query must be at most 200 characters of search text narrowed only by path:, language:, extension:, or filename:, without a backslash" >&2
       exit 1
     fi
     search_json=$(mktemp)
     bounded_api "$search_json" "$cap" -X GET -H 'Accept: application/vnd.github.text-match+json' search/code \
-      -f q="$query repo:$GH_REPO" -f per_page="$per_page" -f page="$page"
+      -f q="repo:$GH_REPO $query" -f per_page="$per_page" -f page="$page"
     # GitHub applies the repo: qualifier; a result from any other repository is refused rather than filtered.
     if ! jq -e --arg repo "$GH_REPO" '[.items[] | .repository.full_name | ascii_downcase] | all(. == ($repo | ascii_downcase))' "$search_json" >/dev/null; then
       echo "GitHub code search returned a result outside $GH_REPO" >&2

@@ -256,6 +256,8 @@ export function codeSearchQueryProblem(query: string): string | undefined {
   if (query.length > CODE_SEARCH_QUERY_MAX_CHARS) return `query must be at most ${CODE_SEARCH_QUERY_MAX_CHARS} characters`;
   // eslint-disable-next-line no-control-regex -- control characters are exactly what is refused here
   if (/[\u0000-\u001f\u007f]/.test(query)) return 'query cannot contain control characters';
+  // GitHub may read a backslash as an escape (for example of a quote), which would tokenise differently from here.
+  if (query.includes('\\')) return 'query cannot contain a backslash';
   if (query.replace(CODE_SEARCH_TOKEN, '').trim() !== '') return 'query has an unbalanced double quote';
   let terms = 0;
   for (const token of query.match(CODE_SEARCH_TOKEN) ?? []) {

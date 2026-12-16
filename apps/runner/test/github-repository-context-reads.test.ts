@@ -611,14 +611,15 @@ describe('github_read with a repository reference', () => {
       expect(first.truncated).toBe(false);
       expect(first.nextCursor).toEqual(expect.any(String));
 
-      // The next page starts exactly where the byte cut stopped.
+      // The next call asks GitHub for the same full page and starts exactly where the byte cut stopped.
       const resumeAt = first.resultsReturned as number;
-      docker.ghQueue = [results(40, 20, resumeAt)];
+      docker.ghQueue = [results(40, 20)];
       const second = output(await service.execute(alice.selector, 'github_read', { ...search, cursor: first.nextCursor }));
       expect(second.startIndex).toBe(resumeAt);
       expect(second.items[0].path).toBe(`src/file-${String(resumeAt).padStart(4, '0')}.ts`);
       const [, , page, perPage] = helperArgs(helperCalls()[1]!);
-      expect((Number(page) - 1) * Number(perPage)).toBe(resumeAt);
+      expect([page, perPage]).toEqual(['1', '20']);
+      expect(second.items.length + resumeAt).toBeLessThanOrEqual(20);
 
       const calls = helperCalls().length;
       for (const replay of [{ ...search, query: 'other' }, { ...search, limit: 10 }]) {
@@ -628,7 +629,7 @@ describe('github_read with a repository reference', () => {
       expect(helperCalls()).toHaveLength(calls);
 
       docker.repositoryId = 9_999;
-      docker.ghQueue = [results(40, 20, resumeAt, false, 9_999)];
+      docker.ghQueue = [results(40, 20, 0, false, 9_999)];
       await expect(service.execute(alice.selector, 'github_read', { ...search, cursor: first.nextCursor }))
         .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringMatching(/^REPOSITORY_ID_CHANGED: /) });
     });
