@@ -1,0 +1,216 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { AgentRuntimeKindSchema } from '@cloud-harness/contracts';
+import type { AgentStartRecord } from '../src/agent-protocol.js';
+import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
+import { piRuntimeRegistry } from '../src/agent-runtime-registry.js';
+import { applySqliteMigrations, SQLITE_MIGRATIONS } from '@earendil-works/pi-durable/storage/sqlite';
+import { openNodeSqliteDatabase } from '@earendil-works/pi-durable/storage/sqlite/node';
+import { DurableSessionStore, type DurableSessionStoreOptions, type DurableStorageBackendLoader } from '../src/durable-session-store.js';
+
+const AGENT = `agent_${'a'.repeat(24)}`;
+const UNKNOWN_LINEAGE = `agent_${'u'.repeat(24)}`;
+const SUCCESSOR = `agent_${'s'.repeat(24)}`;
+
+const BASE: AgentStartRecord = {
+  type: 'start',
+  requestId: 'req-1',
+  agentId: AGENT,
+  prompt: 'do the task',
+  tools: ['files_read'],
+  gateway: { profile: 'default', lease: 'lease-1' },
+  model: {
+    id: 'model', name: 'Model', api: 'openai-completions', reasoning: false,
+    contextWindow: 1_000, maxTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  },
+  limits: { deadlineMs: 1_000, maxEvents: 10, maxOutputBytes: 1_000, maxEventBytes: 100, maxToolResultBytes: 100 }
+};
+
+const dirs: string[] = [];
+const stores: DurableSessionStore[] = [];
+afterEach(async () => {
+  for (const store of stores.splice(0)) await store.close();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+async function tempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'runtime-conformance-'));
+  dirs.push(dir);
+  return dir;
+}
+
+async function durableStore(options: Partial<DurableSessionStoreOptions> = {}): Promise<DurableSessionStore> {
+  const store = new DurableSessionStore({ stateDir: join(await tempDir(), 'sessions'), enabled: true, ...options });
+  stores.push(store);
+  return store;
+}
+
+/**
+ * A storage backend whose session always holds one live task, so a run ends with unfinished work
+ * without driving the real engine. The cast is the only way to hand the store a partial backend;
+ * the store calls nothing else on it in these cases.
+ */
+const pendingWorkLoader: DurableStorageBackendLoader = {
+  isRequestError: () => false,
+  async open(path: string) {
+    await writeFile(path, '', { flag: 'a' });
+    return {
+      async mintId() { return 1; },
+      async scanTasks() { return { items: [{ id: 1 }], next: undefined }; },
+      async close() { /* nothing held */ }
+    } as never;
+  }
+};
+
+/** A lineage database the previous durable store version wrote, which this release seals. */
+async function sealedDurableStore(lineageRootId: string): Promise<DurableSessionStore> {
+  const legacyStateDir = join(await tempDir(), 'legacy-sessions');
+  await mkdir(legacyStateDir, { recursive: true, mode: 0o700 });
+  const database = await openNodeSqliteDatabase(join(legacyStateDir, `${lineageRootId}.sqlite`));
+  try {
+    await applySqliteMigrations(database, SQLITE_MIGRATIONS.slice(0, 1));
+  } finally {
+    await database.close();
+  }
+  const store = await durableStore({ legacyStateDir });
+  await store.measure();
+  return store;
+}
+
+/**
+ * Every engine the runner ships, built as production builds it, so each one passes the same suite.
+ * An engine that claims a capability must supply the fixture that proves it: `withPendingWork` for
+ * `resumesUnfinishedWork`, and `withSealedLineage` for an engine that can refuse a lineage.
+ */
+type EngineFixture = {
+  name: string;
+  isDefault: boolean;
+  build: () => Promise<AgentRuntimeAdapter>;
+  withPendingWork?: () => Promise<AgentRuntimeAdapter>;
+  withSealedLineage?: (lineageRootId: string) => Promise<AgentRuntimeAdapter>;
+};
+const ENGINES: EngineFixture[] = [
+  { name: 'pi-coding', build: async () => piCodingAdapter({ sessionPersistenceEnabled: true }), isDefault: true },
+  {
+    name: 'pi-durable',
+    isDefault: false,
+    build: async () => piDurableAdapter(await durableStore(), { durableRuntimeEnabled: true }),
+    withPendingWork: async () => piDurableAdapter(await durableStore({ loader: pendingWorkLoader }), { durableRuntimeEnabled: true }),
+    withSealedLineage: async (lineageRootId) => piDurableAdapter(await sealedDurableStore(lineageRootId), { durableRuntimeEnabled: true })
+  }
+];
+describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, build, isDefault, withPendingWork, withSealedLineage }) => {
+  const fresh = { agentId: AGENT, lineageRootId: AGENT, epoch: 1, depth: 0 };
+
+  it('declares the supported port version, a known kind, and a frozen, consistent capability set', async () => {
+    const adapter = await build();
+    expect(adapter.contractVersion).toBe(AGENT_RUNTIME_ADAPTER_VERSION);
+    expect(adapter.kind).toBe(name);
+    expect(AgentRuntimeKindSchema.safeParse(adapter.kind).success).toBe(true);
+    expect(Object.isFrozen(adapter.capabilities)).toBe(true);
+    expect(['runner-log', 'runtime-store']).toContain(adapter.capabilities.sessionHost);
+    expect(adapter.capabilities.enabled).toBe(true);
+    // Only an engine that hosts its own session store can leave work for a continuation to resume.
+    if (adapter.capabilities.resumesUnfinishedWork) expect(adapter.capabilities.sessionHost).toBe('runtime-store');
+  });
+
+  it('is registered in the production registry under its kind', async () => {
+    const registry = piRuntimeRegistry(await durableStore(), { sessionPersistenceEnabled: true, durableRuntimeEnabled: true });
+    expect(registry.get(kindOf(name)).kind).toBe(name);
+    expect(registry.isDefault(kindOf(name))).toBe(isDefault);
+  });
+
+  it('opens a session of its own kind whose start record keeps every engine-neutral field', async () => {
+    const session = await (await build()).open(fresh);
+    expect(session.kind).toBe(name);
+    const record = session.startRecord(BASE);
+    expect(record).toMatchObject(BASE);
+    // The default engine leaves a fresh start record untouched; any other engine names itself.
+    if (isDefault) expect(record).toEqual(BASE);
+    else expect(record.runtime).toBe(name);
+    expect(BASE).not.toHaveProperty('runtime');
+  });
+
+  it('answers every storage request with a response to that request, and serves it only when it hosts a store', async () => {
+    const engine = await build();
+    const session = await engine.open(fresh);
+    const { response, limitExceeded } = await session.handleStorage({ type: 'storage_request', id: 'r-1', method: 'mintId', args: [] });
+    expect(response).toMatchObject({ type: 'storage_response', id: 'r-1', ok: engine.capabilities.sessionHost === 'runtime-store' });
+    expect(limitExceeded).toBe(false);
+  });
+
+  it('seals a fresh run as neither resumable nor over its cap', async () => {
+    const session = await (await build()).open(fresh);
+    expect(await session.seal()).toEqual({ resumable: false, overCap: false });
+  });
+
+  it('reports a lineage it never ran as not resumable, not over its cap, and not sealed', async () => {
+    const engine = await build();
+    expect(await engine.inspect(UNKNOWN_LINEAGE)).toEqual({ resumable: false, overCap: false });
+    expect(engine.sealedLineage(UNKNOWN_LINEAGE)).toBe(false);
+    expect(await engine.isLineageSealed(UNKNOWN_LINEAGE)).toBe(false);
+  });
+  it('carries a continuation into its start record as its capabilities declare', async () => {
+    const engine = await build();
+    expect(engine.capabilities.continuable).toBe(true);
+    const sessionLog = { messages: [{ role: 'user', content: 'earlier' }], headSha256: 'a'.repeat(64) };
+    for (const resume of ['continue', 'abort'] as const) {
+      const session = await engine.open({ agentId: SUCCESSOR, lineageRootId: AGENT, epoch: 1, depth: 1, resume, sessionLog });
+      const record = session.startRecord(BASE);
+      expect(record).toMatchObject(BASE);
+      // An engine on the runner's log replays it; an engine with its own store never receives it.
+      if (engine.capabilities.sessionHost === 'runner-log') expect(record.session).toEqual(sessionLog);
+      else expect(record).not.toHaveProperty('session');
+      // Only an engine that resumes unfinished work is told whether to continue or abort it.
+      if (engine.capabilities.resumesUnfinishedWork) expect(record.durableResume).toBe(resume);
+      else expect(record).not.toHaveProperty('durableResume');
+      await session.seal();
+    }
+  });
+
+  it('agrees on a sealed lineage whether measured earlier or now, and seals only when it can', async () => {
+    if (!withSealedLineage) {
+      const engine = await build();
+      expect(engine.sealedLineage(AGENT)).toBe(false);
+      expect(await engine.isLineageSealed(AGENT)).toBe(false);
+      return;
+    }
+    const engine = await withSealedLineage(AGENT);
+    expect(engine.sealedLineage(AGENT)).toBe(true);
+    expect(await engine.isLineageSealed(AGENT)).toBe(true);
+    // Another lineage on the same engine stays continuable.
+    expect(engine.sealedLineage(UNKNOWN_LINEAGE)).toBe(false);
+    expect(await engine.isLineageSealed(UNKNOWN_LINEAGE)).toBe(false);
+    // A sealed lineage is never resumed.
+    expect(await engine.inspect(AGENT)).toMatchObject({ resumable: false });
+  });
+
+  it('reports unfinished work for a continuation to resume exactly when it declares it can', async () => {
+    const declared = (await build()).capabilities.resumesUnfinishedWork;
+    expect(withPendingWork !== undefined).toBe(declared);
+    if (!withPendingWork) return;
+    const engine = await withPendingWork();
+    const session = await engine.open(fresh);
+    expect(await session.seal()).toEqual({ resumable: true, overCap: false });
+    // After the run is gone (for example across a runner restart) the same answer comes from inspect.
+    expect(await engine.inspect(AGENT)).toEqual({ resumable: true, overCap: false });
+  });
+});
+
+describe('Pi engine switches', () => {  it('lets the coding runtime be continued only while session persistence is on', () => {
+    expect(piCodingAdapter({ sessionPersistenceEnabled: false }).capabilities).toMatchObject({ enabled: true, continuable: false });
+    expect(piCodingAdapter({ sessionPersistenceEnabled: true }).capabilities).toMatchObject({ enabled: true, continuable: true });
+  });
+
+  it('turns the durable engine on only when the instance opts in', async () => {
+    const store = await durableStore();
+    expect(piDurableAdapter(store, { durableRuntimeEnabled: false }).capabilities.enabled).toBe(false);
+    expect(piDurableAdapter(store, { durableRuntimeEnabled: true }).capabilities).toMatchObject({ enabled: true, continuable: true, resumesUnfinishedWork: true });
+  });
+});
+
+function kindOf(name: string) {
+  return AgentRuntimeKindSchema.parse(name);
+}

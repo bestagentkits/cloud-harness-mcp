@@ -46,35 +46,84 @@ export interface AgentRuntimeSealResult {
   readonly overCap: boolean;
 }
 
+/**
+ * The version of the adapter port. A breaking change to `AgentRuntimeAdapter` adds a new version
+ * instead of changing this one, and the registry refuses an adapter built against another version.
+ */
+export const AGENT_RUNTIME_ADAPTER_VERSION = 1 as const;
+
+/**
+ * What an engine supports, so the agent manager decides by capability rather than by engine name.
+ * `sessionHost` names where a run's session state lives: `runner-log` is the runner's persisted
+ * message log, replayed through the start record; `runtime-store` is a store the engine reaches
+ * through storage requests on the agent channel, which records a lineage for every agent and is
+ * sealed when the run ends.
+ */
+export interface AgentRuntimeCapabilities {
+  /** Whether this instance lets a new agent start on the engine. */
+  readonly enabled: boolean;
+  /** Whether a new agent may continue a finished agent of this engine. */
+  readonly continuable: boolean;
+  readonly sessionHost: 'runner-log' | 'runtime-store';
+  /** Whether a continuation resumes, or explicitly aborts, its predecessor's unfinished work. */
+  readonly resumesUnfinishedWork: boolean;
+}
+
 export interface AgentRuntimeAdapter {
+  readonly contractVersion: typeof AGENT_RUNTIME_ADAPTER_VERSION;
   readonly kind: AgentRuntimeKind;
+  readonly capabilities: AgentRuntimeCapabilities;
   /** Prepares one run before any lease or container exists. */
   open(run: AgentRunDescriptor): Promise<AgentRuntimeSession>;
   /** For a run that ended with no open session, for example after a runner restart: whether a continuation would resume work. */
   inspect(lineageRootId: string): Promise<AgentRuntimeSealResult>;
+  /** Whether this release refuses to continue a lineage, as last measured. */
+  sealedLineage(lineageRootId: string): boolean;
+  /** As `sealedLineage`, measured now; consulted when a continuation is admitted. */
+  isLineageSealed(lineageRootId: string): Promise<boolean>;
+}
+
+/** Instance switches the Pi engines read when they are registered. */
+export interface PiRuntimeOptions {
+  /** Whether the coding runtime persists its message log, which is what lets it be continued. */
+  readonly sessionPersistenceEnabled: boolean;
+  /** Whether the durable engine is on; off, no new durable agent starts. */
+  readonly durableRuntimeEnabled: boolean;
 }
 
 /** The default engine: its session is the runner's message log, replayed through the start record. */
-export const piCodingAdapter: AgentRuntimeAdapter = {
-  kind: 'pi-coding',
-  async open(run) {
-    const sessionLog = run.sessionLog;
-    return {
-      kind: 'pi-coding',
-      // Appended last and only for a persisting agent, so every other start record is unchanged.
-      startRecord: (base) => sessionLog ? { ...base, session: { messages: sessionLog.messages, headSha256: sessionLog.headSha256 } } : base,
-      async handleStorage(request) {
-        // The coding runtime has no runner-side store; its channel never routes storage requests here.
-        return {
-          response: { type: 'storage_response', id: request.id, ok: false, error: { code: 'unavailable', message: 'this agent runtime has no session store', retryable: false } },
-          limitExceeded: false
-        };
-      },
-      seal: async () => ({ resumable: false, overCap: false })
-    };
-  },
-  inspect: async () => ({ resumable: false, overCap: false })
-};
+export function piCodingAdapter(options: Pick<PiRuntimeOptions, 'sessionPersistenceEnabled'>): AgentRuntimeAdapter {
+  return {
+    contractVersion: AGENT_RUNTIME_ADAPTER_VERSION,
+    kind: 'pi-coding',
+    // Always on: it is the production default every instance can start.
+    capabilities: Object.freeze({
+      enabled: true,
+      continuable: options.sessionPersistenceEnabled,
+      sessionHost: 'runner-log',
+      resumesUnfinishedWork: false
+    }),
+    async open(run) {
+      const sessionLog = run.sessionLog;
+      return {
+        kind: 'pi-coding',
+        // Appended last and only for a persisting agent, so every other start record is unchanged.
+        startRecord: (base) => sessionLog ? { ...base, session: { messages: sessionLog.messages, headSha256: sessionLog.headSha256 } } : base,
+        async handleStorage(request) {
+          // The coding runtime has no runner-side store; its channel never routes storage requests here.
+          return {
+            response: { type: 'storage_response', id: request.id, ok: false, error: { code: 'unavailable', message: 'this agent runtime has no session store', retryable: false } },
+            limitExceeded: false
+          };
+        },
+        seal: async () => ({ resumable: false, overCap: false })
+      };
+    },
+    inspect: async () => ({ resumable: false, overCap: false }),
+    sealedLineage: () => false,
+    isLineageSealed: async () => false
+  };
+}
 
 /**
  * The opt-in durable engine: its session store lives in the runner, one database per lineage, and
@@ -82,9 +131,17 @@ export const piCodingAdapter: AgentRuntimeAdapter = {
  * at a greater (epoch, depth), so a stale predecessor is fenced and the loser of two racing
  * continuations cannot claim.
  */
-export function piDurableAdapter(store: DurableSessionStore): AgentRuntimeAdapter {
+export function piDurableAdapter(store: DurableSessionStore, options: Pick<PiRuntimeOptions, 'durableRuntimeEnabled'>): AgentRuntimeAdapter {
   return {
+    contractVersion: AGENT_RUNTIME_ADAPTER_VERSION,
     kind: 'pi-durable',
+    // A lineage the previous durable engine wrote is sealed, so continuation is refused per lineage.
+    capabilities: Object.freeze({
+      enabled: options.durableRuntimeEnabled,
+      continuable: true,
+      sessionHost: 'runtime-store',
+      resumesUnfinishedWork: true
+    }),
     async open(run) {
       const claim = await store.claim(run.lineageRootId, run.agentId, run.epoch, run.depth);
       const resume = run.resume;
@@ -104,6 +161,8 @@ export function piDurableAdapter(store: DurableSessionStore): AgentRuntimeAdapte
     async inspect(lineageRootId) {
       const { pendingTasks, overCap } = await store.inspectPending(lineageRootId);
       return { resumable: pendingTasks, overCap };
-    }
+    },
+    sealedLineage: (lineageRootId) => store.sealedLineage(lineageRootId),
+    isLineageSealed: (lineageRootId) => store.isSealed(lineageRootId)
   };
 }

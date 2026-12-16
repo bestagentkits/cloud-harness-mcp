@@ -8,6 +8,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager, type AgentManagerDependencies } from '../src/agent-manager.js';
 import { DurableCleanupError, DurableSessionStore } from '../src/durable-session-store.js';
+import { piCodingAdapter, piDurableAdapter } from '../src/agent-runtime-adapter.js';
+import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { DockerAgentGatewayControl, type AgentGatewayControl, type AgentLeaseGrant, type AgentLeaseRevocation, type AgentLeaseSettlement } from '../src/agent-gateway-control.js';
 import * as dockerEngine from '../src/docker-engine.js';
 import type { AgentLaunchSpec, AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
@@ -61,7 +63,8 @@ function workspace(networkProfile: WorkspaceRecord['networkProfile'] = 'network-
 function setup(
   networkProfile: WorkspaceRecord['networkProfile'] = 'network-none',
   config = agentsConfig,
-  now?: () => number
+  now?: () => number,
+  overrides: Partial<AgentManagerDependencies> = {}
 ) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-manager-'));
   directories.push(directory);
@@ -76,7 +79,7 @@ function setup(
   const toolExecutor = vi.fn(async () => ({ ok: true as const, message: 'read', data: { content: 'ok' }, truncated: false }));
   const spendLog = vi.fn();
   const spendLedger = new ModelSpendLedger(store.database, { log: spendLog });
-  const manager = new AgentManager(config, store, { repository, launcher, gateway, toolExecutor, spendLedger, ...(now ? { now } : {}) });
+  const manager = new AgentManager(config, store, { repository, launcher, gateway, toolExecutor, spendLedger, ...(now ? { now } : {}), ...overrides });
   openManagers.push(manager);
   return { store, record, repository, launcher, gateway, toolExecutor, manager, spendLedger, spendLog };
 }
@@ -2129,5 +2132,50 @@ describe('AgentManager default model profile', () => {
     const input: Record<string, unknown> = spawnInput(record);
     delete input.profileId;
     await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', input)).rejects.toMatchObject({ code: 'INVALID_INPUT', resumeAction: 'dashboard:models' });
+  });
+});
+
+describe('AgentManager agent runtime registry', () => {
+  it('opens every run through the injected registry, so an engine plugs in without a manager change', async () => {
+    const coding = piCodingAdapter({ sessionPersistenceEnabled: false });
+    const open = vi.fn(coding.open.bind(coding));
+    const durable = piDurableAdapter(new DurableSessionStore({ stateDir: undefined, enabled: false }), { durableRuntimeEnabled: false });
+    const runtimes = new AgentRuntimeRegistry([{ ...coding, open }, durable], 'pi-coding');
+    const { manager, record } = setup('network-none', agentsConfig, undefined, { runtimes });
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    await waitForRunning(manager, record);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0]?.[0]).toMatchObject({ depth: 0 });
+  });
+
+  it('refuses an engine its registry reports as off, even when the instance config turns it on', async () => {
+    const durableOn = RunnerAgentsConfigSchema.parse({ ...agentsConfig, durableRuntimeEnabled: true });
+    const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
+    const runtimes = new AgentRuntimeRegistry([
+      piCodingAdapter({ sessionPersistenceEnabled: false }),
+      piDurableAdapter(sessions, { durableRuntimeEnabled: false })
+    ], 'pi-coding');
+    const { manager, record, launcher, repository } = setup('network-none', durableOn, undefined, { runtimes, durableSessions: sessions });
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { runtime: 'pi-durable' })))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: 'the pi-durable agent runtime is off on this instance' });
+    expect(launcher.launches).toHaveLength(0);
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'spawn-key')).toBeUndefined();
+  });
+
+  it('projects and finishes an agent whose stored runtime this release does not know, as before', async () => {
+    // Persistence on, so the status also projects the session and the run.
+    const { manager, record, store } = setup('network-none', RunnerAgentsConfigSchema.parse({ ...agentsConfig, sessionPersistenceEnabled: true }));
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    // As a newer release that adds an engine (and widens the column check) would leave the row before a rollback.
+    store.database.exec('PRAGMA ignore_check_constraints = ON');
+    store.database.prepare('UPDATE agents SET runtime=? WHERE id=?').run('future-engine', agentId);
+    store.database.exec('PRAGMA ignore_check_constraints = OFF');
+    await expect(manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId }))
+      .resolves.toMatchObject({ data: { agentId, runtime: 'future-engine', session: { persisted: true }, run: { resumable: false } } });
+    await expect(manager.dispatch(record.ownerId, record, 'agent_list', { workspaceId: record.id })).resolves.toBeDefined();
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
+    await vi.waitFor(() => expect(manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId }))
+      .resolves.toMatchObject({ data: { status: 'CANCELLED' } }));
   });
 });
