@@ -12,6 +12,7 @@ import { AgentStateRepository } from '../../src/agent-state-repository.js';
 import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeSession } from '../../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry } from '../../src/agent-runtime-registry.js';
 import { DurableSessionStore } from '../../src/durable-session-store.js';
+import { MANAGED_CLI_RUNTIMES_OFF, managedCliAdapters } from '../../src/managed-cli-runtime-adapter.js';
 import { ModelSpendLedger } from '../../src/model-spend-ledger.js';
 import { StateStore, type WorkspaceRecord } from '../../src/state-store.js';
 
@@ -301,5 +302,5 @@ export function spyingRuntimeRegistry() {
     return { ...session, startRun, command, observe };
   };
   const durable = piDurableAdapter(new DurableSessionStore({ stateDir: undefined, enabled: false }), { durableRuntimeEnabled: false });
-  return { runtimes: new AgentRuntimeRegistry([{ ...coding, open }, durable], 'pi-coding'), startRun, command, observe };
+  return { runtimes: new AgentRuntimeRegistry([{ ...coding, open }, durable, ...managedCliAdapters(MANAGED_CLI_RUNTIMES_OFF)], 'pi-coding'), startRun, command, observe };
 }

@@ -1,6 +1,6 @@
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
-import { AgentProxyOperationSchema, HarnessError, type AgentThinkingLevel } from '@cloud-harness/contracts';
+import { AgentProxyOperationSchema, HarnessError, type AgentRuntimeKind, type AgentThinkingLevel } from '@cloud-harness/contracts';
 
 // Wire limits must remain aligned with apps/agent-runtime/src/protocol-schemas.ts.
 export const MAX_PROTOCOL_RECORD_BYTES = 8 * 1024 * 1024;
@@ -117,7 +117,7 @@ export type AgentStartRecord = {
   /** Present only when the agent persists its session; the history to replay before the prompt. */
   session?: { messages: unknown[]; headSha256: string; toolOutcomes?: AgentToolOutcome[] };
   /** The agent engine; absent selects the default coding runtime. */
-  runtime?: 'pi-coding' | 'pi-durable';
+  runtime?: AgentRuntimeKind;
   /**
    * Durable engine only, for a continuation: `continue` resumes the unfinished tasks of the
    * lineage's session store, `abort` cancels them first (the predecessor was cancelled).

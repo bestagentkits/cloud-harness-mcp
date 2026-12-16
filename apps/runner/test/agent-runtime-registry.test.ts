@@ -1,15 +1,75 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
-import { AgentRuntimeKindSchema } from '@cloud-harness/contracts';
+import { describe, expect, it, vi } from 'vitest';
+import { AgentRuntimeKindSchema, type ManagedCliRuntimeEntry } from '@cloud-harness/contracts';
 import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry, piRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { DurableSessionStore } from '../src/durable-session-store.js';
+import { loadManagedCliRuntimeManifest, MANAGED_CLI_RUNTIMES_OFF, managedCliAdapter, managedCliAdapters } from '../src/managed-cli-runtime-adapter.js';
+
+describe('managed CLI engines', () => {
+  const entry = (kind: 'codex' | 'claude-code') => loadManagedCliRuntimeManifest().runtimes.find((runtime) => runtime.id === kind)!;
+  const registryWith = (readVersion: (runtime: ManagedCliRuntimeEntry) => Promise<string>, enabled = true) =>
+    piRuntimeRegistry(new DurableSessionStore({ stateDir: undefined, enabled: false }), { sessionPersistenceEnabled: false, durableRuntimeEnabled: false }, {
+      enabled: { codex: enabled, 'claude-code': enabled }, readVersion
+    });
+
+  it('stays off by default, refused with NOT_SUPPORTED before any version probe', async () => {
+    const readVersion = vi.fn(async () => 'codex-cli 0.178.0');
+    const registry = registryWith(readVersion, false);
+    for (const kind of ['codex', 'claude-code'] as const) {
+      expect(registry.get(kind).capabilities).toMatchObject({ enabled: false, continuable: false, resumesUnfinishedWork: false, sessionHost: 'runner-log' });
+      await expect(registry.admitReady(kind)).rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: `the ${kind} agent runtime is off on this instance` });
+    }
+    expect(readVersion).not.toHaveBeenCalled();
+  });
+
+  it('admits Codex once the agent image reports a supported version, and remembers it', async () => {
+    const readVersion = vi.fn(async (runtime: ManagedCliRuntimeEntry) => `codex-cli ${runtime.supportedVersions.min}\n`);
+    const registry = registryWith(readVersion);
+    expect((await registry.admitReady('codex')).kind).toBe('codex');
+    expect(await registry.get('codex').probe()).toEqual({ kind: 'codex', available: true, version: entry('codex').supportedVersions.min });
+    expect(readVersion).toHaveBeenCalledTimes(1);
+    expect(registry.get('codex').capabilities.modelApis).toEqual(['openai-responses']);
+  });
+
+  it('refuses a version outside the manifest range and an image without the CLI, with fixed reasons', async () => {
+    const outside = registryWith(async (runtime) => runtime.supportedVersions.maxExclusive);
+    await expect(outside.admitReady('codex')).rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/outside the supported range/) });
+    expect(await outside.get('codex').probe()).toMatchObject({ available: false, reasonCode: 'unsupported-version', version: entry('codex').supportedVersions.maxExclusive });
+    const prerelease = registryWith(async () => 'codex-cli 0.178.0-alpha.1');
+    expect(await prerelease.get('codex').probe()).toMatchObject({ available: false, reasonCode: 'unsupported-version' });
+    const missing = registryWith(async (runtime) => {
+      throw new Error(`${runtime.displayName} is not installed in the agent image; rebuild it with INCLUDE_MANAGED_CLI_RUNTIMES=true`);
+    });
+    await expect(missing.admitReady('codex')).rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/not installed in the agent image/) });
+    const broken = registryWith(async () => {
+      throw new Error('docker: daemon unreachable at /var/run/docker.sock');
+    });
+    // No host detail reaches the caller.
+    expect(await broken.get('codex').probe()).toMatchObject({ available: false, reasonCode: 'unavailable', reason: 'Codex CLI could not be checked in the agent image' });
+  });
+
+  it('refuses Claude Code while the Model Gateway has no Anthropic Messages route', async () => {
+    const registry = registryWith(async (runtime) => `${runtime.supportedVersions.min} (Claude Code)`);
+    await expect(registry.admitReady('claude-code')).rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/Anthropic Messages route/) });
+    expect(registry.get('claude-code').capabilities.modelApis).toEqual([]);
+  });
+
+  it('refuses a manifest entry for another port version or runtime, and an enabled engine without one', () => {
+    const codex = entry('codex');
+    expect(() => managedCliAdapter('codex', true, { ...codex, agentRuntimePortVersion: AGENT_RUNTIME_ADAPTER_VERSION + 1 }, async () => '')).toThrow(/port version/);
+    expect(() => managedCliAdapter('claude-code', true, codex, async () => '')).toThrow(/does not describe/);
+    expect(() => managedCliAdapter('codex', true, undefined, undefined)).toThrow(/without a manifest entry/);
+  });
+});
 
 const store = () => new DurableSessionStore({ stateDir: undefined, enabled: false });
 const coding = (sessionPersistenceEnabled = false) => piCodingAdapter({ sessionPersistenceEnabled });
 const durable = (durableRuntimeEnabled = false) => piDurableAdapter(store(), { durableRuntimeEnabled });
+/** The managed CLI engines, off as on a default instance; every registry needs an adapter per public kind. */
+const cli = () => managedCliAdapters(MANAGED_CLI_RUNTIMES_OFF);
 
 describe('AgentRuntimeRegistry', () => {
   it('registers both Pi engines with the coding runtime as the production default', () => {
@@ -30,7 +90,7 @@ describe('AgentRuntimeRegistry', () => {
   });
 
   it('admits an enabled engine and refuses one this instance has turned off', () => {
-    const registry = new AgentRuntimeRegistry([coding(), durable(false)], 'pi-coding');
+    const registry = new AgentRuntimeRegistry([coding(), durable(false), ...cli()], 'pi-coding');
     expect(registry.admit('pi-coding').kind).toBe('pi-coding');
     expect(() => registry.admit('pi-durable')).toThrow(expect.objectContaining({
       code: 'NOT_SUPPORTED', message: 'the pi-durable agent runtime is off on this instance'
@@ -40,36 +100,37 @@ describe('AgentRuntimeRegistry', () => {
   });
 
   it('refuses an engine registered twice', () => {
-    expect(() => new AgentRuntimeRegistry([coding(), durable(), coding()], 'pi-coding')).toThrow(/registered twice/);
+    expect(() => new AgentRuntimeRegistry([coding(), durable(), coding(), ...cli()], 'pi-coding')).toThrow(/registered twice/);
   });
 
   it('refuses to start without an adapter for every known runtime kind', () => {
-    expect(() => new AgentRuntimeRegistry([coding()], 'pi-coding')).toThrow(/without an adapter: pi-durable/);
+    expect(() => new AgentRuntimeRegistry([coding(), ...cli()], 'pi-coding')).toThrow(/without an adapter: pi-durable/);
+    expect(() => new AgentRuntimeRegistry([coding(), durable()], 'pi-coding')).toThrow(/without an adapter: codex, claude-code/);
   });
 
   it('refuses an adapter of an unknown kind or another port version', () => {
     // The casts build adapters the type system rejects on purpose: the registry must refuse them at runtime too.
     const unknownKind = { ...coding(), kind: 'other-runtime' } as unknown as AgentRuntimeAdapter;
-    expect(() => new AgentRuntimeRegistry([coding(), durable(), unknownKind], 'pi-coding')).toThrow(/not a known agent runtime/);
+    expect(() => new AgentRuntimeRegistry([coding(), durable(), unknownKind, ...cli()], 'pi-coding')).toThrow(/not a known agent runtime/);
     const nextVersion = { ...coding(), contractVersion: AGENT_RUNTIME_ADAPTER_VERSION + 1 } as unknown as AgentRuntimeAdapter;
-    expect(() => new AgentRuntimeRegistry([nextVersion, durable()], 'pi-coding')).toThrow(`port version ${AGENT_RUNTIME_ADAPTER_VERSION + 1}`);
+    expect(() => new AgentRuntimeRegistry([nextVersion, durable(), ...cli()], 'pi-coding')).toThrow(`port version ${AGENT_RUNTIME_ADAPTER_VERSION + 1}`);
     // An adapter built against the previous port, without the run-lifecycle methods, is refused too.
     const previousVersion = { ...coding(), contractVersion: AGENT_RUNTIME_ADAPTER_VERSION - 1 } as unknown as AgentRuntimeAdapter;
-    expect(() => new AgentRuntimeRegistry([previousVersion, durable()], 'pi-coding')).toThrow(`port version ${AGENT_RUNTIME_ADAPTER_VERSION - 1}`);
+    expect(() => new AgentRuntimeRegistry([previousVersion, durable(), ...cli()], 'pi-coding')).toThrow(`port version ${AGENT_RUNTIME_ADAPTER_VERSION - 1}`);
   });
 
   it('lists the kinds hosting their sessions in each place by capability', () => {
-    const registry = new AgentRuntimeRegistry([coding(), durable()], 'pi-coding');
+    const registry = new AgentRuntimeRegistry([coding(), durable(), ...cli()], 'pi-coding');
     expect(registry.kindsWithSessionHost('runtime-store')).toEqual(['pi-durable']);
-    expect(registry.kindsWithSessionHost('runner-log')).toEqual(['pi-coding']);
+    expect(registry.kindsWithSessionHost('runner-log')).toEqual(['pi-coding', 'codex', 'claude-code']);
   });
 
   it('refuses a default engine that is turned off', () => {
-    expect(() => new AgentRuntimeRegistry([coding(), durable(false)], 'pi-durable')).toThrow(/must be registered and enabled/);
+    expect(() => new AgentRuntimeRegistry([coding(), durable(false), ...cli()], 'pi-durable')).toThrow(/must be registered and enabled/);
   });
 
   it('reports a runtime kind with no adapter as a runner fault rather than guessing an engine', () => {
-    const registry = new AgentRuntimeRegistry([coding(), durable()], 'pi-coding');
+    const registry = new AgentRuntimeRegistry([coding(), durable(), ...cli()], 'pi-coding');
     expect(() => registry.get('missing' as never)).toThrow(expect.objectContaining({ code: 'INTERNAL_ERROR' }));
   });
 });

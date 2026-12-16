@@ -10,6 +10,7 @@ import { AgentManager, type AgentManagerDependencies } from '../src/agent-manage
 import { DurableCleanupError, DurableSessionStore } from '../src/durable-session-store.js';
 import { piCodingAdapter, piDurableAdapter } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
+import { MANAGED_CLI_RUNTIMES_OFF, managedCliAdapters } from '../src/managed-cli-runtime-adapter.js';
 import { spyingRuntimeRegistry } from './support/agent-runtime-fakes.js';
 import { DockerAgentGatewayControl, type AgentGatewayControl, type AgentLeaseGrant, type AgentLeaseRevocation, type AgentLeaseSettlement } from '../src/agent-gateway-control.js';
 import * as dockerEngine from '../src/docker-engine.js';
@@ -2141,7 +2142,7 @@ describe('AgentManager agent runtime registry', () => {
     const coding = piCodingAdapter({ sessionPersistenceEnabled: false });
     const open = vi.fn(coding.open.bind(coding));
     const durable = piDurableAdapter(new DurableSessionStore({ stateDir: undefined, enabled: false }), { durableRuntimeEnabled: false });
-    const runtimes = new AgentRuntimeRegistry([{ ...coding, open }, durable], 'pi-coding');
+    const runtimes = new AgentRuntimeRegistry([{ ...coding, open }, durable, ...managedCliAdapters(MANAGED_CLI_RUNTIMES_OFF)], 'pi-coding');
     const { manager, record } = setup('network-none', agentsConfig, undefined, { runtimes });
     await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
     await waitForRunning(manager, record);
@@ -2199,13 +2200,39 @@ describe('AgentManager agent runtime registry', () => {
     const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
     const runtimes = new AgentRuntimeRegistry([
       piCodingAdapter({ sessionPersistenceEnabled: false }),
-      piDurableAdapter(sessions, { durableRuntimeEnabled: false })
+      piDurableAdapter(sessions, { durableRuntimeEnabled: false }),
+      ...managedCliAdapters(MANAGED_CLI_RUNTIMES_OFF)
     ], 'pi-coding');
     const { manager, record, launcher, repository } = setup('network-none', durableOn, undefined, { runtimes, durableSessions: sessions });
     await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { runtime: 'pi-durable' })))
       .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: 'the pi-durable agent runtime is off on this instance' });
     expect(launcher.launches).toHaveLength(0);
     expect(repository.findByIdempotency(record.ownerId, record.id, 'spawn-key')).toBeUndefined();
+  });
+
+  it('refuses a managed CLI engine that is off, unusable in the agent image, or on a profile API it cannot speak', async () => {
+    const offSetup = setup('network-none');
+    for (const runtime of ['codex', 'claude-code'] as const) {
+      await expect(offSetup.manager.dispatch(offSetup.record.ownerId, offSetup.record, 'agent_spawn', spawnInput(offSetup.record, { runtime })))
+        .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: `the ${runtime} agent runtime is off on this instance` });
+    }
+    const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
+    const onWith = (version: string) => new AgentRuntimeRegistry([
+      piCodingAdapter({ sessionPersistenceEnabled: false }),
+      piDurableAdapter(sessions, { durableRuntimeEnabled: false }),
+      ...managedCliAdapters({ enabled: { codex: true, 'claude-code': true }, readVersion: async () => version })
+    ], 'pi-coding');
+    const unsupported = setup('network-none', agentsConfig, undefined, { runtimes: onWith('codex-cli 9.0.0'), durableSessions: sessions });
+    await expect(unsupported.manager.dispatch(unsupported.record.ownerId, unsupported.record, 'agent_spawn', spawnInput(unsupported.record, { runtime: 'codex' })))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/outside the supported range/) });
+    // The default test profile speaks chat completions; Codex drives only the Responses API.
+    const supported = setup('network-none', agentsConfig, undefined, { runtimes: onWith('codex-cli 0.178.0'), durableSessions: sessions });
+    await expect(supported.manager.dispatch(supported.record.ownerId, supported.record, 'agent_spawn', spawnInput(supported.record, { runtime: 'codex' })))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/speaks openai-responses and the profile uses openai-completions/) });
+    for (const { launcher, repository, record } of [offSetup, unsupported, supported]) {
+      expect(launcher.launches).toHaveLength(0);
+      expect(repository.findByIdempotency(record.ownerId, record.id, 'spawn-key')).toBeUndefined();
+    }
   });
 
   it('projects and finishes an agent whose stored runtime this release does not know, as before', async () => {

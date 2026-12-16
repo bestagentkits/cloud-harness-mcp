@@ -9,6 +9,14 @@ import { piRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { applySqliteMigrations, SQLITE_MIGRATIONS } from '@earendil-works/pi-durable/storage/sqlite';
 import { openNodeSqliteDatabase } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { DurableSessionStore, type DurableSessionStoreOptions, type DurableStorageBackendLoader } from '../src/durable-session-store.js';
+import { managedCliAdapters, type ManagedCliRuntimeOptions } from '../src/managed-cli-runtime-adapter.js';
+
+/** Both managed CLI engines on, with an agent image whose CLIs report a supported version. */
+const MANAGED_CLI_ON: ManagedCliRuntimeOptions = {
+  enabled: { codex: true, 'claude-code': true },
+  readVersion: async (entry) => `${entry.command} ${entry.supportedVersions.min}`
+};
+const managedCli = (kind: 'codex' | 'claude-code') => managedCliAdapters(MANAGED_CLI_ON).find((adapter) => adapter.kind === kind)!;
 
 const AGENT = `agent_${'a'.repeat(24)}`;
 const UNKNOWN_LINEAGE = `agent_${'u'.repeat(24)}`;
@@ -114,7 +122,10 @@ const ENGINES: EngineFixture[] = [
     build: async () => piDurableAdapter(await durableStore(), { durableRuntimeEnabled: true }),
     withPendingWork: async () => piDurableAdapter(await durableStore({ loader: pendingWorkLoader }), { durableRuntimeEnabled: true }),
     withSealedLineage: async (lineageRootId) => piDurableAdapter(await sealedDurableStore(lineageRootId), { durableRuntimeEnabled: true })
-  }
+  },
+  // The managed CLI drivers translate native events into runner records inside the agent container.
+  { name: 'codex', isDefault: false, nativeProtocol: true, build: async () => managedCli('codex') },
+  { name: 'claude-code', isDefault: false, nativeProtocol: true, build: async () => managedCli('claude-code') }
 ];
 describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, build, isDefault, nativeProtocol, withPendingWork, withSealedLineage }) => {
   const fresh = { agentId: AGENT, lineageRootId: AGENT, epoch: 1, depth: 0 };
@@ -132,7 +143,7 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
   });
 
   it('is registered in the production registry under its kind', async () => {
-    const registry = piRuntimeRegistry(await durableStore(), { sessionPersistenceEnabled: true, durableRuntimeEnabled: true });
+    const registry = piRuntimeRegistry(await durableStore(), { sessionPersistenceEnabled: true, durableRuntimeEnabled: true }, MANAGED_CLI_ON);
     expect(registry.get(kindOf(name)).kind).toBe(name);
     expect(registry.isDefault(kindOf(name))).toBe(isDefault);
   });
@@ -159,13 +170,20 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
   it('probes as available while enabled, without claiming state, and names a lineage native session by its host', async () => {
     const engine = await build();
     const probe = await engine.probe();
-    expect(probe).toMatchObject({ kind: name, available: true });
+    // An enabled engine is available unless it speaks no model API the gateway routes.
+    const available = engine.capabilities.modelApis === undefined || engine.capabilities.modelApis.length > 0;
+    expect(probe).toMatchObject({ kind: name, available });
     // A reason is given exactly when the engine is unavailable.
-    expect(probe.reasonCode).toBeUndefined();
-    expect(probe.reason).toBeUndefined();
+    if (available) {
+      expect(probe.reasonCode).toBeUndefined();
+      expect(probe.reason).toBeUndefined();
+    } else {
+      expect(probe.reasonCode).toBe('unavailable');
+      expect(probe.reason).toEqual(expect.any(String));
+    }
     expect(probe.nativeSession).toBeUndefined();
     expect(await engine.probe(AGENT)).toMatchObject({
-      kind: name, available: true, nativeSession: { host: engine.capabilities.sessionHost, lineageRootId: AGENT }
+      kind: name, available, nativeSession: { host: engine.capabilities.sessionHost, lineageRootId: AGENT }
     });
     // Probing claims nothing: a run can still open the lineage afterwards.
     const session = await engine.open(fresh);
@@ -234,7 +252,14 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
   });
   it('carries a continuation into its start record as its capabilities declare', async () => {
     const engine = await build();
-    expect(engine.capabilities.continuable).toBe(true);
+    if (!engine.capabilities.continuable) {
+      // An engine that is never continued keeps no session to replay or resume.
+      expect(engine.capabilities.resumesUnfinishedWork).toBe(false);
+      const session = await engine.open(fresh);
+      expect(session.startRecord(BASE)).not.toHaveProperty('session');
+      expect(session.startRecord(BASE)).not.toHaveProperty('durableResume');
+      return;
+    }
     const sessionLog = { messages: [{ role: 'user', content: 'earlier' }], headSha256: 'a'.repeat(64) };
     for (const resume of ['continue', 'abort'] as const) {
       const session = await engine.open({ agentId: SUCCESSOR, lineageRootId: AGENT, epoch: 1, depth: 1, resume, sessionLog });
