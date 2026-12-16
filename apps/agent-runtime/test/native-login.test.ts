@@ -175,4 +175,27 @@ describe('provider egress proxy', () => {
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
     }
   });
+
+  it('refuses tunnels over the connection cap and ends a setup that outlasts the connect timeout', async () => {
+    const hanging = async (): Promise<{ address: string }[]> => await new Promise(() => undefined);
+    const proxy = createProviderEgressProxy(allowed, hanging, { maxConnections: 1, connectTimeoutMs: 300, idleTimeoutMs: 1_000 }) as unknown as Server;
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const port = (proxy.address() as AddressInfo).port;
+    const open = (): { reply: Promise<string> } => {
+      const socket = connect(port, '127.0.0.1', () => socket.write('CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\n\r\n'));
+      let reply = '';
+      socket.on('data', (chunk: Buffer) => { reply += chunk.toString('utf8'); });
+      return { reply: new Promise((resolve) => { socket.on('close', () => resolve(reply)); socket.on('error', () => resolve(reply)); }) };
+    };
+    try {
+      const first = open();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await open().reply).toMatch(/^HTTP\/1\.1 503/u);
+      expect(await first.reply).toMatch(/^HTTP\/1\.1 504/u);
+      // The slot is free again once the timed-out tunnel closed.
+      expect(await open().reply).toMatch(/^HTTP\/1\.1 504/u);
+    } finally {
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+  });
 });

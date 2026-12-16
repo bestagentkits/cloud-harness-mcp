@@ -693,6 +693,17 @@ export class AgentStateRepository {
       VALUES (?, ?, ?, ?, ?, ?)`).run(input.agentId, input.generation, input.ownerId, input.workspaceId, JSON.stringify(record), input.now);
   }
 
+  /** The owner's unfinished agents whose run record binds them to one native-login connection. */
+  listActiveNativeRuns(ownerId: string, connectionId: string): AgentRecord[] {
+    const rows = this.database.prepare(`SELECT a.* FROM agents a
+      JOIN agent_run_records r ON r.agent_id=a.id AND r.workspace_id=a.workspace_id AND r.owner_id=a.owner_id
+      WHERE a.owner_id=? AND a.status IN ('SPAWNING','RUNNING','CANCELLING')
+        AND json_extract(r.record_json, '$.credentialMode')='native-subscription'
+        AND json_extract(r.record_json, '$.connectionRef')=?
+      ORDER BY a.created_at ASC, a.id ASC`).all(ownerId, connectionId) as AgentRow[];
+    return rows.map(agentFromRow);
+  }
+
   /** The run record of one owned agent generation; undefined when none, or one this release cannot read. */
   findRunRecord(ownerId: string, workspaceId: string, agentId: string, generation: number): AgentRunRecord | undefined {
     const row = this.database.prepare('SELECT record_json FROM agent_run_records WHERE owner_id=? AND workspace_id=? AND agent_id=? AND generation=?')

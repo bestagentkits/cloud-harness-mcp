@@ -126,6 +126,7 @@ function assertUsable(connection: AccountConnection, runtimeKind: AccountRuntime
  * owner's connection on every call, so a revocation applies to the next run at once.
  */
 export class CredentialBroker {
+  private readonly endedListeners = new Set<(principalId: string, connectionId: string) => void>();
   private readonly connections: RuntimeAccountConnectionStore;
   private readonly credentials: ModelCredentialResolver;
   private readonly nativeHomeRoot: string;
@@ -262,8 +263,20 @@ export class CredentialBroker {
    * Revokes the connection for every later run, then removes its native home. The revocation
    * stands even when the removal fails; the result says so and `cleanupNativeHome` retries it.
    */
+  /** Registers a callback run after a connection is revoked or deleted, so running agents on it end. */
+  onConnectionEnded(listener: (principalId: string, connectionId: string) => void): void {
+    this.endedListeners.add(listener);
+  }
+
+  private notifyEnded(principalId: string, connectionId: string): void {
+    for (const listener of this.endedListeners) {
+      try { listener(principalId, connectionId); } catch { /* one listener's failure never undoes the revocation */ }
+    }
+  }
+
   revoke(principalId: string, connectionId: string, expectedGrantRevision: number): RuntimeConnectionRevocation {
     const revoked = this.connections.revoke(principalId, connectionId, expectedGrantRevision);
+    this.notifyEnded(principalId, revoked.connectionId);
     try {
       this.removeNativeHome(principalId, revoked.connectionId);
       return { connection: revoked, cleanupPending: false };
@@ -284,6 +297,7 @@ export class CredentialBroker {
     const current = this.connections.getAtRevision(principalId, connectionId, expectedGrantRevision);
     this.removeNativeHome(principalId, current.connectionId);
     this.connections.delete(principalId, connectionId, expectedGrantRevision);
+    this.notifyEnded(principalId, current.connectionId);
   }
 
   private assertNativeEnabled(runtime: ManagedCliRuntimeId): void {

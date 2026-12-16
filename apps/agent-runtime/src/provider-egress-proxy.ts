@@ -69,28 +69,63 @@ function refuse(socket: Socket, status: string): void {
   socket.end(`HTTP/1.1 ${status}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n`);
 }
 
-export function createProviderEgressProxy(allowed: ReadonlySet<string>, resolve: Resolver = defaultResolver): http.Server {
+export interface ProviderEgressLimits {
+  /** Tunnels open at once; a further CONNECT is refused with 503. */
+  readonly maxConnections: number;
+  /** Time allowed to resolve and reach the provider before the tunnel is refused. */
+  readonly connectTimeoutMs: number;
+  /** A tunnel with no traffic in either direction for this long is closed. */
+  readonly idleTimeoutMs: number;
+}
+
+export const DEFAULT_EGRESS_LIMITS: ProviderEgressLimits = Object.freeze({ maxConnections: 64, connectTimeoutMs: 15_000, idleTimeoutMs: 300_000 });
+
+export function createProviderEgressProxy(
+  allowed: ReadonlySet<string>,
+  resolve: Resolver = defaultResolver,
+  limits: ProviderEgressLimits = DEFAULT_EGRESS_LIMITS
+): http.Server {
+  let open = 0;
   const server = http.createServer((_request, response) => {
     response.writeHead(403, { 'Content-Type': 'text/plain', Connection: 'close' });
     response.end('Forbidden: only HTTPS tunnels to the provider hosts are permitted\n');
   });
   server.on('connect', (request: http.IncomingMessage, client: Socket, head: Buffer) => {
     client.on('error', () => client.destroy());
+    if (open >= limits.maxConnections) {
+      refuse(client, '503 Service Unavailable');
+      return;
+    }
+    open += 1;
+    client.once('close', () => { open -= 1; });
+    // Until the tunnel is up, the whole setup must finish within the connect timeout.
+    const deadline = setTimeout(() => {
+      if (client.writable) refuse(client, '504 Gateway Timeout');
+      client.destroy();
+    }, limits.connectTimeoutMs);
+    client.once('close', () => clearTimeout(deadline));
     void (async () => {
       const address = await resolveTarget(request.url ?? '', allowed, resolve);
+      if (client.destroyed) return;
       if (address === undefined) {
+        clearTimeout(deadline);
         refuse(client, '403 Forbidden');
         return;
       }
       const upstream = connect({ host: address, port: 443 }, () => {
+        clearTimeout(deadline);
         client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (head.length > 0) upstream.write(head);
+        // Either side idle for the idle timeout ends the tunnel.
+        client.setTimeout(limits.idleTimeoutMs, () => client.destroy());
+        upstream.setTimeout(limits.idleTimeoutMs, () => upstream.destroy());
         client.pipe(upstream).pipe(client);
       });
       upstream.on('error', () => {
         if (client.writable) refuse(client, '502 Bad Gateway');
         client.destroy();
       });
+      upstream.on('close', () => client.destroy());
       client.on('close', () => upstream.destroy());
     })();
   });

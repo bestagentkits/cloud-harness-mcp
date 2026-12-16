@@ -47,7 +47,7 @@ export function nativeLoginWiring(
  */
 export function nativeLoginPort(
   flags: RuntimeAccountFlags,
-  broker: Pick<CredentialBroker, 'nativeHomeForRun'>,
+  broker: Pick<CredentialBroker, 'nativeHomeForRun'> & Partial<Pick<CredentialBroker, 'onConnectionEnded'>>,
   ensureEgress: () => Promise<void>
 ): AgentNativeLoginPort {
   const enabledRuntime = (runtime: AgentRuntimeKind): ManagedCliRuntimeId => {
@@ -61,6 +61,7 @@ export function nativeLoginPort(
   return {
     assertEnabled: (runtime) => { enabledRuntime(runtime); },
     homeForRun: (ownerId, connectionId, runtime) => broker.nativeHomeForRun(ownerId, connectionId, enabledRuntime(runtime)),
-    ensureEgress
+    ensureEgress,
+    onConnectionEnded: (listener) => broker.onConnectionEnded?.(listener)
   };
 }

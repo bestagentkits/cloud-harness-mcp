@@ -2908,8 +2908,17 @@ exception is narrow and off by default:
   bridge (`AGENT_NATIVE_LOGIN_EGRESS_NETWORK`: not internal, no IPv6, no
   inter-container traffic). It tunnels only HTTPS `CONNECT` on port 443, only
   to that runtime's exact provider hosts (no subdomains, no IP literals), and
-  only to public IPv4 addresses. The agent container has no route to anything
-  else and no DNS of its own.
+  only to public IPv4 addresses. It holds at most 64 tunnels at once, refuses
+  a tunnel that is not established within 15 seconds, and closes one idle for
+  5 minutes. The agent container has no route to anything else and no DNS of
+  its own.
+- **Revocation ends running agents.** Revoking or deleting a connection makes
+  the runner cancel every unfinished agent whose run record names it, through
+  the normal cancel path: the agent container and its egress proxy are
+  terminated and removed, and the agent ends `CANCELLED` with the cleanup
+  reason "the native login connection this agent ran on was revoked". The
+  run's home is then removed with the connection. An agent between the
+  spawn and the launch fails at the launch-time check instead.
 - **Attested per start, fail closed.** Before the reservation, the runner
   creates the shared egress bridge if it is missing, then checks that it has
   that shape and was created by this runner. Before the agent container exists, it inspects the started proxy:

@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { HarnessError, RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentManager } from '../src/agent-manager.js';
+import { NATIVE_LOGIN_REVOKED_REASON, AgentManager } from '../src/agent-manager.js';
 import { nativeLoginPort } from '../src/native-login.js';
 import { DurableSessionStore } from '../src/durable-session-store.js';
 import { piCodingAdapter, piDurableAdapter } from '../src/agent-runtime-adapter.js';
@@ -62,7 +62,8 @@ class FakeLauncher implements AgentLauncher {
     const process = { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() } as unknown as ChildProcessWithoutNullStreams;
     return { process, exited: Promise.withResolvers<{ code: number | null; signal: NodeJS.Signals | null }>().promise };
   }
-  async cleanup(): Promise<void> {}
+  readonly cleanups: string[] = [];
+  async cleanup(spec: { containerName: string }): Promise<void> { this.cleanups.push(spec.containerName); }
   async inspect(): Promise<{ container: boolean; network: boolean }> { return { container: false, network: false }; }
 }
 
@@ -136,7 +137,7 @@ function setup(options: { flag?: boolean; port?: boolean; egressFails?: boolean;
     const response = await manager.dispatch(ownerId, record, 'agent_status', { workspaceId: record.id, idempotencyKey: 'spawn-key' });
     return (response.data as { agentId: string }).agentId;
   };
-  return { store, ownerId, record, manager, launcher, gateway, repository, connect, spawn, nothingStarted, running, ensureEgress, homeRoot };
+  return { store, ownerId, record, manager, launcher, gateway, repository, connect, spawn, nothingStarted, running, ensureEgress, homeRoot, broker };
 }
 
 describe('agent_spawn with a native subscription login', () => {
@@ -215,6 +216,25 @@ describe('agent_spawn with a native subscription login', () => {
     });
     expect(context.launcher.launches).toHaveLength(0);
     expect(context.gateway.issued).toHaveLength(0);
+  });
+
+  it('cancels and cleans up a running agent when its connection is revoked, and records why', async () => {
+    const context = setup();
+    const connection = context.connect(context.ownerId);
+    const other = context.connect(context.ownerId);
+    await context.spawn({ accountConnectionId: connection.connectionId });
+    const agentId = await context.running();
+    // Revoking an unrelated connection leaves the agent running.
+    context.broker.revoke(context.ownerId, other.connectionId, other.grantRevision);
+    let status = await context.manager.dispatch(context.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId });
+    expect(status.data).toMatchObject({ status: 'RUNNING' });
+    context.broker.revoke(context.ownerId, connection.connectionId, connection.grantRevision);
+    await vi.waitFor(async () => {
+      status = await context.manager.dispatch(context.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId });
+      expect(status.data).toMatchObject({ status: 'CANCELLED' });
+    });
+    expect(JSON.stringify(status.data)).toContain(NATIVE_LOGIN_REVOKED_REASON);
+    expect(context.launcher.cleanups).toContain(context.launcher.launches[0]!.containerName);
   });
 
   it('records an API-key codex run with no connection and no mount', async () => {

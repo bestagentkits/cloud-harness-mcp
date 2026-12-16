@@ -129,7 +129,12 @@ export interface AgentNativeLoginPort {
   homeForRun(ownerId: string, connectionId: string, runtime: AgentRuntimeKind): NativeCredentialHome;
   /** Attests that the provider egress profile can be provided; throws DEPENDENCY_EGRESS_UNAVAILABLE. */
   ensureEgress(): Promise<void>;
+  /** Registers the callback run whenever a connection is revoked or deleted. */
+  onConnectionEnded?(listener: (ownerId: string, connectionId: string) => void): void;
 }
+
+/** The cleanup reason of an agent ended because its native login was revoked or deleted. */
+export const NATIVE_LOGIN_REVOKED_REASON = 'the native login connection this agent ran on was revoked';
 
 function nativeLoginDisabled(): HarnessError {
   return new HarnessError('FEATURE_DISABLED', 'native subscription login is not enabled on this instance', 403, false);
@@ -612,6 +617,10 @@ export class AgentManager {
     this.gateway = dependencies.gateway ?? new DockerAgentGatewayControl();
     this.launcher = dependencies.launcher ?? new DockerAgentLauncher(this.gateway, store.instanceId());
     this.now = dependencies.now ?? Date.now;
+    // A revoked or deleted login ends every agent still running on it, through the normal cancel path.
+    dependencies.nativeLogin?.onConnectionEnded?.((ownerId, connectionId) => {
+      void this.cancelForConnection(ownerId, connectionId).catch(() => undefined);
+    });
     // The ledger shares the state database so that admission commits atomically with the spawn.
     this.spendLedger = dependencies.spendLedger ?? new ModelSpendLedger(store.database);
     this.eventStore = dependencies.eventStore ?? new AgentEventStore(this.repository);
@@ -2810,6 +2819,13 @@ export class AgentManager {
     claim();
     void settle(claim).then(() => resolveSettlement(), (error: unknown) => { rejectSettlement(error); });
     return settlement;
+  }
+
+  /** Cancels, terminates and cleans up every unfinished agent bound to one native-login connection. */
+  async cancelForConnection(ownerId: string, connectionId: string): Promise<void> {
+    for (const record of this.repository.listActiveNativeRuns(ownerId, connectionId)) {
+      await this.cancelOne(record, NATIVE_LOGIN_REVOKED_REASON, 'CANCELLED');
+    }
   }
 
   private async cancelOne(
