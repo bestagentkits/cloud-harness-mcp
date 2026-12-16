@@ -19,6 +19,8 @@ COPY --from=build --chmod=0444 /app/package.json /app/package-lock.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build --chmod=0444 /app/apps/runner/package.json ./apps/runner/package.json
 COPY --from=build /app/apps/runner/dist ./apps/runner/dist
+# The managed CLI compatibility manifest the runner reads when a managed CLI engine is enabled.
+COPY --chmod=0444 apps/runner/managed-cli-runtimes.json ./apps/runner/managed-cli-runtimes.json
 COPY --from=build --chmod=0444 /app/packages/contracts/package.json ./packages/contracts/package.json
 COPY --from=build /app/packages/contracts/dist ./packages/contracts/dist
 EXPOSE 3001

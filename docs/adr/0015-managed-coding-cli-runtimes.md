@@ -136,8 +136,7 @@ build argument (default `false`) installs the CLIs from
 `docker/managed-cli-runtimes/package-lock.json`, runs `npm audit signatures`,
 and smoke-checks `--version` against the manifest without network. The
 runner's `assertManagedCliVersionSupported` guard is provided for the session
-adapters (PR 4), whose version probe will call it before a session starts;
-nothing calls it yet. The CLIs stay disabled and outside the public runtime kinds.
+adapters, whose version probe calls it before a session starts.
 
 Runtime credentials followed, runner-side only. `RuntimeAccountConnectionStore`
 (`apps/runner/src/runtime-account-connection-store.ts`) keeps per-owner
@@ -152,9 +151,20 @@ isolated credential home per connection. Organization credentials are refused
 until member grants exist. Nothing wires the broker into an operation yet, so
 no reachable behaviour or credential surface changes; the
 `docs/security-model.md` and `AGENTS.md` exception for decision 6b lands with
-the session adapters that mount the home. The remaining parts of #397 are
-session adapters (public kinds plus flags), Dashboard and MCP surfaces, and the
-upstream watcher with upgrade canary and rollback.
+the session adapters that mount the home.
+
+The session adapters followed in two parts. The first registers `codex` and
+`claude-code` as public runtime kinds behind default-off instance flags, widens
+the stored runtime constraint (state schema v19), and runs API-key mode end to
+end: the runner probes the CLI version in the agent image before admission, and
+the agent container drives one noninteractive CLI turn whose model calls go
+through a loopback relay to the Model Gateway and whose tool calls go through
+an MCP bridge onto the existing proxy tool requests. Claude Code stays refused
+until the Model Gateway routes the Anthropic Messages API. Still to come: the
+per-run record of the CLI version and adapter revision, AccountConnection
+selection through the `CredentialBroker`, native-login mounts with the provider
+egress profile and the decision 6b security exception, the Dashboard and MCP
+surfaces, and the upstream watcher with upgrade canary and rollback.
 
 ## Consequences
 

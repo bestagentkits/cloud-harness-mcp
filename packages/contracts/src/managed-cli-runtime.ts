@@ -3,9 +3,9 @@ import { z } from 'zod';
 /**
  * Official coding CLIs the runner may run as managed agent runtimes (ADR 0015).
  *
- * These ids are deliberately separate from `AgentRuntimeKindSchema`: a kind joins that public
- * enum only together with its registered engine adapter and a default-off feature flag, because
- * the runtime registry refuses to start while a public kind has no adapter.
+ * Each id is also a public `AgentRuntimeKindSchema` kind: it joined that enum together with its
+ * registered engine adapter and a default-off instance flag. A future managed CLI is added here
+ * first and joins the public kinds only in the change that registers its adapter.
  */
 export const ManagedCliRuntimeIdSchema = z.enum(['codex', 'claude-code']);
 export type ManagedCliRuntimeId = z.infer<typeof ManagedCliRuntimeIdSchema>;

@@ -11,6 +11,8 @@ import type { z } from 'zod';
  */
 export type GuidanceClient = z.infer<typeof ContextClientSchema>;
 export type GuidanceProfile = GuidanceClient;
+/** The repository guidance an `agent_spawn` gets when it names none; a guidance format, not an agent engine. */
+export const DEFAULT_AGENT_GUIDANCE_PROFILE: GuidanceProfile = 'codex';
 
 /** Upper bound on composed guidance, before the per-agent input-token share is applied. */
 export const REPOSITORY_GUIDANCE_MAX_BYTES = 65_536;

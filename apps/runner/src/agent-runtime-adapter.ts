@@ -116,7 +116,15 @@ export interface AgentRuntimeCapabilities {
   readonly sessionHost: 'runner-log' | 'runtime-store';
   /** Whether a continuation resumes, or explicitly aborts, its predecessor's unfinished work. */
   readonly resumesUnfinishedWork: boolean;
+  /**
+   * The Model Gateway wire APIs the engine can drive, for an engine that speaks only some of them;
+   * absent means every API a model profile may name. A spawn whose profile names another is refused.
+   */
+  readonly modelApis?: readonly AgentModelApi[] | undefined;
 }
+
+/** The Model Gateway wire API a model profile names. */
+export type AgentModelApi = AgentStartRecord['model']['api'];
 
 export interface AgentRuntimeAdapter {
   readonly contractVersion: typeof AGENT_RUNTIME_ADAPTER_VERSION;
@@ -147,11 +155,14 @@ export const PI_DEFAULT_RUNTIME: AgentRuntimeKind = 'pi-coding';
 
 /**
  * Where each shipped engine keeps its sessions. Storage that runs before the registry is wired
- * reads this; the registry's adapters declare the same values in their capabilities.
+ * reads this; the registry's adapters declare the same values in their capabilities. The managed
+ * CLI engines persist no session and record nothing in the runner's log.
  */
 export const PI_SESSION_HOSTS: Readonly<Record<AgentRuntimeKind, AgentRuntimeCapabilities['sessionHost']>> = Object.freeze({
   'pi-coding': 'runner-log',
-  'pi-durable': 'runtime-store'
+  'pi-durable': 'runtime-store',
+  codex: 'runner-log',
+  'claude-code': 'runner-log'
 });
 
 /** The kinds whose sessions live in a runner-side store, from a kind-to-session-host declaration. */
@@ -159,8 +170,12 @@ export function runtimeStoreKindsOf(hosts: Readonly<Record<AgentRuntimeKind, Age
   return (Object.keys(hosts) as AgentRuntimeKind[]).filter((kind) => hosts[kind] === 'runtime-store');
 }
 
-/** The run lifecycle both Pi engines share: one JSON-lines record per start, message or cancel, and events read as emitted. */
-const piRunLifecycle: Pick<AgentRuntimeSession, 'startRun' | 'observe' | 'command'> = Object.freeze({
+/**
+ * The run lifecycle of every engine whose agent container speaks the runner protocol: one JSON-lines
+ * record per start, message or cancel, and events read as emitted. A managed CLI engine translates
+ * its CLI's native events into runner records inside the agent container, so it shares it too.
+ */
+export const runnerProtocolLifecycle: Pick<AgentRuntimeSession, 'startRun' | 'observe' | 'command'> = Object.freeze({
   startRun: (transport: AgentRuntimeTransport, start: AgentStartRecord) => transport.send(start),
   observe: (output: AgentOutputRecord) => output,
   command(transport: AgentRuntimeTransport, command: AgentRuntimeCommand) {
@@ -197,7 +212,7 @@ export function piCodingAdapter(options: Pick<PiRuntimeOptions, 'sessionPersiste
       const sessionLog = run.sessionLog;
       return {
         kind: 'pi-coding',
-        ...piRunLifecycle,
+        ...runnerProtocolLifecycle,
         // Appended last and only for a persisting agent, so every other start record is unchanged.
         startRecord: (base) => sessionLog ? { ...base, session: { messages: sessionLog.messages, headSha256: sessionLog.headSha256 } } : base,
         async handleStorage(request) {
@@ -240,7 +255,7 @@ export function piDurableAdapter(store: DurableSessionStore, options: Pick<PiRun
       const resume = run.resume;
       return {
         kind: 'pi-durable',
-        ...piRunLifecycle,
+        ...runnerProtocolLifecycle,
         startRecord: (base) => ({ ...base, runtime: 'pi-durable', ...(resume ? { durableResume: resume } : {}) }),
         async handleStorage(request) {
           const response = await store.handle(claim, request, run.sessionBudget);

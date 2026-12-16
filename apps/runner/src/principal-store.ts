@@ -1281,7 +1281,84 @@ export function migratePrincipalSchema(database: DatabaseSync): void {
       database.exec('PRAGMA foreign_keys = ON;');
     }
   }
-  if (version !== 18) throw new Error(`unsupported state schema version ${version}`);
+  if (version === 18) {
+    // The managed official CLI engines become agent runtimes. SQLite cannot alter a CHECK, so the
+    // agents table is rebuilt with the wider one; its rows, columns and indexes are unchanged.
+    database.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      transaction(database, () => {
+        rebuildAgentsRuntimeCheck(database, AGENTS_RUNTIME_CHECK_V17, AGENTS_RUNTIME_CHECK_V19);
+        database.exec('UPDATE schema_meta SET version = 19;');
+        const fkViolations = database.prepare('PRAGMA foreign_key_check').all();
+        if (fkViolations.length > 0) {
+          throw new Error(`foreign key integrity check failed after schema v19 migration: ${JSON.stringify(fkViolations)}`);
+        }
+      });
+      version = 19;
+    } finally {
+      database.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+  if (version !== 19) throw new Error(`unsupported state schema version ${version}`);
+}
+
+/** The agents.runtime constraint from schema v17, and the wider one v19 adds the managed CLI engines to. */
+const AGENTS_RUNTIME_CHECK_V17 = "CHECK(runtime IN ('pi-coding', 'pi-durable'))";
+const AGENTS_RUNTIME_CHECK_V19 = "CHECK(runtime IN ('pi-coding', 'pi-durable', 'codex', 'claude-code'))";
+
+/**
+ * Rebuilds the agents table with one runtime CHECK swapped for another, keeping the stored
+ * definition otherwise byte for byte, every row, and every index. Callers run it inside a
+ * transaction with foreign keys off, so the tables that reference agents keep their rows, and
+ * check foreign keys before commit.
+ */
+function rebuildAgentsRuntimeCheck(database: DatabaseSync, from: string, to: string): void {
+  const table = database.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='agents'").get() as { sql: string } | undefined;
+  if (!table || table.sql.split(from).length !== 2) {
+    throw new Error('the agents table does not carry the expected runtime constraint; refusing to rebuild it');
+  }
+  const indexes = database.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='agents' AND sql IS NOT NULL ORDER BY name").all() as Array<{ sql: string }>;
+  const rebuilt = table.sql.replace(from, to).replace(/^CREATE TABLE\s+(?:"agents"|agents)(?=\s*\()/u, 'CREATE TABLE agents_rebuild');
+  if (!rebuilt.startsWith('CREATE TABLE agents_rebuild')) throw new Error('the agents table definition has an unexpected form; refusing to rebuild it');
+  database.exec(rebuilt);
+  database.exec(`
+    INSERT INTO agents_rebuild SELECT * FROM agents;
+    DROP TABLE agents;
+    ALTER TABLE agents_rebuild RENAME TO agents;
+  `);
+  for (const index of indexes) database.exec(index.sql);
+}
+
+/**
+ * Agents on a managed CLI engine have no v18 representation. With consent they are kept as
+ * finished records of the default engine, which loses which engine ran them; no such agent is
+ * running while the runner is stopped for a downgrade, and none was ever continuable.
+ */
+export function downgradeStateSchemaToV18(database: DatabaseSync, allowDataLoss = false): void {
+  const version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
+  if (version !== 19) throw new Error(`state schema must be version 19 before downgrade, got ${version}`);
+  if (!allowDataLoss) assertNoManagedCliAgents(database);
+  database.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    transaction(database, () => {
+      database.exec("UPDATE agents SET runtime='pi-coding' WHERE runtime IN ('codex', 'claude-code');");
+      rebuildAgentsRuntimeCheck(database, AGENTS_RUNTIME_CHECK_V19, AGENTS_RUNTIME_CHECK_V17);
+      database.exec('UPDATE schema_meta SET version = 18;');
+      const fkViolations = database.prepare('PRAGMA foreign_key_check').all();
+      if (fkViolations.length > 0) {
+        throw new Error(`foreign key integrity check failed after schema v18 downgrade: ${JSON.stringify(fkViolations)}`);
+      }
+    });
+  } finally {
+    database.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+function assertNoManagedCliAgents(database: DatabaseSync): void {
+  const count = (database.prepare("SELECT count(*) as count FROM agents WHERE runtime IN ('codex', 'claude-code')").get() as { count: number }).count;
+  if (count > 0) {
+    throw new Error('cannot downgrade state schema to v18: agents of a managed CLI runtime exist (allowDataLoss required)');
+  }
 }
 
 /**
@@ -1403,14 +1480,17 @@ function repairImportedMemoryMirrors(database: DatabaseSync): void {
  */
 export function downgradeStateSchemaToV17(database: DatabaseSync, allowDataLoss = false): void {
   const version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
-  if (version !== 18) throw new Error(`state schema must be version 18 before downgrade, got ${version}`);
+  if (version !== 19 && version !== 18) throw new Error(`state schema must be version 18 before downgrade, got ${version}`);
   const unrepresentable = "kind IN ('note','runbook') OR (scope='repository' AND source_memory_id IS NULL)";
+  // Every refusal check runs before stepping down from the head, so a refused downgrade leaves it untouched.
+  if (version === 19 && !allowDataLoss) assertNoManagedCliAgents(database);
   if (!allowDataLoss) {
     const count = (database.prepare(`SELECT count(*) as count FROM knowledge_items WHERE ${unrepresentable}`).get() as { count: number }).count;
     if (count > 0) {
       throw new Error('cannot downgrade state schema to v17: note, runbook or repository knowledge exists (allowDataLoss required)');
     }
   }
+  if (version === 19) downgradeStateSchemaToV18(database, allowDataLoss);
   database.exec('PRAGMA foreign_keys = OFF;');
   try {
     transaction(database, () => {
@@ -1467,7 +1547,7 @@ function assertNoDurableAgents(database: DatabaseSync): void {
 export function downgradeStateSchemaToV16(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // Every refusal check runs before stepping down from the head, so a refused downgrade leaves it untouched.
-  if (version === 18) {
+  if (version === 19 || version === 18) {
     if (!allowDataLoss) assertNoDurableAgents(database);
     downgradeStateSchemaToV17(database, allowDataLoss);
     version = 17;
@@ -1492,7 +1572,7 @@ export function downgradeStateSchemaToV16(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV15(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The receipt check runs before stepping down from the head, so a refused downgrade leaves it untouched.
-  if (version === 18 || version === 17) {
+  if (version === 19 || version === 18 || version === 17) {
     if (!allowDataLoss) assertNoReceipts(database);
     downgradeStateSchemaToV16(database, allowDataLoss);
     version = 16;
@@ -1544,7 +1624,7 @@ export function downgradeStateSchemaToV14(database: DatabaseSync, allowDataLoss 
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first. The
   // session check runs before that step, so a refused downgrade leaves the head schema untouched.
-  if (version === 18 || version === 17 || version === 16) {
+  if (version === 19 || version === 18 || version === 17 || version === 16) {
     if (!allowDataLoss) assertNoPersistedSessions(database);
     downgradeStateSchemaToV15(database, allowDataLoss);
     version = 15;
@@ -1567,7 +1647,7 @@ export function downgradeStateSchemaToV14(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV13(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15) {
     downgradeStateSchemaToV14(database, allowDataLoss);
     version = 14;
   }
@@ -1584,7 +1664,7 @@ export function downgradeStateSchemaToV13(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV12(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14) {
     downgradeStateSchemaToV13(database, allowDataLoss);
     version = 13;
   }
@@ -1609,7 +1689,7 @@ export function downgradeStateSchemaToV12(database: DatabaseSync, allowDataLoss 
 
 export function downgradeStateSchemaToV11(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1648,7 +1728,7 @@ export function downgradeStateSchemaToV11(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV10(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1689,7 +1769,7 @@ export function downgradeStateSchemaToV10(database: DatabaseSync, allowDataLoss 
 export function downgradeStateSchemaToV9(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1735,7 +1815,7 @@ export function downgradeStateSchemaToV9(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV8(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1773,7 +1853,7 @@ export function downgradeStateSchemaToV8(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV7(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1810,7 +1890,7 @@ export function downgradeStateSchemaToV7(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV6(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1851,7 +1931,7 @@ export function downgradeStateSchemaToV6(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV5(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1936,7 +2016,7 @@ export function downgradeStateSchemaToV5(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV4(database: DatabaseSync, allowDataLoss = false): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, allowDataLoss);
     version = 12;
   }
@@ -1990,7 +2070,7 @@ export function downgradeStateSchemaToV4(database: DatabaseSync, allowDataLoss =
 export function downgradeStateSchemaToV3(database: DatabaseSync): void {
   let version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   // The head schema moves on, so a downgrade from it steps through the newer helpers first.
-  if (version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
+  if (version === 19 || version === 18 || version === 17 || version === 16 || version === 15 || version === 14 || version === 13) {
     downgradeStateSchemaToV12(database, true);
     version = 12;
   }

@@ -115,7 +115,7 @@ held edit's `ACTION_DEFERRED` waits for a review bundle ([Subagents](references/
    `profileId`), never a resumed run. Only an agent on the owner's opt-in
    durable engine (`runtime: "pi-durable"`) can report `run.resumable: true`;
    its continuation resumes that unfinished work. Leave `runtime` unset unless
-   the owner asked for the durable engine. Both are off by default: on
+   the owner asked for it (also `codex`/`claude-code`). All are off by default: on
    `NOT_SUPPORTED`, spawn a fresh agent and brief it in the prompt instead.
    `model_spend_summary` shows the headroom; no MCP tool changes policies, only
    the owner can, through the dashboard. A profile you save with

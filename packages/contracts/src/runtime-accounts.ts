@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { ModelCredentialIdSchema } from './identifiers.js';
 import { ManagedCliRuntimeIdSchema, type ManagedCliRuntimeId } from './managed-cli-runtime.js';
 import { ModelProviderKindSchema } from './model-profile-schemas.js';
-import { AgentRuntimeKindSchema } from './runner-api.js';
+import { AgentRuntimeKindSchema, type AgentRuntimeKind } from './runner-api.js';
 
 /**
  * Runtime accounts, pools, quota observations and admission decisions (ADR 0016).
@@ -30,8 +30,12 @@ const timestampSchema = z.number().int().nonnegative();
 const principalIdSchema = z.string().trim().min(1).max(200);
 const scopeIdSchema = z.string().trim().min(1).max(200);
 
-// Every runtime an account can serve: the Model Gateway engines and the managed native CLIs.
-export const AccountRuntimeKindSchema = z.enum([...AgentRuntimeKindSchema.options, ...ManagedCliRuntimeIdSchema.options]);
+// Every runtime an account can serve: the Model Gateway engines and the managed native CLIs, which
+// are public agent runtime kinds since their adapters are registered.
+export const AccountRuntimeKindSchema = AgentRuntimeKindSchema;
+// Fails to compile if a managed CLI id is ever missing from the public runtime kinds.
+const managedCliIdsArePublicKinds: readonly AgentRuntimeKind[] = ManagedCliRuntimeIdSchema.options;
+void managedCliIdsArePublicKinds;
 export type AccountRuntimeKind = z.infer<typeof AccountRuntimeKindSchema>;
 const managedCliRuntimeIds = new Set<string>(ManagedCliRuntimeIdSchema.options);
 

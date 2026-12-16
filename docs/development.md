@@ -167,6 +167,7 @@ regression unless it appears below as unexplained.
 | `apps/runner/test/docker-inspect-network.test.ts`, `apps/runner/test/docker-engine-output.test.ts` (whole files) | The fake `docker` on `PATH` is a POSIX shell script |
 | `apps/runner/test/agent-dependency-bootstrap.test.ts`: the ten tests that start the agent sandbox | The sandbox bind-mounts runner paths, which must be absolute POSIX paths without a colon |
 | `apps/runner/test/workspace-skill-sets.test.ts`: projected tree readable by the executor user | POSIX mode bits |
+| `apps/agent-runtime/test/managed-cli-worker.test.ts`: the process-group check of the cancel test (the cancel itself still runs), and the test that a normal exit ends what the CLI left in its process group | Signalling a negative PID to end a process group is POSIX-only; on win32 the driver signals the CLI process alone |
 | `apps/api/test/local/multi-local-workspace-backend.test.ts`: two `pwd` tests | The local backend runs commands through `cmd.exe` |
 | `test/integration/mcp-local-multi-workspace.test.ts` (whole file) | The server refuses local mode on win32 unless `HARNESS_ALLOW_WIN32_STDIO=1` |
 | `test/integration/dynamic-model-profiles.test.ts`: four TLS tests | They need `openssl` on PATH or pre-generated fixtures |

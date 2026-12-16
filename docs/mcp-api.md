@@ -1169,6 +1169,41 @@ agent keeps its session in a runner-side store shared by its whole
 - Closing or expiring the workspace deletes the lineage's store; it is also
   deleted once retention purged every session of its lineage.
 
+#### Managed CLI engines (`runtime: "codex"`, `"claude-code"`)
+
+`agent_spawn` also accepts `runtime: "codex"` and `runtime: "claude-code"`,
+the official Codex CLI and Claude Code run as engines
+([ADR 0015](adr/0015-managed-coding-cli-runtimes.md)). Each is off until the
+operator enables it ([configuration](configuration.md#managed-agents)) and
+builds the agent image with the pinned CLIs. The engines run one bounded,
+noninteractive CLI turn per agent:
+
+- The spawn is refused with `NOT_SUPPORTED` while the engine is off, while the
+  agent image lacks the CLI, while the installed CLI version is outside the
+  supported range of `apps/runner/managed-cli-runtimes.json`, and while the
+  model profile uses an API the CLI cannot drive through the Model Gateway.
+  Codex needs a profile on the Responses API. Claude Code needs an Anthropic
+  Messages route, which the gateway does not have yet, so every `claude-code`
+  spawn is refused in this release. Nothing is created when a spawn is refused.
+- The CLI reaches the model only through the Model Gateway under the agent's
+  own lease, budget and profile (API-key mode); no provider key enters the
+  agent container. It reaches the workspace only through the agent's
+  `proxyOperations`, which are decided, executed and bounded as for Pi. The
+  agent container has no workspace mount, and the CLI's own shell, file,
+  browser and web tools are turned off by its flags. Its machine-readable
+  events are translated inside the agent container into the same event,
+  usage and terminal records as Pi, so `agent_status`, `agent_logs`,
+  `agent_events` and `agent_wait` are unchanged; unknown CLI events are
+  dropped, never forwarded.
+- `agent_status` and `agent_list` add `runtime` for such an agent. It is
+  never continuable: `continueFrom` of it is `NOT_SUPPORTED`, and
+  `agent_message` steering and follow-ups are not delivered (the agent emits
+  one notice saying so). `agent_cancel`, the deadline and the output limits end
+  the CLI's whole process tree. A run interrupted by a runner restart ends
+  `INTERRUPTED` and is never replayed.
+- Native subscription login is not available yet; it is a separate owner
+  opt-in that ships with its own security-model exception.
+
 #### Agent tool receipts and replay
 
 An agent's proxied workspace tool calls are not MCP tools, but the runner keeps

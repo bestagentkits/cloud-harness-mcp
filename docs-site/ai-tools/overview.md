@@ -131,7 +131,10 @@ with that agent's conversation on the same model profile. An opt-in durable engi
 (`runtime: "pi-durable"`) is available for long tasks that may be interrupted; leave `runtime`
 out otherwise. After a crash, the streamed text and tool output in a durable agent's logs can be
 up to about one second ahead of its stored session, so a continuation may not repeat it exactly. Both are off unless the operator enables them, and a stopped agent is never
-reported as successful. Field details are in the [tool reference](/reference/tools#agent-spawn),
+reported as successful. The operator can also enable the official Codex CLI or Claude Code as
+engines (`runtime: "codex"` or `"claude-code"`): each agent is one noninteractive CLI turn that works
+through the same workspace tools and model gateway, is never continuable, and does not take
+steering messages. Field details are in the [tool reference](/reference/tools#agent-spawn),
 and the errors you may see are in [Troubleshooting](/troubleshooting#_32-agent-spawn-returns-not-supported-for-continuefrom-or-runtime-pi-durable).
 
 ---

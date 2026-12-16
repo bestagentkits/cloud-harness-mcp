@@ -31,9 +31,9 @@ const manifest = (runtimes: ManagedCliRuntimeEntry[]) => ({ manifestVersion: 1, 
 const both = () => [entry(), entry({ id: 'claude-code', command: 'claude', package: { registry: 'npm', name: '@anthropic-ai/claude-code' } })];
 
 describe('managed CLI runtime contracts', () => {
-  it('keeps managed CLI ids out of the public agent runtime kinds', () => {
+  it('makes every managed CLI id a public agent runtime kind once its adapter is registered', () => {
     for (const id of ManagedCliRuntimeIdSchema.options) {
-      expect(AgentRuntimeKindSchema.safeParse(id).success).toBe(false);
+      expect(AgentRuntimeKindSchema.safeParse(id).success).toBe(true);
     }
   });
 

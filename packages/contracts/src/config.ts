@@ -273,6 +273,11 @@ export const RunnerAgentsConfigSchema = z.object({
   // Owner switch for Track A durable agent checkpoints and later Phase 4 mission features (#682),
   // off by default. Off omits checkpoint projections and refuses checkpoint sealing/restore.
   missionsEnabled: enabled,
+  // Instance switches for the managed official CLI engines (ADR 0015), off by default. Off refuses
+  // `agent_spawn.runtime` "codex" / "claude-code" with NOT_SUPPORTED. On, the runner still refuses a
+  // spawn until it finds the pinned CLI in the agent image at a supported version. Read at runner start.
+  codexRuntimeEnabled: enabled,
+  claudeCodeRuntimeEnabled: enabled,
   // Kill switch for parking a preset agent whose tool call waits on an owner approval, on by default.
   // On, the agent's runtime and model lease are released while it waits and a continuation resumes it
   // after an approve; off (or without session persistence), the call is refused with the pending

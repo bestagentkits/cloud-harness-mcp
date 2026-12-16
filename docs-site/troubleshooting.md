@@ -503,6 +503,8 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 ### 37. `agent_spawn` returns `NOT_SUPPORTED` for `continueFrom` or `runtime: "pi-durable"`
 **Cause:** Continuing an agent and the durable engine are off by default. `continueFrom needs agent session persistence, which is off on this instance` means the operator has not set `AGENT_SESSION_PERSISTENCE_ENABLED` (or, for a durable predecessor, `AGENT_DURABLE_RUNTIME_ENABLED`). `the pi-durable agent runtime is off on this instance` means `AGENT_DURABLE_RUNTIME_ENABLED` is off. Nothing was created.
 
+The same code for `runtime: "codex"` or `"claude-code"` means the managed CLI engine cannot start on this instance: `... agent runtime is off on this instance` (the operator has not set `AGENT_CODEX_RUNTIME_ENABLED` / `AGENT_CLAUDE_CODE_RUNTIME_ENABLED`), `... is not installed in the agent image` (rebuild it with `INCLUDE_MANAGED_CLI_RUNTIMES=true`), `... is outside the supported range` (the image's CLI version is not in `apps/runner/managed-cli-runtimes.json`), `... speaks openai-responses and the profile uses openai-completions` (pick a model profile on the Responses API for Codex), or `... needs an Anthropic Messages route` (Claude Code is not usable in API-key mode yet). Nothing was created; spawn on the default engine.
+
 **Fix:**
 1. Without the flag, spawn a new agent and include what it needs from the earlier one in its prompt. Omit `runtime` to use the default engine.
 2. Otherwise ask the operator to enable the flag; see [Environment Variables](/reference/environment-variables). An agent that ran while persistence was off has no stored session and cannot be continued later (`CONFLICT`).

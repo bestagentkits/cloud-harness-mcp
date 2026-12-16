@@ -37,6 +37,7 @@ import {
   type ProjectRecipe,
   type AgentGovernedRun,
   type GuidanceProfile,
+  DEFAULT_AGENT_GUIDANCE_PROFILE,
   type ModelProviderKind,
   type RepositoryGuidanceSnapshot,
   type RunnerAgentsConfig,
@@ -104,7 +105,7 @@ import {
   type AgentToolOutcome
 } from './agent-protocol.js';
 import type { AgentRuntimeSession } from './agent-runtime-adapter.js';
-import { piRuntimeRegistry, type AgentRuntimeRegistry } from './agent-runtime-registry.js';
+import { productionRuntimeRegistry, type AgentRuntimeRegistry } from './agent-runtime-registry.js';
 import { DurableSessionStore, sealedLineageError } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
 import type { StateStore, WorkspaceRecord } from './state-store.js';
@@ -590,7 +591,7 @@ export class AgentManager {
     this.durableSessions = dependencies.durableSessions ?? new DurableSessionStore({ stateDir: undefined, enabled: false });
     // The pool shares the state database so that a member's reservation commits atomically with its spawn.
     this.missions = new AgentMissionStore(store.database);
-    this.engines = dependencies.runtimes ?? piRuntimeRegistry(this.durableSessions, config);
+    this.engines = dependencies.runtimes ?? productionRuntimeRegistry(this.durableSessions, config);
     // Durable lineage databases count toward the same aggregate session byte budgets as persisted logs.
     this.repository.countDurableStorage(this.durableSessions, this.engines.kindsWithSessionHost('runtime-store'));
     this.parks = new AgentParkStore(store.database);
@@ -834,7 +835,7 @@ export class AgentManager {
       throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
     const runtime = this.spawnRuntime(ownerId, workspace.id, continueFrom, input.runtime as AgentRuntimeKind | undefined);
-    const engine = this.engines.admit(runtime);
+    const engine = await this.engines.admitReady(runtime);
     if (continueFrom !== undefined && !engine.capabilities.continuable) {
       throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
@@ -853,6 +854,10 @@ export class AgentManager {
     const dashboardManaged = this.modelProfiles !== undefined
       && (profile.id.startsWith('rev_') || this.config.profiles.every((p) => p.id !== profile.id));
     if (dashboardManaged) await this.ensureGatewaySynced();
+    const modelApi = profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions';
+    if (engine.capabilities.modelApis !== undefined && !engine.capabilities.modelApis.includes(modelApi)) {
+      throw new HarnessError('NOT_SUPPORTED', `the ${runtime} agent runtime cannot use model profile ${profile.id}: it speaks ${engine.capabilities.modelApis.join(', ') || 'no Model Gateway API'} and the profile uses ${modelApi}`, 400, false);
+    }
     const tools = AgentProxyOperationSchema.array().parse(input.proxyOperations);
     if (tools.some((operation) => !profile.maxProxyOperations.includes(operation))) {
       throw new HarnessError('INVALID_INPUT', 'requested proxy operation exceeds the selected profile');
@@ -932,8 +937,9 @@ export class AgentManager {
       expiresAt: Math.min(workspace.expiresAt, now + budget.ttlSeconds * 1_000,
         missionPlan?.kind === 'member' ? missionPlan.deadlineAt : missionPlan?.kind === 'root' ? now + missionPlan.mission.budget.maxDurationSeconds * 1_000 : Infinity),
       ...(missionPlan?.kind === 'member' && options.remediationOf !== undefined ? { admitSucceededParent: true } : {}),
-      // An engine with its own session store always records its lineage, which names that store.
-      ...(this.config.sessionPersistenceEnabled || engine.capabilities.sessionHost === 'runtime-store' ? {
+      // An engine with its own session store always records its lineage, which names that store; an
+      // engine that is never continued records no session, so none is reported continuable.
+      ...((this.config.sessionPersistenceEnabled && engine.capabilities.continuable) || engine.capabilities.sessionHost === 'runtime-store' ? {
         session: continueFrom === undefined ? {} : {
           continuedFrom: continueFrom,
           admitContinuation: (predecessor: AgentRecord, log: { bytes: number; messageCount: number }) => {
@@ -1026,7 +1032,7 @@ export class AgentManager {
     this.traced(reservation.record, (traces) => traces.budget(traceKey(reservation.record), {
       phase: 'reserve', reservedCostMicros: budget.maxCostMicros, at: now
     }));
-    const repositoryContext = (input.repositoryContext as AgentRepositoryContext | undefined) ?? 'codex';
+    const repositoryContext = (input.repositoryContext as AgentRepositoryContext | undefined) ?? DEFAULT_AGENT_GUIDANCE_PROFILE;
     const guidanceRepositoryId = typeof input.repositoryId === 'string' ? input.repositoryId : undefined;
     const bootstrapAbort = new AbortController();
     this.launchAborts.set(reservation.record.id, bootstrapAbort);

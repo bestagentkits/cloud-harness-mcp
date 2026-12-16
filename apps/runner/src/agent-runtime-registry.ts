@@ -9,6 +9,7 @@ import {
   type PiRuntimeOptions
 } from './agent-runtime-adapter.js';
 import type { DurableSessionStore } from './durable-session-store.js';
+import { agentImageVersionReader, MANAGED_CLI_RUNTIMES_OFF, managedCliAdapters, type ManagedCliRuntimeOptions } from './managed-cli-runtime-adapter.js';
 
 /**
  * The engines this runner can start agents on, keyed by runtime kind. The agent manager resolves
@@ -66,6 +67,20 @@ export class AgentRuntimeRegistry {
     return adapter;
   }
 
+  /**
+   * As `admit`, and then probes the engine, refusing one that cannot start a run now: an
+   * installed version outside its supported range, or an engine that is not reachable. Spawn
+   * admission uses it so an unusable engine is refused before any lease or container exists.
+   */
+  async admitReady(kind: AgentRuntimeKind): Promise<AgentRuntimeAdapter> {
+    const adapter = this.admit(kind);
+    const probe = await adapter.probe();
+    if (!probe.available) {
+      throw new HarnessError('NOT_SUPPORTED', probe.reason ?? `the ${kind} agent runtime is unavailable on this instance`, 400, false);
+    }
+    return adapter;
+  }
+
   /** Whether a kind is the default; projections name only a non-default engine, so default output is unchanged. */
   isDefault(kind: AgentRuntimeKind): boolean {
     return kind === this.defaultKind;
@@ -81,7 +96,29 @@ export class AgentRuntimeRegistry {
   }
 }
 
-/** The production registry: the Pi coding runtime as the default, and the opt-in Pi durable engine. */
-export function piRuntimeRegistry(durableSessions: DurableSessionStore, options: PiRuntimeOptions): AgentRuntimeRegistry {
-  return new AgentRuntimeRegistry([piCodingAdapter(options), piDurableAdapter(durableSessions, options)], PI_DEFAULT_RUNTIME);
+/**
+ * The production registry: the Pi coding runtime as the default, the opt-in Pi durable engine,
+ * and the opt-in managed official CLI engines, which stay off unless the instance enables them.
+ */
+export function piRuntimeRegistry(
+  durableSessions: DurableSessionStore,
+  options: PiRuntimeOptions,
+  managedCli: ManagedCliRuntimeOptions = MANAGED_CLI_RUNTIMES_OFF
+): AgentRuntimeRegistry {
+  return new AgentRuntimeRegistry([
+    piCodingAdapter(options),
+    piDurableAdapter(durableSessions, options),
+    ...managedCliAdapters(managedCli)
+  ], PI_DEFAULT_RUNTIME);
+}
+
+/** The registry an instance runs with, from its agent configuration: switches, and the agent image the CLIs are probed in. */
+export function productionRuntimeRegistry(
+  durableSessions: DurableSessionStore,
+  config: PiRuntimeOptions & { readonly image: string; readonly codexRuntimeEnabled: boolean; readonly claudeCodeRuntimeEnabled: boolean }
+): AgentRuntimeRegistry {
+  return piRuntimeRegistry(durableSessions, config, {
+    enabled: { codex: config.codexRuntimeEnabled, 'claude-code': config.claudeCodeRuntimeEnabled },
+    readVersion: agentImageVersionReader(config.image)
+  });
 }

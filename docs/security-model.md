@@ -2822,6 +2822,39 @@ range with no network and no credentials. The install is root-owned and
 read-only in the image, so a CLI cannot update itself at runtime. Repository
 code and agent input never choose the package, version or installer.
 
+`AGENT_CODEX_RUNTIME_ENABLED` and `AGENT_CLAUDE_CODE_RUNTIME_ENABLED` let an
+agent run on one of those CLIs, in API-key mode only. The engine is the
+adapter in
+[`apps/runner/src/managed-cli-runtime-adapter.ts`](../apps/runner/src/managed-cli-runtime-adapter.ts)
+and the driver under
+[`apps/agent-runtime/src/managed-cli/`](../apps/agent-runtime/src/managed-cli/).
+It adds no credential, mount or network path:
+
+- The CLI runs in the agent container with that container's confinement
+  unchanged: read-only root, no capabilities, an internal network that reaches
+  only the Model Gateway, no workspace mount. The `network-none` and
+  tool-proxy invariant of `agent_spawn` holds for every engine.
+- The CLI's model provider is a loopback relay inside the container that
+  forwards one gateway route and adds the run's lease, so the CLI process is
+  given only a random per-run relay key. The provider key stays runner-side
+  in the Model Gateway; the gateway enforces the lease budget as for Pi.
+- The CLI's own shell, file, browser and web tools are turned off, and its only
+  tool server is the harness bridge, which forwards each call as an ordinary
+  proxied tool request. Even a tool the flags miss acts only on the empty,
+  read-only agent container, not on the workspace.
+- The child gets an allowlisted environment, its prompt on standard input, and
+  its own process group, which cancellation, the deadline and output limits
+  terminate. Only translated, schema-checked records leave the container;
+  unknown CLI events and its human output are dropped, and failure text is
+  redacted and bounded.
+- Before a spawn, the runner probes the CLI's version in the agent image (no
+  network, same confinement) and refuses one outside the manifest range.
+
+Native subscription login (ADR 0015 decision 6b, ADR 0016 section 1a) is not
+available: no connection home is mounted and no provider egress profile
+exists. It ships only together with the owner opt-in exception it needs here
+and in `AGENTS.md`.
+
 ### Agent tool effect receipts
 
 The runner records every proxied agent tool call in an owner- and

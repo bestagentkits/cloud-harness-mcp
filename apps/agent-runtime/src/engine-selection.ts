@@ -8,7 +8,10 @@ export interface EngineWorker {
   readonly completion: Promise<void>;
 }
 
-/** Starts the durable engine for a start record; only called when that engine is requested. */
+/**
+ * Starts the engine a start record names other than the default one: the durable engine or a
+ * managed CLI driver. Only called when such an engine is requested.
+ */
 export type DurableEngineLoader = (start: StartRecord) => Promise<EngineWorker>;
 
 type Selection =
@@ -20,8 +23,8 @@ type Selection =
 
 /**
  * Routes protocol records to the engine chosen by the first start record. The default worker is
- * built eagerly and receives every record unless the start asks for the durable engine, whose
- * module is loaded only then; records that arrive while it loads are replayed in order.
+ * built eagerly and receives every record unless the start asks for another engine, whose module
+ * is loaded only then; records that arrive while it loads are replayed in order.
  */
 export class EngineRouter implements EngineWorker {
   readonly #defaultWorker: EngineWorker;
@@ -44,7 +47,7 @@ export class EngineRouter implements EngineWorker {
     const selection = this.#selection;
     switch (selection.kind) {
       case 'pending':
-        if (record.type === 'start' && record.runtime === 'pi-durable') {
+        if (record.type === 'start' && record.runtime !== undefined && record.runtime !== 'pi-coding') {
           this.#selection = { kind: 'loading', buffered: [] };
           void this.#load(record);
           return;

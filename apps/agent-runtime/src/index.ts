@@ -12,8 +12,15 @@ const writer = new JsonlWriter(process.stdout);
 const output = new BoundedOutput(writer);
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, cost: 0 };
 
-// The durable engine and its dependencies load only when a start record asks for it.
+// The durable engine and the managed CLI driver load only when a start record asks for them.
 async function loadDurableEngine(start: StartRecord): Promise<EngineWorker> {
+  const runtime = start.runtime;
+  if (runtime === 'codex' || runtime === 'claude-code') {
+    const { ManagedCliWorker } = await import('./managed-cli/managed-cli-worker.js');
+    const managed = new ManagedCliWorker({ output, redactor: createRedactor(), gatewayBaseUrl });
+    managed.receive(start);
+    return managed;
+  }
   const { runDurableWorker } = await import('@cloud-harness/agent-runtime-durable');
   return runDurableWorker({
     gatewayBaseUrl,
@@ -23,7 +30,7 @@ async function loadDurableEngine(start: StartRecord): Promise<EngineWorker> {
     isOutputLimitError: (error) => error instanceof OutputLimitError,
     sendStorage: (record) => writer.write(record),
     terminal: (state, usage, error) => output.terminal(state, usage, error)
-  }, start);
+  }, { ...start, runtime });
 }
 
 const worker = new EngineRouter(

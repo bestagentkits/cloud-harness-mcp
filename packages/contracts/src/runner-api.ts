@@ -568,8 +568,10 @@ export const AgentSessionStatusSchema = z.object({
 /**
  * The agent engine. `pi-coding` is the default; `pi-durable` is an opt-in engine whose session
  * store lives in the runner, so a continuation resumes the work its predecessor left unfinished.
+ * `codex` and `claude-code` run the official CLI noninteractively in the agent container (ADR 0015);
+ * each is off until the instance enables it and its pinned CLI is installed in the agent image.
  */
-export const AgentRuntimeKindSchema = z.enum(['pi-coding', 'pi-durable']);
+export const AgentRuntimeKindSchema = z.enum(['pi-coding', 'pi-durable', 'codex', 'claude-code']);
 export type AgentRuntimeKind = z.infer<typeof AgentRuntimeKindSchema>;
 
 /**
