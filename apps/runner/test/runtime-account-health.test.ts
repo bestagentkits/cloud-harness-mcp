@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema, type QuotaObservation } from '@cloud-harness/contracts';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CredentialBroker } from '../src/credential-broker.js';
 import { ModelProfileStateRepository } from '../src/model-profile-state-repository.js';
 import { accountAdmissionWiring } from '../src/native-login.js';
@@ -120,7 +120,7 @@ describe('runtime account quota observations', () => {
     }
     const rows = store.database.prepare('SELECT window_seconds FROM runtime_account_quota ORDER BY window_seconds').all();
     expect(rows).toEqual([{ window_seconds: 62 }, { window_seconds: 63 }, { window_seconds: 64 }]);
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-1');
     health.forgetConnection(CONNECTION);
     expect(health.observations(CONNECTION)).toEqual([]);
     expect(health.reason(provider)).toBeUndefined();
@@ -132,11 +132,10 @@ describe('runtime account health', () => {
     expect(classifyTurnForHealth({ outcome: 'stop', errorClass: undefined })).toBe('success');
     expect(classifyTurnForHealth({ outcome: 'toolUse', errorClass: undefined })).toBe('success');
     expect(classifyTurnForHealth({ outcome: 'error', errorClass: 'rate_limit' })).toBe('throttled');
-    for (const errorClass of ['server', 'network', 'timeout']) {
-      expect(classifyTurnForHealth({ outcome: 'error', errorClass })).toBe('provider-fault');
-    }
-    // Local cancellation, the harness's own budget, request and adapter faults, and lease or auth refusals never change health.
-    for (const errorClass of ['aborted', 'budget', 'invalid_request', 'context_length', 'other', 'auth']) {
+    expect(classifyTurnForHealth({ outcome: 'error', errorClass: 'server' })).toBe('provider-fault');
+    // Local cancellation, the harness's own budget, request and adapter faults (including the local hop to the
+    // gateway), and lease or auth refusals never change health.
+    for (const errorClass of ['aborted', 'budget', 'invalid_request', 'context_length', 'other', 'auth', 'network', 'timeout']) {
       expect(classifyTurnForHealth({ outcome: 'error', errorClass })).toBe('none');
     }
     expect(classifyTurnForHealth({ outcome: 'aborted', errorClass: 'rate_limit' })).toBe('none');
@@ -145,35 +144,35 @@ describe('runtime account health', () => {
 
   it('treats throttling as a backoff that expires, never as exhaustion', () => {
     const { clock, health } = healthAt({ cooldownBaseMs: MINUTE, cooldownMaxMs: 3 * MINUTE });
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-2');
     expect(health.reason(provider)).toBe('RATE_LIMITED');
     expect(health.quota(CONNECTION, null)).toBeUndefined();
     clock.now += MINUTE;
     expect(health.reason(provider)).toBeUndefined();
     // Consecutive throttles double the cooldown up to its cap.
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-3');
     clock.now += MINUTE;
     expect(health.reason(provider)).toBe('RATE_LIMITED');
     clock.now += MINUTE;
     expect(health.reason(provider)).toBeUndefined();
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' });
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-4');
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-5');
     clock.now += 3 * MINUTE - 1;
     expect(health.reason(provider)).toBe('RATE_LIMITED');
     clock.now += 1;
     expect(health.reason(provider)).toBeUndefined();
     // A success ends the streak.
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' });
-    health.recordTurn(provider, { outcome: 'stop', errorClass: undefined });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-6');
+    health.recordTurn(provider, { outcome: 'stop', errorClass: undefined }, 'run-7');
     expect(health.reason(provider)).toBeUndefined();
   });
 
   it('does not let local cancellation or request faults poison health', () => {
     const { health, store } = healthAt({ breakerThreshold: 1 });
     for (const errorClass of ['aborted', 'budget', 'invalid_request', 'context_length', 'other', 'auth']) {
-      health.recordTurn(provider, { outcome: 'error', errorClass });
+      health.recordTurn(provider, { outcome: 'error', errorClass }, 'run-8');
     }
-    health.recordTurn(provider, { outcome: 'aborted', errorClass: 'server' });
+    health.recordTurn(provider, { outcome: 'aborted', errorClass: 'server' }, 'run-9');
     expect(health.reason(provider)).toBeUndefined();
     expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_health').get()).toEqual({ count: 0 });
   });
@@ -182,36 +181,57 @@ describe('runtime account health', () => {
     const { clock, health } = healthAt({ breakerThreshold: 3, breakerOpenMs: 2 * MINUTE });
     const sibling = { connectionId: OTHER, provider: 'anthropic' as const };
     const elsewhere = { connectionId: OTHER, provider: 'openai' as const };
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' });
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'network' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-10');
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-11');
     expect(health.reason(provider)).toBeUndefined();
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'timeout' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-12');
     expect(health.reason(provider)).toBe('PROVIDER_UNAVAILABLE');
     // Per provider: another connection of that provider is refused too, another provider is not.
     expect(health.reason(sibling)).toBe('PROVIDER_UNAVAILABLE');
     expect(health.reason(elsewhere)).toBeUndefined();
     clock.now += 2 * MINUTE;
     expect(health.reason(provider)).toBeUndefined();
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-13');
     expect(health.reason(provider)).toBe('PROVIDER_UNAVAILABLE');
     clock.now += 2 * MINUTE;
-    health.recordTurn(sibling, { outcome: 'stop', errorClass: undefined });
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' });
+    health.recordTurn(sibling, { outcome: 'stop', errorClass: undefined }, 'run-14');
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-15');
     expect(health.reason(provider)).toBeUndefined();
+  });
+
+  it('counts one run\'s retries once, so a single run never opens the circuit or escalates its own backoff', () => {
+    const { clock, health } = healthAt({ breakerThreshold: 2, cooldownBaseMs: MINUTE });
+    for (let attempt = 0; attempt < 5; attempt += 1) health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-a');
+    expect(health.reason(provider)).toBeUndefined();
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-b');
+    expect(health.reason(provider)).toBe('PROVIDER_UNAVAILABLE');
+    const throttled = { connectionId: OTHER, provider: 'openai' as const };
+    for (let attempt = 0; attempt < 5; attempt += 1) health.recordTurn(throttled, { outcome: 'error', errorClass: 'rate_limit' }, 'run-c');
+    clock.now += MINUTE;
+    expect(health.reason(throttled)).toBeUndefined();
+  });
+
+  it('keeps a custom endpoint\'s circuit per connection', () => {
+    const { health } = healthAt({ breakerThreshold: 1 });
+    const custom = { connectionId: CONNECTION, provider: 'custom' as const };
+    const otherCustom = { connectionId: OTHER, provider: 'custom' as const };
+    health.recordTurn(custom, { outcome: 'error', errorClass: 'server' }, 'run-a');
+    expect(health.reason(custom)).toBe('PROVIDER_UNAVAILABLE');
+    expect(health.reason(otherCustom)).toBeUndefined();
   });
 
   it('starts a fault streak over after a quiet period', () => {
     const { clock, health } = healthAt({ breakerThreshold: 2, streakResetMs: 5 * MINUTE });
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-16');
     clock.now += 5 * MINUTE + 1;
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' });
+    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-17');
     expect(health.reason(provider)).toBeUndefined();
   });
 
   it('keeps the health table bounded', () => {
     const { health, store } = healthAt({ maxHealthRows: 2 });
     for (let index = 0; index < 4; index += 1) {
-      health.recordTurn({ connectionId: `acct_health_bounded_${index}_000000000`, provider: 'anthropic' }, { outcome: 'error', errorClass: 'rate_limit' });
+      health.recordTurn({ connectionId: `acct_health_bounded_${index}_000000000`, provider: 'anthropic' }, { outcome: 'error', errorClass: 'rate_limit' }, 'run-18');
     }
     expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_health').get()).toEqual({ count: 2 });
   });
@@ -269,6 +289,29 @@ describe('bounded quota polling', () => {
     expect(huge.nextReadAt(CONNECTION)).toBe(clock.now + 10 * MINUTE);
   });
 
+  it('ends a read that ignores its deadline and backs that connection off', async () => {
+    const { clock, instance } = poller(() => new Promise(() => undefined), [CONNECTION]);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const tick = instance.tick();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await tick).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(instance.nextReadAt(CONNECTION)).toBe(clock.now + 2 * MINUTE);
+  });
+
+  it('reads the longest-waiting connection first, so a later one is never starved', async () => {
+    const { clock, instance, reads } = poller(async () => ({ observations: [] }));
+    await instance.tick();
+    await instance.tick();
+    clock.now += 5 * MINUTE;
+    await instance.tick();
+    await instance.tick();
+    expect(reads).toEqual([CONNECTION, OTHER, CONNECTION, OTHER]);
+  });
+
   it('drops a malformed observation and keeps the valid ones', async () => {
     const { instance, health } = poller(async () => ({ observations: [{ connectionId: CONNECTION, remaining: -1 }, observation()] }), [CONNECTION]);
     await instance.tick();
@@ -314,7 +357,7 @@ describe('admission with quota and health', () => {
 
   it('refuses a throttled connection as a retryable RATE_LIMITED and admits it again once the cooldown ends', () => {
     const context = admissionSetup();
-    context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'rate_limit' });
+    context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'rate_limit' }, 'run-19');
     expect(reasonOf(() => context.admission.admit(context.request()))).toEqual({ code: 'UNAVAILABLE', reason: 'RATE_LIMITED', retryable: true });
     context.clock.now += 30_000;
     expect(context.admission.admit(context.request()).decision.outcome).toBe('admitted');
@@ -322,7 +365,7 @@ describe('admission with quota and health', () => {
 
   it('refuses an open provider circuit as a retryable PROVIDER_UNAVAILABLE', () => {
     const context = admissionSetup();
-    for (let index = 0; index < 3; index += 1) context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'server' });
+    for (let index = 0; index < 3; index += 1) context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'server' }, `run-${index}`);
     expect(reasonOf(() => context.admission.admit(context.request()))).toEqual({ code: 'UNAVAILABLE', reason: 'PROVIDER_UNAVAILABLE', retryable: true });
   });
 
@@ -348,7 +391,7 @@ describe('admission with quota and health', () => {
 
   it('previews health refusals without writing any health state', () => {
     const context = admissionSetup();
-    context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'rate_limit' });
+    context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'rate_limit' }, 'run-21');
     const before = context.healthRows();
     expect(context.admission.preview(context.request())).toMatchObject({ wouldAdmit: null, step: 'health-quota', reason: { code: 'RATE_LIMITED' } });
     expect(context.healthRows()).toEqual(before);

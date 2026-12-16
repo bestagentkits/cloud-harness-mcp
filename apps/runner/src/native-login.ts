@@ -146,7 +146,7 @@ export function accountAdmissionWiring(
         const admitted = admission.admittedAccount(ownerId, agentId, generation);
         if (!admitted) return;
         const connection = connections.find(admitted.connectionOwnerId, admitted.connectionId);
-        if (connection) health.recordTurn(connection, signal);
+        if (connection) health.recordTurn(connection, signal, `${agentId}:${generation}`);
       }
     } : {}),
     projectOfWorkspace: (ownerId, workspaceId) => projects.projectOfWorkspace(ownerId, workspaceId),

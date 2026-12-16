@@ -876,10 +876,15 @@ range, read from the redacted `GET /api/v1/agent-launch-options`) and a runtime
 account with the reason each unusable one is refused, and passes `runtime` and
 `accountConnectionId` to `agent_spawn`. The agent page shows a managed CLI
 run's record (CLI version, adapter revision, credential mode and account) from
-`agent_status` `runRecord`. One thing is still MCP only:
+`agent_status` `runRecord`. Two things are not in the React UI yet:
 
 - Claude Code native sign-in. The pinned CLI has no headless device flow:
   [#863](https://github.com/bestagentkits/cloud-harness-mcp/issues/863).
+- An account's upstream health and quota (cooldown, open provider circuit,
+  quota windows and freshness). A spawn they refuse already shows its reason
+  in the Run agent dialog, but the state itself is not shown on any page and
+  no MCP tool returns it. Both surfaces belong to ADR 0016 phase 7 on
+  [#717](https://github.com/bestagentkits/cloud-harness-mcp/issues/717).
 
 No login or token ever reaches the browser.
 

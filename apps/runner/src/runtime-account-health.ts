@@ -27,9 +27,9 @@ export interface AccountHealthPolicy {
   cooldownMaxMs: number;
   /** A failure streak (rate limits or provider faults) older than this starts over. */
   streakResetMs: number;
-  /** Consecutive provider faults that open the provider's circuit. */
+  /** Consecutive provider faults, each from a different run, that open the provider's circuit. */
   breakerThreshold: number;
-  /** How long an open circuit refuses before it lets one admission through (half-open). */
+  /** How long an open circuit refuses; admissions then resume and the next fault reopens it at once. */
   breakerOpenMs: number;
   maxQuotaRows: number;
   maxHealthRows: number;
@@ -62,8 +62,9 @@ const SUCCESS_OUTCOMES = new Set(['stop', 'toolUse', 'length']);
  * conservatively:
  * - `rate_limit` is throttling: a connection cooldown, never exhaustion. It cannot tell a short rate
  *   limit from a spent quota, so no `remaining: 0` is ever made up from it.
- * - `server`, `network` and `timeout` may be the gateway or the local network rather than the
- *   provider, so they only count toward the provider's breaker, which needs several in a row.
+ * - `server` (a 5xx or an overloaded provider) counts toward the provider's breaker, which needs
+ *   several runs in a row. `network` and `timeout` are not counted: for a run through the Model
+ *   Gateway they usually describe the local hop to the gateway, an adapter-side fault.
  * - `auth` also covers the gateway's own lease refusals, so it never marks the connection signed out.
  * - `budget` is the harness's own budget; `aborted`, `invalid_request`, `context_length` and `other`
  *   are local cancellation, request faults or adapter faults. None changes upstream health.
@@ -72,7 +73,7 @@ export function classifyTurnForHealth(signal: AccountTurnSignal): AccountHealthE
   if (signal.outcome === 'aborted') return 'none';
   if (signal.errorClass === undefined) return signal.outcome !== undefined && SUCCESS_OUTCOMES.has(signal.outcome) ? 'success' : 'none';
   if (signal.errorClass === 'rate_limit') return 'throttled';
-  if (signal.errorClass === 'server' || signal.errorClass === 'network' || signal.errorClass === 'timeout') return 'provider-fault';
+  if (signal.errorClass === 'server') return 'provider-fault';
   return 'none';
 }
 
@@ -124,6 +125,7 @@ export function initializeAccountHealthSchema(database: DatabaseSync): void {
       key TEXT NOT NULL,
       failures INTEGER NOT NULL,
       last_failure_at INTEGER NOT NULL,
+      last_run TEXT NOT NULL,
       until INTEGER NOT NULL,
       PRIMARY KEY (scope, key)
     );
@@ -132,7 +134,15 @@ export function initializeAccountHealthSchema(database: DatabaseSync): void {
 
 type HealthScope = 'provider' | 'connection';
 
-interface HealthRow { failures: number; last_failure_at: number; until: number }
+interface HealthRow { failures: number; last_failure_at: number; last_run: string; until: number }
+
+/**
+ * The breaker's key. A provider kind names one upstream, except `custom`, which is any endpoint the
+ * owner configured: its circuit is kept per connection so unrelated endpoints never share it.
+ */
+function breakerKey(connection: Pick<AccountConnection, 'connectionId' | 'provider'>): string {
+  return connection.provider === 'custom' ? `custom:${connection.connectionId}` : connection.provider;
+}
 
 export interface RuntimeAccountHealthOptions {
   database: DatabaseSync;
@@ -202,7 +212,7 @@ export class RuntimeAccountHealth {
    */
   reason(connection: Pick<AccountConnection, 'connectionId' | 'provider'>): AccountReasonCode | undefined {
     const now = this.now();
-    const provider = this.row('provider', connection.provider);
+    const provider = this.row('provider', breakerKey(connection));
     if (provider && provider.failures >= this.policy.breakerThreshold && provider.until > now) return 'PROVIDER_UNAVAILABLE';
     const cooldown = this.row('connection', connection.connectionId);
     if (cooldown && cooldown.until > now) return 'RATE_LIMITED';
@@ -210,24 +220,28 @@ export class RuntimeAccountHealth {
   }
 
   /**
-   * Applies one reported turn of a run admitted on `connection`. Success closes the provider's
-   * circuit and ends the connection's cooldown; throttling extends the connection's cooldown with
-   * exponential backoff; a provider fault counts toward the breaker, which opens at the threshold and
-   * reopens on the first fault after it half-opens. Everything else changes nothing.
+   * Applies one reported turn of the run `run` (an opaque per-run key) admitted on `connection`.
+   * Success closes the provider's circuit and ends the connection's cooldown. Throttling extends the
+   * connection's cooldown with exponential backoff. A provider fault counts toward the breaker, which
+   * opens at the threshold; once its open window ends admissions resume, and the next fault reopens
+   * it at once. A run's own retries repeat one failure, so a further failure from the run that
+   * caused the last one restarts that cooldown or open window without growing the streak.
+   * Everything else changes nothing.
    */
-  recordTurn(connection: Pick<AccountConnection, 'connectionId' | 'provider'>, signal: AccountTurnSignal): AccountHealthEffect {
+  recordTurn(connection: Pick<AccountConnection, 'connectionId' | 'provider'>, signal: AccountTurnSignal, run: string): AccountHealthEffect {
     const effect = classifyTurnForHealth(signal);
     const now = this.now();
     if (effect === 'success') {
       this.database.prepare("DELETE FROM runtime_account_health WHERE (scope = 'provider' AND key = ?) OR (scope = 'connection' AND key = ?)")
-        .run(connection.provider, connection.connectionId);
+        .run(breakerKey(connection), connection.connectionId);
     } else if (effect === 'throttled') {
-      const failures = this.streak('connection', connection.connectionId, now) + 1;
+      const failures = this.failures('connection', connection.connectionId, now, run);
       const delay = Math.min(this.policy.cooldownMaxMs, this.policy.cooldownBaseMs * 2 ** Math.min(failures - 1, 30));
-      this.write('connection', connection.connectionId, failures, now, now + delay);
+      this.write('connection', connection.connectionId, failures, now, run, now + delay);
     } else if (effect === 'provider-fault') {
-      const failures = this.streak('provider', connection.provider, now) + 1;
-      this.write('provider', connection.provider, failures, now, failures >= this.policy.breakerThreshold ? now + this.policy.breakerOpenMs : 0);
+      const key = breakerKey(connection);
+      const failures = this.failures('provider', key, now, run);
+      this.write('provider', key, failures, now, run, failures >= this.policy.breakerThreshold ? now + this.policy.breakerOpenMs : 0);
     }
     return effect;
   }
@@ -239,19 +253,22 @@ export class RuntimeAccountHealth {
   }
 
   private row(scope: HealthScope, key: string): HealthRow | undefined {
-    return this.database.prepare('SELECT failures, last_failure_at, until FROM runtime_account_health WHERE scope = ? AND key = ?')
+    return this.database.prepare('SELECT failures, last_failure_at, last_run, until FROM runtime_account_health WHERE scope = ? AND key = ?')
       .get(scope, key) as HealthRow | undefined;
   }
 
-  private streak(scope: HealthScope, key: string, now: number): number {
+  /** The streak after one more failure from `run`: lapsed streaks start over, and the same run is counted once. */
+  private failures(scope: HealthScope, key: string, now: number, run: string): number {
     const row = this.row(scope, key);
-    return row && now - row.last_failure_at <= this.policy.streakResetMs ? row.failures : 0;
+    if (!row || now - row.last_failure_at > this.policy.streakResetMs) return 1;
+    return row.last_run === run ? row.failures : row.failures + 1;
   }
 
-  private write(scope: HealthScope, key: string, failures: number, at: number, until: number): void {
-    this.database.prepare(`INSERT INTO runtime_account_health (scope, key, failures, last_failure_at, until) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (scope, key) DO UPDATE SET failures = excluded.failures, last_failure_at = excluded.last_failure_at, until = excluded.until`)
-      .run(scope, key, failures, at, until);
+  private write(scope: HealthScope, key: string, failures: number, at: number, run: string, until: number): void {
+    this.database.prepare(`INSERT INTO runtime_account_health (scope, key, failures, last_failure_at, last_run, until) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (scope, key) DO UPDATE SET failures = excluded.failures, last_failure_at = excluded.last_failure_at,
+        last_run = excluded.last_run, until = excluded.until`)
+      .run(scope, key, failures, at, run, until);
     this.pruneHealth(at);
   }
 
@@ -315,7 +332,13 @@ export class AccountQuotaPoller {
     const now = this.now();
     const current = new Set(this.options.source.connections());
     for (const id of this.next.keys()) if (!current.has(id)) this.next.delete(id);
-    const due = [...current].filter((id) => (this.next.get(id)?.at ?? 0) <= now).slice(0, this.options.maxPerTick);
+    // Longest-waiting first, so a large source cannot starve the connections it lists last.
+    const due = [...current]
+      .map((id) => ({ id, at: this.next.get(id)?.at ?? 0 }))
+      .filter((entry) => entry.at <= now)
+      .sort((a, b) => a.at - b.at)
+      .slice(0, this.options.maxPerTick)
+      .map((entry) => entry.id);
     for (const connectionId of due) await this.read(connectionId);
     return due.length;
   }
@@ -328,9 +351,19 @@ export class AccountQuotaPoller {
   private async read(connectionId: string): Promise<void> {
     const failures = this.next.get(connectionId)?.failures ?? 0;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.options.timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The deadline is enforced here, not trusted to the source: a read that ignores the abort still ends the tick.
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error('quota read timed out'));
+      }, this.options.timeoutMs);
+    });
     try {
-      const result = await this.options.source.poll(connectionId, controller.signal);
+      const read = this.options.source.poll(connectionId, controller.signal);
+      // A read that settles after its deadline is ignored, never an unhandled rejection.
+      read.catch(() => undefined);
+      const result = await Promise.race([read, deadline]);
       for (const observation of result.observations) {
         try { this.options.health.recordObservation(observation); } catch { /* a malformed observation is dropped */ }
       }

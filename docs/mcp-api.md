@@ -1589,14 +1589,17 @@ the first failure:
    [`apps/runner/src/runtime-account-health.ts`](../apps/runner/src/runtime-account-health.ts).
    A reported rate limit puts that account in a short cooldown that grows
    with each consecutive one (`RATE_LIMITED`); it is backoff, never
-   exhaustion. Several provider faults in a row open that provider's circuit
-   for every account of the provider (`PROVIDER_UNAVAILABLE`) until it
-   half-opens and lets one admission through. Local cancellation, the
-   harness's own budget, invalid requests, adapter faults and sign-in or
-   lease refusals never change health. Quota evidence is kept per window, such
-   as a five-hour and a weekly one, and an exhausted window refuses until its
-   own reset even while another window has room. A model-scoped window refuses
-   only that model. Health only gates new admissions; it never stops a run
+   exhaustion. Provider server errors (5xx or overloaded) in several runs in
+   a row open that provider's circuit for every account of the provider on
+   the instance (`PROVIDER_UNAVAILABLE`); a `custom` endpoint's circuit is
+   per account. When the open window ends, admissions resume and the next
+   such error reopens it. One run's own retries count once. Local
+   cancellation, the harness's own budget, invalid requests, network errors
+   and timeouts (usually the hop to the Model Gateway), adapter faults and
+   sign-in or lease refusals never change health. Quota evidence is kept per
+   window, such as a five-hour and a weekly one, and an exhausted window
+   refuses until its reset or until the evidence goes stale, even while
+   another window has room. A model-scoped window refuses only that model. Health only gates new admissions; it never stops a run
    that was already admitted. No provider quota interface is read yet, so
    quota stays unknown unless a documented source reports it.
 
