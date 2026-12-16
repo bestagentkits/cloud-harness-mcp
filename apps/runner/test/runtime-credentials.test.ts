@@ -132,6 +132,15 @@ describe('runtime account connections', () => {
     expect(error).toMatchObject({ code: 'AUTHORIZATION_REQUIRED' });
   });
 
+  it.each(['REVOKED', 'DISABLED'])('refuses when the model credential is %s, with no secret in the error', (status) => {
+    const context = setup();
+    const { credential, connection } = connectApiKey(context);
+    context.store.database.prepare('UPDATE model_provider_credentials SET status = ? WHERE id = ?').run(status, credential.id);
+    const error = captureError(() => context.broker.resolveGatewayCredential(context.owner, connection.connectionId, 'claude-code'));
+    expect(error).toMatchObject({ code: 'AUTHORIZATION_REQUIRED' });
+    expect(`${error.message} ${inspect(error)} ${JSON.stringify(error)}`).not.toContain(API_KEY);
+  });
+
   it('refuses a runtime the connection does not serve', () => {
     const context = setup();
     const { connection } = connectApiKey(context);
@@ -239,6 +248,26 @@ describe('native credential homes', () => {
 
     expect(captureError(() => context.broker.revoke(context.owner, connection.connectionId, 1))).toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(existsSync(join(outside, 'keep.txt'))).toBe(true);
+  });
+
+  it.skipIf(!symlinksSupported)('keeps the record when its home cannot be removed, so the delete can be retried', () => {
+    const context = setup({ native: true });
+    const connection = connectNative(context);
+    const home = context.broker.materializeNativeHome(context.owner, connection.connectionId, 'claude-code');
+    const outside = mkdtempSync(join(tmpdir(), 'runtime-credentials-outside-'));
+    cleanups.push(() => rmSync(outside, { recursive: true, force: true }));
+    const connectionHome = join(home.homePath, '..');
+    rmSync(connectionHome, { recursive: true, force: true });
+    symlinkSync(outside, connectionHome, 'dir');
+
+    expect(captureError(() => context.broker.delete(context.owner, connection.connectionId, 1))).toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(context.connections.list(context.owner).map((record) => record.connectionId)).toEqual([connection.connectionId]);
+
+    rmSync(connectionHome, { force: true, recursive: true });
+    expect(existsSync(join(outside))).toBe(true);
+    context.broker.delete(context.owner, connection.connectionId, 1);
+    expect(context.connections.list(context.owner)).toEqual([]);
+    expect(existsSync(outside)).toBe(true);
   });
 
   it('tolerates a home that was never produced', () => {

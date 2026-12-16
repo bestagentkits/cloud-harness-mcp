@@ -91,8 +91,8 @@ export interface CredentialBrokerOptions {
   credentials: ModelCredentialResolver;
   /** Runner-managed state directory that holds native credential homes. */
   nativeHomeRoot: string;
-  flags?: RuntimeAccountFlags;
-  verifier?: RuntimeCredentialVerifier;
+  flags?: RuntimeAccountFlags | undefined;
+  verifier?: RuntimeCredentialVerifier | undefined;
 }
 
 function refused(code: 'AUTHORIZATION_REQUIRED' | 'FORBIDDEN', message: string): HarnessError {
@@ -138,9 +138,13 @@ export class CredentialBroker {
     let resolved: { activeVersion: number; secret: string };
     try {
       resolved = this.credentials.decryptCredentialSecret(principalId, connection.credentialRef);
-    } catch {
-      // The underlying credential was deleted, disabled or revoked; never echo the cause.
-      throw refused('AUTHORIZATION_REQUIRED', 'the model credential behind this connection is not active');
+    } catch (error) {
+      // Never echo the cause. Only a missing ACTIVE credential means re-authorize; a keyring
+      // or storage failure is the runner's problem, not the connection's.
+      if (error instanceof HarnessError && error.code === 'NOT_FOUND') {
+        throw refused('AUTHORIZATION_REQUIRED', 'the model credential behind this connection is not active');
+      }
+      throw new HarnessError('UNAVAILABLE', 'the model credential behind this connection could not be read', 503, true);
     }
     return {
       connectionId: connection.connectionId,
@@ -190,7 +194,8 @@ export class CredentialBroker {
       try {
         secret = new RedactedSecret(this.credentials.decryptCredentialSecret(principalId, connection.credentialRef).secret);
       } catch {
-        return { connection: this.connections.recordCheck(principalId, connectionId, 'auth_required', false), outcome: 'auth_failed' };
+        // A local read failure is not a provider answer, so the status is left as it is.
+        return { connection, outcome: 'unavailable' };
       }
       outcome = await this.check(() => this.verifier.verifyApiKey!({ provider: connection.provider, secret }));
     }
@@ -208,8 +213,11 @@ export class CredentialBroker {
 
   /** Deletes the connection record and its native home. The referenced model credential is left alone. */
   delete(principalId: string, connectionId: string, expectedGrantRevision: number): void {
-    const deleted = this.connections.delete(principalId, connectionId, expectedGrantRevision);
-    this.removeNativeHome(principalId, deleted.connectionId);
+    // The home goes first: if its removal fails, the record stays so the delete can be retried
+    // and no home is left without an owner.
+    const current = this.connections.getAtRevision(principalId, connectionId, expectedGrantRevision);
+    this.removeNativeHome(principalId, current.connectionId);
+    this.connections.delete(principalId, connectionId, expectedGrantRevision);
   }
 
   private assertNativeEnabled(runtime: ManagedCliRuntimeId): void {

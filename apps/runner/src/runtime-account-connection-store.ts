@@ -131,6 +131,13 @@ export class RuntimeAccountConnectionStore {
     });
   }
 
+  /** One owned connection, refused with CONFLICT unless it is still at the expected grant revision. */
+  getAtRevision(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
+    const current = this.get(principalId, connectionId);
+    this.assertRevision(current, expectedGrantRevision);
+    return current;
+  }
+
   /** Records a status reported by a provider check. The grant revision is unchanged. */
   recordCheck(principalId: string, connectionId: string, status: Extract<AccountConnectionStatus, 'active' | 'auth_required'>, verified: boolean): AccountConnection {
     const current = this.get(principalId, connectionId);
@@ -146,8 +153,7 @@ export class RuntimeAccountConnectionStore {
 
   /** Revokes for every later run at once by bumping the grant revision admission re-checks. */
   revoke(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
-    const current = this.get(principalId, connectionId);
-    this.assertRevision(current, expectedGrantRevision);
+    const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
     if (current.status === 'revoked') return current;
     return this.write(principalId, current, {
       ...current,
@@ -158,8 +164,7 @@ export class RuntimeAccountConnectionStore {
   }
 
   delete(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
-    const current = this.get(principalId, connectionId);
-    this.assertRevision(current, expectedGrantRevision);
+    const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
     this.database.prepare('DELETE FROM runtime_account_connections WHERE principal_id = ? AND connection_id = ?').run(principalId, connectionId);
     return current;
   }
