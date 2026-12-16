@@ -134,9 +134,10 @@ This ADR shipped with the contracts and the manifest. Trusted package
 distribution followed: the opt-in `INCLUDE_MANAGED_CLI_RUNTIMES` agent image
 build argument (default `false`) installs the CLIs from
 `docker/managed-cli-runtimes/package-lock.json`, runs `npm audit signatures`,
-and smoke-checks `--version` against the manifest without network, and the
-runner's `assertManagedCliVersionSupported` refuses a version outside the
-range. The CLIs stay disabled and outside the public runtime kinds. The
+and smoke-checks `--version` against the manifest without network. The
+runner's `assertManagedCliVersionSupported` guard is provided for the session
+adapters (PR 4), whose version probe will call it before a session starts;
+nothing calls it yet. The CLIs stay disabled and outside the public runtime kinds. The
 remaining parts of #397 are encrypted runtime credentials,
 session adapters (public kinds plus flags), Dashboard and MCP surfaces, and the
 upstream watcher with upgrade canary and rollback.

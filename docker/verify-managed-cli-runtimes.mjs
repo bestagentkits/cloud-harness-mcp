@@ -28,7 +28,7 @@ for (const runtime of manifest.runtimes) {
     timeout: 30_000,
     env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: '/nonexistent', DISABLE_AUTOUPDATER: '1', CI: '1' }
   });
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+  const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
   const version = parseManagedCliReportedVersion(output);
   const range = `>=${runtime.supportedVersions.min} <${runtime.supportedVersions.maxExclusive}`;
   if (result.status !== 0 || version === undefined || !isManagedCliVersionSupported(runtime.supportedVersions, version)) {

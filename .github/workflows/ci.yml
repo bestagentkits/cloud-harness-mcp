@@ -183,7 +183,7 @@ jobs:
             agent-image.cache-from=type=gha,scope=agent-durable
             agent-image.cache-to=type=gha,scope=agent-durable,mode=max
       # The opt-in managed CLI build runs only when a change can affect it. Any doubt (manual run,
-      # new branch, unreachable base) builds it rather than skipping.
+      # new branch, unreachable base, failed diff) builds it rather than skipping.
       - name: Detect managed CLI distribution changes
         id: managed-cli
         env:
@@ -195,13 +195,13 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ]; then base="$PR_BASE_SHA"; elif [ "$EVENT_NAME" = "push" ]; then base="$PUSH_BEFORE_SHA"; fi
           changed=true
           if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] && git fetch --no-tags --depth=1 origin "$base" 2>/dev/null; then
-            if [ -n "$(git diff --name-only "$base" HEAD -- \
+            if diff_output="$(git diff --name-only "$base" HEAD -- \
               docker/managed-cli-runtimes \
               docker/verify-managed-cli-runtimes.mjs \
               apps/runner/managed-cli-runtimes.json \
               packages/contracts/src/managed-cli-runtime.ts \
               docker/agent.Dockerfile \
-              .github/workflows/ci.yml)" ]; then changed=true; else changed=false; fi
+              .github/workflows/ci.yml)" && [ -z "$diff_output" ]; then changed=false; fi
           fi
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           echo "managed CLI distribution changed: $changed"

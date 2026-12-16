@@ -2815,8 +2815,9 @@ loaded. The agent image carries the engine only when built with
 
 The official Codex and Claude Code CLIs of ADR 0015 follow the same opt-in:
 only an agent image built with `INCLUDE_MANAGED_CLI_RUNTIMES=true` carries them.
-That build installs the exact lockfile versions with their integrity hashes,
-runs `npm audit signatures`, and smoke-checks `--version` against the manifest
+That build installs the exact lockfile versions with their integrity hashes and
+no package scripts, runs `npm audit signatures`, then runs only Claude Code's own
+install script to place its native binary, and smoke-checks `--version` against the manifest
 range with no network and no credentials. The install is root-owned and
 read-only in the image, so a CLI cannot update itself at runtime. Repository
 code and agent input never choose the package, version or installer.
