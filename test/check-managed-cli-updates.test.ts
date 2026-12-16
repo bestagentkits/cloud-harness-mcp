@@ -41,6 +41,13 @@ function registry(latest: Record<string, unknown>, status = 200): typeof fetch {
   }) as typeof fetch;
 }
 
+function changedLines(before: string, after: string): number {
+  const a = before.split('\n');
+  const b = after.split('\n');
+  expect(b).toHaveLength(a.length);
+  return a.filter((line, index) => line !== b[index]).length;
+}
+
 const pin = { id: 'codex', name: '@openai/codex', pinned: '0.178.0', range: { min: '0.178.0', maxExclusive: '0.179.0' } };
 
 describe('managed CLI upstream watcher', () => {
@@ -88,13 +95,31 @@ describe('managed CLI upstream watcher', () => {
     expect(body).toContain(`| \`${codex.name}\` | ${codex.pinned} | ${nextMinorBound(codex.pinned)} |`);
     expect(body).toContain('Nothing is promoted automatically');
 
+    const manifestBefore = readFileSync(join(root, MANIFEST_PATH), 'utf8');
+    const packageBefore = readFileSync(join(root, PACKAGE_PATH), 'utf8');
     expect(applyUpdates(root, findings)).toHaveLength(1);
+    const manifestAfter = readFileSync(join(root, MANIFEST_PATH), 'utf8');
+    expect(changedLines(manifestBefore, manifestAfter)).toBe(1);
+    expect(changedLines(packageBefore, readFileSync(join(root, PACKAGE_PATH), 'utf8'))).toBe(1);
     const packageJson = JSON.parse(readFileSync(join(root, PACKAGE_PATH), 'utf8'));
-    const manifest = JSON.parse(readFileSync(join(root, MANIFEST_PATH), 'utf8'));
+    const manifest = JSON.parse(manifestAfter);
     expect(packageJson.dependencies[codex.name]).toBe(nextMinorBound(codex.pinned));
     expect(packageJson.dependencies[claude.name]).toBe(claude.pinned);
     const codexEntry = manifest.runtimes.find((entry: { id: string }) => entry.id === 'codex');
     expect(codexEntry.supportedVersions).toEqual({ min: codex.range.min, maxExclusive: nextMinorBound(nextMinorBound(codex.pinned)) });
     expect(codexEntry.verification).toEqual({ status: 'unverified' });
+  });
+
+  it('leaves the manifest bytes untouched for a pin bump inside the range', async () => {
+    const root = fixtureRoot();
+    const claude = readPins(root).find((entry) => entry.id === 'claude-code')!;
+    const parts = claude.pinned.split('.').map(Number);
+    const newer = `${parts[0]}.${parts[1]}.${parts[2]! + 1}`;
+    const manifestBefore = readFileSync(join(root, MANIFEST_PATH), 'utf8');
+    const findings = await checkUpdates(root, registry({ '@openai/codex': '0.0.1', [claude.name]: newer }));
+    expect(findings.map((finding) => finding.kind)).toEqual(['current', 'pin-bump']);
+    applyUpdates(root, findings);
+    expect(readFileSync(join(root, MANIFEST_PATH), 'utf8')).toBe(manifestBefore);
+    expect(JSON.parse(readFileSync(join(root, PACKAGE_PATH), 'utf8')).dependencies[claude.name]).toBe(newer);
   });
 });

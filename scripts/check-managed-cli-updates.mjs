@@ -110,6 +110,23 @@ export function renderIssueBody(findings) {
   ].join('\n');
 }
 
+/**
+ * Rewrites only the `supportedVersions` object of one runtime, keeping the manifest's hand-written
+ * layout so the reviewed diff is the one changed line. The result is parsed back and compared.
+ */
+export function replaceManifestRange(text, id, range) {
+  const idAt = text.indexOf(`"id": ${JSON.stringify(id)}`);
+  const pattern = /"supportedVersions":\s*\{[^{}]*\}/gu;
+  pattern.lastIndex = idAt;
+  const match = idAt < 0 ? null : pattern.exec(text);
+  if (!match) throw new Error(`${MANIFEST_PATH} has no supportedVersions for ${id}`);
+  const replacement = `"supportedVersions": { "min": ${JSON.stringify(range.min)}, "maxExclusive": ${JSON.stringify(range.maxExclusive)} }`;
+  const updated = text.slice(0, match.index) + replacement + text.slice(match.index + match[0].length);
+  const runtime = JSON.parse(updated).runtimes.find((entry) => entry.id === id);
+  if (JSON.stringify(runtime?.supportedVersions) !== JSON.stringify(range)) throw new Error(`could not rewrite the ${id} range in ${MANIFEST_PATH}`);
+  return updated;
+}
+
 /** Writes the proposed pins and ranges. The lockfile is regenerated separately with npm. */
 export function applyUpdates(root, findings) {
   const pending = findings.filter((finding) => finding.kind !== 'current');
@@ -117,14 +134,13 @@ export function applyUpdates(root, findings) {
   const packagePath = join(root, PACKAGE_PATH);
   const manifestPath = join(root, MANIFEST_PATH);
   const packageJson = JSON.parse(readFileSync(packagePath, 'utf8'));
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  let manifestText = readFileSync(manifestPath, 'utf8');
   for (const finding of pending) {
     packageJson.dependencies[finding.name] = finding.latest;
-    const runtime = manifest.runtimes.find((entry) => entry.id === finding.id);
-    runtime.supportedVersions = { ...finding.proposedRange };
+    if (finding.kind === 'range-change') manifestText = replaceManifestRange(manifestText, finding.id, finding.proposedRange);
   }
   writeFileSync(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`);
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  if (pending.some((finding) => finding.kind === 'range-change')) writeFileSync(manifestPath, manifestText);
   return pending;
 }
 

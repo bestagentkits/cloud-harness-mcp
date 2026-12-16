@@ -18,8 +18,8 @@ import { inspectContainer, inspectNetwork, runDocker } from './docker-engine.js'
  *   manifest: `DEFAULT_CHATGPT_BASE_URL` and `CHATGPT_CODEX_BASE_URL` (chatgpt.com),
  *   `REFRESH_TOKEN_URL`/`REVOKE_TOKEN_URL` and the login `DEFAULT_ISSUER` (auth.openai.com). Other
  *   hosts in that release (OTLP metrics on ab.chatgpt.com, plugin sync on github.com, update
- *   checks on api.github.com) are not on the run path and stay blocked. Live behaviour still waits
- *   for the owner canary.
+ *   checks on api.github.com) are telemetry or maintenance, not model or login, and stay blocked.
+ *   Proxy use by the WebSocket transport and live behaviour still wait for the owner canary.
  */
 export const NATIVE_LOGIN_PROVIDER_HOSTS: Readonly<Record<ManagedCliRuntimeId, readonly string[]>> = Object.freeze({
   codex: Object.freeze(['chatgpt.com', 'auth.openai.com']),

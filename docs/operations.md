@@ -594,8 +594,10 @@ get past it.
 **Canary.** Before merging, build that branch's agent image on a non-production
 instance with `AGENT_INCLUDE_MANAGED_CLI_RUNTIMES=true` and the runtime flag on.
 In a disposable workspace, run one small agent per changed runtime, cancel one
-mid-run, and confirm that the run's `agent_run_records` row holds the new CLI
-version. A native
+mid-run. No API or Dashboard view shows the accepted CLI version yet; it is in
+`record_json` (`cliVersion`) of the run's row in the runner state database's
+`agent_run_records` table, so read it there with the runner stopped or from a
+copy of the database. A native
 login canary also needs the provider hosts in
 [security model](security-model.md) checked against the new release source,
 because the allowlist is exact. A production canary is an owner decision and
@@ -604,14 +606,24 @@ follows the
 Merge only after the canary passes; promotion to production then follows the
 normal `dev` to `main` release.
 
+**Keep the previous image.** Every deploy rebuilds the agent image under the
+same local tag (`cloud-harness-agent:local`), so before deploying a CLI bump,
+tag the running image on the host, for example
+`docker tag cloud-harness-agent:local cloud-harness-agent:cli-<old-version>`.
+Remove that tag only once no running or continuable session uses the old CLI.
+
 **Rollback.** Turning `AGENT_CODEX_RUNTIME_ENABLED` or
 `AGENT_CLAUDE_CODE_RUNTIME_ENABLED` off and restarting the runner stops new
-runs of that CLI at once. To return to the previous CLI, revert the bump
-commit, which restores the lockfile pin and the manifest entry together, and
-deploy it; the deploy rebuilds the agent image from the restored lockfile. A
-failed deploy restores the previous release's commit and images on its own
-(see [release rollback](#release-rollback)). Because a widened range still
-accepts the previous version, an image rollback alone keeps runs admitted.
+runs of that CLI at once. To pin the previous image without a rebuild, set
+`AGENT_IMAGE=cloud-harness-agent:cli-<old-version>` in the Compose
+interpolation environment (the same route as
+`AGENT_INCLUDE_MANAGED_CLI_RUNTIMES`) and recreate the runner. The runner
+probes the CLI version before each admission, and a widened range still
+accepts the previous version, so runs keep being admitted. The lasting
+rollback is to revert the bump commit, which restores the lockfile pin and
+the manifest range together, and deploy it; then unset `AGENT_IMAGE`. A failed
+deploy restores the previous release's commit and images on its own (see
+[release rollback](#release-rollback)).
 Narrow `min` only in a later change, once no running or continuable session
 uses the older version. The per-run records keep the version each run used, so
 nothing in state needs rolling back.
