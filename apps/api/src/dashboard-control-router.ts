@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import express, { type NextFunction, type Response, type Router } from 'express';
-import { API_KEY_MAX_EXPIRY_DAYS, ApiKeyManagementResponseSchema, AutomationsRunnerDataSchemas, AutomationsRunnerRequestSchema, GITHUB_AUTHORIZATION_CALLBACK_PATH, McpEventSubscriptionIdSchema, McpEventsRunnerDataSchemas, MCP_GATEWAY_AUTHENTICATED_SSE_MESSAGE, PackagePlanApproveInputSchema, PackagePlanRejectInputSchema, PackageRemoveInputSchema, PackageRollbackInputSchema, type ApiConfig, type ApiKeyManagementOperation, type AutomationsRunnerErrorCode, type AutomationsRunnerOperation, type McpEventsRunnerRequest, type MetadataRunnerOperation, type RunnerPrincipalSelector, type RunnerResponse } from '@cloud-harness/contracts';
+import { API_KEY_MAX_EXPIRY_DAYS, RuntimeAccountCreateInputSchema, RuntimeAccountRevisionInputSchema, ApiKeyManagementResponseSchema, AutomationsRunnerDataSchemas, AutomationsRunnerRequestSchema, GITHUB_AUTHORIZATION_CALLBACK_PATH, McpEventSubscriptionIdSchema, McpEventsRunnerDataSchemas, MCP_GATEWAY_AUTHENTICATED_SSE_MESSAGE, PackagePlanApproveInputSchema, PackagePlanRejectInputSchema, PackageRemoveInputSchema, PackageRollbackInputSchema, type ApiConfig, type ApiKeyManagementOperation, type AutomationsRunnerErrorCode, type AutomationsRunnerOperation, type McpEventsRunnerRequest, type MetadataRunnerOperation, type RunnerPrincipalSelector, type RunnerResponse } from '@cloud-harness/contracts';
 import { z } from 'zod';
 import { sendRunnerResponse } from './dashboard-response.js';
 import { registerAgentApprovalRoutes } from './dashboard-action-approvals-router.js';
@@ -116,9 +116,9 @@ export function registerDashboardControlRoutes(
   // id, never a key; a native sign-in relays only the provider's verification URL and one-time code.
   // Revoke and delete are fenced on the connection's grant revision.
   router.get('/api/v1/runtime-accounts', endpoint('runtime_account_list', () => ({})));
-  router.post('/api/v1/runtime-accounts', endpoint('runtime_account_create', (request) => jsonObject(request.body)));
-  router.post('/api/v1/runtime-accounts/:connectionId/revoke', endpoint('runtime_account_revoke', (request) => withPathIds(request.body, { connectionId: internalId('acct').parse(request.params.connectionId) })));
-  router.delete('/api/v1/runtime-accounts/:connectionId', endpoint('runtime_account_delete', (request) => withPathIds(request.body, { connectionId: internalId('acct').parse(request.params.connectionId) })));
+  router.post('/api/v1/runtime-accounts', endpoint('runtime_account_create', (request) => RuntimeAccountCreateInputSchema.parse(request.body)));
+  router.post('/api/v1/runtime-accounts/:connectionId/revoke', endpoint('runtime_account_revoke', (request) => RuntimeAccountRevisionInputSchema.parse(withPathIds(request.body, { connectionId: internalId('acct').parse(request.params.connectionId) }))));
+  router.delete('/api/v1/runtime-accounts/:connectionId', endpoint('runtime_account_delete', (request) => RuntimeAccountRevisionInputSchema.parse(withPathIds(request.body, { connectionId: internalId('acct').parse(request.params.connectionId) }))));
   router.post('/api/v1/runtime-accounts/:connectionId/sign-in', endpoint('runtime_account_signin_start', (request) => ({ connectionId: internalId('acct').parse(request.params.connectionId) })));
   router.get('/api/v1/runtime-account-sign-ins/:signInId', endpoint('runtime_account_signin_status', (request) => ({ signInId: internalId('signin').parse(request.params.signInId) })));
   router.post('/api/v1/runtime-account-sign-ins/:signInId/cancel', endpoint('runtime_account_signin_cancel', (request) => ({ signInId: internalId('signin').parse(request.params.signInId) })));
