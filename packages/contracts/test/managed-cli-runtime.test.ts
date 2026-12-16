@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AgentRuntimeKindSchema,
+  MANAGED_CLI_OFFICIAL_SOURCES,
   ManagedCliRuntimeEntrySchema,
   ManagedCliRuntimeIdSchema,
   ManagedCliRuntimeManifestSchema,
@@ -57,6 +58,8 @@ describe('managed CLI runtime contracts', () => {
     expect(ManagedCliVersionRangeSchema.safeParse({ min: '1.3.0', maxExclusive: '1.3.0' }).success).toBe(false);
     expect(ManagedCliVersionRangeSchema.safeParse({ min: '2.0.0', maxExclusive: '1.0.0' }).success).toBe(false);
     expect(ManagedCliVersionRangeSchema.safeParse({ min: '1.0.0', maxExclusive: 'latest' }).success).toBe(false);
+    expect(ManagedCliVersionRangeSchema.safeParse({ min: '1.0.0-beta.1', maxExclusive: '2.0.0' }).success).toBe(false);
+    expect(ManagedCliVersionRangeSchema.safeParse({ min: '1.0.0', maxExclusive: '2.0.0+build' }).success).toBe(false);
   });
 
   it('accepts a well-formed entry and refuses one that is on by default', () => {
@@ -77,6 +80,19 @@ describe('managed CLI runtime contracts', () => {
     expect(ManagedCliRuntimeEntrySchema.safeParse(entry({ verification: { status: 'smoke-tested', verifiedAt: '2026-12-16', cliVersion: '1.2.5' } })).success).toBe(true);
     expect(ManagedCliRuntimeEntrySchema.safeParse(entry({ verification: { status: 'smoke-tested', verifiedAt: '2026-12-16', cliVersion: '1.3.0' } })).success).toBe(false);
     expect(ManagedCliRuntimeEntrySchema.safeParse({ ...entry(), verification: { status: 'smoke-tested', cliVersion: '1.2.5' } }).success).toBe(false);
+    for (const cliVersion of ['1.2', '1.2.5-rc.1', 'latest', 'v1.2.5']) {
+      expect(ManagedCliRuntimeEntrySchema.safeParse({ ...entry(), verification: { status: 'smoke-tested', verifiedAt: '2026-12-16', cliVersion } }).success).toBe(false);
+    }
+    expect(ManagedCliRuntimeEntrySchema.safeParse({ ...entry(), verification: { status: 'smoke-tested', verifiedAt: 'yesterday', cliVersion: '1.2.5' } }).success).toBe(false);
+  });
+
+  it('ties each runtime id to its official package and command', () => {
+    expect(ManagedCliRuntimeEntrySchema.safeParse(entry({ package: { registry: 'npm', name: 'some-other-pkg' } })).success).toBe(false);
+    expect(ManagedCliRuntimeEntrySchema.safeParse(entry({ command: 'claude' })).success).toBe(false);
+    expect(ManagedCliRuntimeEntrySchema.safeParse(entry({ id: 'claude-code' })).success).toBe(false);
+    for (const id of ManagedCliRuntimeIdSchema.options) {
+      expect(MANAGED_CLI_OFFICIAL_SOURCES[id]).toBeDefined();
+    }
   });
 
   it('requires exactly one entry per runtime id with distinct commands', () => {

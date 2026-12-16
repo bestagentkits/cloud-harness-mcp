@@ -45,7 +45,13 @@ export const ManagedCliVersionRangeSchema = z.strictObject({
 });
 export type ManagedCliVersionRange = z.infer<typeof ManagedCliVersionRangeSchema>;
 
-/** Upstream authentication methods an adapter can drive; enabling each one is a separate gate. */
+/**
+ * Upstream authentication methods an adapter can drive; enabling each one is a separate gate.
+ * `api-key` stays runner-side behind the Model Gateway and never enters an agent container.
+ * `cli-login` and `long-lived-token` (a token a CLI derives from a subscription login) are the
+ * native-login owner opt-in exception of ADR 0015 decision 6b: off by default, and readable only
+ * inside the agent container of that connection's own session.
+ */
 export const ManagedCliAuthMethodSchema = z.enum(['api-key', 'cli-login', 'long-lived-token']);
 export type ManagedCliAuthMethod = z.infer<typeof ManagedCliAuthMethodSchema>;
 
@@ -56,6 +62,12 @@ export type ManagedCliExecutionMode = z.infer<typeof ManagedCliExecutionModeSche
 /** Where the CLI executable comes from. Executor-image pinning is the first distribution model. */
 export const ManagedCliDistributionSchema = z.enum(['executor-image']);
 export type ManagedCliDistribution = z.infer<typeof ManagedCliDistributionSchema>;
+
+/** The official npm package and command of each managed runtime; the manifest cannot name another. */
+export const MANAGED_CLI_OFFICIAL_SOURCES: Readonly<Record<ManagedCliRuntimeId, { readonly packageName: string; readonly command: string }>> = Object.freeze({
+  codex: Object.freeze({ packageName: '@openai/codex', command: 'codex' }),
+  'claude-code': Object.freeze({ packageName: '@anthropic-ai/claude-code', command: 'claude' })
+});
 
 const NPM_PACKAGE_PATTERN = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const COMMAND_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
@@ -102,6 +114,13 @@ export const ManagedCliRuntimeEntrySchema = z.strictObject({
   enabledByDefault: z.literal(false),
   verification: ManagedCliVerificationSchema
 }).superRefine((entry, context) => {
+  const official = MANAGED_CLI_OFFICIAL_SOURCES[entry.id];
+  if (entry.package.name !== official.packageName) {
+    context.addIssue({ code: 'custom', path: ['package', 'name'], message: `runtime ${entry.id} must use the official package ${official.packageName}` });
+  }
+  if (entry.command !== official.command) {
+    context.addIssue({ code: 'custom', path: ['command'], message: `runtime ${entry.id} must use the official command ${official.command}` });
+  }
   if (entry.verification.status === 'smoke-tested') {
     const { cliVersion } = entry.verification;
     if (!isManagedCliVersionSupported(entry.supportedVersions, cliVersion)) {

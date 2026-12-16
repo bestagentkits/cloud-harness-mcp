@@ -6,8 +6,10 @@
   runtime registry described in [system architecture](../system-architecture.md)
   and coordinates with #416 (common lifecycle), #717 (account connections and
   admission), #682 (checkpoint handoff), #380 (model-inference OAuth, a separate
-  scope) and #396 (Pi durable sessions). The trust model in the
-  [security model](../security-model.md) is unchanged.
+  scope) and #396 (Pi durable sessions). It follows the credential and egress
+  rules of ADR 0016 (#717). Native subscription login is a deliberate,
+  owner-opted extension of the [security model](../security-model.md)
+  (decision 6b), not a change made silently.
 
 ## Context
 
@@ -65,21 +67,38 @@ system would split the control plane.
    content-addressed per-version cache, mounted read-only, is the later target.
    It would be selected by an atomic desired-version pointer that applies to new
    sessions only. It needs its own review before it replaces image pinning.
-6. **Credentials stay in the runner.** CLI credentials are a distinct
-   principal-scoped record, sealed with the runner keyring
-   (`SECRET_KEYRING_FILE`) under associated data naming the principal and the
-   runtime. They are never Global Secrets, so they are never auto-inherited by
-   new workspaces. They are never in MCP arguments, repository files, images,
-   logs, events, audit payloads, browser storage or Dashboard responses (write-only
-   input). The runner releases a credential only to one authorized run, after
-   owner, workspace, runtime and policy checks, as an ephemeral file or
-   environment entry in a run-scoped home that is removed when the run ends.
-   Code running in the same sandbox during that run can read it. The security
-   model states this, and the harness makes no claim of full credential
-   isolation inside the executor. Auth status is derived from provider
-   responses, never from stored bytes alone. Refresh follows only the
-   provider-supported flow, serialized per credential. Revocation applies to
-   new runs at once.
+6. **Credentials.** The runner's `CredentialBroker`, owned by #397, is the
+   only component that resolves a runtime credential, after owner, workspace,
+   runtime and policy checks. Auth status is derived from provider responses,
+   never from stored bytes alone. Revocation applies to new runs at once. No
+   credential is ever a Global Secret, so none is auto-inherited by new
+   workspaces. None appears in MCP arguments, repository files, images, logs,
+   events, audit payloads, browser storage or Dashboard responses; credential
+   input is write-only.
+
+   a. **API key (default mode).** The key stays in the runner-local encrypted
+      model credential store and is referenced by `credentialId`, as in
+      ADR 0016 section 1. The broker resolves it runner-side and hands it to the
+      Model Gateway, which holds it. The CLI reaches the gateway with a
+      run-scoped token that is not a provider key. The key never enters an
+      agent container or a workspace executor.
+
+   b. **Native subscription login is a second owner opt-in credential
+      exception**, with the same rules as ADR 0016 section 1a. It is off by
+      default and enabled per provider by the owner. Each connection gets one
+      isolated provider credential home in runner-managed state, which the
+      harness never reads, copies, exports or transfers. That home is mounted
+      only into the agent container that runs the connection's own session. It
+      never goes into a workspace executor, another connection's session, logs,
+      traces, results, exports or the browser. Refresh is provider-managed. The risk is
+      stated plainly: repository-controlled code running in that agent container
+      can read the login for the session's lifetime, and the owner accepts that
+      exposure by opting in. A `long-lived-token` that a CLI derives from a
+      subscription login (for example `claude setup-token`) falls under this
+      same exception and is never treated as an API key. The PR that ships this
+      mode must update the exception in `docs/security-model.md` and the
+      `AGENTS.md` safety-critical invariants in the same change, or it cannot
+      ship.
 7. **Session model.** The first adapters run bounded noninteractive runs
    only, mapping the CLI's machine-readable event stream onto the existing
    agent lifecycle, deadlines, output limits and cancellation. A run records
@@ -88,11 +107,14 @@ system would split the control plane.
    crash the run is marked interrupted, and non-idempotent actions are never
    replayed. Native resume is a per-version capability flag and is off in
    every entry until proven.
-8. **Network.** A CLI run needs egress to its provider. It gets that through
-   its adapter's own launch profile, chosen by capability. Pi `agent_spawn`
-   keeps its `network-none` and tool-proxy invariant unchanged. Provider egress
-   is not an anti-exfiltration boundary, and the security model documents it as
-   such.
+8. **Network.** An API-key run reaches only the Model Gateway, with no
+   direct provider egress. A native-login run gets a provider-host allowlisted
+   egress profile under the same owner opt-in as decision 6b. That profile is
+   attested per start like `dependency-access` and fails closed when the
+   attestation is missing. It must be reviewed against
+   `apps/runner/src/workspace-service.ts` before it ships. No raw `bridge`
+   profile is ever selectable, and egress is never silently widened. Pi
+   `agent_spawn` keeps its `network-none` and tool-proxy invariant unchanged.
 9. **Safe upgrade and rollback.** A new upstream release is never promoted
    automatically. A watcher proposes a manifest change, the adapter contract
    tests and fixtures pinned to that CLI version must pass, and the owner
