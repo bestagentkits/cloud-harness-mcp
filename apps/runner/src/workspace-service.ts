@@ -80,7 +80,8 @@ import {
   type KnowledgeMemoryMigrationResult,
   type KnowledgeScope,
   TERMINAL_MAX_INPUT_BYTES,
-  isAgentTraceOperation
+  isAgentTraceOperation,
+  parseGitHubRepositoryReference
 } from '@cloud-harness/contracts';
 import { inspectContainer, removeContainer, runDocker, terminateContainerProcessGroup, type CommandResult } from './docker-engine.js';
 import { EXECUTOR_HARDENING_ARGS, EXECUTOR_RESOURCE_CEILINGS, TOOLBOX_STALE_AFTER_MS, managedPathEnvArgs, reapStaleToolboxContainers, runToolboxCommand, toolboxContainerName, withManagedBins, type ToolboxRunResult } from './toolbox-runner.js';
@@ -1848,7 +1849,7 @@ export class WorkspaceService {
     }
     const record = this.store.byId(workspaceId);
     if (!record || record.ownerId !== ownerId || record.status !== 'ACTIVE') throw new HarnessError('NOT_FOUND', 'workspace not found', 404, false);
-    const { result } = await this.runBrokeredGitHubAction(record, 'branch_protection_get', [branch], signal);
+    const { result } = await this.runBrokeredGitHubAction(workspaceBrokerTarget(record), 'branch_protection_get', [branch], signal);
     return result;
   }
 
@@ -3585,7 +3586,8 @@ export class WorkspaceService {
       githubActions: {
         readOnlyTool: 'github_read',
         readOnly: [...GITHUB_READ_ACTIONS],
-        gated: [...GITHUB_WRITE_ACTIONS]
+        gated: [...GITHUB_WRITE_ACTIONS],
+        repositoryReference: true
       }
     };
   }
@@ -5548,11 +5550,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
    * github_read pr_diff and file_read: the helper reads each GitHub response through a download cap, and
    * the runner cuts one page whose serialized JSON stays within the output budget.
    */
-  private async readGitHubPage(record: WorkspaceRecord, validated: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
+  private async readGitHubPage(
+    record: GitHubBrokerTarget,
+    scope: string,
+    validated: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<RunnerResponse> {
     const budgetBytes = this.config.maxOutputBytes;
     const capped = { downloadCapped: true };
     const cap = String(GITHUB_READ_RESPONSE_MAX_BYTES);
-    const scope = githubReadCursorScope(record.id, record.repositoryUrl);
     const helperStdout = ({ data }: RunnerResponse): string =>
       data && typeof data === 'object' && 'output' in data && typeof data.output === 'string' ? data.output : '';
     if (validated.action === 'file_read') {
@@ -5583,13 +5589,38 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     throw new HarnessError('LIMIT_EXCEEDED', `file ${startIndex + 1} of pull request #${prNumber} exceeded the ${GITHUB_READ_RESPONSE_MAX_BYTES}-byte download cap`);
   }
 
+  /**
+   * github_read against a repository the caller names directly. The reference passes the same host and
+   * address policy as workspace_open, and every call goes through the same brokered credential resolution
+   * as a workspace-bound read, so a revoked grant or another principal's repository is refused on the call
+   * itself. Only the short-lived gh helper container runs; no workspace record, clone, or executor exists.
+   * Cursors are bound to the principal and repository, so they never cross principals or workspaces.
+   */
+  private async readRepositoryContext(ownerId: string, validated: Record<string, unknown>, signal?: AbortSignal): Promise<RunnerResponse> {
+    const action = validated.action as string;
+    if (requiredGitHubPermissions(action)?.write !== false) {
+      throw new HarnessError('INVALID_INPUT', `github_read accepts read-only actions only; use github_action for ${action}`);
+    }
+    const reference = parseGitHubRepositoryReference(validated.repository as string);
+    if (!reference) throw new HarnessError('INVALID_INPUT', 'repository must be "owner/name" or https://github.com/owner/name');
+    const repositoryUrl = (await validateRepositoryUrl(reference.repositoryUrl, this.config.allowedGitHosts)).toString();
+    const target: GitHubBrokerTarget = { ownerId, repositoryUrl };
+    const result = action === 'pr_diff' || action === 'file_read'
+      ? await this.readGitHubPage(target, githubReadCursorScope(`repo:${ownerId}`, repositoryUrl.toLowerCase()), validated, signal)
+      : (await this.runBrokeredGitHubAction(target, action, githubActionArgs(action, validated), signal)).result;
+    const repositoryContext = { provider: 'github', fullName: reference.fullName, repositoryUrl: reference.repositoryUrl };
+    const data = result.data !== null && typeof result.data === 'object' ? result.data : {};
+    return { ...result, data: { ...data, repositoryContext } };
+  }
+
   private async runBrokeredGitHubAction(
-    record: WorkspaceRecord,
+    target: GitHubBrokerTarget,
     action: string,
     args: string[],
     signal?: AbortSignal,
     options: { downloadCapped?: boolean } = {}
   ): Promise<{ result: RunnerResponse; credentialSource: RepositoryCredentialSource; usedTokens?: readonly string[] }> {
+    const record = target.workspace;
     const requirement = requiredGitHubPermissions(action);
     if (!requirement) throw new HarnessError('INVALID_INPUT', `unsupported github_action: ${action}`);
     const isWrite = requirement.write;
@@ -5599,13 +5630,14 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       : `repository.${GITHUB_SCOPE_CAPABILITY[permissionScope]}${isWrite ? 'Write' : 'Read'}`;
     let repoUrl: URL;
     try {
-      repoUrl = new URL(record.repositoryUrl);
+      repoUrl = new URL(target.repositoryUrl);
     } catch {
       throw new HarnessError('INVALID_INPUT', 'Invalid repository URL');
     }
     const repoStr = this.extractRepositoryName(repoUrl);
     const auditFailure = (errorCode: string) => {
-      if (!isWrite) return;
+      // Writes always run inside a workspace; a repository-context read is never audited as an outcome.
+      if (!isWrite || !record) return;
       this.auditWorkspaceOutcome(record.ownerId, `github_action.${action}`, record, {
         repository: record.repositoryUrl,
         action,
@@ -5620,7 +5652,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     try {
       const minted = await mintPrincipalRepositoryScopedToken({
         config: this.config,
-        principalId: record.ownerId,
+        principalId: target.ownerId,
         repositoryUrl: repoUrl,
         installations: this.githubInstallations,
         permissionScope,
@@ -5662,7 +5694,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       // a revoked authorization refuses here, whatever fallback secret exists.
       let lane: GitHubUserLane;
       try {
-        lane = await this.userLane(record.ownerId, repoUrl);
+        lane = await this.userLane(target.ownerId, repoUrl);
       } catch (error) {
         auditFailure(error instanceof HarnessError ? error.code : 'UNAVAILABLE');
         throw error;
@@ -5676,9 +5708,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       } else {
         const fallback = resolveGitHubFallbackCredential({
           config: this.config,
-          principalId: record.ownerId,
+          principalId: target.ownerId,
           metadata: this.metadata,
-          userAuthorization: this.userAuthorizationStatus(record.ownerId, repoUrl)
+          userAuthorization: this.userAuthorizationStatus(target.ownerId, repoUrl)
         });
         if (fallback) {
           token = fallback.token;
@@ -5717,7 +5749,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
         });
       }
       auditFailure('REPOSITORY_OPERATION_NOT_AUTHORIZED');
-      throw new HarnessError('REPOSITORY_OPERATION_NOT_AUTHORIZED', `No GitHub App installation available for ${record.repositoryUrl}`, 403, false, {
+      throw new HarnessError('REPOSITORY_OPERATION_NOT_AUTHORIZED', `No GitHub App installation available for ${target.repositoryUrl}`, 403, false, {
         operation: `github_action.${action}`,
         repository: repoStr ?? undefined,
         requiredCapability
@@ -5729,13 +5761,15 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     const usedTokens: string[] = [];
     const runHelper = async (helperToken: string) => {
       usedTokens.push(helperToken);
-      const helperName = `chm-gh-${record.id.slice(3, 15)}-${randomBytes(4).toString('hex')}`;
+      // A repository-context read has no workspace: its helper carries no workspace label, and startup
+      // reconciliation removes it like any other ephemeral helper.
+      const helperName = `chm-gh-${record ? record.id.slice(3, 15) : 'repo'}-${randomBytes(4).toString('hex')}`;
       try {
         const output = await runDocker([
           'run', '-i', '--rm', '--name', helperName,
           '--label', 'cloud-harness.managed=true',
           '--label', `cloud-harness.instance=${this.instanceId}`,
-          '--label', `cloud-harness.workspace=${record.id}`,
+          ...(record ? ['--label', `cloud-harness.workspace=${record.id}`] : []),
           '--label', 'cloud-harness.role=gh-helper',
           '--label', 'cloud-harness.ephemeral=true',
           '--network', 'bridge',
@@ -5751,7 +5785,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
           // action names its target through GH_REPO and explicit numbers or refs, not local Git state.
           '--workdir', '/tmp',
           '--env', 'HOME=/tmp/cloud-harness-home',
-          '--env', `GH_REPO=${new URL(record.repositoryUrl).pathname.replace(/^\//, '').replace(/\.git$/, '')}`,
+          '--env', `GH_REPO=${new URL(target.repositoryUrl).pathname.replace(/^\//, '').replace(/\.git$/, '')}`,
           '--entrypoint', '/opt/harness/gh-helper.sh',
           this.config.executorImage,
           action,
@@ -5781,7 +5815,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       // GitHub rejected the user token itself (401): it expired, or a refresh rotated it. The user lane
       // recovers with its own token and runs the action once more. It never switches to another credential.
       try {
-        const recovered = await this.recoverUserCredential(record.ownerId, userCredential);
+        const recovered = await this.recoverUserCredential(target.ownerId, userCredential);
         activeToken = recovered.token;
       } catch (error) {
         auditFailure(error instanceof HarnessError ? error.code : 'UNAVAILABLE');
@@ -5832,7 +5866,9 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
     // Known errors stay authoritative; only the generic fallback gains an advisory diagnosis, and
     // the deterministic code and retryability are returned unchanged either way.
-    const diagnosis = classified.code === 'GITHUB_ACTION_FAILED'
+    // The advisory diagnosis is workspace-scoped (its redaction set and network profile), so a
+    // repository-context read returns the deterministic code alone.
+    const diagnosis = classified.code === 'GITHUB_ACTION_FAILED' && record
       ? await this.failureIntelligence?.diagnose({
         ownerId: record.ownerId,
         workspaceId: record.id,
@@ -5914,6 +5950,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     }
     if (operation === 'github_repositories_list') {
       return await this.repositoryLister.list(ownerId, validated as GitHubRepositoriesListInput, { budgetMs: internal.budgetMs });
+    }
+    // A repository-context read never resolves a workspace, not even the single active one: the reference
+    // names the repository explicitly, and no record, clone, or executor is involved.
+    if (operation === 'github_read' && typeof validated.repository === 'string') {
+      return await this.readRepositoryContext(ownerId, validated, signal);
     }
     if (operation === 'secrets_list') return this.secretsList(ownerId, validated);
     if (operation === 'bash' && validated.target === 'toolbox') return await this.runToolbox(ownerId, validated, signal);
@@ -7267,7 +7308,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       }
       if (requiredGitHubPermissions(action)?.write !== false) assertRepositoryWritable(record, `github_action ${action}`);
       if (action === 'pr_diff' || action === 'file_read') {
-        const result = await this.readGitHubPage(record, validated, signal);
+        const result = await this.readGitHubPage(workspaceBrokerTarget(record), githubReadCursorScope(record.id, record.repositoryUrl), validated, signal);
         await this.enforceActiveLimits(record);
         return result;
       }
@@ -7282,140 +7323,10 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
           return parseCachedResponse(cached.resultJson);
         }
       }
-      let args: string[] = [];
-      switch (action) {
-        case 'pr_list': args = [String(validated.limit ?? 20), (validated.state as string) ?? 'open']; break;
-        case 'pr_view': args = [String(validated.prNumber)]; break;
-        case 'pr_create': args = [
-          validated.title as string,
-          (validated.body as string) ?? '',
-          validated.head as string,
-          (validated.base as string) ?? 'main',
-          String(validated.draft ?? false),
-          ((validated.labels as string[]) ?? []).join(',')
-        ]; break;
-        case 'pr_update': args = [
-          String(validated.prNumber),
-          (validated.title as string) ?? '',
-          (validated.body as string) ?? '',
-          (validated.base as string) ?? '',
-          (validated.state as string) ?? ''
-        ]; break;
-        case 'pr_comment': args = [String(validated.prNumber), validated.body as string]; break;
-        case 'pr_review_threads': args = [String(validated.prNumber), String(validated.limit ?? 50)]; break;
-        case 'pr_review': args = [String(validated.prNumber), validated.event as string, (validated.body as string) ?? '']; break;
-        case 'pr_review_comment': args = [
-          String(validated.prNumber),
-          validated.body as string,
-          validated.path as string,
-          String(validated.line),
-          validated.startLine === undefined ? '' : String(validated.startLine),
-          (validated.side as string) ?? 'RIGHT',
-          (validated.startSide as string) ?? '',
-          (validated.commitId as string) ?? ''
-        ]; break;
-        case 'pr_review_reply': args = [validated.threadId as string, validated.body as string]; break;
-        case 'pr_review_thread_resolve':
-        case 'pr_review_thread_unresolve': args = [validated.threadId as string]; break;
-        case 'pr_reviewers_request':
-        case 'pr_reviewers_remove': args = [
-          String(validated.prNumber),
-          ((validated.reviewers as string[]) ?? []).join(','),
-          ((validated.teamReviewers as string[]) ?? []).join(',')
-        ]; break;
-        case 'pr_ready':
-        case 'pr_convert_to_draft':
-        case 'pr_auto_merge_disable': args = [String(validated.prNumber)]; break;
-        case 'pr_merge': args = [
-          String(validated.prNumber),
-          validated.method as string,
-          (validated.commitTitle as string) ?? '',
-          (validated.commitBody as string) ?? '',
-          (validated.matchHeadCommit as string) ?? ''
-        ]; break;
-        case 'pr_auto_merge_enable': args = [
-          String(validated.prNumber),
-          validated.method as string,
-          (validated.commitTitle as string) ?? '',
-          (validated.commitBody as string) ?? ''
-        ]; break;
-        case 'issue_list': args = [String(validated.limit ?? 20), (validated.state as string) ?? 'open']; break;
-        case 'issue_view': args = [String(validated.issueNumber)]; break;
-        case 'commit_list': args = [
-          String(validated.limit ?? 30),
-          (validated.sha as string) ?? '',
-          (validated.path as string) ?? '',
-          (validated.since as string) ?? '',
-          (validated.until as string) ?? ''
-        ]; break;
-        case 'compare': args = [validated.base as string, validated.head as string, String(validated.limit ?? 100)]; break;
-        case 'release_list': args = [String(validated.limit ?? 20)]; break;
-        case 'tag_list': args = [String(validated.limit ?? 30)]; break;
-        case 'pr_reviews': args = [String(validated.prNumber)]; break;
-        case 'ref_get': args = [validated.ref as string]; break;
-        case 'commit_status_get': args = [validated.sha as string, String(validated.limit ?? 100)]; break;
-        case 'check_runs_list': args = [validated.sha as string, String(validated.limit ?? 100), (validated.checkName as string) ?? '']; break;
-        case 'workflow_runs_list': args = [
-          String(validated.limit ?? 20),
-          validated.workflow === undefined ? '' : String(validated.workflow),
-          (validated.headSha as string) ?? '',
-          (validated.branch as string) ?? '',
-          (validated.event as string) ?? '',
-          (validated.status as string) ?? ''
-        ]; break;
-        case 'workflow_run_view': args = [String(validated.runId), String(validated.limit ?? 100)]; break;
-        case 'commit_status_create': args = [
-          validated.sha as string,
-          validated.state as string,
-          validated.context as string,
-          (validated.description as string) ?? '',
-          (validated.targetUrl as string) ?? ''
-        ]; break;
-        case 'check_run_create': args = [
-          validated.sha as string,
-          validated.name as string,
-          validated.status as string,
-          (validated.conclusion as string) ?? '',
-          (validated.externalId as string) ?? '',
-          (validated.title as string) ?? '',
-          (validated.summary as string) ?? ''
-        ]; break;
-        case 'check_run_update': args = [
-          String(validated.checkRunId),
-          (validated.status as string) ?? '',
-          (validated.conclusion as string) ?? '',
-          (validated.title as string) ?? '',
-          (validated.summary as string) ?? ''
-        ]; break;
-        case 'workflow_dispatch': args = [
-          String(validated.workflow),
-          validated.ref as string,
-          JSON.stringify(validated.inputs ?? {})
-        ]; break;
-        case 'workflow_run_rerun_failed': args = [String(validated.runId)]; break;
-        case 'issue_create': args = [
-          validated.title as string,
-          (validated.body as string) ?? '',
-          ((validated.labels as string[]) ?? []).join(','),
-          ((validated.assignees as string[]) ?? []).join(',')
-        ]; break;
-        case 'issue_comment': args = [String(validated.issueNumber), validated.body as string]; break;
-        case 'issue_comment_update': args = [String(validated.commentId), validated.body as string]; break;
-        case 'label_create': args = [validated.name as string, (validated.color as string) ?? '0E8A16', (validated.description as string) ?? '']; break;
-        case 'issue_labels_add': args = [String(validated.issueNumber), (validated.labels as string[]).join(','), String(validated.createMissing ?? true)]; break;
-        case 'issue_labels_remove': args = [String(validated.issueNumber), validated.label as string]; break;
-        case 'issue_update': args = [String(validated.issueNumber), (validated.title as string) ?? '', (validated.body as string) ?? '', (validated.state as string) ?? '', (validated.stateReason as string) ?? '']; break;
-        case 'issue_publish': args = [
-          String(validated.issueNumber),
-          (validated.comment as string) ?? '',
-          ((validated.addLabels as string[]) ?? []).join(','),
-          ((validated.removeLabels as string[]) ?? []).join(','),
-          String(validated.createMissingLabels ?? true)
-        ]; break;
-      }
+      const args = githubActionArgs(action, validated);
       const requirement = requiredGitHubPermissions(action);
       if (!requirement) throw new HarnessError('INVALID_INPUT', `unsupported github_action: ${action}`);
-      const { result, credentialSource } = await this.runBrokeredGitHubAction(record, action, args, signal);
+      const { result, credentialSource } = await this.runBrokeredGitHubAction(workspaceBrokerTarget(record), action, args, signal);
       if (requirement.write) {
         const details: Record<string, string | number | boolean> = {
           repository: record.repositoryUrl,
@@ -8893,6 +8804,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     if (operation === 'github_read' && requiredGitHubPermissions(validated.action as string)?.write !== false) {
       throw new HarnessError('FORBIDDEN', 'agent GitHub access is read-only', 403, false);
     }
+    // An agent is confined to its workspace's repositories; a repository reference would reach any
+    // repository the principal can read.
+    if (operation === 'github_read' && validated.repository !== undefined) {
+      throw new HarnessError('FORBIDDEN', 'agent GitHub reads are confined to the workspace repository', 403, false);
+    }
     const before = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
     if (before.generation !== request.workspaceGeneration) {
       throw new HarnessError('EXPIRED', 'agent tool execution lost its workspace fence', 410, false);
@@ -9168,4 +9084,147 @@ export function repositoryNameOf(repositoryUrl: string | null | undefined): stri
   } catch {
     return '';
   }
+}
+
+/** What a brokered GitHub action needs: the principal, the repository, and the workspace when one is bound. */
+type GitHubBrokerTarget = { ownerId: string; repositoryUrl: string; workspace?: WorkspaceRecord };
+
+function workspaceBrokerTarget(record: WorkspaceRecord): GitHubBrokerTarget {
+  return { ownerId: record.ownerId, repositoryUrl: record.repositoryUrl, workspace: record };
+}
+
+/** The gh helper arguments of one validated GitHub action, shared by workspace and repository-context calls. */
+function githubActionArgs(action: string, validated: Record<string, unknown>): string[] {
+  let args: string[] = [];
+  switch (action) {
+    case 'pr_list': args = [String(validated.limit ?? 20), (validated.state as string) ?? 'open']; break;
+    case 'pr_view': args = [String(validated.prNumber)]; break;
+    case 'pr_create': args = [
+      validated.title as string,
+      (validated.body as string) ?? '',
+      validated.head as string,
+      (validated.base as string) ?? 'main',
+      String(validated.draft ?? false),
+      ((validated.labels as string[]) ?? []).join(',')
+    ]; break;
+    case 'pr_update': args = [
+      String(validated.prNumber),
+      (validated.title as string) ?? '',
+      (validated.body as string) ?? '',
+      (validated.base as string) ?? '',
+      (validated.state as string) ?? ''
+    ]; break;
+    case 'pr_comment': args = [String(validated.prNumber), validated.body as string]; break;
+    case 'pr_review_threads': args = [String(validated.prNumber), String(validated.limit ?? 50)]; break;
+    case 'pr_review': args = [String(validated.prNumber), validated.event as string, (validated.body as string) ?? '']; break;
+    case 'pr_review_comment': args = [
+      String(validated.prNumber),
+      validated.body as string,
+      validated.path as string,
+      String(validated.line),
+      validated.startLine === undefined ? '' : String(validated.startLine),
+      (validated.side as string) ?? 'RIGHT',
+      (validated.startSide as string) ?? '',
+      (validated.commitId as string) ?? ''
+    ]; break;
+    case 'pr_review_reply': args = [validated.threadId as string, validated.body as string]; break;
+    case 'pr_review_thread_resolve':
+    case 'pr_review_thread_unresolve': args = [validated.threadId as string]; break;
+    case 'pr_reviewers_request':
+    case 'pr_reviewers_remove': args = [
+      String(validated.prNumber),
+      ((validated.reviewers as string[]) ?? []).join(','),
+      ((validated.teamReviewers as string[]) ?? []).join(',')
+    ]; break;
+    case 'pr_ready':
+    case 'pr_convert_to_draft':
+    case 'pr_auto_merge_disable': args = [String(validated.prNumber)]; break;
+    case 'pr_merge': args = [
+      String(validated.prNumber),
+      validated.method as string,
+      (validated.commitTitle as string) ?? '',
+      (validated.commitBody as string) ?? '',
+      (validated.matchHeadCommit as string) ?? ''
+    ]; break;
+    case 'pr_auto_merge_enable': args = [
+      String(validated.prNumber),
+      validated.method as string,
+      (validated.commitTitle as string) ?? '',
+      (validated.commitBody as string) ?? ''
+    ]; break;
+    case 'issue_list': args = [String(validated.limit ?? 20), (validated.state as string) ?? 'open']; break;
+    case 'issue_view': args = [String(validated.issueNumber)]; break;
+    case 'commit_list': args = [
+      String(validated.limit ?? 30),
+      (validated.sha as string) ?? '',
+      (validated.path as string) ?? '',
+      (validated.since as string) ?? '',
+      (validated.until as string) ?? ''
+    ]; break;
+    case 'compare': args = [validated.base as string, validated.head as string, String(validated.limit ?? 100)]; break;
+    case 'release_list': args = [String(validated.limit ?? 20)]; break;
+    case 'tag_list': args = [String(validated.limit ?? 30)]; break;
+    case 'pr_reviews': args = [String(validated.prNumber)]; break;
+    case 'ref_get': args = [validated.ref as string]; break;
+    case 'commit_status_get': args = [validated.sha as string, String(validated.limit ?? 100)]; break;
+    case 'check_runs_list': args = [validated.sha as string, String(validated.limit ?? 100), (validated.checkName as string) ?? '']; break;
+    case 'workflow_runs_list': args = [
+      String(validated.limit ?? 20),
+      validated.workflow === undefined ? '' : String(validated.workflow),
+      (validated.headSha as string) ?? '',
+      (validated.branch as string) ?? '',
+      (validated.event as string) ?? '',
+      (validated.status as string) ?? ''
+    ]; break;
+    case 'workflow_run_view': args = [String(validated.runId), String(validated.limit ?? 100)]; break;
+    case 'commit_status_create': args = [
+      validated.sha as string,
+      validated.state as string,
+      validated.context as string,
+      (validated.description as string) ?? '',
+      (validated.targetUrl as string) ?? ''
+    ]; break;
+    case 'check_run_create': args = [
+      validated.sha as string,
+      validated.name as string,
+      validated.status as string,
+      (validated.conclusion as string) ?? '',
+      (validated.externalId as string) ?? '',
+      (validated.title as string) ?? '',
+      (validated.summary as string) ?? ''
+    ]; break;
+    case 'check_run_update': args = [
+      String(validated.checkRunId),
+      (validated.status as string) ?? '',
+      (validated.conclusion as string) ?? '',
+      (validated.title as string) ?? '',
+      (validated.summary as string) ?? ''
+    ]; break;
+    case 'workflow_dispatch': args = [
+      String(validated.workflow),
+      validated.ref as string,
+      JSON.stringify(validated.inputs ?? {})
+    ]; break;
+    case 'workflow_run_rerun_failed': args = [String(validated.runId)]; break;
+    case 'issue_create': args = [
+      validated.title as string,
+      (validated.body as string) ?? '',
+      ((validated.labels as string[]) ?? []).join(','),
+      ((validated.assignees as string[]) ?? []).join(',')
+    ]; break;
+    case 'issue_comment': args = [String(validated.issueNumber), validated.body as string]; break;
+    case 'issue_comment_update': args = [String(validated.commentId), validated.body as string]; break;
+    case 'label_create': args = [validated.name as string, (validated.color as string) ?? '0E8A16', (validated.description as string) ?? '']; break;
+    case 'issue_labels_add': args = [String(validated.issueNumber), (validated.labels as string[]).join(','), String(validated.createMissing ?? true)]; break;
+    case 'issue_labels_remove': args = [String(validated.issueNumber), validated.label as string]; break;
+    case 'issue_update': args = [String(validated.issueNumber), (validated.title as string) ?? '', (validated.body as string) ?? '', (validated.state as string) ?? '', (validated.stateReason as string) ?? '']; break;
+    case 'issue_publish': args = [
+      String(validated.issueNumber),
+      (validated.comment as string) ?? '',
+      ((validated.addLabels as string[]) ?? []).join(','),
+      ((validated.removeLabels as string[]) ?? []).join(','),
+      String(validated.createMissingLabels ?? true)
+    ]; break;
+  }
+  return args;
 }

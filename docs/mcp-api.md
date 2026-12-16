@@ -2386,6 +2386,39 @@ concurrency small: the runner does not queue or limit parallel calls.
     `contents: read`, like every pull request read) and `file_read` a
     `contents: read` token, through the same broker and credential lanes as every
     other read; neither can mint a write token.
+- **Repository-context reads.** `github_read` also takes `repository`
+  (`owner/name` or `https://github.com/owner/name[.git]`) in place of
+  `workspaceId` and `repositoryId`; combining them fails validation. Every read
+  action is served this way with no workspace record, clone, lease, or executor:
+  only the same short-lived credential helper container runs. Use it to inspect a
+  repository before deciding to open a workspace, or to keep reading after the
+  workspace that held the repository expired or was quarantined.
+  - The reference must name a github.com repository and passes the same host and
+    address policy as `workspace_open`. The runner never falls back to the
+    caller's active workspace to pick a repository.
+  - Authorization is the workspace-bound read's, decided again on every call:
+    the principal's own GitHub App grant, then its connected GitHub user lane,
+    then its own fallback secret. A repository the principal has no grant for, or
+    whose grant was revoked, fails with `REPOSITORY_OPERATION_NOT_AUTHORIZED` (or
+    the user lane's own refusal). No credential is returned.
+  - Every returned result, a success or a GitHub failure such as a rate limit,
+    carries `data.repositoryContext` (`provider: "github"`, `fullName`,
+    `repositoryUrl`); a refusal raised before or after GitHub answers
+    (authorization, `INVALID_INPUT`, `STALE_HEAD`) does not. The reference is
+    the repository name, not GitHub's numeric repository id, so a rename or
+    transfer is followed by GitHub's redirect rather than detected. Commit pinning is the
+    action's own: `file_read` reports the resolved `commitSha` and its cursor is
+    bound to the blob, and `pr_diff` pages are bound to the base and head SHAs, so
+    a moved ref returns `STALE_HEAD` instead of mixing revisions. Cursors are bound
+    to the principal and repository; a cursor from another principal or from a
+    workspace is refused with `INVALID_INPUT`.
+  - GitHub failures keep their typed codes (`GITHUB_RATE_LIMITED` with
+    `retryable` and `retryAfterMs`, `NOT_FOUND`, `LIMIT_EXCEEDED`); an App mint
+    failure is raised rather than retried with another credential.
+  - Coding agents cannot use it: an agent's `github_read` stays confined to its
+    workspace repository (`FORBIDDEN`). `github_action` does not accept it.
+    For a workspace, `workspace_capabilities.githubActions.repositoryReference`
+    is `true` where the runner supports it; local mode returns `NOT_SUPPORTED`.
 - `github_action` executes authenticated GitHub CLI actions (`pr_list`, `pr_view`,
   `pr_create`, `pr_update`, `pr_comment`, `pr_review`, `pr_review_comment`, `pr_review_reply`,
   `pr_review_thread_resolve`, `pr_review_thread_unresolve`, `pr_reviewers_request`,

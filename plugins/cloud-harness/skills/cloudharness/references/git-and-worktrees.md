@@ -215,7 +215,8 @@ Prefer `github_read` for any read-only GitHub call. `github_action` is annotated
 
 Read-only GitHub access annotated read-only, sharing `github_action`'s broker and helper.
 
-- Required: `workspaceId`, `action` — one of `pr_list`, `pr_view`, `pr_diff`, `pr_review_threads`, `pr_reviews`, `issue_list`, `issue_view`, `commit_list`, `compare`, `file_read`, `release_list`, `tag_list`, `ref_get`, `commit_status_get`, `check_runs_list`, `workflow_runs_list`, `workflow_run_view`. Mutating actions are rejected. `pr_diff` and `file_read` exist only here, not on `github_action`.
+- Without a workspace: pass `repository` (`"owner/name"` or `https://github.com/owner/name`) instead of `workspaceId` and `repositoryId` (never together). Every action below works this way with no workspace, clone, or executor, so read first and open a workspace only to run, build, or edit; it also keeps working after the workspace that held the repository expired or was quarantined. The principal's grant is re-checked on every call (`REPOSITORY_OPERATION_NOT_AUTHORIZED` when there is none or it was revoked); results carry `repositoryContext` (`provider`, `fullName`, `repositoryUrl`); cursors are bound to the principal and repository. Coding agents cannot use it, and local mode returns `NOT_SUPPORTED`.
+- Required: `workspaceId` (or `repository`), `action` — one of `pr_list`, `pr_view`, `pr_diff`, `pr_review_threads`, `pr_reviews`, `issue_list`, `issue_view`, `commit_list`, `compare`, `file_read`, `release_list`, `tag_list`, `ref_get`, `commit_status_get`, `check_runs_list`, `workflow_runs_list`, `workflow_run_view`. Mutating actions are rejected. `pr_diff` and `file_read` exist only here, not on `github_action`.
 - `pr_list` / `issue_list`: optional `limit` (default 20, max 100), `state` (`open`, `closed`, or `all`).
 - `pr_view`: required `prNumber`. `pr_review_threads`: required `prNumber`, optional `limit` (default 50, max 100). `issue_view`: required `issueNumber`.
 - `pr_diff`: required `prNumber`; optional `cursor` from the previous page. Returns `baseSha`, `headSha`, `changedFiles`, `startIndex`, `files`, `nextCursor`, and `filesUnavailableUpstream`. Each file has `filename`, `previousFilename` on rename, `status`, line counts, and `patchStatus`: `included` (with `patch`), `unavailable_upstream` (GitHub sent no patch; do not assume binary), or `exceeds_response_limit` (with `patchBytes`; read the file at both SHAs with `file_read`). Keep calling with `nextCursor` until it is `null`; the diff is complete only when the last page reports `filesUnavailableUpstream: 0` (otherwise GitHub did not list that many changed files). `STALE_HEAD` means the PR was pushed or rebased since the cursor (or during the read): start again without a cursor. Cursors work only in the workspace that issued them.
@@ -230,6 +231,10 @@ Read-only GitHub access annotated read-only, sharing `github_action`'s broker an
 
 <!-- cloudharness-example:github_read
 {"workspaceId":"ws_abcdefghijklmnopqrstuvwxyz012345","action":"commit_list","limit":10}
+-->
+
+<!-- cloudharness-example:github_read
+{"repository":"octo-org/widgets","action":"file_read","path":"README.md","sha":"main"}
 -->
 
 <!-- cloudharness-tool:github_action -->

@@ -45,6 +45,8 @@ github_action pr_review          { "prNumber": 42, "event": "APPROVE" }
 github_action pr_merge           { "prNumber": 42, "method": "squash", "matchHeadCommit": "<headRefOid from pr_view>" }
 ```
 
+The reads need no workspace at all: pass `repository` instead, for example `github_read pr_diff { "repository": "octo-org/widgets", "prNumber": 42 }`. No clone or executor starts, and the principal's GitHub grant is checked on every call. Writes such as `pr_review` still run through a workspace.
+
 Approving or requesting changes on a pull request the acting identity authored is refused by GitHub (`GITHUB_REVIEW_NOT_ALLOWED`). Merge and auto-merge also need **Contents: Read and write** on the GitHub App; see [GitHub App setup](/dashboard/github). Check `workspace_capabilities` (`operations.pullRequestReview`, `pullRequestMerge`, and `githubActions`) to see what the current credential can do.
 
 ## Example: Bootstrapping a New Organization Repository
