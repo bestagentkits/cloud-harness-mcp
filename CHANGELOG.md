@@ -1,3 +1,11 @@
+# [2.9.0-beta.13](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.12...v2.9.0-beta.13) (2026-12-16)
+
+
+### Features
+
+* **github-read:** bounded code_search for repository and workspace reads ([#854](https://github.com/bestagentkits/cloud-harness-mcp/issues/854)) ([21ed303](https://github.com/bestagentkits/cloud-harness-mcp/commit/21ed3038e03b8754ce7955005a92b2569198cf52))
+* **runner:** runtime account connections and CredentialBroker ([#853](https://github.com/bestagentkits/cloud-harness-mcp/issues/853)) ([f42dc3a](https://github.com/bestagentkits/cloud-harness-mcp/commit/f42dc3a37350ef6990fe8d1a2118f01ef14e2fac)), closes [#397](https://github.com/bestagentkits/cloud-harness-mcp/issues/397)
+
 # [2.9.0-beta.12](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.11...v2.9.0-beta.12) (2026-12-16)
 
 
