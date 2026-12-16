@@ -121,6 +121,8 @@ export interface AgentRuntimeCapabilities {
    * absent means every API a model profile may name. A spawn whose profile names another is refused.
    */
   readonly modelApis?: readonly AgentModelApi[] | undefined;
+  /** The compatibility manifest's adapter revision, for an engine that drives a separately installed CLI. */
+  readonly adapterRevision?: number | undefined;
 }
 
 /** The Model Gateway wire API a model profile names. */

@@ -17,7 +17,14 @@ async function loadDurableEngine(start: StartRecord): Promise<EngineWorker> {
   const runtime = start.runtime;
   if (runtime === 'codex' || runtime === 'claude-code') {
     const { ManagedCliWorker } = await import('./managed-cli/managed-cli-worker.js');
-    const managed = new ManagedCliWorker({ output, redactor: createRedactor(), gatewayBaseUrl });
+    // The runner sets both only for a native-login run, whose container it gave the mounted login
+    // and an egress proxy instead of a Model Gateway route.
+    const nativeHome = process.env.AGENT_NATIVE_LOGIN_HOME;
+    const proxyUrl = process.env.AGENT_EGRESS_PROXY_URL;
+    const managed = new ManagedCliWorker({
+      output, redactor: createRedactor(), gatewayBaseUrl,
+      ...(nativeHome && proxyUrl ? { nativeLogin: { homeDir: nativeHome, proxyUrl } } : {})
+    });
     managed.receive(start);
     return managed;
   }

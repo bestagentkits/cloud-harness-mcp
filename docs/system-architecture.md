@@ -169,6 +169,17 @@ Model Gateway, and bridges its MCP tool calls onto the proxy tool requests, so
 the runner side is the same protocol as Pi. Spawn admission probes the engine
 (`AgentRuntimeRegistry.admitReady`), which checks the CLI version in the agent
 image, and refuses a model profile whose API the engine cannot drive.
+In the owner opt-in native-login mode (`agent_spawn.accountConnectionId`),
+the runner's `CredentialBroker` resolves the caller's connection home under
+`AGENT_NATIVE_LOGIN_HOME_ROOT`, a runner-only host directory. The launcher
+bind-mounts that home into the agent container. Instead of joining the Model
+Gateway, it starts a per-agent provider egress proxy sidecar from the agent
+image. The sidecar sits on the agent's internal network and on a
+runner-created bridge (`AGENT_NATIVE_LOGIN_EGRESS_NETWORK`), and the launcher
+attests it before the agent container starts
+([security model](security-model.md#native-subscription-login-the-second-owner-opt-in-credential-exception)).
+Each managed CLI run's version, adapter revision and credential mode are
+recorded in `agent_run_records`.
 The default coding runtime replays a persisted message log from its start
 record. The opt-in durable engine (pi-durable) keeps its session store in the
 runner instead: each storage call travels to the runner as a bounded request on

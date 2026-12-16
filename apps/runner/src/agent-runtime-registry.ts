@@ -6,6 +6,7 @@ import {
   piDurableAdapter,
   type AgentRuntimeAdapter,
   type AgentRuntimeCapabilities,
+  type AgentRuntimeProbe,
   type PiRuntimeOptions
 } from './agent-runtime-adapter.js';
 import type { DurableSessionStore } from './durable-session-store.js';
@@ -73,12 +74,17 @@ export class AgentRuntimeRegistry {
    * admission uses it so an unusable engine is refused before any lease or container exists.
    */
   async admitReady(kind: AgentRuntimeKind): Promise<AgentRuntimeAdapter> {
+    return (await this.admitReadyProbe(kind)).adapter;
+  }
+
+  /** As `admitReady`, also returning the accepting probe, which names the version it found. */
+  async admitReadyProbe(kind: AgentRuntimeKind): Promise<{ adapter: AgentRuntimeAdapter; probe: AgentRuntimeProbe }> {
     const adapter = this.admit(kind);
     const probe = await adapter.probe();
     if (!probe.available) {
       throw new HarnessError('NOT_SUPPORTED', probe.reason ?? `the ${kind} agent runtime is unavailable on this instance`, 400, false);
     }
-    return adapter;
+    return { adapter, probe };
   }
 
   /** Whether a kind is the default; projections name only a non-default engine, so default output is unchanged. */

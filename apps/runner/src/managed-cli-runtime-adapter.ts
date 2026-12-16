@@ -123,7 +123,8 @@ export function managedCliAdapter(
     continuable: false,
     sessionHost: PI_SESSION_HOSTS[kind],
     resumesUnfinishedWork: false,
-    modelApis: MANAGED_CLI_MODEL_APIS[kind]
+    modelApis: MANAGED_CLI_MODEL_APIS[kind],
+    ...(entry ? { adapterRevision: entry.adapterRevision } : {})
   });
   const now = options.now ?? Date.now;
   /** The version check in flight, shared by concurrent probes. */

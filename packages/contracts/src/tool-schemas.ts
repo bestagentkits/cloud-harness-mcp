@@ -7,6 +7,7 @@ import { TaskRecipeNameSchema } from './task-recipes.js';
 import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
+import { AccountConnectionIdSchema } from './runtime-accounts.js';
 import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema, GitHubRepositoryReferenceSchema } from './github-repository-schemas.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
 import { CodingRemediateActionSchema, CodingShipActionSchema } from './coding-actions.js';
@@ -507,12 +508,14 @@ const githubReadActionSchemas = [
 const githubReadToolOnlyActionSchemas = [
   z.object({
     ...workspace,
+    ...repository,
     action: z.literal('pr_diff'),
     prNumber: z.number().int().positive(),
     cursor: githubReadCursor.optional()
   }),
   z.object({
     ...workspace,
+    ...repository,
     action: z.literal('file_read'),
     path: githubContentPath,
     sha: githubRevision,
@@ -520,6 +523,7 @@ const githubReadToolOnlyActionSchemas = [
   }),
   z.object({
     ...workspace,
+    ...repository,
     action: z.literal('tree_list'),
     path: githubContentPath.optional(),
     sha: githubRevision.default('HEAD'),
@@ -527,11 +531,13 @@ const githubReadToolOnlyActionSchemas = [
   }),
   z.object({
     ...workspace,
+    ...repository,
     action: z.literal('repository_info'),
     sha: githubRevision.optional()
   }),
   z.object({
     ...workspace,
+    ...repository,
     action: z.literal('code_search'),
     query: githubCodeSearchQuery,
     limit: z.number().int().min(1).max(CODE_SEARCH_MAX_LIMIT).default(CODE_SEARCH_DEFAULT_LIMIT),
@@ -539,6 +545,7 @@ const githubReadToolOnlyActionSchemas = [
   }),
   z.object({
     ...workspace,
+    ...repository,
     action: z.literal('batch_read'),
     sha: githubRevision.optional(),
     items: githubBatchReadItems
@@ -1691,6 +1698,9 @@ const schemas = {
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     runtime: AgentRuntimeKindSchema.optional()
       .describe('Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable, codex and claude-code are refused with NOT_SUPPORTED unless the instance enables them; codex and claude-code also need their pinned CLI in the agent image and a model profile on their API (codex the Responses API, claude-code the Anthropic Messages API, which the pi engines refuse), and are never continuable.'),
+    // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
+    accountConnectionId: AccountConnectionIdSchema.optional()
+      .describe('Run a codex or claude-code agent on one of your own native subscription logins instead of an API key through the Model Gateway. Refused with FEATURE_DISABLED unless the instance owner enabled native login for that runtime; another principal\'s connection returns NOT_FOUND; a connection that is not signed in returns AUTHORIZATION_REQUIRED. The login is mounted only into this agent\'s own container, which reaches only that provider\'s hosts through an attested allowlist proxy (DEPENDENCY_EGRESS_UNAVAILABLE when it cannot be attested). The Model Gateway does not meter such a run. Omitted keeps API-key mode.'),
     // Optional, and without a default, so omitting it keeps the idempotency payload unchanged.
     dependencyBootstrap: AgentDependencyBootstrapSchema.optional()
       .describe('Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there.'),

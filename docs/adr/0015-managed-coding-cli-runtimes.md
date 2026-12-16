@@ -162,11 +162,20 @@ through a loopback relay to the Model Gateway and whose tool calls go through
 an MCP bridge onto the existing proxy tool requests. Claude Code joined once
 the Model Gateway routed the Anthropic Messages API (`/v1/messages`) with the
 same lease, budget and ledger checks, and model profiles gained the `messages`
-API mode. Still to come: the
-per-run record of the CLI version and adapter revision, AccountConnection
-selection through the `CredentialBroker`, native-login mounts with the provider
-egress profile and the decision 6b security exception, the Dashboard and MCP
-surfaces, and the upstream watcher with upgrade canary and rollback.
+API mode.
+
+The second part adds the per-run record of decision 7 and native-login mode.
+Every managed CLI run stores its accepted CLI version, adapter revision,
+credential mode and opaque connection id. Native-login mode is behind
+default-off per-runtime owner flags. `agent_spawn.accountConnectionId` selects
+the caller's own connection through the `CredentialBroker`. That connection's
+home is mounted into that agent container only. The container reaches only the
+provider's hosts through a per-agent allowlist proxy, attested at spawn and at
+launch, which fails closed with `DEPENDENCY_EGRESS_UNAVAILABLE`. The decision
+6b exception landed in `docs/security-model.md` and `AGENTS.md` in the same
+change. ADR 0016's open questions stay open, so the flags stay off, and there
+is no sign-in surface yet. Still to come: the Dashboard and MCP surfaces, and
+the upstream watcher with upgrade canary and rollback.
 
 ## Consequences
 

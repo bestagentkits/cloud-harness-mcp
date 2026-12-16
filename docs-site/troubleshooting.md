@@ -672,3 +672,14 @@ An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated
 2. In a concurrent batch, collect results with `Promise.allSettled` (or check each result's `ok`) so one failure does not discard the others, retry only the failed calls, and keep the batch small.
 3. For `INTERNAL_ERROR` about the runner contract, the operator redeploys so the API and runner run the same release; for one about the API credential, the operator gives both the same runner token. Retrying does not help.
 4. If `UNAVAILABLE` persists, the operator checks the runner container's health and restart history.
+
+---
+
+### 53. `agent_spawn` with `accountConnectionId` returns `FEATURE_DISABLED`, `NOT_FOUND`, `AUTHORIZATION_REQUIRED` or `DEPENDENCY_EGRESS_UNAVAILABLE`
+**Cause:** Running a managed CLI agent on your own native subscription login is an owner opt-in exception, and it is off by default. `FEATURE_DISABLED` means the operator has not set `AGENT_CODEX_NATIVE_LOGIN_ENABLED` (or `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED`). `NOT_FOUND` means the connection id is not one of yours. `AUTHORIZATION_REQUIRED` means the connection is not signed in, and `FORBIDDEN` that it was revoked or disabled. `DEPENDENCY_EGRESS_UNAVAILABLE` means the runner could not attest the provider-only egress proxy for that agent. Nothing was created in any of these cases. An agent that was accepted and then ends `FAILED` before it starts lost its connection between the spawn and the launch.
+
+**Fix:**
+1. Omit `accountConnectionId` to run in API-key mode through the Model Gateway.
+2. Use only a connection id you own, and sign it in again when asked.
+3. For `DEPENDENCY_EGRESS_UNAVAILABLE`, the operator checks that the runner can create the `AGENT_NATIVE_LOGIN_EGRESS_NETWORK` bridge and run the agent image. The runner never falls back to another network.
+4. Leave native login off until the operator has accepted the exposure described in the security model: repository code in that agent container can read the login.

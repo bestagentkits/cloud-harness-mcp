@@ -49,7 +49,7 @@ export interface ManagedCliDescriptor {
   translator(): CliEventTranslator;
 }
 
-const BASE_ENV = Object.freeze({
+export const BASE_ENV = Object.freeze({
   PATH: '/usr/local/bin:/usr/bin:/bin',
   LANG: 'C.UTF-8',
   NO_COLOR: '1',

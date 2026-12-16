@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RepositoryIdSchema, RunnerConfigSchema, TOOL_SCHEMA_BY_NAME, TOOL_SPECS } from '../src/index.js';
+import { GITHUB_READ_ACTIONS, RepositoryIdSchema, RunnerConfigSchema, TOOL_SCHEMA_BY_NAME, TOOL_SPECS } from '../src/index.js';
 
 const open = TOOL_SCHEMA_BY_NAME.workspace_open;
 const base = { idempotencyKey: 'open-multi-1' };
@@ -55,6 +55,39 @@ describe('multi-repository workspace contracts', () => {
     }
     expect(TOOL_SCHEMA_BY_NAME.github_read.parse({ repositoryId: id, action: 'pr_list' })).toMatchObject({ repositoryId: id });
     expect(TOOL_SCHEMA_BY_NAME.github_action.parse({ repositoryId: 'web', action: 'pr_list' })).toMatchObject({ repositoryId: 'web' });
+  });
+
+  it('preserves repositoryId across every github_read action', () => {
+    const sampleByAction: Record<(typeof GITHUB_READ_ACTIONS)[number], Record<string, unknown>> = {
+      pr_list: { action: 'pr_list' },
+      pr_view: { action: 'pr_view', prNumber: 1 },
+      pr_review_threads: { action: 'pr_review_threads', prNumber: 1 },
+      pr_reviews: { action: 'pr_reviews', prNumber: 1 },
+      issue_list: { action: 'issue_list' },
+      issue_view: { action: 'issue_view', issueNumber: 1 },
+      commit_list: { action: 'commit_list' },
+      compare: { action: 'compare', base: 'main', head: 'HEAD' },
+      release_list: { action: 'release_list' },
+      tag_list: { action: 'tag_list' },
+      ref_get: { action: 'ref_get', ref: 'refs/heads/main' },
+      commit_status_get: { action: 'commit_status_get', sha: 'main' },
+      check_runs_list: { action: 'check_runs_list', sha: 'main' },
+      workflow_runs_list: { action: 'workflow_runs_list' },
+      workflow_run_view: { action: 'workflow_run_view', runId: 1 },
+      pr_diff: { action: 'pr_diff', prNumber: 1 },
+      file_read: { action: 'file_read', path: 'README.md', sha: 'main' },
+      tree_list: { action: 'tree_list', path: 'src', sha: 'main' },
+      repository_info: { action: 'repository_info' },
+      code_search: { action: 'code_search', query: 'parseConfig' },
+      batch_read: { action: 'batch_read', sha: 'main', items: [{ action: 'file_read', path: 'README.md' }] }
+    };
+
+    for (const action of GITHUB_READ_ACTIONS) {
+      expect(
+        TOOL_SCHEMA_BY_NAME.github_read.parse({ repositoryId: 'docs', ...sampleByAction[action] }),
+        action
+      ).toMatchObject({ repositoryId: 'docs', action });
+    }
   });
 
   it('registers the repository listing and status tools as read-only', () => {

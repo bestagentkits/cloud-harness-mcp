@@ -1202,8 +1202,28 @@ noninteractive CLI turn per agent:
   one notice saying so). `agent_cancel`, the deadline and the output limits end
   the CLI's whole process tree. A run interrupted by a runner restart ends
   `INTERRUPTED` and is never replayed.
-- Native subscription login is not available yet; it is a separate owner
-  opt-in that ships with its own security-model exception.
+- `accountConnectionId` (optional, no default) runs the agent on one of the
+  caller's own native subscription logins instead of API-key mode. It is the
+  owner opt-in exception in the
+  [security model](security-model.md#native-subscription-login-the-second-owner-opt-in-credential-exception).
+  The checks run in this order, and a refusal creates nothing (no row, lease,
+  network or container):
+  - `FEATURE_DISABLED` unless the instance enabled native login for that
+    runtime ([configuration](configuration.md#managed-agents)).
+  - `INVALID_INPUT` for a runtime that drives no managed CLI.
+  - `NOT_FOUND` for another principal's connection.
+  - `FORBIDDEN` for a revoked or disabled connection.
+  - `AUTHORIZATION_REQUIRED` for a connection that is not signed in.
+  - `DEPENDENCY_EGRESS_UNAVAILABLE` when the provider egress profile cannot be
+    attested.
+
+  The connection is checked again at launch, so a revocation in between fails
+  the agent before it starts. Such an agent reaches only its provider's hosts
+  and never the Model Gateway, so the gateway does not enforce its token and
+  cost caps. It cannot spawn mission members. Omitting the field keeps API-key mode exactly
+  as before. Each managed CLI run also records its CLI version, adapter
+  revision, credential mode and opaque connection id runner-side. That record
+  is not part of any tool result yet.
 
 #### Agent tool receipts and replay
 

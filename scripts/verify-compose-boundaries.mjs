@@ -110,6 +110,11 @@ requireBoundary(!runnerMounts.some((mount) => mount.source.includes('cloud-harne
 const packagesMount = runnerMounts.find((mount) => mount.target === '/var/lib/cloud-harness/packages');
 requireBoundary(packagesMount?.source === '/var/lib/cloud-harness/packages' && packagesMount.read_only !== true, 'runner managed-toolbox packages mount is missing or its host path differs from the runner path');
 requireBoundary(Object.entries(services).every(([name, service]) => name === 'runner' || !(service.volumes ?? []).some((mount) => mount.target.includes('/packages') || String(mount.source ?? '').includes('/cloud-harness/packages'))), 'only the runner may mount the managed-toolbox packages root');
+// Native credential homes: runner only, and at the same host path, because the runner bind-mounts one
+// connection's home into that connection's agent container by host path.
+const nativeHomesMount = runnerMounts.find((mount) => mount.target === '/var/lib/cloud-harness/runtime-homes');
+requireBoundary(nativeHomesMount?.source === '/var/lib/cloud-harness/runtime-homes' && nativeHomesMount.read_only !== true, 'runner native credential home mount is missing or its host path differs from the runner path');
+requireBoundary(Object.entries(services).every(([name, service]) => name === 'runner' || !(service.volumes ?? []).some((mount) => `${mount.source ?? ''}:${mount.target}`.includes('runtime-homes'))), 'only the runner may mount the native credential home root');
 
 // The provisioning proxy gets only its own static settings, never the runtime env file, and its default
 // allow-list reaches no package registry: npm and PyPI egress is an explicit operator opt-in.

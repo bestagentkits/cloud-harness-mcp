@@ -865,7 +865,11 @@ default off) have no Dashboard control yet: choosing an engine, connecting an
 account and seeing a CLI's install and version state are deferred to
 [#397](https://github.com/bestagentkits/cloud-harness-mcp/issues/397) PR 5
 (Dashboard and MCP surfaces). Until then they are reachable through MCP only,
-and only when the operator enables them.
+and only when the operator enables them. The same deferral covers native
+subscription login (`agent_spawn.accountConnectionId`, owner opt-in, default
+off): signing a connection in, choosing it on a spawn and showing a run's
+recorded CLI version and credential mode all wait for PR 5. The login itself
+never reaches the browser.
 
 ### 12.2 P4a status
 

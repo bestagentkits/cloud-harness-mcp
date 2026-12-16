@@ -1,8 +1,10 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
 import {
   AGENT_PROXY_REPLAY_CLASS,
+  AccountConnectionIdSchema,
   AgentProxyOperationSchema,
   HarnessError,
   type AgentBudget,
@@ -40,6 +42,19 @@ const STATUS_TRANSITIONS: Record<AgentStatus, readonly AgentStatus[]> = {
 };
 
 /** The on-disk sizes of the durable runtime's per-lineage session databases, as the runner last measured them. */
+
+/** What a managed CLI run ran on. Secret-free by construction: a version, a revision, a mode and an opaque id. */
+export const AgentRunRecordSchema = z.strictObject({
+  runtime: z.enum(['codex', 'claude-code']),
+  cliVersion: z.string().regex(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,64})?$/u),
+  adapterRevision: z.number().int().min(1).max(1_000_000),
+  credentialMode: z.enum(['api-key', 'native-subscription']),
+  // The account connection a native run used; null for an API-key run through the Model Gateway.
+  connectionRef: AccountConnectionIdSchema.nullable()
+}).refine((record) => (record.credentialMode === 'native-subscription') === (record.connectionRef !== null),
+  'a native-subscription run names its connection and an API-key run names none');
+export type AgentRunRecord = z.infer<typeof AgentRunRecordSchema>;
+
 export interface DurableStorageUsage {
   lineageBytes(lineageRootId: string): number;
   totalBytes(): number;
@@ -651,6 +666,55 @@ export class AgentStateRepository {
     options: { agentNetworkProfiles?: readonly ExecutorNetworkProfile[] } = {}
   ) {
     this.agentNetworkProfiles = new Set(options.agentNetworkProfiles ?? ['network-none']);
+    // A side table, not a column on agents: a release without it ignores the table, so a rollback
+    // leaves both the agent rows and these records readable.
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS agent_run_records (
+        agent_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        owner_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, generation)
+      );
+      CREATE INDEX IF NOT EXISTS agent_run_records_workspace_idx ON agent_run_records(owner_id, workspace_id);
+    `);
+  }
+
+  /**
+   * Records what a managed CLI run ran on (ADR 0015 decision 7): the resolved CLI version, the
+   * adapter revision, the credential mode and an opaque connection reference. It holds no secret
+   * and no path. Written once per agent generation; a second write for the same run is refused.
+   */
+  recordRun(input: { ownerId: string; workspaceId: string; agentId: string; generation: number; record: AgentRunRecord; now: number }): void {
+    const record = AgentRunRecordSchema.parse(input.record);
+    this.database.prepare(`INSERT INTO agent_run_records (agent_id, generation, owner_id, workspace_id, record_json, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(input.agentId, input.generation, input.ownerId, input.workspaceId, JSON.stringify(record), input.now);
+  }
+
+  /** The owner's unfinished agents whose run record binds them to one native-login connection. */
+  listActiveNativeRuns(ownerId: string, connectionId: string): AgentRecord[] {
+    const rows = this.database.prepare(`SELECT a.* FROM agents a
+      JOIN agent_run_records r ON r.agent_id=a.id AND r.workspace_id=a.workspace_id AND r.owner_id=a.owner_id
+      WHERE a.owner_id=? AND a.status IN ('SPAWNING','RUNNING','CANCELLING')
+        AND json_extract(r.record_json, '$.credentialMode')='native-subscription'
+        AND json_extract(r.record_json, '$.connectionRef')=?
+      ORDER BY a.created_at ASC, a.id ASC`).all(ownerId, connectionId) as AgentRow[];
+    return rows.map(agentFromRow);
+  }
+
+  /** The run record of one owned agent generation; undefined when none, or one this release cannot read. */
+  findRunRecord(ownerId: string, workspaceId: string, agentId: string, generation: number): AgentRunRecord | undefined {
+    const row = this.database.prepare('SELECT record_json FROM agent_run_records WHERE owner_id=? AND workspace_id=? AND agent_id=? AND generation=?')
+      .get(ownerId, workspaceId, agentId, generation) as { record_json: string } | undefined;
+    if (!row) return undefined;
+    try {
+      const parsed = AgentRunRecordSchema.safeParse(JSON.parse(row.record_json));
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -1720,6 +1784,7 @@ export class AgentStateRepository {
       this.database.prepare('DELETE FROM agent_usage WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
       this.database.prepare('DELETE FROM agent_messages WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
       this.database.prepare('DELETE FROM agent_cleanup_retries WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
+      this.database.prepare('DELETE FROM agent_run_records WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
       this.deleteSessionRows(ownerId, workspaceId);
       this.database.prepare('DELETE FROM agents WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);
       this.database.prepare('DELETE FROM agent_workspace_admission WHERE owner_id=? AND workspace_id=? AND workspace_generation=?')
