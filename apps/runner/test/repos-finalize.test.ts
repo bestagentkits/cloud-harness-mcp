@@ -38,7 +38,12 @@ const principal = { kind: 'owner' as const, ownerId: 'repos-finalize-owner' };
 type Internals = {
   runWorker: (record: WorkspaceRecord, operation: string, input: Record<string, unknown>) => Promise<RunnerResponse>;
   remotePush: (record: WorkspaceRecord, input: Record<string, unknown>) => Promise<RunnerResponse>;
-  runBrokeredGitHubAction: (record: WorkspaceRecord, action: string, args: string[]) => Promise<{ result: RunnerResponse; credentialSource: 'app' }>;
+  // The broker takes the principal and repository, with the (repository-scoped) workspace view when one is bound.
+  runBrokeredGitHubAction: (
+    target: { ownerId: string; repositoryUrl: string; workspace?: WorkspaceRecord },
+    action: string,
+    args: string[]
+  ) => Promise<{ result: RunnerResponse; credentialSource: 'app' }>;
 };
 
 /**
@@ -106,8 +111,10 @@ function harness() {
     events.push(`push:${alias}:${String(input.refspec)}`);
     return { ok: true, message: 'Git push complete', data: { refspec: input.refspec }, truncated: false };
   });
-  vi.spyOn(internals, 'runBrokeredGitHubAction').mockImplementation(async (record, action, args) => {
-    const alias = aliasOf(record);
+  vi.spyOn(internals, 'runBrokeredGitHubAction').mockImplementation(async (target, action, args) => {
+    // Finalize always runs inside a workspace, so its scoped view must reach the broker with a matching URL.
+    if (!target.workspace || target.repositoryUrl !== target.workspace.repositoryUrl) throw new Error('finalize lost its repository-scoped workspace');
+    const alias = aliasOf(target.workspace);
     if (action === 'pr_list') {
       events.push(`pr-list:${alias}`);
       const listed = openPullRequests.filter((pr) => pr.alias === alias)
