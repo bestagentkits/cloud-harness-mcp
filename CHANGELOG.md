@@ -1,3 +1,10 @@
+# [2.9.0-beta.16](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.15...v2.9.0-beta.16) (2026-12-16)
+
+
+### Features
+
+* **runner:** organization runtime accounts with per-project member grants ([#862](https://github.com/bestagentkits/cloud-harness-mcp/issues/862)) ([c7fb4ba](https://github.com/bestagentkits/cloud-harness-mcp/commit/c7fb4ba340e9d00f7ef39e141afd546cc9422cd4)), closes [#717](https://github.com/bestagentkits/cloud-harness-mcp/issues/717)
+
 # [2.9.0-beta.15](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.14...v2.9.0-beta.15) (2026-12-16)
 
 
