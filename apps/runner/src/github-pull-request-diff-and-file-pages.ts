@@ -28,8 +28,9 @@ export const GITHUB_READ_DOWNLOAD_CAP_MARKER = 'GITHUB_READ_DOWNLOAD_CAP_EXCEEDE
 /** Bytes scanned for a NUL when deciding whether a file is binary, as Git does. */
 const BINARY_SNIFF_BYTES = 8_000;
 
-type PullRequestDiffCursor = { v: 1; k: 'pr_diff'; w: string; pr: number; i: number; b: string; h: string };
-type FileReadCursor = { v: 1; k: 'file_read'; t: string; s: string; o: number };
+// `r` is GitHub's numeric repository ID, present on cursors of reads that name their repository directly.
+type PullRequestDiffCursor = { v: 1; k: 'pr_diff'; w: string; pr: number; i: number; b: string; h: string; r?: number };
+type FileReadCursor = { v: 1; k: 'file_read'; t: string; s: string; o: number; r?: number };
 
 const PullRequestDiffHelperOutputSchema = z.object({
   baseSha: z.string(),
@@ -103,6 +104,8 @@ type DiffFileEntry = {
   patchBytes?: number;
 };
 
+const repositoryIdField = (repositoryId: number | undefined) => (repositoryId === undefined ? {} : { r: repositoryId });
+
 function encodeCursor(cursor: PullRequestDiffCursor | FileReadCursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString('base64url');
 }
@@ -124,13 +127,23 @@ function decodeCursorObject(cursor: string): Record<string, unknown> {
 }
 
 const isIndex = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const isRepositoryId = (value: unknown): boolean => value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
+
+/**
+ * A cursor continues only the repository it was issued for. A name can come to mean another repository (one
+ * renamed or transferred away and the name registered again), so the numeric ID decides, not the name.
+ */
+export function assertCursorRepository(cursor: { r?: number } | undefined, repositoryId: number | undefined): void {
+  if (cursor === undefined || cursor.r === repositoryId) return;
+  throw new HarnessError('CONFLICT', `this cursor was issued for GitHub repository id ${cursor.r ?? 'of a workspace'}, but the repository now resolves to id ${repositoryId ?? 'unknown'}; read it again without a cursor`, 409, false, { reason: 'REPOSITORY_ID_CHANGED' });
+}
 
 /** Reads a pr_diff cursor; it must belong to the same scope and pull request. Head and base are checked against GitHub later. */
 export function decodePullRequestDiffCursor(cursor: string | undefined, scope: string, prNumber: number): PullRequestDiffCursor | undefined {
   if (cursor === undefined) return undefined;
   const value = decodeCursorObject(cursor);
   if (value.v !== 1 || value.k !== 'pr_diff' || value.w !== scope || value.pr !== prNumber || !isIndex(value.i)
-    || value.i >= PULL_REQUEST_FILES_UPSTREAM_LIMIT || typeof value.b !== 'string' || typeof value.h !== 'string') throw invalidCursor();
+    || value.i >= PULL_REQUEST_FILES_UPSTREAM_LIMIT || typeof value.b !== 'string' || typeof value.h !== 'string' || !isRepositoryId(value.r)) throw invalidCursor();
   return value as PullRequestDiffCursor;
 }
 
@@ -142,7 +155,7 @@ function fileReadBinding(scope: string, path: string, revision: string): string 
 export function decodeFileReadCursor(cursor: string | undefined, scope: string, path: string, revision: string): FileReadCursor | undefined {
   if (cursor === undefined) return undefined;
   const value = decodeCursorObject(cursor);
-  if (value.v !== 1 || value.k !== 'file_read' || value.t !== fileReadBinding(scope, path, revision) || typeof value.s !== 'string' || !isIndex(value.o)) {
+  if (value.v !== 1 || value.k !== 'file_read' || value.t !== fileReadBinding(scope, path, revision) || typeof value.s !== 'string' || !isIndex(value.o) || !isRepositoryId(value.r)) {
     throw invalidCursor();
   }
   return value as FileReadCursor;
@@ -164,8 +177,11 @@ export function shapePullRequestDiffPage(input: {
   cursor: PullRequestDiffCursor | undefined;
   output: PullRequestDiffHelperOutput;
   budgetBytes: number;
+  /** GitHub's numeric repository ID when the read names its repository directly; cursors carry it. */
+  repositoryId?: number;
 }): string {
-  const { prNumber, scope, startIndex, pageSize, cursor, output, budgetBytes } = input;
+  const { prNumber, scope, startIndex, pageSize, cursor, output, budgetBytes, repositoryId } = input;
+  assertCursorRepository(cursor, repositoryId);
   if (output.headSha !== output.headShaAfter || output.baseSha !== output.baseShaAfter) {
     throw new HarnessError('STALE_HEAD', `pull request #${prNumber} moved while its files were read; call pr_diff again without a cursor`, 409, true, {
       currentHeadOid: output.headShaAfter,
@@ -198,7 +214,7 @@ export function shapePullRequestDiffPage(input: {
       filesUnavailableUpstream: more
         ? Math.max(0, output.changedFiles - PULL_REQUEST_FILES_UPSTREAM_LIMIT)
         : Math.max(0, output.changedFiles - nextIndex),
-      nextCursor: more ? encodeCursor({ v: 1, k: 'pr_diff', w: scope, pr: prNumber, i: nextIndex, b: output.baseSha, h: output.headSha }) : null
+      nextCursor: more ? encodeCursor({ v: 1, k: 'pr_diff', w: scope, pr: prNumber, i: nextIndex, b: output.baseSha, h: output.headSha, ...repositoryIdField(repositoryId) }) : null
     });
   };
 
@@ -256,8 +272,11 @@ export function shapeFileReadPage(input: {
   budgetBytes: number;
   /** Credentials used to read the file. Helper output is redacted while still base64, so decoded content is checked here. */
   credentials: readonly string[];
+  /** GitHub's numeric repository ID when the read names its repository directly; cursors carry it. */
+  repositoryId?: number;
 }): string {
-  const { scope, path, revision, cursor, output, budgetBytes, credentials } = input;
+  const { scope, path, revision, cursor, output, budgetBytes, credentials, repositoryId } = input;
+  assertCursorRepository(cursor, repositoryId);
   const fits = (text: string) => byteLength(text) <= budgetBytes;
   if (!output.exists) {
     if (cursor) throw new HarnessError('STALE_HEAD', `${path} no longer exists at ${revision}; read it again without a cursor`, 409, false);
@@ -336,7 +355,7 @@ export function shapeFileReadPage(input: {
     contentStatus: 'text',
     offset: start,
     content: bytes.subarray(start, end).toString('utf8'),
-    nextCursor: end < bytes.length ? encodeCursor({ v: 1, k: 'file_read', t: fileReadBinding(scope, path, revision), s: output.sha, o: end }) : null
+    nextCursor: end < bytes.length ? encodeCursor({ v: 1, k: 'file_read', t: fileReadBinding(scope, path, revision), s: output.sha, o: end, ...repositoryIdField(repositoryId) }) : null
   });
   const whole = render(bytes.length);
   if (fits(whole)) return whole;
@@ -355,4 +374,116 @@ export function shapeFileReadPage(input: {
     else high = middle - 1;
   }
   return render(endAt(low));
+}
+
+/** Entries tree_list returns when the caller sets no maxEntries; the contract owns the accepted range. */
+export const TREE_LIST_DEFAULT_ENTRIES = 1_000;
+
+const TreeListHelperOutputSchema = z.union([
+  z.object({ exists: z.literal(false), commitSha: z.string() }),
+  z.object({ exists: z.literal(true), commitSha: z.string(), type: z.literal('not_directory') }),
+  z.object({
+    exists: z.literal(true),
+    commitSha: z.string(),
+    type: z.literal('dir'),
+    treeSha: z.string(),
+    truncatedUpstream: z.boolean(),
+    entriesListed: z.number().int().nonnegative(),
+    entries: z.array(z.object({
+      path: z.string(),
+      type: z.enum(['file', 'dir', 'symlink', 'submodule']),
+      sha: z.string(),
+      size: z.number().int().nonnegative().nullish()
+    }))
+  })
+]);
+export type TreeListHelperOutput = z.infer<typeof TreeListHelperOutputSchema>;
+
+/** Validates the gh helper's JSON for tree_list before any of it is trusted. */
+export function parseTreeListHelperOutput(stdout: string): TreeListHelperOutput {
+  let value: unknown;
+  try {
+    value = JSON.parse(stdout);
+  } catch {
+    value = undefined;
+  }
+  const parsed = TreeListHelperOutputSchema.safeParse(value);
+  if (!parsed.success) throw new HarnessError('UNAVAILABLE', 'GitHub tree_list returned an unexpected response', 502, true);
+  return parsed.data;
+}
+
+/**
+ * One tree_list response within `budgetBytes`. The listing is cut at the caller's entry limit (in the helper)
+ * and at the byte budget (here), and GitHub may itself stop a recursive listing early. Each cut is reported,
+ * so `truncated: false` means every entry under the directory at that commit is in the response.
+ */
+export function shapeTreeListPage(input: {
+  path: string;
+  revision: string;
+  limit: number;
+  output: TreeListHelperOutput;
+  budgetBytes: number;
+}): string {
+  const { path, revision, limit, output, budgetBytes } = input;
+  const at = { path: path === '' ? null : path, revision, commitSha: output.commitSha };
+  if (!output.exists) {
+    const missing = JSON.stringify({ ...at, exists: false });
+    if (byteLength(missing) > budgetBytes) throw budgetTooSmall(budgetBytes);
+    return missing;
+  }
+  if (output.type === 'not_directory') {
+    throw new HarnessError('INVALID_INPUT', `${path} is not a directory at ${revision}; read it with file_read`);
+  }
+  const base = { ...at, exists: true, treeSha: output.treeSha, entriesListed: output.entriesListed };
+  const render = (entries: typeof output.entries, byteLimit: boolean) => {
+    const entryLimit = output.entriesListed > limit;
+    return JSON.stringify({
+      ...base,
+      entriesReturned: entries.length,
+      truncated: output.truncatedUpstream || entryLimit || byteLimit,
+      truncation: { upstream: output.truncatedUpstream, entryLimit, byteLimit },
+      entries
+    });
+  };
+  // Serialized with byteLimit true, the longer spelling, and the largest count, so the final page never grows.
+  let used = byteLength(render([], true)) + String(output.entries.length).length;
+  if (used > budgetBytes) throw budgetTooSmall(budgetBytes);
+  const kept: typeof output.entries = [];
+  for (const entry of output.entries) {
+    const size = byteLength(JSON.stringify(entry)) + (kept.length > 0 ? 1 : 0);
+    if (used + size > budgetBytes) break;
+    kept.push(entry);
+    used += size;
+  }
+  return render(kept, kept.length < output.entries.length);
+}
+/** GitHub's immutable numeric repository ID and the full name it had when a read resolved it. */
+export type GitHubRepositoryIdentity = { id: number; fullName: string };
+
+/** The helper's stderr line when the requested name resolves to a different repository name (exit 4). */
+export const GITHUB_REPOSITORY_MOVED_LINE = /^GITHUB_REPOSITORY_MOVED: \S+ now resolves to ([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+) \(repository id ([1-9][0-9]{0,15})\)$/;
+const IDENTITY_LINE = /^GITHUB_REPOSITORY_IDENTITY: (\{.*\})$/;
+const IdentitySchema = z.object({
+  id: z.number().int().positive().refine(Number.isSafeInteger),
+  fullName: z.string().regex(/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/)
+}).strict();
+
+/**
+ * Reads the identity preflight's line. The helper prints it before the action runs, so only the first stderr
+ * line counts: later lines can echo caller input such as a path. Returns the remaining stderr without it.
+ */
+export function parseGitHubRepositoryIdentity(stderr: string): { identity: GitHubRepositoryIdentity; rest: string } | undefined {
+  const newline = stderr.indexOf('\n');
+  const first = newline === -1 ? stderr : stderr.slice(0, newline);
+  const match = IDENTITY_LINE.exec(first);
+  if (!match) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(match[1]!);
+  } catch {
+    return undefined;
+  }
+  const parsed = IdentitySchema.safeParse(value);
+  if (!parsed.success) return undefined;
+  return { identity: parsed.data, rest: newline === -1 ? '' : stderr.slice(newline + 1) };
 }

@@ -98,7 +98,121 @@ if [ -z "$action" ]; then
 fi
 shift
 
+# The fixed stderr markers of the repository identity preflight. The runner reads only the first stderr line
+# for the identity, and only exit 4 with the moved line as a rename or transfer.
+IDENTITY_MARKER=GITHUB_REPOSITORY_IDENTITY
+MOVED_MARKER=GITHUB_REPOSITORY_MOVED
+
+# A read that names its repository directly first resolves it to GitHub's immutable numeric ID. GitHub answers
+# a renamed or transferred repository's old name by redirecting to the new one, and gh follows that redirect,
+# so a full name that differs from GH_REPO means the name moved: the read is refused instead of following it.
+if [ "${GH_REPOSITORY_IDENTITY:-}" = "required" ]; then
+  identity=$(gh api "repos/{owner}/{repo}" --jq '{ id, fullName: .full_name }')
+  identity_id=$(jq -r '.id' <<<"$identity")
+  identity_name=$(jq -r '.fullName' <<<"$identity")
+  if ! [[ $identity_id =~ ^[1-9][0-9]{0,18}$ && $identity_name =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+    echo "GitHub returned no repository identity for $GH_REPO" >&2
+    exit 1
+  fi
+  if [ "$(printf '%s' "$identity_name" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$GH_REPO" | tr '[:upper:]' '[:lower:]')" ]; then
+    echo "$MOVED_MARKER: $GH_REPO now resolves to $identity_name (repository id $identity_id)" >&2
+    exit 4
+  fi
+  echo "$IDENTITY_MARKER: {\"id\":$identity_id,\"fullName\":\"$identity_name\"}" >&2
+fi
+
 case "$action" in
+  repository_info)
+    revision="${1:-}"
+    if [ -n "$revision" ]; then require_revision "$revision"; fi
+    # Explicit fields only: the raw repository object is never passed through.
+    repository=$(gh api "repos/{owner}/{repo}" --jq '{ id, fullName: .full_name, defaultBranch: .default_branch, visibility,
+      private, archived, disabled, fork, isTemplate: .is_template, language, sizeKb: .size, pushedAt: .pushed_at, url: .html_url }')
+    default_branch=$(jq -r '.defaultBranch // ""' <<<"$repository")
+    revision="${revision:-$default_branch}"
+    # A default branch name may hold characters the revision check refuses, so it is URI-encoded instead.
+    if [[ $revision =~ ^[A-Za-z0-9._/-]+$ && $revision != -* && $revision != *..* ]]; then
+      path_revision=$revision
+    else
+      path_revision=$(jq -rn --arg revision "$revision" '$revision | @uri')
+    fi
+    error_file=$(mktemp)
+    head_sha=null
+    if [ -n "$revision" ]; then
+      if sha=$(gh api -H 'Accept: application/vnd.github.sha' "repos/{owner}/{repo}/commits/$path_revision" 2>"$error_file"); then
+        if ! [[ $sha =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+          echo "GitHub returned no commit SHA for $revision" >&2
+          exit 1
+        fi
+        head_sha="\"$sha\""
+      elif ! grep -q 'HTTP 409' "$error_file"; then
+        # 409 is an empty repository, which has no head; any other failure is GitHub's to classify.
+        cat "$error_file" >&2
+        exit 1
+      fi
+    fi
+    rm -f "$error_file"
+    jq -c --arg revision "$revision" --argjson head "$head_sha" '. + { revision: $revision, headSha: $head }' <<<"$repository"
+    ;;
+  tree_list)
+    path="${1:-}"
+    revision="${2:-}"
+    limit="${3:-}"
+    cap="${4:-}"
+    require_revision "$revision"
+    require_number "$limit" "Entry limit"
+    require_number "$cap" "Download cap"
+    if [ -n "$path" ] && ! jq -en --arg path "$path" '$path | split("/") | length > 0 and all(. != "" and . != "." and . != "..")' >/dev/null; then
+      echo "Path must name a repository entry without empty, '.', or '..' segments" >&2
+      exit 1
+    fi
+    # The directory is resolved at one commit, as file_read does, and then walked by its tree object ID.
+    meta_json=$(mktemp)
+    set +e
+    if [ -z "$path" ]; then
+      gh api graphql -f owner="${GH_REPO%%/*}" -f repo="${GH_REPO#*/}" -f expression="${revision}^{commit}" \
+        -f query='query($owner: String!, $repo: String!, $expression: String!) { repository(owner: $owner, name: $repo) { object(expression: $expression) { ... on Commit { oid tree { oid } } } } }' \
+        > "$meta_json"
+    else
+      gh api graphql -f owner="${GH_REPO%%/*}" -f repo="${GH_REPO#*/}" -f expression="${revision}^{commit}" -f path="$path" \
+        -f query='query($owner: String!, $repo: String!, $expression: String!, $path: String!) { repository(owner: $owner, name: $repo) { object(expression: $expression) { ... on Commit { oid file(path: $path) { mode oid } } } } }' \
+        > "$meta_json"
+    fi
+    status=$?
+    set -e
+    absent_path='(.errors // []) as $errors | ($errors | length) > 0
+      and ($errors | all(.type == "NOT_FOUND" and .path == ["repository", "object", "file"]))
+      and .data.repository.object.file == null'
+    if [ -n "$path" ] && jq -e "$absent_path" "$meta_json" >/dev/null 2>&1; then
+      jq -c '{ commitSha: .data.repository.object.oid, exists: false }' "$meta_json"
+      exit 0
+    fi
+    if (( status != 0 )); then exit "$status"; fi
+    if ! commit=$(jq -er '.data.repository.object.oid' "$meta_json" 2>/dev/null); then
+      echo "Revision $revision was not found in $GH_REPO (HTTP 404)" >&2
+      exit 1
+    fi
+    if [ -z "$path" ]; then
+      tree=$(jq -r '.data.repository.object.tree.oid // ""' "$meta_json")
+    else
+      mode=$(jq -r '.data.repository.object.file.mode // ""' "$meta_json")
+      if [ "$mode" != "16384" ]; then
+        jq -cn --arg commit "$commit" '{ commitSha: $commit, exists: true, type: "not_directory" }'
+        exit 0
+      fi
+      tree=$(jq -r '.data.repository.object.file.oid' "$meta_json")
+    fi
+    require_revision "$tree"
+    tree_json=$(mktemp)
+    bounded_api "$tree_json" "$cap" "repos/{owner}/{repo}/git/trees/$tree?recursive=1"
+    # The entry cap applies here; the runner applies the byte budget to what remains.
+    jq -c --arg commit "$commit" --arg tree "$tree" --arg dir "$path" --argjson limit "$limit" \
+      '{ commitSha: $commit, exists: true, type: "dir", treeSha: $tree, truncatedUpstream: (.truncated // false),
+        entriesListed: (.tree | length),
+        entries: [.tree[:$limit][] | { path: (if $dir == "" then .path else $dir + "/" + .path end), sha, size,
+          type: (if .type == "tree" then "dir" elif .type == "commit" then "submodule" elif .mode == "120000" then "symlink" else "file" end) }] }' \
+      "$tree_json"
+    ;;
   pr_list)
     limit="${1:-20}"
     state="${2:-open}"

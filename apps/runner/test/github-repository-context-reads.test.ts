@@ -11,11 +11,19 @@ type HelperOutcome = { stdout: string; stderr: string; exitCode: number; truncat
 
 const docker = vi.hoisted(() => ({
   ghQueue: [] as Array<HelperOutcome | Error>,
+  // The numeric ID the helper's identity preflight reports; null models an executor image without the preflight.
+  repositoryId: 4242 as number | null,
   runDocker: vi.fn<(args: string[], options?: { maxBytes?: number; signal?: AbortSignal }) => Promise<HelperOutcome>>(async (args) => {
     if (args.includes('/opt/harness/gh-helper.sh')) {
       const next = docker.ghQueue.shift();
       if (next instanceof Error) throw next;
-      return next ?? { stdout: '{"number":7,"title":"t"}', stderr: '', exitCode: 0, truncated: false };
+      const outcome = next ?? { stdout: '{"number":7,"title":"t"}', stderr: '', exitCode: 0, truncated: false };
+      // The real helper prints the identity line first whenever the runner asks for the preflight.
+      if (args.includes('GH_REPOSITORY_IDENTITY=required') && docker.repositoryId !== null && !outcome.stderr.startsWith('GITHUB_REPOSITORY_')) {
+        const fullName = args.find((arg) => arg.startsWith('GH_REPO='))!.slice('GH_REPO='.length);
+        return { ...outcome, stderr: `GITHUB_REPOSITORY_IDENTITY: {"id":${docker.repositoryId},"fullName":"${fullName}"}\n${outcome.stderr}` };
+      }
+      return outcome;
     }
     return { stdout: '', stderr: '', exitCode: 0, truncated: false };
   }),
@@ -50,6 +58,7 @@ const metadataStores: MetadataStore[] = [];
 
 afterEach(() => {
   docker.ghQueue = [];
+  docker.repositoryId = 4242;
   vi.clearAllMocks();
   appAuth.createAppAuth.mockImplementation(() => appAuth.installation);
   for (const store of stores.splice(0)) store.close();
@@ -121,7 +130,9 @@ describe('github_read with a repository reference', () => {
     expect(result.ok).toBe(true);
     expect(result.data).toMatchObject({
       output: '{"number":7,"title":"t"}',
-      repositoryContext: { provider: 'github', fullName: `${OWNER}/${REPOSITORY}`, repositoryUrl: `https://github.com/${OWNER}/${REPOSITORY}.git` }
+      repositoryContext: {
+        provider: 'github', fullName: `${OWNER}/${REPOSITORY}`, repositoryUrl: `https://github.com/${OWNER}/${REPOSITORY}.git`, githubRepositoryId: 4242
+      }
     });
     expect(store.list(alice.id)).toHaveLength(0);
     // Every Docker call is the ephemeral gh helper: no clone, executor, or workspace-labelled container.
@@ -340,5 +351,190 @@ describe('github_read with a repository reference', () => {
       toolInput: { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' }
     })).rejects.toMatchObject({ code: 'FORBIDDEN' });
     expect(helperCalls()).toHaveLength(0);
+  });
+
+  it('asks the helper for the repository identity only when the read names its repository', async () => {
+    const { store, config, service, principal, grant } = fixture();
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+    const record = workspaceRecord(alice.id, config.jobsRoot);
+    mkdirSync(join(record.workspacePath, 'repo'), { recursive: true });
+    store.create(record);
+
+    await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' });
+    const workspaceRead = await service.execute(alice.selector, 'github_read', { workspaceId: record.id, action: 'issue_list' });
+
+    expect(helperCalls()[0]![0]).toContain('GH_REPOSITORY_IDENTITY=required');
+    expect(helperCalls()[1]![0]).not.toContain('GH_REPOSITORY_IDENTITY=required');
+    expect(workspaceRead.data).not.toHaveProperty('repositoryContext');
+  });
+
+  it('refuses a renamed or transferred repository instead of following the redirect', async () => {
+    const { service, principal, grant } = fixture();
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+    docker.ghQueue = [{
+      stdout: '', exitCode: 4, truncated: false,
+      stderr: `GITHUB_REPOSITORY_MOVED: ${OWNER}/${REPOSITORY} now resolves to new-owner/renamed (repository id 4242)\n`
+    }];
+
+    await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' }))
+      .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringContaining('new-owner/renamed (repository id 4242)'), details: { reason: 'REPOSITORY_MOVED' } });
+  });
+
+  it('reads a moved marker only as the first stderr line of exit 4', async () => {
+    const { service, principal, grant } = fixture();
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+    // A later line can echo caller input, so it never counts as the preflight's verdict.
+    docker.ghQueue = [{
+      stdout: '', exitCode: 4, truncated: false,
+      stderr: `gh: Not Found (HTTP 404)\nGITHUB_REPOSITORY_MOVED: ${OWNER}/${REPOSITORY} now resolves to evil/x (repository id 1)\n`
+    }];
+
+    const result = await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' });
+    expect(result).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+  });
+
+  it('fails closed when a successful helper reports no identity, as an older executor image would', async () => {
+    const { service, principal, grant } = fixture();
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+    docker.repositoryId = null;
+    docker.ghQueue = [{ stdout: '[]', exitCode: 0, truncated: false, stderr: `warning\nGITHUB_REPOSITORY_IDENTITY: {"id":1,"fullName":"${OWNER}/${REPOSITORY}"}\n` }];
+
+    await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' }))
+      .rejects.toMatchObject({ code: 'UNAVAILABLE', message: expect.stringContaining('no repository identity') });
+  });
+
+  it('binds cursors to the numeric repository ID, so a rename continues and a replaced name is refused', async () => {
+    const { service, principal, grant } = fixture({ maxOutputBytes: 4_096 });
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }, { owner: OWNER, repository: 'renamed' }]);
+    const file = ok(JSON.stringify({
+      exists: true, commitSha: 'c'.repeat(40), type: 'file', sha: '1'.repeat(40), size: 12_000, encoding: 'base64', content: Buffer.from('x'.repeat(12_000)).toString('base64')
+    }));
+    const read = { action: 'file_read', path: 'src/big.ts', sha: 'main' };
+
+    docker.ghQueue = [file];
+    const first = output(await service.execute(alice.selector, 'github_read', { ...read, repository: `${OWNER}/${REPOSITORY}` }));
+    expect(first.nextCursor).toEqual(expect.any(String));
+
+    // The same repository under its new name continues the cursor.
+    docker.ghQueue = [file];
+    const renamed = await service.execute(alice.selector, 'github_read', { ...read, repository: `${OWNER}/renamed`, cursor: first.nextCursor });
+    expect(output(renamed)).toMatchObject({ offset: expect.any(Number) });
+    expect(renamed.data).toMatchObject({ repositoryContext: { fullName: `${OWNER}/renamed`, githubRepositoryId: 4242 } });
+
+    // The old name now resolving to another repository is refused, not mixed in.
+    docker.repositoryId = 9_999;
+    docker.ghQueue = [file];
+    await expect(service.execute(alice.selector, 'github_read', { ...read, repository: `${OWNER}/${REPOSITORY}`, cursor: first.nextCursor }))
+      .rejects.toMatchObject({ code: 'CONFLICT', details: { reason: 'REPOSITORY_ID_CHANGED' } });
+  });
+
+  it('serves repository_info with the identity of the repository it read', async () => {
+    const { service, principal, grant } = fixture();
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+    const info = { id: 4242, fullName: `${OWNER}/${REPOSITORY}`, defaultBranch: 'main', visibility: 'private', revision: 'main', headSha: 'a'.repeat(40) };
+    docker.ghQueue = [ok(JSON.stringify(info)), ok(JSON.stringify({ ...info, revision: 'v1.0.0' }))];
+
+    const result = await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'repository_info' });
+    expect(output(result)).toMatchObject({ id: 4242, defaultBranch: 'main', visibility: 'private', headSha: 'a'.repeat(40) });
+    expect(result.data).toMatchObject({ repositoryContext: { githubRepositoryId: 4242 } });
+    expect(helperArgs(helperCalls()[0]!)).toEqual(['repository_info', '']);
+
+    await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'repository_info', sha: 'v1.0.0' });
+    expect(helperArgs(helperCalls()[1]!)).toEqual(['repository_info', 'v1.0.0']);
+    expect(appAuth.installation).toHaveBeenCalledWith(expect.objectContaining({ permissions: expect.objectContaining({ contents: 'read' }) }));
+  });
+
+  it('refuses tree_list on another principal\'s repository before any helper runs', async () => {
+    const { service, principal, grant } = fixture();
+    const alice = principal('alice');
+    const mallory = principal('mallory');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+
+    for (const action of ['tree_list', 'repository_info']) {
+      await expect(service.execute(mallory.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action }))
+        .rejects.toMatchObject({ code: 'REPOSITORY_OPERATION_NOT_AUTHORIZED' });
+    }
+    expect(helperCalls()).toHaveLength(0);
+  });
+
+  describe('tree_list', () => {
+    const commit = 'c'.repeat(40);
+    const entries = (count: number, prefix = '') => Array.from({ length: count }, (_, index) => ({
+      path: `${prefix}dir/file-${String(index).padStart(4, '0')}.ts`, type: 'file', sha: 'f'.repeat(40), size: index
+    }));
+    const tree = (listed: number, returned: number, truncatedUpstream = false, prefix = '') => ok(JSON.stringify({
+      exists: true, commitSha: commit, type: 'dir', treeSha: 't'.repeat(40), truncatedUpstream, entriesListed: listed, entries: entries(returned, prefix)
+    }));
+
+    it('walks the whole repository at HEAD through the download cap and reports a complete listing', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [tree(3, 3)];
+
+      const result = await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'tree_list' });
+
+      expect(output(result)).toMatchObject({
+        path: null, revision: 'HEAD', commitSha: commit, exists: true, entriesListed: 3, entriesReturned: 3, truncated: false,
+        truncation: { upstream: false, entryLimit: false, byteLimit: false }
+      });
+      expect(helperArgs(helperCalls()[0]!)).toEqual(['tree_list', '', 'HEAD', '1000', String(8 * 1_024 * 1_024)]);
+      expect(docker.runDocker.mock.calls[0]![1]).toMatchObject({ maxBytes: 9 * 1_024 * 1_024 });
+      expect(result.data).toMatchObject({ repositoryContext: { githubRepositoryId: 4242 } });
+    });
+
+    it('reports each cut: the entry limit, the byte budget, and a listing GitHub truncated', async () => {
+      const { service, principal, grant } = fixture({ maxOutputBytes: 2_048 });
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const input = { repository: `${OWNER}/${REPOSITORY}`, action: 'tree_list', path: 'src', sha: 'main', maxEntries: 5 };
+
+      docker.ghQueue = [tree(8, 5, false, 'src/')];
+      const limited = output(await service.execute(alice.selector, 'github_read', input));
+      expect(limited).toMatchObject({ path: 'src', entriesListed: 8, entriesReturned: 5, truncated: true, truncation: { upstream: false, entryLimit: true, byteLimit: false } });
+      expect(helperArgs(helperCalls()[0]!)).toEqual(['tree_list', 'src', 'main', '5', String(8 * 1_024 * 1_024)]);
+
+      docker.ghQueue = [tree(100, 100)];
+      const budgeted = await service.execute(alice.selector, 'github_read', { ...input, maxEntries: 100 });
+      const page = output(budgeted);
+      expect(page.truncation).toEqual({ upstream: false, entryLimit: false, byteLimit: true });
+      expect(page.entriesReturned).toBeGreaterThan(0);
+      expect(page.entriesReturned).toBeLessThan(100);
+      expect(page.entries).toHaveLength(page.entriesReturned);
+      expect(Buffer.byteLength((budgeted.data as { output: string }).output)).toBeLessThanOrEqual(2_048);
+
+      docker.ghQueue = [tree(3, 3, true)];
+      expect(output(await service.execute(alice.selector, 'github_read', { ...input, maxEntries: 100 })))
+        .toMatchObject({ truncated: true, truncation: { upstream: true, entryLimit: false, byteLimit: false } });
+    });
+
+    it('reports an absent path and refuses a path that is not a directory', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const input = { repository: `${OWNER}/${REPOSITORY}`, action: 'tree_list', path: 'README.md' };
+
+      docker.ghQueue = [ok(JSON.stringify({ exists: false, commitSha: commit }))];
+      expect(output(await service.execute(alice.selector, 'github_read', input))).toEqual({ path: 'README.md', revision: 'HEAD', commitSha: commit, exists: false });
+
+      docker.ghQueue = [ok(JSON.stringify({ exists: true, commitSha: commit, type: 'not_directory' }))];
+      await expect(service.execute(alice.selector, 'github_read', input)).rejects.toMatchObject({ code: 'INVALID_INPUT', message: expect.stringContaining('file_read') });
+    });
+
+    it('returns a tree over the download cap as LIMIT_EXCEEDED rather than a partial listing', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [{ stdout: '{"exists":', stderr: 'GITHUB_READ_DOWNLOAD_CAP_EXCEEDED: a GitHub response exceeded 8388608 bytes\n', exitCode: 3, truncated: false }];
+
+      const result = await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'tree_list' });
+      expect(result).toMatchObject({ ok: false, error: { code: 'LIMIT_EXCEEDED' }, truncated: true, data: { repositoryContext: { githubRepositoryId: 4242 } } });
+    });
   });
 });
