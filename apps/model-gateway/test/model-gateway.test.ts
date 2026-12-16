@@ -1204,10 +1204,13 @@ describe('forwardableRetryAfter', () => {
 });
 
 describe('model gateway Anthropic Messages route', () => {
-  /** Every beta flag Claude Code 2.1.348 sends in API-key mode, captured against a loopback stub. */
+  /** The beta flags Claude Code 2.1.348 sends in API-key mode for every model, captured against a loopback stub. */
   const CLAUDE_CODE_BETAS = [
     'claude-code-20250219', 'interleaved-thinking-2025-05-14', 'context-management-2025-06-27',
     'thinking-token-count-2026-05-13', 'thinking-display-updates-2026-08-18'
+  ];
+  /** Flags it adds for some models (effort control, per-turn control, tool changes mid-conversation). */
+  const CLAUDE_CODE_MODEL_BETAS = ['effort-2025-11-24', 'per-turn-control-2026-07-01', 'mid-conversation-tool-changes-2026-07-01'
   ];
   const messagesBody = (extra: Record<string, unknown> = {}): string => JSON.stringify({
     model: 'claude-requested', max_tokens: 32_000, messages: [{ role: 'user', content: 'hi' }],
@@ -1226,7 +1229,7 @@ describe('model gateway Anthropic Messages route', () => {
   const CHARGED = { inputTokens: 34, cacheReadTokens: 20, cacheWriteTokens: 4, outputTokens: 5, reasoningTokens: 0, costMicros: 86 };
 
   it('allows every beta flag the pinned Claude Code release sends', () => {
-    for (const flag of CLAUDE_CODE_BETAS) expect(ANTHROPIC_BETAS.has(flag), flag).toBe(true);
+    for (const flag of [...CLAUDE_CODE_BETAS, ...CLAUDE_CODE_MODEL_BETAS]) expect(ANTHROPIC_BETAS.has(flag), flag).toBe(true);
   });
 
   itWithTls('streams with the provider key, vetted protocol headers and merged Messages usage', async () => {

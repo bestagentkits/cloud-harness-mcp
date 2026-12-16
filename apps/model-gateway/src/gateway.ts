@@ -41,7 +41,9 @@ export const ANTHROPIC_BETAS: ReadonlySet<string> = new Set([
   'extended-cache-ttl-2025-04-11',
   'output-128k-2025-02-19',
   'context-1m-2025-08-07',
-  'effort-2025-11-24'
+  'effort-2025-11-24',
+  'per-turn-control-2026-07-01',
+  'mid-conversation-tool-changes-2026-07-01'
 ]);
 const MAX_ANTHROPIC_BETA_BYTES = 1_024;
 
