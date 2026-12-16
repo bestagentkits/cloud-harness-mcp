@@ -40,6 +40,7 @@ import { Route as McpServersServerIdRouteImport } from './routes/mcp-servers.$se
 import { Route as ProjectsIndexRouteImport } from './routes/projects.index'
 import { Route as ProjectsProjectIdRouteImport } from './routes/projects.$projectId'
 import { Route as SettingsAgentPoliciesRouteImport } from './routes/settings_.agent-policies'
+import { Route as SettingsRuntimeAccountsRouteImport } from './routes/settings_.runtime-accounts'
 import { Route as TracesIndexRouteImport } from './routes/traces.index'
 import { Route as TracesTraceIdRouteImport } from './routes/traces.$traceId'
 import { Route as WorkspacesIndexRouteImport } from './routes/workspaces.index'
@@ -203,6 +204,11 @@ const SettingsAgentPoliciesRoute = SettingsAgentPoliciesRouteImport.update({
   path: '/settings/agent-policies',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SettingsRuntimeAccountsRoute = SettingsRuntimeAccountsRouteImport.update({
+  id: '/settings_/runtime-accounts',
+  path: '/settings/runtime-accounts',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const TracesIndexRoute = TracesIndexRouteImport.update({
   id: '/traces/',
   path: '/traces/',
@@ -269,6 +275,7 @@ export interface FileRoutesByFullPath {
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/settings/runtime-accounts': typeof SettingsRuntimeAccountsRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents/': typeof AgentsIndexRoute
   '/automations/': typeof AutomationsIndexRoute
@@ -309,6 +316,7 @@ export interface FileRoutesByTo {
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/settings/runtime-accounts': typeof SettingsRuntimeAccountsRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents': typeof AgentsIndexRoute
   '/automations': typeof AutomationsIndexRoute
@@ -350,6 +358,7 @@ export interface FileRoutesById {
   '/mcp-servers/$serverId': typeof McpServersServerIdRoute
   '/projects/$projectId': typeof ProjectsProjectIdRoute
   '/settings_/agent-policies': typeof SettingsAgentPoliciesRoute
+  '/settings_/runtime-accounts': typeof SettingsRuntimeAccountsRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/agents/': typeof AgentsIndexRoute
   '/automations/': typeof AutomationsIndexRoute
@@ -392,6 +401,7 @@ export interface FileRouteTypes {
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings/agent-policies'
+    | '/settings/runtime-accounts'
     | '/traces/$traceId'
     | '/agents/'
     | '/automations/'
@@ -432,6 +442,7 @@ export interface FileRouteTypes {
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings/agent-policies'
+    | '/settings/runtime-accounts'
     | '/traces/$traceId'
     | '/agents'
     | '/automations'
@@ -472,6 +483,7 @@ export interface FileRouteTypes {
     | '/mcp-servers/$serverId'
     | '/projects/$projectId'
     | '/settings_/agent-policies'
+    | '/settings_/runtime-accounts'
     | '/traces/$traceId'
     | '/agents/'
     | '/automations/'
@@ -513,6 +525,7 @@ export interface RootRouteChildren {
   McpServersServerIdRoute: typeof McpServersServerIdRoute
   ProjectsProjectIdRoute: typeof ProjectsProjectIdRoute
   SettingsAgentPoliciesRoute: typeof SettingsAgentPoliciesRoute
+  SettingsRuntimeAccountsRoute: typeof SettingsRuntimeAccountsRoute
   TracesTraceIdRoute: typeof TracesTraceIdRoute
   AgentsIndexRoute: typeof AgentsIndexRoute
   AutomationsIndexRoute: typeof AutomationsIndexRoute
@@ -747,6 +760,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsAgentPoliciesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/settings_/runtime-accounts': {
+      id: '/settings_/runtime-accounts'
+      path: '/settings/runtime-accounts'
+      fullPath: '/settings/runtime-accounts'
+      preLoaderRoute: typeof SettingsRuntimeAccountsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/traces/': {
       id: '/traces/'
       path: '/traces'
@@ -825,6 +845,7 @@ const rootRouteChildren: RootRouteChildren = {
   McpServersServerIdRoute: McpServersServerIdRoute,
   ProjectsProjectIdRoute: ProjectsProjectIdRoute,
   SettingsAgentPoliciesRoute: SettingsAgentPoliciesRoute,
+  SettingsRuntimeAccountsRoute: SettingsRuntimeAccountsRoute,
   TracesTraceIdRoute: TracesTraceIdRoute,
   AgentsIndexRoute: AgentsIndexRoute,
   AutomationsIndexRoute: AutomationsIndexRoute,

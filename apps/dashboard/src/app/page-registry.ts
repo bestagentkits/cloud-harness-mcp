@@ -22,7 +22,8 @@ import {
   UsersIcon,
   VaultIcon,
   WaypointsIcon,
-  ZapIcon
+  ZapIcon,
+  UserRoundKeyIcon
 } from 'lucide-react';
 
 /**
@@ -52,7 +53,7 @@ export type PageGroupId = (typeof PAGE_GROUPS)[number]['id'];
 export const PAGE_IDS = [
   'overview', 'inbox', 'workspaces', 'workspace', 'agents', 'agent', 'automations', 'automation-run', 'traces', 'trace', 'activity', 'approvals', 'packages', 'terminals', 'audit',
   'projects', 'project', 'project-agent-policies', 'secrets', 'models', 'skills', 'integrations', 'github', 'mcp-servers', 'mcp-server',
-  'knowledge', 'knowledge-entry', 'artifacts', 'api-keys', 'settings', 'agent-policies', 'changelog', 'profile'
+  'knowledge', 'knowledge-entry', 'artifacts', 'api-keys', 'settings', 'agent-policies', 'runtime-accounts', 'changelog', 'profile'
 ] as const;
 
 export type PageId = (typeof PAGE_IDS)[number];
@@ -246,6 +247,12 @@ export const DASHBOARD_PAGES: readonly DashboardPage[] = [
     help: 'The global execution policy coding agents run under: allowed actions, hard denies, mandatory approvals, scope, and budgets.',
     paletteHint: 'Execution policy for coding agents, with simulation and history',
     read: { path: '/agent-policies/global' }
+  },
+  {
+    id: 'runtime-accounts', path: '/settings/runtime-accounts', label: 'Runtime accounts', group: 'admin', title: 'Runtime accounts', icon: UserRoundKeyIcon, nav: false, navParent: 'settings', palette: true,
+    help: 'Accounts the managed Codex CLI and Claude Code runtimes run on: a stored provider key, or a subscription signed in through the CLI.',
+    paletteHint: 'Provider keys and subscription sign-in for the managed coding CLIs',
+    primaryAction: 'Add account', read: { path: '/runtime-accounts' }
   },
   {
     id: 'changelog', path: '/changelog', label: 'Changelog', group: 'admin', title: 'Changelog', icon: HistoryIcon, nav: true, palette: true,
