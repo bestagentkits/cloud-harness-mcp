@@ -252,8 +252,8 @@ export function agentDiffText(diff: AgentApproval['diff']): string {
 
 /**
  * The run detail lives at `/dashboard/automations/runs/:id`, the same path the runner's notifications
- * link to. It is a plain document link, not a client route: the React shell serves it once Automations
- * is ported, and until then the server's not-found page offers the classic Dashboard for that path.
+ * link to. It is a plain document link: the React shell serves that route, and the Classic shell
+ * serves the same path while it remains the rollback fallback.
  */
 export function agentRunHref(workflowId: string | null | undefined): string | undefined {
   return workflowId && AGENT_WORKFLOW_ID.test(workflowId) ? `/dashboard/automations/runs/${encodeURIComponent(workflowId)}` : undefined;

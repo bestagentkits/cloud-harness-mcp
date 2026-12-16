@@ -11,6 +11,7 @@ import { createRunnerApp } from '../../apps/runner/src/app.js';
 import { DockerAgentGatewayControl } from '../../apps/runner/src/agent-gateway-control.js';
 import { AgentStateRepository } from '../../apps/runner/src/agent-state-repository.js';
 import { removeContainer, runDocker } from '../../apps/runner/src/docker-engine.js';
+import { DURABLE_STORE_DIRECTORY } from '../../apps/runner/src/durable-session-store.js';
 import { StateStore } from '../../apps/runner/src/state-store.js';
 import { WorkspaceService } from '../../apps/runner/src/workspace-service.js';
 import {
@@ -216,7 +217,7 @@ describe.skipIf(Boolean(prerequisiteIssue))('durable Pi agent engine through MCP
     expect(file.data.content).toBe('edited by actual Pi agent through the proxy\n');
 
     // The session store lives with the runner state; the lease that reached the agent is not in it.
-    const sessionFile = join(directory, 'state', 'agent-sessions', `${agentId}.sqlite`);
+    const sessionFile = join(directory, 'state', DURABLE_STORE_DIRECTORY, `${agentId}.sqlite`);
     expect(existsSync(sessionFile)).toBe(true);
     expect(readFileSync(sessionFile).includes(Buffer.from('bearer_'))).toBe(false);
 
@@ -235,7 +236,7 @@ describe.skipIf(Boolean(prerequisiteIssue))('durable Pi agent engine through MCP
       90_000
     );
     expect((await call('agent_status', { workspaceId, agentId: successorId })).data).toMatchObject({ runtime: 'pi-durable', continuedFrom: agentId });
-    expect(existsSync(join(directory, 'state', 'agent-sessions', `${successorId}.sqlite`))).toBe(false);
+    expect(existsSync(join(directory, 'state', DURABLE_STORE_DIRECTORY, `${successorId}.sqlite`))).toBe(false);
 
     await call('workspace_close', { workspaceId });
     workspaceId = undefined;

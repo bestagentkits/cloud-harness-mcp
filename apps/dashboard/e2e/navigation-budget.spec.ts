@@ -4,14 +4,17 @@ import { AGENTS, LOGS_FIRST, PARENT, PARENT_ID } from './fixtures/agents';
 import { metricsProjection, overviewProjection, reliabilityProjection, serverInfo } from './fixtures/overview';
 import { IMPORT_JOB, importJob, registry, skillSets, skillsBody } from './fixtures/skills';
 import { workspacesList } from './fixtures/workspaces';
-import { answer, expectPage, sidebarLink, stubReads, type VisitedPage } from './support';
+import { answer, expectPage, SHELL_READ_PATHS, SHELL_STATUS_PATHS, sidebarLink, stubReads, type VisitedPage } from './support';
 
 // Moving between the migrated pages inside one document: every navigation reads no more than
 // the classic loader for that page read (docs/dashboard-parity-matrix.md §6), and a page's
 // pollers stop the moment it is left, so a client-side tour never stacks duplicate pollers.
 
 const API = '/dashboard/api/v1';
-const SHELL_READS = new Set(['/session', '/profile', '/preferences']);
+// `/inbox/status` and `/traces/status` are the shell's once-per-document reads for the Inbox and
+// Traces entries (classic `inboxStatus`, `tracesAvailable`); they are budgeted separately below:
+// one read each for the whole client-side tour.
+const SHELL_READS = new Set(SHELL_READ_PATHS);
 
 /**
  * The page reads of each classic loader (`apps/api/dashboard/dashboard.js`), without the
@@ -47,6 +50,16 @@ function trackReads(page: Page): Read[] {
   return reads;
 }
 
+/** The shell's status reads (`/inbox/status`, `/traces/status`), counted apart from the page reads: once per document each, never polled. */
+function countStatusReads(page: Page): Record<string, number> {
+  const status: Record<string, number> = Object.fromEntries(SHELL_STATUS_PATHS.map((path) => [path, 0]));
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname.slice(API.length);
+    if (request.method() === 'GET' && path in status) status[path] = (status[path] ?? 0) + 1;
+  });
+  return status;
+}
+
 function duplicates(reads: readonly Read[]): string[] {
   const counts = new Map<string, number>();
   for (const { url } of reads) counts.set(url, (counts.get(url) ?? 0) + 1);
@@ -77,6 +90,7 @@ test('a client-side tour reads no more than the classic loaders and leaves no po
   test.setTimeout(90_000);
   await page.clock.install();
   const reads = trackReads(page);
+  const status = countStatusReads(page);
   await stubReads(page, READS);
   await page.route(`**${API}/skill-imports`, (route) => (route.request().method() === 'POST' ? answer(200, importJob('queued'))(route) : route.fallback()));
 
@@ -153,6 +167,8 @@ test('a client-side tour reads no more than the classic loaders and leaves no po
   expectNoLeftoverPolls(mark);
   expect(await rest()).toEqual([]);
   expectNoLeftoverPolls(mark);
+  // One document, one status read: no navigation and no rest period read it again.
+  for (const path of SHELL_STATUS_PATHS) expect(status[path], `${path} reads across the tour`).toBe(1);
 });
 
 test('hovering a filtered link preloads exactly the filtered read the page renders', async ({ page }) => {

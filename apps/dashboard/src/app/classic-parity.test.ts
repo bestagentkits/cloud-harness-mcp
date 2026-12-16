@@ -20,15 +20,6 @@ import { createAppRouter } from './router';
  * already serves fails this test, so the list cannot go stale.
  */
 const CLASSIC_ONLY_ROUTES: Readonly<Record<string, number>> = {
-  '/inbox': 554,
-  '/traces': 555,
-  '/traces/:traceId': 555,
-  '/automations': 556,
-  '/automations/rules': 556,
-  '/automations/connections': 556,
-  '/automations/deliveries': 556,
-  '/automations/metrics': 556,
-  '/automations/runs/:workflowId': 556
 };
 
 /**
@@ -63,7 +54,7 @@ const SAMPLE_PARAMS: Record<string, string> = {
   serverId: `mcps_${'a'.repeat(24)}`,
   id: `kn_${'a'.repeat(12)}`,
   knowledgeId: `kn_${'a'.repeat(12)}`,
-  traceId: `trc_${'a'.repeat(24)}`,
+  traceId: `trc_${'a'.repeat(26)}`,
   workflowId: `wfl_${'a'.repeat(32)}`
 };
 

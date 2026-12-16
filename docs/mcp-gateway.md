@@ -106,6 +106,11 @@ global secret:
   discovery probe, or an OAuth metadata fetch, goes out without them.
 - A missing reference fails with `NOT_FOUND` naming the reference, never a
   value.
+- The API parses the runner's catalog and resolved credentials with the
+  contract schemas
+  ([`runner-views.ts`](../apps/api/src/mcp-gateway/runner-views.ts)). A payload
+  that does not match (an API and runner on different releases) fails with a
+  non-retryable `INTERNAL_ERROR` that never echoes the payload.
 
 ## How to connect an MCP client
 

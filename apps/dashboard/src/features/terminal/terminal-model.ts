@@ -1,5 +1,10 @@
+import type { StatusTone } from '@/components/data/status-badge';
 import { arr, formatDateTime } from '@/lib/format';
-import type { TerminalView } from './terminal-protocol';
+import type { TerminalPhase, TerminalView } from './terminal-protocol';
+
+export const PHASE_TONE: Record<TerminalPhase, StatusTone> = {
+  idle: 'neutral', connecting: 'info', running: 'success', exited: 'neutral', closed: 'neutral', timed_out: 'danger', failed: 'danger', lost: 'danger', error: 'danger'
+};
 
 /** Terminals from a `terminal_list` projection (`{ terminals: [...] }`). */
 export function terminalsOf(data: unknown): TerminalView[] {

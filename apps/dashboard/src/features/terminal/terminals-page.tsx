@@ -15,13 +15,15 @@ import { bffPath } from '@/lib/bff-query';
 import { useBffMutation } from '@/lib/bff-mutation';
 import { arr } from '@/lib/format';
 import { pageReadQuery } from '@/lib/page-read';
+import { openTerminalDock } from '@/lib/terminal-dock';
 import { terminalAge, terminalIdleExpiry, terminalSize, terminalsOf } from './terminal-model';
 import { terminalStatusLabel, type TerminalView } from './terminal-protocol';
 
 /**
- * Every live terminal across the operator's workspaces (`GET /terminals`), with Close behind
- * the shared confirmation. Only a running terminal can be closed. No poller: Refresh re-reads,
- * as the classic page does.
+ * The Terminal Hub: every live terminal across the operator's workspaces (`GET /terminals`), with
+ * Open in dock and Close (behind the shared confirmation). Only a running terminal can be opened
+ * or closed. Open in dock shows the tab already reading that shell, or attaches it, so the Hub
+ * never starts a second reader. No poller: Refresh re-reads, as the classic page does.
  */
 export function TerminalsPage() {
   const read = useQuery(pageReadQuery('terminals', {}));
@@ -48,12 +50,15 @@ export function TerminalsPage() {
       )
     },
     { id: 'status', header: 'Status', cell: (terminal) => <StatusBadge status={terminal.status} label={terminalStatusLabel({ phase: terminal.status, exitCode: terminal.exitCode })} /> },
-    { id: 'size', header: 'Size', cell: terminalSize, className: 'tabular-nums' },
-    { id: 'age', header: 'Age', cell: (terminal) => terminalAge(terminal.createdAt), className: 'whitespace-nowrap' },
-    { id: 'idle', header: 'Idle expiry', cell: terminalIdleExpiry, className: 'hidden md:table-cell whitespace-nowrap' },
+    { id: 'size', header: 'Size', cell: terminalSize, className: 'hidden lg:table-cell tabular-nums' },
+    { id: 'age', header: 'Age', cell: (terminal) => terminalAge(terminal.createdAt), className: 'hidden lg:table-cell whitespace-nowrap' },
+    { id: 'idle', header: 'Idle expiry', cell: terminalIdleExpiry, className: 'hidden lg:table-cell whitespace-nowrap' },
     {
       id: 'actions', header: <span className="sr-only">Actions</span>, cell: (terminal) => (
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-2">
+          <Button size="sm" variant="outline" disabled={terminal.status !== 'running' || !terminal.workspaceId} onClick={() => openTerminalDock({ workspaceId: terminal.workspaceId ?? '', terminalId: terminal.terminalId })}>
+            Open in dock<span className="sr-only"> {terminal.terminalId}</span>
+          </Button>
           <Button size="sm" variant="destructive" disabled={terminal.status !== 'running' || !terminal.workspaceId} onClick={() => setTarget(terminal)}>
             Close<span className="sr-only"> {terminal.terminalId}</span>
           </Button>
@@ -71,14 +76,19 @@ export function TerminalsPage() {
             <Section
               title="Terminals"
               description="Terminals live in runner memory: they end on idle expiry, at their lifetime limit, or when the runner restarts, and are never resumed. Ended terminals stay listed briefly so their final status can be read."
-              actions={<Button size="sm" variant="outline" disabled={read.isFetching} onClick={() => void queryClient.invalidateQueries({ queryKey: pageReadQuery('terminals', {}).queryKey })}>{read.isFetching ? 'Refreshing…' : 'Refresh'}</Button>}
+              actions={(
+                <div className="flex gap-2">
+                  <Button size="sm" variant="outline" onClick={() => openTerminalDock()}>Open terminal dock</Button>
+                  <Button size="sm" variant="outline" disabled={read.isFetching} onClick={() => void queryClient.invalidateQueries({ queryKey: pageReadQuery('terminals', {}).queryKey })}>{read.isFetching ? 'Refreshing…' : 'Refresh'}</Button>
+                </div>
+              )}
             >
               <DataTable
                 caption={`${terminals.length} terminal(s)`}
                 columns={columns}
                 rows={terminals}
                 rowKey={(terminal) => terminal.terminalId}
-                empty={<EmptyState icon={SquareTerminalIcon} title="No terminals are running." description="Open one from a workspace's Terminal tab." />}
+                empty={<EmptyState icon={SquareTerminalIcon} title="No terminals are running." description="Open one from the terminal dock or a workspace's Terminal tab." />}
               />
             </Section>
           );

@@ -405,7 +405,7 @@ Nothing was saved or sent to the provider; the refusal is recorded in the audit 
 1. `404` or an nginx page: automations are off on the API (`AUTOMATIONS_ENABLED`), the provider segment of the URL is wrong (it must be `github`, `linear`, `jira`, or `custom`), or the server is missing the managed `/integrations/webhooks/` nginx route. A Cloudflare Access login page means Access is protecting the path; the operator must add an Access bypass for `/integrations/webhooks/` only.
 2. `401`: the connection id or provider in the URL is wrong, the connection is disabled or deleted, the secret does not match, or the timestamp is outside the allowed window. The response is the same for all of these on purpose. Then check:
    - After **Rotate secret**, update the provider at once; old signatures are refused immediately.
-   - **Linear:** a webhook created on Linear's settings page signs with Linear's own secret, which is refused unless the connection stores that secret as its `signingSecret`. Otherwise create the webhook through the API with this connection's secret ([setup](/dashboard/automations#_2-register-the-webhook-with-the-provider)). Linear signs `webhookTimestamp` as the time the webhook was sent, and its documentation does not say whether a retry (after 1 minute, 1 hour, 6 hours) carries a fresh one, so a late retry can be refused as stale; use the Linear issue change itself again, or **Test event** on the rule.
+   - **Linear:** a webhook created on Linear's settings page signs with Linear's own secret, which is refused unless the connection stores that secret (paste it into **Linear signing secret** when creating the connection or in **Rotate secret**; `signingSecret` in the API). Otherwise create the webhook through the API with this connection's secret ([setup](/dashboard/automations#_2-register-the-webhook-with-the-provider)). Linear signs `webhookTimestamp` as the time the webhook was sent, and its documentation does not say whether a retry (after 1 minute, 1 hour, 6 hours) carries a fresh one, so a late retry can be refused as stale; use the Linear issue change itself again, or **Test event** on the rule.
    - **Jira:** paste this connection's secret into the webhook's **Secret** field; a generated one never matches. Jira retries a failed delivery for up to about 30 minutes, and Cloud Harness accepts a Jira event up to 90 minutes after its timestamp, so retries are accepted once (the repeat of the same delivery is ignored). A delivery older than that, or from a host whose clock is far off, is refused.
    - **Custom:** sign `<timestamp>.<raw body>` exactly as sent, prefix the hex digest with `v1=`, and send the current Unix time in seconds; a clock more than five minutes off is refused.
 3. `400`: a required provider header is missing, such as `Linear-Delivery`, or `X-CloudHarness-Delivery` or `X-CloudHarness-Timestamp` for a custom sender.
@@ -463,7 +463,7 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 
 ### 35. Notifications: no Inbox entry, a channel stays pending, or failed
 **Cause:**
-- No **Inbox** entry in the Dashboard sidebar, or `FEATURE_DISABLED` from the inbox API, means the operator has not set `NOTIFICATIONS_ENABLED=true` on the runner.
+- No **Inbox** entry in the Dashboard sidebar, or `FEATURE_DISABLED` from the inbox API, means the operator has not set `NOTIFICATIONS_ENABLED=true` on the runner. A temporary failure does not hide the entry: the Inbox page then shows the error with **Retry**.
 - An **MCP Events** delivery stays `pending` while its event waits in the webhook queue: the API's delivery worker is down or retrying the callback. It turns `stopped` when the subscription is revoked or lapses, and has no row at all when no `cloudharness.notification.created` subscription existed when the notification was written.
 - A **GitHub comment** delivery mirrors the automation's own comment: `pending` while the comment is retried, `failed` with `publish_failed` when it gave up. A rule that does not publish a comment has no GitHub row.
 - `stopped` with `preference_disabled` means you turned that channel off for that kind before it was delivered.
@@ -505,6 +505,7 @@ File and command tools without `repositoryId` work on the workspace root, so pat
 1. Without the flag, spawn a new agent and include what it needs from the earlier one in its prompt. Omit `runtime` to use the default engine.
 2. Otherwise ask the operator to enable the flag; see [Environment Variables](/reference/environment-variables). An agent that ran while persistence was off has no stored session and cannot be continued later (`CONFLICT`).
 3. A durable agent that ends `FAILED` with `the durable agent runtime is not installed in this agent image` needs an agent image built with `INCLUDE_DURABLE_RUNTIME=true`; this is an operator fix.
+4. `this durable agent session was written by an earlier durable engine (Pi Durable 1.3.0) and is sealed on this release` means the agent ran before the instance upgraded its durable engine. Its session cannot be continued; its `agent_status` reports `session.continuable: false`. Spawn a new agent and restate the context in its prompt.
 
 ---
 
@@ -655,3 +656,14 @@ An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated
 5. For `FAILED_MEMBER_CHANGES`, review the checkout's changes yourself. Verifying again cannot clear it, so start a new mission for the work, and give children that may fail `isolation: "worktree"`.
 6. For a refused spawn, lower the child's caps, wait for running children to settle, or start a mission with a larger pool.
 7. For `STUCK_LOOP`, read the agent's logs for the repeated error and change the instructions or the environment before you spawn again.
+
+---
+
+### 52. A tool returns `UNAVAILABLE`, `TIMEOUT` or `INTERNAL_ERROR` mentioning the runner, or a batch of reads stops at the first failure
+**Cause:** The API could not get a usable answer from the runner. The message says which case it is: the connection was refused (the request was not delivered), the connection closed before or while the answer was read (a mutation may have been applied), the request timed out, an HTTP error came back without a runner answer (for example a proxy's 502), or the runner answered with a response that does not match the API's contract or refused the API's credential (`INTERNAL_ERROR`: the API and runner run different versions, or their tokens differ). A failed call is a tool result with `isError: true`; its code is in `structuredContent.error.code`. A client that shows it as an "invalid argument" error is mislabelling it.
+
+**Fix:**
+1. For a retryable `UNAVAILABLE` or `TIMEOUT`, wait `retryAfterMs` and retry. Retry reads freely; re-read the state before retrying a mutation when the message says the connection closed before an answer.
+2. In a concurrent batch, collect results with `Promise.allSettled` (or check each result's `ok`) so one failure does not discard the others, retry only the failed calls, and keep the batch small.
+3. For `INTERNAL_ERROR` about the runner contract, the operator redeploys so the API and runner run the same release; for one about the API credential, the operator gives both the same runner token. Retrying does not help.
+4. If `UNAVAILABLE` persists, the operator checks the runner container's health and restart history.

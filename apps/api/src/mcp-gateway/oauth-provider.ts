@@ -13,6 +13,7 @@ import {
   type RunnerPrincipalSelector
 } from '@cloud-harness/contracts';
 import type { RunnerClient } from '../runner-client.js';
+import { OAuthGrantLoadDataSchema, OAuthGrantSaveDataSchema, parseRunnerData } from './runner-views.js';
 
 /**
  * Cloud Harness implementation of the SDK `OAuthClientProvider`, backed by the runner's
@@ -150,7 +151,7 @@ export class DownstreamOAuthProvider implements OAuthClientProvider {
   async load(): Promise<void> {
     if (this.loaded) return;
     const response = await this.call('mcp_oauth_grant_load', { serverId: this.options.serverId });
-    const grant = (response.data as { grant?: { blob: string; generation: number } | null } | undefined)?.grant;
+    const grant = parseRunnerData(response, OAuthGrantLoadDataSchema, 'an MCP OAuth grant').grant;
     if (grant) {
       // A callback keeps the discovery and client state of its own flow; it only needs
       // the current generation so the new grant replaces the old one.
@@ -254,7 +255,7 @@ export class DownstreamOAuthProvider implements OAuthClientProvider {
       if (this.options.flow) response = await save();
       if (!response) return;
     }
-    this.generation = Number((response.data as { generation?: number } | undefined)?.generation ?? this.generation + 1);
+    this.generation = parseRunnerData(response, OAuthGrantSaveDataSchema, 'a saved MCP OAuth grant').generation;
     this.dirty = false;
   }
 

@@ -127,7 +127,10 @@ For the **React app** (`apps/dashboard/`), the frontend rules are:
 - **Tokens, not one-off styles.** Colours, spacing, radii, motion and type come
   from semantic CSS variables shared with Tailwind. Keep the OKLCH, opaque
   `-line` and AA contrast rules from this document; port the contrast checks,
-  do not drop them.
+  do not drop them. The status tones (`--success`, `--warning`, `--info`,
+  `--destructive`) are used as text, so each must reach 4.5:1 on `--background`
+  and `--muted` in both themes
+  ([`tone-contrast.test.ts`](../apps/dashboard/src/styles/tone-contrast.test.ts)).
 - **One route identity.** URL, active nav, breadcrumb, title, page action and
   content derive from the current route. Route B renders its shell with a
   skeleton or cached data immediately; it never shows A's content under B's

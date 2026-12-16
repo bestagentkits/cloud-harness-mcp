@@ -13,6 +13,32 @@ const SERVED_BY_API = new Set(['/session', '/profile', '/preferences']);
 
 export type ReadHandler = (route: Route) => Promise<void> | void;
 
+/**
+ * The shell reads `/inbox/status` and `/traces/status` once per document for the feature-gated
+ * Inbox and Traces entries. Suites that do not exercise them answer both as turned off, so the
+ * sidebar matches an instance without notifications or agent traces (the default) and an
+ * empty-list stub never reveals either entry.
+ */
+export const INBOX_STATUS_OFF = { data: { enabled: false, unread: 0 } };
+export const TRACES_STATUS_OFF = { data: { enabled: false } };
+
+/** The shell's feature status reads (classic `inboxStatus` and `tracesAvailable`): once per document, never polled. */
+export const SHELL_STATUS_PATHS: readonly string[] = ['/inbox/status', '/traces/status'];
+
+/**
+ * The shell's own reads, made once per document whatever the page: the session, profile and
+ * preferences the API serves itself, and the feature status reads. Read-budget checks count
+ * page reads only.
+ */
+export const SHELL_READ_PATHS: readonly string[] = ['/session', '/profile', '/preferences', ...SHELL_STATUS_PATHS];
+
+/** The default answer of a stubbed read: an empty list, or the feature turned off for a status read. */
+export function defaultRead(path: string): ReadHandler {
+  if (path === '/inbox/status') return answer(200, INBOX_STATUS_OFF);
+  if (path === '/traces/status') return answer(200, TRACES_STATUS_OFF);
+  return answer(200);
+}
+
 /** A read answer: `delayMs` holds it back, and a route aborted meanwhile is left alone. */
 export function answer(status: number, body: unknown = { data: { items: [] } }, { delayMs = 0, headers = {} }: { delayMs?: number; headers?: Record<string, string> } = {}): ReadHandler {
   return async (route) => {
@@ -31,8 +57,8 @@ export async function stubReads(page: Page, handlers: Record<string, ReadHandler
   await page.route(`**${API}/**`, async (route) => {
     const path = new URL(route.request().url()).pathname.slice(API.length);
     if (SERVED_BY_API.has(path) || path.startsWith('/dewee/')) return route.fallback();
-    seen.push(path);
-    return (handlers[path] ?? answer(200))(route);
+    if (!SHELL_READ_PATHS.includes(path)) seen.push(path);
+    return (handlers[path] ?? defaultRead(path))(route);
   });
   return seen;
 }
@@ -50,10 +76,13 @@ export function watchConsole(page: Page, { allow = [] }: { allow?: RegExp[] } = 
 /** Title per page id for the pages these suites visit, and the sidebar entry that owns each. */
 export const PAGES = {
   overview: { title: 'Overview', nav: 'overview' },
+  inbox: { title: 'Inbox', nav: 'inbox' },
   workspaces: { title: 'Workspaces', nav: 'workspaces' },
   workspace: { title: 'Workspace', nav: 'workspaces' },
   agents: { title: 'Agents', nav: 'agents' },
   agent: { title: 'Agent', nav: 'agents' },
+  automations: { title: 'Automations', nav: 'automations' },
+  'automation-run': { title: 'Automation run', nav: 'automations' },
   activity: { title: 'Activity', nav: 'activity' },
   approvals: { title: 'Approvals', nav: 'approvals' },
   packages: { title: 'Packages', nav: 'packages' },
@@ -67,7 +96,9 @@ export const PAGES = {
   knowledge: { title: 'Knowledge', nav: 'knowledge' },
   artifacts: { title: 'Artifacts', nav: 'artifacts' },
   'api-keys': { title: 'API Access', nav: 'api-keys' },
-  settings: { title: 'Settings', nav: 'settings' }
+  settings: { title: 'Settings', nav: 'settings' },
+  traces: { title: 'Traces', nav: 'traces' },
+  trace: { title: 'Trace', nav: 'traces' }
 } as const;
 export type VisitedPage = keyof typeof PAGES;
 

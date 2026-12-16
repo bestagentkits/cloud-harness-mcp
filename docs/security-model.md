@@ -1564,7 +1564,11 @@ the grant id and expiry (`sendRunnerResponse` in
 [`apps/api/src/dashboard-response.ts`](../apps/api/src/dashboard-response.ts)),
 the owner confirms the named skill, script and digest, and the page approves the
 grant and retries with it. The grant id lives only in that confirm action's
-closure: never in browser storage, the URL, or a query cache. A script that exits
+closure: never in browser storage, the URL, or a query cache. In the React
+Dashboard that closure is `pendingSkillGrant` in
+[`apps/dashboard/src/features/workspace-cockpit/skill-run-grant.ts`](../apps/dashboard/src/features/workspace-cockpit/skill-run-grant.ts),
+which retries the frozen first request unchanged and rejects a grant still waiting
+when the dialog closes or the tab unmounts. A script that exits
 non-zero is answered with HTTP 422 carrying the same bounded, redacted projection
 as a successful run, never the runner's error text; other execution failures stay
 generic server errors. A skill-run grant record persists its request descriptor
@@ -2755,9 +2759,16 @@ and [`apps/runner/src/agent-runtime-adapter.ts`](../apps/runner/src/agent-runtim
 - The agent container still holds no session state, mount, or database path.
   Every storage call is a bounded request on the existing protocol channel to
   the runner, which keeps one SQLite database per continuation lineage under
-  `agent-sessions/` beside its state database, private to the runner user. Only
+  `agent-sessions-v2/` beside its state database, private to the runner user. Only
   an allowlist of storage methods with checked argument shapes runs, at a
   bounded rate and record size.
+- The store carries a version marker. A runner refuses a store whose marker
+  names another format or version, and databases there without a marker,
+  instead of opening them. Lineages an earlier engine wrote under
+  `agent-sessions/` are never opened: they count toward the budgets and are
+  deleted with their workspace, but cannot be continued, so a rollback finds
+  them unchanged
+  ([operations](operations.md#durable-engine-upgrade-pi-durable-130-to-17-and-rollback)).
 - One run owns a lineage's store at a time. The run claims it at launch with
   the runner epoch and its depth in the lineage, a continuation claims it at a
   greater position, and a stale or losing run is fenced from every further

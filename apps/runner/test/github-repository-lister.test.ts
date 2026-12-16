@@ -365,6 +365,30 @@ describe('github_repositories_list', () => {
     expect(result.accounts[0]).toMatchObject({ login: 'solo', live: false });
   });
 
+  it('warns when a configured installation lacks the Contents permission, as for a bound one', async () => {
+    const ownerApp = { ...githubApp, installationId: 321 } as NonNullable<RunnerConfig['githubApp']>;
+    const { lister } = fixture({ authMode: 'owner-bearer', githubApp: ownerApp, discover: async () => ({
+      installation: verified({ installationId: 321, accountLogin: 'solo', accountType: 'User', contents: 'none', repositories: [] }),
+      complete: true
+    }) });
+    const result = data(await lister.list(PRINCIPAL, input()));
+    expect(result.repositories).toEqual([]);
+    expect(result.warnings).toContain('The GitHub App installation on solo lacks the Contents permission; an owner must approve it.');
+  });
+
+  it('says why a listing past its bound is incomplete and counts only the repositories it holds', async () => {
+    const ownerApp = { ...githubApp, installationId: 321 } as NonNullable<RunnerConfig['githubApp']>;
+    const repositories = Array.from({ length: 10_001 }, (_, index) => ({ owner: 'solo', repository: `r${String(index).padStart(5, '0')}`, contents: 'read' as const }));
+    const { lister } = fixture({ authMode: 'owner-bearer', githubApp: ownerApp, discover: async () => ({
+      installation: verified({ installationId: 321, accountLogin: 'solo', accountType: 'User', repositories }),
+      complete: true
+    }) });
+    const result = data(await lister.list(PRINCIPAL, input({ limit: 1 })));
+    expect(result.incomplete).toBe(true);
+    expect(result.warnings.some((warning) => warning.includes('first 10000 of 10001 repositories'))).toBe(true);
+    expect(result.accounts[0]).toMatchObject({ login: 'solo', repositoryCount: 10_000 });
+  });
+
   it('keeps the deadline a request arrived with when it rejects a shared read and reads itself', async () => {
     const clock = { now: 1_700_000_000_000 };
     const { lister, userRepositories } = fixture({

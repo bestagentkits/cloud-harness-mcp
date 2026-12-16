@@ -2,7 +2,7 @@ import { expect, type Page, type Request, test } from '@playwright/test';
 import {
   AGENTS, CHILD_ID, FAILED, FAILED_ID, FAILED_ONLY, LOGS_EMPTY_TAIL, LOGS_FIRST, LOGS_NEXT, NO_AGENTS, PARENT, PARENT_ID, WORKSPACE_ID
 } from './fixtures/agents';
-import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, stubReads, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, SHELL_READ_PATHS, stubReads, watchConsole } from './support';
 
 // Agents: the hierarchy and table over one filtered `/agents` read, URL-bound filters, and the
 // agent detail with usage against budget, the forward log tail, Follow, follow-up messages
@@ -17,7 +17,7 @@ function recordReads(page: Page): string[] {
   const reads: string[] = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (request.method() === 'GET' && url.pathname.startsWith(API) && !['/session', '/profile', '/preferences'].includes(url.pathname.slice(API.length))) {
+    if (request.method() === 'GET' && url.pathname.startsWith(API) && !SHELL_READ_PATHS.includes(url.pathname.slice(API.length))) {
       reads.push(`${url.pathname.slice(API.length)}${url.search}`);
     }
   });

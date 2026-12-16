@@ -1,6 +1,6 @@
 import { expect, type Page, type Route, test } from '@playwright/test';
 import { AUDIT_PAGE_1, AUDIT_PAGE_2, EMPTY_AUDIT, FIRST_CURSOR } from './fixtures/audit';
-import { answer, expectNoSeriousA11yViolations, stubReads, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, SHELL_READ_PATHS, stubReads, watchConsole } from './support';
 
 // Audit: retained redacted history, paged forward with the opaque cursor kept in the URL.
 
@@ -10,7 +10,7 @@ function recordReads(page: Page): string[] {
   const reads: string[] = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (request.method() === 'GET' && url.pathname.startsWith(API) && !['/session', '/profile', '/preferences'].includes(url.pathname.slice(API.length))) {
+    if (request.method() === 'GET' && url.pathname.startsWith(API) && !SHELL_READ_PATHS.includes(url.pathname.slice(API.length))) {
       reads.push(`${url.pathname.slice(API.length)}${url.search}`);
     }
   });

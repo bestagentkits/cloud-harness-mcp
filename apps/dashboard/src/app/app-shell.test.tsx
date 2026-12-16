@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetPreferencesForTests } from '@/lib/preferences';
 import { markSessionEnded, resetSessionStateForTests } from '@/lib/session-state';
+import { openTerminalDock, resetTerminalDockForTests } from '@/lib/terminal-dock';
 import { AppProviders } from './providers';
 import { createAppRouter } from './router';
 
@@ -30,7 +31,9 @@ function expectIdentity(title: string, navLabel: string | undefined) {
 beforeEach(() => {
   resetPreferencesForTests();
   resetSessionStateForTests();
+  resetTerminalDockForTests();
   localStorage.clear();
+  sessionStorage.clear();
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addEventListener: () => {}, removeEventListener: () => {} }));
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url.endsWith('/session')) return Response.json({ csrfToken: 'csrf-fixture' });
@@ -100,8 +103,8 @@ describe('AppShell', () => {
     // Focus moves to the new page heading so screen readers announce it.
     expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
     await act(async () => { await router.navigate({ to: '/terminals' }); });
-    // A page without its own sidebar entry keeps its parent current.
-    expectIdentity('Terminals', 'Workspaces');
+    // The Terminal Hub has its own sidebar entry, as in the classic Dashboard.
+    expectIdentity('Terminals', 'Terminals');
   });
 
   it('names the resource on detail pages and 404s malformed ids', async () => {
@@ -328,6 +331,56 @@ describe('AppShell', () => {
     expect(screen.queryByRole('dialog', { name: 'Command palette' })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['lists', true],
+    ['hides', false]
+  ])('%s Traces in the command palette as the sidebar does when traces are %s', async (_verb, enabled) => {
+    const base = vi.mocked(fetch).getMockImplementation() as unknown as (url: string) => Promise<Response>;
+    vi.mocked(fetch).mockImplementation((async (url: string) => (
+      String(url).endsWith('/traces/status') ? Response.json({ data: { enabled } }) : base(url)
+    )) as unknown as typeof fetch);
+    const user = userEvent.setup();
+    renderAt('/dashboard/');
+    await screen.findByRole('heading', { level: 1, name: 'Overview' });
+    const nav = screen.getByRole('navigation', { name: 'Primary' });
+    if (enabled) await within(nav).findByRole('link', { name: 'Traces' });
+    else {
+      await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/traces/status'))).toBe(true));
+      expect(within(nav).queryByRole('link', { name: 'Traces' })).not.toBeInTheDocument();
+    }
+    await user.keyboard('{Control>}k{/Control}');
+    const palette = await screen.findByRole('dialog', { name: 'Command palette' });
+    await user.type(within(palette).getByRole('combobox'), 'traces');
+    if (enabled) expect(await within(palette).findByRole('option', { name: /^Pages\s*Traces/ })).toBeInTheDocument();
+    else expect(within(palette).queryByRole('option', { name: /^Pages\s*Traces/ })).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/traces/status'))).toHaveLength(1);
+  });
+
+  it.each([
+    ['lists', true],
+    ['hides', false]
+  ])('%s the Inbox in the command palette as the sidebar does when notifications are %s', async (_verb, enabled) => {
+    const base = vi.mocked(fetch).getMockImplementation() as unknown as (url: string) => Promise<Response>;
+    vi.mocked(fetch).mockImplementation((async (url: string) => (
+      String(url).endsWith('/inbox/status') ? Response.json({ data: { enabled, unread: 0 } }) : base(url)
+    )) as unknown as typeof fetch);
+    const user = userEvent.setup();
+    renderAt('/dashboard/');
+    await screen.findByRole('heading', { level: 1, name: 'Overview' });
+    const nav = screen.getByRole('navigation', { name: 'Primary' });
+    if (enabled) await within(nav).findByRole('link', { name: /^Inbox/ });
+    else {
+      await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/inbox/status'))).toBe(true));
+      expect(within(nav).queryByRole('link', { name: /^Inbox/ })).not.toBeInTheDocument();
+    }
+    await user.keyboard('{Control>}k{/Control}');
+    const palette = await screen.findByRole('dialog', { name: 'Command palette' });
+    await user.type(within(palette).getByRole('combobox'), 'inbox');
+    if (enabled) expect(await within(palette).findByRole('option', { name: /^Pages\s*Inbox/ })).toBeInTheDocument();
+    else expect(within(palette).queryByRole('option', { name: /^Pages\s*Inbox/ })).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/inbox/status'))).toHaveLength(1);
+  });
+
   it('collapses the sidebar into an icon rail and remembers it', async () => {
     const user = userEvent.setup();
     renderAt('/dashboard/');
@@ -343,5 +396,74 @@ describe('AppShell', () => {
     await screen.findByRole('heading', { level: 1, name: 'Overview' });
     act(() => markSessionEnded());
     expect(screen.getByTestId('session-ended')).toHaveTextContent('Your Dashboard session ended');
+  });
+
+  it('toggles one terminal dock from the header button and Ctrl+Shift+Backquote, outside routed content, across routes', async () => {
+    const user = userEvent.setup();
+    const router = renderAt('/dashboard/');
+    await screen.findByRole('heading', { level: 1, name: 'Overview' });
+    const trigger = screen.getByRole('button', { name: 'Terminal dock' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+Backquote');
+    // Nothing of the dock loads before it is first opened.
+    expect(document.getElementById('terminal-dock')).toBeNull();
+
+    await user.click(trigger);
+    const dock = await screen.findByTestId('terminal-dock');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(trigger).toHaveAttribute('aria-controls', 'terminal-dock');
+    expect(dock).toBeVisible();
+    expect(screen.getByRole('main').contains(dock)).toBe(false);
+    expect(within(dock).getByRole('form', { name: 'Open a terminal' })).toBeInTheDocument();
+
+    // A route change keeps the same dock element: it is never unmounted with the page.
+    await act(async () => { await router.navigate({ to: '/agents' }); });
+    await screen.findByRole('heading', { level: 1, name: 'Agents' });
+    expect(screen.getByTestId('terminal-dock')).toBe(dock);
+    expect(dock).toBeVisible();
+
+    // The shortcut hides it from anywhere outside a terminal; hiding keeps it mounted.
+    fireEvent.keyDown(document.body, { key: '~', code: 'Backquote', ctrlKey: true, shiftKey: true });
+    expect(dock).not.toBeVisible();
+    expect(screen.getByTestId('terminal-dock')).toBe(dock);
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.keyDown(document.body, { key: '~', code: 'Backquote', ctrlKey: true, shiftKey: true });
+    expect(dock).toBeVisible();
+
+    // Hide returns focus to the header button.
+    await user.click(within(dock).getByRole('button', { name: 'Hide terminal dock' }));
+    expect(dock).not.toBeVisible();
+    expect(trigger).toHaveFocus();
+    // The dock kept nothing in browser storage.
+    expect(Object.keys(localStorage).filter((key) => /terminal|dock/i.test(key))).toEqual([]);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('does not toggle the dock while focus is in a terminal, and the palette offers the dock', async () => {
+    const user = userEvent.setup();
+    renderAt('/dashboard/');
+    await screen.findByRole('heading', { level: 1, name: 'Overview' });
+    const terminal = document.createElement('div');
+    terminal.setAttribute('data-terminal', '');
+    terminal.tabIndex = 0;
+    document.body.append(terminal);
+    terminal.focus();
+    fireEvent.keyDown(terminal, { key: '~', code: 'Backquote', ctrlKey: true, shiftKey: true });
+    expect(screen.getByRole('button', { name: 'Terminal dock' })).toHaveAttribute('aria-expanded', 'false');
+    terminal.remove();
+
+    await user.click(screen.getByRole('button', { name: /Search/ }));
+    const palette = await screen.findByRole('dialog');
+    await user.type(within(palette).getByRole('combobox'), 'toggle terminal dock');
+    await user.keyboard('{Enter}');
+    expect(await screen.findByTestId('terminal-dock')).toBeVisible();
+  });
+
+  it('opens the dock on request from another view and keeps the requested terminal for it', async () => {
+    renderAt('/dashboard/');
+    await screen.findByRole('heading', { level: 1, name: 'Overview' });
+    act(() => openTerminalDock());
+    expect(await screen.findByTestId('terminal-dock')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Terminal dock' })).toHaveAttribute('aria-expanded', 'true');
   });
 });

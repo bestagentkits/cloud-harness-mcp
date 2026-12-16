@@ -78,7 +78,7 @@ export function GitHubRepositoriesSection() {
             <div className="grid gap-3">
               {listing.warnings.length ? (
                 <ul className="grid gap-1 rounded-md border border-warning/60 bg-warning/10 p-3 text-sm" data-testid="github-repositories-warnings">
-                  {listing.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+                  {listing.warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}
                 </ul>
               ) : null}
               {listing.unreachableAccounts.length ? (

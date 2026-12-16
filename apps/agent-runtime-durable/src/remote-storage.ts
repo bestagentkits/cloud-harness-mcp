@@ -1,6 +1,8 @@
-import type { Context, JsonValue } from '@earendil-works/chord';
+import type { Context } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
 import {
   StorageRequestError,
+  type CommitResult,
   type ConversationId,
   type ConversationQuery,
   type ConversationRecord,
@@ -38,6 +40,27 @@ export interface RemoteStorageOptions {
   readonly maxAttempts?: number;
   readonly baseBackoffMs?: number;
   readonly maxBackoffMs?: number;
+}
+
+/**
+ * The runner's answer to a commit: the seq of each stored batch, in order, and the message of the
+ * refusal that stopped the call, if any. Anything else is a protocol fault, fatal to the session.
+ */
+export interface CommitAnswer {
+  readonly seqs: readonly Seq[];
+  readonly refused?: string;
+}
+
+function parseCommitAnswer(value: unknown, batches: number): CommitAnswer {
+  if (!value || typeof value !== 'object') throw new Error('storage commit answer is malformed');
+  const { seqs, refused } = value as { seqs?: unknown; refused?: unknown };
+  if (!Array.isArray(seqs) || seqs.length > batches || !seqs.every((seq) => Number.isSafeInteger(seq) && (seq as number) > 0)) {
+    throw new Error('storage commit answer is malformed');
+  }
+  if (refused !== undefined && typeof refused !== 'string') throw new Error('storage commit answer is malformed');
+  // A call that stored fewer batches than it was given must say which refusal stopped it.
+  if (refused === undefined && seqs.length !== batches) throw new Error('storage commit answer is malformed');
+  return refused === undefined ? { seqs: seqs as Seq[] } : { seqs: seqs as Seq[], refused };
 }
 
 /** A storage error reported by the runner; the code says why, the message is the store's own. */
@@ -119,9 +142,19 @@ export class RemoteStorage implements Storage {
     return this.#lastError;
   }
 
-  async commit(writes: readonly StorageWrite[], _context: Context): Promise<Seq> {
+  /**
+   * Stores a group of commits in one runner call. The runner runs the backend's commit and answers
+   * with the seq of every stored batch and, when its checks refused one, the refusal's message;
+   * `receive` is called here, in order, once that answer arrived, as the contract asks: after the
+   * stored batches are durable and before the next commit starts.
+   */
+  async commit(batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void, _context: Context): Promise<CommitResult> {
     void _context;
-    return await this.#call('commit', [writes]) as Seq;
+    const answer = parseCommitAnswer(await this.#call('commit', [batches]), batches.length);
+    answer.seqs.forEach((seq, index) => receive(index, seq));
+    return answer.refused === undefined
+      ? { kind: 'stored', stored: answer.seqs.length }
+      : { kind: 'refused', stored: answer.seqs.length, refused: new Error(answer.refused) };
   }
 
   async mintId<I extends Id<string>>(): Promise<I> {

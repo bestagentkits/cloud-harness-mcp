@@ -45,7 +45,7 @@
   --destructive: oklch(0.55 0.21 27);
   --destructive-foreground: oklch(0.99 0 0);
   --success: oklch(0.52 0.14 150);
-  --warning: oklch(0.62 0.15 70);
+  --warning: oklch(0.54 0.15 70);
   --info: oklch(0.52 0.16 250);
   --border: oklch(0.91 0 0);
   --input: oklch(0.88 0 0);

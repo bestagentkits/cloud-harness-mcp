@@ -9,7 +9,7 @@ function press(key: string, target: EventTarget = document.body): KeyboardEvent 
 }
 
 function handlers(searchVisible: boolean): ShortcutHandlers {
-  return { togglePalette: vi.fn(), toggleSidebar: vi.fn(), focusSearch: vi.fn(() => searchVisible) };
+  return { togglePalette: vi.fn(), toggleDock: vi.fn(), toggleSidebar: vi.fn(), focusSearch: vi.fn(() => searchVisible) };
 }
 
 describe('useGlobalShortcuts', () => {
@@ -37,9 +37,37 @@ describe('useGlobalShortcuts', () => {
     press('/', input);
     press('[', input);
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: '~', code: 'Backquote', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    expect(all.toggleDock).not.toHaveBeenCalled();
     expect(all.focusSearch).not.toHaveBeenCalled();
     expect(all.toggleSidebar).not.toHaveBeenCalled();
     expect(all.togglePalette).not.toHaveBeenCalled();
     terminal.remove();
+  });
+
+  it('toggles the terminal dock with Ctrl+Shift+Backquote, also from a text field, and no near-miss chord', () => {
+    const all = handlers(true);
+    renderHook(() => useGlobalShortcuts(all));
+    const input = document.createElement('input');
+    document.body.append(input);
+    const chord = (init: KeyboardEventInit, target: EventTarget = document.body) => {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+      target.dispatchEvent(event);
+      return event;
+    };
+    // The shifted character differs by layout; the key position decides.
+    expect(chord({ key: '~', code: 'Backquote', ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
+    expect(chord({ key: '~', code: 'Backquote', ctrlKey: true, shiftKey: true }, input).defaultPrevented).toBe(true);
+    expect(all.toggleDock).toHaveBeenCalledTimes(2);
+    // Ctrl+` (no Shift), Cmd+Shift+` (window cycling on macOS), Ctrl+Alt+Shift+`, and a plain backtick stay with the browser or the page.
+    chord({ key: '`', code: 'Backquote', ctrlKey: true });
+    chord({ key: '~', code: 'Backquote', metaKey: true, shiftKey: true });
+    chord({ key: '~', code: 'Backquote', ctrlKey: true, altKey: true, shiftKey: true });
+    chord({ key: '`', code: 'Backquote' });
+    expect(all.toggleDock).toHaveBeenCalledTimes(2);
+    // Neither the palette nor the sidebar shortcut reacts to the dock chord.
+    expect(all.togglePalette).not.toHaveBeenCalled();
+    expect(all.toggleSidebar).not.toHaveBeenCalled();
+    input.remove();
   });
 });

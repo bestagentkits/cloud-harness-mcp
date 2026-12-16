@@ -143,9 +143,8 @@ Each held action shows:
 - when it was requested and when it expires, and the **action digest**, shortened. Focus
   it, or hover it, to read the full value.
 
-The run link opens the run's detail page, the same address the inbox notification uses.
-Until the Automations page moves to the new dashboard, that address offers the classic
-Dashboard for the run. Values the runner could not report read **Not reported**, and a path
+The run link opens the run's detail page on [Automations](/dashboard/automations#pages),
+the same address the inbox notification uses. Values the runner could not report read **Not reported**, and a path
 list longer than 20 entries ends with how many more there are, so nothing is hidden silently.
 
 The section tells three situations apart: approvals are **off** on the runner (the note

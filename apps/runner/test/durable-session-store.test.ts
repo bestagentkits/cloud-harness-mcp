@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   deleteDurableSessionFiles,
+  DURABLE_STORE_FORMAT,
+  DURABLE_STORE_MARKER,
+  DURABLE_STORE_VERSION,
   DurableCleanupError,
   DurableSessionStore,
   MAX_STORAGE_SCAN_LIMIT,
@@ -14,6 +17,9 @@ import {
 const LINEAGE = `agent_${'l'.repeat(24)}`;
 const OWNER = `agent_${'o'.repeat(24)}`;
 const SUCCESSOR = `agent_${'s'.repeat(24)}`;
+
+/** The version marker this runner writes and opens. */
+const CURRENT_MARKER = JSON.stringify({ format: DURABLE_STORE_FORMAT, version: DURABLE_STORE_VERSION });
 
 const dirs: string[] = [];
 const stores: DurableSessionStore[] = [];
@@ -57,13 +63,15 @@ function fakeBackend(commitBytes = 0, options: { walBytes?: number; commitGate?:
       let open = true;
       return {
         async mintId() { minted += 1; return minted; },
-        async commit() {
+        // The batched contract: one seq per stored batch, reported through `receive`.
+        async commit(batches: readonly unknown[], receive: (index: number, seq: number) => void) {
           await options.commitGate;
           if (!open) throw new Error('SqliteStorage is closed');
           state.commits += 1;
           await appendFile(path, Buffer.alloc(commitBytes));
           if (options.walBytes) await appendFile(`${path}-wal`, Buffer.alloc(options.walBytes));
-          return state.commits;
+          batches.forEach((_batch, index) => receive(index, state.commits * 100 + index));
+          return { kind: 'stored', stored: batches.length };
         },
         async document() {
           state.documentReads += 1;
@@ -84,6 +92,9 @@ function fakeBackend(commitBytes = 0, options: { walBytes?: number; commitGate?:
   };
   return state;
 }
+
+/** One commit of one batch holding one write, in the batched shape the engine sends. */
+const COMMIT_ARGS = [[[{ kind: 'test-write' }]]];
 
 function request(id: string, method: string, args: unknown[] = []): unknown {
   return { type: 'storage_request', id, method, args };
@@ -178,9 +189,9 @@ describe('DurableSessionStore', () => {
     const backend = fakeBackend();
     const store = await createStore({ loader: backend.loader, maxRememberedBytes: 300 });
     const claim = await store.claim(LINEAGE, OWNER, 1, 0);
-    const first = await store.handle(claim, request('c-1', 'commit', [[]]));
+    const first = await store.handle(claim, request('c-1', 'commit', COMMIT_ARGS));
     for (let index = 1; index <= 300; index += 1) await store.handle(claim, request(`m-${index}`, 'mintId'));
-    expect(await store.handle(claim, request('c-1', 'commit', [[]]))).toEqual(first);
+    expect(await store.handle(claim, request('c-1', 'commit', COMMIT_ARGS))).toEqual(first);
     expect(backend.commits).toBe(1);
   });
 
@@ -188,12 +199,12 @@ describe('DurableSessionStore', () => {
     const backend = fakeBackend();
     const store = await createStore({ loader: backend.loader });
     const released = await store.claim(LINEAGE, OWNER, 1, 0);
-    await store.handle(released, request('c-1', 'commit', [[]]));
+    await store.handle(released, request('c-1', 'commit', COMMIT_ARGS));
     expect(remembered(released)).toMatchObject({ count: 1, lastCommit: true });
     await store.release(released);
     expect(remembered(released)).toEqual(NOTHING_REMEMBERED);
     const sealed = await store.claim(LINEAGE, OWNER, 1, 1);
-    await store.handle(sealed, request('c-1', 'commit', [[]]));
+    await store.handle(sealed, request('c-1', 'commit', COMMIT_ARGS));
     await store.seal(sealed);
     expect(remembered(sealed)).toEqual(NOTHING_REMEMBERED);
   });
@@ -297,7 +308,10 @@ describe('DurableSessionStore', () => {
     expect(await store.inspectPending(LINEAGE)).toEqual({ pendingTasks: false, overCap: false });
     // Only tasks nobody asked to abort count as unfinished.
     expect(backend.queries.every((query) => query.abortRequested === false)).toBe(true);
-    expect(new Set(backend.queries.map((query) => query.status))).toEqual(new Set(['pending', 'running', 'waiting']));
+    // A sleeping task (a durable backoff or a parked call) wakes on its own once resumed.
+    expect(new Set(backend.queries.map((query) => query.status))).toEqual(new Set(['pending', 'running', 'waiting', 'sleeping']));
+    backend.live.add('sleeping');
+    expect(await store.inspectPending(LINEAGE)).toEqual({ pendingTasks: true, overCap: false });
   });
 
   it('refuses a scan whose page size is not a bounded positive integer', async () => {
@@ -341,12 +355,12 @@ describe('DurableSessionStore', () => {
     const backend = fakeBackend(600);
     const store = await createStore({ loader: backend.loader, maxLineageBytes: 1_000 });
     const claim = await store.claim(LINEAGE, OWNER, 1, 0);
-    expect(await store.handle(claim, request('r-1', 'commit', [[]]))).toMatchObject({ ok: true });
+    expect(await store.handle(claim, request('r-1', 'commit', COMMIT_ARGS))).toMatchObject({ ok: true });
     expect(store.limitExceeded(claim)).toBe(false);
     // This commit lands, but leaves the database over the cap.
-    expect(await store.handle(claim, request('r-2', 'commit', [[]]))).toMatchObject({ ok: true });
+    expect(await store.handle(claim, request('r-2', 'commit', COMMIT_ARGS))).toMatchObject({ ok: true });
     expect(store.limitExceeded(claim)).toBe(true);
-    expect(await store.handle(claim, request('r-3', 'commit', [[]]))).toMatchObject({ ok: false, error: { code: 'limit', retryable: false } });
+    expect(await store.handle(claim, request('r-3', 'commit', COMMIT_ARGS))).toMatchObject({ ok: false, error: { code: 'limit', retryable: false } });
     expect(backend.commits).toBe(2);
     expect(await store.handle(claim, request('r-4', 'mintId'))).toMatchObject({ ok: true });
   });
@@ -355,11 +369,11 @@ describe('DurableSessionStore', () => {
     const backend = fakeBackend(400, { walBytes: 400 });
     const store = await createStore({ loader: backend.loader, maxLineageBytes: 1_000 });
     const claim = await store.claim(LINEAGE, OWNER, 1, 0);
-    expect(await store.handle(claim, request('r-1', 'commit', [[]]))).toMatchObject({ ok: true });
+    expect(await store.handle(claim, request('r-1', 'commit', COMMIT_ARGS))).toMatchObject({ ok: true });
     // 400 bytes of database and 400 of log: under the cap.
     expect(store.limitExceeded(claim)).toBe(false);
     // 800 and 800 mid-run passes the cap and ends the run, but the closed database holds only 800.
-    expect(await store.handle(claim, request('r-2', 'commit', [[]]))).toMatchObject({ ok: true });
+    expect(await store.handle(claim, request('r-2', 'commit', COMMIT_ARGS))).toMatchObject({ ok: true });
     expect(store.limitExceeded(claim)).toBe(true);
     expect(await store.seal(claim)).toEqual({ pendingTasks: false, overCap: false });
     expect(store.lineageBytes(LINEAGE)).toBe(800);
@@ -371,8 +385,8 @@ describe('DurableSessionStore', () => {
     const store = new DurableSessionStore({ stateDir: dir, enabled: true, loader: backend.loader, maxLineageBytes: 1_000 });
     stores.push(store);
     const claim = await store.claim(LINEAGE, OWNER, 1, 0);
-    await store.handle(claim, request('r-1', 'commit', [[]]));
-    await store.handle(claim, request('r-2', 'commit', [[]]));
+    await store.handle(claim, request('r-1', 'commit', COMMIT_ARGS));
+    await store.handle(claim, request('r-2', 'commit', COMMIT_ARGS));
     expect(await store.seal(claim)).toEqual({ pendingTasks: false, overCap: true });
     // The decision follows the cap configured when the run ends.
     const larger = new DurableSessionStore({ stateDir: dir, enabled: true, loader: backend.loader, maxLineageBytes: 2_000 });
@@ -388,7 +402,7 @@ describe('DurableSessionStore', () => {
     const backend = fakeBackend(1_500, { commitGate: gate.promise });
     const store = await createStore({ loader: backend.loader, maxLineageBytes: 1_000 });
     const claim = await store.claim(LINEAGE, OWNER, 1, 0);
-    const commit = store.handle(claim, request('r-1', 'commit', [[]]));
+    const commit = store.handle(claim, request('r-1', 'commit', COMMIT_ARGS));
     // The commit has passed its pre-check and waits in the backend when the seal starts.
     await vi.waitFor(() => expect(remembered(claim).lastCommit).toBe(true));
     const sealed = store.seal(claim);
@@ -403,12 +417,12 @@ describe('DurableSessionStore', () => {
     const dir = await stateDir();
     const before = new DurableSessionStore({ stateDir: dir, enabled: true, loader: backend.loader });
     const claim = await before.claim(LINEAGE, OWNER, 1, 0);
-    await before.handle(claim, request('r-1', 'commit', [[]]));
+    await before.handle(claim, request('r-1', 'commit', COMMIT_ARGS));
     await before.close();
     const after = new DurableSessionStore({ stateDir: dir, enabled: true, loader: backend.loader, maxLineageBytes: 1_000 });
     stores.push(after);
     const resumed = await after.claim(LINEAGE, SUCCESSOR, 2, 1);
-    expect(await after.handle(resumed, request('r-2', 'commit', [[]]))).toMatchObject({ ok: false, error: { code: 'limit' } });
+    expect(await after.handle(resumed, request('r-2', 'commit', COMMIT_ARGS))).toMatchObject({ ok: false, error: { code: 'limit' } });
     expect(after.limitExceeded(resumed)).toBe(true);
     expect(backend.commits).toBe(1);
   });
@@ -436,17 +450,17 @@ describe('DurableSessionStore', () => {
       offered.push(addedBytes);
       return full ? 'workspace' as const : undefined;
     };
-    const first = request('r-1', 'commit', [[]]);
+    const first = request('r-1', 'commit', COMMIT_ARGS);
     expect(await store.handle(claim, first, budget)).toMatchObject({ ok: true });
     // The budget is offered the commit's encoded size, then rechecked once the commit is on disk.
     expect(offered).toEqual([Buffer.byteLength(JSON.stringify(first), 'utf8'), 0]);
     full = true;
-    expect(await store.handle(claim, request('r-2', 'commit', [[]]), budget)).toMatchObject({
+    expect(await store.handle(claim, request('r-2', 'commit', COMMIT_ARGS), budget)).toMatchObject({
       ok: false, error: { code: 'limit', message: 'durable session would exceed the workspace agent session byte budget', retryable: false }
     });
     expect(store.limitExceeded(claim)).toBe(true);
     full = false;
-    expect(await store.handle(claim, request('r-3', 'commit', [[]]), budget)).toMatchObject({ ok: false, error: { code: 'limit' } });
+    expect(await store.handle(claim, request('r-3', 'commit', COMMIT_ARGS), budget)).toMatchObject({ ok: false, error: { code: 'limit' } });
     expect(backend.commits).toBe(1);
     // Reads stay available, so the run can still end cleanly.
     expect(await store.handle(claim, request('r-4', 'mintId'), budget)).toMatchObject({ ok: true });
@@ -457,9 +471,9 @@ describe('DurableSessionStore', () => {
     const store = await createStore({ loader: backend.loader });
     const claim = await store.claim(LINEAGE, OWNER, 1, 0);
     const budget = (addedBytes: number) => addedBytes === 0 ? 'instance' as const : undefined;
-    expect(await store.handle(claim, request('r-1', 'commit', [[]]), budget)).toMatchObject({ ok: true });
+    expect(await store.handle(claim, request('r-1', 'commit', COMMIT_ARGS), budget)).toMatchObject({ ok: true });
     expect(store.limitExceeded(claim)).toBe(true);
-    expect(await store.handle(claim, request('r-2', 'commit', [[]]), budget)).toMatchObject({ ok: false, error: { code: 'limit' } });
+    expect(await store.handle(claim, request('r-2', 'commit', COMMIT_ARGS), budget)).toMatchObject({ ok: false, error: { code: 'limit' } });
     expect(backend.commits).toBe(1);
   });
 
@@ -473,7 +487,7 @@ describe('DurableSessionStore', () => {
     expect(before.totalBytes()).toBe(0);
     for (const lineage of [LINEAGE, SUCCESSOR]) {
       const claim = await before.claim(lineage, OWNER, 1, 0);
-      await before.handle(claim, request('r-1', 'commit', [[]]));
+      await before.handle(claim, request('r-1', 'commit', COMMIT_ARGS));
     }
     const lineageBytes = (await stat(join(dir, `${LINEAGE}.sqlite`))).size;
     expect(lineageBytes).toBeGreaterThanOrEqual(1_500);
@@ -525,6 +539,7 @@ describe('DurableSessionStore', () => {
     // but not read does (EACCES under a mode 0400 directory), and it does so even as root.
     const dir = await stateDir();
     await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, DURABLE_STORE_MARKER), CURRENT_MARKER);
     await writeFile(join(dir, `${SUCCESSOR}.sqlite`), 'x'.repeat(64));
     await symlink(`${LINEAGE}.sqlite`, join(dir, `${LINEAGE}.sqlite`));
     const warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
@@ -576,7 +591,7 @@ describe('DurableSessionStore', () => {
     const claim = await store.claim(LINEAGE, OWNER, 1, 0);
     const previous = process.umask(0o022);
     try {
-      expect(await store.handle(claim, request('c-1', 'commit', [[]]))).toMatchObject({ ok: true });
+      expect(await store.handle(claim, request('c-1', 'commit', COMMIT_ARGS))).toMatchObject({ ok: true });
     } finally {
       process.umask(previous);
     }

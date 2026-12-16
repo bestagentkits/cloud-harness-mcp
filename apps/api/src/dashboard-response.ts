@@ -922,6 +922,10 @@ const descriptiveOperations = new Set<string>([
   'model_credential_create', 'model_profile_create', 'model_profile_update', 'model_profile_validate',
   // The runner composes credential-free check refusals (unknown or disabled credential, rate limit).
   'model_connection_verify',
+  // Spawn refusals are runner-composed admission rules (network-enabled workspace, unknown or disabled
+  // profile, operations or budget above the profile, idempotency conflict) with no prompt or credential.
+  // UNAVAILABLE and INTERNAL_ERROR keep static wording below: gateway reconciliation text may carry detail.
+  'agent_spawn',
   // Spend policy refusals say whether the profile or the policy is missing, or that the policy changed
   // or was replaced; they carry no credential.
   'model_spend_policy_set', 'model_spend_policy_delete',
@@ -947,6 +951,10 @@ const packagesDisabled = 'Managed packages are off. Operators enable them with P
 
 /** Gateway operations need gateway wording; the shared table is workspace-oriented. */
 const operationMessages: Partial<Record<DashboardResponseOperation, Record<string, string>>> = {
+  agent_spawn: {
+    UNAVAILABLE: 'The agent runtime or model gateway is temporarily unavailable. Retry with the same request.',
+    INTERNAL_ERROR: 'The agent could not be started.'
+  },
   // GitHub operations talk to GitHub, not to a workspace, so the shared workspace wording
   // ("The workspace service is temporarily unavailable.") misleads the operator. Keep static
   // wording here instead of passing runner text through: the runner's own message can embed

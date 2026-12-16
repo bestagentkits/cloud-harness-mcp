@@ -612,6 +612,12 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   requested proxy-tool subset before launch. Its result is an acknowledgement
   with an opaque ID, generation, status, and replay flag—not prompt
   completion.
+  `profileId` names an ACTIVE model profile of the caller by its profile id,
+  which runs the profile's current revision, or by that revision's id
+  (`activeRevisionId` in `model_profile_list`), which pins the run to that
+  revision: once the profile is edited or disabled, a spawn naming a
+  superseded revision is refused with `INVALID_INPUT` (`unknown agent model
+  profile`) instead of running a different revision.
   The proxy-tool enum also lists the brokered operations `exec_run`,
   `git_status`, `git_diff`, `files_write_batch`, `git_log`, `github_read`,
   `mission_spawn` and `mission_status`, and a profile's `maxProxyOperations` may hold every entry of the enum, so an
@@ -1132,6 +1138,19 @@ agent keeps its session in a runner-side store shared by its whole
   because of the write-ahead log does not count. A run ended by an aggregate
   session byte budget stays continuable; its continuation succeeds once the
   budget frees up.
+- A durable agent whose session an earlier durable engine release wrote
+  (Pi Durable 1.3.0) is sealed: it reports `session.continuable: false` and
+  `run.resumable: false`, and a `continueFrom` of it is `NOT_SUPPORTED`; start
+  a new agent instead. Its store is kept until its workspace closes or
+  retention purges it, so a runner rollback can still continue it
+  ([operations](operations.md#durable-engine-upgrade-pi-durable-130-to-17-and-rollback)).
+- Streamed progress (answer text and running tool output) is stored in
+  batches, at most about 1 s after it was streamed, while tool calls, their
+  results, and anything else that changes the session are stored before they
+  take effect. After a runner or agent crash, `agent_logs` and the agent's
+  events can therefore show up to about 1 s of streamed text or tool output
+  that the stored session lacks, and a continuation may answer differently
+  from what was already streamed.
 - A continuation resumes that unfinished work before the new `prompt`. A tool
   call the run left in flight is asked of the runner again under its original
   request ID, so the effect ledger below settles it: the model gets the stored
@@ -2021,6 +2040,33 @@ results carry no `dashboardUrl`. An existing remediation from the runner is kept
 as is. Retrying is still the caller's decision: follow `retryable` and the
 idempotency rules above.
 
+## Runner failures and batch callers
+
+A tool failure is a result, never a protocol error: the call returns
+`isError: true` with the `ToolResult` envelope in `structuredContent`. Clients
+must read `structuredContent.error.code` and `retryable`, and must not map a
+failed result to an argument error. When the API cannot get a usable answer
+from the runner, [`runnerFailure`](../apps/api/src/runner-client.ts) types the
+cause instead of reporting every failure as an outage:
+
+- A refused connection or an HTTP error without a runner answer (a proxy's 502)
+  is a retryable `UNAVAILABLE` with `retryAfterMs` (the response's
+  `Retry-After`, capped, or a default). A refused request was not delivered.
+- A connection lost mid-request, including one that drops while the answer is
+  being read, is also a retryable `UNAVAILABLE`, but the runner may have
+  applied the operation: re-read the state before retrying a mutation.
+- The API's request deadline is a retryable `TIMEOUT`; a caller cancellation is
+  a non-retryable `CANCELLED`.
+- A successful HTTP response that does not match the runner contract is a
+  non-retryable `INTERNAL_ERROR` (API and runner versions differ), never a
+  runner outage. So is the runner refusing the API's credential (401/403: the
+  API and runner tokens differ), which no retry fixes.
+
+Each call is independent, so one failed call in a concurrent batch does not
+affect the others. Collect batch results with `Promise.allSettled` (or check
+each result's `ok`), retry only the failed reads after `retryAfterMs`, and keep
+concurrency small: the runner does not queue or limit parallel calls.
+
 ## Semantics that are easy to misread
 
 - `files_apply_patch` is not a unified-diff parser. It performs one exact
@@ -2510,8 +2556,12 @@ idempotency rules above.
     read; a primary or secondary rate limit, in any phase including the
     installation list, stops every further request with that token; each
     becomes a `warnings` entry and sets `incomplete`. The listing is a bounded
-    snapshot of at most 10,000 repositories, shared across installations; past
-    that `incomplete` is true and the cursor does not reach further. The API
+    snapshot of at most 10,000 repositories, shared across installations and
+    enforced per repository; past that `incomplete` is true, a warning says so,
+    and the cursor does not reach further. `accounts[].repositoryCount` counts
+    the repositories the snapshot holds, so the counts add up to its length. A
+    configured installation without the Contents permission is reported with
+    the same warning as a bound one. The API
     tells the runner its `requestTimeoutMs` on every request (header
     `x-cloud-harness-request-budget-ms`), and a request fixes one deadline when
     it arrives: three quarters of that timeout, at most 45 seconds (so 45

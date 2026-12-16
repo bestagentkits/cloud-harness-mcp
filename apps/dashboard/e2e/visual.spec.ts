@@ -1,15 +1,17 @@
 // The clock must freeze before any fixture module evaluates; keep these two imports first and last.
 import { VISUAL_NOW } from './visual/freeze-time';
-import { expect, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
 import { ACTIVITY, GRANTS, PLANS } from './fixtures/activity';
 import { AGENTS, LOGS_FIRST, PARENT, PARENT_ID } from './fixtures/agents';
 import { AUDIT_PAGE_1 } from './fixtures/audit';
+import { FIRST_PAGE as INBOX_FIRST_PAGE, PREFERENCES as INBOX_PREFERENCES, STATUS_ON as INBOX_STATUS_ON } from './fixtures/inbox';
 import { knowledgeList } from './fixtures/knowledge';
 import { metricsProjection, overviewProjection, reliabilityProjection, serverInfo } from './fixtures/overview';
 import { PROFILE_BODY } from './fixtures/profile';
 import { projectsList } from './fixtures/projects';
-import { oauthBody, settingsBody, TYPESAFE_CREDENTIALS, TYPESAFE_STATUS } from './fixtures/settings';
+import { OAUTH_REDIRECT_URIS, oauthBody, settingsBody, TYPESAFE_CREDENTIALS, TYPESAFE_STATUS } from './fixtures/settings';
 import { skillsBody } from './fixtures/skills';
+import { TRACE_ID, traceDetail, TRACES_ON, TRACES_PAGE_1, traceSpans } from './fixtures/traces';
 import { ARTIFACT, PACKAGES } from './fixtures/artifacts-packages';
 import { cockpitTabReads } from './fixtures/cockpit-tabs';
 import { activeWorkspace, contextProjection, runtimeProjection, WORKSPACE_ID, workspaceActivity, workspaceAgents, workspacesList } from './fixtures/workspaces';
@@ -61,14 +63,34 @@ const READS: Record<string, ReadHandler> = {
   '/knowledge': answer(200, knowledgeList),
   '/skills': answer(200, skillsBody),
   '/settings': answer(200, settingsBody()),
-  '/settings/oauth': answer(200, oauthBody()),
+  '/settings/oauth': answer(200, oauthBody({ redirectUris: OAUTH_REDIRECT_URIS })),
   '/typesafe/status': answer(200, TYPESAFE_STATUS),
-  '/integration-credentials': answer(200, TYPESAFE_CREDENTIALS)
+  '/integration-credentials': answer(200, TYPESAFE_CREDENTIALS),
+  '/terminals': answer(200, { data: { terminals: [
+    { terminalId: 'term_visualvisualvisual0001', workspaceId: WORKSPACE_ID, status: 'running', cols: 120, rows: 32, createdAt: new Date(VISUAL_NOW - 42 * 60_000).toISOString(), idleExpiresAt: new Date(VISUAL_NOW + 30 * 60_000).toISOString() },
+    { terminalId: 'term_visualvisualvisual0002', workspaceId: WORKSPACE_ID, status: 'exited', exitCode: 0, cols: 80, rows: 24, createdAt: new Date(VISUAL_NOW - 130 * 60_000).toISOString(), idleExpiresAt: new Date(VISUAL_NOW + 10 * 60_000).toISOString() }
+  ] } })
 };
 
-/** Each migrated page, by screenshot name. */
-const PAGES: { name: string; path: string }[] = [
+// The Traces pages need traces turned on (every other page shows the default: off, no entry).
+const TRACE_READS: Record<string, ReadHandler> = {
+  '/traces/status': answer(200, TRACES_ON),
+  '/traces': answer(200, TRACES_PAGE_1),
+  [`/traces/${TRACE_ID}`]: answer(200, traceDetail()),
+  [`/traces/${TRACE_ID}/spans`]: answer(200, traceSpans())
+};
+
+/**
+ * Each migrated page, by screenshot name. `reads` adds answers for that page only: the Inbox
+ * turns notifications on and the Traces pages turn traces on, which every other page keeps off
+ * so its sidebar stays unchanged.
+ */
+const PAGES: { name: string; path: string; reads?: Record<string, ReadHandler>; open?: (page: Page) => Promise<void>; viewportOnly?: true }[] = [
   { name: 'overview', path: '/dashboard' },
+  {
+    name: 'inbox', path: '/dashboard/inbox',
+    reads: { '/inbox/status': answer(200, INBOX_STATUS_ON), '/inbox': answer(200, INBOX_FIRST_PAGE), '/notification-preferences': answer(200, INBOX_PREFERENCES) }
+  },
   { name: 'workspaces', path: '/dashboard/workspaces' },
   { name: 'workspace-summary', path: `/dashboard${workspace}` },
   { name: 'workspace-runtime', path: `/dashboard${workspace}/runtime` },
@@ -78,6 +100,8 @@ const PAGES: { name: string; path: string }[] = [
   { name: 'workspace-deploy', path: `/dashboard${workspace}/deploy` },
   { name: 'agents', path: '/dashboard/agents' },
   { name: 'agent', path: `/dashboard/agents/${PARENT_ID}` },
+  { name: 'traces', path: '/dashboard/traces', reads: TRACE_READS },
+  { name: 'trace', path: `/dashboard/traces/${TRACE_ID}`, reads: TRACE_READS },
   { name: 'activity', path: '/dashboard/activity' },
   { name: 'audit', path: '/dashboard/audit' },
   { name: 'projects', path: '/dashboard/projects' },
@@ -86,20 +110,30 @@ const PAGES: { name: string; path: string }[] = [
   { name: 'profile', path: '/dashboard/profile' },
   { name: 'settings', path: '/dashboard/settings' },
   { name: 'artifacts', path: '/dashboard/artifacts' },
-  { name: 'packages', path: '/dashboard/packages' }
+  { name: 'packages', path: '/dashboard/packages' },
+  { name: 'terminals', path: '/dashboard/terminals' },
+  {
+    // The terminal dock's launcher over a page: workspace picker and the running terminal to attach.
+    // The dock sticks to the viewport's bottom edge, so it is captured as the operator sees it.
+    name: 'terminal-dock', path: '/dashboard/agents', viewportOnly: true,
+    open: async (page) => {
+      await page.getByRole('button', { name: 'Terminal dock', exact: true }).click();
+      await expect(page.getByTestId('dock-launcher')).toContainText('term_visualvisualvisual0001');
+    }
+  }
 ];
 
 const WIDTHS = [1280, 768, 375] as const;
 const THEMES = ['light', 'dark'] as const;
 
-for (const { name, path } of PAGES) {
+for (const { name, path, reads, open, viewportOnly } of PAGES) {
   for (const theme of THEMES) {
     for (const width of WIDTHS) {
       test(`${name} looks right in ${theme} at ${width}px`, async ({ page }) => {
         await page.clock.setFixedTime(VISUAL_NOW);
         await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
         await page.setViewportSize({ width, height: 900 });
-        await stubReads(page, READS);
+        await stubReads(page, { ...READS, ...reads });
         await page.route(`**${API}/profile`, (route) => (route.request().method() === 'GET' ? answer(200, PROFILE)(route) : route.fallback()));
         await page.route('**/dashboard**', async (route) => {
           if (route.request().resourceType() !== 'document') return route.fallback();
@@ -113,9 +147,13 @@ for (const { name, path } of PAGES) {
         await page.goto(path);
         await expect(page.getByTestId('page-frame')).toBeVisible();
         await page.waitForLoadState('networkidle');
+        if (open) {
+          await open(page);
+          await page.waitForLoadState('networkidle');
+        }
         // Settled: no skeleton and no background refetch left on the page.
         await expect(page.locator('[data-slot=skeleton], [data-testid=page-skeleton], [aria-busy=true]')).toHaveCount(0);
-        await expect(page).toHaveScreenshot(`${name}-${theme}-${width}.png`, { fullPage: true, animations: 'disabled', caret: 'hide' });
+        await expect(page).toHaveScreenshot(`${name}-${theme}-${width}.png`, { fullPage: !viewportOnly, animations: 'disabled', caret: 'hide' });
       });
     }
   }

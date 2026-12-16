@@ -8,13 +8,13 @@
  * Session state lives in the runner's `DurableSessionStore` (one SQLite file per lineage). A
  * continuation resumes the predecessor's store in a new worker; it never receives a replayed
  * transcript. Only the model provider differs from production: the shared scripted faux model,
- * built with the durable engine's own pi-ai version.
+ * built with the pi-ai version the durable engine uses.
  */
-// The durable engine pins its own pi-ai release; its faux provider must come from that release,
-// which only the durable package resolves.
+// The durable engine and the default runtime share one pi-ai release, so the faux provider comes
+// from the hoisted package the durable engine itself resolves.
 import {
   createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type AssistantMessage
-} from '../../../apps/agent-runtime-durable/node_modules/@earendil-works/pi-ai/dist/index.js';
+} from '@earendil-works/pi-ai';
 import { runDurableWorker } from '../../../apps/agent-runtime-durable/src/durable-worker.js';
 import { OutputLimitError } from '../../../apps/agent-runtime/src/output.js';
 import { createRedactor } from '../../../apps/agent-runtime/src/redaction.js';

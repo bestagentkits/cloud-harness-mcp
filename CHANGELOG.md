@@ -1,3 +1,68 @@
+# [2.9.0-beta.6](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.5...v2.9.0-beta.6) (2026-12-15)
+
+
+### Bug Fixes
+
+* **durable:** upgrade Pi Durable to 1.7 and seal 1.3.0 session stores ([#835](https://github.com/bestagentkits/cloud-harness-mcp/issues/835)) ([4409e36](https://github.com/bestagentkits/cloud-harness-mcp/commit/4409e3621eb9e6a15acd30283ec2c41dab1b51d8))
+
+# [2.9.0-beta.5](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.4...v2.9.0-beta.5) (2026-12-15)
+
+
+### Bug Fixes
+
+* **dashboard:** darken the light-theme warning tone to reach AA contrast ([#834](https://github.com/bestagentkits/cloud-harness-mcp/issues/834)) ([b1e7ed8](https://github.com/bestagentkits/cloud-harness-mcp/commit/b1e7ed82e11c5f4c802a6120a6a93f32ab27be50))
+
+# [2.9.0-beta.4](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.3...v2.9.0-beta.4) (2026-12-15)
+
+
+### Features
+
+* **dashboard:** port the persistent terminal dock and Terminal Hub to React ([#833](https://github.com/bestagentkits/cloud-harness-mcp/issues/833)) ([b336229](https://github.com/bestagentkits/cloud-harness-mcp/commit/b336229d9bb463ef70febfdd92b75e8a4ff9583e)), closes [#701](https://github.com/bestagentkits/cloud-harness-mcp/issues/701)
+
+# [2.9.0-beta.3](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.2...v2.9.0-beta.3) (2026-12-15)
+
+
+### Features
+
+* **dashboard:** port agent traces pages and the agent traces panel to React ([#831](https://github.com/bestagentkits/cloud-harness-mcp/issues/831)) ([ac66960](https://github.com/bestagentkits/cloud-harness-mcp/commit/ac66960820e9ab14715cf8f971c9fd46bb04aa72))
+* **dashboard:** port the Inbox and notification preferences to Dashboard 2.0 ([#829](https://github.com/bestagentkits/cloud-harness-mcp/issues/829)) ([13fc47f](https://github.com/bestagentkits/cloud-harness-mcp/commit/13fc47f417175347e8a6d2476deb42be8b166469))
+* **dashboard:** port the webhook Automations pages to Dashboard 2.0 ([#830](https://github.com/bestagentkits/cloud-harness-mcp/issues/830)) ([a5694ea](https://github.com/bestagentkits/cloud-harness-mcp/commit/a5694ea6a10cb2abfa82a2bb93f2fc39dd15c7af))
+
+# [2.9.0-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.1...v2.9.0-beta.2) (2026-12-14)
+
+
+### Features
+
+* **dashboard:** complete the skill-run privilege grant from the React Automation tab ([#828](https://github.com/bestagentkits/cloud-harness-mcp/issues/828)) ([8d94eed](https://github.com/bestagentkits/cloud-harness-mcp/commit/8d94eedbda8d625db3c01eaa53865ad1307f459b))
+
+# [2.9.0-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.1-beta.2...v2.9.0-beta.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **worker:** keep the file on a case-only files_move rename ([#781](https://github.com/bestagentkits/cloud-harness-mcp/issues/781)) ([0fe2c2f](https://github.com/bestagentkits/cloud-harness-mcp/commit/0fe2c2f6c84c39a107329936670f17314ac16875))
+
+
+### Features
+
+* **dashboard:** run a bounded Pi agent from the Dashboard ([#766](https://github.com/bestagentkits/cloud-harness-mcp/issues/766)) ([ba9cf94](https://github.com/bestagentkits/cloud-harness-mcp/commit/ba9cf94cfc4c72474c3b88c6146c104502ecdea1))
+
+## [2.8.1-beta.2](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.1-beta.1...v2.8.1-beta.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **api:** parse gateway runner payloads with the contract schemas ([#825](https://github.com/bestagentkits/cloud-harness-mcp/issues/825)) ([d4db025](https://github.com/bestagentkits/cloud-harness-mcp/commit/d4db025574ab7b8afdd41f6f6e6f8587d395425a))
+* **oauth:** harden the redirect URI allowlist checks and show the panel in visual baselines ([#827](https://github.com/bestagentkits/cloud-harness-mcp/issues/827)) ([df57f03](https://github.com/bestagentkits/cloud-harness-mcp/commit/df57f03e4c57c9b47efa2eb6455a1ed3a2a20a43))
+* **runner:** bound the repository listing per row and say why it is cut ([#826](https://github.com/bestagentkits/cloud-harness-mcp/issues/826)) ([e1d2646](https://github.com/bestagentkits/cloud-harness-mcp/commit/e1d26466b10ccfe123fdbcd6eb4e211012738728))
+
+## [2.8.1-beta.1](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.8.0...v2.8.1-beta.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **api:** type runner transport failures instead of reporting every one as an outage ([#824](https://github.com/bestagentkits/cloud-harness-mcp/issues/824)) ([731ff3a](https://github.com/bestagentkits/cloud-harness-mcp/commit/731ff3ae47fbc3f65375c2ec4e83597b0c4ddba8))
+
 # [2.8.0](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.7.0...v2.8.0) (2026-12-07)
 
 

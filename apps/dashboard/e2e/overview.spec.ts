@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, stubReads, watchConsole } from './support';
+import { answer, expectNoSeriousA11yViolations, expectPage, type ReadHandler, SHELL_STATUS_PATHS, stubReads, watchConsole } from './support';
 import {
   AGENT_ID, emptyMetricsProjection, emptyOverviewProjection, emptyReliabilityProjection, HOSTILE, hostileOverviewProjection, metricsProjection,
   overviewProjection, reliabilityProjection, serverInfo, WORKSPACE_ID
@@ -20,14 +20,19 @@ const READS: Record<string, ReadHandler> = {
   '/agent-approvals': answer(200, { data: { enabled: true, approvals: [] } })
 };
 
-/** Every GET under the BFF, as `path?query`, in order. The session handshake is the shell's, not the page's. */
-function trackReads(page: Page): string[] {
-  const reads: string[] = [];
+/**
+ * Every GET under the BFF, as `path?query`, in order. The session handshake and the shell's
+ * feature status reads (`/inbox/status`, `/traces/status`) are the shell's, not the page's: the
+ * status reads are counted apart in `status`. `/profile` is a page read here (the Overview shows it).
+ */
+function trackReads(page: Page): string[] & { status: Record<string, number> } {
+  const reads = Object.assign([] as string[], { status: Object.fromEntries(SHELL_STATUS_PATHS.map((path) => [path, 0])) as Record<string, number> });
   page.on('request', (request) => {
     const url = new URL(request.url());
     if (request.method() !== 'GET' || !url.pathname.startsWith(`${API}/`)) return;
     const path = url.pathname.slice(API.length);
-    if (path !== '/session') reads.push(`${path}${url.search}`);
+    if (path in reads.status) reads.status[path] = (reads.status[path] ?? 0) + 1;
+    else if (path !== '/session') reads.push(`${path}${url.search}`);
   });
   return reads;
 }
@@ -85,6 +90,8 @@ test('leads with decision tiles that link to the filtered lists, reading each en
   await expect(page.getByRole('table', { name: 'MCP reliability by server' })).toBeVisible();
   await expect.poll(() => reads.length).toBe(8);
   expect([...reads].sort()).toEqual(['/agent-approvals', '/metrics?window=24h', '/overview', '/package-plans', '/privilege-grants', '/profile', '/reliability', '/server']);
+  // The shell's status reads, once each per document.
+  for (const path of SHELL_STATUS_PATHS) expect(reads.status[path], `${path} reads in one page load`).toBe(1);
   await expectNoSeriousA11yViolations(page);
   expect(problems).toEqual([]);
 });

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SecretNameSchema } from './secret-policy.js';
+import { MAX_SECRET_VALUE_BYTES, SecretNameSchema } from './secret-policy.js';
 
 /**
  * MCP gateway contracts.
@@ -389,7 +389,8 @@ export const McpGatewayResolvedCredentialsSchema = z
       .object({
         scopes: z.string().max(500).nullable(),
         clientId: z.string().max(512).nullable(),
-        clientSecret: z.string().max(4_096).nullable()
+        // A client secret is a global secret, so it has the same bound.
+        clientSecret: z.string().max(MAX_SECRET_VALUE_BYTES).nullable()
       })
       .strict()
       .optional(),

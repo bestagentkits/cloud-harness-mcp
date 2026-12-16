@@ -14,7 +14,13 @@ import {
  * Runner-owned session storage for agents on the durable runtime.
  *
  * Each agent lineage (a root agent and the agents that continue it) has one SQLite database under
- * the store's state directory. The worker never sees the database: it sends one Storage method at
+ * the store's state directory, which a version marker names as written by this engine
+ * (`DURABLE_STORE_VERSION`). The runner refuses a directory whose marker it does not know, so a
+ * database is never opened by an engine that would migrate it or misread it.
+ *
+ * Lineages an earlier engine wrote (Pi Durable 1.3.0, store version 1, in the legacy directory)
+ * are sealed: they are measured, counted, and deleted with their workspace, but never opened, so
+ * their files stay byte for byte as that engine left them and a rollback to it can continue them. The worker never sees the database: it sends one Storage method at
  * a time over the agent protocol, and this store runs it on behalf of the lineage's single current
  * owner. The upstream storage implementation is experimental third-party code; it runs here only
  * when durable sessions are enabled, is imported lazily on first use, and is handed JSON data only
@@ -53,6 +59,11 @@ export type DurableSessionBudget = (addedBytes: number) => 'workspace' | 'princi
 export interface DurableSessionStoreOptions {
   /** Where lineage databases live; without it the store refuses claims and deletes nothing. */
   readonly stateDir: string | undefined;
+  /**
+   * Where the previous engine (store version 1) kept its lineage databases. They are never opened:
+   * their lineages are sealed, measured for the budgets, and deleted with their workspace.
+   */
+  readonly legacyStateDir?: string | undefined;
   /** Durable sessions are opt-in; a disabled store refuses claims and never loads the backend. */
   readonly enabled: boolean;
   readonly maxRequestBytes?: number;
@@ -131,8 +142,37 @@ const NON_IDEMPOTENT_METHODS: ReadonlySet<AgentStorageMethod> = new Set(['commit
 const RESPONSE_ENVELOPE_BYTES = 1_024;
 const DEFAULT_RATE = { burst: 1_000, perSecond: 200 } as const;
 const DEFAULT_MAX_LINEAGE_BYTES = 256 * 1024 * 1024;
-/** Task states from which a resumed harness continues work. */
-const LIVE_TASK_STATUSES = ['pending', 'running', 'waiting'] as const;
+/** Task states from which a resumed harness continues work; a sleeping task wakes on its own. */
+const LIVE_TASK_STATUSES = ['pending', 'running', 'waiting', 'sleeping'] as const;
+
+/** The directory of the current store, beside the state database. */
+export const DURABLE_STORE_DIRECTORY = 'agent-sessions-v2';
+/** The directory the previous engine (Pi Durable 1.3.0) wrote, beside the state database; read only by name and size. */
+export const LEGACY_DURABLE_STORE_DIRECTORY = 'agent-sessions';
+/** What the version marker of a store directory names, and the one version this runner opens. */
+export const DURABLE_STORE_FORMAT = 'cloud-harness/durable-sessions';
+export const DURABLE_STORE_VERSION = 2;
+/** The engine that writes this store version, recorded for operators only. */
+const DURABLE_STORE_ENGINE = '@earendil-works/pi-durable@1.7';
+export const DURABLE_STORE_MARKER = 'store-version.json';
+
+/** A store this runner must not open: its marker is unknown or missing beside existing databases. */
+export class DurableStoreVersionError extends HarnessError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message, 503, false);
+    this.name = 'DurableStoreVersionError';
+  }
+}
+
+/** Refusal to continue a lineage the previous engine wrote. */
+export function sealedLineageError(): HarnessError {
+  return new HarnessError(
+    'NOT_SUPPORTED',
+    'this durable agent session was written by an earlier durable engine (Pi Durable 1.3.0) and is sealed on this release; it cannot be continued, start a new agent instead',
+    400,
+    false
+  );
+}
 const ALLOWED_METHODS: ReadonlySet<string> = new Set(AGENT_STORAGE_METHODS);
 
 function assertLineageId(lineageRootId: string): void {
@@ -173,10 +213,16 @@ const isDocumentPoint = (value: unknown): boolean => value === 'current' || isNu
 export const MAX_STORAGE_SCAN_LIMIT = 1_000;
 const isScanLimit = (value: unknown): boolean => Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= MAX_STORAGE_SCAN_LIMIT;
 const SCAN = [isObject, isScanLimit, isOptionalCursor];
+/**
+ * A group of commits: at least one batch, each a non-empty list of write objects. A flat list of
+ * writes, as a worker of the previous engine sends, is refused instead of being misread.
+ */
+const isCommitBatches = (value: unknown): boolean => Array.isArray(value) && value.length >= 1
+  && value.every((batch) => Array.isArray(batch) && batch.length >= 1 && batch.every(isObject));
 
 /** Argument shapes per method; values themselves are validated by the storage. */
 const ARGUMENTS: Record<AgentStorageMethod, ReadonlyArray<ReadonlyArray<(value: unknown) => boolean>>> = {
-  commit: [[Array.isArray]],
+  commit: [[isCommitBatches]],
   mintId: [[]],
   conversation: [[isNumber]],
   scanConversations: [SCAN],
@@ -342,6 +388,42 @@ export async function deleteDurableLineages(stateDir: string, lineageRootIds: It
   for (const lineageRootId of new Set(lineageRootIds)) await deleteDurableSessionFiles(stateDir, lineageRootId);
 }
 
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch (error) {
+    if (isAbsentPath(error)) return false;
+    throw error;
+  }
+}
+
+/** A database's size on disk, write-ahead log included. */
+async function databaseBytes(database: string): Promise<number> {
+  let total = 0;
+  for (const path of [database, `${database}-wal`]) {
+    try {
+      total += (await stat(path)).size;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return total;
+}
+
+/**
+ * Runs the backend's commit of a group of batches. The backend reports each stored batch's seq
+ * through a callback, which cannot cross to the worker; the answer carries the seqs in order and the
+ * message of the refusal that stopped the group, if Durable's own checks refused one.
+ */
+async function commitBatches(storage: StorageBackend, batches: readonly unknown[]): Promise<{ seqs: number[]; refused?: string }> {
+  const seqs: number[] = [];
+  const commit = storage.commit as (batches: readonly unknown[], receive: (index: number, seq: number) => void, context: RunnerContext) => Promise<{ kind?: unknown; refused?: unknown }>;
+  const result = await commit.call(storage, batches, (index, seq) => { seqs[index] = seq; }, RUNNER_CONTEXT);
+  if (seqs.length !== seqs.filter((seq) => Number.isSafeInteger(seq)).length) throw new Error('storage committed batches out of order');
+  return result?.kind === 'refused' ? { seqs, refused: boundedMessage(result.refused) } : { seqs };
+}
+
 /** Whether a store holds a task a resumed harness would continue: live and not marked for abort. */
 async function hasLiveTasks(storage: StorageBackend): Promise<boolean> {
   const scan = storage.scanTasks as (query: unknown, limit: number, cursor: unknown, context: RunnerContext) => Promise<{ items: readonly unknown[] }>;
@@ -371,6 +453,7 @@ const nodeSqliteLoader: DurableStorageBackendLoader = (() => {
 
 export class DurableSessionStore {
   readonly #stateDir: string | undefined;
+  readonly #legacyStateDir: string | undefined;
   readonly #enabled: boolean;
   readonly #maxLineageBytes: number;
   readonly #maxRequestBytes: number;
@@ -383,10 +466,14 @@ export class DurableSessionStore {
   readonly #locks = new Map<string, Promise<unknown>>();
   /** Last measured on-disk size of each lineage database, by lineage root; counted toward the aggregate session budgets. */
   readonly #lineageSizes = new Map<string, number>();
+  /** On-disk size of each sealed lineage database the previous engine left, measured at start; never opened. */
+  readonly #legacySizes = new Map<string, number>();
   #directoryReady: Promise<void> | undefined;
 
   constructor(options: DurableSessionStoreOptions) {
     this.#stateDir = options.stateDir;
+    this.#legacyStateDir = options.legacyStateDir;
+    if (this.#legacyStateDir !== undefined && this.#legacyStateDir === this.#stateDir) throw new Error('the legacy durable session store must be a separate directory');
     this.#enabled = options.enabled;
     this.#maxLineageBytes = options.maxLineageBytes ?? DEFAULT_MAX_LINEAGE_BYTES;
     if (!Number.isSafeInteger(this.#maxLineageBytes) || this.#maxLineageBytes < 1) throw new Error('durable session size cap must be a positive integer');
@@ -420,6 +507,11 @@ export class DurableSessionStore {
     return await this.#withLock(lineageRootId, async () => {
       await this.#ensureDirectory(stateDir);
       const paths = sessionPaths(stateDir, lineageRootId);
+      // A lineage only the previous engine wrote is sealed: opening its database here would start an
+      // empty session, and opening the old file would migrate it beyond that engine's reach.
+      if (!this.#lineages.get(lineageRootId)?.storage && !await pathExists(paths.database) && await this.#hasLegacyDatabase(lineageRootId)) {
+        throw sealedLineageError();
+      }
       const requested: OwnerMark = { agentId, epoch, generation };
       const stored = await readOwnerMark(paths.owner);
       const lineage = this.#lineage(lineageRootId);
@@ -507,6 +599,7 @@ export class DurableSessionStore {
       let storage: StorageBackend | undefined;
       let pendingTasks = false;
       try {
+        await this.#ensureDirectory(stateDir);
         storage = await this.#openDatabase(paths.database);
         pendingTasks = await hasLiveTasks(storage);
       } catch {
@@ -526,54 +619,98 @@ export class DurableSessionStore {
    */
   async measure(): Promise<void> {
     const stateDir = this.#stateDir;
-    if (stateDir === undefined) return;
+    if (stateDir !== undefined) {
+      // A store another engine version wrote is refused at start while the engine is on; off, its
+      // databases are still only measured, never opened.
+      if (this.#enabled) await this.#checkMarker(stateDir);
+      for (const lineageRootId of await this.#listLineages(stateDir)) {
+        await this.#measureOne(stateDir, lineageRootId, async () => await this.#measureLineage(lineageRootId));
+      }
+    }
+    const legacyDir = this.#legacyStateDir;
+    if (legacyDir !== undefined) {
+      for (const lineageRootId of await this.#listLineages(legacyDir)) {
+        await this.#measureOne(legacyDir, lineageRootId, async () => {
+          const bytes = await databaseBytes(sessionPaths(legacyDir, lineageRootId).database);
+          if (bytes > 0) this.#legacySizes.set(lineageRootId, bytes);
+          else this.#legacySizes.delete(lineageRootId);
+        });
+      }
+    }
+  }
+
+  /** The lineage roots that have a database in `dir`; an absent directory has none. */
+  async #listLineages(dir: string): Promise<string[]> {
     let names: string[];
     try {
-      names = await readdir(stateDir);
+      names = await readdir(dir);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
-      if (code === 'ENOENT') return;
+      if (code === 'ENOENT') return [];
       // With the durable engine off, an unreadable store (for example a file or a foreign-owned
       // directory left by a state restore) must not stop the runner; its stores go uncounted.
       if (!this.#enabled) {
-        process.stderr.write(`${JSON.stringify({ level: 'warn', time: Date.now(), msg: 'durable session store directory is unreadable; its stores are not counted toward the session budgets', path: stateDir, code })}\n`);
+        process.stderr.write(`${JSON.stringify({ level: 'warn', time: Date.now(), msg: 'durable session store directory is unreadable; its stores are not counted toward the session budgets', path: dir, code })}\n`);
+        return [];
+      }
+      throw new Error(`durable session store directory ${dir} is unreadable (${code}); fix its type or permissions, or turn the durable runtime off`, { cause: error });
+    }
+    return names.flatMap((name) => {
+      const lineageRootId = name.endsWith('.sqlite') ? name.slice(0, -'.sqlite'.length) : '';
+      return LINEAGE_ID.test(lineageRootId) ? [lineageRootId] : [];
+    });
+  }
+
+  async #measureOne(dir: string, lineageRootId: string, measure: () => Promise<unknown>): Promise<void> {
+    try {
+      await this.#withLock(lineageRootId, measure);
+    } catch (error) {
+      // A listable directory can still deny reading one store (for example mode 0400). The
+      // readable stores stay counted; the unreadable one is skipped while the engine is off.
+      const path = (error as NodeJS.ErrnoException).path ?? join(dir, `${lineageRootId}.sqlite`);
+      const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
+      if (!this.#enabled) {
+        process.stderr.write(`${JSON.stringify({ level: 'warn', time: Date.now(), msg: 'durable session store is unreadable; it is not counted toward the session budgets', path, code })}\n`);
         return;
       }
-      throw new Error(`durable session store directory ${stateDir} is unreadable (${code}); fix its type or permissions, or turn the durable runtime off`, { cause: error });
-    }
-    for (const name of names) {
-      const lineageRootId = name.endsWith('.sqlite') ? name.slice(0, -'.sqlite'.length) : '';
-      if (!LINEAGE_ID.test(lineageRootId)) continue;
-      try {
-        await this.#withLock(lineageRootId, async () => await this.#measureLineage(lineageRootId));
-      } catch (error) {
-        // A listable directory can still deny reading one store (for example mode 0400). The
-        // readable stores stay counted; the unreadable one is skipped while the engine is off.
-        const path = (error as NodeJS.ErrnoException).path ?? join(stateDir, name);
-        const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
-        if (!this.#enabled) {
-          process.stderr.write(`${JSON.stringify({ level: 'warn', time: Date.now(), msg: 'durable session store is unreadable; it is not counted toward the session budgets', path, code })}\n`);
-          continue;
-        }
-        throw new Error(`durable session store ${path} is unreadable (${code}); fix its permissions, or turn the durable runtime off`, { cause: error });
-      }
+      throw new Error(`durable session store ${path} is unreadable (${code}); fix its permissions, or turn the durable runtime off`, { cause: error });
     }
   }
 
-  /** The last measured on-disk size of one lineage's database; 0 when it has none. */
+  /**
+   * Whether a lineage is sealed: the previous engine wrote its database and this engine has none,
+   * as last measured. Such a lineage is never continued.
+   */
+  sealedLineage(lineageRootId: string): boolean {
+    return this.#legacySizes.has(lineageRootId) && !this.#lineageSizes.has(lineageRootId);
+  }
+
+  /** As `sealedLineage`, read from disk now rather than from the last measurement. */
+  async isSealed(lineageRootId: string): Promise<boolean> {
+    assertLineageId(lineageRootId);
+    if (this.#stateDir !== undefined && await pathExists(sessionPaths(this.#stateDir, lineageRootId).database)) return false;
+    return await this.#hasLegacyDatabase(lineageRootId);
+  }
+
+  async #hasLegacyDatabase(lineageRootId: string): Promise<boolean> {
+    return this.#legacyStateDir !== undefined && await pathExists(sessionPaths(this.#legacyStateDir, lineageRootId).database);
+  }
+
+  /** The last measured on-disk size of one lineage's databases, a sealed one included; 0 when it has none. */
   lineageBytes(lineageRootId: string): number {
-    return this.#lineageSizes.get(lineageRootId) ?? 0;
+    return (this.#lineageSizes.get(lineageRootId) ?? 0) + (this.#legacySizes.get(lineageRootId) ?? 0);
   }
 
-  /** The lineages that have a database on disk, as last measured. */
+  /** The lineages that have a database on disk, sealed ones included, as last measured. */
   lineages(): string[] {
-    return [...this.#lineageSizes.keys()];
+    return [...new Set([...this.#lineageSizes.keys(), ...this.#legacySizes.keys()])];
   }
 
   /** The last measured on-disk size of every lineage database, including one no agent record names any more. */
   totalBytes(): number {
     let total = 0;
     for (const bytes of this.#lineageSizes.values()) total += bytes;
+    for (const bytes of this.#legacySizes.values()) total += bytes;
     return total;
   }
 
@@ -593,6 +730,9 @@ export class DurableSessionStore {
       }
       if (this.#stateDir !== undefined) await deleteDurableSessionFiles(this.#stateDir, lineageRootId);
       this.#lineageSizes.delete(lineageRootId);
+      // A sealed lineage's files go with it: its workspace closed or its retention ended.
+      if (this.#legacyStateDir !== undefined) await deleteDurableSessionFiles(this.#legacyStateDir, lineageRootId);
+      this.#legacySizes.delete(lineageRootId);
     });
   }
 
@@ -710,9 +850,10 @@ export class DurableSessionStore {
     try {
       const target = state.storage[method];
       if (typeof target !== 'function') return failure(id, 'failed', 'storage method is unavailable');
-      // mintId is the one Storage method without a context argument.
-      const callArgs = method === 'mintId' ? args : [...args, RUNNER_CONTEXT];
-      const result: unknown = await (target as (...values: unknown[]) => Promise<unknown>).apply(state.storage, callArgs);
+      const result: unknown = method === 'commit'
+        ? await commitBatches(state.storage, args[0] as readonly unknown[])
+        // mintId is the one Storage method without a context argument.
+        : await (target as (...values: unknown[]) => Promise<unknown>).apply(state.storage, method === 'mintId' ? args : [...args, RUNNER_CONTEXT]);
       if (result !== undefined) {
         const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
         if (bytes > this.#maxResponseBytes - RESPONSE_ENVELOPE_BYTES) return failure(id, 'limit', 'storage response exceeds the byte limit');
@@ -785,28 +926,56 @@ export class DurableSessionStore {
   /** The lineage database's size on disk, write-ahead log included. */
   async #databaseBytes(lineageRootId: string): Promise<number> {
     if (this.#stateDir === undefined) return 0;
-    const { database } = sessionPaths(this.#stateDir, lineageRootId);
-    let total = 0;
-    for (const path of [database, `${database}-wal`]) {
-      try {
-        total += (await stat(path)).size;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-    }
-    return total;
+    return await databaseBytes(sessionPaths(this.#stateDir, lineageRootId).database);
   }
 
+  /** Creates the store directory and its version marker, or checks the marker it has; refuses an unknown store. */
   async #ensureDirectory(stateDir: string): Promise<void> {
     this.#directoryReady ??= (async () => {
       await mkdir(stateDir, { recursive: true, mode: 0o700 });
       await chmod(stateDir, 0o700);
+      await this.#checkMarker(stateDir, true);
     })();
     try {
       await this.#directoryReady;
     } catch (error) {
       this.#directoryReady = undefined;
       throw error;
+    }
+  }
+
+  /**
+   * Checks the store's version marker. A marker of another format or version, or databases without
+   * a marker, are refused: this runner cannot tell what wrote them. With `create`, a directory that
+   * holds no database yet gets the marker of this version.
+   */
+  async #checkMarker(stateDir: string, create = false): Promise<void> {
+    const path = join(stateDir, DURABLE_STORE_MARKER);
+    let raw: string;
+    try {
+      raw = await readFile(path, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') {
+        if (code === 'ENOTDIR') return;
+        throw error;
+      }
+      if ((await this.#listLineages(stateDir)).length > 0) {
+        throw new DurableStoreVersionError(`durable session store ${stateDir} holds session databases but no version marker; this runner does not know what wrote them and will not open them`);
+      }
+      if (create) await writePrivateFile(path, `${JSON.stringify({ format: DURABLE_STORE_FORMAT, version: DURABLE_STORE_VERSION, engine: DURABLE_STORE_ENGINE })}\n`);
+      return;
+    }
+    let marker: { format?: unknown; version?: unknown } | undefined;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      marker = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as { format?: unknown; version?: unknown } : undefined;
+    } catch {
+      marker = undefined;
+    }
+    if (marker?.format !== DURABLE_STORE_FORMAT || marker.version !== DURABLE_STORE_VERSION) {
+      const version = typeof marker?.version === 'number' && Number.isSafeInteger(marker.version) ? String(marker.version) : 'unknown';
+      throw new DurableStoreVersionError(`durable session store ${stateDir} has store version ${version}, but this runner opens only version ${DURABLE_STORE_VERSION}; it will not open the store. Run the release that wrote it, or turn the durable runtime off`);
     }
   }
 

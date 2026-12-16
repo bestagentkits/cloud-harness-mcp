@@ -180,7 +180,7 @@ import {
 import { admitNpmLockfile, LockfileInstallExecutor, NPM_LOCKFILE, NPM_SHRINKWRAP, type InstallResult } from './agent-governance/install-executor.js';
 import { AgentToolSandboxes, type AgentSandboxSpec } from './agent-tool-sandbox.js';
 import { CODING_GIT_ARGS, CODING_GIT_ENV, CODING_GIT_SUBCOMMANDS, isCommitSha, parseTransferInspection, type PushVerifier } from './agent-governance/coding-git.js';
-import { DurableCleanupError, DurableSessionStore } from './durable-session-store.js';
+import { DURABLE_STORE_DIRECTORY, DurableCleanupError, DurableSessionStore, LEGACY_DURABLE_STORE_DIRECTORY } from './durable-session-store.js';
 import { computeFullTreeDigest, computeFullTreeDigestAsync } from './adapters/mattpocock-adapter.js';
 
 /** What credential resolution decided; see `resolveRepositoryCredential`. */
@@ -960,9 +960,11 @@ export class WorkspaceService {
           traceRecorder,
           // Durable-runtime session stores sit beside the state database. The store loads the
           // experimental storage code only while the durable runtime is enabled; with it off it
-          // still deletes stores left by an earlier run when their workspace closes.
+          // still deletes stores left by an earlier run when their workspace closes. Lineages the
+          // previous engine wrote stay in their own directory, sealed and never opened.
           durableSessions: managerDependencies.durableSessions ?? new DurableSessionStore({
-            stateDir: join(dirname(config.stateDb), 'agent-sessions'),
+            stateDir: join(dirname(config.stateDb), DURABLE_STORE_DIRECTORY),
+            legacyStateDir: join(dirname(config.stateDb), LEGACY_DURABLE_STORE_DIRECTORY),
             enabled: config.agents.durableRuntimeEnabled,
             maxLineageBytes: config.agents.limits.maxDurableLineageBytes
           }),
