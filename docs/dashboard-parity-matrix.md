@@ -860,6 +860,13 @@ column. T1 (skill import) is a query-owned poller that stops on a terminal
 state, an error, the legacy read limit or unmount. T15 (approvals summary)
 refreshes with the Activity page's reads.
 
+The managed CLI engines (`agent_spawn.runtime` `codex` and `claude-code`,
+default off) have no Dashboard control yet: choosing an engine, connecting an
+account and seeing a CLI's install and version state are deferred to
+[#397](https://github.com/bestagentkits/cloud-harness-mcp/issues/397) PR 5
+(Dashboard and MCP surfaces). Until then they are reachable through MCP only,
+and only when the operator enables them.
+
 ### 12.2 P4a status
 
 | Area | Rows | Status | React owner and evidence |

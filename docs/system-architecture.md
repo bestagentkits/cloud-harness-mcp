@@ -162,7 +162,13 @@ coding CLIs (Codex CLI, Claude Code) join this registry as versioned adapters:
 the compatibility manifest in
 [`apps/runner/managed-cli-runtimes.json`](../apps/runner/managed-cli-runtimes.json)
 pins each CLI's supported versions and capabilities, and each runtime stays off
-by default.
+by default. Both are registered engines (`codex`, `claude-code`) whose agent
+container runs a driver that starts the CLI for one noninteractive turn,
+translates its JSON events into runner records, relays its model calls to the
+Model Gateway, and bridges its MCP tool calls onto the proxy tool requests, so
+the runner side is the same protocol as Pi. Spawn admission probes the engine
+(`AgentRuntimeRegistry.admitReady`), which checks the CLI version in the agent
+image, and refuses a model profile whose API the engine cannot drive.
 The default coding runtime replays a persisted message log from its start
 record. The opt-in durable engine (pi-durable) keeps its session store in the
 runner instead: each storage call travels to the runner as a bounded request on
