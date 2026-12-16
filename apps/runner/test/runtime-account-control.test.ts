@@ -2,15 +2,14 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RuntimeAccountFlagsSchema, type MetadataRunnerRequest, type RunnerConfig } from '@cloud-harness/contracts';
+import type { MetadataRunnerRequest, RunnerAgentsConfig, RunnerConfig } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ArtifactStore } from '../src/artifact-store.js';
-import { CredentialBroker } from '../src/credential-broker.js';
 import { DashboardControlService } from '../src/dashboard-control-service.js';
 import { MetadataStore } from '../src/metadata-store.js';
 import { ModelProfileStateRepository } from '../src/model-profile-state-repository.js';
-import { RuntimeAccountConnectionStore } from '../src/runtime-account-connection-store.js';
-import { RuntimeAccountService } from '../src/runtime-account-service.js';
+import { runtimeAccountConnectionsWiring } from '../src/native-login.js';
+import { runtimeAccountServiceWiring } from '../src/runtime-account-service.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
 import type { WorkspaceService } from '../src/workspace-service.js';
@@ -43,11 +42,16 @@ function setup(bind = true) {
     { artifactRetentionSeconds: 60 } as RunnerConfig, principals, metadata, artifacts, {} as WorkspaceService,
     undefined, undefined, models, undefined, keyring
   );
+  const audit: Array<{ action: string; subjectId: string }> = [];
+  // The runner's wiring: one connection store with the audit sink, shared by the broker and the operator surface.
+  const agents = {
+    image: 'agent:test', runtimeAccountGrantsEnabled: true, codexNativeLoginEnabled: false, claudeCodeNativeLoginEnabled: false, nativeLoginHomeRoot: join(root, 'homes')
+  } as RunnerAgentsConfig;
+  const connections = runtimeAccountConnectionsWiring(agents, principals.database, models, {
+    audit: { record: (_database, _principalId, action, subjectId) => { audit.push({ action, subjectId }); } }
+  });
   if (bind) {
-    const connections = new RuntimeAccountConnectionStore(principals.database, models);
-    const flags = RuntimeAccountFlagsSchema.parse({});
-    const broker = new CredentialBroker({ connections, credentials: models, nativeHomeRoot: join(root, 'homes'), flags });
-    const service = new RuntimeAccountService({ connections, broker, credentials: models, flags });
+    const service = runtimeAccountServiceWiring(agents, connections, models, undefined, 'instance');
     cleanups.push(async () => await service.close());
     controls.useRuntimeAccounts(service);
   }
@@ -55,7 +59,7 @@ function setup(bind = true) {
     (await controls.execute({ version: 2, principal, operation, input } as MetadataRunnerRequest)).data as Record<string, unknown>;
   const ownerId = principals.resolvePrincipal(owner);
   const credentialId = models.createCredential(ownerId, { provider: 'openai', label: 'Key', apiKey: API_KEY }).id;
-  return { controls, call, credentialId };
+  return { controls, call, credentialId, connections, audit, ownerId, models };
 }
 
 describe('runtime accounts through the control service', () => {
@@ -80,6 +84,22 @@ describe('runtime accounts through the control service', () => {
       .rejects.toMatchObject({ code: 'INVALID_INPUT' });
     await call(owner, 'runtime_account_delete', { connectionId: created.connectionId, expectedGrantRevision: created.grantRevision });
     expect(((await call(owner, 'runtime_account_list')).accounts as unknown[])).toHaveLength(0);
+  });
+
+  it('audits a Dashboard revoke and delete of an organization account through the shared store', async () => {
+    const { call, connections, audit, ownerId, models } = setup();
+    const orgKey = models.createCredential(ownerId, { provider: 'anthropic', label: 'Org', apiKey: API_KEY }).id;
+    const org = connections.connect(ownerId, {
+      provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'organization', credentialRef: orgKey, displayLabel: 'Org',
+      ownership: { kind: 'organization', organizationId: 'org-1' }
+    });
+    const revoked = (await call(owner, 'runtime_account_revoke', { connectionId: org.connectionId, expectedGrantRevision: org.grantRevision })).account as { grantRevision: number };
+    await call(owner, 'runtime_account_delete', { connectionId: org.connectionId, expectedGrantRevision: revoked.grantRevision });
+    expect(audit.map((event) => event.action)).toEqual([
+      'runtime_account.organization_created', 'runtime_account.organization_revoked', 'runtime_account.organization_deleted'
+    ]);
+    expect(audit.every((event) => event.subjectId === org.connectionId)).toBe(true);
+    expect(connections.pendingAuditCount()).toBe(0);
   });
 
   it('is UNAVAILABLE when the runner has no runtime accounts', async () => {

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { HarnessError, RuntimeAccountFlagsSchema } from '@cloud-harness/contracts';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CredentialBroker } from '../src/credential-broker.js';
 import { ModelProfileStateRepository } from '../src/model-profile-state-repository.js';
 import {
@@ -18,7 +18,7 @@ import {
   type NativeSignInProcess
 } from '../src/native-signin.js';
 import { RuntimeAccountConnectionStore } from '../src/runtime-account-connection-store.js';
-import { RuntimeAccountService } from '../src/runtime-account-service.js';
+import { RuntimeAccountService, signInSucceeded } from '../src/runtime-account-service.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
 
@@ -86,7 +86,7 @@ function setup(options: { codexNative?: boolean; launcher?: FakeCliLauncher; pro
   const broker = new CredentialBroker({ connections, credentials: models, nativeHomeRoot: join(directory, 'homes'), flags });
   const launcher = options.launcher ?? new FakeCliLauncher();
   const signIn = options.codexNative
-    ? new NativeSignInManager({ launcher, promptDeadlineMs: options.promptDeadlineMs, outcome: { succeeded: (principalId, connectionId) => { connections.recordCheck(principalId, connectionId, 'active', true); } } })
+    ? new NativeSignInManager({ launcher, promptDeadlineMs: options.promptDeadlineMs, outcome: { succeeded: (principalId, connectionId) => { signInSucceeded(connections, broker, principalId, connectionId); } } })
     : undefined;
   const service = new RuntimeAccountService({ connections, broker, credentials: models, flags, signIn });
   cleanups.push(async () => await service.close());
@@ -230,6 +230,23 @@ describe('runtime account service: native sign-in', () => {
     const done = await waitFor(() => context.service.signInStatus(context.owner, { signInId: started.signInId }), (view) => view.state === 'failed');
     expect(done).toMatchObject({ failure: 'PROMPT_UNRECOGNIZED', verificationUrl: null, userCode: null });
     expect(launcher.children[0]!.stopped).toBe(true);
+  });
+
+  it('keeps no login when the account was disabled while the operator signed in', async () => {
+    const context = setup({ codexNative: true });
+    const account = context.service.create(context.owner, { authMode: 'native-subscription', runtime: 'codex', displayLabel: 'Plus' });
+    const started = await context.service.startSignIn(context.owner, { connectionId: account.connectionId });
+    await waitFor(() => context.service.signInStatus(context.owner, { signInId: started.signInId }), (view) => view.state === 'awaiting_user');
+    // An operator or admission path disabled the account mid-flow; the store has no public disable yet.
+    const row = context.store.database.prepare('SELECT record_json FROM runtime_account_connections WHERE connection_id = ?').get(account.connectionId) as { record_json: string };
+    context.store.database.prepare('UPDATE runtime_account_connections SET record_json = ? WHERE connection_id = ?')
+      .run(JSON.stringify({ ...JSON.parse(row.record_json) as object, status: 'disabled' }), account.connectionId);
+    const cleanup = vi.spyOn(context.broker, 'cleanupNativeHome');
+    context.launcher.children[0]!.finish('ok');
+    const done = await waitFor(() => context.service.signInStatus(context.owner, { signInId: started.signInId }), (view) => view.state === 'failed');
+    expect(done).toMatchObject({ failure: 'CONNECTION_ENDED', verificationUrl: null, userCode: null });
+    expect(cleanup).toHaveBeenCalledWith(context.owner, account.connectionId);
+    expect(context.service.list(context.owner).accounts[0]).toMatchObject({ status: 'disabled' });
   });
 
   it('ends an open sign-in when its account is revoked, and on cancel', async () => {

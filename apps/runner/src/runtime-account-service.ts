@@ -1,4 +1,3 @@
-import type { DatabaseSync } from 'node:sqlite';
 import {
   HarnessError,
   ManagedCliRuntimeIdSchema,
@@ -20,7 +19,7 @@ import {
 } from '@cloud-harness/contracts';
 import { CredentialBroker, type ModelCredentialResolver } from './credential-broker.js';
 import type { NativeLoginWiring } from './native-login.js';
-import { RuntimeAccountConnectionStore, type ModelCredentialLookup } from './runtime-account-connection-store.js';
+import type { ModelCredentialLookup, RuntimeAccountConnectionStore } from './runtime-account-connection-store.js';
 import { DockerNativeSignInLauncher, NativeSignInManager } from './native-signin.js';
 
 export interface RuntimeAccountServiceOptions {
@@ -41,7 +40,7 @@ export interface RuntimeAccountServiceOptions {
  */
 export function runtimeAccountServiceWiring(
   agents: RunnerAgentsConfig,
-  database: DatabaseSync,
+  connections: RuntimeAccountConnectionStore,
   credentials: ModelCredentialResolver & ModelCredentialLookup,
   nativeLogin: NativeLoginWiring | undefined,
   instanceId: string
@@ -49,17 +48,36 @@ export function runtimeAccountServiceWiring(
   const flags = RuntimeAccountFlagsSchema.parse({
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
   });
-  const connections = new RuntimeAccountConnectionStore(database, credentials);
   const broker = nativeLogin?.broker ?? new CredentialBroker({ connections, credentials, nativeHomeRoot: agents.nativeLoginHomeRoot });
   const signIn = nativeLogin
     ? new NativeSignInManager({
       launcher: new DockerNativeSignInLauncher(nativeLogin.egress, agents.image, instanceId),
       // The CLI's own login exited successfully after the provider issued its token: that provider
       // answer is what marks the connection signed in. The home itself is never read.
-      outcome: { succeeded: (principalId, connectionId) => { connections.recordCheck(principalId, connectionId, 'active', true); } }
+      outcome: { succeeded: (principalId, connectionId) => { signInSucceeded(connections, broker, principalId, connectionId); } }
     })
     : undefined;
   return new RuntimeAccountService({ connections, broker, credentials, flags, signIn });
+}
+
+/**
+ * Marks a signed-in connection active. A connection deleted, revoked or disabled while the operator
+ * signed in keeps no login: the home the CLI just wrote is removed and the sign-in fails with
+ * CONNECTION_ENDED (the manager turns the thrown error into that failure).
+ */
+export function signInSucceeded(
+  connections: Pick<RuntimeAccountConnectionStore, 'find' | 'recordCheck'>,
+  broker: Pick<CredentialBroker, 'cleanupNativeHome'>,
+  principalId: string,
+  connectionId: string
+): void {
+  const current = connections.find(principalId, connectionId);
+  if (current && current.status !== 'revoked' && current.status !== 'disabled') {
+    const next = connections.recordCheck(principalId, connectionId, 'active', true);
+    if (next.status === 'active') return;
+  }
+  broker.cleanupNativeHome(principalId, connectionId);
+  throw new HarnessError('FORBIDDEN', 'runtime account connection ended during sign-in', 403, false);
 }
 
 /**

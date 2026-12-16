@@ -30,7 +30,7 @@ import { WorkspaceService } from './workspace-service.js';
 import { DockerAgentGatewayControl } from './agent-gateway-control.js';
 import { ModelProfileStateRepository } from './model-profile-state-repository.js';
 import { DockerAgentLauncher } from './agent-launcher.js';
-import { nativeLoginWiring } from './native-login.js';
+import { nativeLoginWiring, runtimeAccountConnectionsWiring } from './native-login.js';
 import { runtimeAccountServiceWiring } from './runtime-account-service.js';
 import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { CloudflareAccessOAuthProvider } from './cloudflare-access-oauth-provider.js';
@@ -125,8 +125,9 @@ const artifacts = new ArtifactStore(store.database, {
 const gatewayControl = config.agents ? new DockerAgentGatewayControl(config.agentGatewayContainer) : undefined;
 const modelProfiles = keyring ? new ModelProfileStateRepository(store.database, keyring) : undefined;
 // Built only when the owner enabled native subscription login for a runtime (ADR 0016 section 1a).
-const nativeLogin = config.agents
-  ? nativeLoginWiring(config.agents, store.database, modelProfiles, store.instanceId(), {
+// The one connection store: native login, the broker and the runtime accounts surface share it.
+const runtimeAccountConnections = config.agents && modelProfiles
+  ? runtimeAccountConnectionsWiring(config.agents, store.database, modelProfiles, {
     // The audit trail shares the state database file, so the event commits with the account change.
     audit: {
       record: (database, principalId, action, subjectId, generation, details) => {
@@ -135,6 +136,9 @@ const nativeLogin = config.agents
     },
     projects: { isActiveProject: (principalId, projectId) => metadata.listProjects(principalId).some((project) => project.id === projectId) }
   })
+  : undefined;
+const nativeLogin = config.agents
+  ? nativeLoginWiring(config.agents, runtimeAccountConnections, modelProfiles, store.instanceId())
   : undefined;
 // The catalog lives in the control service, which is built after the workspace service, so the lookup binds late.
 const catalogLookup: { capabilities?: (provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined } = {};
@@ -160,8 +164,8 @@ const controls = new DashboardControlService(config, store, metadata, artifacts,
 catalogLookup.capabilities = (provider, model) => controls.cachedModelCapabilities(provider, model);
 controls.useDiagnosticLog((record) => logger.warn(record, 'skill library operation failed'));
 // Runtime account connections and native sign-in (ADR 0016 section 7); needs the model credential store.
-const runtimeAccounts = config.agents && modelProfiles
-  ? runtimeAccountServiceWiring(config.agents, store.database, modelProfiles, nativeLogin, store.instanceId())
+const runtimeAccounts = config.agents && modelProfiles && runtimeAccountConnections
+  ? runtimeAccountServiceWiring(config.agents, runtimeAccountConnections, modelProfiles, nativeLogin, store.instanceId())
   : undefined;
 if (runtimeAccounts) controls.useRuntimeAccounts(runtimeAccounts);
 // A job row outlives the process that wrote it, so startup is where an import interrupted by a restart is
