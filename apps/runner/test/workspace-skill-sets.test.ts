@@ -21,6 +21,7 @@ vi.mock('../src/repository-policy.js', () => ({ validateRepositoryUrl: vi.fn(asy
 import { computeFullTreeDigest } from '../src/adapters/mattpocock-adapter.js';
 import { StateStore } from '../src/state-store.js';
 import { WorkspaceService } from '../src/workspace-service.js';
+import { isWindows } from './platform-support.js';
 
 const temporaryDirectories: string[] = [];
 const closers: Array<() => void> = [];
@@ -150,7 +151,8 @@ describe('workspace_open skillSets', () => {
     expect(readFileSync(join(ownerSkillsDir(fx, result), 'ak-plan', 'SKILL.md'), 'utf8')).toContain('Version one.');
   });
 
-  it('makes the projected tree readable by the executor user', async () => {
+  // POSIX mode bits: Windows reports 0o666 for every writable file and directory.
+  it.skipIf(isWindows)('makes the projected tree readable by the executor user', async () => {
     const fx = fixture();
     const plan = await librarySkill(fx, 'ak-plan', 'Plan.');
     const result = await open(fx, { skillSets: [skillSet(fx, [plan])] });

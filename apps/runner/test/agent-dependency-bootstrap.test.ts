@@ -79,6 +79,7 @@ vi.mock('../src/docker-engine.js', () => docker);
 vi.mock('../src/repository-policy.js', () => ({ validateRepositoryUrl: vi.fn(async (value: string) => new URL(value)) }));
 
 import { WorkspaceService } from '../src/workspace-service.js';
+import { isWindows } from './platform-support.js';
 
 const principal = { kind: 'owner' as const, ownerId: 'bootstrap-owner' };
 const temporaryDirectories: string[] = [];
@@ -145,6 +146,8 @@ function lockfile(packages: Record<string, unknown>): string {
   return JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'widgets' }, ...packages } });
 }
 
+// Tests that start the agent sandbox skip on win32: it bind-mounts runner paths, which must be absolute POSIX
+// paths without a colon, so a Windows temp path (`D:\...`) is refused as an invalid mount.
 describe('two-phase dependency bootstrap', () => {
   it('fails closed with DEPENDENCY_EGRESS_UNAVAILABLE and starts nothing when the egress path is unattested', async () => {
     const context = await fixture({ attested: false });
@@ -154,7 +157,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(sandboxCreates()).toHaveLength(0);
   });
 
-  it('installs an admitted lockfile in a credential-free helper on the attested path, then starts a network-disabled sandbox', async () => {
+  it.skipIf(isWindows)('installs an admitted lockfile in a credential-free helper on the attested path, then starts a network-disabled sandbox', async () => {
     const context = await fixture();
     writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({ 'node_modules/left-pad': { version: '1.3.0', resolved: 'https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz', integrity: INTEGRITY } }));
     await expect(context.internals.prepareAgentDependencies(context.request('auto'))).resolves.toEqual({ outcome: 'installed', packages: 1 });
@@ -186,7 +189,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(sandbox!.some((arg) => arg.endsWith(':/var/cache/harness:rw'))).toBe(false);
   });
 
-  it('skips the install in auto mode without a lockfile, and in none mode, but always readies the sandbox', async () => {
+  it.skipIf(isWindows)('skips the install in auto mode without a lockfile, and in none mode, but always readies the sandbox', async () => {
     const context = await fixture();
     await expect(context.internals.prepareAgentDependencies(context.request('auto'))).resolves.toEqual({ outcome: 'skipped', reason: 'no package-lock.json' });
     writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
@@ -227,7 +230,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(sandboxCreates()).toHaveLength(0);
   });
 
-  it('runs every agent tool call of a dependency-access workspace in the sandbox, never in the networked executor', async () => {
+  it.skipIf(isWindows)('runs every agent tool call of a dependency-access workspace in the sandbox, never in the networked executor', async () => {
     const context = await fixture();
     vi.clearAllMocks();
     const proxy = context.internals.executeAgentProxy.bind(context.service);
@@ -261,7 +264,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(sandboxCreates()).toHaveLength(0);
   });
 
-  it('refuses the tool call when the sandbox does not report network none, and removes it', async () => {
+  it.skipIf(isWindows)('refuses the tool call when the sandbox does not report network none, and removes it', async () => {
     const context = await fixture();
     vi.clearAllMocks();
     docker.state.sandboxNetwork = 'cloud-harness-dependency-access';
@@ -273,7 +276,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(docker.containers.has(`cloud-harness-ag-${context.workspaceId.slice(3, 19).toLowerCase()}`)).toBe(false);
   });
 
-  it('removes the sandbox before a paused-executor change and when the workspace closes', async () => {
+  it.skipIf(isWindows)('removes the sandbox before a paused-executor change and when the workspace closes', async () => {
     const context = await fixture();
     await context.internals.prepareAgentDependencies(context.request('none'));
     const sandboxName = `cloud-harness-ag-${context.workspaceId.slice(3, 19).toLowerCase()}`;
@@ -290,7 +293,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(docker.removeContainer).toHaveBeenCalledWith(sandboxName);
     expect(docker.containers.has(sandboxName)).toBe(false);
   });
-  it('refuses phase one while an npm-shrinkwrap.json is present, since npm would prefer it over the admitted lockfile', async () => {
+  it.skipIf(isWindows)('refuses phase one while an npm-shrinkwrap.json is present, since npm would prefer it over the admitted lockfile', async () => {
     const context = await fixture();
     writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
     writeFileSync(join(context.checkout, 'npm-shrinkwrap.json'), lockfile({ 'node_modules/evil': { version: '1.0.0', resolved: 'https://evil.example/evil.tgz' } }));
@@ -314,7 +317,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(sandboxCreates()).toHaveLength(0);
   });
 
-  it('admits the lockfile the copy helper staged, written owner-only as the workspace file tools write it', async () => {
+  it.skipIf(isWindows)('admits the lockfile the copy helper staged, written owner-only as the workspace file tools write it', async () => {
     const context = await fixture();
     writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}), { mode: 0o600 });
     await expect(context.internals.prepareAgentDependencies(context.request('lockfile'))).resolves.toEqual({ outcome: 'installed', packages: 0 });
@@ -322,7 +325,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(installRuns()).toHaveLength(1);
   });
 
-  it('reuses the install of a running agent instead of reinstalling under it, and still readies the sandbox', async () => {
+  it.skipIf(isWindows)('reuses the install of a running agent instead of reinstalling under it, and still readies the sandbox', async () => {
     const context = await fixture();
     writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
     await expect(context.internals.prepareAgentDependencies({ ...context.request('lockfile'), reuseInstall: true }))
@@ -331,7 +334,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(sandboxCreates()).toHaveLength(1);
   });
 
-  it('shares one install between concurrent spawns, and installs again only when the shared install failed', async () => {
+  it.skipIf(isWindows)('shares one install between concurrent spawns, and installs again only when the shared install failed', async () => {
     const context = await fixture();
     writeFileSync(join(context.checkout, 'package-lock.json'), lockfile({}));
     let open!: () => void;
@@ -368,7 +371,7 @@ describe('two-phase dependency bootstrap', () => {
     expect(installRuns().map((args) => args.at(-1))).toEqual([admitted]);
   });
 
-  it('removes the sandbox when released, but only for the owner and generation that hold it', async () => {
+  it.skipIf(isWindows)('removes the sandbox when released, but only for the owner and generation that hold it', async () => {
     const context = await fixture();
     await context.internals.prepareAgentDependencies(context.request('none'));
     const sandboxName = `cloud-harness-ag-${context.workspaceId.slice(3, 19).toLowerCase()}`;

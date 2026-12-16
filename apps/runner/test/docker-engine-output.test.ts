@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runDocker } from '../src/docker-engine.js';
+import { isWindows } from './platform-support.js';
 
 let directory: string;
 let originalPath: string | undefined;
@@ -24,7 +25,8 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-describe('runDocker output capture', () => {
+// The fake `docker` on PATH is a bash script started through its shebang, and PATH is joined with `:`.
+describe.skipIf(isWindows)('runDocker output capture', () => {
   it('keeps a multi-byte character that arrives split across two output chunks', async () => {
     // "€" is e2 82 ac: the first two bytes and the last one are written separately.
     fakeDocker(String.raw`printf 'price \xe2\x82'; sleep 0.2; printf '\xac 5\n'; printf 'w\xc3' >&2; sleep 0.2; printf '\xa4rn' >&2`);

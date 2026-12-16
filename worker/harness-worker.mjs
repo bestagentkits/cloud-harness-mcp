@@ -54,6 +54,13 @@ async function safePath(input, allowMissing = false) {
   }
   return candidate;
 }
+// On win32, a recursive mkdir reports the outermost directory it created as a `\\?\` namespaced path,
+// while the paths it was given are plain. Strip the namespace so the two compare as strings.
+function withoutWin32Namespace(path) {
+  if (typeof path !== 'string') return path;
+  if (path.startsWith('\\\\?\\UNC\\')) return `\\\\${path.slice(8)}`;
+  return path.startsWith('\\\\?\\') ? path.slice(4) : path;
+}
 const LINK_UNSUPPORTED = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'];
 // Refusals where a fresh link from a temporary copy in the target's directory can still
 // succeed: a cross-device source, or a source this process may not link (protected
@@ -1479,7 +1486,7 @@ const handlers = {
         if (createParents) {
           let firstCreated;
           try {
-            firstCreated = await mkdir(item.parentDir, { recursive: true, mode: 0o700 });
+            firstCreated = withoutWin32Namespace(await mkdir(item.parentDir, { recursive: true, mode: 0o700 }));
           } catch (err) {
             if (err?.code !== 'EEXIST') throw err;
           }

@@ -163,7 +163,9 @@ regression unless it appears below as unexplained.
 | `apps/runner/test/files-move-worker.test.ts`: placeholder filled before the directory rename, and "keeps the file mode in the copy fallback" | The race guard for a directory move without overwrite (rename onto an exclusive placeholder directory) is POSIX-only; on win32 the worker renames straight onto the free name. The mode test checks POSIX mode bits |
 | `apps/runner/test/files-move-worker.test.ts`: FIFO copy refusal | `mkfifo` and FIFOs are POSIX-only |
 | `apps/runner/test/executor-file-reader.test.ts`: the copy script tests; `apps/runner/test/bounded-workspace-file-reader.test.ts`: FIFO and permission tests; `apps/runner/test/task-recipe-workspace.test.ts`: the three read-helper tests that run the copy script | The script runs through a POSIX `sh`, and the fixtures use `mkfifo` and POSIX mode bits |
-| `apps/runner/test/docker-inspect-network.test.ts` (whole file) | The fake `docker` on `PATH` is a POSIX shell script |
+| `apps/runner/test/docker-inspect-network.test.ts`, `apps/runner/test/docker-engine-output.test.ts` (whole files) | The fake `docker` on `PATH` is a POSIX shell script |
+| `apps/runner/test/agent-dependency-bootstrap.test.ts`: the ten tests that start the agent sandbox | The sandbox bind-mounts runner paths, which must be absolute POSIX paths without a colon |
+| `apps/runner/test/workspace-skill-sets.test.ts`: projected tree readable by the executor user | POSIX mode bits |
 | `apps/api/test/local/multi-local-workspace-backend.test.ts`: two `pwd` tests | The local backend runs commands through `cmd.exe` |
 | `test/integration/mcp-local-multi-workspace.test.ts` (whole file) | The server refuses local mode on win32 unless `HARNESS_ALLOW_WIN32_STDIO=1` |
 | `test/integration/dynamic-model-profiles.test.ts`: four TLS tests | They need `openssl` on PATH or pre-generated fixtures |
