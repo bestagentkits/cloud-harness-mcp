@@ -9,6 +9,9 @@ import { AgentManager, type AgentManagerDependencies } from '../../src/agent-man
 import type { AgentGatewayControl, AgentLeaseGrant, AgentLeaseRevocation, AgentLeaseSettlement } from '../../src/agent-gateway-control.js';
 import type { AgentLaunchSpec, AgentLauncher, AgentRuntimeProcess } from '../../src/agent-launcher.js';
 import { AgentStateRepository } from '../../src/agent-state-repository.js';
+import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeSession } from '../../src/agent-runtime-adapter.js';
+import { AgentRuntimeRegistry } from '../../src/agent-runtime-registry.js';
+import { DurableSessionStore } from '../../src/durable-session-store.js';
 import { ModelSpendLedger } from '../../src/model-spend-ledger.js';
 import { StateStore, type WorkspaceRecord } from '../../src/state-store.js';
 
@@ -271,4 +274,32 @@ export function createAgentHarness(options: AgentHarnessOptions = {}) {
     }
   };
   return harness;
+}
+
+/**
+ * A registry whose default engine is the Pi coding runtime with its run lifecycle spied on. Its
+ * `observe` rewrites an event whose `kind` is `native` to `translated`, as an engine with its own
+ * wire format would, so a test can tell whether the manager read the observed record or the raw one.
+ */
+export function spyingRuntimeRegistry() {
+  const coding = piCodingAdapter({ sessionPersistenceEnabled: false });
+  const startRun = vi.fn<AgentRuntimeSession['startRun']>();
+  const command = vi.fn<AgentRuntimeSession['command']>();
+  const observe = vi.fn<AgentRuntimeSession['observe']>();
+  const open: AgentRuntimeAdapter['open'] = async (run) => {
+    const session = await coding.open(run);
+    startRun.mockImplementation(session.startRun);
+    command.mockImplementation(session.command);
+    observe.mockImplementation((output) => {
+      const observed = session.observe(output);
+      if (observed.type !== 'event') return observed;
+      const event = observed.event as { kind?: unknown } | null;
+      return event !== null && typeof event === 'object' && event.kind === 'native'
+        ? { ...observed, event: { ...event, kind: 'translated' } }
+        : observed;
+    });
+    return { ...session, startRun, command, observe };
+  };
+  const durable = piDurableAdapter(new DurableSessionStore({ stateDir: undefined, enabled: false }), { durableRuntimeEnabled: false });
+  return { runtimes: new AgentRuntimeRegistry([{ ...coding, open }, durable], 'pi-coding'), startRun, command, observe };
 }
