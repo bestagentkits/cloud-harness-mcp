@@ -19,7 +19,7 @@ function profile(overrides: Partial<ModelProfile> = {}): ModelProfile {
 
 const draft = (overrides: Partial<RunAgentDraft> = {}): RunAgentDraft => ({
   workspaceId: `ws_${'w'.repeat(24)}`, profileId: 'coding', prompt: 'Summarise the README.', operations: ['files_read', 'files_list'],
-  ttlMinutes: '15', maxInputTokens: '50000', maxOutputTokens: '10000', maxCostUsd: '2.5', ...overrides
+  ttlMinutes: '15', maxInputTokens: '50000', maxOutputTokens: '10000', maxCostUsd: '2.5', runtime: 'pi-coding', accountConnectionId: '', ...overrides
 });
 
 describe('run agent rules', () => {
@@ -57,6 +57,15 @@ describe('run agent rules', () => {
         ttlSeconds: 900, maxInputTokens: 50_000, maxOutputTokens: 10_000, maxCostMicros: 2_500_000
       }
     });
+  });
+
+  it('names a non-default engine and a chosen account, and omits both otherwise', () => {
+    const account = `acct_${'c'.repeat(24)}`;
+    const body = buildSpawnBody(draft({ runtime: 'codex', accountConnectionId: account }), profile(), 'k').body;
+    expect(body).toMatchObject({ runtime: 'codex', accountConnectionId: account });
+    const plain = buildSpawnBody(draft(), profile(), 'k').body;
+    expect(plain).not.toHaveProperty('runtime');
+    expect(plain).not.toHaveProperty('accountConnectionId');
   });
 
   it('refuses caps above the profile, operations outside its ceiling and an empty task', () => {

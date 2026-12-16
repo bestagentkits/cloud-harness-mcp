@@ -42,6 +42,19 @@ export type Agent = {
   mission?: AgentMission;
   worktree?: AgentWorktree;
   supervision?: AgentSupervision;
+  /** A non-default engine; absent means Pi. */
+  runtime?: string;
+  /** What a managed CLI run ran on, as the runner recorded it at spawn. */
+  runRecord?: AgentRunRecord;
+};
+
+/** The BFF's redacted run record: a version, a revision, a mode and an opaque account id. */
+export type AgentRunRecord = {
+  runtime?: string;
+  cliVersion?: string;
+  adapterRevision?: number;
+  credentialMode?: 'api-key' | 'native-subscription';
+  accountConnectionId?: string | null;
 };
 
 /** Pool amounts the runner reports for a mission (`missionProjection` in the BFF). */

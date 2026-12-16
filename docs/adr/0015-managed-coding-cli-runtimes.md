@@ -176,8 +176,9 @@ launch, which fails closed with `DEPENDENCY_EGRESS_UNAVAILABLE`. The decision
 change. ADR 0016's open questions stay open, so the flags stay off. #397 PR 5
 added the Dashboard runtime accounts page, a Codex device-code sign-in in a
 short-lived container bound to the same home and egress, and the read-only
-`runtime_account_list` MCP tool. Claude Code sign-in (#863) and launch-dialog
-choices (#864) are tracked. #397 PR 6 added the upstream watcher
+`runtime_account_list` MCP tool. Claude Code sign-in (#863) is tracked; #864
+added the launch-dialog engine and account choices and the per-run record on
+the agent page. #397 PR 6 added the upstream watcher
 (`scripts/check-managed-cli-updates.mjs` and a scheduled workflow that only
 opens a tracking issue) and the upgrade canary and rollback procedure in
 `docs/operations.md`, and checked the Codex provider hosts against the pinned

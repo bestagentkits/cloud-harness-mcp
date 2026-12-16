@@ -27,6 +27,22 @@ The dialog asks for:
   chosen; the dialog never changes a workspace's network. If none is eligible, open a new
   workspace with **No network** from [Workspaces](./workspaces.md). From a workspace's own
   tab, the run targets that workspace only.
+- **Engine.** Shown only when the instance runs more than one agent engine: Pi,
+  Pi Durable, Codex CLI or Claude Code, each behind its operator flag. Engines that
+  are off are not listed. A managed CLI shows the version installed in the agent
+  image and its supported range; one outside the range, or one that could not be
+  checked, is listed but cannot be chosen. Codex CLI needs a profile on the Responses
+  API and Claude Code one on the Anthropic Messages API (unless it runs on a
+  subscription sign-in), and the dialog says so before anything is sent.
+- **Runtime account.** For Codex CLI or Claude Code. **None** runs on the profile's API key through
+  the Model Gateway. Otherwise choose one of your
+  [runtime accounts](./runtime-accounts.md). Accounts that cannot be used are listed
+  with the reason: not signed in, revoked or disabled, subscription runs off on this
+  instance, runtime account admission off, or a stored key that is not the one the
+  profile uses. A subscription sign-in talks to its provider directly, so the Model
+  Gateway does not meter that run and the preview says the caps are not enforced by
+  the gateway. The runner checks the account again at spawn and its refusal names the
+  account reason.
 - **Model profile.** Only **ACTIVE** profiles can be chosen. Disabled profiles and
   profiles still syncing are listed with their state. A profile that was never checked
   against its provider, or whose last check was for an earlier revision or failed, shows a
@@ -86,6 +102,11 @@ Opening an agent shows four sections, plus a fifth for a mission agent:
 
 - **Overview** — status, profile, parent, start and terminal times, expiry, terminal
   reason, whether the outcome is unknown, and the proxy operations the agent may use.
+- **Run record** (Codex CLI and Claude Code runs only) — what the run ran on, recorded
+  when it started: the engine, the CLI version, the adapter revision, the credential
+  mode (API key through the Model Gateway, or a subscription sign-in) and the runtime
+  account by its label. An account deleted since shows its opaque id. The record holds
+  no path, key or login.
 - **Usage** — input and output tokens, cost, output bytes, tool time, wall time, and
   event count, each against its limit where a limit exists.
 - **Logs** — a bounded, redacted tail. An oversized event is truncated with an explicit

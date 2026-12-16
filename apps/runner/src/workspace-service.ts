@@ -24,6 +24,7 @@ import {
   AgentProxyOperationSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   isMissionProxyOperation,
+  type AgentLaunchOptions,
   type MissionProxyOperation,
   COMMAND_MAX_TIMEOUT_MS,
   DEFAULT_MAX_ACTIVE_WORKSPACES_PER_OWNER,
@@ -1168,6 +1169,13 @@ export class WorkspaceService {
       if (Date.now() - startTime >= timeoutMs) return waitTimeout('Approval wait timed out', 'The approval is still waiting for an owner decision', startTime, timeoutMs, data);
       await new Promise((resolve) => setTimeout(resolve, OPERATION_WAIT_POLL_MS));
     }
+  }
+
+  /** What the Dashboard's agent launch dialog may offer on this instance; see `AgentManager.launchOptions`. */
+  async agentLaunchOptions(): Promise<AgentLaunchOptions> {
+    const manager = this.agentManager;
+    if (!manager) throw new HarnessError('UNAVAILABLE', 'agent execution is not configured', 503, false);
+    return await manager.launchOptions();
   }
 
   /**

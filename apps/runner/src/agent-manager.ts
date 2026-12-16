@@ -1,6 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   AGENT_MISSION_LIMITS,
+  AgentLaunchOptionsSchema,
+  ManagedCliRuntimeIdSchema,
+  type AgentLaunchOptions,
   AGENT_PROXY_REPLAY_CLASS,
   AgentIdSchema,
   AgentProxyOperationSchema,
@@ -150,7 +153,17 @@ export interface AgentAccountAdmissionPort {
   projectOfWorkspace(ownerId: string, workspaceId: string): string | null;
   /** Registers the callback run whenever a connection or a grant on it ends; the broker's own. */
   onConnectionEnded?(listener: RuntimeConnectionEndedListener): void;
+  /** The connection one agent generation was admitted on, or undefined; read for the run's status. */
+  admittedConnectionId?(ownerId: string, agentId: string, generation: number): string | undefined;
+  /** As `admittedConnectionId` for a page of agents in one read, keyed `agentId:generation`. */
+  admittedConnectionIds?(ownerId: string, agentIds: readonly string[]): Map<string, string>;
 }
+
+/** Run records and admitted accounts of a listed page, read once for the whole page. */
+type RunRecordPage = { records: Map<string, AgentRunRecord>; admitted: Map<string, string> };
+
+/** How long the launch dialog's engine views are reused, so a burst of reads probes the agent image once. */
+export const LAUNCH_OPTIONS_TTL_MS = 30_000;
 
 /** The cleanup reason of an agent ended because its admitted runtime account or grant was revoked. */
 export const ACCOUNT_REVOKED_REASON = 'the runtime account or grant this agent was admitted on was revoked';
@@ -758,6 +771,95 @@ export class AgentManager {
     this.repository.closeWorkspaceAdmission(workspace.ownerId, workspace.id, this.now());
     // A runner restart keeps the workspace, so its persisted sessions stay continuable.
     await this.cancelWorkspaceAgents(workspace.ownerId, workspace.id, 'runner stopping');
+  }
+
+  /**
+   * What the Dashboard's launch dialog may offer: each engine's switch and current probe (a code,
+   * never the probe's text), a managed CLI's installed version against its supported range, and the
+   * native-login and account-admission switches. A probe that throws reads as unavailable.
+   */
+  async launchOptions(): Promise<AgentLaunchOptions> {
+    // The engine views (and so the image probes behind them) are reused for a short TTL. The
+    // configured image is fixed for the process, so the cache needs no other key; a spawn still
+    // probes on its own path and is never answered from here.
+    const cached = this.launchRuntimes;
+    const runtimes = cached && cached.until > this.now() ? await cached.views : await this.refreshLaunchRuntimes();
+    // The spawn path's own gate decides: a runtime whose native login it would refuse reads as off.
+    const nativeLogin = Object.fromEntries(ManagedCliRuntimeIdSchema.options.map((runtime) => {
+      const port = this.dependencies.nativeLogin;
+      if (!port) return [runtime, false];
+      try {
+        port.assertEnabled(runtime);
+        return [runtime, true];
+      } catch {
+        return [runtime, false];
+      }
+    }));
+    return AgentLaunchOptionsSchema.parse({
+      runtimes,
+      nativeLogin,
+      accountAdmission: this.dependencies.accountAdmission?.admissionEnabled === true
+    });
+  }
+
+  private launchRuntimes: { until: number; views: Promise<AgentLaunchOptions['runtimes']> } | undefined;
+
+  private refreshLaunchRuntimes(): Promise<AgentLaunchOptions['runtimes']> {
+    const views = Promise.all(this.engines.kinds().map(async (runtime) => {
+      const adapter = this.engines.find(runtime);
+      const capabilities = adapter?.capabilities;
+      const enabled = capabilities?.enabled === true;
+      let probe: Awaited<ReturnType<NonNullable<typeof adapter>['probe']>> | undefined;
+      if (adapter && enabled) {
+        try {
+          probe = await adapter.probe();
+        } catch {
+          probe = undefined;
+        }
+      }
+      const available = enabled && probe?.available === true;
+      return {
+        runtime,
+        enabled,
+        available,
+        unavailableReason: available ? null : !enabled ? 'disabled' as const : probe?.reasonCode ?? 'unavailable' as const,
+        cliVersion: probe?.version ?? null,
+        supportedVersions: capabilities?.supportedVersions ? { ...capabilities.supportedVersions } : null,
+        adapterRevision: capabilities?.adapterRevision ?? null,
+        modelApis: capabilities?.modelApis ? [...capabilities.modelApis] : null
+      };
+    }));
+    this.launchRuntimes = { until: this.now() + LAUNCH_OPTIONS_TTL_MS, views };
+    // A failed read is not kept: the next read probes again.
+    views.catch(() => { this.launchRuntimes = undefined; });
+    return views;
+  }
+
+  /**
+   * What a managed CLI run ran on, for its status: the recorded CLI version, adapter revision and
+   * credential mode, and the account it ran on (its native login, or the account admission
+   * admitted). Secret-free: an opaque connection id, never a path or a credential. Absent for a run
+   * with no record, such as a Pi run.
+   */
+  private runRecordField(record: AgentRecord, page?: RunRecordPage): { runRecord?: { runtime: string; cliVersion: string; adapterRevision: number; credentialMode: string; accountConnectionId: string | null } } {
+    const key = `${record.id}:${record.generation}`;
+    const run = page ? page.records.get(key) : this.repository.findRunRecord(record.ownerId, record.workspaceId, record.id, record.generation);
+    if (!run) return {};
+    let admitted: string | undefined;
+    try {
+      admitted = page ? page.admitted.get(key) : this.dependencies.accountAdmission?.admittedConnectionId?.(record.ownerId, record.id, record.generation);
+    } catch {
+      admitted = undefined;
+    }
+    return {
+      runRecord: {
+        runtime: run.runtime,
+        cliVersion: run.cliVersion,
+        adapterRevision: run.adapterRevision,
+        credentialMode: run.credentialMode,
+        accountConnectionId: run.connectionRef ?? admitted ?? null
+      }
+    };
   }
 
   async dispatch(
@@ -2294,7 +2396,8 @@ export class AgentManager {
       ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId as string }),
       ...(stored === undefined ? {} : { status: stored })
     });
-    const agents = page.records.map((record) => this.publicStatus(record));
+    const runRecords = this.runRecordPage(ownerId, workspaceId, page.records.map((record) => record.id));
+    const agents = page.records.map((record) => this.publicStatus(record, runRecords));
     return success('Agents listed', {
       agents: wanted === undefined ? agents : agents.filter((agent) => agent.status === wanted),
       nextCursor: page.nextCursor
@@ -3683,7 +3786,22 @@ export class AgentManager {
     }
   }
 
-  private publicStatus(record: AgentRecord) {
+  /** The run records and admitted accounts of a listed page: one query each, whatever the page size. */
+  private runRecordPage(ownerId: string, workspaceId: string, agentIds: readonly string[]): RunRecordPage {
+    const records = this.repository.findRunRecords(ownerId, workspaceId, agentIds);
+    let admitted = new Map<string, string>();
+    if (records.size > 0) {
+      const withRecord = [...new Set([...records.keys()].map((key) => key.slice(0, key.lastIndexOf(':'))))];
+      try {
+        admitted = this.dependencies.accountAdmission?.admittedConnectionIds?.(ownerId, withRecord) ?? admitted;
+      } catch {
+        admitted = new Map();
+      }
+    }
+    return { records, admitted };
+  }
+
+  private publicStatus(record: AgentRecord, runRecords?: RunRecordPage) {
     const park = record.status === 'CANCELLED' ? this.parks.get(record.id) : undefined;
     const projection = park ? parkProjection(park) : undefined;
     return {
@@ -3708,6 +3826,7 @@ export class AgentManager {
       ...this.sessionStatus(record),
       // Only a non-default engine is named, so the status of a coding-runtime agent is unchanged.
       ...(this.engines.isDefault(record.runtime) ? {} : { runtime: record.runtime }),
+      ...this.runRecordField(record, runRecords),
       ...this.governedRun(record),
       ...(projection?.status === 'WAITING_FOR_HUMAN' ? { pendingApprovalId: park!.approvalId } : {}),
       ...(projection?.status === 'CONTINUED' ? { continuedBy: park!.continuedBy } : {}),

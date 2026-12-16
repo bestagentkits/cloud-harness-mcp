@@ -19,6 +19,7 @@ import { AgentCancelControl } from './agent-cancel-control';
 import { type Agent, agentTtl, isControllableAgent, isLiveAgent } from './agent-model';
 import { AgentMissionSection } from './agent-mission';
 import { agentDetailQuery, type AgentDetailEnvelope, agentResultQuery } from './agent-queries';
+import { AgentRunRecordSection } from './agent-run-record';
 import { AgentUsage } from './agent-usage';
 
 // The panel (its waterfall and trace model) loads only on a server that records traces.
@@ -80,6 +81,7 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
         return (
           <div className="grid gap-(--stack-gap) animate-in fade-in-0 duration-(--motion-base)">
             <AgentOverview agent={current} />
+            {current.runRecord ? <AgentRunRecordSection record={current.runRecord} /> : null}
             <AgentUsage agent={current} />
             <AgentMissionSection agent={current} workspaceId={workspaceId} invalidate={invalidate} />
             {tracesOn ? <Suspense fallback={null}><AgentTracesPanel agentId={agentId} /></Suspense> : null}

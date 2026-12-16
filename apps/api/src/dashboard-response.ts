@@ -158,6 +158,7 @@ function workspaceFinalizeProjection(data: Record<string, unknown>): Record<stri
 }
 
 const agentKeys = ['agentId', 'workspaceId', 'parentAgentId', 'profileId', 'status', 'generation', 'createdAt', 'startedAt', 'terminalAt', 'expiresAt', 'terminalReason', 'outcomeUnknown', 'proxyOperations', 'pendingApprovalId', 'continuedBy'] as const;
+const runRecordKeys = ['runtime', 'cliVersion', 'adapterRevision', 'credentialMode', 'accountConnectionId'] as const;
 const agentBudgetKeys = ['ttlSeconds', 'maxOutputBytes', 'maxInputTokens', 'maxOutputTokens', 'maxCostMicros'] as const;
 const agentUsageKeys = ['inputTokens', 'outputTokens', 'costMicros', 'outputBytes', 'eventCount', 'toolTimeMs', 'wallTimeMs'] as const;
 /** One log event may be 65 KB on the runner; the browser gets a bounded slice. */
@@ -175,7 +176,11 @@ function agentProjection(value: unknown): Record<string, unknown> {
     ...(source.mission ? { mission: missionProjection(source.mission) } : {}),
     // The worktree path stays in the runner; the cockpit names the worktree and its branch.
     ...(source.worktree ? { worktree: pick(source.worktree, ['name', 'branch', 'baseSha', 'state']) } : {}),
-    ...(source.supervision ? { supervision: supervisionProjection(source.supervision) } : {})
+    ...(source.supervision ? { supervision: supervisionProjection(source.supervision) } : {}),
+    // A non-default engine, and what a managed CLI run ran on: a version, a revision, a mode and an
+    // opaque account id. No path, credential or owner id is part of the record.
+    ...(typeof source.runtime === 'string' ? { runtime: source.runtime } : {}),
+    ...(source.runRecord ? { runRecord: pick(source.runRecord, runRecordKeys) } : {})
   };
 }
 
@@ -403,6 +408,7 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'model_credential_list', 'model_credential_create', 'model_credential_rotate', 'model_credential_delete',
   'runtime_account_list', 'runtime_account_create', 'runtime_account_revoke', 'runtime_account_delete',
   'runtime_account_signin_start', 'runtime_account_signin_status', 'runtime_account_signin_cancel',
+  'agent_launch_options',
   'model_profile_list', 'model_profile_create', 'model_profile_update', 'model_profile_activate', 'model_profile_disable', 'model_profile_delete',
   'model_profile_validate', 'model_default_profile_get', 'model_default_profile_set',
   'model_config_status', 'model_provider_list',
@@ -896,6 +902,15 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
       accounts: listOf(data.accounts, runtimeAccountKeys),
       nativeSignIn: pick(data.nativeSignIn, ['codex', 'claude-code']),
       signIns: listOf(data.signIns, runtimeAccountSignInKeys)
+    };
+  }
+  // Engine switches, probe codes and CLI versions only: the probe's own text, the image name and any
+  // path stay in the runner.
+  if (operation === 'agent_launch_options') {
+    return {
+      runtimes: listOf(data.runtimes, ['runtime', 'enabled', 'available', 'unavailableReason', 'cliVersion', 'supportedVersions', 'adapterRevision', 'modelApis']),
+      nativeLogin: pick(data.nativeLogin, ['codex', 'claude-code']),
+      accountAdmission: data.accountAdmission === true
     };
   }
   if (operation === 'runtime_account_create') return { account: pick(data.account, runtimeAccountKeys) };

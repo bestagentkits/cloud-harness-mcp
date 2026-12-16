@@ -108,14 +108,18 @@ const MissionStartBodySchema = z.object({
   maxCostMicros: z.unknown().optional()
 }).strict();
 
-// The Run Pi agent dialog's body: a root run in the path's workspace with its own budgets. Like the
-// mission start, it is a whitelist, so a Dashboard call cannot name a parent, continuation, preset,
-// ship, runtime or repository-context override; `call` then applies the strict `agent_spawn` schema.
+// The Run agent dialog's body: a root run in the path's workspace with its own budgets, on an engine
+// and, for a managed CLI, a runtime account the operator chose. Like the mission start, it is a
+// whitelist, so a Dashboard call cannot name a parent, continuation, preset, ship or
+// repository-context override; `call` then applies the strict `agent_spawn` schema, and the runner
+// alone decides whether the engine is on and the account usable.
 const PiRunBodySchema = z.object({
   workspaceId: z.string(),
   prompt: z.unknown(),
   idempotencyKey: z.unknown(),
   proxyOperations: z.unknown(),
+  runtime: z.unknown().optional(),
+  accountConnectionId: z.unknown().optional(),
   profileId: z.unknown().optional(),
   ttlSeconds: z.unknown().optional(),
   maxInputTokens: z.unknown().optional(),

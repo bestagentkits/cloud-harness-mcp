@@ -123,6 +123,8 @@ export interface AgentRuntimeCapabilities {
   readonly modelApis?: readonly AgentModelApi[] | undefined;
   /** The compatibility manifest's adapter revision, for an engine that drives a separately installed CLI. */
   readonly adapterRevision?: number | undefined;
+  /** The compatibility manifest's supported CLI versions (`min` inclusive, `maxExclusive` exclusive), for the same engines. */
+  readonly supportedVersions?: { readonly min: string; readonly maxExclusive: string } | undefined;
 }
 
 /** The Model Gateway wire API a model profile names. */

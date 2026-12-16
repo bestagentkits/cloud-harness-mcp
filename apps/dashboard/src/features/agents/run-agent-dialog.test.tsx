@@ -33,15 +33,43 @@ const PROFILES = [
   { id: 'paused', displayName: 'Paused', status: 'DISABLED', generation: 1, activeRevisionId: null, activeRevision: null }
 ];
 
-function renderDialog({ workspaces = WORKSPACES, spawn = async () => ({ data: { agentId, status: 'SPAWNING', replayed: false } }), workspaceId, profiles = () => PROFILES, gatewayFails = false }: {
+const nativeAccount = `acct_${'n'.repeat(24)}`;
+const keyAccount = `acct_${'k'.repeat(24)}`;
+const signedOutAccount = `acct_${'o'.repeat(24)}`;
+const LAUNCH_OPTIONS = {
+  runtimes: [
+    { runtime: 'pi-coding', enabled: true, available: true, unavailableReason: null, cliVersion: null, supportedVersions: null, adapterRevision: null, modelApis: ['openai-completions', 'openai-responses'] },
+    { runtime: 'pi-durable', enabled: false, available: false, unavailableReason: 'disabled', cliVersion: null, supportedVersions: null, adapterRevision: null, modelApis: ['openai-completions', 'openai-responses'] },
+    { runtime: 'codex', enabled: true, available: true, unavailableReason: null, cliVersion: '0.178.0', supportedVersions: { min: '0.170.0', maxExclusive: '0.180.0' }, adapterRevision: 2, modelApis: ['openai-responses'] },
+    { runtime: 'claude-code', enabled: true, available: false, unavailableReason: 'unsupported-version', cliVersion: '1.0.0', supportedVersions: { min: '2.0.0', maxExclusive: '3.0.0' }, adapterRevision: 1, modelApis: ['anthropic-messages'] }
+  ],
+  nativeLogin: { codex: true, 'claude-code': false },
+  accountAdmission: false
+};
+const account = (connectionId: string, overrides: Record<string, unknown>) => ({
+  connectionId, provider: 'openai', runtimeKinds: ['codex'], authMode: 'native-subscription', credentialId: null, status: 'active',
+  grantRevision: 1, lastVerifiedAt: null, displayLabel: 'Account', createdAt: 1, updatedAt: 1, ...overrides
+});
+const ACCOUNTS = [
+  account(nativeAccount, { displayLabel: 'My ChatGPT' }),
+  account(keyAccount, { displayLabel: 'Team key', authMode: 'api-key', credentialId: 'cred_x' }),
+  account(signedOutAccount, { displayLabel: 'Old login', status: 'auth_required' })
+];
+
+function renderDialog({ workspaces = WORKSPACES, spawn = async () => ({ data: { agentId, status: 'SPAWNING', replayed: false } }), workspaceId, profiles = () => PROFILES, gatewayFails = false, launch, accounts = ACCOUNTS }: {
   workspaces?: { workspaceId: string }[];
   spawn?: (path: string, options: { body: Record<string, unknown> }) => Promise<unknown>;
   workspaceId?: string;
   profiles?: () => unknown[];
   gatewayFails?: boolean;
+  /** The instance's launch options; absent, the read fails and only the default engine is offered. */
+  launch?: unknown;
+  accounts?: unknown[];
 } = {}) {
   const get = vi.spyOn(apiClient, 'get').mockImplementation((async (path: string) => {
     if (path === '/workspaces') return { data: { workspaces } };
+    if (path === '/agent-launch-options' && launch) return { data: launch };
+    if (path === '/runtime-accounts') return { data: { accounts, nativeSignIn: {}, signIns: [] } };
     const detail = workspaces.find((workspace) => path === `/workspaces/${workspace.workspaceId}`);
     if (detail) return { data: { ...detail, generation: 1 } };
     throw new ApiError(404, 'workspace not found', 'not_found');
@@ -183,7 +211,8 @@ describe('Run Pi agent dialog', () => {
     const workspace = within(await screen.findByRole('dialog')).getByLabelText('Workspace');
     await waitFor(() => expect(workspace).toHaveValue(isolated));
     expect(within(workspace).queryByRole('option', { name: /acme\/networked/ })).toBeNull();
-    expect(get.mock.calls.map(([path]) => path)).toEqual([`/workspaces/${isolated}`]);
+    // The workspace itself and the instance's launch options; never the workspace list.
+    await waitFor(() => expect(get.mock.calls.map(([path]) => path).sort()).toEqual(['/agent-launch-options', `/workspaces/${isolated}`]));
   });
 
   it('reloads the profiles and returns to the form when the chosen revision is no longer active', async () => {
@@ -250,5 +279,55 @@ describe('Run Pi agent dialog', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));
     const group = within(dialog).getByRole('group', { name: 'What the agent may do' });
     await waitFor(() => expect(group).toHaveAccessibleDescription('Grant at least one operation.'));
+  });
+  it('offers only one engine and reads no accounts when the instance runs only the default engine', async () => {
+    const { get } = renderDialog();
+    const dialog = await fillForm();
+    expect(within(dialog).queryByLabelText('Engine')).toBeNull();
+    expect(within(dialog).queryByLabelText('Runtime account')).toBeNull();
+    expect(get.mock.calls.map(([path]) => path)).not.toContain('/runtime-accounts');
+  });
+
+  it('offers the enabled engines with the CLI version, and refuses an out-of-range CLI', async () => {
+    renderDialog({ launch: LAUNCH_OPTIONS });
+    const dialog = await fillForm();
+    const engine = await within(dialog).findByLabelText('Engine');
+    expect(within(engine).queryByRole('option', { name: /Pi Durable/ })).toBeNull();
+    expect(within(engine).getByRole('option', { name: 'Pi' })).toBeEnabled();
+    expect(within(engine).getByRole('option', { name: 'Codex CLI 0.178.0' })).toBeEnabled();
+    expect(within(engine).getByRole('option', { name: 'Claude Code 1.0.0 (unsupported CLI version; supported 2.0.0 up to, not including, 3.0.0)' })).toBeDisabled();
+    fireEvent.change(engine, { target: { value: 'codex' } });
+    expect(within(dialog).getByText(/Codex CLI 0\.178\.0 is installed, within the supported range\. Supported: 0\.170\.0 up to, not including, 0\.180\.0/)).toBeInTheDocument();
+  });
+
+  it('lists the accounts for a managed CLI with why each unusable one is refused, and spawns on the chosen one', async () => {
+    const { spawnCalls } = renderDialog({ launch: LAUNCH_OPTIONS });
+    const dialog = await fillForm();
+    fireEvent.change(await within(dialog).findByLabelText('Engine'), { target: { value: 'codex' } });
+    const accountSelect = within(dialog).getByLabelText('Runtime account');
+    await waitFor(() => expect(within(accountSelect).getByRole('option', { name: /My ChatGPT · subscription/ })).toBeEnabled());
+    expect(within(accountSelect).getByRole('option', { name: /Team key · API key \(needs runtime account admission, which is off on this instance\)/ })).toBeDisabled();
+    expect(within(accountSelect).getByRole('option', { name: /Old login · subscription \(sign-in required\)/ })).toBeDisabled();
+    fireEvent.change(accountSelect, { target: { value: nativeAccount } });
+    expect(within(dialog).getByText(/The Model Gateway does not meter it/)).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));
+    const preview = await within(dialog).findByRole('region', { name: 'Spawn preview' });
+    expect(within(preview).getByText('Codex CLI 0.178.0')).toBeInTheDocument();
+    expect(within(preview).getByText(/My ChatGPT/)).toBeInTheDocument();
+    expect(within(preview).getByText(/the Model Gateway does not meter it/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Spawn agent' }));
+    await waitFor(() => expect(spawnCalls()).toHaveLength(1));
+    expect((spawnCalls()[0]![1] as { body: Record<string, unknown> }).body).toMatchObject({ runtime: 'codex', accountConnectionId: nativeAccount });
+  });
+
+  it('refuses a profile whose API the managed CLI cannot drive through the gateway', async () => {
+    const { spawnCalls } = renderDialog({ launch: LAUNCH_OPTIONS, profiles: () => [{ ...PROFILES[0], activeRevision: { ...PROFILES[0]!.activeRevision!, apiMode: 'chat-completions' } }] });
+    const dialog = await fillForm();
+    fireEvent.change(await within(dialog).findByLabelText('Engine'), { target: { value: 'codex' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Review' }));
+    expect(await within(dialog).findByText(/Codex CLI cannot use this profile's API \(chat-completions\)/)).toBeInTheDocument();
+    expect(within(dialog).queryByRole('region', { name: 'Spawn preview' })).toBeNull();
+    expect(spawnCalls()).toEqual([]);
   });
 });

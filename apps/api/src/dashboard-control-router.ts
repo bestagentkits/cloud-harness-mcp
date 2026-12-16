@@ -116,6 +116,8 @@ export function registerDashboardControlRoutes(
   // id, never a key; a native sign-in relays only the provider's verification URL and one-time code.
   // Revoke and delete are fenced on the connection's grant revision.
   router.get('/api/v1/runtime-accounts', endpoint('runtime_account_list', () => ({})));
+  // What the agent launch dialog may offer: engines, CLI versions and the account switches. No credential.
+  router.get('/api/v1/agent-launch-options', endpoint('agent_launch_options', () => ({})));
   router.post('/api/v1/runtime-accounts', endpoint('runtime_account_create', (request) => RuntimeAccountCreateInputSchema.parse(request.body)));
   router.post('/api/v1/runtime-accounts/:connectionId/revoke', endpoint('runtime_account_revoke', (request) => RuntimeAccountRevisionInputSchema.parse(withPathIds(request.body, { connectionId: internalId('acct').parse(request.params.connectionId) }))));
   router.delete('/api/v1/runtime-accounts/:connectionId', endpoint('runtime_account_delete', (request) => RuntimeAccountRevisionInputSchema.parse(withPathIds(request.body, { connectionId: internalId('acct').parse(request.params.connectionId) }))));

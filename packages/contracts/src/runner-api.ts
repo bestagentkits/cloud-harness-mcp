@@ -624,6 +624,20 @@ export const AgentGovernedRunSchema = z.object({
   }).strict().optional()
 }).strict();
 
+/**
+ * What a managed CLI run ran on (ADR 0015 decision 7): the CLI version and adapter revision recorded
+ * at spawn, the credential mode, and the opaque runtime account it ran on (its native login, or the
+ * account admission admitted for an API-key run; null without one). No path or credential.
+ */
+export const AgentRunRecordViewSchema = z.object({
+  runtime: z.enum(['codex', 'claude-code']),
+  cliVersion: z.string().regex(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,64})?$/u),
+  adapterRevision: z.number().int().min(1).max(1_000_000),
+  credentialMode: z.enum(['api-key', 'native-subscription']),
+  // The account id pattern of `AccountConnectionIdSchema`, which imports this module.
+  accountConnectionId: z.string().regex(/^acct_[A-Za-z0-9_-]{20,80}$/u).nullable()
+}).strict();
+
 export const AgentLiveStatusDataSchema = z.object({
   agentId: AgentIdSchema,
   workspaceId: WorkspaceIdSchema,
@@ -654,6 +668,8 @@ export const AgentLiveStatusDataSchema = z.object({
   continuedFrom: AgentIdSchema.nullable().optional(),
   // Present only for an agent on a runtime other than the default pi-coding engine.
   runtime: AgentRuntimeKindSchema.optional(),
+  // Present only for a managed CLI run, which records what it ran on at spawn.
+  runRecord: AgentRunRecordViewSchema.optional(),
   // Present only for an agent spawned with a capability preset.
   governedRun: AgentGovernedRunSchema.optional(),
   // Present while the agent waits for an owner approval (status WAITING_FOR_HUMAN).
