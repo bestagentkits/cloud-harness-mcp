@@ -1,3 +1,10 @@
+# [2.9.0-beta.7](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.6...v2.9.0-beta.7) (2026-12-16)
+
+
+### Features
+
+* **github_read:** read a principal-authorized repository without a workspace ([#843](https://github.com/bestagentkits/cloud-harness-mcp/issues/843)) ([98d62e3](https://github.com/bestagentkits/cloud-harness-mcp/commit/98d62e3ff9f79068261f4fceb80842a803724f01))
+
 # [2.9.0-beta.6](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.5...v2.9.0-beta.6) (2026-12-15)
 
 
