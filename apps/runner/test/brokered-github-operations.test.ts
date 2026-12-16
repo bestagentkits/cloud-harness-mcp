@@ -1189,6 +1189,28 @@ describe('agent github_read through the proxy', () => {
     expect(broker.mintPrincipalRepositoryScopedToken).not.toHaveBeenCalled();
   });
 
+  it('lets an agent batch its own workspace repository in one helper with a read-scoped credential', async () => {
+    const values = fixture();
+    const service = new WorkspaceService(values.config, values.store, values.metadata, values.installations) as unknown as AgentProxy;
+    broker.mintPrincipalRepositoryScopedToken.mockResolvedValueOnce(mintedToken('contents-read-token', { contents: 'read' }));
+    const commit = 'c'.repeat(40);
+    const content = Buffer.from('hi').toString('base64');
+    docker.ghQueue = [{
+      stdout: JSON.stringify({
+        repository: { id: 7, fullName: 'o/r', headSha: commit }, commitSha: commit,
+        items: [{ status: 'ok', output: { exists: true, commitSha: commit, type: 'file', sha: 'b'.repeat(40), size: 2, encoding: 'base64', content } }]
+      }),
+      stderr: '', exitCode: 0, truncated: false
+    }];
+    const result = await service.executeAgentProxy(agentRequest(values, { action: 'batch_read', items: [{ action: 'file_read', path: 'a.ts' }] })) as { ok: boolean; data: { output: string } };
+    expect(result.ok).toBe(true);
+    expect(JSON.parse(result.data.output).items[0]).toMatchObject({ ok: true, result: { content: 'hi', commitSha: commit } });
+    expect(broker.mintPrincipalRepositoryScopedToken).toHaveBeenCalledWith(expect.objectContaining({ requiredPermission: 'read', permissionScope: 'contents' }));
+    const helperRuns = docker.runDocker.mock.calls.filter(([args]) => args.includes('/opt/harness/gh-helper.sh'));
+    expect(helperRuns).toHaveLength(1);
+    expect(helperRuns[0]![0]).toContain('batch_read');
+    expect(helperRuns[0]![0]).not.toContain('GH_REPOSITORY_IDENTITY=required');
+  });
   it('refuses a read once the agent lost its workspace fence', async () => {
     const values = fixture();
     const service = new WorkspaceService(values.config, values.store, values.metadata, values.installations) as unknown as AgentProxy;

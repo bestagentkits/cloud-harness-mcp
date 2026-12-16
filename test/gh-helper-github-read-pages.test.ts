@@ -387,3 +387,120 @@ describe('gh-helper code_search', () => {
     expect(limited.stderr).toContain('secondary rate limit');
   });
 });
+
+describe('gh-helper batch_read', () => {
+  const max = '4194304';
+  const repositoryJson = '{"id":4242,"fullName":"acme/widgets","defaultBranch":"main","visibility":"private"}';
+  /** A gh stand-in: repository metadata, the revision resolving to `commit`, and one GraphQL answer per path. */
+  const stub = (files: Record<string, string>, extra = '') => [
+    'case "$*" in',
+    `  *"repos/{owner}/{repo}/commits/"*) echo '${commit}';;`,
+    `  *"repos/{owner}/{repo} --jq"*) echo '${repositoryJson}';;`,
+    ...Object.entries(files).map(([path, answer]) => `  *graphql*"path=${path} "*) ${answer};;`),
+    `  *"git/blobs/${blob}"*) echo '{"content":"aGkK\\n","encoding":"base64","size":3}';;`,
+    extra,
+    'esac'
+  ].join('\n');
+  const fileAt = `echo '{"data":{"repository":{"object":{"oid":"${commit}","file":{"mode":33188,"oid":"${blob}","object":{"byteSize":3}}}}}}'`;
+  const items = (...paths: string[]) => JSON.stringify(paths.map((path) => ({ action: 'file_read', path })));
+
+  it('resolves the revision once and reads every item at that commit in one helper run', () => {
+    const result = run(['batch_read', 'main', max, cap, items('a.ts', 'b c.ts')], stub({ 'a.ts': fileAt, 'b c.ts': fileAt }));
+    expect(result.status).toBe(0);
+    const out = JSON.parse(result.stdout);
+    expect(out).toMatchObject({ commitSha: commit, repository: { id: 4242, revision: 'main', headSha: commit } });
+    expect(out.items).toEqual([
+      { status: 'ok', output: { commitSha: commit, exists: true, type: 'file', sha: blob, size: 3, encoding: 'base64', content: 'aGkK\n' } },
+      { status: 'ok', output: expect.objectContaining({ commitSha: commit, sha: blob }) }
+    ]);
+    // Every item names the resolved commit, never the moving branch.
+    const graphqlCalls = result.calls.filter((call) => call.includes('graphql'));
+    expect(graphqlCalls).toHaveLength(2);
+    for (const call of graphqlCalls) expect(call).toContain(`expression=${commit}^{commit}`);
+  });
+
+  it('keeps one failing item to itself, and skips items once the batch download cap is used', () => {
+    const failing = run(['batch_read', '', max, cap, items('a.ts', 'bad.ts', 'b.ts')],
+      stub({ 'a.ts': fileAt, 'bad.ts': 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 1', 'b.ts': fileAt }));
+    expect(failing.status).toBe(0);
+    const out = JSON.parse(failing.stdout);
+    expect(out.items.map((item: { status: string }) => item.status)).toEqual(['ok', 'error', 'ok']);
+    expect(out.items[1]).toMatchObject({ exitCode: 1, stderr: expect.stringContaining('rate limit') });
+    expect(failing.stderr).toBe('');
+
+    const capped = run(['batch_read', 'main', max, '150', items('a.ts', 'b.ts', 'c.ts')], stub({ 'a.ts': fileAt, 'b.ts': fileAt, 'c.ts': fileAt }));
+    expect(capped.status).toBe(0);
+    expect(JSON.parse(capped.stdout).items.map((item: { status: string }) => item.status)).toEqual(['ok', 'skipped', 'skipped']);
+  });
+
+  it('runs inside the identity check: the identity line first, item stderr kept out, and the id verified again after', () => {
+    const files = { 'a.ts': fileAt, 'bad.ts': 'echo "gh: Not Found (HTTP 404) bad.ts GITHUB_REPOSITORY_MOVED: x" >&2; exit 1' };
+    const result = run(['batch_read', 'main', max, cap, items('a.ts', 'bad.ts')], stub(files).replace('case "$*" in', 'case "$*" in\n  *"--jq .id"*) echo 4242;;'), { GH_REPOSITORY_IDENTITY: 'required' });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe('GITHUB_REPOSITORY_IDENTITY: {"id":4242,"fullName":"acme/widgets"}\n');
+    const out = JSON.parse(result.stdout);
+    expect(out.items.map((item: { status: string }) => item.status)).toEqual(['ok', 'error']);
+    expect(out.items[1].stderr).toContain('HTTP 404');
+    // The preflight, the batch's own repository read, and the re-check after the read: one identity before and one after.
+    const repositoryReads = result.calls.filter((call) => call[1] === 'repos/{owner}/{repo}');
+    expect(repositoryReads.map((call) => call[3])).toEqual(['{ id, fullName: .full_name }', expect.stringContaining('defaultBranch'), '.id']);
+
+    const changed = run(['batch_read', 'main', max, cap, items('a.ts')], stub({ 'a.ts': fileAt }).replace('case "$*" in', 'case "$*" in\n  *"--jq .id"*) echo 9999;;'), { GH_REPOSITORY_IDENTITY: 'required' });
+    expect(changed.status).toBe(5);
+    expect(changed.stdout).toBe('');
+  });
+  it('counts downloaded bytes, failed items included, and starts no item once they reach the cap', () => {
+    const big = `echo '${JSON.stringify({ errors: [{ message: 'x'.repeat(600) }] })}'; echo "gh: GraphQL error" >&2; exit 1`;
+    const result = run(['batch_read', 'main', max, '500', items('bad.ts', 'a.ts')], stub({ 'bad.ts': big, 'a.ts': fileAt }));
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).items).toEqual([
+      expect.objectContaining({ status: 'error' }), { status: 'skipped', reason: 'download_cap' }
+    ]);
+    expect(result.calls.filter((call) => call.includes('path=a.ts'))).toHaveLength(0);
+  });
+
+  const startedAgo = (seconds: number) => ({ CHM_HELPER_STARTED: String(Math.floor(Date.now() / 1000) - seconds) });
+
+  it('starts no item 40 seconds after the helper started, and fails retryably when the re-check has no time left', () => {
+    const late = run(['batch_read', 'main', max, cap, items('a.ts')], stub({ 'a.ts': fileAt }), startedAgo(45));
+    expect(late.status).toBe(0);
+    expect(JSON.parse(late.stdout).items).toEqual([{ status: 'skipped', reason: 'time' }]);
+
+    // Too late to even resolve the revision: the batch fails retryably before reading anything.
+    const resolve = run(['batch_read', 'main', max, cap, items('a.ts')], stub({ 'a.ts': fileAt }), startedAgo(55));
+    expect(resolve.status).toBe(1);
+    expect(resolve.stdout).toBe('');
+    expect(resolve.stderr).toContain('ran out of time; temporary failure');
+  });
+
+  it('withholds the batch when the identity re-check cannot finish before its deadline', () => {
+    const recheck = run(['batch_read', 'main', max, cap, items('a.ts')], stub({ 'a.ts': fileAt }).replace('case "$*" in', 'case "$*" in\n  *"--jq .id"*) sleep 30;;'),
+      { GH_REPOSITORY_IDENTITY: 'required', ...startedAgo(47) });
+    expect(recheck.status).toBe(1);
+    expect(recheck.stdout).toBe('');
+    expect(recheck.stderr).toContain('ran out of time; temporary failure');
+  }, 25_000);
+
+  it('stops an item still running at the item deadline with timeout\'s exit 124', () => {
+    const result = run(['batch_read', 'main', max, cap, items('slow.ts')], stub({ 'slow.ts': 'sleep 30' }), startedAgo(39));
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).items).toEqual([expect.objectContaining({ status: 'error', exitCode: 124 })]);
+  }, 20_000);
+  it('fails the whole batch with GitHub\'s error when the revision does not resolve', () => {
+    const result = run(['batch_read', 'nope', max, cap, items('a.ts')],
+      ['case "$*" in', '  *"commits/"*) echo "gh: No commit found for SHA: nope (HTTP 422)" >&2; exit 1;;', `  *) echo '${repositoryJson}';;`, 'esac'].join('\n'));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('HTTP 422');
+    expect(result.stdout).toBe('');
+  });
+
+  it('refuses malformed batches before calling gh', () => {
+    const many = JSON.stringify(Array.from({ length: 21 }, () => ({ action: 'file_read', path: 'a' })));
+    for (const batch of ['[]', 'not json', many, '[{"action":"code_search","query":"x"}]', '[{"action":"file_read"}]', '[{"action":"tree_list","maxEntries":"x"}]']) {
+      const refused = run(['batch_read', 'main', max, cap, batch]);
+      expect(refused.status, batch).toBe(1);
+      expect(refused.calls).toHaveLength(0);
+    }
+    expect(run(['batch_read', '--x', max, cap, items('a')]).calls).toHaveLength(0);
+  });
+});
