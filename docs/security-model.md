@@ -3000,9 +3000,19 @@ negative tests in
   the connection id, grant revision, grantee and project. They never include
   a secret.
 
-There is no member or team entity yet. A grant names the grantee's principal
-id directly. This release exposes no MCP tool or Dashboard surface for grants;
-the Dashboard UI is tracked as #397 PR 5.
+Limits of this release:
+
+- There is no member or team entity yet. A grant names the grantee's
+  principal id directly.
+- No run can use an organization connection yet. `agent_spawn` accepts only a
+  native-login `accountConnectionId`, and no caller supplies a run's project to
+  the broker. Grant resolution becomes reachable with account admission
+  (ADR 0016 phase 3). Until then, the cancel path ends only native-login runs,
+  so a grant revocation has no running agent to end.
+- Revoking one project grant ends the member's agents on that connection in
+  every project, because a run does not record the project it was admitted in.
+- There is no MCP tool or Dashboard surface for grants. The Dashboard UI is
+  tracked as #397 PR 5.
 
 ### Agent tool effect receipts
 

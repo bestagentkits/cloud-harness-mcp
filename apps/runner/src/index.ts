@@ -123,7 +123,13 @@ const artifacts = new ArtifactStore(store.database, {
 const gatewayControl = config.agents ? new DockerAgentGatewayControl(config.agentGatewayContainer) : undefined;
 const modelProfiles = keyring ? new ModelProfileStateRepository(store.database, keyring) : undefined;
 // Built only when the owner enabled native subscription login for a runtime (ADR 0016 section 1a).
-const nativeLogin = config.agents ? nativeLoginWiring(config.agents, store.database, modelProfiles, store.instanceId()) : undefined;
+const nativeLogin = config.agents
+  ? nativeLoginWiring(config.agents, store.database, modelProfiles, store.instanceId(), {
+    record: (principalId, action, subjectId, generation, details) => {
+      metadata.recordAudit(principalId, action, 'runtime_account_connection', subjectId, generation, details);
+    }
+  })
+  : undefined;
 // The catalog lives in the control service, which is built after the workspace service, so the lookup binds late.
 const catalogLookup: { capabilities?: (provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined } = {};
 const service = new WorkspaceService(config, store, metadata, githubInstallations, githubBinding, artifacts, {

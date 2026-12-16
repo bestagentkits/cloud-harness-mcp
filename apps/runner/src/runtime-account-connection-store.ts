@@ -254,32 +254,31 @@ export class RuntimeAccountConnectionStore {
     if (!projectInScope(current, projectId)) {
       throw new HarnessError('INVALID_INPUT', 'the grant project is outside the connection scope', 400, false);
     }
-    return this.inTransaction(() => {
+    const next = this.inTransaction(() => {
       const stamp = this.now();
       const inserted = this.database.prepare(`INSERT OR IGNORE INTO runtime_account_grants
         (connection_id, grantee_principal_id, project_id, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)`)
         .run(current.connectionId, grantee, projectId, principalId, stamp);
-      if (Number(inserted.changes) === 0) return current;
-      const next = this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: stamp });
-      this.audit?.record(principalId, 'runtime_account.grant_created', current.connectionId, next.grantRevision, { granteePrincipalId: grantee, projectId });
-      return next;
+      if (Number(inserted.changes) === 0) return undefined;
+      return this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: stamp });
     });
+    if (!next) return current;
+    this.recordAudit(principalId, 'runtime_account.grant_created', next, { granteePrincipalId: grantee, projectId });
+    return next;
   }
 
   /** Revokes one member grant and bumps the grant revision. A grant that does not exist reads as NOT_FOUND. */
   revokeGrant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
     const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
-    return this.inTransaction(() => {
+    const next = this.inTransaction(() => {
       const removed = this.database.prepare(`DELETE FROM runtime_account_grants
         WHERE connection_id = ? AND grantee_principal_id = ? AND project_id = ?`)
         .run(current.connectionId, input.granteePrincipalId, input.projectId);
       if (Number(removed.changes) === 0) throw new HarnessError('NOT_FOUND', 'runtime account grant was not found', 404, false);
-      const next = this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: this.now() });
-      this.audit?.record(principalId, 'runtime_account.grant_revoked', current.connectionId, next.grantRevision, {
-        granteePrincipalId: input.granteePrincipalId, projectId: input.projectId
-      });
-      return next;
+      return this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: this.now() });
     });
+    this.recordAudit(principalId, 'runtime_account.grant_revoked', next, { granteePrincipalId: input.granteePrincipalId, projectId: input.projectId });
+    return next;
   }
 
   /**
@@ -287,18 +286,18 @@ export class RuntimeAccountConnectionStore {
    * affected connection's grant revision. Returns the connections that lost a grant.
    */
   removeMember(principalId: string, granteePrincipalId: string): AccountConnection[] {
-    return this.inTransaction(() => {
-      const affected: AccountConnection[] = [];
+    const affected = this.inTransaction(() => {
+      const changed: AccountConnection[] = [];
       for (const connection of this.list(principalId)) {
         const removed = this.database.prepare('DELETE FROM runtime_account_grants WHERE connection_id = ? AND grantee_principal_id = ?')
           .run(connection.connectionId, granteePrincipalId);
         if (Number(removed.changes) === 0) continue;
-        const next = this.write(principalId, connection, { ...connection, grantRevision: connection.grantRevision + 1, updatedAt: this.now() });
-        this.audit?.record(principalId, 'runtime_account.member_removed', connection.connectionId, next.grantRevision, { granteePrincipalId });
-        affected.push(next);
+        changed.push(this.write(principalId, connection, { ...connection, grantRevision: connection.grantRevision + 1, updatedAt: this.now() }));
       }
-      return affected;
+      return changed;
     });
+    for (const connection of affected) this.recordAudit(principalId, 'runtime_account.member_removed', connection, { granteePrincipalId });
+    return affected;
   }
 
   /** One owned connection, refused with CONFLICT unless it is still at the expected grant revision. */
@@ -362,6 +361,18 @@ export class RuntimeAccountConnectionStore {
       throw new HarnessError('CONFLICT', 'runtime account connection changed concurrently', 409, true);
     }
     return record;
+  }
+
+  /**
+   * Audits a committed change. It runs after the commit, because the audit trail may live on
+   * another database connection, and an audit failure never undoes a committed revocation.
+   */
+  private recordAudit(principalId: string, action: string, connection: AccountConnection, details: Record<string, string | number>): void {
+    try {
+      this.audit?.record(principalId, action, connection.connectionId, connection.grantRevision, details);
+    } catch {
+      // The change stands; the audit sink reports its own failures.
+    }
   }
 
   private inTransaction<T>(write: () => T): T {

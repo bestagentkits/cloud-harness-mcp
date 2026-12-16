@@ -3,7 +3,7 @@ import { HarnessError, ManagedCliRuntimeIdSchema, RuntimeAccountFlagsSchema, typ
 import type { AgentNativeLoginPort } from './agent-manager.js';
 import { CredentialBroker, type ModelCredentialResolver } from './credential-broker.js';
 import { NativeLoginEgress } from './native-login-egress.js';
-import { RuntimeAccountConnectionStore, type ModelCredentialLookup } from './runtime-account-connection-store.js';
+import { RuntimeAccountConnectionStore, type ModelCredentialLookup, type RuntimeAccountAuditSink } from './runtime-account-connection-store.js';
 
 /** The uid and gid every agent container runs as (`agent-launcher.ts`); a mounted home is handed to it. */
 const AGENT_CONTAINER_IDENTITY = Object.freeze({ uid: 10001, gid: 10001 });
@@ -23,7 +23,8 @@ export function nativeLoginWiring(
   agents: RunnerAgentsConfig,
   database: DatabaseSync,
   credentials: (ModelCredentialResolver & ModelCredentialLookup) | undefined,
-  instanceId: string
+  instanceId: string,
+  audit?: RuntimeAccountAuditSink | undefined
 ): NativeLoginWiring | undefined {
   const flags = RuntimeAccountFlagsSchema.parse({
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
@@ -31,7 +32,7 @@ export function nativeLoginWiring(
   if (!flags.nativeSubscriptionAuth.codex && !flags.nativeSubscriptionAuth['claude-code']) return undefined;
   if (!credentials) throw new Error('native subscription login needs the model credential store (MODEL_CREDENTIAL_KEYRING)');
   const broker = new CredentialBroker({
-    connections: new RuntimeAccountConnectionStore(database, credentials),
+    connections: new RuntimeAccountConnectionStore(database, credentials, Date.now, audit),
     credentials,
     nativeHomeRoot: agents.nativeLoginHomeRoot,
     flags,

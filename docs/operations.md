@@ -539,7 +539,8 @@ per connection and runtime.
 
 Member grants on organization connections live in the
 `runtime_account_grants` table of the runner state database. The runner
-creates the table on startup. Organization connections are rows in
+creates the table with the connection table, which in this release happens
+only when a native login flag is on. Organization connections are rows in
 `runtime_account_connections` with `organization` ownership. Back up the state
 database before upgrading, as in [Backup and restore](#backup-and-restore).
 
