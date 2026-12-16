@@ -1,3 +1,10 @@
+# [2.9.0-beta.11](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.10...v2.9.0-beta.11) (2026-12-16)
+
+
+### Features
+
+* **github-read:** numeric repository id, repository_info, and recursive tree_list ([#850](https://github.com/bestagentkits/cloud-harness-mcp/issues/850)) ([0fee64f](https://github.com/bestagentkits/cloud-harness-mcp/commit/0fee64f0d2a54d26105acb0227d7b5323b3f4c8b)), closes [#helper](https://github.com/bestagentkits/cloud-harness-mcp/issues/helper)
+
 # [2.9.0-beta.10](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.9...v2.9.0-beta.10) (2026-12-16)
 
 
