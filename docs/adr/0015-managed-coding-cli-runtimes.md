@@ -137,8 +137,22 @@ build argument (default `false`) installs the CLIs from
 and smoke-checks `--version` against the manifest without network. The
 runner's `assertManagedCliVersionSupported` guard is provided for the session
 adapters (PR 4), whose version probe will call it before a session starts;
-nothing calls it yet. The CLIs stay disabled and outside the public runtime kinds. The
-remaining parts of #397 are encrypted runtime credentials,
+nothing calls it yet. The CLIs stay disabled and outside the public runtime kinds.
+
+Runtime credentials followed, runner-side only. `RuntimeAccountConnectionStore`
+(`apps/runner/src/runtime-account-connection-store.ts`) keeps per-owner
+`AccountConnection` records with no secret column; an API-key connection
+references a credential in the existing encrypted model credential store, so
+no new ciphertext or rekey path was added. `CredentialBroker`
+(`apps/runner/src/credential-broker.ts`) resolves an API-key connection for the
+Model Gateway as a redacted value, derives status only from provider checks,
+refuses revoked, disabled and other owners' connections, and, only when the
+per-runtime `nativeSubscriptionAuth` flag is on, produces and removes one
+isolated credential home per connection. Organization credentials are refused
+until member grants exist. Nothing wires the broker into an operation yet, so
+no reachable behaviour or credential surface changes; the
+`docs/security-model.md` and `AGENTS.md` exception for decision 6b lands with
+the session adapters that mount the home. The remaining parts of #397 are
 session adapters (public kinds plus flags), Dashboard and MCP surfaces, and the
 upstream watcher with upgrade canary and rollback.
 
