@@ -1,3 +1,11 @@
+# [2.9.0-beta.18](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.17...v2.9.0-beta.18) (2026-12-16)
+
+
+### Features
+
+* **runner:** quota-aware runtime account admission (ADR 0016 phase 3) ([#867](https://github.com/bestagentkits/cloud-harness-mcp/issues/867)) ([ff9a55e](https://github.com/bestagentkits/cloud-harness-mcp/commit/ff9a55e3c097f5ba53264064bb57f9edc633da3d)), closes [#717](https://github.com/bestagentkits/cloud-harness-mcp/issues/717)
+* **runtimes:** managed CLI version tracking, canary and rollback ([#866](https://github.com/bestagentkits/cloud-harness-mcp/issues/866)) ([f628845](https://github.com/bestagentkits/cloud-harness-mcp/commit/f6288459883159643bba2d8ef15cd8d734c4e303))
+
 # [2.9.0-beta.17](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.16...v2.9.0-beta.17) (2026-12-16)
 
 
