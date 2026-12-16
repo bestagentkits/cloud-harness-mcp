@@ -799,6 +799,68 @@ describe('Brokered GitHub Issues and Pull Request Operations', () => {
       await expect(service.execute(principalSelector, 'github_action', { workspaceId, action: 'pr_diff', prNumber: 15 })).rejects.toThrow();
       expect(broker.mintPrincipalRepositoryScopedToken).not.toHaveBeenCalled();
     });
+
+    it('reads pr_diff and file_read from a non-primary repository and binds paging cursors to the selected repository', async () => {
+      const { config, store, installations, record, principalId, principalSelector } = fixture();
+      const multiId = `ws_${'d'.repeat(24)}`;
+      const multiPath = join(config.jobsRoot, multiId);
+      mkdirSync(join(multiPath, 'repo'), { recursive: true });
+      mkdirSync(join(multiPath, 'repo', 'repos', 'api'), { recursive: true });
+      mkdirSync(join(multiPath, 'repo', 'repos', 'docs'), { recursive: true });
+      const docsUrl = 'https://github.com/bestagentkits/cloud-harness-docs.git';
+      installations.replaceVerified(principalId, {
+        appId: 123,
+        installationId: 888,
+        accountId: 789,
+        accountLogin: 'bestagentkits',
+        status: 'active',
+        repositories: [
+          { owner: 'bestagentkits', repository: 'cloud-harness-mcp', contents: 'write' },
+          { owner: 'bestagentkits', repository: 'cloud-harness-docs', contents: 'read' }
+        ]
+      }, 1_000);
+      store.admit({ ...record, id: multiId, idempotencyKey: 'gh-ops-multi', workspacePath: multiPath }, 5, [
+        { id: `repo_${'1'.repeat(32)}`, workspaceId: multiId, alias: 'api', repositoryUrl: record.repositoryUrl, repositoryRef: null, access: 'read-write', position: 0, isPrimary: true },
+        { id: `repo_${'2'.repeat(32)}`, workspaceId: multiId, alias: 'docs', repositoryUrl: docsUrl, repositoryRef: null, access: 'read-only', position: 1, isPrimary: false }
+      ]);
+      const service = new WorkspaceService(config, store, undefined, installations);
+
+      broker.mintPrincipalRepositoryScopedToken.mockResolvedValue(mintedToken('docs-pr-token', { pull_requests: 'read' }));
+      docker.ghQueue = [stoppedAtCap, helperCapExceeded, ok(diffPayload(changed(1), 40))];
+      const firstPage = await service.execute(principalSelector, 'github_read', { workspaceId: multiId, repositoryId: 'docs', action: 'pr_diff', prNumber: 15 });
+      expect(firstPage.ok).toBe(true);
+      expect(broker.mintPrincipalRepositoryScopedToken.mock.calls[0]?.[0]).toMatchObject({
+        repositoryUrl: new URL(docsUrl),
+        permissionScope: 'pull_requests',
+        requiredPermission: 'read'
+      });
+      const page = JSON.parse((firstPage.data as { output: string }).output);
+      expect(page.nextCursor).toEqual(expect.any(String));
+
+      // Cursor from docs cannot be replayed against the primary repository.
+      await expect(
+        service.execute(principalSelector, 'github_read', { workspaceId: multiId, repositoryId: 'api', action: 'pr_diff', prNumber: 15, cursor: page.nextCursor })
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+
+      // Cursor works on the same non-primary repository.
+      docker.ghQueue = [ok(diffPayload(changed(2, 'g'), 40))];
+      const secondPage = await service.execute(principalSelector, 'github_read', { workspaceId: multiId, repositoryId: 'docs', action: 'pr_diff', prNumber: 15, cursor: page.nextCursor });
+      expect(secondPage.ok).toBe(true);
+      expect(JSON.parse((secondPage.data as { output: string }).output)).toMatchObject({ startIndex: 1 });
+
+      // file_read also targets the non-primary repository.
+      broker.mintPrincipalRepositoryScopedToken.mockClear();
+      broker.mintPrincipalRepositoryScopedToken.mockResolvedValue(mintedToken('docs-contents-token', { contents: 'read' }));
+      docker.ghQueue = [ok(JSON.stringify({ exists: true, commitSha: head, type: 'file', sha: 'd'.repeat(40), size: 5, encoding: 'base64', content: Buffer.from('docs\n').toString('base64') }))];
+      const file = await service.execute(principalSelector, 'github_read', { workspaceId: multiId, repositoryId: 'docs', action: 'file_read', path: 'README.md', sha: head });
+      expect(file.ok).toBe(true);
+      expect(broker.mintPrincipalRepositoryScopedToken.mock.calls[0]?.[0]).toMatchObject({
+        repositoryUrl: new URL(docsUrl),
+        permissionScope: 'contents',
+        requiredPermission: 'read'
+      });
+      expect(JSON.parse((file.data as { output: string }).output)).toMatchObject({ contentStatus: 'text', content: 'docs\n', commitSha: head });
+    });
   });
 
   it('keeps accepting the new history actions on github_action for compatibility', async () => {
