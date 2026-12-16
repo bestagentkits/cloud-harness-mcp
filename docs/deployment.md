@@ -424,6 +424,19 @@ rollback must remove those routes, restore the printed backup path to
 nginx; normal application rollback can leave the backward-compatible routes in
 place.
 
+A release rebuilds the agent image without the official Codex and Claude Code
+CLIs unless `AGENT_INCLUDE_MANAGED_CLI_RUNTIMES=true` is in the Compose
+interpolation environment of the deploy, the same route as the durable engine
+in [operations](operations.md#durable-agent-engine); check it with
+`docker compose config`. With it, the image build downloads the exact versions
+pinned in `docker/managed-cli-runtimes/package-lock.json`, verifies their
+integrity hashes and registry signatures, and fails unless each CLI reports a
+version inside `apps/runner/managed-cli-runtimes.json`. The download needs
+registry access only at build time; a running agent never installs or updates
+them. Leave it off until a release ships the session adapters
+([ADR 0015](adr/0015-managed-coding-cli-runtimes.md)): the CLIs add several
+hundred megabytes to the image and nothing can select them yet.
+
 ### MCP gateway release order and schema v6
 
 The gateway introduces metadata schema v6 and a new internal runner operation

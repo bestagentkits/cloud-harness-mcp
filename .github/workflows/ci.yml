@@ -182,6 +182,20 @@ jobs:
             agent-image.tags=cloud-harness-agent-durable:local
             agent-image.cache-from=type=gha,scope=agent-durable
             agent-image.cache-to=type=gha,scope=agent-durable,mode=max
+      # Proves the opt-in managed CLI path: lockfile install, registry signatures and the offline
+      # --version smoke against the manifest. Not loaded and not cached, so the CLIs (several
+      # hundred megabytes) stay out of the layer cache; it reuses the default agent build cache.
+      - name: Build the agent image with the opt-in managed coding CLIs
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e
+        with:
+          source: .
+          files: compose.yaml
+          targets: agent-image
+          load: false
+          set: |
+            agent-image.args.INCLUDE_MANAGED_CLI_RUNTIMES=true
+            agent-image.tags=cloud-harness-agent-managed-cli:local
+            agent-image.cache-from=type=gha,scope=agent
       - name: Verify non-root API runtime dependencies
         run: docker run --rm --entrypoint node cloud-harness-api:local -e "const fs=require('node:fs'); for (const file of ['/app/package.json','/app/apps/api/package.json','/app/apps/api/dashboard/index.html','/app/apps/dashboard/dist/index.html','/app/packages/contracts/package.json','/app/scripts/deploy-canary.mjs','/app/deploy/ingress-proxy.mjs']) fs.accessSync(file, fs.constants.R_OK); import('@cloud-harness/contracts')"
       - run: CLOUD_HARNESS_REQUIRE_DOCKER_TESTS=1 npm run test:docker

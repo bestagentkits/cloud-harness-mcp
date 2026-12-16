@@ -18,7 +18,7 @@ export default tseslint.config(
     ...reactHooks.configs.flat['recommended-latest']
   },
   {
-    files: ['worker/**/*.mjs', 'scripts/**/*.mjs', 'deploy/**/*.mjs', 'apps/dashboard/scripts/**/*.mjs', 'apps/dashboard/e2e/**/*.mjs'],
+    files: ['worker/**/*.mjs', 'scripts/**/*.mjs', 'docker/**/*.mjs', 'deploy/**/*.mjs', 'apps/dashboard/scripts/**/*.mjs', 'apps/dashboard/e2e/**/*.mjs'],
     languageOptions: {
       globals: {
         Buffer: 'readonly',
