@@ -319,6 +319,18 @@ describe('tree_list pages', () => {
     expect(whole).toMatchObject({ path: null, truncated: false, entriesReturned: 3 });
   });
 
+  it('returns the complete listing at exactly its own size and never one byte over any budget', () => {
+    const output = dir(12);
+    const full = shapeTreeListPage({ path: 'src', revision: 'main', limit: 100, output, budgetBytes: 1_000_000 });
+    const fullBytes = Buffer.byteLength(full);
+    expect(JSON.parse(full).truncated).toBe(false);
+    for (let budget = fullBytes - 200; budget <= fullBytes + 5; budget += 1) {
+      const text = shapeTreeListPage({ path: 'src', revision: 'main', limit: 100, output, budgetBytes: budget });
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(budget);
+      expect(JSON.parse(text).truncated).toBe(budget < fullBytes);
+    }
+  });
+
   it('fails with LIMIT_EXCEEDED when not even an empty page fits, and refuses unexpected helper output', () => {
     expect(() => shapeTreeListPage({ path: 'src', revision: 'main', limit: 1, output: dir(1), budgetBytes: 50 })).toThrow(expect.objectContaining({ code: 'LIMIT_EXCEEDED' }));
     expect(() => parseTreeListHelperOutput('{"exists":true,"type":"dir"}')).toThrow(expect.objectContaining({ code: 'UNAVAILABLE' }));

@@ -5857,7 +5857,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     if (options.repositoryIdentity) {
       const moved = result.exitCode === 4 ? GITHUB_REPOSITORY_MOVED_LINE.exec(result.stderr.split('\n', 1)[0] ?? '') : null;
       if (moved) {
-        throw new HarnessError('CONFLICT', `GitHub repository ${repoStr ?? target.repositoryUrl} was renamed or transferred: the name now resolves to ${moved[1]} (repository id ${moved[2]}). Read it by its current name.`, 409, false, {
+        throw new HarnessError('CONFLICT', `REPOSITORY_MOVED: GitHub repository ${repoStr ?? target.repositoryUrl} was renamed or transferred: the name now resolves to ${moved[1]} (repository id ${moved[2]}). Read it by its current name.`, 409, false, {
           reason: 'REPOSITORY_MOVED', operation: `github_read.${action}`, repository: moved[1]!
         });
       }

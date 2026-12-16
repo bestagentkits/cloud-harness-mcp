@@ -379,7 +379,11 @@ describe('github_read with a repository reference', () => {
     }];
 
     await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' }))
-      .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringContaining('new-owner/renamed (repository id 4242)'), details: { reason: 'REPOSITORY_MOVED' } });
+      .rejects.toMatchObject({
+        code: 'CONFLICT', repository: 'new-owner/renamed', details: { reason: 'REPOSITORY_MOVED' },
+        // The reason leads the message because the result envelope carries no reason field.
+        message: expect.stringMatching(/^REPOSITORY_MOVED: .*new-owner\/renamed \(repository id 4242\)/)
+      });
   });
 
   it('reads a moved marker only as the first stderr line of exit 4', async () => {
@@ -430,7 +434,7 @@ describe('github_read with a repository reference', () => {
     docker.repositoryId = 9_999;
     docker.ghQueue = [file];
     await expect(service.execute(alice.selector, 'github_read', { ...read, repository: `${OWNER}/${REPOSITORY}`, cursor: first.nextCursor }))
-      .rejects.toMatchObject({ code: 'CONFLICT', details: { reason: 'REPOSITORY_ID_CHANGED' } });
+      .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringMatching(/^REPOSITORY_ID_CHANGED: /), details: { reason: 'REPOSITORY_ID_CHANGED' } });
   });
 
   it('serves repository_info with the identity of the repository it read', async () => {

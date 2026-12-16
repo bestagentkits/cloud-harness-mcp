@@ -204,6 +204,15 @@ describe('gh-helper repository identity preflight', () => {
     expect(missing.stderr).not.toContain('GITHUB_REPOSITORY_IDENTITY');
   });
 
+  it('holds back gh warnings on success and keeps the gh exit status on failure', () => {
+    const warned = run(['tag_list', '5'], ['case "$*" in', '  *"repos/{owner}/{repo} --jq"*) echo "gh: a newer version is available" >&2; echo \'{"id":7,"fullName":"acme/widgets"}\';;', '  *) echo "[]";;', 'esac'].join('\n'), identity);
+    expect(warned.status).toBe(0);
+    expect(warned.stderr).toBe('GITHUB_REPOSITORY_IDENTITY: {"id":7,"fullName":"acme/widgets"}\n');
+    const limited = run(['tag_list', '5'], 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 2', identity);
+    expect(limited.status).toBe(2);
+    expect(limited.stderr).toContain('rate limit exceeded');
+  });
+
   it('does not run without the flag', () => {
     const result = run(['tag_list', '5'], 'echo "[]"');
     expect(result.status).toBe(0);

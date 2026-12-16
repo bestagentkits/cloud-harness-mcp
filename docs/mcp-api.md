@@ -2320,8 +2320,8 @@ concurrency small: the runner does not queue or limit parallel calls.
 - `github_read` is a read-only, non-destructive tool sharing the same broker
   and handler as `github_action`, restricted to the read actions (`pr_list`,
   `pr_view`, `pr_diff`, `pr_review_threads`, `pr_reviews`, `issue_list`, `issue_view`,
-  `commit_list`, `compare`, `file_read`, `release_list`, `tag_list`, `ref_get`,
-  `commit_status_get`, `check_runs_list`, `workflow_runs_list`, and
+  `commit_list`, `compare`, `file_read`, `tree_list`, `repository_info`,
+  `release_list`, `tag_list`, `ref_get`, `commit_status_get`, `check_runs_list`, `workflow_runs_list`, and
   `workflow_run_view`). It exists because MCP client approval prompts key off tool-level
   annotations: `github_action` is annotated destructive as a whole (there is no
   per-action server approval gate), so every action on it — including reads —
@@ -2329,8 +2329,8 @@ concurrency small: the runner does not queue or limit parallel calls.
   which clients may use to group it or let the user pre-allow it; whether and how
   often a client prompts is the client's decision, not a server guarantee. Prefer
   `github_read` for any read; `github_action` still accepts the older read actions
-  for backward compatibility, but `pr_diff` and `file_read` exist only on
-  `github_read`. `commit_list` supports `limit`, `sha`, `path`, `since`, and
+  for backward compatibility, but `pr_diff`, `file_read`, `tree_list`, and
+  `repository_info` exist only on `github_read`. `commit_list` supports `limit`, `sha`, `path`, `since`, and
   `until` filters; `compare` returns commits and a changed-file summary (no patch
   text) between `base` and `head`. `workspace_capabilities` reports the current
   read/gated split under `githubActions`.
@@ -2431,9 +2431,9 @@ concurrency small: the runner does not queue or limit parallel calls.
     before the action runs, in the same container and with the same credential.
     GitHub answers a renamed or transferred repository's old name with a
     redirect to the new one; the harness does not follow it. When the name now
-    resolves to another full name, the read fails with `CONFLICT` (reason
-    `REPOSITORY_MOVED`) naming the current full name and id; read it again by
-    that name. A helper image without this preflight fails closed with a
+    resolves to another full name, the read fails with `CONFLICT`: its message
+    starts with `REPOSITORY_MOVED:` and names the current full name and id, and
+    `error.repository` carries that full name; read it again by that name. A helper image without this preflight fails closed with a
     retryable `UNAVAILABLE`. Cite `githubRepositoryId` rather than the name when
     a reference must survive a rename.
   - Commit pinning is the action's own: `file_read` reports the resolved
@@ -2442,8 +2442,8 @@ concurrency small: the runner does not queue or limit parallel calls.
     of mixing revisions. Cursors are bound to the principal and carry the
     numeric repository id: a cursor continues under the repository's new name
     after a rename, a cursor whose id differs from the one the name resolves to
-    now (a name re-registered after a transfer) fails with `CONFLICT` (reason
-    `REPOSITORY_ID_CHANGED`), and a cursor from another principal or from a
+    now (a name re-registered after a transfer) fails with `CONFLICT` whose
+    message starts with `REPOSITORY_ID_CHANGED:`, and a cursor from another principal or from a
     workspace is refused with `INVALID_INPUT`.
   - GitHub failures keep their typed codes (`GITHUB_RATE_LIMITED` with
     `retryable` and `retryAfterMs`, `NOT_FOUND`, `LIMIT_EXCEEDED`); an App mint

@@ -135,7 +135,7 @@ const isRepositoryId = (value: unknown): boolean => value === undefined || (type
  */
 export function assertCursorRepository(cursor: { r?: number } | undefined, repositoryId: number | undefined): void {
   if (cursor === undefined || cursor.r === repositoryId) return;
-  throw new HarnessError('CONFLICT', `this cursor was issued for GitHub repository id ${cursor.r ?? 'of a workspace'}, but the repository now resolves to id ${repositoryId ?? 'unknown'}; read it again without a cursor`, 409, false, { reason: 'REPOSITORY_ID_CHANGED' });
+  throw new HarnessError('CONFLICT', `REPOSITORY_ID_CHANGED: this cursor was issued for GitHub repository id ${cursor.r ?? 'of a workspace'}, but the repository now resolves to id ${repositoryId ?? 'unknown'}; read it again without a cursor`, 409, false, { reason: 'REPOSITORY_ID_CHANGED' });
 }
 
 /** Reads a pr_diff cursor; it must belong to the same scope and pull request. Head and base are checked against GitHub later. */
@@ -445,8 +445,9 @@ export function shapeTreeListPage(input: {
       entries
     });
   };
-  // Serialized with byteLimit true, the longer spelling, and the largest count, so the final page never grows.
-  let used = byteLength(render([], true)) + String(output.entries.length).length;
+  // Measured with byteLimit false, the longer spelling, and with every entry's count in place of the empty page's "0",
+  // so the page that keeps every entry is exactly this size plus its entries, and a cut page only shrinks.
+  let used = byteLength(render([], false)) - 1 + String(output.entries.length).length;
   if (used > budgetBytes) throw budgetTooSmall(budgetBytes);
   const kept: typeof output.entries = [];
   for (const entry of output.entries) {

@@ -107,7 +107,17 @@ MOVED_MARKER=GITHUB_REPOSITORY_MOVED
 # a renamed or transferred repository's old name by redirecting to the new one, and gh follows that redirect,
 # so a full name that differs from GH_REPO means the name moved: the read is refused instead of following it.
 if [ "${GH_REPOSITORY_IDENTITY:-}" = "required" ]; then
-  identity=$(gh api "repos/{owner}/{repo}" --jq '{ id, fullName: .full_name }')
+  # gh's stderr is held back on success, so a warning can never precede the identity line the runner reads.
+  identity_errors=$(mktemp)
+  set +e
+  identity=$(gh api "repos/{owner}/{repo}" --jq '{ id, fullName: .full_name }' 2>"$identity_errors")
+  status=$?
+  set -e
+  if (( status != 0 )); then
+    cat "$identity_errors" >&2
+    exit "$status"
+  fi
+  rm -f "$identity_errors"
   identity_id=$(jq -r '.id' <<<"$identity")
   identity_name=$(jq -r '.fullName' <<<"$identity")
   if ! [[ $identity_id =~ ^[1-9][0-9]{0,18}$ && $identity_name =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
