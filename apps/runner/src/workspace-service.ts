@@ -5583,7 +5583,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       const startIndex = cursor?.i ?? 0;
       const { page, perPage } = codeSearchWindow(startIndex, limit);
       const { result, repositoryIdentity } = await this.runBrokeredGitHubAction(record, 'code_search', [query, String(page), String(perPage), cap], signal, capped);
-      if (!result.ok) return { result: codeSearchRateLimitUnavailable(result), ...withIdentity(repositoryIdentity) };
+      if (!result.ok) return { result, ...withIdentity(repositoryIdentity) };
       const output = shapeCodeSearchPage({
         scope, query, limit, startIndex, cursor, output: parseCodeSearchHelperOutput(helperStdout(result)), budgetBytes,
         ...(repositoryIdentity ? { repositoryId: repositoryIdentity.id } : {})
@@ -9171,17 +9171,6 @@ type GitHubBrokerTarget = { ownerId: string; repositoryUrl: string; workspace?: 
 
 function workspaceBrokerTarget(record: WorkspaceRecord): GitHubBrokerTarget {
   return { ownerId: record.ownerId, repositoryUrl: record.repositoryUrl, workspace: record };
-}
-
-/**
- * GitHub allows only a few code searches per minute, separately from the general API rate limit. A refusal is
- * a temporary unavailability of the search, so code_search reports it as retryable UNAVAILABLE and keeps the
- * wait the classifier derived.
- */
-function codeSearchRateLimitUnavailable(result: RunnerResponse): RunnerResponse {
-  if (result.error?.code !== 'GITHUB_RATE_LIMITED') return result;
-  const message = `GitHub code search rate limit reached; retry later. ${result.error.message}`.slice(0, 2_000);
-  return { ...result, message, error: { ...result.error, code: 'UNAVAILABLE', message, retryable: true } };
 }
 
 /** github_read actions the runner pages and bounds itself, from helper output read through a download cap. */

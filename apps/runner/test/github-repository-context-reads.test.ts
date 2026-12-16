@@ -658,7 +658,7 @@ describe('github_read with a repository reference', () => {
         .rejects.toMatchObject({ code: 'UNAVAILABLE', message: expect.stringContaining('another repository') });
     });
 
-    it('returns a code search rate limit as a retryable UNAVAILABLE with a retry delay', async () => {
+    it('returns a code search rate limit as the typed retryable GITHUB_RATE_LIMITED, like every read', async () => {
       const { service, principal, grant } = fixture();
       const alice = principal('alice');
       grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
@@ -667,7 +667,7 @@ describe('github_read with a repository reference', () => {
       const result = await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'code_search', query: 'needle' });
       expect(result).toMatchObject({
         ok: false,
-        error: { code: 'UNAVAILABLE', retryable: true, retryAfterMs: expect.any(Number), message: expect.stringContaining('code search rate limit') },
+        error: { code: 'GITHUB_RATE_LIMITED', retryable: true, retryAfterMs: expect.any(Number) },
         data: { repositoryContext: { fullName: `${OWNER}/${REPOSITORY}` } }
       });
     });

@@ -2451,8 +2451,8 @@ concurrency small: the runner does not queue or limit parallel calls.
     that the text is absent. Read a hit with `file_read` at a pinned commit
     (`repository_info` gives the default branch's `headSha`) before citing it.
   - GitHub allows only a few code searches per minute per token, separately from
-    the general API limit. A code search rate limit returns a retryable
-    `UNAVAILABLE` with `retryAfterMs` rather than `GITHUB_RATE_LIMITED`.
+    the general API limit. A code search rate limit returns the same retryable
+    `GITHUB_RATE_LIMITED` with `retryAfterMs` as every other read.
     It mints a `contents: read` token. An executor image without
     `code_search` returns a retryable `UNAVAILABLE` until the image is updated.
 - **Repository-context reads.** `github_read` also takes `repository`
@@ -2494,7 +2494,7 @@ concurrency small: the runner does not queue or limit parallel calls.
     message starts with `REPOSITORY_ID_CHANGED:`, and a cursor from another principal or from a
     workspace is refused with `INVALID_INPUT`.
   - GitHub failures keep their typed codes (`GITHUB_RATE_LIMITED` with
-    `retryable` and `retryAfterMs`, except for `code_search` above, `NOT_FOUND`, `LIMIT_EXCEEDED`); an App mint
+    `retryable` and `retryAfterMs`, `NOT_FOUND`, `LIMIT_EXCEEDED`); an App mint
     failure is raised rather than retried with another credential.
   - Coding agents cannot use it: an agent's `github_read` stays confined to its
     workspace repository (`FORBIDDEN`). `github_action` does not accept it.
