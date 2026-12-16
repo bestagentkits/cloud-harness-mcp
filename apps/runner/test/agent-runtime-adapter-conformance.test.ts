@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AgentRuntimeKindSchema } from '@cloud-harness/contracts';
-import type { AgentStartRecord } from '../src/agent-protocol.js';
-import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
+import { AgentOutputRecordSchema, type AgentInputRecord, type AgentStartRecord } from '../src/agent-protocol.js';
+import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeTransport } from '../src/agent-runtime-adapter.js';
 import { piRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { applySqliteMigrations, SQLITE_MIGRATIONS } from '@earendil-works/pi-durable/storage/sqlite';
 import { openNodeSqliteDatabase } from '@earendil-works/pi-durable/storage/sqlite/node';
@@ -27,6 +27,18 @@ const BASE: AgentStartRecord = {
   },
   limits: { deadlineMs: 1_000, maxEvents: 10, maxOutputBytes: 1_000, maxEventBytes: 100, maxToolResultBytes: 100 }
 };
+
+/** A transport that records what an engine sends, or fails every send as a closed channel does. */
+function transport(fail = false): AgentRuntimeTransport & { sent: AgentInputRecord[] } {
+  const sent: AgentInputRecord[] = [];
+  return {
+    sent,
+    async send(record) {
+      if (fail) throw new Error('agent channel closed');
+      sent.push(record);
+    }
+  };
+}
 
 const dirs: string[] = [];
 const stores: DurableSessionStore[] = [];
@@ -141,6 +153,62 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
     expect(limitExceeded).toBe(false);
   });
 
+  it('probes as available while enabled, without claiming state, and names a lineage native session by its host', async () => {
+    const engine = await build();
+    const probe = await engine.probe();
+    expect(probe).toEqual({ kind: name, available: true });
+    expect(await engine.probe(AGENT)).toEqual({
+      kind: name, available: true, nativeSession: { host: engine.capabilities.sessionHost, lineageRootId: AGENT }
+    });
+    // Probing claims nothing: a run can still open the lineage afterwards.
+    const session = await engine.open(fresh);
+    await session.seal();
+  });
+
+  it('starts a run by delivering exactly its completed start record, and fails when delivery fails', async () => {
+    const session = await (await build()).open(fresh);
+    const start = session.startRecord(BASE);
+    const channel = transport();
+    await session.startRun(channel, start);
+    expect(channel.sent).toEqual([start]);
+    await expect(session.startRun(transport(true), start)).rejects.toThrow(/closed/);
+    await session.seal();
+  });
+
+  it('observes every record kind the runner pipeline reads without changing it', async () => {
+    const session = await (await build()).open(fresh);
+    const usage = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3, cost: 0.01 };
+    const outputs = [
+      { type: 'event', sequence: 1, event: { type: 'agent_start' } },
+      { type: 'usage', sequence: 2, usage },
+      { type: 'session_message', seq: 0, message: { role: 'assistant', content: 'done' } },
+      { type: 'tool_cancel', requestId: 'req-2' },
+      { type: 'terminal', state: 'SUCCEEDED', usage }
+    ].map((record) => AgentOutputRecordSchema.parse(record));
+    for (const output of outputs) expect(session.observe(output)).toEqual(output);
+    await session.seal();
+  });
+
+  it('delivers a message or cancel command as one record with a fresh request ID, and fails when delivery fails', async () => {
+    const session = await (await build()).open(fresh);
+    const channel = transport();
+    await session.command(channel, { type: 'message', behavior: 'steer', text: 'look again' });
+    await session.command(channel, { type: 'message', behavior: 'followUp', text: 'then this' });
+    await session.command(channel, { type: 'cancel', reason: 'cancelled by owner' });
+    await session.command(channel, { type: 'cancel' });
+    expect(channel.sent).toMatchObject([
+      { type: 'message', behavior: 'steer', text: 'look again' },
+      { type: 'message', behavior: 'followUp', text: 'then this' },
+      { type: 'cancel', reason: 'cancelled by owner' },
+      { type: 'cancel' }
+    ]);
+    expect(channel.sent[3]).not.toHaveProperty('reason');
+    const ids = channel.sent.map((record) => record.type === 'storage_response' ? record.id : record.requestId);
+    expect(new Set(ids).size).toBe(ids.length);
+    await expect(session.command(transport(true), { type: 'cancel' })).rejects.toThrow(/closed/);
+    await session.seal();
+  });
+
   it('seals a fresh run as neither resumable nor over its cap', async () => {
     const session = await (await build()).open(fresh);
     expect(await session.seal()).toEqual({ resumable: false, overCap: false });
@@ -199,7 +267,8 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
   });
 });
 
-describe('Pi engine switches', () => {  it('lets the coding runtime be continued only while session persistence is on', () => {
+describe('Pi engine switches', () => {
+  it('lets the coding runtime be continued only while session persistence is on', () => {
     expect(piCodingAdapter({ sessionPersistenceEnabled: false }).capabilities).toMatchObject({ enabled: true, continuable: false });
     expect(piCodingAdapter({ sessionPersistenceEnabled: true }).capabilities).toMatchObject({ enabled: true, continuable: true });
   });
@@ -207,6 +276,9 @@ describe('Pi engine switches', () => {  it('lets the coding runtime be continued
   it('turns the durable engine on only when the instance opts in', async () => {
     const store = await durableStore();
     expect(piDurableAdapter(store, { durableRuntimeEnabled: false }).capabilities.enabled).toBe(false);
+    expect(await piDurableAdapter(store, { durableRuntimeEnabled: false }).probe()).toEqual({
+      kind: 'pi-durable', available: false, reason: 'the pi-durable agent runtime is off on this instance'
+    });
     expect(piDurableAdapter(store, { durableRuntimeEnabled: true }).capabilities).toMatchObject({ enabled: true, continuable: true, resumesUnfinishedWork: true });
   });
 });

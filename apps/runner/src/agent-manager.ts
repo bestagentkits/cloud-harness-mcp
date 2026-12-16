@@ -592,7 +592,7 @@ export class AgentManager {
     this.missions = new AgentMissionStore(store.database);
     this.engines = dependencies.runtimes ?? piRuntimeRegistry(this.durableSessions, config);
     // Durable lineage databases count toward the same aggregate session byte budgets as persisted logs.
-    this.repository.countDurableStorage(this.durableSessions);
+    this.repository.countDurableStorage(this.durableSessions, this.engines.kindsWithSessionHost('runtime-store'));
     this.parks = new AgentParkStore(store.database);
     this.epoch = this.repository.currentEpoch(store.instanceId());
     if (this.epoch === 0) {
@@ -1388,7 +1388,7 @@ export class AgentManager {
       // A cancel that lands meanwhile closes the channel, so the send below fails into failLaunch,
       // which leaves the cancel's cleanup in charge.
       const toolOutcomes = sessionLog ? await this.danglingToolOutcomes(context, sessionLog.messages) : [];
-      await channel.send(this.startRecord(running, initialPrompt, profile, lease, session, toolOutcomes));
+      await session.startRun(channel, this.startRecord(running, initialPrompt, profile, lease, session, toolOutcomes));
       void runtime.exited.then(({ code }) => {
         if (!context.terminalSeen) void this.interrupt(running, `agent runtime exited before terminal record (${code ?? 'signal'})`);
       }).catch((error: unknown) => { void this.interrupt(running, error instanceof Error ? error.message : 'agent runtime failed'); });
@@ -2072,9 +2072,7 @@ export class AgentManager {
     runtime.pendingMessageBytes += messageBytes;
     let delivered = reserved.message;
     runtime.messageChain = runtime.messageChain.then(async () => {
-      await runtime.channel.send({
-        type: 'message', requestId: randomUUID(), behavior: input.mode as 'steer' | 'followUp', text
-      });
+      await runtime.session.command(runtime.channel, { type: 'message', behavior: input.mode as 'steer' | 'followUp', text });
       delivered = this.repository.transitionMessage({
         ownerId, workspaceId, agentId: record.id, generation: record.generation,
         idempotencyKey: input.idempotencyKey as string, expectedState: 'RESERVED', state: 'SENT', now: this.now()
@@ -2141,7 +2139,8 @@ export class AgentManager {
     });
   }
 
-  private async onRecord(context: RuntimeContext, output: AgentOutputRecord): Promise<void> {
+  private async onRecord(context: RuntimeContext, emitted: AgentOutputRecord): Promise<void> {
+    const output = context.session.observe(emitted);
     if (output.type === 'event') {
       this.appendLogOrLimit(context.record, 'event', JSON.stringify(output.event));
       this.traced(context.record, (traces) => traces.observeEvent(traceKey(context.record), output.event, this.now()));
@@ -2626,7 +2625,7 @@ export class AgentManager {
     if (advisor) this.adviseSupervision(context, advisor, { operation, inputDigest, ok: !failed, errorCode, mutation });
     if (decision === 'steer' && !context.channel.isClosed) {
       context.messageChain = context.messageChain.then(async () => {
-        await context.channel.send({ type: 'message', requestId: randomUUID(), behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE });
+        await context.session.command(context.channel, { type: 'message', behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE });
       }).catch(() => undefined);
       this.appendLogOrLimit(context.record, 'event', JSON.stringify({ type: 'supervision', action: 'steer', repeatedFailures: guard.state().repeatedFailures }));
     } else if (decision === 'stop') {
@@ -2779,9 +2778,7 @@ export class AgentManager {
         for (const pending of runtime.proxy.values()) pending.controller.abort(reason);
         await Promise.allSettled([...runtime.proxy.values()].map((pending) => pending.completion));
         if (!runtime.terminalSeen) {
-          await runtime.channel.send({
-            type: 'cancel', requestId: randomUUID(), reason: reason.slice(0, 1_024)
-          }).catch(() => undefined);
+          await runtime.session.command(runtime.channel, { type: 'cancel', reason: reason.slice(0, 1_024) }).catch(() => undefined);
         }
         await runtime.messageChain;
       }

@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentManager, type AgentManagerDependencies } from '../src/agent-manager.js';
 import { DurableCleanupError, DurableSessionStore } from '../src/durable-session-store.js';
-import { piCodingAdapter, piDurableAdapter } from '../src/agent-runtime-adapter.js';
+import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeSession } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { DockerAgentGatewayControl, type AgentGatewayControl, type AgentLeaseGrant, type AgentLeaseRevocation, type AgentLeaseSettlement } from '../src/agent-gateway-control.js';
 import * as dockerEngine from '../src/docker-engine.js';
@@ -2146,6 +2146,27 @@ describe('AgentManager agent runtime registry', () => {
     await waitForRunning(manager, record);
     expect(open).toHaveBeenCalledTimes(1);
     expect(open.mock.calls[0]?.[0]).toMatchObject({ depth: 0 });
+  });
+
+  it('starts and cancels every run through its engine session rather than writing the channel itself', async () => {
+    const coding = piCodingAdapter({ sessionPersistenceEnabled: false });
+    const startRun = vi.fn<AgentRuntimeSession['startRun']>();
+    const command = vi.fn<AgentRuntimeSession['command']>();
+    const open: AgentRuntimeAdapter['open'] = async (run) => {
+      const session = await coding.open(run);
+      startRun.mockImplementation(session.startRun);
+      command.mockImplementation(session.command);
+      return { ...session, startRun, command };
+    };
+    const durable = piDurableAdapter(new DurableSessionStore({ stateDir: undefined, enabled: false }), { durableRuntimeEnabled: false });
+    const runtimes = new AgentRuntimeRegistry([{ ...coding, open }, durable], 'pi-coding');
+    const { manager, record } = setup('network-none', agentsConfig, undefined, { runtimes });
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    expect(startRun).toHaveBeenCalledTimes(1);
+    expect(startRun.mock.calls[0]?.[1]).toMatchObject({ type: 'start', agentId });
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId, reason: 'stop now' });
+    expect(command).toHaveBeenCalledWith(expect.anything(), { type: 'cancel', reason: 'stop now' });
   });
 
   it('refuses an engine its registry reports as off, even when the instance config turns it on', async () => {

@@ -143,7 +143,14 @@ The registry fails closed when a public runtime kind has no adapter, an
 adapter targets another port version, or the default engine is off; the Pi
 coding runtime stays the default. The registry selects engines only; the
 container launch and its isolation stay with the launcher, a separate
-execution-backend boundary. This engine port owns a run's session lifecycle. It is
+execution-backend boundary. The manager also drives a run through its adapter:
+`probe` reports availability and where a lineage's native session lives,
+`startRun` delivers the start record, `observe` normalizes what the engine
+emits before the shared agent event pipeline reads it, and `command` delivers
+messages and cancels. An engine with its own wire format translates there, so
+the manager never writes engine records. Storage that runs before the registry
+is wired, such as the state repository's session-budget and purge queries,
+scopes by declared session host rather than by engine name. This engine port owns a run's session lifecycle. It is
 distinct from the governance seams in
 [`apps/runner/src/agent-governance/`](../apps/runner/src/agent-governance/ports.ts):
 the `RuntimeAdapter` port there (start and cancel of a policy-governed runtime,
