@@ -143,7 +143,12 @@ The registry fails closed when a public runtime kind has no adapter, an
 adapter targets another port version, or the default engine is off; the Pi
 coding runtime stays the default. The registry selects engines only; the
 container launch and its isolation stay with the launcher, a separate
-execution-backend boundary.
+execution-backend boundary. This engine port owns a run's session lifecycle. It is
+distinct from the governance seams in
+[`apps/runner/src/agent-governance/`](../apps/runner/src/agent-governance/ports.ts):
+the `RuntimeAdapter` port there (start and cancel of a policy-governed runtime,
+not yet implemented) and the action manifest in `runtime-adapters.ts`, which
+declares the actions a runtime brokers.
 The default coding runtime replays a persisted message log from its start
 record. The opt-in durable engine (pi-durable) keeps its session store in the
 runner instead: each storage call travels to the runner as a bounded request on
