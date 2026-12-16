@@ -8,6 +8,10 @@ import {
   pullRequestDiffPage,
   shapeFileReadPage,
   shapePullRequestDiffPage,
+  shapeTreeListPage,
+  parseTreeListHelperOutput,
+  parseGitHubRepositoryIdentity,
+  assertCursorRepository,
   type FileReadHelperOutput,
   type PullRequestDiffHelperOutput
 } from '../src/github-pull-request-diff-and-file-pages.js';
@@ -261,5 +265,62 @@ describe('file_read pages', () => {
   it('refuses helper output of an unexpected shape', () => {
     expect(() => parseGitHubReadHelperOutput('file_read', '{"exists":true,"type":"file"}')).toThrow(expect.objectContaining({ code: 'UNAVAILABLE' }));
     expect(() => parseGitHubReadHelperOutput('pr_diff', '{"files":[')).toThrow(expect.objectContaining({ code: 'UNAVAILABLE' }));
+  });
+});
+
+describe('repository identity', () => {
+  it('reads the identity only from the first stderr line and returns the rest', () => {
+    expect(parseGitHubRepositoryIdentity('GITHUB_REPOSITORY_IDENTITY: {"id":42,"fullName":"acme/widgets"}\ngh: warning'))
+      .toEqual({ identity: { id: 42, fullName: 'acme/widgets' }, rest: 'gh: warning' });
+    expect(parseGitHubRepositoryIdentity('gh: warning\nGITHUB_REPOSITORY_IDENTITY: {"id":42,"fullName":"acme/widgets"}')).toBeUndefined();
+    for (const line of ['{"id":0,"fullName":"a/b"}', '{"id":1,"fullName":"a/b","x":1}', '{"id":1,"fullName":"a/../b/c"}', '{"id":1e400,"fullName":"a/b"}', '{']) {
+      expect(parseGitHubRepositoryIdentity(`GITHUB_REPOSITORY_IDENTITY: ${line}`)).toBeUndefined();
+    }
+  });
+
+  it('continues a cursor only for the repository ID it was issued for', () => {
+    expect(() => assertCursorRepository(undefined, 7)).not.toThrow();
+    expect(() => assertCursorRepository({}, undefined)).not.toThrow();
+    expect(() => assertCursorRepository({ r: 7 }, 7)).not.toThrow();
+    expect(() => assertCursorRepository({ r: 7 }, 8)).toThrow(expect.objectContaining({ code: 'CONFLICT', details: expect.objectContaining({ reason: 'REPOSITORY_ID_CHANGED' }) }));
+    expect(() => assertCursorRepository({}, 8)).toThrow(expect.objectContaining({ code: 'CONFLICT' }));
+  });
+
+  it('writes the repository ID into file_read cursors and refuses a forged non-integer ID', () => {
+    const file: FileReadHelperOutput = {
+      exists: true, commitSha: commit, type: 'file', sha: blob, size: 5_000, encoding: 'base64', content: Buffer.from('y'.repeat(5_000)).toString('base64')
+    };
+    const page = JSON.parse(shapeFileReadPage({ scope, path: 'a.ts', revision: 'main', cursor: undefined, output: file, budgetBytes: 1_024, credentials: [], repositoryId: 99 }));
+    const cursor = decodeFileReadCursor(page.nextCursor, scope, 'a.ts', 'main');
+    expect(cursor).toMatchObject({ r: 99 });
+    expect(() => shapeFileReadPage({ scope, path: 'a.ts', revision: 'main', cursor, output: file, budgetBytes: 1_024, credentials: [], repositoryId: 100 }))
+      .toThrow(expect.objectContaining({ code: 'CONFLICT' }));
+    const forged = Buffer.from(JSON.stringify({ ...cursor, r: 'x' })).toString('base64url');
+    expect(() => decodeFileReadCursor(forged, scope, 'a.ts', 'main')).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }));
+  });
+});
+
+describe('tree_list pages', () => {
+  const entry = (index: number) => ({ path: `src/f${index}.ts`, type: 'file' as const, sha: blob, size: index });
+  const dir = (count: number, listed = count) => parseTreeListHelperOutput(JSON.stringify({
+    exists: true, commitSha: commit, type: 'dir', treeSha: blob, truncatedUpstream: false, entriesListed: listed, entries: Array.from({ length: count }, (_, index) => entry(index))
+  }));
+
+  it('never exceeds the byte budget and reports the cut it made', () => {
+    for (const budget of [400, 1_000, 4_000]) {
+      const text = shapeTreeListPage({ path: 'src', revision: 'main', limit: 100, output: dir(100), budgetBytes: budget });
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(budget);
+      const page = JSON.parse(text);
+      expect(page.truncated).toBe(true);
+      expect(page.truncation).toEqual({ upstream: false, entryLimit: false, byteLimit: true });
+      expect(page.entries).toHaveLength(page.entriesReturned);
+    }
+    const whole = JSON.parse(shapeTreeListPage({ path: '', revision: 'main', limit: 100, output: dir(3), budgetBytes: 4_000 }));
+    expect(whole).toMatchObject({ path: null, truncated: false, entriesReturned: 3 });
+  });
+
+  it('fails with LIMIT_EXCEEDED when not even an empty page fits, and refuses unexpected helper output', () => {
+    expect(() => shapeTreeListPage({ path: 'src', revision: 'main', limit: 1, output: dir(1), budgetBytes: 50 })).toThrow(expect.objectContaining({ code: 'LIMIT_EXCEEDED' }));
+    expect(() => parseTreeListHelperOutput('{"exists":true,"type":"dir"}')).toThrow(expect.objectContaining({ code: 'UNAVAILABLE' }));
   });
 });

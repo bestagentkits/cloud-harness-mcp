@@ -50,4 +50,32 @@ describe('github_read repository reference', () => {
     const action = TOOL_SCHEMA_BY_NAME.github_action.parse({ repository: 'acme/widgets', action: 'issue_list' }) as Record<string, unknown>;
     expect(action.repository).toBeUndefined();
   });
+
+  describe('tree_list and repository_info', () => {
+    const read = () => TOOL_SCHEMA_BY_NAME.github_read;
+
+    it('are github_read-only actions that accept a repository reference', () => {
+      expect(GITHUB_READ_ACTIONS).toEqual(expect.arrayContaining(['tree_list', 'repository_info']));
+      for (const action of ['tree_list', 'repository_info']) {
+        expect(() => TOOL_SCHEMA_BY_NAME.github_action.parse({ workspaceId: `ws_${'a'.repeat(24)}`, action })).toThrow();
+      }
+      expect(read().parse({ repository: 'acme/widgets', action: 'repository_info' })).toEqual({ repository: 'acme/widgets', action: 'repository_info' });
+      expect(read().parse({ repository: 'acme/widgets', action: 'repository_info', sha: 'v1.0.0' })).toMatchObject({ sha: 'v1.0.0' });
+    });
+
+    it('defaults tree_list to the whole tree at HEAD with 1,000 entries and bounds maxEntries', () => {
+      expect(read().parse({ repository: 'acme/widgets', action: 'tree_list' })).toEqual({ repository: 'acme/widgets', action: 'tree_list', sha: 'HEAD', maxEntries: 1_000 });
+      expect(read().parse({ repository: 'acme/widgets', action: 'tree_list', path: 'src/lib', sha: 'main', maxEntries: 10_000 })).toMatchObject({ path: 'src/lib', maxEntries: 10_000 });
+      for (const maxEntries of [0, 10_001, 1.5]) {
+        expect(() => read().parse({ repository: 'acme/widgets', action: 'tree_list', maxEntries })).toThrow();
+      }
+    });
+
+    it('refuses traversal, option-like revisions, and revision ranges', () => {
+      for (const input of [{ path: '../x' }, { path: 'a/./b' }, { sha: '--output=x' }, { sha: 'main..dev' }]) {
+        expect(() => read().parse({ repository: 'acme/widgets', action: 'tree_list', ...input })).toThrow();
+      }
+      expect(() => read().parse({ repository: 'acme/widgets', action: 'repository_info', sha: '-x' })).toThrow();
+    });
+  });
 });
