@@ -253,6 +253,10 @@ async function parseProfile(raw: unknown, mode: GatewayMode, index: number): Pro
   const allowPrivateUpstream = boolean(value.allowPrivateUpstream, `profiles[${index}].allowPrivateUpstream`);
   const tlsCaFile = value.tlsCaFile === undefined ? undefined : string(value.tlsCaFile, `profiles[${index}].tlsCaFile`, 1024);
   const credentialFile = string(value.credentialFile, `profiles[${index}].credentialFile`, 1024);
+  // The Anthropic Messages API authenticates with x-api-key; a key sent as authorization is refused upstream.
+  if (value.downstreamPath === '/v1/messages' && value.credentialHeader !== 'x-api-key') {
+    throw new Error(`profiles[${index}] on /v1/messages must use the x-api-key credential header`);
+  }
   if (mode === 'production') {
     if (testOnly || allowPrivateUpstream || tlsCaFile !== undefined) throw new Error(`production profile ${id} cannot enable test upstream controls`);
     if (upstream.port !== '' && upstream.port !== '443') throw new Error(`production profile ${id} must use the default HTTPS port`);

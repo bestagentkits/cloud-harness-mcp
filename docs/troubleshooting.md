@@ -207,7 +207,8 @@ a lost response; do not create a second key until the first result is resolved.
   that would let the provider act on the agent's behalf. These are stored
   Responses context (`previous_response_id`, `conversation`, an object-valued
   `prompt`), any tool type other than `function` and `custom` (on the
-  Anthropic Messages route, any typed tool, `mcp_servers` and `container`),
+  Anthropic Messages route, any typed tool, `mcp_servers`, `container` and a
+  `service_tier` other than `standard_only`),
   the fields `plugins` and `web_search_options`, and media parts (image,
   audio, video, file, document) with a `file_id` or a URL that is not a
   `data:` URL. A Messages request with an unknown `anthropic-version` is

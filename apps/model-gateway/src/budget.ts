@@ -205,6 +205,10 @@ function assertBoundedRequest(body: Record<string, unknown>, profile: GatewayPro
   for (const field of messages ? PROVIDER_RUN_MESSAGES_FIELDS : []) {
     if (present(field)) refuse(`${field} is not supported: the gateway does not allow provider-run tools`);
   }
+  // `auto` may bill the priority tier above the profile's pinned standard prices.
+  if (messages && present('service_tier') && body.service_tier !== 'standard_only') {
+    refuse('service_tier must be standard_only: profile prices cover only the standard tier');
+  }
   if (body.tools === undefined || body.tools === null) return;
   if (!Array.isArray(body.tools)) refuse('tools must be an array');
   for (const tool of body.tools as unknown[]) {

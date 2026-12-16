@@ -1328,6 +1328,8 @@ describe('model gateway Anthropic Messages route', () => {
       messagesBody({ tools: [{ description: 'nameless', input_schema: { type: 'object' } }] }),
       messagesBody({ mcp_servers: [{ type: 'url', url: 'https://mcp.example.test', name: 'x' }] }),
       messagesBody({ container: 'container_1' }),
+      messagesBody({ service_tier: 'auto' }),
+      messagesBody({ service_tier: 'priority' }),
       messagesBody({ stream: 'yes' }),
       messagesBody({ messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://example.test/a.png' } }] }] }),
       messagesBody({ messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'file', file_id: 'file_1' } }] }] })
@@ -1342,6 +1344,22 @@ describe('model gateway Anthropic Messages route', () => {
     const smuggledKey = await send(messagesBody(), { 'x-api-key': 'client-supplied' });
     expect(smuggledKey.status).toBe(400);
     expect(providerRequests).toBe(0);
+  });
+
+  it('accepts only the standard service tier on the Messages route', () => {
+    const configured = messagesProfile(new URL('https://localhost/v1/messages'));
+    const body: Record<string, unknown> = { max_tokens: 100, messages: [], service_tier: 'standard_only' };
+    expect(() => reserveBudget(body, 100, grant(configured.id, 4_096, 1_024, 1_000_000_000), configured)).not.toThrow();
+  });
+
+  it('refuses a static Messages profile that sends its key as authorization', async () => {
+    const raw = {
+      id: 'messages-bearer', provider: 'anthropic', model: 'claude', downstreamPath: '/v1/messages',
+      upstreamUrl: 'https://api.anthropic.com/v1/messages', credentialFile: '/run/model-gateway-secrets/provider-api-key',
+      credentialHeader: 'authorization', credentialScheme: 'Bearer', pricing: {}, limits: {}, testOnly: false, allowPrivateUpstream: false
+    };
+    await expect(loadGatewayConfig({ MODEL_GATEWAY_MODE: 'production', MODEL_GATEWAY_PROFILES_JSON: JSON.stringify([raw]) }))
+      .rejects.toThrow('profiles[0] on /v1/messages must use the x-api-key credential header');
   });
 
   it('keeps a thinking budget below the reserved output cap and turns thinking off below its minimum', () => {

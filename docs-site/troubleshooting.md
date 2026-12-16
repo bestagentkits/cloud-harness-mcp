@@ -360,7 +360,7 @@ If an agent started but followed the wrong files, read the `repository_context` 
 - stored Responses context: `previous_response_id`, `conversation`, or an object-valued `prompt` (a stored prompt template);
 - any tool type other than the agent-run `function` and `custom` tools, such as the provider-hosted `web_search`, `file_search`, `code_interpreter`, `image_generation`, `mcp`, or `computer_use`. A hosted web search or remote MCP tool would let an agent in a `network-none` workspace reach the network through the provider;
 - the fields `plugins` and `web_search_options`, which turn on provider-side web search on either API;
-- on the Anthropic Messages API (Claude Code), any tool with a `type` such as `web_search_20250305`, `bash_20250124` or `code_execution_20250522` (only named client tools are allowed), and the fields `mcp_servers` and `container`;
+- on the Anthropic Messages API (Claude Code), any tool with a `type` such as `web_search_20250305`, `bash_20250124` or `code_execution_20250522` (only named client tools are allowed), the fields `mcp_servers` and `container`, and a `service_tier` other than `standard_only` (another tier could bill above the profile prices);
 - image, audio, video, file, or document parts that point at a `file_id` or at a URL other than a `data:` URL, because the provider would download that content for the agent.
 
 **Fix:**
