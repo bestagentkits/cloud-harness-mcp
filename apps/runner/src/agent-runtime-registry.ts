@@ -83,7 +83,13 @@ export class AgentRuntimeRegistry {
   /** As `admitReady`, also returning the accepting probe, which names the version it found. */
   async admitReadyProbe(kind: AgentRuntimeKind): Promise<{ adapter: AgentRuntimeAdapter; probe: AgentRuntimeProbe }> {
     const adapter = this.admit(kind);
-    const probe = await adapter.probe();
+    let probe: AgentRuntimeProbe;
+    try {
+      probe = await adapter.probe();
+    } catch {
+      // A probe that throws breaks its contract; the engine is refused as unavailable, never admitted.
+      throw new HarnessError('NOT_SUPPORTED', `the ${kind} agent runtime is unavailable on this instance`, 400, false);
+    }
     if (!probe.available) {
       throw new HarnessError('NOT_SUPPORTED', probe.reason ?? `the ${kind} agent runtime is unavailable on this instance`, 400, false);
     }

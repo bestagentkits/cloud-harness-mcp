@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentProxyOperationSchema, HarnessError, type AgentRuntimeKind, type RunnerAgentsConfig } from '@cloud-harness/contracts';
 import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
@@ -5,7 +8,7 @@ import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { assertRuntimeConforms, RUNTIME_UNSUPPORTED_REASON } from '../src/agent-governance/runtime-adapters.js';
 import { DurableSessionStore } from '../src/durable-session-store.js';
 import { managedCliAdapters, type ManagedCliRuntimeOptions } from '../src/managed-cli-runtime-adapter.js';
-import { createAgentHarness, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
+import { createAgentHarness, RecordScript, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
 import { syntheticRuntimeAdapter, type SyntheticRuntimeOptions } from './support/synthetic-runtime-adapter.js';
 
 const CLI_ON = (version: (kind: string) => string): ManagedCliRuntimeOptions => ({
@@ -15,10 +18,25 @@ const CLI_ON = (version: (kind: string) => string): ManagedCliRuntimeOptions => 
 const SUPPORTED = CLI_ON((min) => `cli ${min}`);
 const TOO_NEW = CLI_ON(() => 'cli 99.0.0');
 
-function registry(options: { durable?: boolean; cli?: ManagedCliRuntimeOptions; synthetic?: SyntheticRuntimeOptions } = {}): AgentRuntimeRegistry {
+const durableStores: DurableSessionStore[] = [];
+const durableDirs: string[] = [];
+/** A durable session store on disk, so a durable run can claim its lineage; removed after each test. */
+function durableStore(): DurableSessionStore {
+  const dir = mkdtempSync(join(tmpdir(), 'governance-port-'));
+  durableDirs.push(dir);
+  const store = new DurableSessionStore({ stateDir: join(dir, 'sessions'), enabled: true });
+  durableStores.push(store);
+  return store;
+}
+afterEach(async () => {
+  for (const store of durableStores.splice(0)) await store.close();
+  for (const dir of durableDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function registry(options: { durable?: boolean; cli?: ManagedCliRuntimeOptions; synthetic?: SyntheticRuntimeOptions; sessions?: DurableSessionStore } = {}): AgentRuntimeRegistry {
   const adapters: AgentRuntimeAdapter[] = [
     piCodingAdapter({ sessionPersistenceEnabled: false }),
-    piDurableAdapter(new DurableSessionStore({ stateDir: undefined, enabled: false }), { durableRuntimeEnabled: options.durable ?? true }),
+    piDurableAdapter(options.sessions ?? new DurableSessionStore({ stateDir: undefined, enabled: false }), { durableRuntimeEnabled: options.durable ?? true }),
     ...managedCliAdapters(options.cli ?? SUPPORTED)
   ];
   const synthetic = options.synthetic;
@@ -42,6 +60,18 @@ describe('spawn admission probe and conformance, per adapter', () => {
     }
     await expect(registry({ synthetic: { slot: 'codex', available: false } }).admitReadyProbe('codex'))
       .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: 'the synthetic engine is not reachable' });
+  });
+
+  it('refuses an engine whose probe rejects as unavailable instead of surfacing the failure', async () => {
+    await expect(registry({ synthetic: { slot: 'codex', probeThrows: true } }).admitReadyProbe('codex'))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: 'the codex agent runtime is unavailable on this instance' });
+  });
+
+  it.each(['pi-durable', 'codex', 'claude-code'] as const)('admits the port-only synthetic engine in the %s slot', async (slot) => {
+    const engines = registry({ synthetic: { slot } });
+    const { adapter } = await engines.admitReadyProbe(slot);
+    expect(adapter.actions.runtimeId).toBe(slot);
+    expect(() => engines.conform(adapter, ALL_OPERATIONS)).not.toThrow();
   });
 
   it('refuses an engine that cannot broker a granted operation with the stable RUNTIME_UNSUPPORTED reason', async () => {
@@ -101,7 +131,7 @@ function governedHarness(engines: AgentRuntimeRegistry) {
 
 const ENGINES: ReadonlyArray<{ name: string; kind: AgentRuntimeKind; engines: () => AgentRuntimeRegistry }> = [
   { name: 'pi-coding', kind: 'pi-coding', engines: () => registry() },
-  { name: 'pi-durable', kind: 'pi-durable', engines: () => registry() },
+  { name: 'pi-durable', kind: 'pi-durable', engines: () => registry({ sessions: durableStore() }) },
   { name: 'codex', kind: 'codex', engines: () => registry() },
   { name: 'claude-code', kind: 'claude-code', engines: () => registry() },
   { name: 'synthetic', kind: 'claude-code', engines: () => registry({ synthetic: { slot: 'claude-code' } }) }
@@ -126,6 +156,25 @@ describe.each(ENGINES)('governance gates through the shared runtime port: $name'
     expect(admitPresetSpawn).not.toHaveBeenCalled();
     expect(rows()).toBe(0);
     expect(harness.launcher.processes).toHaveLength(0);
+  });
+
+  it('executes a granted proxy call and refuses an ungranted one at tool time', async () => {
+    const { harness } = governedHarness(engines());
+    const agentId = await spawnOn(harness, { proxyOperations: ['files_read'] });
+    await harness.waitForStatus(agentId, 'RUNNING');
+    const results: Buffer[] = [];
+    harness.launcher.processFor(agentId).stdin.on('data', (chunk: Buffer) => results.push(chunk));
+    harness.send(agentId, new RecordScript().turn({ tools: [
+      { toolCallId: 'granted', operation: 'files_read', input: { path: 'README.md' } },
+      { toolCallId: 'ungranted', operation: 'files_write', input: { path: 'README.md', content: 'x' } }
+    ] }));
+    const answers = () => Buffer.concat(results).toString('utf8').split('\n').filter(Boolean)
+      .map((line) => JSON.parse(line) as { type: string; requestId?: string; isError?: boolean })
+      .filter((record) => record.type === 'tool_result');
+    await vi.waitFor(() => expect(answers()).toHaveLength(2), { timeout: 5_000, interval: 5 });
+    expect(answers().find((answer) => answer.requestId === 'req-granted')?.isError).toBe(false);
+    expect(answers().find((answer) => answer.requestId === 'req-ungranted')?.isError).toBe(true);
+    expect(harness.toolExecutor.mock.calls.map(([request]) => request.operation)).toEqual(['files_read']);
   });
 
   it('refuses a policy-denied preset, creating nothing', async () => {

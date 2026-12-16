@@ -58,7 +58,11 @@ export function proxyBrokeredActions(runtimeId: string): RuntimeActionManifest {
   });
 }
 
-/** The stable `details.reason` of a spawn refused because its engine cannot broker what the spawn grants. */
+/**
+ * Why a spawn was refused because its engine cannot broker what the spawn grants. Callers see it as
+ * the prefix of the `NOT_SUPPORTED` message (the result envelope carries no reason field); the
+ * runner also sets it as the error's `details.reason`.
+ */
 export const RUNTIME_UNSUPPORTED_REASON = 'RUNTIME_UNSUPPORTED';
 
 /**

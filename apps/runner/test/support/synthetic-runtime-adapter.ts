@@ -12,6 +12,8 @@ export type SyntheticRuntimeOptions = {
   readonly brokered?: readonly string[];
   /** Actions it performs inside its own process, which the gate cannot decide. Defaults to none. */
   readonly native?: readonly string[];
+  /** Makes the probe reject, as a broken adapter would. */
+  readonly probeThrows?: boolean;
 };
 
 /**
@@ -33,7 +35,11 @@ export function syntheticRuntimeAdapter(options: SyntheticRuntimeOptions): Agent
     brokered: Object.freeze([...(options.brokered ?? AgentProxyOperationSchema.options)]) as RuntimeActionManifest['brokered'],
     native: Object.freeze([...(options.native ?? [])])
   });
-  const probe = async (lineageRootId?: string): Promise<AgentRuntimeProbe> => ({
+  const probe = async (lineageRootId?: string): Promise<AgentRuntimeProbe> => {
+    if (options.probeThrows === true) throw new Error('synthetic probe failure');
+    return probed(lineageRootId);
+  };
+  const probed = (lineageRootId?: string): AgentRuntimeProbe => ({
     kind,
     available: options.available ?? true,
     ...(options.available === false ? { reasonCode: 'unavailable' as const, reason: 'the synthetic engine is not reachable' } : {}),
