@@ -170,7 +170,8 @@ describe('Workspace Capabilities and Authorization Preflight', () => {
     for (const op of ['pullRequestReviewList', 'refGet', 'refCreateIfAbsent', 'refCompareAndSwap', 'refDeleteIfMatch', 'commitStatusRead', 'commitStatusCreate', 'checkRunList', 'workflowRunRead', 'workflowDispatch', 'workflowRunRerun']) {
       expect(operations[op], op).toBe(true);
     }
-    const githubActions = data.githubActions as { readOnly: string[]; gated: string[] };
+    const githubActions = data.githubActions as { readOnly: string[]; gated: string[]; repositoryReference?: boolean };
+    expect(githubActions.repositoryReference).toBe(true);
     expect(githubActions.readOnly).toContain('pr_review_threads');
     expect(githubActions.readOnly).toEqual(expect.arrayContaining(['pr_reviews', 'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view']));
     expect(githubActions.gated).toEqual(expect.arrayContaining(['commit_status_create', 'workflow_dispatch', 'workflow_run_rerun_failed']));

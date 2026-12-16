@@ -572,6 +572,15 @@ export class LocalWorkspaceBackend implements OperationBackend {
       };
     }
 
+    if (operation === 'github_read' && input.repository !== undefined) {
+      return {
+        ok: false,
+        message: 'github_read with a repository reference is unsupported in local mode',
+        error: { code: 'NOT_SUPPORTED', message: 'github_read with a repository reference is unsupported in local mode', retryable: false },
+        truncated: false
+      };
+    }
+
     if (input.workspaceId !== this.workspaceId) {
       return {
         ok: false,
