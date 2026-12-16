@@ -2983,8 +2983,11 @@ negative tests in
   live in their own table and carry identifiers only.
 - **Owner opt-in.** `AGENT_RUNTIME_ACCOUNT_GRANTS_ENABLED`
   ([configuration](configuration.md#managed-agents)) is off by default. Off, no
-  grant can be created and an existing grant is not honoured. Revoking a grant
-  or removing a member always works.
+  organization account or grant can be created and an existing grant is not
+  honoured. Revoking a grant or removing a member always works.
+- **Verified project.** A grant's project id must be a well-formed `prj_` id
+  and an active project of the administrator. Any other project, including one
+  the member owns, reads as `NOT_FOUND`.
 - **API keys stay in the runner at run time.** The broker authorizes the
   member's grant for the run's project first. It then decrypts the credential
   as the administering principal, for the Model Gateway hand-off only. The key
@@ -3010,11 +3013,16 @@ negative tests in
   owner merely holds a grant on cannot be pooled, so personal subscriptions of
   several members are never gathered into one pool. Pools are metadata with a
   generation that every change bumps. Nothing selects through them yet.
-- **Audit.** Grant changes and reconnects are audited as
-  `runtime_account.grant_created`, `runtime_account.grant_revoked`,
-  `runtime_account.member_removed` and `runtime_account.reconnected`. Each
-  record carries the connection id, the grant revision and, for grants, the
-  grantee and project. They never include a secret.
+- **Audit, fail closed.** Account changes are audited as
+  `runtime_account.organization_created`, `runtime_account.organization_revoked`,
+  `runtime_account.organization_deleted`, `runtime_account.grant_created`,
+  `runtime_account.grant_revoked`, `runtime_account.member_removed` and
+  `runtime_account.reconnected`. Each record carries the connection id, the
+  grant revision and, for grants, the grantee and project, never a secret. The
+  audit event is written in the same transaction as the change. If the audit
+  write fails, the change rolls back with a retryable `UNAVAILABLE`, and the
+  runner logs a structured error with identifiers only. A failed audit can
+  therefore delay a revocation, but never lets one apply unrecorded.
 
 Limits of this release:
 

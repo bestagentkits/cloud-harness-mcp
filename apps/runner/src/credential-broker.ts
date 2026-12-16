@@ -324,9 +324,6 @@ export class CredentialBroker {
 
   /** Grants a member an owned organization connection in one of the owner's projects (see the store). Off unless the owner enabled grants. */
   grant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
-    if (!this.flags.accountGrants) {
-      throw new HarnessError('FEATURE_DISABLED', 'runtime account grants are not enabled on this instance', 403, false);
-    }
     return this.connections.grant(principalId, connectionId, expectedGrantRevision, input);
   }
 

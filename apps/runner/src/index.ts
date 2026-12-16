@@ -12,6 +12,7 @@ import { GitHubUserAuthorizationService } from './github-user-authorization-serv
 import { GitHubApiUserAuthorizer } from './github-user-authorizer.js';
 import { SqliteGitHubInstallationStore } from './github-installation-sqlite-store.js';
 import { MetadataStore } from './metadata-store.js';
+import { appendAudit } from './metadata-records.js';
 import { McpEventService } from './mcp-event-service.js';
 import { AutomationService, type AutomationOperationResult } from './automation-service.js';
 import { InteractiveCodingDriver } from './interactive-coding.js';
@@ -125,9 +126,13 @@ const modelProfiles = keyring ? new ModelProfileStateRepository(store.database, 
 // Built only when the owner enabled native subscription login for a runtime (ADR 0016 section 1a).
 const nativeLogin = config.agents
   ? nativeLoginWiring(config.agents, store.database, modelProfiles, store.instanceId(), {
-    record: (principalId, action, subjectId, generation, details) => {
-      metadata.recordAudit(principalId, action, 'runtime_account_connection', subjectId, generation, details);
-    }
+    // The audit trail shares the state database file, so the event commits with the account change.
+    audit: {
+      record: (database, principalId, action, subjectId, generation, details) => {
+        appendAudit(database, principalId, action, 'runtime_account_connection', subjectId, generation, details, Date.now());
+      }
+    },
+    projects: { isActiveProject: (principalId, projectId) => metadata.listProjects(principalId).some((project) => project.id === projectId) }
   })
   : undefined;
 // The catalog lives in the control service, which is built after the workspace service, so the lookup binds late.

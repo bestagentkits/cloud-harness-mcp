@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   AccountConnectionSchema,
   HarnessError,
+  ProjectIdSchema,
   type AccountAuthMode,
   type AccountConnection,
   type AccountConnectionId,
@@ -82,11 +83,28 @@ export interface RuntimeAccountUsableConnection {
 }
 
 /**
- * Audit events of grant changes. Details carry identifiers and revisions only; a connection
- * record holds no secret, so none can reach the audit trail from here.
+ * Audit events of account changes, written on the store's own database connection inside the
+ * change's transaction: a failed audit write rolls the change back. Details carry identifiers and
+ * revisions only; a connection record holds no secret, so none can reach the audit trail.
  */
 export interface RuntimeAccountAuditSink {
-  record(principalId: string, action: string, subjectId: string, generation: number, details: Record<string, string | number>): void;
+  record(database: DatabaseSync, principalId: string, action: string, subjectId: string, generation: number, details: Record<string, string | number>): void;
+}
+
+/** Whether a project is an active project of the given principal (the account's administrator). */
+export interface RuntimeAccountProjectLookup {
+  isActiveProject(principalId: string, projectId: string): boolean;
+}
+
+export interface RuntimeAccountConnectionStoreOptions {
+  now?: (() => number) | undefined;
+  audit?: RuntimeAccountAuditSink | undefined;
+  /** Needed to create a grant; absent, every grant is refused because its project cannot be verified. */
+  projects?: RuntimeAccountProjectLookup | undefined;
+  /** The owner's `AGENT_RUNTIME_ACCOUNT_GRANTS_ENABLED`. Off, no organization account or grant can be created. */
+  grantsEnabled?: boolean | undefined;
+  /** Structured error log; receives identifiers only. */
+  log?: ((entry: Record<string, string | number>) => void) | undefined;
 }
 
 /** What the store needs from the model credential store to accept a reference. */
@@ -113,13 +131,27 @@ function validId(value: unknown, field: string): string {
   return value;
 }
 
+function grantsDisabled(): HarnessError {
+  return new HarnessError('FEATURE_DISABLED', 'runtime account grants are not enabled on this instance', 403, false);
+}
+
 export class RuntimeAccountConnectionStore {
+  private readonly now: () => number;
+  private readonly audit: RuntimeAccountAuditSink | undefined;
+  private readonly projects: RuntimeAccountProjectLookup | undefined;
+  private readonly grantsEnabled: boolean;
+  private readonly log: (entry: Record<string, string | number>) => void;
+
   constructor(
     private readonly database: DatabaseSync,
     private readonly credentials: ModelCredentialLookup,
-    private readonly now: () => number = Date.now,
-    private readonly audit?: RuntimeAccountAuditSink | undefined
+    options: RuntimeAccountConnectionStoreOptions = {}
   ) {
+    this.now = options.now ?? Date.now;
+    this.audit = options.audit;
+    this.projects = options.projects;
+    this.grantsEnabled = options.grantsEnabled ?? false;
+    this.log = options.log ?? ((entry) => { process.stderr.write(`${JSON.stringify(entry)}\n`); });
     initializeRuntimeAccountConnectionSchema(database);
   }
 
@@ -135,6 +167,7 @@ export class RuntimeAccountConnectionStore {
     if (organization !== (input.authMode === 'organization')) {
       throw new HarnessError('INVALID_INPUT', 'organization ownership and the organization auth mode go together', 400, false);
     }
+    if (organization && !this.grantsEnabled) throw grantsDisabled();
     if (input.authMode !== 'native-subscription') {
       const provider = input.credentialRef === null ? undefined : this.credentials.getCredentialProvider(principalId, input.credentialRef);
       if (provider === undefined) {
@@ -164,9 +197,13 @@ export class RuntimeAccountConnectionStore {
     if (!parsed.success) {
       throw new HarnessError('INVALID_INPUT', `invalid runtime account connection: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`, 400, false);
     }
-    this.database.prepare(`INSERT INTO runtime_account_connections (connection_id, principal_id, record_json, updated_at)
-      VALUES (?, ?, ?, ?)`).run(parsed.data.connectionId, principalId, JSON.stringify(parsed.data), stamp);
-    return parsed.data;
+    const record = parsed.data;
+    return this.inTransaction(() => {
+      this.database.prepare(`INSERT INTO runtime_account_connections (connection_id, principal_id, record_json, updated_at)
+        VALUES (?, ?, ?, ?)`).run(record.connectionId, principalId, JSON.stringify(record), stamp);
+      if (organization) this.recordAudit(principalId, 'runtime_account.organization_created', record, {});
+      return record;
+    });
   }
 
   /** One owned connection, or undefined. A row this release cannot parse is treated as absent. */
@@ -236,14 +273,21 @@ export class RuntimeAccountConnectionStore {
   }
 
   /**
-   * Grants a member the use of an owned organization connection in one project. The grant
-   * revision is bumped in the same transaction, so every later admission re-checks it.
-   * Granting an existing grant changes nothing.
+   * Grants a member the use of an owned organization connection in one of the administrator's own
+   * active projects. A project that is not the administrator's reads as NOT_FOUND. The grant
+   * revision is bumped and the grant audited in the same transaction, so every later admission
+   * re-checks it. Granting an existing grant changes nothing. Off unless the owner enabled grants.
    */
   grant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
+    if (!this.grantsEnabled) throw grantsDisabled();
     const grantee = validId(input.granteePrincipalId, 'grantee principal');
-    const projectId = validId(input.projectId, 'project id');
+    const project = ProjectIdSchema.safeParse(input.projectId);
+    if (!project.success) throw new HarnessError('INVALID_INPUT', 'invalid project id', 400, false);
+    const projectId = project.data;
     const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
+    if (!this.projects?.isActiveProject(principalId, projectId)) {
+      throw new HarnessError('NOT_FOUND', 'project was not found', 404, false);
+    }
     if (current.ownership.kind !== 'organization') {
       throw new HarnessError('INVALID_INPUT', 'only an organization connection can be granted to members', 400, false);
     }
@@ -259,11 +303,11 @@ export class RuntimeAccountConnectionStore {
       const inserted = this.database.prepare(`INSERT OR IGNORE INTO runtime_account_grants
         (connection_id, grantee_principal_id, project_id, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)`)
         .run(current.connectionId, grantee, projectId, principalId, stamp);
-      if (Number(inserted.changes) === 0) return undefined;
-      return this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: stamp });
+      if (Number(inserted.changes) === 0) return current;
+      const next = this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: stamp });
+      this.recordAudit(principalId, 'runtime_account.grant_created', next, { granteePrincipalId: grantee, projectId });
+      return next;
     });
-    if (!next) return current;
-    this.recordAudit(principalId, 'runtime_account.grant_created', next, { granteePrincipalId: grantee, projectId });
     return next;
   }
 
@@ -275,9 +319,10 @@ export class RuntimeAccountConnectionStore {
         WHERE connection_id = ? AND grantee_principal_id = ? AND project_id = ?`)
         .run(current.connectionId, input.granteePrincipalId, input.projectId);
       if (Number(removed.changes) === 0) throw new HarnessError('NOT_FOUND', 'runtime account grant was not found', 404, false);
-      return this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: this.now() });
+      const next = this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: this.now() });
+      this.recordAudit(principalId, 'runtime_account.grant_revoked', next, { granteePrincipalId: input.granteePrincipalId, projectId: input.projectId });
+      return next;
     });
-    this.recordAudit(principalId, 'runtime_account.grant_revoked', next, { granteePrincipalId: input.granteePrincipalId, projectId: input.projectId });
     return next;
   }
 
@@ -292,11 +337,12 @@ export class RuntimeAccountConnectionStore {
         const removed = this.database.prepare('DELETE FROM runtime_account_grants WHERE connection_id = ? AND grantee_principal_id = ?')
           .run(connection.connectionId, granteePrincipalId);
         if (Number(removed.changes) === 0) continue;
-        changed.push(this.write(principalId, connection, { ...connection, grantRevision: connection.grantRevision + 1, updatedAt: this.now() }));
+        const next = this.write(principalId, connection, { ...connection, grantRevision: connection.grantRevision + 1, updatedAt: this.now() });
+        this.recordAudit(principalId, 'runtime_account.member_removed', next, { granteePrincipalId });
+        changed.push(next);
       }
       return changed;
     });
-    for (const connection of affected) this.recordAudit(principalId, 'runtime_account.member_removed', connection, { granteePrincipalId });
     return affected;
   }
 
@@ -343,27 +389,33 @@ export class RuntimeAccountConnectionStore {
         throw new HarnessError('INVALID_INPUT', 'the referenced model credential belongs to a different provider', 400, false);
       }
     }
-    const next = this.write(principalId, current, {
-      ...current,
-      credentialRef: current.authMode === 'native-subscription' ? null : input.credentialRef as AccountConnection['credentialRef'],
-      status: current.authMode === 'native-subscription' ? 'auth_required' : 'active',
-      grantRevision: current.grantRevision + 1,
-      lastVerifiedAt: null,
-      updatedAt: this.now()
+    return this.inTransaction(() => {
+      const next = this.write(principalId, current, {
+        ...current,
+        credentialRef: current.authMode === 'native-subscription' ? null : input.credentialRef as AccountConnection['credentialRef'],
+        status: current.authMode === 'native-subscription' ? 'auth_required' : 'active',
+        grantRevision: current.grantRevision + 1,
+        lastVerifiedAt: null,
+        updatedAt: this.now()
+      });
+      this.recordAudit(principalId, 'runtime_account.reconnected', next, {});
+      return next;
     });
-    this.recordAudit(principalId, 'runtime_account.reconnected', next, {});
-    return next;
   }
 
   /** Revokes for every later run at once by bumping the grant revision admission re-checks. */
   revoke(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
     const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
     if (current.status === 'revoked') return current;
-    return this.write(principalId, current, {
-      ...current,
-      status: 'revoked',
-      grantRevision: current.grantRevision + 1,
-      updatedAt: this.now()
+    return this.inTransaction(() => {
+      const next = this.write(principalId, current, {
+        ...current,
+        status: 'revoked',
+        grantRevision: current.grantRevision + 1,
+        updatedAt: this.now()
+      });
+      if (next.ownership.kind === 'organization') this.recordAudit(principalId, 'runtime_account.organization_revoked', next, {});
+      return next;
     });
   }
 
@@ -377,6 +429,7 @@ export class RuntimeAccountConnectionStore {
         throw new HarnessError('CONFLICT', 'runtime account connection changed concurrently', 409, true);
       }
       this.database.prepare('DELETE FROM runtime_account_grants WHERE connection_id = ?').run(current.connectionId);
+      if (current.ownership.kind === 'organization') this.recordAudit(principalId, 'runtime_account.organization_deleted', current, {});
       return current;
     });
   }
@@ -399,14 +452,19 @@ export class RuntimeAccountConnectionStore {
   }
 
   /**
-   * Audits a committed change. It runs after the commit, because the audit trail may live on
-   * another database connection, and an audit failure never undoes a committed revocation.
+   * Audits a change inside its transaction. A failed audit write fails the change closed: the
+   * caller's transaction rolls back, and a redacted entry (identifiers only, never the error text,
+   * which could quote a row) is logged.
    */
   private recordAudit(principalId: string, action: string, connection: AccountConnection, details: Record<string, string | number>): void {
+    if (!this.audit) return;
     try {
-      this.audit?.record(principalId, action, connection.connectionId, connection.grantRevision, details);
+      this.audit.record(this.database, principalId, action, connection.connectionId, connection.grantRevision, details);
     } catch {
-      // The change stands; the audit sink reports its own failures.
+      try {
+        this.log({ level: 'error', time: this.now(), msg: 'runtime account audit write failed', action, connectionId: connection.connectionId, grantRevision: connection.grantRevision });
+      } catch { /* logging must not mask the refusal */ }
+      throw new HarnessError('UNAVAILABLE', 'the runtime account change could not be audited and was not applied', 503, true);
     }
   }
 

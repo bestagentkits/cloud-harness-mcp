@@ -13,6 +13,9 @@ import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
 
 const ORG_KEY = 'sk-ant-organization-key-never-log-me';
+const PROJECT_A = 'prj_administrator_project_a_000';
+const PROJECT_B = 'prj_administrator_project_b_000';
+const MEMBER_PROJECT = 'prj_member_owned_project_00000';
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -32,16 +35,32 @@ function setup(options: { grants?: boolean } = {}) {
   const member = store.resolvePrincipal({ kind: 'owner', ownerId: 'member' });
   const stranger = store.resolvePrincipal({ kind: 'owner', ownerId: 'stranger' });
   const audit: Array<{ principalId: string; action: string; subjectId: string; generation: number; details: Record<string, string | number> }> = [];
-  const connections = new RuntimeAccountConnectionStore(store.database, models, Date.now, {
-    record: (principalId, action, subjectId, generation, details) => { audit.push({ principalId, action, subjectId, generation, details }); }
+  const auditControl = { fail: false };
+  const logged: Array<Record<string, string | number>> = [];
+  // The administrator's own projects; the member owns another one.
+  const ownedProjects = new Map<string, string>([[PROJECT_A, admin], [PROJECT_B, admin], [MEMBER_PROJECT, member]]);
+  const makeStore = (grantsEnabled: boolean) => new RuntimeAccountConnectionStore(store.database, models, {
+    grantsEnabled,
+    audit: {
+      record: (database, principalId, action, subjectId, generation, details) => {
+        if (auditControl.fail) throw new Error(`audit table is unavailable for ${ORG_KEY}`);
+        expect(database).toBe(store.database);
+        expect(database.isTransaction).toBe(true);
+        audit.push({ principalId, action, subjectId, generation, details });
+      }
+    },
+    projects: { isActiveProject: (principalId, projectId) => ownedProjects.get(projectId) === principalId },
+    log: (entry) => { logged.push(entry); }
   });
-  const broker = new CredentialBroker({
-    connections, credentials: models, nativeHomeRoot: join(directory, 'homes'), flags: RuntimeAccountFlagsSchema.parse({ accountGrants: options.grants ?? true })
+  const connections = makeStore(options.grants ?? true);
+  const makeBroker = (connectionStore: RuntimeAccountConnectionStore, grants: boolean) => new CredentialBroker({
+    connections: connectionStore, credentials: models, nativeHomeRoot: join(directory, 'homes'), flags: RuntimeAccountFlagsSchema.parse({ accountGrants: grants })
   });
+  const broker = makeBroker(connections, options.grants ?? true);
   const ended: Array<[string, string]> = [];
   broker.onConnectionEnded((principalId, connectionId) => { ended.push([principalId, connectionId]); });
   const pools = new RuntimeAccountPoolStore(store.database, connections);
-  return { store, models, admin, member, stranger, connections, broker, audit, ended, pools };
+  return { store, models, admin, member, stranger, connections, broker, audit, auditControl, logged, ended, pools, makeStore, makeBroker };
 }
 
 type Context = ReturnType<typeof setup>;
@@ -71,34 +90,34 @@ describe('runtime account grants', () => {
   it('lets a granted member use an organization connection in the granted project only, decrypted as the administrator', () => {
     const context = setup();
     const connection = connectOrganization(context);
-    const granted = context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
+    const granted = context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
     expect(granted.grantRevision).toBe(2);
 
-    const resolved = context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code', { projectId: 'project-a' });
+    const resolved = context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code', { projectId: PROJECT_A });
     expect(resolved).toMatchObject({ connectionId: connection.connectionId, grantRevision: 2, provider: 'anthropic' });
     expect(resolved.secret.reveal()).toBe(ORG_KEY);
     expect(JSON.stringify(resolved)).not.toContain(ORG_KEY);
     expect(inspect(resolved)).not.toContain(ORG_KEY);
     expect(context.connections.listGrants(context.admin, connection.connectionId))
-      .toEqual([expect.objectContaining({ granteePrincipalId: context.member, projectId: 'project-a' })]);
+      .toEqual([expect.objectContaining({ granteePrincipalId: context.member, projectId: PROJECT_A })]);
   });
 
   it('reads an ungranted, cross-project or cross-owner use exactly like a missing connection', () => {
     const context = setup();
     const connection = connectOrganization(context);
-    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
+    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
     const missing = notFoundShape(captureError(() => context.broker.resolveGatewayCredential(
-      context.member, 'acct_no_such_connection_0000000', 'claude-code', { projectId: 'project-a' })));
+      context.member, 'acct_no_such_connection_0000000', 'claude-code', { projectId: PROJECT_A })));
     expect(missing.code).toBe('NOT_FOUND');
 
     const refusals = [
-      () => context.broker.resolveGatewayCredential(context.stranger, connection.connectionId, 'claude-code', { projectId: 'project-a' }),
-      () => context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code', { projectId: 'project-b' }),
+      () => context.broker.resolveGatewayCredential(context.stranger, connection.connectionId, 'claude-code', { projectId: PROJECT_A }),
+      () => context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code', { projectId: PROJECT_B }),
       () => context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code'),
       // Grantees never administer: every owner-only operation also reads as missing.
       () => context.connections.listGrants(context.member, connection.connectionId),
-      () => context.broker.grant(context.member, connection.connectionId, 99, { granteePrincipalId: context.stranger, projectId: 'project-a' }),
-      () => context.broker.revokeGrant(context.member, connection.connectionId, 99, { granteePrincipalId: context.member, projectId: 'project-a' }),
+      () => context.broker.grant(context.member, connection.connectionId, 99, { granteePrincipalId: context.stranger, projectId: PROJECT_A }),
+      () => context.broker.revokeGrant(context.member, connection.connectionId, 99, { granteePrincipalId: context.member, projectId: PROJECT_A }),
       () => context.broker.revoke(context.member, connection.connectionId, 99),
       () => context.broker.delete(context.member, connection.connectionId, 99)
     ];
@@ -110,7 +129,7 @@ describe('runtime account grants', () => {
   it('refuses a preflight by a grantee as NOT_FOUND', async () => {
     const context = setup();
     const connection = connectOrganization(context);
-    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
+    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
     await expect(context.broker.preflight(context.member, connection.connectionId)).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 
@@ -124,7 +143,7 @@ describe('runtime account grants', () => {
       provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'native-subscription', credentialRef: null, displayLabel: 'Login'
     });
     for (const connection of [personal, native]) {
-      expect(captureError(() => context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' })))
+      expect(captureError(() => context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A })))
         .toMatchObject({ code: 'INVALID_INPUT' });
     }
     expect(context.connections.granteesOf(personal.connectionId)).toEqual([]);
@@ -132,13 +151,13 @@ describe('runtime account grants', () => {
 
   it('keeps a project-scoped organization connection inside its project', () => {
     const context = setup();
-    const connection = connectOrganization(context, { projectId: 'project-a' });
-    expect(captureError(() => context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-b' })))
+    const connection = connectOrganization(context, { projectId: PROJECT_A });
+    expect(captureError(() => context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_B })))
       .toMatchObject({ code: 'INVALID_INPUT' });
     // A grant row planted outside the scope still resolves to nothing.
     context.store.database.prepare('INSERT INTO runtime_account_grants (connection_id, grantee_principal_id, project_id, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)')
-      .run(connection.connectionId, context.member, 'project-b', context.admin, 1);
-    expect(captureError(() => context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code', { projectId: 'project-b' })))
+      .run(connection.connectionId, context.member, PROJECT_B, context.admin, 1);
+    expect(captureError(() => context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code', { projectId: PROJECT_B })))
       .toMatchObject({ code: 'NOT_FOUND' });
   });
 
@@ -146,10 +165,10 @@ describe('runtime account grants', () => {
     const context = setup();
     const connection = connectOrganization(context);
     for (const input of [
-      { granteePrincipalId: '', projectId: 'project-a' },
+      { granteePrincipalId: '', projectId: PROJECT_A },
       { granteePrincipalId: context.member, projectId: ' padded ' },
       { granteePrincipalId: context.member, projectId: 'line\nbreak' },
-      { granteePrincipalId: context.admin, projectId: 'project-a' }
+      { granteePrincipalId: context.admin, projectId: PROJECT_A }
     ]) {
       expect(captureError(() => context.broker.grant(context.admin, connection.connectionId, 1, input))).toMatchObject({ code: 'INVALID_INPUT' });
     }
@@ -159,16 +178,16 @@ describe('runtime account grants', () => {
   it('revoking a grant bumps the revision, denies the next use and ends that member\'s running agents', () => {
     const context = setup();
     const connection = connectOrganization(context);
-    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
-    expect(captureError(() => context.broker.revokeGrant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' })))
+    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
+    expect(captureError(() => context.broker.revokeGrant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A })))
       .toMatchObject({ code: 'CONFLICT' });
 
-    const revoked = context.broker.revokeGrant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.member, projectId: 'project-a' });
+    const revoked = context.broker.revokeGrant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.member, projectId: PROJECT_A });
     expect(revoked.grantRevision).toBe(3);
     expect(context.ended).toEqual([[context.member, connection.connectionId]]);
-    expect(captureError(() => context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code', { projectId: 'project-a' })))
+    expect(captureError(() => context.broker.resolveGatewayCredential(context.member, connection.connectionId, 'claude-code', { projectId: PROJECT_A })))
       .toMatchObject({ code: 'NOT_FOUND' });
-    expect(captureError(() => context.broker.revokeGrant(context.admin, connection.connectionId, 3, { granteePrincipalId: context.member, projectId: 'project-a' })))
+    expect(captureError(() => context.broker.revokeGrant(context.admin, connection.connectionId, 3, { granteePrincipalId: context.member, projectId: PROJECT_A })))
       .toMatchObject({ code: 'NOT_FOUND' });
   });
 
@@ -176,21 +195,21 @@ describe('runtime account grants', () => {
     const context = setup();
     const first = connectOrganization(context);
     const second = connectOrganization(context);
-    context.broker.grant(context.admin, first.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
-    context.broker.grant(context.admin, first.connectionId, 2, { granteePrincipalId: context.member, projectId: 'project-b' });
-    context.broker.grant(context.admin, second.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
-    context.broker.grant(context.admin, second.connectionId, 2, { granteePrincipalId: context.stranger, projectId: 'project-a' });
+    context.broker.grant(context.admin, first.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
+    context.broker.grant(context.admin, first.connectionId, 2, { granteePrincipalId: context.member, projectId: PROJECT_B });
+    context.broker.grant(context.admin, second.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
+    context.broker.grant(context.admin, second.connectionId, 2, { granteePrincipalId: context.stranger, projectId: PROJECT_A });
 
     const affected = context.broker.removeMember(context.admin, context.member);
     expect(affected.map((item) => [item.connectionId, item.grantRevision]).sort())
       .toEqual([[first.connectionId, 4], [second.connectionId, 4]].sort());
     expect(context.ended.sort()).toEqual([[context.member, first.connectionId], [context.member, second.connectionId]].sort());
-    for (const projectId of ['project-a', 'project-b']) {
+    for (const projectId of [PROJECT_A, PROJECT_B]) {
       expect(captureError(() => context.broker.resolveGatewayCredential(context.member, first.connectionId, 'claude-code', { projectId })))
         .toMatchObject({ code: 'NOT_FOUND' });
     }
     // Another member's grant is untouched.
-    expect(context.broker.resolveGatewayCredential(context.stranger, second.connectionId, 'claude-code', { projectId: 'project-a' }).connectionId)
+    expect(context.broker.resolveGatewayCredential(context.stranger, second.connectionId, 'claude-code', { projectId: PROJECT_A }).connectionId)
       .toBe(second.connectionId);
     expect(context.broker.removeMember(context.admin, context.member)).toEqual([]);
   });
@@ -198,17 +217,17 @@ describe('runtime account grants', () => {
   it('revoking or deleting the connection ends the agents of the administrator and of every grantee', () => {
     const context = setup();
     const revokedConnection = connectOrganization(context);
-    context.broker.grant(context.admin, revokedConnection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
+    context.broker.grant(context.admin, revokedConnection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
     context.broker.revoke(context.admin, revokedConnection.connectionId, 2);
     expect(context.ended).toEqual([[context.admin, revokedConnection.connectionId], [context.member, revokedConnection.connectionId]]);
-    expect(captureError(() => context.broker.resolveGatewayCredential(context.member, revokedConnection.connectionId, 'claude-code', { projectId: 'project-a' })))
+    expect(captureError(() => context.broker.resolveGatewayCredential(context.member, revokedConnection.connectionId, 'claude-code', { projectId: PROJECT_A })))
       .toMatchObject({ code: 'FORBIDDEN' });
-    expect(captureError(() => context.broker.grant(context.admin, revokedConnection.connectionId, 3, { granteePrincipalId: context.stranger, projectId: 'project-a' })))
+    expect(captureError(() => context.broker.grant(context.admin, revokedConnection.connectionId, 3, { granteePrincipalId: context.stranger, projectId: PROJECT_A })))
       .toMatchObject({ code: 'INVALID_INPUT' });
 
     context.ended.length = 0;
     const deletedConnection = connectOrganization(context);
-    context.broker.grant(context.admin, deletedConnection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
+    context.broker.grant(context.admin, deletedConnection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
     context.broker.delete(context.admin, deletedConnection.connectionId, 2);
     expect(context.ended).toEqual([[context.admin, deletedConnection.connectionId], [context.member, deletedConnection.connectionId]]);
     expect(context.connections.granteesOf(deletedConnection.connectionId)).toEqual([]);
@@ -217,12 +236,13 @@ describe('runtime account grants', () => {
   it('records grant changes in the audit trail without any secret', () => {
     const context = setup();
     const connection = connectOrganization(context);
-    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
-    context.broker.grant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.member, projectId: 'project-a' });
-    context.broker.revokeGrant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.member, projectId: 'project-a' });
-    context.broker.grant(context.admin, connection.connectionId, 3, { granteePrincipalId: context.member, projectId: 'project-a' });
+    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
+    context.broker.grant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.member, projectId: PROJECT_A });
+    context.broker.revokeGrant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.member, projectId: PROJECT_A });
+    context.broker.grant(context.admin, connection.connectionId, 3, { granteePrincipalId: context.member, projectId: PROJECT_A });
     context.broker.removeMember(context.admin, context.member);
     expect(context.audit.map((event) => [event.action, event.generation])).toEqual([
+      ['runtime_account.organization_created', 1],
       ['runtime_account.grant_created', 2],
       ['runtime_account.grant_revoked', 3],
       ['runtime_account.grant_created', 4],
@@ -239,7 +259,7 @@ describe('runtime account grants', () => {
       provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'api-key', credentialRef: credential.id, displayLabel: 'Mine'
     });
     const organization = connectOrganization(context);
-    context.broker.grant(context.admin, organization.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
+    context.broker.grant(context.admin, organization.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
 
     // The previous release's reader: the same schema, accepting only a personal record of the row's owner.
     const previousRelease = (principalId: string, json: string) => {
@@ -259,20 +279,79 @@ describe('runtime account grants', () => {
     expect(context.connections.granteesOf(organization.connectionId)).toEqual([context.member]);
   });
 
+  it('grants only in a well-formed project of the administrator, reading any other project as missing', () => {
+    const context = setup();
+    const connection = connectOrganization(context);
+    expect(captureError(() => context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' })))
+      .toMatchObject({ code: 'INVALID_INPUT' });
+    for (const projectId of [MEMBER_PROJECT, 'prj_no_such_project_at_all_0000']) {
+      expect(captureError(() => context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId })))
+        .toMatchObject({ code: 'NOT_FOUND', message: 'project was not found' });
+    }
+    expect(context.connections.get(context.admin, connection.connectionId).grantRevision).toBe(1);
+    expect(context.connections.listGrants(context.admin, connection.connectionId)).toEqual([]);
+  });
+
+  it('rolls a change back when its audit write fails and logs only identifiers', () => {
+    const context = setup();
+    const connection = connectOrganization(context);
+    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
+    context.auditControl.fail = true;
+    const refusals = [
+      () => context.broker.grant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.stranger, projectId: PROJECT_A }),
+      () => context.broker.revokeGrant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.member, projectId: PROJECT_A }),
+      () => context.broker.removeMember(context.admin, context.member),
+      () => context.broker.revoke(context.admin, connection.connectionId, 2),
+      () => context.broker.delete(context.admin, connection.connectionId, 2)
+    ];
+    for (const refusal of refusals) {
+      const error = captureError(refusal);
+      expect(error).toMatchObject({ code: 'UNAVAILABLE' });
+      expect(`${error.message} ${inspect(error)}`).not.toContain(ORG_KEY);
+    }
+    // Nothing changed: the revision, the grants and the connection all stand.
+    expect(context.connections.get(context.admin, connection.connectionId)).toMatchObject({ status: 'active', grantRevision: 2 });
+    expect(context.connections.granteesOf(connection.connectionId)).toEqual([context.member]);
+    expect(context.ended).toEqual([]);
+    expect(context.logged.length).toBe(refusals.length);
+    expect(JSON.stringify(context.logged)).not.toContain(ORG_KEY);
+    expect(context.logged[0]).toEqual({
+      level: 'error', time: expect.any(Number), msg: 'runtime account audit write failed',
+      action: 'runtime_account.grant_created', connectionId: connection.connectionId, grantRevision: 3
+    });
+  });
+
+  it('audits creating, revoking and deleting an organization account', () => {
+    const context = setup();
+    const revoked = connectOrganization(context);
+    context.broker.revoke(context.admin, revoked.connectionId, 1);
+    const deleted = connectOrganization(context);
+    context.broker.delete(context.admin, deleted.connectionId, 1);
+    expect(context.audit.map((event) => [event.action, event.subjectId, event.generation])).toEqual([
+      ['runtime_account.organization_created', revoked.connectionId, 1],
+      ['runtime_account.organization_revoked', revoked.connectionId, 2],
+      ['runtime_account.organization_created', deleted.connectionId, 1],
+      ['runtime_account.organization_deleted', deleted.connectionId, 1]
+    ]);
+  });
+
   it('refuses grant creation and ignores existing grants while the owner flag is off, but still revokes', () => {
     const enabled = setup();
     const connection = connectOrganization(enabled);
-    enabled.broker.grant(enabled.admin, connection.connectionId, 1, { granteePrincipalId: enabled.member, projectId: 'project-a' });
-    // The same database, read by a broker with grants off.
-    const off = new CredentialBroker({
-      connections: enabled.connections, credentials: enabled.models, nativeHomeRoot: join(tmpdir(), 'unused-homes'), flags: RuntimeAccountFlagsSchema.parse({})
-    });
-    expect(captureError(() => off.grant(enabled.admin, connection.connectionId, 2, { granteePrincipalId: enabled.stranger, projectId: 'project-a' })))
+    enabled.broker.grant(enabled.admin, connection.connectionId, 1, { granteePrincipalId: enabled.member, projectId: PROJECT_A });
+    // The same database, read by a runner restarted with grants off.
+    const offStore = enabled.makeStore(false);
+    const off = enabled.makeBroker(offStore, false);
+    expect(captureError(() => offStore.connect(enabled.admin, {
+      provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'organization', credentialRef: connection.credentialRef, displayLabel: 'Org',
+      ownership: { kind: 'organization', organizationId: 'org-1' }
+    }))).toMatchObject({ code: 'FEATURE_DISABLED' });
+    expect(captureError(() => off.grant(enabled.admin, connection.connectionId, 2, { granteePrincipalId: enabled.stranger, projectId: PROJECT_A })))
       .toMatchObject({ code: 'FEATURE_DISABLED' });
-    expect(captureError(() => off.resolveGatewayCredential(enabled.member, connection.connectionId, 'claude-code', { projectId: 'project-a' })))
+    expect(captureError(() => off.resolveGatewayCredential(enabled.member, connection.connectionId, 'claude-code', { projectId: PROJECT_A })))
       .toMatchObject({ code: 'NOT_FOUND' });
     expect(off.resolveGatewayCredential(enabled.admin, connection.connectionId, 'claude-code').connectionId).toBe(connection.connectionId);
-    expect(off.revokeGrant(enabled.admin, connection.connectionId, 2, { granteePrincipalId: enabled.member, projectId: 'project-a' }).grantRevision).toBe(3);
+    expect(off.revokeGrant(enabled.admin, connection.connectionId, 2, { granteePrincipalId: enabled.member, projectId: PROJECT_A }).grantRevision).toBe(3);
   });
 });
 
@@ -333,7 +412,7 @@ describe('runtime account pools', () => {
   it('pools only the owner\'s own connections and hides other owners\' pools', () => {
     const context = setup();
     const connection = connectOrganization(context);
-    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
+    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
     // A grantee cannot pool a connection it merely holds a grant on.
     expect(captureError(() => context.pools.create(context.member, poolInput([connection.connectionId])))).toMatchObject({ code: 'INVALID_INPUT' });
     expect(captureError(() => context.pools.create(context.admin, poolInput([connection.connectionId], { preference: ['acct_not_on_the_allowlist_000000'] }))))
