@@ -387,3 +387,67 @@ describe('gh-helper code_search', () => {
     expect(limited.stderr).toContain('secondary rate limit');
   });
 });
+
+describe('gh-helper batch_read', () => {
+  const max = '4194304';
+  const repositoryJson = '{"id":4242,"fullName":"acme/widgets","defaultBranch":"main","visibility":"private"}';
+  /** A gh stand-in: repository metadata, the revision resolving to `commit`, and one GraphQL answer per path. */
+  const stub = (files: Record<string, string>, extra = '') => [
+    'case "$*" in',
+    `  *"repos/{owner}/{repo}/commits/"*) echo '${commit}';;`,
+    `  *"repos/{owner}/{repo} --jq"*) echo '${repositoryJson}';;`,
+    ...Object.entries(files).map(([path, answer]) => `  *graphql*"path=${path} "*) ${answer};;`),
+    `  *"git/blobs/${blob}"*) echo '{"content":"aGkK\\n","encoding":"base64","size":3}';;`,
+    extra,
+    'esac'
+  ].join('\n');
+  const fileAt = `echo '{"data":{"repository":{"object":{"oid":"${commit}","file":{"mode":33188,"oid":"${blob}","object":{"byteSize":3}}}}}}'`;
+  const items = (...paths: string[]) => JSON.stringify(paths.map((path) => ({ action: 'file_read', path })));
+
+  it('resolves the revision once and reads every item at that commit in one helper run', () => {
+    const result = run(['batch_read', 'main', max, cap, items('a.ts', 'b c.ts')], stub({ 'a.ts': fileAt, 'b c.ts': fileAt }));
+    expect(result.status).toBe(0);
+    const out = JSON.parse(result.stdout);
+    expect(out).toMatchObject({ commitSha: commit, repository: { id: 4242, revision: 'main', headSha: commit } });
+    expect(out.items).toEqual([
+      { status: 'ok', output: { commitSha: commit, exists: true, type: 'file', sha: blob, size: 3, encoding: 'base64', content: 'aGkK\n' } },
+      { status: 'ok', output: expect.objectContaining({ commitSha: commit, sha: blob }) }
+    ]);
+    // Every item names the resolved commit, never the moving branch.
+    const graphqlCalls = result.calls.filter((call) => call.includes('graphql'));
+    expect(graphqlCalls).toHaveLength(2);
+    for (const call of graphqlCalls) expect(call).toContain(`expression=${commit}^{commit}`);
+  });
+
+  it('keeps one failing item to itself, and skips items once the batch download cap is used', () => {
+    const failing = run(['batch_read', '', max, cap, items('a.ts', 'bad.ts', 'b.ts')],
+      stub({ 'a.ts': fileAt, 'bad.ts': 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 1', 'b.ts': fileAt }));
+    expect(failing.status).toBe(0);
+    const out = JSON.parse(failing.stdout);
+    expect(out.items.map((item: { status: string }) => item.status)).toEqual(['ok', 'error', 'ok']);
+    expect(out.items[1]).toMatchObject({ exitCode: 1, stderr: expect.stringContaining('rate limit') });
+    expect(failing.stderr).toBe('');
+
+    const capped = run(['batch_read', 'main', max, '150', items('a.ts', 'b.ts', 'c.ts')], stub({ 'a.ts': fileAt, 'b.ts': fileAt, 'c.ts': fileAt }));
+    expect(capped.status).toBe(0);
+    expect(JSON.parse(capped.stdout).items.map((item: { status: string }) => item.status)).toEqual(['ok', 'skipped', 'skipped']);
+  });
+
+  it('fails the whole batch with GitHub\'s error when the revision does not resolve', () => {
+    const result = run(['batch_read', 'nope', max, cap, items('a.ts')],
+      ['case "$*" in', '  *"commits/"*) echo "gh: No commit found for SHA: nope (HTTP 422)" >&2; exit 1;;', `  *) echo '${repositoryJson}';;`, 'esac'].join('\n'));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('HTTP 422');
+    expect(result.stdout).toBe('');
+  });
+
+  it('refuses malformed batches before calling gh', () => {
+    const many = JSON.stringify(Array.from({ length: 21 }, () => ({ action: 'file_read', path: 'a' })));
+    for (const batch of ['[]', 'not json', many, '[{"action":"code_search","query":"x"}]', '[{"action":"file_read"}]', '[{"action":"tree_list","maxEntries":"x"}]']) {
+      const refused = run(['batch_read', 'main', max, cap, batch]);
+      expect(refused.status, batch).toBe(1);
+      expect(refused.calls).toHaveLength(0);
+    }
+    expect(run(['batch_read', '--x', max, cap, items('a')]).calls).toHaveLength(0);
+  });
+});

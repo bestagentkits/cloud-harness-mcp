@@ -2334,7 +2334,7 @@ concurrency small: the runner does not queue or limit parallel calls.
 - `github_read` is a read-only, non-destructive tool sharing the same broker
   and handler as `github_action`, restricted to the read actions (`pr_list`,
   `pr_view`, `pr_diff`, `pr_review_threads`, `pr_reviews`, `issue_list`, `issue_view`,
-  `commit_list`, `compare`, `file_read`, `tree_list`, `repository_info`, `code_search`,
+  `commit_list`, `compare`, `file_read`, `tree_list`, `repository_info`, `code_search`, `batch_read`,
   `release_list`, `tag_list`, `ref_get`, `commit_status_get`, `check_runs_list`, `workflow_runs_list`, and
   `workflow_run_view`). It exists because MCP client approval prompts key off tool-level
   annotations: `github_action` is annotated destructive as a whole (there is no
@@ -2344,7 +2344,7 @@ concurrency small: the runner does not queue or limit parallel calls.
   often a client prompts is the client's decision, not a server guarantee. Prefer
   `github_read` for any read; `github_action` still accepts the older read actions
   for backward compatibility, but `pr_diff`, `file_read`, `tree_list`,
-  `repository_info`, and `code_search` exist only on `github_read`. `commit_list` supports `limit`, `sha`, `path`, `since`, and
+  `repository_info`, `code_search`, and `batch_read` exist only on `github_read`. `commit_list` supports `limit`, `sha`, `path`, `since`, and
   `until` filters; `compare` returns commits and a changed-file summary (no patch
   text) between `base` and `head`. `workspace_capabilities` reports the current
   read/gated split under `githubActions`.
@@ -2455,6 +2455,50 @@ concurrency small: the runner does not queue or limit parallel calls.
     `GITHUB_RATE_LIMITED` with `retryAfterMs` as every other read.
     It mints a `contents: read` token. An executor image without
     `code_search` returns a retryable `UNAVAILABLE` until the image is updated.
+- `batch_read` runs up to 20 `file_read` and `tree_list` reads of one
+  repository in one call and one short-lived helper container. It takes
+  `items` (each `{ "action": "file_read", "path" }` or
+  `{ "action": "tree_list", "path"?, "maxEntries"? }`) and an optional `sha`
+  for the whole batch; an item takes no `sha` or `cursor`. `code_search` and
+  `pr_diff` are not batchable: code search is not pinned to a commit, and a
+  diff needs another permission and its own cursor. The helper first resolves
+  `sha` (or the default branch) to one commit, as `repository_info` does, and
+  every item then reads that commit, so the items agree with each other. The
+  response carries `revision` (the requested `sha`, or `null`), `commitSha`,
+  `repository` (the `repository_info` fields), and `items` in request order,
+  each `{ index, action, path, ok: true, result }` or
+  `{ index, action, path, ok: false, error: { code, message, retryable } }`.
+  - **Bounds.** Each item's `result` is the single action's response, cut to an
+    equal share of `maxOutputBytes`, so a large file reports `contentStatus:
+    "text"` with a `nextCursor` that `file_read` continues at `sha: commitSha`,
+    and a long tree reports `truncation.byteLimit`. Items share one 8 MiB
+    download cap (each file is still at most 4 MiB): an item over what is left
+    fails with `LIMIT_EXCEEDED`, and once it is used up the remaining items
+    fail with `LIMIT_EXCEEDED` without being read; read those on their own.
+  - **Failures.** One item's failure (a GitHub error, a rate limit as
+    `GITHUB_RATE_LIMITED`, a path that is not a directory as `INVALID_INPUT`,
+    or content holding the read's credential as `FORBIDDEN`) is that item's
+    `error`; an absent path is `exists: false`, as for the single action. The
+    whole call fails only when the revision cannot be resolved, the credential
+    is refused, the repository identity check fails (`CONFLICT`
+    `REPOSITORY_MOVED:` or `REPOSITORY_ID_CHANGED:`, see below), or an item
+    reports a commit other than `commitSha`, which fails closed as a retryable
+    `UNAVAILABLE`.
+  - It mints one `contents: read` token for the whole batch, and
+    `workspace_capabilities` reports it as `operations.batchRead`. An executor
+    image without `batch_read` returns a retryable `UNAVAILABLE` until the image
+    is updated. A coding agent may batch its own workspace repository through
+    its proxied `github_read`, never a `repository` reference.
+  - **Cost compared with single reads.** N single repository-context reads run
+    N helper containers, mint N tokens, and make 2N identity calls (one before
+    and one after each action); a batch of N items runs one container, mints
+    one token, and makes 2 identity calls plus one revision lookup. The runner
+    tests (`apps/runner/test/github-repository-context-reads.test.ts`) assert
+    the one container and one mint with a fake helper. No wall-clock latency
+    was measured: the fake helper has no container start or network cost, so
+    any figure from it would mean nothing. The saving is per container start
+    plus per identity round trip, and should be measured on a real host before
+    any latency figure is quoted.
 - **Repository-context reads.** `github_read` also takes `repository`
   (`owner/name` or `https://github.com/owner/name[.git]`) in place of
   `workspaceId` and `repositoryId`; combining them fails validation. Every read

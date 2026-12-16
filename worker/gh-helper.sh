@@ -654,6 +654,68 @@ case "$action" in
         ;;
     esac
     ;;
+  batch_read)
+    revision="${1:-}"
+    max_bytes="${2:-}"
+    cap="${3:-}"
+    items="${4:-}"
+    if [ -n "$revision" ]; then require_revision "$revision"; fi
+    require_number "$max_bytes" "Maximum file size"
+    require_number "$cap" "Download cap"
+    # Only file_read and tree_list items, each with a path the single actions would accept, are run.
+    if ! jq -e 'type == "array" and length >= 1 and length <= 20 and all(.[];
+        type == "object" and (.action == "file_read" or .action == "tree_list")
+        and ((.path // "") | type == "string")
+        and (.action == "tree_list" or ((.path // "") != ""))
+        and (.action == "file_read" or ((.maxEntries // 1) | type == "number" and . >= 1 and . == floor)))' <<<"$items" >/dev/null 2>&1; then
+      echo "Batch items must be 1 to 20 file_read or tree_list reads" >&2
+      exit 1
+    fi
+    # The revision is resolved to one commit first, and every item reads that commit, so the results agree.
+    # A failure here (a missing revision, a rejected token) fails the whole batch with GitHub's error.
+    repository=$(CHM_IDENTITY_CHILD=1 GH_REPOSITORY_IDENTITY= bash "$0" repository_info "$revision")
+    commit=$(jq -r '.headSha // ""' <<<"$repository")
+    if ! [[ $commit =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+      echo "Revision ${revision:-of the default branch} has no commit to read in $GH_REPO (HTTP 404)" >&2
+      exit 1
+    fi
+    results=$(mktemp)
+    used=0
+    count=$(jq 'length' <<<"$items")
+    for ((index = 0; index < count; index++)); do
+      item_action=$(jq -r --argjson i "$index" '.[$i].action' <<<"$items")
+      # A trailing sentinel keeps any trailing newline of the path, which command substitution would drop.
+      path=$(jq -j --argjson i "$index" '.[$i].path // ""' <<<"$items"; printf x)
+      path=${path%x}
+      remaining=$((cap - used))
+      if (( remaining <= 0 )); then
+        jq -cn '{ status: "skipped" }' >> "$results"
+        continue
+      fi
+      if [ "$item_action" = "file_read" ]; then
+        item_args=(file_read "$path" "$commit" "$max_bytes" "$remaining")
+      else
+        item_args=(tree_list "$path" "$commit" "$(jq -r --argjson i "$index" '.[$i].maxEntries // 1000' <<<"$items")" "$remaining")
+      fi
+      # Each item runs in its own child, with its own temporary directory removed afterwards, so one item's
+      # failure or download cap stays that item's result. Its stderr never reaches this helper's stderr.
+      item_dir=$(mktemp -d)
+      set +e
+      CHM_IDENTITY_CHILD=1 GH_REPOSITORY_IDENTITY= TMPDIR="$item_dir" bash "$0" "${item_args[@]}" > "$item_dir/stdout" 2> "$item_dir/stderr"
+      item_status=$?
+      set -e
+      if (( item_status == 0 )) && jq -e . "$item_dir/stdout" >/dev/null 2>&1; then
+        used=$((used + $(wc -c < "$item_dir/stdout")))
+        jq -c '{ status: "ok", output: . }' "$item_dir/stdout" >> "$results"
+      else
+        if (( item_status == 0 )); then item_status=1; fi
+        jq -cn --argjson exit "$item_status" --rawfile stderr <(tail -c 2000 "$item_dir/stderr") --rawfile stdout <(head -c 2000 "$item_dir/stdout") \
+          '{ status: "error", exitCode: $exit, stderr: $stderr, stdout: $stdout }' >> "$results"
+      fi
+      rm -rf "$item_dir"
+    done
+    jq -cs --argjson repository "$repository" '{ repository: $repository, commitSha: $repository.headSha, items: . }' "$results"
+    ;;
   release_list)
     limit="${1:-20}"
     exec gh release list --limit "$limit" --json tagName,name,isDraft,isPrerelease,isLatest,publishedAt

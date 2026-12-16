@@ -92,6 +92,9 @@ describe('brokered GitHub helper', () => {
     const widened = helper(['code_search', 'needle repo:evil/x', '1', '20', '1000']);
     expect(widened.status).toBe(1);
     expect(widened.stderr).toContain('narrowed only by path:, language:, extension:, or filename:');
+    const unsupportedItem = helper(['batch_read', 'main', '4194304', '1000', '[{"action":"code_search","query":"x"}]']);
+    expect(unsupportedItem.status).toBe(1);
+    expect(unsupportedItem.stderr).toContain('Batch items must be 1 to 20 file_read or tree_list reads');
     // Without network the identity preflight cannot resolve the repository, so it fails before the action
     // and never prints an identity line the runner would accept.
     const offline = helper(['tag_list', '5'], ['--env', 'GH_REPOSITORY_IDENTITY=required']);

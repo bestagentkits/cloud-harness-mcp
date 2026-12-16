@@ -715,4 +715,175 @@ describe('github_read with a repository reference', () => {
       expect(result.data).not.toHaveProperty('repositoryContext');
     });
   });
+
+  describe('batch_read', () => {
+    const commit = 'c'.repeat(40);
+    const repositoryInfo = { id: 4242, fullName: `${OWNER}/${REPOSITORY}`, defaultBranch: 'main', revision: 'main', headSha: commit };
+    const text = (content: string, blob = 'b'.repeat(40)) => ({
+      status: 'ok', output: { exists: true, commitSha: commit, type: 'file', sha: blob, size: Buffer.byteLength(content), encoding: 'base64', content: Buffer.from(content).toString('base64') }
+    });
+    const tree = { status: 'ok', output: { exists: true, commitSha: commit, type: 'dir', treeSha: 't'.repeat(40), truncatedUpstream: false, entriesListed: 1, entries: [{ path: 'src/a.ts', type: 'file', sha: 'a'.repeat(40), size: 3 }] } };
+    const batch = (items: unknown[], repository: Record<string, unknown> = repositoryInfo) => ok(JSON.stringify({ repository, commitSha: repository.headSha, items }));
+    const read = (items: unknown[], extra: Record<string, unknown> = {}) => ({ repository: `${OWNER}/${REPOSITORY}`, action: 'batch_read', items, ...extra });
+
+    it('reads every item in one helper container at one resolved commit with one token', async () => {
+      const { store, service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [batch([text('one'), text('two'), tree])];
+
+      const result = await service.execute(alice.selector, 'github_read', read([
+        { action: 'file_read', path: 'a.ts' }, { action: 'file_read', path: 'b.ts' }, { action: 'tree_list', path: 'src' }
+      ], { sha: 'main' }));
+
+      const page = output(result);
+      expect(page).toMatchObject({ revision: 'main', commitSha: commit, repository: { id: 4242, headSha: commit } });
+      expect(page.items).toEqual([
+        { index: 0, action: 'file_read', path: 'a.ts', ok: true, result: expect.objectContaining({ revision: commit, commitSha: commit, contentStatus: 'text', content: 'one', nextCursor: null }) },
+        { index: 1, action: 'file_read', path: 'b.ts', ok: true, result: expect.objectContaining({ content: 'two' }) },
+        { index: 2, action: 'tree_list', path: 'src', ok: true, result: expect.objectContaining({ commitSha: commit, entriesReturned: 1, truncated: false }) }
+      ]);
+      expect(result.data).toMatchObject({ repositoryContext: { githubRepositoryId: 4242 } });
+      // One container for the whole batch, the identity preflight included, and one contents-read token mint.
+      expect(docker.runDocker.mock.calls).toHaveLength(1);
+      expect(helperCalls()[0]![0]).toContain('GH_REPOSITORY_IDENTITY=required');
+      const [action, revision, maxBytes, cap, items] = helperArgs(helperCalls()[0]!);
+      expect([action, revision, maxBytes, cap]).toEqual(['batch_read', 'main', String(4 * 1_024 * 1_024), String(8 * 1_024 * 1_024)]);
+      expect(JSON.parse(items!)).toEqual([
+        { action: 'file_read', path: 'a.ts' }, { action: 'file_read', path: 'b.ts' }, { action: 'tree_list', path: 'src', maxEntries: 1_000 }
+      ]);
+      expect(appAuth.installation).toHaveBeenCalledTimes(1);
+      expect(store.list(alice.id)).toHaveLength(0);
+    });
+
+    it('reports each failing item on its own without failing the batch', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [batch([
+        text('fine'),
+        { status: 'error', exitCode: 1, stderr: 'gh: API rate limit exceeded (HTTP 403)\n', stdout: '' },
+        { status: 'error', exitCode: 3, stderr: 'GITHUB_READ_DOWNLOAD_CAP_EXCEEDED: a GitHub response exceeded 100 bytes\n', stdout: '' },
+        { status: 'skipped' },
+        { status: 'ok', output: { exists: true, commitSha: commit, type: 'not_directory' } },
+        { status: 'ok', output: { exists: false, commitSha: commit } }
+      ])];
+
+      const page = output(await service.execute(alice.selector, 'github_read', read([
+        { action: 'file_read', path: 'a.ts' }, { action: 'file_read', path: 'b.ts' }, { action: 'file_read', path: 'huge.bin' },
+        { action: 'file_read', path: 'later.ts' }, { action: 'tree_list', path: 'README.md' }, { action: 'file_read', path: 'gone.ts' }
+      ])));
+
+      expect(page.revision).toBeNull();
+      expect(page.items.map((item: { ok: boolean; error?: { code: string } }) => item.ok ? 'ok' : item.error!.code)).toEqual([
+        'ok', 'GITHUB_RATE_LIMITED', 'LIMIT_EXCEEDED', 'LIMIT_EXCEEDED', 'INVALID_INPUT', 'ok'
+      ]);
+      expect(page.items[1].error).toMatchObject({ retryable: true, retryAfterMs: expect.any(Number) });
+      expect(page.items[5].result).toMatchObject({ exists: false, commitSha: commit });
+    });
+
+    it('fits every item into an equal share of the response and continues a cut file with file_read at commitSha', async () => {
+      const { service, principal, grant } = fixture({ maxOutputBytes: 4_096 });
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const big = 'x'.repeat(10_000);
+      docker.ghQueue = [batch([text(big), text('small')])];
+
+      const result = await service.execute(alice.selector, 'github_read', read([{ action: 'file_read', path: 'big.ts' }, { action: 'file_read', path: 'small.ts' }]));
+      const { output: raw } = result.data as { output: string };
+      expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(4_096);
+      const page = JSON.parse(raw);
+      expect(page.items[0].result).toMatchObject({ contentStatus: 'text', offset: 0, nextCursor: expect.any(String) });
+      expect(page.items[1].result).toMatchObject({ content: 'small', nextCursor: null });
+
+      // The cut file's cursor is a file_read cursor at the pinned commit for the same principal and repository.
+      docker.ghQueue = [ok(JSON.stringify(text(big).output))];
+      const next = output(await service.execute(alice.selector, 'github_read', {
+        repository: `${OWNER}/${REPOSITORY}`, action: 'file_read', path: 'big.ts', sha: commit, cursor: page.items[0].result.nextCursor
+      }));
+      expect(next.offset).toBe(page.items[0].result.content.length);
+    });
+
+    it('fails the whole batch when an item read another commit or the repository id differs', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const items = [{ action: 'file_read', path: 'a.ts' }];
+      docker.ghQueue = [batch([{ status: 'ok', output: { ...text('x').output, commitSha: 'd'.repeat(40) } }])];
+      await expect(service.execute(alice.selector, 'github_read', read(items))).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+
+      docker.ghQueue = [batch([text('x')], { ...repositoryInfo, id: 9999 })];
+      await expect(service.execute(alice.selector, 'github_read', read(items)))
+        .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringMatching(/^REPOSITORY_ID_CHANGED: /) });
+    });
+
+    it('refuses a moved repository and maps an executor image without batch_read to a retryable UNAVAILABLE', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const input = read([{ action: 'file_read', path: 'a.ts' }]);
+
+      docker.ghQueue = [{ stdout: '', exitCode: 4, truncated: false, stderr: `GITHUB_REPOSITORY_MOVED: ${OWNER}/${REPOSITORY} now resolves to new-owner/renamed (repository id 4242)\n` }];
+      await expect(service.execute(alice.selector, 'github_read', input))
+        .rejects.toMatchObject({ code: 'CONFLICT', details: { reason: 'REPOSITORY_MOVED' } });
+
+      docker.ghQueue = [{ stdout: '', exitCode: 5, truncated: false, stderr: `GITHUB_REPOSITORY_ID_CHANGED: ${OWNER}/${REPOSITORY} resolved to repository id 9999 after the read, not 4242\n` }];
+      await expect(service.execute(alice.selector, 'github_read', input))
+        .rejects.toMatchObject({ code: 'CONFLICT', details: { reason: 'REPOSITORY_ID_CHANGED' } });
+
+      docker.ghQueue = [{ stdout: '', exitCode: 1, truncated: false, stderr: 'Unsupported or forbidden GitHub action: batch_read\n' }];
+      await expect(service.execute(alice.selector, 'github_read', input))
+        .rejects.toMatchObject({ code: 'UNAVAILABLE', retryable: true, message: expect.stringContaining('executor image') });
+    });
+
+    it('fails the batch with GitHub\'s error when the revision cannot be resolved', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [{ stdout: '', exitCode: 1, truncated: false, stderr: 'gh: No commit found for SHA: nope (HTTP 422)\n' }];
+
+      const result = await service.execute(alice.selector, 'github_read', read([{ action: 'file_read', path: 'a.ts' }], { sha: 'nope' }));
+      expect(result.ok).toBe(false);
+    });
+
+    it('refuses too many items, cursors, other actions, and traversal at the contract before any helper runs', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const file = { action: 'file_read', path: 'a.ts' };
+      for (const items of [[], Array.from({ length: 21 }, () => file), [{ action: 'code_search', query: 'x' }], [{ ...file, cursor: 'abc' }], [{ action: 'file_read', path: '../x' }], [{ ...file, sha: 'main' }]]) {
+        await expect(service.execute(alice.selector, 'github_read', read(items))).rejects.toMatchObject({ name: 'ZodError' });
+      }
+      expect(helperCalls()).toHaveLength(0);
+    });
+
+    it('keeps a coding agent off repository-reference batches', async () => {
+      const { service, principal } = fixture();
+      const alice = principal('alice');
+      const proxy = (service as unknown as { executeAgentProxy(request: Record<string, unknown>): Promise<unknown> }).executeAgentProxy.bind(service);
+      await expect(proxy({
+        ownerId: alice.id, workspaceId: `ws_${'d'.repeat(24)}`, workspaceGeneration: 1, operation: 'github_read',
+        toolInput: read([{ action: 'file_read', path: 'a.ts' }])
+      })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(helperCalls()).toHaveLength(0);
+    });
+
+    it('reads a workspace repository in one helper without the identity preflight', async () => {
+      const { store, config, service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const record = workspaceRecord(alice.id, config.jobsRoot);
+      mkdirSync(join(record.workspacePath, 'repo'), { recursive: true });
+      store.create(record);
+      docker.ghQueue = [batch([text('one'), tree])];
+
+      const result = await service.execute(alice.selector, 'github_read', {
+        workspaceId: record.id, action: 'batch_read', items: [{ action: 'file_read', path: 'a.ts' }, { action: 'tree_list' }]
+      });
+      expect(output(result).items.map((item: { ok: boolean }) => item.ok)).toEqual([true, true]);
+      expect(helperCalls()).toHaveLength(1);
+      expect(helperCalls()[0]![0]).not.toContain('GH_REPOSITORY_IDENTITY=required');
+      expect(result.data).not.toHaveProperty('repositoryContext');
+    });
+  });
 });
