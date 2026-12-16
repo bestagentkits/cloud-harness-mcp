@@ -1,0 +1,51 @@
+name: Managed CLI updates
+
+# Upstream watcher for the pinned managed coding CLIs (ADR 0015, decision 9). It reads the pins on
+# `dev`, asks the npm registry for newer stable releases, and opens or updates one tracking issue.
+# It never edits the repository, opens a pull request or merges: the owner applies the bump on a
+# branch so CI's managed CLI image guard runs, canaries it, and merges by hand. Scheduled runs use
+# the workflow file on the default branch, so the schedule starts once this file reaches `main`.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: managed-cli-updates
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: dev
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.11.0
+      - name: Check npm for newer CLI releases
+        id: check
+        run: node scripts/check-managed-cli-updates.mjs --body "$RUNNER_TEMP/managed-cli-updates.md"
+      - name: Open or update the tracking issue
+        if: steps.check.outputs.updates == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Managed CLI update available
+        run: |
+          number="$(gh issue list --state open --search "\"$TITLE\" in:title" --json number,title --jq "map(select(.title == env.TITLE)) | first | .number // empty")"
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/managed-cli-updates.md"
+            echo "updated issue #$number"
+          else
+            gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/managed-cli-updates.md"
+          fi
