@@ -164,6 +164,10 @@ stays the default and both session persistence and the durable engine stay
 flag-gated opt-ins, with the measurements behind that decision. The proposed direction toward goal-first autonomous
 agents and durable missions is in
 [ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md).
+The proposed provider-account layer (Personal and Team runtime accounts, opt-in
+pools, quota observations, and the admission step that runs after the runtime
+registry and before any lease) is in
+[ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md).
 
 The gateway budget is conservative by design, so it never charges less than
 the provider bills. Each request reserves its worst case before it goes
