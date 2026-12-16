@@ -73,7 +73,8 @@ export function codexEventTranslator(): CliEventTranslator {
           const usage = object(record.usage);
           const cached = count(usage?.cached_input_tokens);
           return [
-            // Codex counts cached input inside input_tokens; the runner counts it separately.
+            // Codex counts cached input inside input_tokens; the runner counts it separately. Its
+            // cache_write_input_tokens is left out: the Model Gateway's own accounting is what bills.
             { kind: 'usage', usage: { input: Math.max(0, count(usage?.input_tokens) - cached), output: count(usage?.output_tokens), cacheRead: cached, cacheWrite: 0 } },
             { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'stop' } },
             { kind: 'result', ok: true }

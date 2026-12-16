@@ -57,8 +57,9 @@ emit({ type: 'item.completed', item: { id: 'unknown', type: 'future_item_kind', 
 
 if (prompt.includes('hang')) {
   // A grandchild in the same process group, so a test can see the whole tree terminated.
-  const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-  if (process.env.FAKE_CLI_PID_FILE) writeFileSync(process.env.FAKE_CLI_PID_FILE, String(grandchild.pid));
+  // Only where the driver signals the whole process group; on win32 it would outlive the test.
+  const grandchild = process.platform === 'win32' ? undefined : spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  if (grandchild && process.env.FAKE_CLI_PID_FILE) writeFileSync(process.env.FAKE_CLI_PID_FILE, String(grandchild.pid));
   setInterval(() => {}, 1000);
 } else if (prompt.includes('rate-limited')) {
   emit({ type: 'turn.failed', error: { message: 'unexpected status 429 Too Many Requests' } });

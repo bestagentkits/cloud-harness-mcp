@@ -63,6 +63,9 @@ export async function startToolBridge(options: {
     aborts.add(abort);
     options.observer.started(toolCallId, entry.operation);
     try {
+      // `as never`: the definition's parameter type is its TypeBox schema's static type, which the
+      // broker re-validates (BoundedJsonSchema) before proxying; the last argument is Pi's session
+      // context, which a CLI run does not have, so request IDs fall back to issue order.
       const result = await entry.definition.execute(toolCallId, input as never, abort.signal, undefined, undefined as never);
       const content = result.content.flatMap((item) => item.type === 'text' ? [{ type: 'text' as const, text: item.text }] : []);
       options.observer.ended(toolCallId, entry.operation, false);

@@ -1188,8 +1188,9 @@ noninteractive CLI turn per agent:
 - The CLI reaches the model only through the Model Gateway under the agent's
   own lease, budget and profile (API-key mode); no provider key enters the
   agent container. It reaches the workspace only through the agent's
-  `proxyOperations`, which are decided, executed and bounded as for Pi; the
-  CLI's own shell, file, browser and web tools are off. Its machine-readable
+  `proxyOperations`, which are decided, executed and bounded as for Pi. The
+  agent container has no workspace mount, and the CLI's own shell, file,
+  browser and web tools are turned off by its flags. Its machine-readable
   events are translated inside the agent container into the same event,
   usage and terminal records as Pi, so `agent_status`, `agent_logs`,
   `agent_events` and `agent_wait` are unchanged; unknown CLI events are

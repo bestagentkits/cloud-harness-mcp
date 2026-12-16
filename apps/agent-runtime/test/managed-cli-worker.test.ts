@@ -221,6 +221,21 @@ describe('managed CLI gateway relay', () => {
 });
 
 describe('managed CLI event translation', () => {
+  it('translates the event stream the pinned Codex CLI 0.178.0 wrote for a one-message turn', () => {
+    // Captured from the real CLI run with the driver's argv against a loopback stub provider.
+    const lines = readFileSync(fileURLToPath(new URL('./fixtures/codex-0.178.0-exec.jsonl', import.meta.url)), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as unknown);
+    const translator = codexEventTranslator();
+    expect(lines.flatMap((line) => translator.translate(line))).toEqual([
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'started' } },
+      { kind: 'event', event: { kind: 'notice', message: 'the CLI reported a recoverable error' } },
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_started' } },
+      { kind: 'event', event: { kind: 'text_delta', text: 'stub answer' } },
+      { kind: 'usage', usage: { input: 11, output: 3, cacheRead: 0, cacheWrite: 0 } },
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'stop' } },
+      { kind: 'result', ok: true }
+    ]);
+  });
+
   it('maps Codex exec events and drops what it does not know', () => {
     const translator = codexEventTranslator();
     expect(translator.translate({ type: 'item.started', item: { type: 'command_execution', command: 'rm -rf /' } })).toEqual([]);

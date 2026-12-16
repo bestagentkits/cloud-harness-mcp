@@ -2235,6 +2235,37 @@ describe('AgentManager agent runtime registry', () => {
     }
   });
 
+  it('runs an admitted codex agent that records no session even while session persistence is on', async () => {
+    const config = RunnerAgentsConfigSchema.parse({
+      ...agentsConfig,
+      sessionPersistenceEnabled: true,
+      profiles: agentsConfig.profiles.map((profile) => ({ ...profile, apiMode: 'responses' }))
+    });
+    const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
+    const runtimes = new AgentRuntimeRegistry([
+      piCodingAdapter({ sessionPersistenceEnabled: true }),
+      piDurableAdapter(sessions, { durableRuntimeEnabled: false }),
+      ...managedCliAdapters({ enabled: { codex: true, 'claude-code': false }, readVersion: async () => 'codex-cli 0.178.0' })
+    ], 'pi-coding');
+    const { manager, record, launcher, repository } = setup('network-none', config, undefined, { runtimes, durableSessions: sessions });
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { runtime: 'codex' }));
+    const agentId = await waitForRunning(manager, record);
+    const chunks: Buffer[] = [];
+    launcher.inputs[0]!.on('data', (chunk: Buffer) => chunks.push(chunk));
+    await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('"type":"start"'));
+    const start = JSON.parse(Buffer.concat(chunks).toString('utf8').split('\n')[0]!) as Record<string, unknown>;
+    expect(start).toMatchObject({ type: 'start', runtime: 'codex', model: { api: 'openai-responses' } });
+    expect(start).not.toHaveProperty('session');
+    expect(start).not.toHaveProperty('durableResume');
+    // No session row: nothing is reported continuable and no receipt text is kept for a replay.
+    expect(repository.recordsSession(agentId)).toBe(false);
+    const status = await manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId });
+    expect(status.data).toMatchObject({ agentId, runtime: 'codex' });
+    expect((status.data as { session?: { continuable?: boolean } }).session?.continuable ?? false).toBe(false);
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
+    await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('"type":"cancel"'));
+  });
+
   it('projects and finishes an agent whose stored runtime this release does not know, as before', async () => {
     // Persistence on, so the status also projects the session and the run.
     const { manager, record, store } = setup('network-none', RunnerAgentsConfigSchema.parse({ ...agentsConfig, sessionPersistenceEnabled: true }));

@@ -937,8 +937,9 @@ export class AgentManager {
       expiresAt: Math.min(workspace.expiresAt, now + budget.ttlSeconds * 1_000,
         missionPlan?.kind === 'member' ? missionPlan.deadlineAt : missionPlan?.kind === 'root' ? now + missionPlan.mission.budget.maxDurationSeconds * 1_000 : Infinity),
       ...(missionPlan?.kind === 'member' && options.remediationOf !== undefined ? { admitSucceededParent: true } : {}),
-      // An engine with its own session store always records its lineage, which names that store.
-      ...(this.config.sessionPersistenceEnabled || engine.capabilities.sessionHost === 'runtime-store' ? {
+      // An engine with its own session store always records its lineage, which names that store; an
+      // engine that is never continued records no session, so none is reported continuable.
+      ...((this.config.sessionPersistenceEnabled && engine.capabilities.continuable) || engine.capabilities.sessionHost === 'runtime-store' ? {
         session: continueFrom === undefined ? {} : {
           continuedFrom: continueFrom,
           admitContinuation: (predecessor: AgentRecord, log: { bytes: number; messageCount: number }) => {
