@@ -70,13 +70,8 @@ if [[ -n $pin_commit ]]; then
     git -C "$destination" -c http.followRedirects=false -c core.hooksPath=/dev/null -c filter.lfs.smudge= \
       fetch ${history_arguments[@]+"${history_arguments[@]}"} --no-tags --no-recurse-submodules ${filter_arguments[@]+"${filter_arguments[@]}"} origin "$pin_commit"
     git -C "$destination" -c core.hooksPath=/dev/null -c filter.lfs.smudge= reset --quiet --hard "$pin_commit"
-    # The remote-tracking branch is recorded at the pinned commit too: a shallow clone cannot prove that commit
-    # is an ancestor of the newer tip, so the fresh checkout would otherwise read as diverged with an
-    # unpushed commit. A later git_fetch moves it to the remote's current tip.
-    branch=$(git -C "$destination" symbolic-ref --quiet --short HEAD || true)
-    if [[ -n $branch ]] && git -C "$destination" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
-      git -C "$destination" update-ref "refs/remotes/origin/$branch" "$pin_commit"
-    fi
+    # The remote-tracking branch keeps the remote's real tip, so git status reports the pinned branch as
+    # behind (or, in a shallow clone that cannot prove ancestry, diverged) truthfully.
   fi
 fi
 git -C "$destination" remote set-url origin "$repository_url"

@@ -43,7 +43,7 @@ function clone(url: string, destination: string, env: Record<string, string>, re
 // The helper is a POSIX shell script run through `bash` with a POSIX `PATH`; Linux CI runs this suite.
 describe.skipIf(process.platform === 'win32')('clone-helper commit pin', () => {
   it('moves the cloned branch to the pinned commit and keeps the branch checked out', () => {
-    const { directory, url, first } = sourceRepository();
+    const { directory, url, first, second } = sourceRepository();
     const destination = join(directory, 'checkout');
 
     const result = clone(url, destination, { CLOUD_HARNESS_PIN_COMMIT: first }, 'main');
@@ -52,9 +52,9 @@ describe.skipIf(process.platform === 'win32')('clone-helper commit pin', () => {
     expect(git(destination, 'rev-parse', 'HEAD')).toBe(first);
     expect(git(destination, 'branch', '--show-current')).toBe('main');
     expect(git(destination, 'status', '--porcelain')).toBe('');
-    // The shallow checkout is not reported as diverged or as holding an unpushed commit.
-    expect(git(destination, 'status', '-sb')).toBe('## main...origin/main');
-    expect(git(destination, 'rev-list', '--count', '@{u}..HEAD')).toBe('0');
+    // The remote-tracking branch still names the remote's real tip, so status does not claim the branch is current.
+    expect(git(destination, 'rev-parse', 'origin/main')).toBe(second);
+    expect(git(destination, 'status', '-sb')).toMatch(/^## main\.\.\.origin\/main \[(?:behind 1|ahead 1, behind 1)\]$/);
   });
 
   it('leaves a clone already at the pinned commit unchanged', () => {
