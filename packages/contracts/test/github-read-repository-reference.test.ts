@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GITHUB_READ_ACTIONS, parseGitHubRepositoryReference, TOOL_SCHEMA_BY_NAME } from '../src/index.js';
+import { GITHUB_READ_ACTIONS, GitHubListedRepositorySchema, parseGitHubRepositoryReference, TOOL_SCHEMA_BY_NAME } from '../src/index.js';
 
 const required: Record<string, Record<string, unknown>> = {
   pr_view: { prNumber: 1 }, pr_reviews: { prNumber: 1 }, pr_review_threads: { prNumber: 1 }, pr_diff: { prNumber: 1 },
@@ -14,6 +14,13 @@ describe('github_read repository reference', () => {
     expect(parseGitHubRepositoryReference('acme/widgets.js')).toEqual(canonical);
     expect(parseGitHubRepositoryReference('https://github.com/acme/widgets.js')).toEqual(canonical);
     expect(parseGitHubRepositoryReference('https://github.com/acme/widgets.js.git')).toEqual(canonical);
+  });
+
+  it('accepts every repositoryUrl shape github_repositories_list can return', () => {
+    for (const url of ['https://github.com/a/b.git', 'https://github.com/Org_1/repo.name-x.git', `https://github.com/${'o'.repeat(39)}/${'r'.repeat(100)}.git`]) {
+      expect(GitHubListedRepositorySchema.shape.repositoryUrl.safeParse(url).success, url).toBe(true);
+      expect(parseGitHubRepositoryReference(url)?.repositoryUrl, url).toBe(url);
+    }
   });
 
   it.each([

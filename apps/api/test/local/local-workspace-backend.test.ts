@@ -151,6 +151,11 @@ describe('LocalWorkspaceBackend', () => {
     expect(statusAfter.ok).toBe(false);
   });
 
+  it('reports a repository-reference github_read as unsupported, not as a missing workspace', async () => {
+    const result = await backend.call('github_read', { repository: 'octo-org/widgets', action: 'issue_list' });
+    expect(result).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } });
+  });
+
   it('rejects github_action and privileged exec in local mode', async () => {
     const ghRes = await backend.call('github_action', {
       workspaceId: backend.workspaceId,

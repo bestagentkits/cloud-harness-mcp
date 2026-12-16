@@ -23,7 +23,7 @@ export const GitHubRepositoryNameSchema = z.string()
 /** A github.com repository named without a workspace, in its canonical credential-free clone URL form. */
 export type GitHubRepositoryReference = { owner: string; name: string; fullName: string; repositoryUrl: string };
 
-const GITHUB_REPOSITORY_REFERENCE = /^(?:https:\/\/github\.com\/)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/;
+const GITHUB_REPOSITORY_REFERENCE = /^(?:https:\/\/github\.com\/)?([A-Za-z0-9](?:[A-Za-z0-9_-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/;
 
 /**
  * Parses `owner/name` or `https://github.com/owner/name[.git]` into its canonical form, or returns undefined.

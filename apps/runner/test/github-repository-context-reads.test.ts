@@ -288,7 +288,8 @@ describe('github_read with a repository reference', () => {
     grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
     appAuth.installation.mockRejectedValueOnce(Object.assign(new Error('connect ECONNREFUSED'), { status: 503 }));
 
-    await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' })).rejects.toBeDefined();
+    await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' }))
+      .rejects.toMatchObject({ code: 'UNAVAILABLE', retryable: true });
     expect(helperCalls()).toHaveLength(0);
   });
 

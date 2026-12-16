@@ -786,6 +786,8 @@ const repositoryReference = {
   )
 };
 const withRepositoryReference = <T extends z.ZodObject>(schema: T) => schema.extend(repositoryReference);
+// SAFETY: `map` widens the action tuple to an array; every member is still a ZodObject with a literal
+// `action`, which is all discriminatedUnion needs, and the parsed input is typed by `githubReadInput`.
 const githubReadUnion = z.discriminatedUnion('action', [
   ...githubReadActionSchemas.map(withRepositoryReference),
   ...githubReadToolOnlyActionSchemas.map(withRepositoryReference)
