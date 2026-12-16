@@ -1362,6 +1362,8 @@ The merge-train actions follow the same model with their own GitHub permission: 
 
 The read-only `commit_list`, `compare`, `release_list`, `tag_list`, and `ref_get` actions mint a `contents: read`-scoped token directly (no `pull_requests`/`issues` scope needed) and are reachable through either `github_action` or the non-destructive `github_read` tool, which shares this broker and helper so read-only calls do not carry `github_action`'s tool-level destructive annotation.
 
+A `github_read` call may name its repository with `repository` instead of a workspace. That path changes only where the repository comes from, not who may read it: the reference is canonicalised to a credential-free `https://github.com/<owner>/<name>.git` URL, passes the same host allowlist and address check as `workspace_open`, and then runs through the same credential resolution as a workspace-bound read on every call, so a principal without a grant, or whose grant was revoked, is refused before any helper starts. "No executor" means no workspace record, clone, lease, or executor container; the same ephemeral, read-only `gh` helper container runs, without a workspace label, and startup reconciliation removes it like every other ephemeral helper. Write actions never take this path, cursors are bound to the principal and repository, and a coding agent's proxied `github_read` refuses a repository reference, so an agent stays confined to its workspace's repositories.
+
 Repository creation (`github_repository_create`) is a separate, workspace-free
 tool, because the repository does not exist yet and `workspace_open` must never
 create one as a side effect of a clone failure. It creates organization-owned

@@ -1,0 +1,46 @@
+import { describe, expect, it } from 'vitest';
+import { GITHUB_READ_ACTIONS, parseGitHubRepositoryReference, TOOL_SCHEMA_BY_NAME } from '../src/index.js';
+
+const required: Record<string, Record<string, unknown>> = {
+  pr_view: { prNumber: 1 }, pr_reviews: { prNumber: 1 }, pr_review_threads: { prNumber: 1 }, pr_diff: { prNumber: 1 },
+  issue_view: { issueNumber: 1 }, compare: { base: 'main', head: 'dev' }, ref_get: { ref: 'refs/heads/main' },
+  commit_status_get: { sha: 'main' }, check_runs_list: { sha: 'main' }, workflow_run_view: { runId: 1 },
+  file_read: { path: 'README.md', sha: 'main' }
+};
+
+describe('github_read repository reference', () => {
+  it('canonicalizes owner/name and github.com URLs', () => {
+    const canonical = { owner: 'acme', name: 'widgets.js', fullName: 'acme/widgets.js', repositoryUrl: 'https://github.com/acme/widgets.js.git' };
+    expect(parseGitHubRepositoryReference('acme/widgets.js')).toEqual(canonical);
+    expect(parseGitHubRepositoryReference('https://github.com/acme/widgets.js')).toEqual(canonical);
+    expect(parseGitHubRepositoryReference('https://github.com/acme/widgets.js.git')).toEqual(canonical);
+  });
+
+  it.each([
+    'acme', 'acme/..', 'acme/.', 'acme/widgets/extra', '../acme/widgets', '-acme/widgets', 'acme-/widgets', 'acme/wid gets',
+    'http://github.com/acme/widgets', 'https://gitlab.com/acme/widgets', 'https://token@github.com/acme/widgets', 'https://github.com/acme/widgets?x=1'
+  ])('refuses %s', (value) => {
+    expect(parseGitHubRepositoryReference(value)).toBeUndefined();
+    expect(TOOL_SCHEMA_BY_NAME.github_read.safeParse({ repository: value, action: 'issue_list' }).success).toBe(false);
+  });
+
+  it('keeps the reference through every read action, so the discriminated union never strips it', () => {
+    for (const action of GITHUB_READ_ACTIONS) {
+      const parsed = TOOL_SCHEMA_BY_NAME.github_read.parse({ repository: 'acme/widgets', action, ...required[action] }) as Record<string, unknown>;
+      expect(parsed, action).toMatchObject({ repository: 'acme/widgets', action });
+    }
+  });
+
+  it('is mutually exclusive with workspace selectors', () => {
+    expect(TOOL_SCHEMA_BY_NAME.github_read.safeParse({ repository: 'acme/widgets', workspaceId: `ws_${'a'.repeat(24)}`, action: 'issue_list' }).success).toBe(false);
+    expect(TOOL_SCHEMA_BY_NAME.github_read.safeParse({ repository: 'acme/widgets', repositoryId: 'app', action: 'issue_list' }).success).toBe(false);
+  });
+
+  it('leaves workspace-bound calls and github_action unchanged', () => {
+    const workspaceRead = TOOL_SCHEMA_BY_NAME.github_read.parse({ workspaceId: `ws_${'a'.repeat(24)}`, action: 'issue_list' }) as Record<string, unknown>;
+    expect(workspaceRead.repository).toBeUndefined();
+    // github_action never gains a workspace-free path: the field is dropped and the call stays workspace-bound.
+    const action = TOOL_SCHEMA_BY_NAME.github_action.parse({ repository: 'acme/widgets', action: 'issue_list' }) as Record<string, unknown>;
+    expect(action.repository).toBeUndefined();
+  });
+});

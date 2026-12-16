@@ -239,7 +239,9 @@ export const WorkspaceCapabilityResultSchema = z.object({
   githubActions: z.object({
     readOnlyTool: z.literal('github_read'),
     readOnly: z.array(z.string()),
-    gated: z.array(z.string())
+    gated: z.array(z.string()),
+    repositoryReference: z.boolean().optional()
+      .describe('True when github_read also accepts repository ("owner/name") to read any repository the principal is authorized for without a workspace')
   }).strict().optional().describe('Which GitHub actions are read-only (served by the read-only-annotated github_read, which clients may group or pre-allow) and which stay gated on github_action'),
   githubRepositoryCreate: GitHubRepositoryCreateCapabilitySchema.optional()
     .describe('Principal-level availability of github_repository_create; independent of the workspace repository'),

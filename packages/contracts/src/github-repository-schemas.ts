@@ -20,6 +20,28 @@ export const GitHubRepositoryNameSchema = z.string()
   .refine((value) => value !== '.' && value !== '..', 'name cannot be "." or ".."')
   .refine((value) => !value.toLowerCase().endsWith('.git'), 'name cannot end with ".git"');
 
+/** A github.com repository named without a workspace, in its canonical credential-free clone URL form. */
+export type GitHubRepositoryReference = { owner: string; name: string; fullName: string; repositoryUrl: string };
+
+const GITHUB_REPOSITORY_REFERENCE = /^(?:https:\/\/github\.com\/)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/;
+
+/**
+ * Parses `owner/name` or `https://github.com/owner/name[.git]` into its canonical form, or returns undefined.
+ * Only github.com is accepted: the credential broker mints tokens for github.com repositories alone. A name
+ * of "." or ".." is refused, so a reference can never walk out of the owner's namespace.
+ */
+export function parseGitHubRepositoryReference(value: string): GitHubRepositoryReference | undefined {
+  const match = GITHUB_REPOSITORY_REFERENCE.exec(value);
+  if (!match) return undefined;
+  const [, owner, name] = match as unknown as [string, string, string];
+  if (name === '.' || name === '..' || owner.endsWith('-')) return undefined;
+  const fullName = `${owner}/${name}`;
+  return { owner, name, fullName, repositoryUrl: `https://github.com/${fullName}.git` };
+}
+
+export const GitHubRepositoryReferenceSchema = z.string().min(3).max(170)
+  .refine((value) => parseGitHubRepositoryReference(value) !== undefined, 'repository must be "owner/name" or https://github.com/owner/name');
+
 const singleLineText = (max: number, label: string) => z.string().max(max)
   .refine((value) => !/[\0\r\n]/.test(value), `${label} cannot contain null bytes or line breaks`);
 
