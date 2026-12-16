@@ -51,5 +51,6 @@ export * from './tool-profiles.js';
 export * from './mcp-prompts.js';
 export * from './project-defaults.js';
 export * from './managed-cli-runtime.js';
+export * from './agent-launch-options.js';
 export * from './runtime-accounts.js';
 export * from './runtime-accounts-api.js';

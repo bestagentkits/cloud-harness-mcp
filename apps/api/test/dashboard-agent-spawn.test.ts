@@ -163,7 +163,8 @@ describe('dashboard agent spawn route', () => {
     ['a continuation', { ...validBody, continueFrom: 'agent_0123456789abcdef0123' }],
     ['a capability preset', { ...validBody, preset: 'full-autonomy' }],
     ['a ship request', { ...validBody, ship: { verifyCommand: 'npm test', baseBranch: 'main' } }],
-    ['a runtime override', { ...validBody, runtime: 'pi-durable' }],
+    ['an unknown engine', { ...validBody, runtime: 'gpt-engineer' }],
+    ['a malformed account connection id', { ...validBody, runtime: 'codex', accountConnectionId: 'cred_0123456789abcdef0123' }],
     ['a repository-context override', { ...validBody, repositoryContext: 'all' }],
     ['a mission root', { ...validBody, mission: { goal: 'ship it' } }],
     ['an isolation choice', { ...validBody, isolation: 'worktree' }],
@@ -176,6 +177,37 @@ describe('dashboard agent spawn route', () => {
     expect(response.status).toBe(400);
     expect(response.json.error).toBe('invalid_request');
     expect(calls).toEqual([]);
+  });
+
+  it('projects a run record as its version, revision, mode and opaque account only', async () => {
+    const connection = `acct_${'d'.repeat(24)}`;
+    reply = { ok: true, message: 'Agent status', truncated: false, data: {
+      agentId, workspaceId: ws, status: 'RUNNING', generation: 1, ownerId: 'principal-secret', runtime: 'codex',
+      runRecord: { runtime: 'codex', cliVersion: '0.178.0', adapterRevision: 2, credentialMode: 'native-subscription', accountConnectionId: connection, homePath: '/var/lib/secret-home', ownerId: 'principal-secret' }
+    } };
+    const response = await send(`/api/v1/agents/${agentId}`);
+    expect(response.status).toBe(200);
+    expect(calls[0]!.operation).toBe('agent_status');
+    expect(response.json.data.runtime).toBe('codex');
+    expect(response.json.data.runRecord).toEqual({ runtime: 'codex', cliVersion: '0.178.0', adapterRevision: 2, credentialMode: 'native-subscription', accountConnectionId: connection });
+    expect(JSON.stringify(response.json)).not.toMatch(/secret/);
+  });
+
+  it('forwards the chosen engine and runtime account, leaving their admission to the runner', async () => {
+    const accountConnectionId = `acct_${'c'.repeat(24)}`;
+    const response = await spawn({ ...validBody, runtime: 'codex', accountConnectionId });
+    expect(response.status).toBeLessThan(400);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.operation).toBe('agent_spawn');
+    expect(calls[0]!.input).toMatchObject({ runtime: 'codex', accountConnectionId, workspaceId: ws });
+  });
+
+  it('passes a runtime account refusal through with the account reason', async () => {
+    const message = 'AUTH_REQUIRED: the runtime account is not signed in';
+    reply = { ok: false, message: 'refused', truncated: false, error: { code: 'AUTHORIZATION_REQUIRED', message, retryable: false } };
+    const response = await spawn({ ...validBody, runtime: 'codex', accountConnectionId: `acct_${'c'.repeat(24)}` });
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(response.json.message).toBe(message);
   });
 
   it('leaves the profile choice to the runner when the body names none, so the owner default applies', async () => {

@@ -12,7 +12,8 @@ import { modelsApi } from '@/features/models/models-api';
 import type { ModelProfile } from '@/features/models/models-types';
 import { repositoryName, type Workspace } from '@/features/workspaces/workspace-model';
 import { ApiError, apiClient, ConflictError } from '@/lib/api-client';
-import { bffPath } from '@/lib/bff-query';
+import { bffPath, bffQuery } from '@/lib/bff-query';
+import { RUNTIME_ACCOUNTS_READ, type RuntimeAccountList } from '@/features/runtime-accounts/runtime-accounts-model';
 import { bffPrefix, mutationErrorText, useBffMutation } from '@/lib/bff-mutation';
 import { formatCostMicros, formatNumber } from '@/lib/format';
 import { useIdempotencyKey } from '@/lib/idempotency';
@@ -22,10 +23,14 @@ import {
   PRESET_LABELS, presetOperations, profileState, type RunAgentBody, type RunAgentDraft, SPAWNABLE_OPERATIONS, type SpawnableOperation,
   workspaceEligibility
 } from './run-agent-model';
+import {
+  accountOptions, accountsApply, cliVersionText, DEFAULT_ENGINE, ENGINE_LABELS, engineChoiceErrors, engineState, type EngineKind, isNativeAccount,
+  LAUNCH_OPTIONS_READ, type LaunchOptions, offeredEngines
+} from './launch-engine-model';
 
 type SpawnResult = { data?: { agentId?: string; status?: string; replayed?: boolean } };
 
-const EMPTY_DRAFT: RunAgentDraft = { workspaceId: '', profileId: '', prompt: '', operations: [], ttlMinutes: '15', maxInputTokens: '', maxOutputTokens: '', maxCostUsd: '' };
+const EMPTY_DRAFT: RunAgentDraft = { workspaceId: '', profileId: '', prompt: '', operations: [], ttlMinutes: '15', maxInputTokens: '', maxOutputTokens: '', maxCostUsd: '', runtime: DEFAULT_ENGINE, accountConnectionId: '' };
 
 const STALE_PROFILE_TEXT = 'The profile changed, was disabled, or is not yours since you chose it. The profiles are reloaded: review the profile and try again. If an earlier attempt timed out, check the Agents list first: it may have started.';
 
@@ -78,6 +83,14 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
   const workspaceSource = fixedWorkspaceId ? workspaceRead : workspacesRead;
   const profilesRead = useQuery({ queryKey: ['bff', '/agent-model-profiles', {}], queryFn: () => modelsApi.profiles(), enabled: open });
   const gatewayRead = useQuery({ queryKey: ['bff', '/agent-model-config-status', {}], queryFn: () => modelsApi.status(), enabled: open, retry: false });
+  // Which engines the instance runs, and its account switches. Without this read only the default engine is offered.
+  const launchRead = useQuery({ ...bffQuery<LaunchOptions>(LAUNCH_OPTIONS_READ), enabled: open, retry: false });
+  const launchOptions = launchRead.data?.data;
+  const engines = offeredEngines(launchOptions);
+  // Accounts are read only when the chosen engine may name one: a managed CLI, or any engine under account admission.
+  const managed = accountsApply(draft.runtime, launchOptions);
+  const accountsRead = useQuery({ ...bffQuery<RuntimeAccountList>(RUNTIME_ACCOUNTS_READ), enabled: open && managed, retry: false });
+  const accounts = useMemo(() => accountsRead.data?.data?.accounts ?? [], [accountsRead.data]);
 
   const workspaces = useMemo(() => {
     if (fixedWorkspaceId) {
@@ -124,6 +137,10 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
     setPreview(null);
   }
 
+  function chooseEngine(runtime: EngineKind) {
+    update({ runtime, accountConnectionId: '' });
+  }
+
   function chooseWorkspace(workspaceId: string) {
     setWorkspaceTouched(true);
     update({ workspaceId });
@@ -154,6 +171,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
     const eligibility = selectedWorkspace ? workspaceEligibility(selectedWorkspace) : undefined;
     const nextErrors: DraftErrors = { ...(built.errors ?? {}) };
     if (eligibility && !eligibility.eligible) nextErrors.workspaceId = 'This workspace has network access. Agents run only in a workspace opened with No network.';
+    Object.assign(nextErrors, engineChoiceErrors({ runtime: draft.runtime, accountConnectionId: draft.accountConnectionId, options: launchOptions, accounts, profile }));
     setErrors(nextErrors);
     setStaleProfile(false);
     if (built.body && Object.keys(nextErrors).length === 0) {
@@ -189,6 +207,11 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
   const gateway = gatewayRead.data;
   const dirty = draft.prompt.length > 0;
   const listCost = preview && profile ? listPriceCostMicros(preview, profile) : undefined;
+  const engineView = engines.find((view) => view.runtime === draft.runtime);
+  const engineNote = engineView ? cliVersionText(engineView) : undefined;
+  const accountChoices = accountOptions(accounts, draft.runtime, launchOptions, profile);
+  const chosenAccount = accounts.find((candidate) => candidate.connectionId === draft.accountConnectionId);
+  const nativeRun = isNativeAccount(accounts, draft.accountConnectionId);
 
   return (
     <ManagedDialog open={open} onOpenChange={onOpenChange} guard={{ dirty: dirty && !spawn.isPending, locked: spawn.isPending }} contentProps={{ className: 'sm:max-w-2xl' }}>
@@ -207,6 +230,18 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
             <dd>{repositoryName(selectedWorkspace.repositoryUrl)} <span className="text-muted-foreground">({selectedWorkspace.workspaceId}, No network)</span></dd>
             <dt className="text-muted-foreground">Model</dt>
             <dd>{profile.displayName} · {profile.activeRevision?.model} · {profile.activeRevision?.apiMode} <span className="text-muted-foreground">(revision {profile.activeRevisionId ?? 'current'})</span></dd>
+            {preview.runtime ? (
+              <>
+                <dt className="text-muted-foreground">Engine</dt>
+                <dd>{ENGINE_LABELS[preview.runtime]}{engineView?.cliVersion ? ` ${engineView.cliVersion}` : ''}</dd>
+              </>
+            ) : null}
+            {preview.accountConnectionId ? (
+              <>
+                <dt className="text-muted-foreground">Account</dt>
+                <dd>{chosenAccount?.displayLabel ?? preview.accountConnectionId} <span className="text-muted-foreground">({nativeRun ? 'subscription sign-in' : 'API key'})</span></dd>
+              </>
+            ) : null}
             <dt className="text-muted-foreground">Time limit</dt>
             <dd>{formatNumber(preview.ttlSeconds / 60)} minutes</dd>
             <dt className="text-muted-foreground">Token caps</dt>
@@ -219,6 +254,7 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
                   ? ' This revision has no list price, so the token caps are not priced.'
                   : ` At this revision's list prices the token caps cost at most ${formatCostMicros(listCost)}.`}
                 {' The gateway charges a provider-reported cost instead when it is higher, so usage is an estimate.'}
+                {nativeRun ? ' This run uses a subscription sign-in, which talks to its provider directly: the Model Gateway does not meter it, so the token and cost caps are not enforced by the gateway.' : ''}
               </span>
             </dd>
           </dl>
@@ -287,6 +323,38 @@ export function RunAgentDialog({ open, onOpenChange, workspaceId: fixedWorkspace
             {staleProfile ? <p role="alert" className="text-xs text-destructive">{STALE_PROFILE_TEXT}</p> : null}
             {profilesRead.isError ? <p role="alert" className="text-xs text-destructive">Profiles could not be loaded.</p> : null}
           </div>
+
+          {engines.length > 1 ? (
+            <Field label="Engine" error={errors.runtime} description={engineNote ?? 'The agent engine. Only the engines this instance runs are listed.'}>
+              <NativeSelect value={draft.runtime} onChange={(event) => chooseEngine(event.target.value as EngineKind)}>
+                {engines.map((view) => {
+                  const viewState = engineState(view);
+                  return <option key={view.runtime} value={view.runtime} disabled={!viewState.selectable}>{viewState.label}</option>;
+                })}
+              </NativeSelect>
+            </Field>
+          ) : null}
+
+          {managed ? (
+            <Field
+              label="Runtime account"
+              error={errors.accountConnectionId}
+              description={accountsRead.isError
+                ? 'Runtime accounts could not be loaded. The run can still use an API key through the Model Gateway.'
+                : nativeRun
+                  ? 'A subscription sign-in runs in this agent\'s own container and talks to its provider directly. The Model Gateway does not meter it.'
+                  : <>Optional. Without one the run uses the profile&apos;s API key through the Model Gateway. Manage accounts in <Link to="/settings/runtime-accounts" className="underline">Runtime accounts</Link>.</>}
+            >
+              <NativeSelect value={draft.accountConnectionId} onChange={(event) => update({ accountConnectionId: event.target.value })} disabled={accountsRead.isPending}>
+                <option value="">{accountsRead.isPending ? 'Loading accounts…' : 'None: API key through the Model Gateway'}</option>
+                {accountChoices.map((option) => (
+                  <option key={option.account.connectionId} value={option.account.connectionId} disabled={!option.usable}>
+                    {option.account.displayLabel} · {option.account.authMode === 'native-subscription' ? 'subscription' : 'API key'}{option.usable ? '' : ` (${option.reason ?? 'unavailable'})`}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+          ) : null}
 
           <Field label="Task" error={errors.prompt} description="The instruction Pi starts with. It is sent to the runner only; the Dashboard does not keep it.">
             <Textarea rows={5} value={draft.prompt} onChange={(event) => update({ prompt: event.target.value })} />

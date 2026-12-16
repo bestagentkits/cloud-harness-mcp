@@ -632,6 +632,8 @@ export class DashboardControlService {
         case 'runtime_account_signin_start': return ok('Native sign-in started', { signIn: await this.accounts().startSignIn(principalId, parsed.input) });
         case 'runtime_account_signin_status': return ok('Native sign-in read', { signIn: this.accounts().signInStatus(principalId, parsed.input) });
         case 'runtime_account_signin_cancel': return ok('Native sign-in cancelled', { signIn: this.accounts().cancelSignIn(principalId, parsed.input) });
+        // Instance capabilities, not a principal's data: the same engines and switches for every caller.
+        case 'agent_launch_options': return ok('Agent launch options read', await this.workspaces.agentLaunchOptions());
         case 'model_credential_create': {
           const created = this.models().createCredential(principalId, parsed.input);
           await this.syncGateway();

@@ -49,6 +49,12 @@ beforeEach(async () => {
       const ok = (data: unknown): RunnerResponse => ({ ok: true, message: 'ok', truncated: false, data });
       switch (operation) {
         case 'runtime_account_list': return ok({ accounts: [account], nativeSignIn: { codex: 'available', 'claude-code': 'unsupported', extra: LEAK }, signIns: [signIn] });
+        case 'agent_launch_options': return ok({
+          runtimes: [{ runtime: 'codex', enabled: true, available: false, unavailableReason: 'unsupported-version', cliVersion: '0.1.0', supportedVersions: { min: '0.170.0', maxExclusive: '0.180.0' }, adapterRevision: 2, modelApis: ['openai-responses'], reason: LEAK, image: LEAK }],
+          nativeLogin: { codex: true, 'claude-code': false, extra: LEAK },
+          accountAdmission: true,
+          homeRoot: LEAK
+        });
         case 'runtime_account_create': return ok({ account });
         case 'runtime_account_revoke': return ok({ account: { ...account, status: 'revoked', grantRevision: 2 }, cleanupPending: false });
         case 'runtime_account_delete':
@@ -127,6 +133,18 @@ describe('Dashboard runtime accounts routes', () => {
       accounts: [{ connectionId: CONNECTION, status: 'auth_required', grantRevision: 1 }],
       nativeSignIn: { codex: 'available', 'claude-code': 'unsupported' },
       signIns: [{ signInId: SIGN_IN, userCode: 'ABCD-12345' }]
+    });
+  });
+
+  it('reads the agent launch options through a projection that drops probe text and paths', async () => {
+    const reply = await request('/agent-launch-options');
+    expect(reply.status).toBe(200);
+    expect(calls[0]).toMatchObject({ operation: 'agent_launch_options', input: {}, principal });
+    expect(reply.text).not.toContain(LEAK);
+    expect(reply.json.data).toEqual({
+      runtimes: [{ runtime: 'codex', enabled: true, available: false, unavailableReason: 'unsupported-version', cliVersion: '0.1.0', supportedVersions: { min: '0.170.0', maxExclusive: '0.180.0' }, adapterRevision: 2, modelApis: ['openai-responses'] }],
+      nativeLogin: { codex: true, 'claude-code': false },
+      accountAdmission: true
     });
   });
 

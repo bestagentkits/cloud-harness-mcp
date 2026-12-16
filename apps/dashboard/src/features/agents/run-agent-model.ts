@@ -7,6 +7,7 @@ import type { ModelProfile, PriceLevel } from '@/features/models/models-types';
 import type { Workspace } from '@/features/workspaces/workspace-model';
 import { formatCostMicros, formatNumber } from '@/lib/format';
 import { utf8Bytes } from './agent-model';
+import { DEFAULT_ENGINE, type EngineKind } from './launch-engine-model';
 
 /**
  * Mirrors `AgentProxyOperationSchema` in `packages/contracts/src/runner-api.ts`, without the
@@ -97,6 +98,10 @@ export type RunAgentDraft = {
   maxInputTokens: string;
   maxOutputTokens: string;
   maxCostUsd: string;
+  /** The engine; the default engine is never named in the body. */
+  runtime: EngineKind;
+  /** A runtime account connection id, or '' for none (API key through the Model Gateway). */
+  accountConnectionId: string;
 };
 
 export type RunAgentBody = {
@@ -108,6 +113,8 @@ export type RunAgentBody = {
   maxInputTokens: number;
   maxOutputTokens: number;
   maxCostMicros: number;
+  runtime?: EngineKind;
+  accountConnectionId?: string;
 };
 
 /** Default caps: the contract default, lowered to the profile's own limit. */
@@ -167,7 +174,10 @@ export function buildSpawnBody(draft: RunAgentDraft, profile: ModelProfile | und
       ttlSeconds,
       maxInputTokens,
       maxOutputTokens,
-      maxCostMicros
+      maxCostMicros,
+      // Omitted rather than defaulted: the contract keeps the idempotency payload of a default run unchanged.
+      ...(draft.runtime !== DEFAULT_ENGINE ? { runtime: draft.runtime } : {}),
+      ...(draft.accountConnectionId !== '' ? { accountConnectionId: draft.accountConnectionId } : {})
     }
   };
 }

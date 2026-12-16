@@ -173,6 +173,14 @@ export class RuntimeAccountAdmission {
     if (options.createSchema !== false) initializeAccountAdmissionSchema(this.database);
   }
 
+  /** The connection one agent generation was admitted on; undefined when it was not admitted on an account. */
+  admittedConnectionId(principalId: string, agentId: string, generation: number): string | undefined {
+    if (!this.hasTable()) return undefined;
+    const row = this.database.prepare('SELECT connection_id FROM agent_account_admissions WHERE owner_id = ? AND agent_id = ? AND generation = ?')
+      .get(principalId, agentId, generation) as { connection_id: string } | undefined;
+    return row?.connection_id;
+  }
+
   private hasTable(): boolean {
     return Boolean(this.database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_account_admissions'").get());
   }

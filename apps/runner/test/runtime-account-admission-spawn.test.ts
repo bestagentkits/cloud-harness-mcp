@@ -139,7 +139,8 @@ function setup(options: SetupOptions = {}) {
         activeRuns: (principalId, connectionId, scope) => admission.activeRuns(principalId, connectionId, scope)
       },
       projectOfWorkspace: () => project.current,
-      onConnectionEnded: (listener) => { broker.onConnectionEnded(listener); }
+      onConnectionEnded: (listener) => { broker.onConnectionEnded(listener); },
+      admittedConnectionId: (principalId, agentId, generation) => admission.admittedConnectionId(principalId, agentId, generation)
     }
   });
   managers.push(manager);
@@ -188,6 +189,12 @@ describe('agent_spawn with runtime account admission on', () => {
     const agentId = await context.agentFor('spawn-key');
     expect(context.pinned()).toEqual([{ agent_id: agentId, connection_id: connection.connectionId, project_id: PROJECT_A, grant_revision: 1 }]);
     expect(context.launcher.launches[0]!.nativeLogin?.runtime).toBe('codex');
+    // The status names what the run ran on: version, revision, mode and the opaque account only.
+    const status = await context.manager.dispatch(context.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId });
+    expect((status.data as { runRecord?: unknown }).runRecord).toEqual({
+      runtime: 'codex', cliVersion: '0.178.0', adapterRevision: expect.any(Number), credentialMode: 'native-subscription', accountConnectionId: connection.connectionId
+    });
+    expect(JSON.stringify(status.data)).not.toContain(context.ownerId);
     context.broker.revoke(context.ownerId, connection.connectionId, connection.grantRevision);
     await vi.waitFor(async () => expect((await context.statusOf(agentId)).status).toBe('CANCELLED'));
     expect((await context.statusOf(agentId)).text).toContain(NATIVE_LOGIN_REVOKED_REASON);
@@ -229,6 +236,7 @@ describe('agent_spawn with runtime account admission on', () => {
     expect(context.pinned()).toEqual([{ agent_id: agentId, connection_id: connection.connectionId, project_id: PROJECT_A, grant_revision: 1 }]);
     // A pi engine writes no managed CLI run record; the attribution lives only in the admission row.
     expect(context.repository.findRunRecord(context.ownerId, context.record.id, agentId, 1)).toBeUndefined();
+    expect(JSON.parse((await context.statusOf(agentId)).text)).not.toHaveProperty('runRecord');
     context.broker.revoke(context.ownerId, connection.connectionId, connection.grantRevision);
     await vi.waitFor(async () => expect((await context.statusOf(agentId)).status).toBe('CANCELLED'));
     expect((await context.statusOf(agentId)).text).toContain(ACCOUNT_REVOKED_REASON);
@@ -311,5 +319,19 @@ describe('agent_spawn with runtime account admission on', () => {
     await vi.waitFor(() => expect(context.launcher.launches).toHaveLength(1));
     expect(context.launcher.launches[0]!.nativeLogin).toBeUndefined();
     expect(context.pinned()).toEqual([]);
+  });
+
+  it('reports the engines, the installed CLI version against its range and the account switches for the launch dialog', async () => {
+    const context = setup();
+    const options = await context.manager.launchOptions();
+    expect(options.nativeLogin).toEqual({ codex: true, 'claude-code': false });
+    expect(options.accountAdmission).toBe(true);
+    const byKind = Object.fromEntries(options.runtimes.map((view) => [view.runtime, view]));
+    expect(byKind['pi-coding']).toMatchObject({ enabled: true, available: true, unavailableReason: null, cliVersion: null, supportedVersions: null });
+    expect(byKind['pi-durable']).toMatchObject({ enabled: false, available: false, unavailableReason: 'disabled' });
+    expect(byKind['claude-code']).toMatchObject({ enabled: false, available: false, unavailableReason: 'disabled' });
+    expect(byKind.codex).toMatchObject({ enabled: true, available: true, unavailableReason: null, cliVersion: '0.178.0', modelApis: ['openai-responses'] });
+    expect(byKind.codex!.supportedVersions).toEqual({ min: expect.any(String), maxExclusive: expect.any(String) });
+    expect(byKind.codex!.adapterRevision).toEqual(expect.any(Number));
   });
 });
