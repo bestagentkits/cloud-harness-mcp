@@ -433,9 +433,10 @@ pinned in `docker/managed-cli-runtimes/package-lock.json`, verifies their
 integrity hashes and registry signatures, and fails unless each CLI reports a
 version inside `apps/runner/managed-cli-runtimes.json`. The download needs
 registry access only at build time; a running agent never installs or updates
-them. Leave it off until a release ships the session adapters
+them. Leave it off unless the instance runs the Codex or Claude Code engine
 ([ADR 0015](adr/0015-managed-coding-cli-runtimes.md)): the CLIs add several
-hundred megabytes to the image and nothing can select them yet.
+hundred megabytes to the image. Upgrading or rolling back a pinned CLI follows
+[managed CLI upgrade, canary and rollback](operations.md#managed-cli-upgrade-canary-and-rollback).
 
 ### MCP gateway release order and schema v6
 

@@ -1,3 +1,10 @@
+# [2.9.0-beta.17](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.16...v2.9.0-beta.17) (2026-12-16)
+
+
+### Features
+
+* **accounts:** runtime accounts page, Codex native sign-in and read-only runtime_account_list ([#865](https://github.com/bestagentkits/cloud-harness-mcp/issues/865)) ([5235fd6](https://github.com/bestagentkits/cloud-harness-mcp/commit/5235fd6f6c12d411c918ea5e45e855aaa1cca3f6)), closes [#863](https://github.com/bestagentkits/cloud-harness-mcp/issues/863) [#864](https://github.com/bestagentkits/cloud-harness-mcp/issues/864)
+
 # [2.9.0-beta.16](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.15...v2.9.0-beta.16) (2026-12-16)
 
 

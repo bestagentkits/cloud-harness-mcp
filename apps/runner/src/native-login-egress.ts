@@ -14,7 +14,12 @@ import { inspectContainer, inspectNetwork, runDocker } from './docker-engine.js'
  * - Codex: its documentation lists no hosts. They are taken from the openai/codex source:
  *   `https://chatgpt.com/backend-api/codex` (ChatGPT-mode model requests) and
  *   `https://auth.openai.com/oauth/token` (token refresh, codex-rs/login/src/auth/manager.rs).
- *   Unverified against the pinned release until the owner canary; see ADR 0016 open questions.
+ *   Verified 2026-12-17 against the `rust-v0.178.0` tag (fa33ba54), the release pinned in the
+ *   manifest: `DEFAULT_CHATGPT_BASE_URL` and `CHATGPT_CODEX_BASE_URL` (chatgpt.com),
+ *   `REFRESH_TOKEN_URL`/`REVOKE_TOKEN_URL` and the login `DEFAULT_ISSUER` (auth.openai.com). Other
+ *   hosts in that release (OTLP metrics on ab.chatgpt.com, plugin sync on github.com, update
+ *   checks on api.github.com) are telemetry or maintenance, not model or login, and stay blocked.
+ *   Proxy use by the WebSocket transport and live behaviour still wait for the owner canary.
  */
 export const NATIVE_LOGIN_PROVIDER_HOSTS: Readonly<Record<ManagedCliRuntimeId, readonly string[]>> = Object.freeze({
   codex: Object.freeze(['chatgpt.com', 'auth.openai.com']),
