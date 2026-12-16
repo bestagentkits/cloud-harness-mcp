@@ -1222,8 +1222,12 @@ noninteractive CLI turn per agent:
   and never the Model Gateway, so the gateway does not enforce its token and
   cost caps. It cannot spawn mission members. Omitting the field keeps API-key mode exactly
   as before. Each managed CLI run also records its CLI version, adapter
-  revision, credential mode and opaque connection id runner-side. That record
-  is not part of any tool result yet.
+  revision, credential mode and opaque connection id runner-side.
+  `agent_status` and `agent_list` report it as `runRecord` (`runtime`,
+  `cliVersion`, `adapterRevision`, `credentialMode`, `accountConnectionId`):
+  the account is the native login, or the account admission admitted for an
+  API-key run, and `null` for a plain API-key run. It holds no path, key or
+  login, and is absent for an agent without a record, such as a Pi agent.
 
   When the owner enabled runtime account admission, the field changes as
   described in [Runtime accounts and admission](#runtime-accounts-and-admission):

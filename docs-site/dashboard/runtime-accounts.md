@@ -45,8 +45,9 @@ The page shows, for each CLI, whether sign-in is available on this instance.
 3. The page shows a link and a one-time code. Open the link, sign in to your
    account and enter the code. The page checks for the result every few
    seconds.
-4. When the provider confirms, the account turns **Active**. Copy its
-   connection id and pass it as `accountConnectionId` to `agent_spawn`.
+4. When the provider confirms, the account turns **Active**. Choose it as the
+   **Runtime account** in the [Run agent dialog](/dashboard/agents#run-a-pi-agent),
+   or pass its connection id as `accountConnectionId` to `agent_spawn`.
 
 Only the link and the code reach your browser, and only while the sign-in is
 open. Neither is saved in browser storage. A code expires after 15 minutes.

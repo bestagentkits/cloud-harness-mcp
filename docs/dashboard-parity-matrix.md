@@ -869,12 +869,14 @@ Runtime accounts for the managed CLI engines are React only, on
 `/dashboard/settings/runtime-accounts` (no Classic control). The page lists
 accounts, creates API-key accounts on a stored credential, revokes and deletes
 them, and runs the native Codex sign-in, which relays only the verification URL
-and one-time code. Three things are still MCP only:
+and one-time code. The Run agent dialog chooses the engine (only the ones the
+instance runs, with a managed CLI's installed version against its supported
+range, read from the redacted `GET /api/v1/agent-launch-options`) and a runtime
+account with the reason each unusable one is refused, and passes `runtime` and
+`accountConnectionId` to `agent_spawn`. The agent page shows a managed CLI
+run's record (CLI version, adapter revision, credential mode and account) from
+`agent_status` `runRecord`. One thing is still MCP only:
 
-- Choosing `runtime` `codex` or `claude-code` and an `accountConnectionId` on an
-  agent launch, the CLI version state, and a run's recorded CLI version and
-  credential mode:
-  [#864](https://github.com/bestagentkits/cloud-harness-mcp/issues/864).
 - Claude Code native sign-in. The pinned CLI has no headless device flow:
   [#863](https://github.com/bestagentkits/cloud-harness-mcp/issues/863).
 

@@ -52,6 +52,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 Read the execution state, budgets, lease and cumulative `lineageSpend` accounting, and terminal summary (including structured `terminalReasonCode`) of one coding agent.
 
 - Required: exactly one of `agentId` or `idempotencyKey`. Optional: `workspaceId`.
+- A `codex` / `claude-code` agent also reports `runRecord`: the CLI version, adapter revision, credential mode (`api-key` or `native-subscription`) and `accountConnectionId` it ran on (`null` without an account). Use it to confirm which CLI version and account a run used.
 - `WAITING_FOR_HUMAN` (with `pendingApprovalId`): a tool call the policy holds
   parked the agent until the owner decides on the Dashboard; nothing runs and
   no tool can approve. `CONTINUED` (with `continuedBy`): the owner approved and
