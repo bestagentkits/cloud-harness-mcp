@@ -1,3 +1,11 @@
+# [2.9.0-beta.14](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.13...v2.9.0-beta.14) (2026-12-16)
+
+
+### Features
+
+* Codex CLI and Claude Code session adapters, API-key mode ([#397](https://github.com/bestagentkits/cloud-harness-mcp/issues/397) PR 4a) ([#857](https://github.com/bestagentkits/cloud-harness-mcp/issues/857)) ([22476e7](https://github.com/bestagentkits/cloud-harness-mcp/commit/22476e7a687a1e32e3ce74f4d1db28589468a3bd))
+* **github-read:** batch_read for several files and trees at one commit in one helper ([#855](https://github.com/bestagentkits/cloud-harness-mcp/issues/855)) ([1c3f861](https://github.com/bestagentkits/cloud-harness-mcp/commit/1c3f861e3ff3abfdd42bf460105ba3fea35e9277))
+
 # [2.9.0-beta.13](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.12...v2.9.0-beta.13) (2026-12-16)
 
 
