@@ -46,7 +46,9 @@ import {
   type RunnerResponse,
   type ProjectKnowledgeSuggestionCard,
   type FailureDiagnosis,
-  type SupervisionAdvice
+  type SupervisionAdvice,
+  effectiveApiMode,
+  type AgentModelApiMode
 } from '@cloud-harness/contracts';
 import type { z } from 'zod';
 import type { ProjectKnowledgeReport } from './project-knowledge.js';
@@ -163,8 +165,8 @@ const AGENT_START_PROMPT_MAX_BYTES = 256 * 1024;
 const START_RECORD_FIXED_RESERVE_BYTES = 16 * 1024;
 
 /** The Model Gateway wire API an engine must speak for a profile's API mode. */
-function modelApiForMode(apiMode: 'chat-completions' | 'responses' | 'messages'): AgentStartRecord['model']['api'] {
-  switch (apiMode) {
+export function modelApiForMode(apiMode: AgentModelApiMode | undefined): AgentStartRecord['model']['api'] {
+  switch (effectiveApiMode(apiMode)) {
     case 'chat-completions': return 'openai-completions';
     case 'responses': return 'openai-responses';
     case 'messages': return 'anthropic-messages';

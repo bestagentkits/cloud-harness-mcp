@@ -143,12 +143,19 @@ export interface PinnedModelPricing extends PriceLevel {
  */
 export type PriceResolutionBasis = ModelProviderKind | { billsCacheWrites: boolean };
 
+/** The default when a profile states no API mode: static and legacy profiles predate the field. */
+export const DEFAULT_AGENT_MODEL_API_MODE: AgentModelApiMode = 'chat-completions';
+/** The API mode a profile actually uses; every reader resolves an absent mode through this. */
+export function effectiveApiMode(apiMode: AgentModelApiMode | undefined): AgentModelApiMode {
+  return apiMode ?? DEFAULT_AGENT_MODEL_API_MODE;
+}
+
 /**
  * The basis for one profile route. The Anthropic Messages API bills cache writes above
  * the input price whatever the provider's other modes do, so that mode always assumes it.
  */
-export function routePriceBasis(provider: ModelProviderKind, apiMode: AgentModelApiMode): PriceResolutionBasis {
-  return apiMode === 'messages' ? { billsCacheWrites: true } : provider;
+export function routePriceBasis(provider: ModelProviderKind, apiMode: AgentModelApiMode | undefined): PriceResolutionBasis {
+  return effectiveApiMode(apiMode) === 'messages' ? { billsCacheWrites: true } : provider;
 }
 
 function billsCacheWrites(basis: PriceResolutionBasis): boolean {
