@@ -131,7 +131,9 @@ owner. No MCP tool sets or clears the default.
 ### `model_profile_create`
 
 - Required: `idempotencyKey`, `profileId`, `displayName`, `credentialId`,
-  `model`, `apiMode`, `pricing`, `limits`, and `maxProxyOperations`. Optional:
+  `model`, `apiMode`, `pricing`, `limits`, and `maxProxyOperations`. Use
+  `apiMode: "messages"` (Anthropic or Custom) only for a profile meant for the
+  `claude-code` engine; every other engine refuses it. Optional:
   `customUpstreamUrl` (Custom only), `catalogPriceRef`, `verificationRef`,
   `thinkingLevel` (`off` by default, or `minimal`/`low`/`medium`/`high`) and
   `imageInput` (`false` by default). Reasoning tokens count as output against

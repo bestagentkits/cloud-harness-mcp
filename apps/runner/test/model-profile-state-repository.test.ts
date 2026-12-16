@@ -449,7 +449,7 @@ describe('ModelProfileStateRepository', () => {
         // OpenRouter doubles the base's unstated write above the tier's stated write.
         { provider: 'openrouter' as const, pricing: { inputMicrosPerMillionTokens: 2_000, outputMicrosPerMillionTokens: 10_000, tiers: [{ ...tier, cacheWriteMicrosPerMillionTokens: 3_125 }] } },
         // The tier's unstated write resolves to its input price, below the base's stated write.
-        { provider: 'anthropic' as const, pricing: { inputMicrosPerMillionTokens: 2_000, outputMicrosPerMillionTokens: 10_000, cacheWriteMicrosPerMillionTokens: 3_000, tiers: [tier] } }
+        { provider: 'deepseek' as const, pricing: { inputMicrosPerMillionTokens: 2_000, outputMicrosPerMillionTokens: 10_000, cacheWriteMicrosPerMillionTokens: 3_000, tiers: [tier] } }
       ];
       refused.forEach(({ provider, pricing }, index) => {
         const input = { ...pricedProfile(credential(provider), `refused-${index}`), pricing };

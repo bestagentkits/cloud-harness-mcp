@@ -159,8 +159,10 @@ the stored runtime constraint (state schema v19), and runs API-key mode end to
 end: the runner probes the CLI version in the agent image before admission, and
 the agent container drives one noninteractive CLI turn whose model calls go
 through a loopback relay to the Model Gateway and whose tool calls go through
-an MCP bridge onto the existing proxy tool requests. Claude Code stays refused
-until the Model Gateway routes the Anthropic Messages API. Still to come: the
+an MCP bridge onto the existing proxy tool requests. Claude Code joined once
+the Model Gateway routed the Anthropic Messages API (`/v1/messages`) with the
+same lease, budget and ledger checks, and model profiles gained the `messages`
+API mode. Still to come: the
 per-run record of the CLI version and adapter revision, AccountConnection
 selection through the `CredentialBroker`, native-login mounts with the provider
 egress profile and the decision 6b security exception, the Dashboard and MCP

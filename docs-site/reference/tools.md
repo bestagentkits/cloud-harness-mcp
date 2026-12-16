@@ -1427,7 +1427,7 @@ Check a saved profile (profileId) or a draft route on a stored credential (crede
 |---|---|---|---|
 | `credentialId` | `string` | No | pattern: `^cred_[A-Za-z0-9_-]{20,80}$` |
 | `model` | `string` | No | length: 1–100 |
-| `apiMode` | `"chat-completions"` \| `"responses"` | No | — |
+| `apiMode` | `"chat-completions"` \| `"responses"` \| `"messages"` | No | — |
 | `customUpstreamUrl` | `string` | No | format: `uri`, max length: 1024 |
 | `checks` | `object` | No | — |
 | `profileId` | `string` | No | pattern: `^[A-Za-z0-9._-]+$`, length: 1–80 |
@@ -1458,7 +1458,7 @@ Dry-run a profile create (action "create" with the model_profile_create fields) 
 | `displayName` | `string` | No | length: 1–100 |
 | `credentialId` | `string` | No | pattern: `^cred_[A-Za-z0-9_-]{20,80}$` |
 | `model` | `string` | No | length: 1–100 |
-| `apiMode` | `"chat-completions"` \| `"responses"` | No | — |
+| `apiMode` | `"chat-completions"` \| `"responses"` \| `"messages"` | No | — |
 | `customUpstreamUrl` | `string` | No | format: `uri`, max length: 1024 |
 | `pricing` | `object` | No | — |
 | `limits` | `object` | No | — |
@@ -1484,7 +1484,7 @@ Create an agent model profile on one of your stored credentials. Profiles create
 | `displayName` | `string` | **Yes** | length: 1–100 |
 | `credentialId` | `string` | **Yes** | pattern: `^cred_[A-Za-z0-9_-]{20,80}$` |
 | `model` | `string` | **Yes** | length: 1–100 |
-| `apiMode` | `"chat-completions"` \| `"responses"` | **Yes** | — |
+| `apiMode` | `"chat-completions"` \| `"responses"` \| `"messages"` | **Yes** | — |
 | `customUpstreamUrl` | `string` | No | format: `uri`, max length: 1024 |
 | `pricing` | `object` | **Yes** | — |
 | `limits` | `object` | **Yes** | — |
@@ -1508,7 +1508,7 @@ Create a new revision of one of your profiles, guarded by expectedGeneration (a 
 | `displayName` | `string` | No | length: 1–100 |
 | `credentialId` | `string` | No | pattern: `^cred_[A-Za-z0-9_-]{20,80}$` |
 | `model` | `string` | No | length: 1–100 |
-| `apiMode` | `"chat-completions"` \| `"responses"` | No | — |
+| `apiMode` | `"chat-completions"` \| `"responses"` \| `"messages"` | No | — |
 | `customUpstreamUrl` | `string` | No | format: `uri`, max length: 1024 |
 | `pricing` | `object` | No | — |
 | `limits` | `object` | No | — |
@@ -2081,7 +2081,7 @@ Spawn an owner-bound, budgeted Pi coding-agent subagent in an isolated container
 | `repositoryContext` | `"codex"` \| `"claude"` \| `"cursor"` \| `"aider"` \| `"all"` \| `"none"` | No | Repository guidance profile placed before the task; omitted uses codex, none sends the task alone. |
 | `repositoryId` | `string` | No | Repository of a multi-repository workspace whose guidance is placed before the task; omitted uses the primary repository. Guidance is never merged across repositories. (pattern: `^(?:repo_[A-Za-z0-9_-]{20,80}|[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$`) |
 | `continueFrom` | `string` | No | A terminal agent of this workspace whose session the new agent continues; a pi-coding agent needs session persistence on the instance, a pi-durable agent needs the durable runtime enabled. The new agent gets a new id, container, lease, and budget. (pattern: `^agent_[A-Za-z0-9_-]{20,80}$`) |
-| `runtime` | `"pi-coding"` \| `"pi-durable"` \| `"codex"` \| `"claude-code"` | No | Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable, codex and claude-code are refused with NOT_SUPPORTED unless the instance enables them; codex and claude-code also need their pinned CLI in the agent image, an openai-responses model profile (codex) and are never continuable. |
+| `runtime` | `"pi-coding"` \| `"pi-durable"` \| `"codex"` \| `"claude-code"` | No | Agent engine. Omitted means pi-coding, or the engine of the agent named by continueFrom; a continuation refuses a different engine. pi-durable, codex and claude-code are refused with NOT_SUPPORTED unless the instance enables them; codex and claude-code also need their pinned CLI in the agent image and a model profile on their API (codex the Responses API, claude-code the Anthropic Messages API, which the pi engines refuse), and are never continuable. |
 | `dependencyBootstrap` | `"auto"` \| `"lockfile"` \| `"none"` | No | Dependency preparation on a dependency-access workspace, whose agents run their tools in a separate network-disabled container: auto (default) installs package-lock.json with npm ci --ignore-scripts in a credential-free helper when the checkout has one, lockfile requires it, none installs nothing. A network-none workspace has no egress, so lockfile is refused there. |
 | `preset` | `"research"` \| `"safe-coding"` \| `"ship-pr"` \| `"full-autonomy"` | No | Capability preset to run under, bound to the owner policy. It must be at or below the preset the Global or Project policy binds; it unlocks the policy-gated brokered tools, and every action is decided by the policy gate and recorded. Omitted runs an ordinary agent without brokered tools. |
 | `ship` | `object` | No | Publish the agent change once it finishes: the runner verifies it with verifyCommand, commits it, pushes a new agent/ branch and opens a pull request against baseBranch. Needs preset ship-pr or full-autonomy; every step is decided by the policy gate and recorded. |

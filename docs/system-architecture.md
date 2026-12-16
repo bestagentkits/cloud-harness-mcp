@@ -208,7 +208,13 @@ overrun. Revoking a lease drains its in-flight requests and returns a
 settlement of what the lease consumed. The gateway keeps that settlement in RAM
 for 24 hours, so a repeated revoke returns it again. On `/v1/responses` the
 gateway refuses `previous_response_id`, `conversation`, and an object-valued
-`prompt`, because the stored context they pull in cannot be bounded.
+`prompt`, because the stored context they pull in cannot be bounded. The
+Anthropic Messages route (`/v1/messages`, used by Claude Code) runs the same
+lease, reservation and settlement path. It merges the usage of `message_start`
+and `message_delta`, cache reads and writes included, and settles a stream
+that ends before `message_stop` as failed. It keeps a streaming or JSON answer
+as the caller asked and holds the extended-thinking budget below the reserved
+output cap.
 [`apps/model-gateway/src/budget.ts`](../apps/model-gateway/src/budget.ts),
 [`apps/model-gateway/src/usage-normalizer.ts`](../apps/model-gateway/src/usage-normalizer.ts),
 and [`apps/model-gateway/src/lease-registry.ts`](../apps/model-gateway/src/lease-registry.ts)
