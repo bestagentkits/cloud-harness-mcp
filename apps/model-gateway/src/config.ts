@@ -2,7 +2,7 @@ import { lstat, open, readFile, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { isIP } from 'node:net';
-import type { GatewayConfig, GatewayMode, GatewayProfile, PriceTier, ProfileLimits, TokenPrices } from './types.js';
+import { isGatewayDownstreamPath, type GatewayConfig, type GatewayMode, type GatewayProfile, type PriceTier, type ProfileLimits, type TokenPrices } from './types.js';
 
 const PROFILE_KEYS: Record<string, true> = {
   id: true, provider: true, model: true, downstreamPath: true, upstreamUrl: true,
@@ -285,7 +285,7 @@ async function parseProfile(raw: unknown, mode: GatewayMode, index: number): Pro
   await exactRegularFile(credentialFile, `profiles[${index}].credentialFile`);
   if (tlsCaFile !== undefined) await exactRegularFile(tlsCaFile, `profiles[${index}].tlsCaFile`);
   const downstreamPath = value.downstreamPath;
-  if (downstreamPath !== '/v1/chat/completions' && downstreamPath !== '/v1/responses') throw new Error('downstreamPath is unsupported');
+  if (!isGatewayDownstreamPath(downstreamPath)) throw new Error('downstreamPath is unsupported');
   const credentialHeader = value.credentialHeader;
   if (credentialHeader !== 'authorization' && credentialHeader !== 'x-api-key') throw new Error('credentialHeader is unsupported');
   const credentialScheme = value.credentialScheme;
@@ -314,7 +314,8 @@ const RESERVED_UPSTREAM_HEADERS: Record<string, true> = {
   'user-agent': true, authorization: true, 'x-api-key': true,
   'transfer-encoding': true, te: true, connection: true, 'keep-alive': true, upgrade: true,
   trailer: true, expect: true, 'proxy-authorization': true, 'proxy-connection': true,
-  cookie: true, 'accept-encoding': true, 'content-encoding': true
+  cookie: true, 'accept-encoding': true, 'content-encoding': true,
+  'anthropic-version': true, 'anthropic-beta': true
 };
 
 /**

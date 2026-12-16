@@ -21,6 +21,30 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 const AGENT_ID_PATTERN = /^agent_[A-Za-z0-9_-]{20,80}$/;
 const PROFILE_ID_PATTERN = /^[A-Za-z0-9._-]{1,80}$/;
 
+/** Anthropic API versions the Messages route forwards; the first is sent when the caller names none. */
+export const ANTHROPIC_VERSIONS: readonly string[] = Object.freeze(['2023-06-01']);
+/**
+ * Anthropic beta flags the Messages route forwards. Each changes only how the model
+ * thinks, streams, caches or trims context; none adds a provider-run tool, file
+ * storage, or a credential. Any other flag the caller sends is dropped. The set
+ * includes every flag the pinned Claude Code release sends (gateway tests).
+ */
+export const ANTHROPIC_BETAS: ReadonlySet<string> = new Set([
+  'claude-code-20250219',
+  'interleaved-thinking-2025-05-14',
+  'context-management-2025-06-27',
+  'thinking-token-count-2026-05-13',
+  'thinking-display-updates-2026-08-18',
+  'fine-grained-tool-streaming-2025-05-14',
+  'token-efficient-tools-2025-02-19',
+  'prompt-caching-2024-07-31',
+  'extended-cache-ttl-2025-04-11',
+  'output-128k-2025-02-19',
+  'context-1m-2025-08-07',
+  'effort-2025-11-24'
+]);
+const MAX_ANTHROPIC_BETA_BYTES = 1_024;
+
 const consoleLogger: GatewayLogger = {
   info: (fields, message) => console.info(JSON.stringify({ level: 'info', message, ...fields })),
   warn: (fields, message) => console.warn(JSON.stringify({ level: 'warn', message, ...fields })),
@@ -94,11 +118,13 @@ function validateHeaders(request: IncomingMessage, maxHeaders: number, maxBytes:
     const value = request.rawHeaders[index + 1] ?? '';
     bytes += Buffer.byteLength(name) + Buffer.byteLength(value) + 4;
     if (FORBIDDEN_HEADERS.test(name)) throw new Error('forbidden request header');
-    if (name === 'authorization' || name === 'x-agent-id' || name === 'x-model-profile' || name === 'x-request-id') {
+    if (name === 'authorization' || name === 'x-agent-id' || name === 'x-model-profile' || name === 'x-request-id'
+      || name === 'anthropic-version' || name === 'anthropic-beta') {
       sensitiveCounts[name] = (sensitiveCounts[name] ?? 0) + 1;
     }
   }
   if (bytes > maxBytes) throw new Error('request headers too large');
+  // Lease, routing and protocol headers occur at most once; a missing lease is refused later as 401.
   if (Object.values(sensitiveCounts).some((count) => count !== 1)) throw new Error('required headers must occur exactly once');
   const contentType = headerValue(request, 'content-type');
   if (contentType === undefined || !/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(contentType)) {
@@ -119,6 +145,20 @@ async function readBoundedBody(request: IncomingMessage, maxBytes: number): Prom
   }
   if (bytes === 0) throw new Error('request body is required');
   return Buffer.concat(chunks, bytes);
+}
+
+/**
+ * The Anthropic protocol headers the Messages route sends upstream: a known
+ * `anthropic-version` (the default when absent) and the allowlisted subset of
+ * `anthropic-beta`. No other client header reaches the provider.
+ */
+export function anthropicProtocolHeaders(request: IncomingMessage): Record<string, string> {
+  const version = headerValue(request, 'anthropic-version') ?? ANTHROPIC_VERSIONS[0] as string;
+  if (!ANTHROPIC_VERSIONS.includes(version)) throw new Error('unsupported anthropic-version');
+  const beta = headerValue(request, 'anthropic-beta');
+  if (beta !== undefined && Buffer.byteLength(beta) > MAX_ANTHROPIC_BETA_BYTES) throw new Error('anthropic-beta is too long');
+  const betas = [...new Set((beta ?? '').split(',').map((flag) => flag.trim()).filter((flag) => ANTHROPIC_BETAS.has(flag)))];
+  return { 'anthropic-version': version, ...(betas.length === 0 ? {} : { 'anthropic-beta': betas.join(',') }) };
 }
 
 function parseObjectBody(body: Buffer): Record<string, unknown> {
@@ -199,8 +239,10 @@ export function createGatewayRuntime(
         errorResponse(response, 409, 'invalid_request_id');
         return;
       }
+      let protocolHeaders: Record<string, string> | undefined;
       try {
         validateHeaders(request, profile.limits.maxHeaders, profile.limits.maxHeaderBytes);
+        if (profile.downstreamPath === '/v1/messages') protocolHeaders = anthropicProtocolHeaders(request);
       } catch {
         errorResponse(response, 400, 'invalid_request_headers');
         return;
@@ -251,6 +293,7 @@ export function createGatewayRuntime(
           downstream: response,
           requestId,
           maxOutputTokens: reservation.outputTokens,
+          protocolHeaders,
           ...(sessionHeader === undefined ? {} : { sessionHeader, sessionId: agentId })
         });
         current.markReady();

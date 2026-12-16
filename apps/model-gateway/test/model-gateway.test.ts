@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { forwardableRetryAfter } from '../src/upstream.js';
 import { assertProductionHostname, isUnsafeAddress, loadGatewayConfig, readExactSecret } from '../src/config.js';
 import { createLeaseGrant, LeaseRegistry } from '../src/lease-registry.js';
-import { createGatewayRuntime, type GatewayRuntime } from '../src/gateway.js';
+import { ANTHROPIC_BETAS, createGatewayRuntime, type GatewayRuntime } from '../src/gateway.js';
 import { reserveBudget } from '../src/budget.js';
 import { startUpstreamRequest } from '../src/upstream.js';
 import { symlinksSupported } from '../../runner/test/platform-support.js';
@@ -1200,5 +1200,156 @@ describe('forwardableRetryAfter', () => {
       'Xyz, 21 Oct 2026 07:28:00 GMT',
       'Wed, 21 oct 2026 07:28:00 GMT'
     ]) expect(forwardableRetryAfter(503, shifted)).toBeUndefined();
+  });
+});
+
+describe('model gateway Anthropic Messages route', () => {
+  /** Every beta flag Claude Code 2.1.348 sends in API-key mode, captured against a loopback stub. */
+  const CLAUDE_CODE_BETAS = [
+    'claude-code-20250219', 'interleaved-thinking-2025-05-14', 'context-management-2025-06-27',
+    'thinking-token-count-2026-05-13', 'thinking-display-updates-2026-08-18'
+  ];
+  const messagesBody = (extra: Record<string, unknown> = {}): string => JSON.stringify({
+    model: 'claude-requested', max_tokens: 32_000, messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ name: 'mcp__cloudharness__files_read', description: 'read', input_schema: { type: 'object' } }],
+    ...extra
+  });
+  const messagesProfile = (upstream: URL, overrides: Partial<GatewayProfile> = {}): GatewayProfile => pricedProfile(
+    new URL(upstream.href.replace('/v1/chat/completions', '/v1/messages')),
+    { downstreamPath: '/v1/messages', credentialHeader: 'x-api-key', credentialScheme: '', ...overrides }
+  );
+  const sse = (events: Array<Record<string, unknown>>): string => events
+    .map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+  const START = { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 10, cache_creation_input_tokens: 4, cache_read_input_tokens: 20, output_tokens: 1 } } };
+  const DELTA = { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } };
+  // 10 uncached x 2 + 20 read x 0.5 + 4 written x 4 + 5 output x 8
+  const CHARGED = { inputTokens: 34, cacheReadTokens: 20, cacheWriteTokens: 4, outputTokens: 5, reasoningTokens: 0, costMicros: 86 };
+
+  it('allows every beta flag the pinned Claude Code release sends', () => {
+    for (const flag of CLAUDE_CODE_BETAS) expect(ANTHROPIC_BETAS.has(flag), flag).toBe(true);
+  });
+
+  itWithTls('streams with the provider key, vetted protocol headers and merged Messages usage', async () => {
+    const seen: Array<{ url: string | undefined; headers: Record<string, unknown>; body: Record<string, unknown> }> = [];
+    const provider = await fakeProvider((request, response) => {
+      let raw = '';
+      request.on('data', (chunk: Buffer) => { raw += chunk.toString('utf8'); });
+      request.on('end', () => {
+        seen.push({ url: request.url, headers: { ...request.headers }, body: JSON.parse(raw) as Record<string, unknown> });
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(sse([START, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } }, DELTA, { type: 'message_stop' }]));
+      });
+    });
+    const recording = recordingHooks();
+    const running = await gateway(messagesProfile(provider.upstream, { limits: { ...profile(provider.upstream).limits, maxOutputTokens: 4_096 } }), recording.hooks);
+    const response = await fetch(`${running.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        ...headers(activate(running.runtime, { ...issue(), maxOutputTokens: 4_096 })),
+        'anthropic-beta': [...CLAUDE_CODE_BETAS, 'mcp-client-2025-04-04', 'files-api-2025-04-14'].join(','),
+        'x-claude-code-session-id': 'session-not-forwarded'
+      },
+      body: messagesBody({ stream: true, thinking: { type: 'enabled', budget_tokens: 31_999 } })
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('message_stop');
+    await vi.waitFor(() => expect(recording.reconciled).toEqual([CHARGED]));
+    const upstream = seen[0];
+    expect(upstream?.url).toBe('/v1/messages');
+    expect(upstream?.headers['x-api-key']).toBe((await readFile(credentialFile, 'utf8')).trim());
+    expect(upstream?.headers.authorization).toBeUndefined();
+    expect(upstream?.headers['anthropic-version']).toBe('2023-06-01');
+    expect(upstream?.headers['anthropic-beta']).toBe(CLAUDE_CODE_BETAS.join(','));
+    expect(upstream?.headers['x-claude-code-session-id']).toBeUndefined();
+    // The profile's 4,096-token output cap replaces the requested 32,000, and thinking stays below it.
+    expect(upstream?.body).toMatchObject({ model: 'fixed-model', max_tokens: 4_096, stream: true, thinking: { type: 'enabled', budget_tokens: 4_095 } });
+  });
+
+  itWithTls('answers a non-streaming request with JSON and charges its usage', async () => {
+    let streamed: unknown;
+    const provider = await fakeProvider((request, response) => {
+      let raw = '';
+      request.on('data', (chunk: Buffer) => { raw += chunk.toString('utf8'); });
+      request.on('end', () => {
+        streamed = (JSON.parse(raw) as Record<string, unknown>).stream;
+        response.writeHead(200, { 'content-type': 'application/json' });
+        // Pretty-printed across lines, with a line longer than one stream line may be.
+        response.end(JSON.stringify({
+          id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(300) }], stop_reason: 'end_turn',
+          usage: { input_tokens: 10, cache_creation_input_tokens: 4, cache_read_input_tokens: 20, output_tokens: 5 }
+        }, null, 2));
+      });
+    });
+    const recording = recordingHooks();
+    const running = await gateway(messagesProfile(provider.upstream, { limits: { ...profile(provider.upstream).limits, maxStreamLineBytes: 128 } }), recording.hooks);
+    const response = await fetch(`${running.baseUrl}/v1/messages`, {
+      method: 'POST', headers: headers(activate(running.runtime, issue())), body: messagesBody({ max_tokens: 20 })
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('application/json');
+    expect((await response.json() as { type: string }).type).toBe('message');
+    expect(streamed).toBe(false);
+    await vi.waitFor(() => expect(recording.reconciled).toEqual([CHARGED]));
+  });
+
+  itWithTls('settles a stream that ends before message_stop as failed, keeping its reservation', async () => {
+    const provider = await fakeProvider((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(sse([START, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'o' } }]));
+    });
+    const recording = recordingHooks();
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const running = await gateway(messagesProfile(provider.upstream), recording.hooks, logger);
+    const lease = activate(running.runtime, issue());
+    const response = await fetch(`${running.baseUrl}/v1/messages`, { method: 'POST', headers: headers(lease), body: messagesBody({ stream: true, max_tokens: 20 }) });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('message_start');
+    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ status: 502 }), 'model request failed'));
+    expect(recording.reconciled).toEqual([]);
+    expect(running.runtime.leases.bindingFor(lease.leaseId)?.remainingCostMicros).toBe(lease.maxCostMicros - (recording.reserved[0]?.costMicros ?? 0));
+  });
+
+  itWithTls('refuses provider-run tools, MCP servers, remote media and unknown protocol versions before any upstream call', async () => {
+    let providerRequests = 0;
+    const provider = await fakeProvider((_request, response) => {
+      providerRequests += 1;
+      response.writeHead(500).end();
+    });
+    const running = await gateway(messagesProfile(provider.upstream));
+    const send = async (body: string, extra: Record<string, string> = {}): Promise<Response> => fetch(`${running.baseUrl}/v1/messages`, {
+      method: 'POST', headers: { ...headers(activate(running.runtime, issue())), ...extra }, body
+    });
+    for (const body of [
+      messagesBody({ tools: [{ type: 'web_search_20250305', name: 'web_search' }] }),
+      messagesBody({ tools: [{ type: 'bash_20250124', name: 'bash' }] }),
+      messagesBody({ tools: [{ description: 'nameless', input_schema: { type: 'object' } }] }),
+      messagesBody({ mcp_servers: [{ type: 'url', url: 'https://mcp.example.test', name: 'x' }] }),
+      messagesBody({ container: 'container_1' }),
+      messagesBody({ stream: 'yes' }),
+      messagesBody({ messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://example.test/a.png' } }] }] }),
+      messagesBody({ messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'file', file_id: 'file_1' } }] }] })
+    ]) {
+      const response = await send(body);
+      expect(response.status, body).toBe(400);
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe('invalid_model_request');
+    }
+    const badVersion = await send(messagesBody(), { 'anthropic-version': '2099-01-01' });
+    expect(badVersion.status).toBe(400);
+    expect(((await badVersion.json()) as { error: { code: string } }).error.code).toBe('invalid_request_headers');
+    const smuggledKey = await send(messagesBody(), { 'x-api-key': 'client-supplied' });
+    expect(smuggledKey.status).toBe(400);
+    expect(providerRequests).toBe(0);
+  });
+
+  it('keeps a thinking budget below the reserved output cap and turns thinking off below its minimum', () => {
+    const configured = messagesProfile(new URL('https://localhost/v1/chat/completions'));
+    const kept: Record<string, unknown> = { max_tokens: 500, messages: [], thinking: { type: 'enabled', budget_tokens: 400 } };
+    reserveBudget(kept, 100, grant(configured.id, 4_096, 1_024, 1_000_000_000), configured);
+    expect(kept.thinking).toEqual({ type: 'enabled', budget_tokens: 400 });
+    const capped: Record<string, unknown> = { max_tokens: 800, messages: [], thinking: { type: 'enabled', budget_tokens: 800 } };
+    reserveBudget(capped, 100, grant(configured.id, 4_096, 1_024, 1_000_000_000), configured);
+    expect(capped.thinking).toEqual({ type: 'disabled' });
+    expect(capped.max_tokens).toBe(800);
+    expect(capped.stream).toBe(false);
   });
 });

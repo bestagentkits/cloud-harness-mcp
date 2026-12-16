@@ -175,6 +175,40 @@ describe('Model Gateway Dynamic Control & Hot Reload', () => {
     expect(registry.profiles.get('rev_production_provider')).toMatchObject({ provider: 'openai', model: 'gpt-5.2-codex' });
   });
 
+  it('routes an Anthropic Messages revision with x-api-key and rejects an unknown downstream path whole', async () => {
+    const socketPath = tempSocketPath();
+    const config: GatewayConfig = {
+      mode: 'production', host: '127.0.0.1', port: 0, controlSocket: socketPath, profiles: new Map()
+    };
+    const registry: DynamicGatewayRegistry = {
+      profiles: new Map(), credentials: new Map(), snapshotDigest: '', gatewayBootId: 'boot_test'
+    };
+    const server = await startControlServer({
+      config, leases: new LeaseRegistry(), cancelRequest: async () => false, revokeLease: async () => false, registry
+    });
+    runtimes.push({ close: () => new Promise<void>((resolve) => server.close(() => resolve())) });
+    const snapshot = (downstreamPath: string) => ({
+      operation: 'apply_snapshot',
+      credentials: { cred_anthropic: { provider: 'anthropic', authMode: 'bearer', secret: 'sk-ant-test-only' } },
+      profiles: {
+        rev_messages: {
+          credentialId: 'cred_anthropic', model: 'claude-sonnet-4-5', downstreamPath,
+          upstreamUrl: 'https://api.anthropic.com/v1/messages'
+        }
+      }
+    });
+
+    expect((await sendControl(socketPath, snapshot('/v1/messages'))).ok).toBe(true);
+    // A bearer Anthropic credential still authenticates the native API with x-api-key.
+    expect(registry.profiles.get('rev_messages')).toMatchObject({ downstreamPath: '/v1/messages', credentialHeader: 'x-api-key', credentialScheme: '' });
+
+    const digestBefore = registry.snapshotDigest;
+    const rejected = await sendControl(socketPath, snapshot('/v1/complete'));
+    expect(rejected.ok).toBe(false);
+    expect(registry.snapshotDigest).toBe(digestBefore);
+    expect(registry.profiles.get('rev_messages')?.downstreamPath).toBe('/v1/messages');
+  });
+
   it('rejects a snapshot with an invalid credential provider without changing the registry', async () => {
     const socketPath = tempSocketPath();
     const config: GatewayConfig = {

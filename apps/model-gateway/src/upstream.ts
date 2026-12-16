@@ -81,6 +81,50 @@ function extractUsageFromLine(line: string, profile: GatewayProfile): { usage?: 
   return usage === undefined ? { malformed: carriesUsage(event) } : { usage, malformed: false };
 }
 
+/** One stream line or JSON body read for usage and, on the Messages route, completion. */
+interface LineRead {
+  usage?: Usage;
+  malformed: boolean;
+  /** The provider marked the answer complete: `message_stop`, or a whole `message` document. */
+  completed?: boolean;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+/**
+ * Reads usage from Anthropic Messages events. `message_start` carries the prompt
+ * and cache counts under `message.usage`; `message_delta` carries cumulative
+ * counts that may name only `output_tokens`. The fields are merged per request,
+ * later values replacing earlier ones, so the final usage keeps the prompt counts.
+ */
+function messagesUsageReader(profile: GatewayProfile): (payload: string) => LineRead {
+  let merged: Record<string, unknown> | undefined;
+  return (payload) => {
+    const text = payload.startsWith('data:') ? payload.slice(5).trimStart() : payload;
+    if (text.length === 0 || text[0] !== '{') return { malformed: false };
+    let event: Record<string, unknown> | undefined;
+    try {
+      event = record(JSON.parse(text) as unknown);
+    } catch {
+      return { malformed: false };
+    }
+    if (event === undefined) return { malformed: false };
+    const completed = event.type === 'message_stop' || (event.type === 'message' && typeof event.stop_reason === 'string');
+    const reported = record(event.usage) ?? record(record(event.message)?.usage);
+    if (reported === undefined) {
+      const malformed = event.usage !== undefined && event.usage !== null;
+      return completed ? { malformed, completed } : { malformed };
+    }
+    merged = { ...merged };
+    for (const [key, value] of Object.entries(reported)) if (value !== null && value !== undefined) merged[key] = value;
+    const usage = usageFromProvider({ usage: merged }, profile);
+    const read: LineRead = usage === undefined ? { malformed: true } : { usage, malformed: false };
+    return completed ? { ...read, completed } : read;
+  };
+}
+
 export async function startUpstreamRequest(options: {
   profile: GatewayProfile;
   body: Buffer;
@@ -89,6 +133,8 @@ export async function startUpstreamRequest(options: {
   maxOutputTokens: number;
   sessionHeader?: string | undefined;
   sessionId?: string | undefined;
+  /** Vetted protocol headers for the route, such as `anthropic-version`. */
+  protocolHeaders?: Readonly<Record<string, string>> | undefined;
 }): Promise<UpstreamHandle> {
   const { profile, body, downstream, requestId, maxOutputTokens } = options;
   const sessionHeader = options.sessionHeader;
@@ -111,9 +157,14 @@ export async function startUpstreamRequest(options: {
   // A malformed usage report after a valid one discards both, so the request
   // settles at its reservation instead of an earlier, possibly partial, figure.
   let usageDiscarded = false;
-  const recordUsage = (line: { usage?: Usage; malformed: boolean }): void => {
+  const messagesRoute = profile.downstreamPath === '/v1/messages';
+  const readLine: (line: string) => LineRead = messagesRoute ? messagesUsageReader(profile) : (line) => extractUsageFromLine(line, profile);
+  // A Messages answer that never reached `message_stop` (or a whole `message`) was cut short.
+  let completed = false;
+  const recordUsage = (line: LineRead): void => {
     if (line.malformed && usage !== undefined) usageDiscarded = true;
     usage = line.usage ?? usage;
+    if (line.completed === true) completed = true;
   };
   let pendingLine = '';
   const credentialBytes = Buffer.from(credential, 'utf8');
@@ -147,6 +198,7 @@ export async function startUpstreamRequest(options: {
       accept: 'text/event-stream, application/json',
       'content-type': 'application/json',
       'content-length': String(body.byteLength),
+      ...options.protocolHeaders,
       [profile.credentialHeader]: profile.credentialScheme === '' ? credential : `${profile.credentialScheme} ${credential}`,
       ...sessionHeaders
     }
@@ -180,6 +232,8 @@ export async function startUpstreamRequest(options: {
         ? 'text/event-stream'
         : upstreamContentType.startsWith('application/json') ? 'application/json' : 'application/octet-stream';
       const status = response.statusCode ?? 502;
+      const wholeJsonBody = messagesRoute && contentType === 'application/json';
+      const jsonBody: Buffer[] = [];
       const retryAfter = forwardableRetryAfter(status, response.headers['retry-after']);
       downstream.writeHead(status, {
         'content-type': contentType,
@@ -213,6 +267,23 @@ export async function startUpstreamRequest(options: {
           abortStream('response byte limit exceeded');
           return;
         }
+        if (wholeJsonBody) {
+          // A JSON answer is one document, bounded by the response byte limit and read at the end.
+          jsonBody.push(chunk);
+          outboundPending = Buffer.concat([outboundPending, chunk]);
+          if (outboundPending.indexOf(credentialBytes) >= 0) {
+            abortStream('provider attempted credential disclosure');
+            return;
+          }
+          const retained = credentialBytes.byteLength - 1;
+          const writable = outboundPending.byteLength - retained;
+          if (writable > 0) {
+            const released = outboundPending.subarray(0, writable);
+            outboundPending = outboundPending.subarray(writable);
+            if (!downstream.write(released)) response.pause();
+          }
+          return;
+        }
         pendingLine += chunk.toString('utf8');
         let newline = pendingLine.indexOf('\n');
         let chunkLineEnd = 0;
@@ -225,7 +296,7 @@ export async function startUpstreamRequest(options: {
             abortStream('stream line limit exceeded');
             return;
           }
-          const lineResult = extractUsageFromLine(line, profile);
+          const lineResult = readLine(line);
           const lineUsage = lineResult.usage;
           // outputTokens includes reasoning, so reasoning counts against the reserved output cap.
           if (lineUsage && lineUsage.outputTokens > maxOutputTokens) {
@@ -262,8 +333,9 @@ export async function startUpstreamRequest(options: {
       downstream.on('drain', () => response.resume());
       response.on('end', () => {
         if (settled) return;
-        if (pendingLine.length > 0) {
-          const finalResult = extractUsageFromLine(pendingLine, profile);
+        const finalText = wholeJsonBody ? Buffer.concat(jsonBody).toString('utf8').trim() : pendingLine;
+        if (finalText.length > 0) {
+          const finalResult = readLine(finalText);
           const finalUsage = finalResult.usage;
           if (finalUsage && finalUsage.outputTokens > maxOutputTokens) {
             exceededUsage = finalUsage;
@@ -277,7 +349,13 @@ export async function startUpstreamRequest(options: {
         }
         settled = true;
         downstream.end(outboundPending);
-        resolve({ status: response.statusCode ?? 502, responseBytes, ...(usage === undefined || usageDiscarded ? {} : { usage }) });
+        const finalUsage = usage === undefined || usageDiscarded ? undefined : usage;
+        if (messagesRoute && status >= 200 && status < 300 && !completed) {
+          // The agent already has every byte the provider sent; the request settles as failed.
+          reject(new UpstreamError('upstream stream ended before message_stop', finalUsage));
+          return;
+        }
+        resolve({ status: response.statusCode ?? 502, responseBytes, ...(finalUsage === undefined ? {} : { usage: finalUsage }) });
       });
       response.on('close', () => {
         responseCloseResolve?.();
