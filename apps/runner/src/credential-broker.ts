@@ -1,0 +1,278 @@
+import { createHash } from 'node:crypto';
+import { lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, join, relative, isAbsolute, sep } from 'node:path';
+import { inspect } from 'node:util';
+import {
+  AccountConnectionIdSchema,
+  HarnessError,
+  ManagedCliRuntimeIdSchema,
+  RuntimeAccountFlagsSchema,
+  type AccountConnection,
+  type AccountRuntimeKind,
+  type ManagedCliRuntimeId,
+  type ModelProviderKind,
+  type RuntimeAccountFlags
+} from '@cloud-harness/contracts';
+import type { RuntimeAccountConnectionStore } from './runtime-account-connection-store.js';
+
+const REDACTED = '[REDACTED]';
+
+/**
+ * A provider key in transit inside the runner. It serializes, stringifies and inspects as a
+ * redaction marker, so a log line, error or event that captures it by accident leaks nothing.
+ * Only `reveal()` returns the value, and only the Model Gateway hand-off calls it.
+ */
+export class RedactedSecret {
+  readonly #value: string;
+
+  constructor(value: string) {
+    this.#value = value;
+  }
+
+  reveal(): string {
+    return this.#value;
+  }
+
+  toJSON(): string {
+    return REDACTED;
+  }
+
+  toString(): string {
+    return REDACTED;
+  }
+
+  [inspect.custom](): string {
+    return REDACTED;
+  }
+}
+
+/** The runner-side decrypting path of the encrypted model credential store. */
+export interface ModelCredentialResolver {
+  decryptCredentialSecret(principalId: string, credentialId: string): { activeVersion: number; secret: string };
+}
+
+/** An API-key credential resolved for the Model Gateway. It never travels toward a container. */
+export interface GatewayCredential {
+  connectionId: AccountConnection['connectionId'];
+  grantRevision: number;
+  provider: ModelProviderKind;
+  credentialId: string;
+  credentialVersion: number;
+  secret: RedactedSecret;
+}
+
+/** A per-connection native credential home, produced for a later mount into that connection's session only. */
+export interface NativeCredentialHome {
+  connectionId: AccountConnection['connectionId'];
+  grantRevision: number;
+  runtime: ManagedCliRuntimeId;
+  homePath: string;
+}
+
+/**
+ * Provider checks. Auth status is derived from these results, never from stored bytes alone.
+ * A check reports an outcome only; its own error text is never surfaced, because a provider
+ * response can echo a credential.
+ */
+export interface RuntimeCredentialVerifier {
+  verifyApiKey?(input: { provider: ModelProviderKind; secret: RedactedSecret }): Promise<RuntimeCredentialCheck>;
+  verifyNativeLogin?(input: { provider: ModelProviderKind; runtime: ManagedCliRuntimeId; homePath: string }): Promise<RuntimeCredentialCheck>;
+}
+
+export type RuntimeCredentialCheck = 'verified' | 'auth_failed' | 'unavailable';
+
+export interface RuntimeCredentialPreflight {
+  connection: AccountConnection;
+  outcome: RuntimeCredentialCheck | 'not_checked';
+}
+
+export interface CredentialBrokerOptions {
+  connections: RuntimeAccountConnectionStore;
+  credentials: ModelCredentialResolver;
+  /** Runner-managed state directory that holds native credential homes. */
+  nativeHomeRoot: string;
+  flags?: RuntimeAccountFlags;
+  verifier?: RuntimeCredentialVerifier;
+}
+
+function refused(code: 'AUTHORIZATION_REQUIRED' | 'FORBIDDEN', message: string): HarnessError {
+  return new HarnessError(code, message, code === 'FORBIDDEN' ? 403 : 401, false);
+}
+
+function assertUsable(connection: AccountConnection, runtimeKind: AccountRuntimeKind): void {
+  if (connection.status === 'revoked') throw refused('FORBIDDEN', 'runtime account connection is revoked');
+  if (connection.status === 'disabled') throw refused('FORBIDDEN', 'runtime account connection is disabled');
+  if (connection.status !== 'active') throw refused('AUTHORIZATION_REQUIRED', 'runtime account connection needs to be signed in again');
+  if (!connection.runtimeKinds.includes(runtimeKind)) {
+    throw new HarnessError('INVALID_INPUT', `runtime account connection does not serve ${runtimeKind}`, 400, false);
+  }
+}
+
+/**
+ * The only component that resolves a runtime credential (ADR 0015 decision 6). It re-reads the
+ * owner's connection on every call, so a revocation applies to the next run at once.
+ */
+export class CredentialBroker {
+  private readonly connections: RuntimeAccountConnectionStore;
+  private readonly credentials: ModelCredentialResolver;
+  private readonly nativeHomeRoot: string;
+  private readonly flags: RuntimeAccountFlags;
+  private readonly verifier: RuntimeCredentialVerifier;
+
+  constructor(options: CredentialBrokerOptions) {
+    if (!isAbsolute(options.nativeHomeRoot)) throw new Error('native credential home root must be an absolute path');
+    this.connections = options.connections;
+    this.credentials = options.credentials;
+    this.nativeHomeRoot = options.nativeHomeRoot;
+    this.flags = options.flags ?? RuntimeAccountFlagsSchema.parse({});
+    this.verifier = options.verifier ?? {};
+  }
+
+  /** Resolves an API-key connection for the Model Gateway. The result must stay runner-side. */
+  resolveGatewayCredential(principalId: string, connectionId: string, runtimeKind: AccountRuntimeKind): GatewayCredential {
+    const connection = this.connections.get(principalId, connectionId);
+    if (connection.authMode !== 'api-key' || connection.credentialRef === null) {
+      throw new HarnessError('INVALID_INPUT', 'runtime account connection does not use an API key', 400, false);
+    }
+    assertUsable(connection, runtimeKind);
+    let resolved: { activeVersion: number; secret: string };
+    try {
+      resolved = this.credentials.decryptCredentialSecret(principalId, connection.credentialRef);
+    } catch {
+      // The underlying credential was deleted, disabled or revoked; never echo the cause.
+      throw refused('AUTHORIZATION_REQUIRED', 'the model credential behind this connection is not active');
+    }
+    return {
+      connectionId: connection.connectionId,
+      grantRevision: connection.grantRevision,
+      provider: connection.provider,
+      credentialId: connection.credentialRef,
+      credentialVersion: resolved.activeVersion,
+      secret: new RedactedSecret(resolved.secret)
+    };
+  }
+
+  /**
+   * Produces the isolated credential home for a native-subscription connection, creating it on
+   * first use. The harness never reads what the provider CLI writes there. Off unless the owner
+   * enabled native subscription auth for this runtime.
+   */
+  materializeNativeHome(principalId: string, connectionId: string, runtime: ManagedCliRuntimeId): NativeCredentialHome {
+    this.assertNativeEnabled(runtime);
+    const connection = this.connections.get(principalId, connectionId);
+    if (connection.authMode !== 'native-subscription') {
+      throw new HarnessError('INVALID_INPUT', 'runtime account connection does not use a native subscription', 400, false);
+    }
+    // A home may be produced while the login is still pending, so the CLI can sign in into it,
+    // but never for a revoked or disabled connection.
+    assertUsable(connection.status === 'auth_required' ? { ...connection, status: 'active' } : connection, runtime);
+    const homePath = join(this.connectionHome(principalId, connection.connectionId), runtime);
+    this.ensurePrivateDirectory(this.nativeHomeRoot);
+    this.ensurePrivateDirectory(this.ownerHome(principalId));
+    this.ensurePrivateDirectory(dirname(homePath));
+    this.ensurePrivateDirectory(homePath);
+    return { connectionId: connection.connectionId, grantRevision: connection.grantRevision, runtime, homePath };
+  }
+
+  /** Checks a connection against its provider and records the derived status. */
+  async preflight(principalId: string, connectionId: string): Promise<RuntimeCredentialPreflight> {
+    const connection = this.connections.get(principalId, connectionId);
+    if (connection.status === 'revoked' || connection.status === 'disabled') return { connection, outcome: 'not_checked' };
+    let outcome: RuntimeCredentialCheck | 'not_checked';
+    if (connection.authMode === 'native-subscription') {
+      const runtime = connection.runtimeKinds.find((kind): kind is ManagedCliRuntimeId => ManagedCliRuntimeIdSchema.safeParse(kind).success);
+      if (!runtime || !this.flags.nativeSubscriptionAuth[runtime] || !this.verifier.verifyNativeLogin) return { connection, outcome: 'not_checked' };
+      const homePath = join(this.connectionHome(principalId, connection.connectionId), runtime);
+      outcome = await this.check(() => this.verifier.verifyNativeLogin!({ provider: connection.provider, runtime, homePath }));
+    } else {
+      if (connection.credentialRef === null || !this.verifier.verifyApiKey) return { connection, outcome: 'not_checked' };
+      let secret: RedactedSecret;
+      try {
+        secret = new RedactedSecret(this.credentials.decryptCredentialSecret(principalId, connection.credentialRef).secret);
+      } catch {
+        return { connection: this.connections.recordCheck(principalId, connectionId, 'auth_required', false), outcome: 'auth_failed' };
+      }
+      outcome = await this.check(() => this.verifier.verifyApiKey!({ provider: connection.provider, secret }));
+    }
+    if (outcome === 'verified') return { connection: this.connections.recordCheck(principalId, connectionId, 'active', true), outcome };
+    if (outcome === 'auth_failed') return { connection: this.connections.recordCheck(principalId, connectionId, 'auth_required', false), outcome };
+    return { connection, outcome };
+  }
+
+  /** Revokes the connection for every later run and removes its native home. */
+  revoke(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
+    const revoked = this.connections.revoke(principalId, connectionId, expectedGrantRevision);
+    this.removeNativeHome(principalId, revoked.connectionId);
+    return revoked;
+  }
+
+  /** Deletes the connection record and its native home. The referenced model credential is left alone. */
+  delete(principalId: string, connectionId: string, expectedGrantRevision: number): void {
+    const deleted = this.connections.delete(principalId, connectionId, expectedGrantRevision);
+    this.removeNativeHome(principalId, deleted.connectionId);
+  }
+
+  private assertNativeEnabled(runtime: ManagedCliRuntimeId): void {
+    if (!this.flags.nativeSubscriptionAuth[runtime]) {
+      throw new HarnessError('FEATURE_DISABLED', `native subscription auth is not enabled for ${runtime}`, 403, false);
+    }
+  }
+
+  private async check(run: () => Promise<RuntimeCredentialCheck>): Promise<RuntimeCredentialCheck> {
+    try {
+      const outcome = await run();
+      return outcome === 'verified' || outcome === 'auth_failed' ? outcome : 'unavailable';
+    } catch {
+      return 'unavailable';
+    }
+  }
+
+  // The principal id never becomes a path segment; its digest does.
+  private ownerHome(principalId: string): string {
+    return join(this.nativeHomeRoot, createHash('sha256').update(principalId, 'utf8').digest('hex').slice(0, 32));
+  }
+
+  private connectionHome(principalId: string, connectionId: string): string {
+    return join(this.ownerHome(principalId), AccountConnectionIdSchema.parse(connectionId));
+  }
+
+  private ensurePrivateDirectory(path: string): void {
+    try {
+      mkdirSync(path, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const stats = lstatSync(path);
+    if (!stats.isDirectory() || stats.isSymbolicLink()) {
+      throw new HarnessError('INTERNAL_ERROR', 'native credential home is not a private directory', 500, false);
+    }
+  }
+
+  /**
+   * Removes exactly one connection's home: the recomputed path, a real directory (never a
+   * symlink), whose resolved location sits directly under this owner's directory inside the
+   * root. Nothing broader is ever removed.
+   */
+  private removeNativeHome(principalId: string, connectionId: string): void {
+    const home = this.connectionHome(principalId, connectionId);
+    let stats;
+    try {
+      stats = lstatSync(home);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new HarnessError('INTERNAL_ERROR', 'native credential home is not a directory; refusing to remove it', 500, false);
+    }
+    const root = realpathSync(this.nativeHomeRoot);
+    const resolved = realpathSync(home);
+    const fromRoot = relative(root, resolved);
+    const segments = fromRoot.split(sep);
+    if (isAbsolute(fromRoot) || segments.length !== 2 || segments.some((segment) => segment === '' || segment === '..')
+      || segments[1] !== connectionId) {
+      throw new HarnessError('INTERNAL_ERROR', 'native credential home is outside its owner directory; refusing to remove it', 500, false);
+    }
+    rmSync(resolved, { recursive: true, force: false });
+  }
+}
