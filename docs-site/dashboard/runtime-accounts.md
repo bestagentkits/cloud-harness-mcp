@@ -22,7 +22,10 @@ The page shows, for each CLI, whether sign-in is available on this instance.
 - **Stored provider key.** The account points at an OpenAI or Anthropic key
   you already added on the [Models](/dashboard/models) page. You choose the key
   from a list. A key is never typed, shown or sent on this page. The key stays
-  encrypted on the runner and is used only through the Model Gateway.
+  encrypted on the runner and is used only through the Model Gateway. An
+  agent cannot be launched on a stored-key account by its id yet:
+  `agent_spawn` `accountConnectionId` accepts only a signed-in subscription
+  account. A stored-key agent keeps using its model profile's key.
 - **Subscription sign-in.** The CLI signs in to your own subscription. Its
   login is kept in an isolated home on the runner and mounted only into this
   account's agent containers. Code those agents run can read the login while
@@ -47,8 +50,8 @@ open. Neither is saved in browser storage. A code expires after 15 minutes.
 Starting again while a sign-in is open shows the same one. **Cancel sign-in**
 stops it.
 
-Only Codex CLI supports this today. Claude Code has no headless sign-in in the
-pinned version, so the page shows it as not supported yet
+Only Codex CLI supports this today. The pinned Claude Code shows no
+device-code sign-in, so the page shows it as not supported yet
 ([#863](https://github.com/bestagentkits/cloud-harness-mcp/issues/863)).
 
 ## Revoke and delete

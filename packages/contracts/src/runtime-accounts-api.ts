@@ -11,7 +11,7 @@ import {
 } from './runtime-accounts.js';
 
 /**
- * The operator surface for runtime account connections (ADR 0016 section 7, phase 7): what the
+ * The operator surface for runtime account connections (ADR 0016 section 7): what the
  * Dashboard and the read-only MCP listing return, and what the Dashboard sends. Nothing here carries
  * credential material. A connection is projected without its owner's principal id, an API-key
  * connection names its stored credential only by opaque id, and a native sign-in relays only the

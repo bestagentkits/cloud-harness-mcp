@@ -2995,10 +2995,10 @@ data, to the same provider under another account. Other limits:
 - Only Codex has such a flow. Codex 0.178.0 `codex login --device-auth`
   reaches only `auth.openai.com`
   (`codex-rs/login/src/device_code_auth.rs` at `rust-v0.178.0`, checked
-  2026-12-17). Claude Code 2.1.348 has no device-code flow:
-  `claude setup-token` prints its token on stdout, and `claude auth login`
-  needs a code pasted back into a TTY. Its sign-in is therefore reported
-  `unsupported` and tracked in #863.
+  2026-12-17). Claude Code 2.1.348 shows no device-code flow in
+  `claude auth login --help` or `claude setup-token --help`, and its binary
+  asks for a code to be pasted back ("Paste code here"). Neither command was
+  run. Its sign-in is therefore reported `unsupported` and tracked in #863.
 
 ### Agent tool effect receipts
 

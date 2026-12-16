@@ -25,17 +25,17 @@ import { NATIVE_HOME_MOUNT, PROVIDER_EGRESS_ALIAS, PROVIDER_EGRESS_PORT, egressP
  */
 
 /**
- * How each pinned CLI signs in headlessly, checked against the pinned release (see the PR that added
- * this file and docs/mcp-api.md). Only a CLI with a device-code flow is listed:
+ * How each pinned CLI signs in headlessly, read from the pinned release (docs/security-model.md
+ * records the sources). Only a CLI with a device-code flow is listed:
  *
- * - Codex 0.178.0 `codex login --device-auth` prints, on stdout, the fixed address
- *   `https://auth.openai.com/codex/device` and a one-time code after "Enter this one-time code", then
- *   polls the issuer for 15 minutes and writes its login to `CODEX_HOME` (codex-rs
- *   login/src/device_code_auth.rs at rust-v0.178.0). It reaches only `auth.openai.com`.
- * - Claude Code 2.1.348 has no device-code flow: `claude auth login` and `claude setup-token` print an
- *   authorization URL and then need the code from the provider's page pasted back into a TTY, and
- *   `setup-token` prints the resulting long-lived token on stdout. Neither can run here without the
- *   runner handling a credential, so its sign-in is reported `unsupported`.
+ * - Codex 0.178.0 `codex login --device-auth` prints, on stdout, `${issuer}/codex/device` with the
+ *   default issuer `https://auth.openai.com` and a one-time code on the line after "Enter this
+ *   one-time code", then polls the issuer for 15 minutes and writes its login to `CODEX_HOME`
+ *   (codex-rs login/src/device_code_auth.rs and server.rs at rust-v0.178.0).
+ * - Claude Code 2.1.348 offers no device-code flow in `claude auth login --help` or
+ *   `claude setup-token --help`, and its binary asks for a code to be pasted back ("Paste code
+ *   here") with a raw-mode TTY path. Relaying that would make the runner carry a sign-in code into
+ *   the CLI, which needs its own decision, so its sign-in is reported `unsupported`.
  */
 export interface NativeSignInFlow {
   /** The CLI argv after the binary. */
@@ -64,6 +64,8 @@ const MAX_LINE = 512;
 /** The prompt must appear within this many output lines, or the flow is not the one this file knows. */
 const MAX_PROMPT_LINES = 64;
 const SIGN_IN_MARGIN_MS = 60_000;
+/** A CLI that has not shown its prompt by then is not running the flow this file knows. */
+const PROMPT_DEADLINE_MS = 60_000;
 /** Finished sign-ins stay readable this long so a polling page sees the outcome. */
 const RETAIN_FINISHED_MS = 10 * 60_000;
 const MAX_TRACKED = 64;
@@ -118,6 +120,8 @@ export interface NativeSignInManagerOptions {
   launcher: NativeSignInLauncher;
   outcome: NativeSignInOutcomeSink;
   now?: () => number;
+  /** How long the CLI may take to show its prompt; tests shorten it. */
+  promptDeadlineMs?: number;
 }
 
 function newSignInId(): RuntimeAccountSignInId {
@@ -138,11 +142,13 @@ export class NativeSignInManager {
   private readonly launcher: NativeSignInLauncher;
   private readonly outcome: NativeSignInOutcomeSink;
   private readonly now: () => number;
+  private readonly promptDeadlineMs: number;
 
   constructor(options: NativeSignInManagerOptions) {
     this.launcher = options.launcher;
     this.outcome = options.outcome;
     this.now = options.now ?? Date.now;
+    this.promptDeadlineMs = options.promptDeadlineMs ?? PROMPT_DEADLINE_MS;
   }
 
   static flowFor(runtime: ManagedCliRuntimeId): NativeSignInFlow | undefined {
@@ -185,6 +191,12 @@ export class NativeSignInManager {
     }
     record.timer = setTimeout(() => { this.end(record, 'expired', null); }, flow.ttlMs + SIGN_IN_MARGIN_MS);
     record.timer.unref?.();
+    // A CLI that never shows the expected prompt would otherwise hold the sign-in open until expiry.
+    const promptTimer = setTimeout(() => {
+      if (record.view.state === 'starting') this.end(record, 'failed', 'PROMPT_UNRECOGNIZED');
+    }, this.promptDeadlineMs);
+    promptTimer.unref?.();
+    void process.exited.then(() => clearTimeout(promptTimer), () => clearTimeout(promptTimer));
     let previous = '';
     let lines = 0;
     let url: string | undefined;

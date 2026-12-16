@@ -72,7 +72,7 @@ class FakeCliLauncher implements NativeSignInLauncher {
   }
 }
 
-function setup(options: { codexNative?: boolean; launcher?: FakeCliLauncher } = {}) {
+function setup(options: { codexNative?: boolean; launcher?: FakeCliLauncher; promptDeadlineMs?: number } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'runtime-account-service-'));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const store = new StateStore(join(directory, 'state.sqlite'));
@@ -86,7 +86,7 @@ function setup(options: { codexNative?: boolean; launcher?: FakeCliLauncher } = 
   const broker = new CredentialBroker({ connections, credentials: models, nativeHomeRoot: join(directory, 'homes'), flags });
   const launcher = options.launcher ?? new FakeCliLauncher();
   const signIn = options.codexNative
-    ? new NativeSignInManager({ launcher, outcome: { succeeded: (principalId, connectionId) => { connections.recordCheck(principalId, connectionId, 'active', true); } } })
+    ? new NativeSignInManager({ launcher, promptDeadlineMs: options.promptDeadlineMs, outcome: { succeeded: (principalId, connectionId) => { connections.recordCheck(principalId, connectionId, 'active', true); } } })
     : undefined;
   const service = new RuntimeAccountService({ connections, broker, credentials: models, flags, signIn });
   cleanups.push(async () => await service.close());
@@ -220,6 +220,16 @@ describe('runtime account service: native sign-in', () => {
     const done = await waitFor(() => context.service.signInStatus(context.owner, { signInId: started.signInId }), (view) => view.state === 'failed');
     expect(done.failure).toBe('PROMPT_UNRECOGNIZED');
     expect(context.service.list(context.owner).accounts[0]).toMatchObject({ status: 'auth_required' });
+  });
+
+  it('fails a CLI that never shows the expected prompt within the prompt deadline and stops it', async () => {
+    const launcher = new FakeCliLauncher('https://evil.example/codex/device');
+    const context = setup({ codexNative: true, launcher, promptDeadlineMs: 400 });
+    const account = context.service.create(context.owner, { authMode: 'native-subscription', runtime: 'codex', displayLabel: 'Plus' });
+    const started = await context.service.startSignIn(context.owner, { connectionId: account.connectionId });
+    const done = await waitFor(() => context.service.signInStatus(context.owner, { signInId: started.signInId }), (view) => view.state === 'failed');
+    expect(done).toMatchObject({ failure: 'PROMPT_UNRECOGNIZED', verificationUrl: null, userCode: null });
+    expect(launcher.children[0]!.stopped).toBe(true);
   });
 
   it('ends an open sign-in when its account is revoked, and on cancel', async () => {

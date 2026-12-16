@@ -59,7 +59,7 @@ export function RuntimeAccountCreateDialog({ open, onOpenChange, credentials, na
       open={open}
       onOpenChange={setOpen}
       title="Add runtime account"
-      description="An account a managed coding CLI runs on. Agents use it only when a spawn names it."
+      description="An account for a managed coding CLI. Agents run on a signed-in subscription account only when a launch names it."
       submitLabel="Add account"
       pendingLabel="Adding account…"
       pending={mutation.isPending}
