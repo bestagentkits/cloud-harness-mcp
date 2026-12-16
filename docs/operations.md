@@ -554,6 +554,71 @@ legacy single-credential model profiles keep working. Upgrading again restores
 the organization connections and their grants as they were. Do not drop the
 table or delete the rows by hand while a rollback is possible.
 
+## Managed CLI upgrade, canary and rollback
+
+The Codex and Claude Code CLIs are pinned twice: the exact version in
+`docker/managed-cli-runtimes/package.json` and its lockfile, and the accepted
+range in `apps/runner/managed-cli-runtimes.json`. A new upstream release is
+never promoted automatically ([ADR 0015](adr/0015-managed-coding-cli-runtimes.md),
+decision 9).
+
+**Tracking.** `.github/workflows/managed-cli-updates.yml` runs daily and on
+demand. It reads the pins on `dev`, asks the npm registry for each package's
+`latest` stable release through `scripts/check-managed-cli-updates.mjs`, and
+opens or updates one issue titled "Managed CLI update available". It holds only
+`contents: read` and `issues: write`, and it never pushes, opens a pull request
+or merges. A scheduled workflow runs from the default branch, so the schedule
+starts once the workflow reaches `main`. The script reports one of two kinds:
+
+- a pin bump, when the release is inside the manifest range;
+- a range change, when it is not. The proposal moves the range to exactly the
+  new release's minor line (`>=new <next-minor`), so no untested version in
+  between is admitted. The manifest holds one range per runtime, so the old
+  version is no longer accepted once the change deploys.
+
+**Candidate.** On a branch from `dev`, run
+`node scripts/check-managed-cli-updates.mjs --apply`, then
+`npm install --package-lock-only --ignore-scripts --prefix docker/managed-cli-runtimes`,
+and open a pull request into `dev`. Leave `verification` as it is: only the
+owner's credentialed smoke test may mark a version `smoke-tested`. The pull
+request's CI builds the agent image with `INCLUDE_MANAGED_CLI_RUNTIMES=true`.
+That build installs the lockfile, runs `npm audit signatures` and runs
+`docker/verify-managed-cli-runtimes.mjs`, which refuses a reported version
+outside the range and, for each CLI, dry-runs the driver's exact arguments
+against a loopback stub to prove the tool lockdown still holds. The adapter
+conformance and version-gate suites
+(`apps/runner/test/agent-runtime-adapter-conformance.test.ts`,
+`apps/runner/test/managed-cli-version-gate.test.ts`) run in the same CI. A
+failure there means the adapter needs work first; do not change the range to
+get past it.
+
+**Canary.** Before merging, build that branch's agent image on a non-production
+instance with `AGENT_INCLUDE_MANAGED_CLI_RUNTIMES=true` and the runtime flag on.
+In a disposable workspace, run one small agent per changed runtime, cancel one
+mid-run. No API or Dashboard view shows the accepted CLI version yet; it is in
+`record_json` (`cliVersion`) of the run's row in the runner state database's
+`agent_run_records` table, so read it there with the runner stopped or from a
+copy of the database. A native
+login canary also needs the provider hosts in
+[security model](security-model.md) checked against the new release source,
+because the allowlist is exact. A production canary is an owner decision and
+follows the
+[real-provider canary runbook](#owner-authorized-real-provider-canary-runbook-subagents).
+Merge only after the canary passes; promotion to production then follows the
+normal `dev` to `main` release.
+
+**Rollback.** Turning `AGENT_CODEX_RUNTIME_ENABLED` or
+`AGENT_CLAUDE_CODE_RUNTIME_ENABLED` off and restarting the runner stops new
+runs of that CLI at once. To return to the previous CLI, revert the bump
+commit, which restores the lockfile pin and the manifest range together, and
+deploy it; the deploy rebuilds the agent image from the restored lockfile. The
+runner and agent images must move together: the runner probes the CLI version
+against its own manifest before each admission, so pointing `AGENT_IMAGE` at an
+older agent image alone is refused after a range change. A failed deploy
+restores the previous release's commit and images on its own (see
+[release rollback](#release-rollback)). The per-run records keep the version
+each run used, so nothing in state needs rolling back.
+
 ## Revision pricing columns rollback
 
 Revision cache prices, long-prompt tiers, and price provenance are columns added in place

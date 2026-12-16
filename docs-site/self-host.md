@@ -38,6 +38,10 @@ A profile only supplies defaults. Any flag you set yourself wins, so `AGENT_CODI
 
 `cloudharness doctor` checks a running instance from inside the runner container: the effective profile and which flags it set, the runner configuration, Docker access, the dependency-access egress attestation, GitHub authorization, the authentication mode and OAuth redirect settings, and the agent model profiles. It exits non-zero when a check fails, and `--json` prints the report as JSON. It reports whether each secret is present and never prints a value. To print a client configuration for this instance, use `cloudharness connect <client>` ([Connecting MCP Clients](/connect#generate-a-client-configuration)).
 
+### Keep the Codex and Claude Code CLIs current
+
+The optional Codex and Claude Code engines run CLI versions pinned in the repository, and an instance never updates them by itself. A scheduled workflow in the repository opens a "Managed CLI update available" issue when npm has a newer stable release. Each upgrade then goes through a pull request whose CI builds the agent image with the new CLI and runs the compatibility checks, and it is canaried on one workspace before it merges. To roll back, turn the runtime flag off for an immediate stop, or revert the version bump and redeploy, which restores the previous CLI and its accepted version range together. The [operations guide](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/operations.md#managed-cli-upgrade-canary-and-rollback) has the full procedure.
+
 ### 2. Traditional NGINX Reverse Proxy Runbook
 
 For custom infrastructure with existing NGINX setups:
