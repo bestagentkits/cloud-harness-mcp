@@ -9,6 +9,7 @@ import { formatTime } from '../shared/format';
 import { reportActionError } from '../shared/report-error';
 import { Section } from '../shared/section';
 import { StatusBadge } from '../shared/status-badge';
+import { RepositoryExplorer } from './repository-explorer';
 import { filterRepositories, refetchGitHubReads, type GitHubRepositoryListing, type GitHubUnreachableAccount } from './github-model';
 
 const PATH = '/github/repositories';
@@ -46,6 +47,8 @@ export function GitHubRepositoriesSection() {
   const [filter, setFilter] = useState('');
   const [shown, setShown] = useState(PAGE_ROWS);
   const [refreshing, setRefreshing] = useState(false);
+  // The repository the explorer shows; component state only, so nothing about it is stored in the browser.
+  const [exploring, setExploring] = useState<string>();
 
   // Refreshing reconciles the bound installations, which rewrites their stored grants, so it is a CSRF-protected
   // POST that only the person's click sends: opening the page never writes. The POST answer is never shown: a
@@ -65,6 +68,8 @@ export function GitHubRepositoriesSection() {
   }, [queryClient]);
 
   return (
+    <>
+    {exploring ? <RepositoryExplorer key={exploring} repository={exploring} onClose={() => setExploring(undefined)} /> : null}
     <Section
       title="All accessible repositories"
       description="Read live from GitHub across your personal account and every organization this App can reach for you."
@@ -118,6 +123,7 @@ export function GitHubRepositoriesSection() {
                         {repository.archived ? ' · archived' : ''}
                         {repository.defaultBranch ? ` · ${repository.defaultBranch}` : ''}
                       </span>
+                      <Button size="sm" variant="ghost" className="ml-auto" aria-label={`Explore ${repository.fullName}`} onClick={() => setExploring(repository.fullName)}>Explore</Button>
                     </li>
                   ))}
                 </ul>
@@ -133,5 +139,6 @@ export function GitHubRepositoriesSection() {
         }}
       </AsyncStatus>
     </Section>
+    </>
   );
 }

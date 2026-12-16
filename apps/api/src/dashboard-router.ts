@@ -12,6 +12,7 @@ import { PathIdMismatchError, withPathIds } from './dashboard-path-ids.js';
 import { registerDashboardGatewayRoutes } from './dashboard-gateway-router.js';
 import { registerDashboardTerminalRoutes } from './dashboard-terminal-router.js';
 import { registerDashboardTraceRoutes } from './dashboard-traces-router.js';
+import { registerRepositoryExplorerRoutes } from './dashboard-repository-explorer-router.js';
 import type { McpGatewayService } from './mcp-gateway/service.js';
 import { loadChangelog } from './dashboard-changelog.js';
 import { serverVersion } from './version.js';
@@ -183,6 +184,7 @@ export function createDashboardRouter(config: ApiConfig, runner: DashboardRunner
   if (gateway) registerDashboardGatewayRoutes(router, gateway, principal, config);
   registerDashboardTerminalRoutes(router, runner, principal, config.requestTimeoutMs);
   registerDashboardTraceRoutes(router, runner, principal);
+  registerRepositoryExplorerRoutes(router, runner, principal);
   registerDashboardDeweeRoutes(router, config, principal);
 
   router.get('/api/v1/profile', (request: DashboardRequest, response) => {
