@@ -33,7 +33,12 @@ export type AgentRunDescriptor = {
 export type AgentNativeSessionRef = {
   readonly host: AgentRuntimeCapabilities['sessionHost'];
   readonly lineageRootId: string;
+  /** The engine's own id for the session, for an engine that names its sessions; the Pi engines key them by lineage. */
+  readonly sessionId?: string | undefined;
 };
+
+/** Why an engine cannot start a run: turned off, an installed version outside the supported range, or not reachable. */
+export type AgentRuntimeUnavailableCode = 'disabled' | 'unsupported-version' | 'unavailable';
 
 /**
  * An engine's health as last checked: whether it can start a run on this instance now and, when a
@@ -42,8 +47,11 @@ export type AgentNativeSessionRef = {
 export type AgentRuntimeProbe = {
   readonly kind: AgentRuntimeKind;
   readonly available: boolean;
-  /** Why the engine is unavailable; absent when it is available. */
+  /** Why the engine is unavailable, as a code and as text; both absent when it is available. */
+  readonly reasonCode?: AgentRuntimeUnavailableCode | undefined;
   readonly reason?: string | undefined;
+  /** The engine version the probe found, for an engine installed separately from the runner. */
+  readonly version?: string | undefined;
   readonly nativeSession?: AgentNativeSessionRef | undefined;
 };
 
@@ -166,7 +174,7 @@ function piProbe(kind: AgentRuntimeKind, capabilities: AgentRuntimeCapabilities,
   return {
     kind,
     available: capabilities.enabled,
-    ...(capabilities.enabled ? {} : { reason: `the ${kind} agent runtime is off on this instance` }),
+    ...(capabilities.enabled ? {} : { reasonCode: 'disabled', reason: `the ${kind} agent runtime is off on this instance` }),
     ...(lineageRootId === undefined ? {} : { nativeSession: { host: capabilities.sessionHost, lineageRootId } })
   };
 }

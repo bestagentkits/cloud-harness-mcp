@@ -99,21 +99,24 @@ async function sealedDurableStore(lineageRootId: string): Promise<DurableSession
 type EngineFixture = {
   name: string;
   isDefault: boolean;
+  /** Whether the engine already speaks the runner protocol, so `observe` must leave records untouched. */
+  nativeProtocol: boolean;
   build: () => Promise<AgentRuntimeAdapter>;
   withPendingWork?: () => Promise<AgentRuntimeAdapter>;
   withSealedLineage?: (lineageRootId: string) => Promise<AgentRuntimeAdapter>;
 };
 const ENGINES: EngineFixture[] = [
-  { name: 'pi-coding', build: async () => piCodingAdapter({ sessionPersistenceEnabled: true }), isDefault: true },
+  { name: 'pi-coding', build: async () => piCodingAdapter({ sessionPersistenceEnabled: true }), isDefault: true, nativeProtocol: true },
   {
     name: 'pi-durable',
     isDefault: false,
+    nativeProtocol: true,
     build: async () => piDurableAdapter(await durableStore(), { durableRuntimeEnabled: true }),
     withPendingWork: async () => piDurableAdapter(await durableStore({ loader: pendingWorkLoader }), { durableRuntimeEnabled: true }),
     withSealedLineage: async (lineageRootId) => piDurableAdapter(await sealedDurableStore(lineageRootId), { durableRuntimeEnabled: true })
   }
 ];
-describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, build, isDefault, withPendingWork, withSealedLineage }) => {
+describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, build, isDefault, nativeProtocol, withPendingWork, withSealedLineage }) => {
   const fresh = { agentId: AGENT, lineageRootId: AGENT, epoch: 1, depth: 0 };
 
   it('declares the supported port version, a known kind, and a frozen, consistent capability set', async () => {
@@ -175,7 +178,7 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
     await session.seal();
   });
 
-  it('observes every record kind the runner pipeline reads without changing it', async () => {
+  it('observes every record kind into one the runner pipeline accepts, of the same kind', async () => {
     const session = await (await build()).open(fresh);
     const usage = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3, cost: 0.01 };
     const outputs = [
@@ -185,7 +188,12 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
       { type: 'tool_cancel', requestId: 'req-2' },
       { type: 'terminal', state: 'SUCCEEDED', usage }
     ].map((record) => AgentOutputRecordSchema.parse(record));
-    for (const output of outputs) expect(session.observe(output)).toEqual(output);
+    for (const output of outputs) {
+      const observed = session.observe(output);
+      expect(AgentOutputRecordSchema.parse(observed).type).toBe(output.type);
+      // An engine whose wire format already is the runner protocol passes records through untouched.
+      if (nativeProtocol) expect(observed).toEqual(output);
+    }
     await session.seal();
   });
 
@@ -277,7 +285,7 @@ describe('Pi engine switches', () => {
     const store = await durableStore();
     expect(piDurableAdapter(store, { durableRuntimeEnabled: false }).capabilities.enabled).toBe(false);
     expect(await piDurableAdapter(store, { durableRuntimeEnabled: false }).probe()).toEqual({
-      kind: 'pi-durable', available: false, reason: 'the pi-durable agent runtime is off on this instance'
+      kind: 'pi-durable', available: false, reasonCode: 'disabled', reason: 'the pi-durable agent runtime is off on this instance'
     });
     expect(piDurableAdapter(store, { durableRuntimeEnabled: true }).capabilities).toMatchObject({ enabled: true, continuable: true, resumesUnfinishedWork: true });
   });
