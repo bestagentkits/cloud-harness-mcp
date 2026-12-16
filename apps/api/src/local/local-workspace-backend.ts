@@ -131,6 +131,8 @@ export class LocalWorkspaceBackend implements OperationBackend {
         commitList: false,
         compare: false,
         fileRead: false,
+        treeList: false,
+        repositoryInfo: false,
         releaseList: false,
         tagList: false,
         execRun: true,

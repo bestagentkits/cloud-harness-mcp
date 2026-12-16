@@ -376,8 +376,6 @@ export function shapeFileReadPage(input: {
   return render(endAt(low));
 }
 
-/** Entries tree_list returns when the caller sets no maxEntries; the contract owns the accepted range. */
-export const TREE_LIST_DEFAULT_ENTRIES = 1_000;
 
 const TreeListHelperOutputSchema = z.union([
   z.object({ exists: z.literal(false), commitSha: z.string() }),
@@ -463,6 +461,8 @@ export type GitHubRepositoryIdentity = { id: number; fullName: string };
 
 /** The helper's stderr line when the requested name resolves to a different repository name (exit 4). */
 export const GITHUB_REPOSITORY_MOVED_LINE = /^GITHUB_REPOSITORY_MOVED: \S+ now resolves to ([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+) \(repository id ([1-9][0-9]{0,15})\)$/;
+/** The helper's last stderr line when the name resolved to another id after the action read (exit 5). */
+export const GITHUB_REPOSITORY_ID_CHANGED_LINE = /^GITHUB_REPOSITORY_ID_CHANGED: \S+ resolved to repository id ([1-9][0-9]{0,15}) after the read, not [1-9][0-9]{0,15}$/;
 const IDENTITY_LINE = /^GITHUB_REPOSITORY_IDENTITY: (\{.*\})$/;
 const IdentitySchema = z.object({
   id: z.number().int().positive().refine(Number.isSafeInteger),

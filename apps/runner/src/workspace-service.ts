@@ -30,6 +30,7 @@ import {
   DEFAULT_MAX_WORKSPACE_REPOSITORIES,
   DEFAULT_RECOVERABLE_GRACE_SECONDS,
   GITHUB_READ_ACTIONS,
+  TREE_LIST_DEFAULT_MAX_ENTRIES,
   WORKSPACE_LIFECYCLE_BOUNDS,
   WORKSPACE_LIFECYCLE_SETTING_NAMES,
   GITHUB_WRITE_ACTIONS,
@@ -108,7 +109,7 @@ import {
   parseTreeListHelperOutput,
   parseGitHubRepositoryIdentity,
   GITHUB_REPOSITORY_MOVED_LINE,
-  TREE_LIST_DEFAULT_ENTRIES,
+  GITHUB_REPOSITORY_ID_CHANGED_LINE,
   type GitHubRepositoryIdentity
 } from './github-pull-request-diff-and-file-pages.js';
 import type { GitHubBindingService } from './github-binding-service.js';
@@ -3572,6 +3573,8 @@ export class WorkspaceService {
         commitList: isGitHub && contentsRead,
         compare: isGitHub && contentsRead,
         fileRead: isGitHub && contentsRead,
+        treeList: isGitHub && contentsRead,
+        repositoryInfo: isGitHub && contentsRead,
         releaseList: isGitHub && contentsRead,
         tagList: isGitHub && contentsRead,
         pullRequestReviewList: pullRequestsRead,
@@ -5573,7 +5576,7 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
     if (validated.action === 'tree_list') {
       const path = (validated.path as string | undefined) ?? '';
       const revision = (validated.sha as string | undefined) ?? 'HEAD';
-      const limit = (validated.maxEntries as number | undefined) ?? TREE_LIST_DEFAULT_ENTRIES;
+      const limit = (validated.maxEntries as number | undefined) ?? TREE_LIST_DEFAULT_MAX_ENTRIES;
       const { result, repositoryIdentity } = await this.runBrokeredGitHubAction(record, 'tree_list', [path, revision, String(limit), cap], signal, capped);
       if (!result.ok) return { result, ...withIdentity(repositoryIdentity) };
       const output = shapeTreeListPage({ path, revision, limit, output: parseTreeListHelperOutput(helperStdout(result)), budgetBytes });
@@ -5861,6 +5864,14 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
           reason: 'REPOSITORY_MOVED', operation: `github_read.${action}`, repository: moved[1]!
         });
       }
+      // Exit 5 is reserved for the re-check after the action: the name resolved to another id during the read,
+      // so its output was withheld. The child's own exit 5 is reported as 1, so the last line is the helper's.
+      const changed = result.exitCode === 5 ? GITHUB_REPOSITORY_ID_CHANGED_LINE.exec(result.stderr.trimEnd().split('\n').at(-1) ?? '') : null;
+      if (changed) {
+        throw new HarnessError('CONFLICT', `REPOSITORY_ID_CHANGED: GitHub repository ${repoStr ?? target.repositoryUrl} resolved to repository id ${changed[1]} during the read; read it again`, 409, false, {
+          reason: 'REPOSITORY_ID_CHANGED', operation: `github_read.${action}`, repository: repoStr ?? undefined
+        });
+      }
       const parsed = parseGitHubRepositoryIdentity(result.stderr);
       repositoryIdentity = parsed?.identity;
       if (parsed) result = { ...result, stderr: parsed.rest };
@@ -5873,6 +5884,11 @@ git -c http.followRedirects=false -c core.hooksPath=/dev/null ls-remote "$1" "$2
       return { result: { ok: false, message, error: { code: 'LIMIT_EXCEEDED', message, retryable: false }, truncated: true }, credentialSource, ...(repositoryIdentity ? { repositoryIdentity } : {}) };
     }
 
+    // An executor image older than the runner refuses an action it does not know; that is a rollout gap, not a
+    // failed read, so it is retryable once the image catches up.
+    if (result.exitCode !== 0 && result.stderr.split('\n').includes(`Unsupported or forbidden GitHub action: ${action}`)) {
+      throw new HarnessError('UNAVAILABLE', `GitHub ${action} is not supported by the executor image yet; retry after the image is updated`, 503, true);
+    }
     if (result.exitCode === 0) {
       return {
         result: {

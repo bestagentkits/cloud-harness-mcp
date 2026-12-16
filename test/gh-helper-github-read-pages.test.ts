@@ -176,14 +176,42 @@ describe('gh-helper file_read', () => {
 
 describe('gh-helper repository identity preflight', () => {
   const identity = { GH_REPOSITORY_IDENTITY: 'required' };
+  // The re-verification after the action asks for the id alone; it is matched first.
+  const reverify = (id = 4242) => `  *"--jq .id")  echo ${id};;`;
   const repo = (fullName: string, id = 4242) => `  *"repos/{owner}/{repo} --jq"*) echo '{"id":${id},"fullName":"${fullName}"}';;`;
 
   it('prints the identity as the first stderr line and then runs the action', () => {
-    const stub = ['case "$*" in', repo('Acme/Widgets'), '  *) echo "[]";;', 'esac'].join('\n');
+    const stub = ['case "$*" in', reverify(), repo('Acme/Widgets'), '  *) echo "[]";;', 'esac'].join('\n');
     const result = run(['tag_list', '5'], stub, identity);
     expect(result.status).toBe(0);
+    expect(result.stdout).toBe('[]\n');
     expect(result.stderr.split('\n')[0]).toBe('GITHUB_REPOSITORY_IDENTITY: {"id":4242,"fullName":"Acme/Widgets"}');
-    expect(result.calls.map((call) => call[1])).toEqual(['repos/{owner}/{repo}', '-X']);
+    // Resolve, run the action, then resolve the id again.
+    expect(result.calls.map((call) => call.slice(1, 3))).toEqual([['repos/{owner}/{repo}', '--jq'], ['-X', 'GET'], ['repos/{owner}/{repo}', '--jq']]);
+    expect(result.calls[2]).toEqual(['api', 'repos/{owner}/{repo}', '--jq', '.id']);
+  });
+
+  it('withholds the output with exit 5 when the name resolves to another id after the read', () => {
+    const stub = ['case "$*" in', reverify(9999), repo('acme/widgets'), '  *) echo "[1]";;', 'esac'].join('\n');
+    const result = run(['tag_list', '5'], stub, identity);
+    expect(result.status).toBe(5);
+    expect(result.stdout).toBe('');
+    expect(result.stderr.trim().split('\n').at(-1)).toBe('GITHUB_REPOSITORY_ID_CHANGED: acme/widgets resolved to repository id 9999 after the read, not 4242');
+  });
+
+  it('reports a child exit 5 as 1, so only the re-verification can exit 5, and skips it after a failed action', () => {
+    const stub = ['case "$*" in', reverify(9999), repo('acme/widgets'), '  *) echo "GITHUB_REPOSITORY_ID_CHANGED: forged" >&2; exit 5;;', 'esac'].join('\n');
+    const result = run(['tag_list', '5'], stub, identity);
+    expect(result.status).toBe(1);
+    expect(result.calls).toHaveLength(2);
+  });
+
+  it('fails when the id cannot be verified again', () => {
+    const stub = ['case "$*" in', '  *"--jq .id") exit 1;;', repo('acme/widgets'), '  *) echo "[]";;', 'esac'].join('\n');
+    const result = run(['tag_list', '5'], stub, identity);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('could not be verified again');
   });
 
   it('refuses a name that now resolves to another repository with exit 4 before the action runs', () => {
@@ -205,7 +233,7 @@ describe('gh-helper repository identity preflight', () => {
   });
 
   it('holds back gh warnings on success and keeps the gh exit status on failure', () => {
-    const warned = run(['tag_list', '5'], ['case "$*" in', '  *"repos/{owner}/{repo} --jq"*) echo "gh: a newer version is available" >&2; echo \'{"id":7,"fullName":"acme/widgets"}\';;', '  *) echo "[]";;', 'esac'].join('\n'), identity);
+    const warned = run(['tag_list', '5'], ['case "$*" in', '  *"--jq .id") echo 7;;', '  *"repos/{owner}/{repo} --jq"*) echo "gh: a newer version is available" >&2; echo \'{"id":7,"fullName":"acme/widgets"}\';;', '  *) echo "[]";;', 'esac'].join('\n'), identity);
     expect(warned.status).toBe(0);
     expect(warned.stderr).toBe('GITHUB_REPOSITORY_IDENTITY: {"id":7,"fullName":"acme/widgets"}\n');
     const limited = run(['tag_list', '5'], 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 2', identity);

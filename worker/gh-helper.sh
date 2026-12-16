@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-# Read GitHub token from stdin (zero leakage in process args or disk)
-read -r GH_TOKEN
+# Read GitHub token from stdin (zero leakage in process args or disk). The identity-checked read below runs
+# the action in a child of this script, which inherits the token through the environment instead.
+if [ "${CHM_IDENTITY_CHILD:-}" != "1" ]; then read -r GH_TOKEN; fi
 export GH_TOKEN
 
 # gh may spawn git. The runner mounts no checkout, and this pins Git to a fixed configuration
@@ -102,6 +103,7 @@ shift
 # for the identity, and only exit 4 with the moved line as a rename or transfer.
 IDENTITY_MARKER=GITHUB_REPOSITORY_IDENTITY
 MOVED_MARKER=GITHUB_REPOSITORY_MOVED
+ID_CHANGED_MARKER=GITHUB_REPOSITORY_ID_CHANGED
 
 # A read that names its repository directly first resolves it to GitHub's immutable numeric ID. GitHub answers
 # a renamed or transferred repository's old name by redirecting to the new one, and gh follows that redirect,
@@ -129,6 +131,31 @@ if [ "${GH_REPOSITORY_IDENTITY:-}" = "required" ]; then
     exit 4
   fi
   echo "$IDENTITY_MARKER: {\"id\":$identity_id,\"fullName\":\"$identity_name\"}" >&2
+  # The action runs in a child, and the name is resolved again once it succeeded. If the name came to mean another
+  # repository during the read, the output is withheld and the helper exits 5, so no page carries a stale id.
+  # Exit 5 is reserved for that: a child exiting 5 is reported as 1.
+  action_out=$(mktemp)
+  set +e
+  CHM_IDENTITY_CHILD=1 GH_REPOSITORY_IDENTITY= bash "$0" "$action" "$@" > "$action_out"
+  status=$?
+  set -e
+  if (( status == 5 )); then status=1; fi
+  if (( status == 0 )); then
+    set +e
+    after_id=$(gh api "repos/{owner}/{repo}" --jq '.id' 2>/dev/null)
+    after_status=$?
+    set -e
+    if (( after_status != 0 )) || ! [[ $after_id =~ ^[1-9][0-9]{0,18}$ ]]; then
+      echo "GitHub repository identity of $GH_REPO could not be verified again after the read" >&2
+      exit 1
+    fi
+    if [ "$after_id" != "$identity_id" ]; then
+      echo "$ID_CHANGED_MARKER: $GH_REPO resolved to repository id $after_id after the read, not $identity_id" >&2
+      exit 5
+    fi
+  fi
+  cat "$action_out"
+  exit "$status"
 fi
 
 case "$action" in

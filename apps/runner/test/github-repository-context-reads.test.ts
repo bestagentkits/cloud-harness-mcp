@@ -400,6 +400,29 @@ describe('github_read with a repository reference', () => {
     expect(result).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
   });
 
+  it('refuses a read whose name resolved to another id after the action, withholding its output', async () => {
+    const { service, principal, grant } = fixture();
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+    docker.ghQueue = [{
+      stdout: '', exitCode: 5, truncated: false,
+      stderr: `GITHUB_REPOSITORY_ID_CHANGED: ${OWNER}/${REPOSITORY} resolved to repository id 9999 after the read, not 4242\n`
+    }];
+
+    await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'file_read', path: 'a.ts', sha: 'main' }))
+      .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringMatching(/^REPOSITORY_ID_CHANGED: .*id 9999/), details: { reason: 'REPOSITORY_ID_CHANGED' } });
+  });
+
+  it('maps an action the executor image does not know to a retryable UNAVAILABLE', async () => {
+    const { service, principal, grant } = fixture();
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+    docker.ghQueue = [{ stdout: '', exitCode: 1, truncated: false, stderr: 'Unsupported or forbidden GitHub action: repository_info\n' }];
+
+    await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'repository_info' }))
+      .rejects.toMatchObject({ code: 'UNAVAILABLE', retryable: true, message: expect.stringContaining('executor image') });
+  });
+
   it('fails closed when a successful helper reports no identity, as an older executor image would', async () => {
     const { service, principal, grant } = fixture();
     const alice = principal('alice');
