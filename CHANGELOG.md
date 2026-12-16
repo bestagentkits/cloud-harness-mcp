@@ -1,3 +1,11 @@
+# [2.9.0-beta.10](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.9...v2.9.0-beta.10) (2026-12-16)
+
+
+### Features
+
+* **contracts:** runtime account, pool, quota and admission schemas ([#847](https://github.com/bestagentkits/cloud-harness-mcp/issues/847)) ([8788eaf](https://github.com/bestagentkits/cloud-harness-mcp/commit/8788eaf05fabb0f52ba8ca4e4f1ad2f751afacb1)), closes [#717](https://github.com/bestagentkits/cloud-harness-mcp/issues/717)
+* **runner:** agent runtime port probe and run-lifecycle methods ([#848](https://github.com/bestagentkits/cloud-harness-mcp/issues/848)) ([bc8bbc4](https://github.com/bestagentkits/cloud-harness-mcp/commit/bc8bbc468037ee039038244a4863c0f8a66c2543))
+
 # [2.9.0-beta.9](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.8...v2.9.0-beta.9) (2026-12-16)
 
 
