@@ -112,6 +112,24 @@ describe('managed CLI driver in native-login mode', () => {
     // The run's private directory is gone and nothing was written into the login.
     expect((await readdir(tmpRoot)).filter((entry) => entry.startsWith('managed-cli-'))).toEqual([]);
   });
+
+  it('reports a failed native run with a fixed reason, never the CLI\'s own error text', async () => {
+    const captured = captureOutput();
+    const script = 'process.stdin.resume();process.stdin.on("end",()=>{process.stderr.write("refresh_token=sk-secret-login\\n");process.exit(3);});';
+    const worker = new ManagedCliWorker({
+      output: new BoundedOutput(new JsonlWriter(captured.stream)),
+      redactor: createRedactor(),
+      gatewayBaseUrl: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}/v1`,
+      tmpRoot,
+      nativeLogin: { homeDir: join(tmpRoot, 'native-home'), proxyUrl: PROXY },
+      resolveLaunch: (launch) => ({ ...launch, command: process.execPath, args: ['-e', script] })
+    });
+    worker.receive(start('codex'));
+    await worker.completion;
+    const terminal = captured.records().map((record) => OutputRecordSchema.parse(record)).find((record) => record.type === 'terminal');
+    expect(terminal).toMatchObject({ state: 'FAILED' });
+    expect(JSON.stringify(captured.records())).not.toContain('sk-secret-login');
+  });
 });
 
 describe('provider egress proxy', () => {

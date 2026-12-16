@@ -210,10 +210,16 @@ export class CredentialBroker {
 
   private home(principalId: string, connection: AccountConnection, runtime: ManagedCliRuntimeId): NativeCredentialHome {
     const homePath = join(this.connectionHome(principalId, connection.connectionId), runtime);
-    this.ensurePrivateDirectory(this.nativeHomeRoot);
-    this.ensurePrivateDirectory(this.ownerHome(principalId));
-    this.ensurePrivateDirectory(dirname(homePath));
-    this.ensurePrivateDirectory(homePath, this.homeOwner);
+    try {
+      this.ensurePrivateDirectory(this.nativeHomeRoot);
+      this.ensurePrivateDirectory(this.ownerHome(principalId));
+      this.ensurePrivateDirectory(dirname(homePath));
+      this.ensurePrivateDirectory(homePath, this.homeOwner);
+    } catch (error) {
+      // Filesystem errors carry the home path in their message; never let it reach a caller or a record.
+      if (error instanceof HarnessError) throw error;
+      throw new HarnessError('UNAVAILABLE', 'the native credential home is not available', 503, false);
+    }
     return { connectionId: connection.connectionId, grantRevision: connection.grantRevision, runtime, homePath };
   }
 
@@ -305,6 +311,10 @@ export class CredentialBroker {
   }
 
   private ensurePrivateDirectory(path: string, owner?: { uid: number; gid: number }): void {
+    if (owner !== undefined && posixOwnership() && process.getuid!() !== 0 && process.getuid!() !== owner.uid) {
+      // A non-root runner cannot hand the home to the agent uid, and the CLI could not write it.
+      throw new HarnessError('UNAVAILABLE', 'the runner cannot hand a native credential home to the agent container; run the runner as root', 503, false);
+    }
     let created = false;
     try {
       mkdirSync(path, { mode: 0o700 });
@@ -314,10 +324,6 @@ export class CredentialBroker {
     }
     // Only a directory this call just created is handed over; an existing one must already be
     // owned as expected, so a planted directory is never adopted.
-    if (owner !== undefined && posixOwnership() && process.getuid!() !== 0 && process.getuid!() !== owner.uid) {
-      // A non-root runner cannot hand the home to the agent uid, and the CLI could not write it.
-      throw new HarnessError('UNAVAILABLE', 'the runner cannot hand a native credential home to the agent container; run the runner as root', 503, false);
-    }
     if (created && owner !== undefined && posixOwnership() && process.getuid!() === 0) {
       const stats = lstatSync(path);
       if (stats.isSymbolicLink() || !stats.isDirectory()) {

@@ -158,13 +158,19 @@ export class DockerAgentLauncher implements AgentLauncher {
         throw new HarnessError('UNAVAILABLE', 'model gateway could not join the agent network', 503, true);
       }
     } else if (spec.nativeLogin !== undefined && this.egress) {
-      // Attested before the agent container exists; a failure leaves the proxy and network to the
-      // launch failure's cleanup, which removes them by name.
-      await this.egress.start({
-        instanceId: this.instanceId, workspaceId: spec.workspaceId, agentId: spec.agentId,
-        agentContainerName: spec.containerName, egressNetwork: this.egress.networkName, image: spec.image,
-        runtime: spec.nativeLogin.runtime
-      }, spec.networkName);
+      // Attested before the agent container exists. A failed attestation removes the proxy and the
+      // agent network here, so nothing it started outlives the refused launch.
+      try {
+        await this.egress.start({
+          instanceId: this.instanceId, workspaceId: spec.workspaceId, agentId: spec.agentId,
+          agentContainerName: spec.containerName, egressNetwork: this.egress.networkName, image: spec.image,
+          runtime: spec.nativeLogin.runtime
+        }, spec.networkName);
+      } catch (error) {
+        await runDocker(['rm', '--force', egressProxyName(spec.containerName)], { timeoutMs: 30_000, maxBytes: 16_384 });
+        await runDocker(['network', 'rm', spec.networkName], { timeoutMs: 30_000, maxBytes: 16_384 });
+        throw error;
+      }
     }
 
     const child = spawnDocker(agentContainerRunArgs(spec, this.instanceId));

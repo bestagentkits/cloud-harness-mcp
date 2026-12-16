@@ -2868,10 +2868,11 @@ exception is narrow and off by default:
 
 - **Owner opt-in, per runtime.** `AGENT_CODEX_NATIVE_LOGIN_ENABLED` and
   `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED`
-  ([configuration](configuration.md#managed-agents)) are off. Off, nothing is
-  built: no credential home, no egress network, and every
+  ([configuration](configuration.md#managed-agents)) are off. Off, the runner
+  creates no credential home and no egress network, and every
   `agent_spawn.accountConnectionId` is refused with `FEATURE_DISABLED` before
-  any connection is looked up. Turn one on only on a self-hosted instance,
+  any connection is looked up. Compose still mounts the empty home root into
+  the runner. Turn one on only on a self-hosted instance,
   and only after ADR 0016's open questions are closed for that provider and
   CLI version. They are still open, so neither flag should be on in
   production yet.
@@ -2892,7 +2893,9 @@ exception is narrow and off by default:
   into a workspace executor, a tool sandbox, a helper, another connection's
   session, a log, a trace, a result or the browser. A test checks that no
   other runner module names the mount. The home path never appears in an
-  error, a run record or an agent projection. Revoking or deleting the
+  error, a run record or an agent projection: filesystem failures are reported
+  as a path-free `UNAVAILABLE`, and a native run's failure reason is fixed text,
+  never the CLI's own error output. Revoking or deleting the
   connection removes its home.
 - **Provider hosts only.** A native-login agent container still runs on its
   own `--internal` network, but the Model Gateway never joins it. Instead the
@@ -2907,9 +2910,9 @@ exception is narrow and off by default:
   to that runtime's exact provider hosts (no subdomains, no IP literals), and
   only to public IPv4 addresses. The agent container has no route to anything
   else and no DNS of its own.
-- **Attested per start, fail closed.** Before the reservation, the runner checks
-  that the egress bridge exists with that shape and was created by this
-  runner. Before the agent container exists, it inspects the started proxy:
+- **Attested per start, fail closed.** Before the reservation, the runner
+  creates the shared egress bridge if it is missing, then checks that it has
+  that shape and was created by this runner. Before the agent container exists, it inspects the started proxy:
   image, exact allowlist, read-only root, dropped capabilities, no mount, and
   exactly the two networks. It also checks that the agent network is internal
   and that the proxy is its only member. Any failure is

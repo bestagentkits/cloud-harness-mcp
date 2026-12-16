@@ -276,9 +276,14 @@ export class ManagedCliWorker implements EngineWorker {
       return;
     }
     const name = this.#descriptor?.displayName ?? 'the CLI';
-    const reason = result && !result.ok
-      ? result.error ?? `${name} reported a failure`
-      : `${name} exited ${signal ? `on ${signal}` : `with code ${String(code)}`}${this.#stderrTail.trim() ? `: ${this.#stderrTail.trim()}` : ''}`;
+    // A signed-in CLI's own error text could echo its login, which no redactor here knows, so a
+    // native-login run reports only a fixed reason.
+    const native = this.#options.nativeLogin !== undefined;
+    const reason = native
+      ? `${name} ${result && !result.ok ? 'reported a failure' : `exited ${signal ? `on ${signal}` : `with code ${String(code)}`}`}`
+      : result && !result.ok
+        ? result.error ?? `${name} reported a failure`
+        : `${name} exited ${signal ? `on ${signal}` : `with code ${String(code)}`}${this.#stderrTail.trim() ? `: ${this.#stderrTail.trim()}` : ''}`;
     const limited = result?.errorClass === 'budget' || isGatewayLimitError(reason);
     await this.#finish(limited ? 'LIMIT_EXCEEDED' : 'FAILED', reason);
   }

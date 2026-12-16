@@ -100,6 +100,9 @@ describe('native-login agent launch', () => {
     const { launcher: subject } = launcher();
     await expect(subject.launch(spec)).rejects.toMatchObject({ code: 'DEPENDENCY_EGRESS_UNAVAILABLE' });
     expect(docker.state.spawned).toHaveLength(0);
+    const calls = docker.state.calls.map((args) => args.join(' '));
+    expect(calls).toContain('rm --force ch-agent-1-egress');
+    expect(calls).toContain('network rm ch-agent-net-1');
   });
 
   it('refuses a native launch when no egress profile is configured', async () => {
