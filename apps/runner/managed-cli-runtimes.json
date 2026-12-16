@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 1,
+  "runtimes": [
+    {
+      "id": "codex",
+      "displayName": "Codex CLI",
+      "command": "codex",
+      "package": { "registry": "npm", "name": "@openai/codex" },
+      "distribution": "executor-image",
+      "supportedVersions": { "min": "0.178.0", "maxExclusive": "0.179.0" },
+      "adapterRevision": 1,
+      "agentRuntimePortVersion": 1,
+      "capabilities": {
+        "authMethods": ["api-key", "cli-login"],
+        "executionModes": ["noninteractive"],
+        "machineReadableEvents": true,
+        "cancellation": true,
+        "sessionResume": false
+      },
+      "enabledByDefault": false,
+      "verification": { "status": "unverified" }
+    },
+    {
+      "id": "claude-code",
+      "displayName": "Claude Code",
+      "command": "claude",
+      "package": { "registry": "npm", "name": "@anthropic-ai/claude-code" },
+      "distribution": "executor-image",
+      "supportedVersions": { "min": "2.1.348", "maxExclusive": "2.2.0" },
+      "adapterRevision": 1,
+      "agentRuntimePortVersion": 1,
+      "capabilities": {
+        "authMethods": ["api-key", "cli-login", "long-lived-token"],
+        "executionModes": ["noninteractive"],
+        "machineReadableEvents": true,
+        "cancellation": true,
+        "sessionResume": false
+      },
+      "enabledByDefault": false,
+      "verification": { "status": "unverified" }
+    }
+  ]
+}

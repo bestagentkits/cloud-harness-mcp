@@ -149,6 +149,12 @@ distinct from the governance seams in
 the `RuntimeAdapter` port there (start and cancel of a policy-governed runtime,
 not yet implemented) and the action manifest in `runtime-adapters.ts`, which
 declares the actions a runtime brokers.
+[ADR 0015](adr/0015-managed-coding-cli-runtimes.md) records how official
+coding CLIs (Codex CLI, Claude Code) join this registry as versioned adapters:
+the compatibility manifest in
+[`apps/runner/managed-cli-runtimes.json`](../apps/runner/managed-cli-runtimes.json)
+pins each CLI's supported versions and capabilities, and each runtime stays off
+by default.
 The default coding runtime replays a persisted message log from its start
 record. The opt-in durable engine (pi-durable) keeps its session store in the
 runner instead: each storage call travels to the runner as a bounded request on
