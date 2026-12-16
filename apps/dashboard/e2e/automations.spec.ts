@@ -251,7 +251,8 @@ test('a coding rule is created with its actor allowlist, and a stale toggle refe
   const ruleReads = () => readsOf('/dashboard/api/v1/automations/rules');
   const before = ruleReads();
   await page.getByRole('button', { name: 'Disable Triage issues' }).click();
-  await expect(page.getByText('The rule could not be disabled')).toBeVisible();
+  // Radix also mirrors a foreground toast into a transient screen-reader announcement, so scope to the visible toast.
+  await expect(page.getByRole('region', { name: /Notifications/ }).getByText('The rule could not be disabled', { exact: true })).toBeVisible();
   await expect.poll(ruleReads).toBeGreaterThan(before);
   expect(writesTo(writes, 'PATCH', `/automations/rules/${RULE_ID}`)[0]?.body).toEqual({ expectedGeneration: 2, enabled: false });
   expect(problems).toEqual([]);
