@@ -62,9 +62,33 @@ describe('spawn admission probe and conformance, per adapter', () => {
       .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: 'the synthetic engine is not reachable' });
   });
 
-  it('refuses an engine whose probe rejects as unavailable instead of surfacing the failure', async () => {
-    await expect(registry({ synthetic: { slot: 'codex', probeThrows: true } }).admitReadyProbe('codex'))
-      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: 'the codex agent runtime is unavailable on this instance' });
+  it('maps a transient probe failure to a retryable UNAVAILABLE and logs only its code', async () => {
+    const log = vi.fn();
+    const transient = Object.assign(new Error('connect ECONNREFUSED /var/run/docker.sock'), { code: 'ECONNREFUSED' });
+    const synthetic = syntheticRuntimeAdapter({ slot: 'codex', probeError: transient });
+    const engines = new AgentRuntimeRegistry([
+      piCodingAdapter({ sessionPersistenceEnabled: false }),
+      piDurableAdapter(new DurableSessionStore({ stateDir: undefined, enabled: false }), { durableRuntimeEnabled: false }),
+      ...managedCliAdapters(SUPPORTED).filter((adapter) => adapter.kind !== 'codex'),
+      synthetic
+    ], 'pi-coding', { log });
+    const refusal = await engines.admitReadyProbe('codex').catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(HarnessError);
+    expect(refusal).toMatchObject({ code: 'UNAVAILABLE', status: 503, retryable: true, message: 'the codex agent runtime could not be checked right now; retry shortly' });
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ level: 'warn', msg: 'agent runtime probe failed', runtime: 'codex', error: 'ECONNREFUSED' }));
+    // Neither the path nor the original text reaches the log or the refusal.
+    expect(JSON.stringify(log.mock.calls)).not.toContain('docker.sock');
+    expect((refusal as Error).message).not.toContain('docker.sock');
+    const timedOut = Object.assign(new Error('probe timed out'), { name: 'TimeoutError' });
+    await expect(new AgentRuntimeRegistry([...registry().kinds().filter((kind) => kind !== 'codex').map((kind) => registry().get(kind)), syntheticRuntimeAdapter({ slot: 'codex', probeError: timedOut })], 'pi-coding', { log: vi.fn() }).admitReadyProbe('codex')).rejects.toMatchObject({ code: 'UNAVAILABLE', retryable: true });
+  });
+
+  it('lets an unexpected probe fault surface unchanged', async () => {
+    const fault = new TypeError('unexpected version output');
+    await expect(registry({ synthetic: { slot: 'codex', probeError: fault } }).admitReadyProbe('codex')).rejects.toBe(fault);
+    // A plain Error without a system code, as the managed CLI adapter re-throws from its version gate.
+    const cliFault = new Error('version gate fault');
+    await expect(registry({ synthetic: { slot: 'claude-code', probeError: cliFault } }).admitReadyProbe('claude-code')).rejects.toBe(cliFault);
   });
 
   it.each(['pi-durable', 'codex', 'claude-code'] as const)('admits the port-only synthetic engine in the %s slot', async (slot) => {
@@ -199,5 +223,30 @@ describe('spawn admission refuses a non-conforming engine before reserving anyth
     expect(rows()).toBe(0);
     expect(harness.gateway.issued).toHaveLength(0);
     expect(harness.launcher.processes).toHaveLength(0);
+  });
+
+  it('refuses before starting a native-login egress proxy, probing, or syncing the gateway', async () => {
+    const nativeLogin = { assertEnabled: vi.fn(), homeForRun: vi.fn(), ensureEgress: vi.fn(async () => undefined) };
+    const probe = vi.fn();
+    const narrow = syntheticRuntimeAdapter({ slot: 'claude-code', brokered: ['files_read'] });
+    const engines = registry({ synthetic: { slot: 'claude-code', brokered: ['files_read'] } });
+    const adapter = engines.get('claude-code');
+    expect(adapter.actions).toEqual(narrow.actions);
+    const originalProbe = adapter.probe.bind(adapter);
+    Object.assign(adapter, { probe: async (lineage?: string) => { probe(); return await originalProbe(lineage); } });
+    const harness = createAgentHarness({ config: GOVERNED_CONFIG, dependencies: { runtimes: engines, nativeLogin: nativeLogin as never } });
+    harnesses.push(harness);
+    const sync = vi.spyOn(harness.manager, 'ensureGatewaySynced');
+    const refusal = await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_spawn', {
+      workspaceId: harness.workspace.id, prompt: 'inspect', idempotencyKey: 'narrow-native-spawn', runtime: 'claude-code', profileId: 'messages',
+      accountConnectionId: `acct_${'a'.repeat(24)}`, proxyOperations: ['files_read', 'files_write'],
+      ttlSeconds: 60, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000
+    }).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ code: 'NOT_SUPPORTED', details: { reason: RUNTIME_UNSUPPORTED_REASON } });
+    expect(nativeLogin.ensureEgress).not.toHaveBeenCalled();
+    expect(nativeLogin.homeForRun).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+    expect(harness.gateway.issued).toHaveLength(0);
   });
 });
