@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { RunnerConfig } from '@cloud-harness/contracts';
+import { HarnessError, type RunnerConfig } from '@cloud-harness/contracts';
 import { InMemoryGitHubInstallationStore } from '../src/github-installation-store.js';
 import { MetadataStore } from '../src/metadata-store.js';
 import { StateStore, type WorkspaceRecord } from '../src/state-store.js';
@@ -36,7 +36,9 @@ appAuth.createAppAuth.mockImplementation(() => appAuth.installation);
 
 vi.mock('@octokit/auth-app', () => ({ createAppAuth: appAuth.createAppAuth }));
 vi.mock('../src/docker-engine.js', () => docker);
-vi.mock('../src/repository-policy.js', () => ({ validateRepositoryUrl: vi.fn(async (value: string) => new URL(value)) }));
+// DNS is faked so the suite stays offline; the policy test below proves the resolved URL reaches it.
+const repositoryPolicy = vi.hoisted(() => ({ validateRepositoryUrl: vi.fn<(value: string, allowedHosts: string[]) => Promise<URL>>(async (value) => new URL(value)) }));
+vi.mock('../src/repository-policy.js', () => repositoryPolicy);
 
 import { WorkspaceService } from '../src/workspace-service.js';
 
@@ -192,10 +194,25 @@ describe('github_read with a repository reference', () => {
     grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
 
     for (const repository of [`${OWNER}/..`, `${OWNER}/${REPOSITORY}/../x`, 'https://evil.example/a/b', `${OWNER}`, `https://github.com/${OWNER}/${REPOSITORY}?x=1`]) {
-      await expect(service.execute(alice.selector, 'github_read', { repository, action: 'issue_list' })).rejects.toThrow();
+      await expect(service.execute(alice.selector, 'github_read', { repository, action: 'issue_list' }))
+        .rejects.toMatchObject({ name: 'ZodError', message: expect.stringContaining('repository must be \\"owner/name\\" or https://github.com/owner/name') });
     }
     await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'file_read', path: '../secrets', sha: 'main' }))
-      .rejects.toThrow();
+      .rejects.toMatchObject({ name: 'ZodError', message: expect.stringContaining('path must stay workspace-relative') });
+    expect(repositoryPolicy.validateRepositoryUrl).not.toHaveBeenCalled();
+    expect(helperCalls()).toHaveLength(0);
+  });
+
+  it('applies the workspace_open host and address policy to the resolved URL and propagates its refusal', async () => {
+    const { config, service, principal, grant } = fixture();
+    const alice = principal('alice');
+    grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+    repositoryPolicy.validateRepositoryUrl.mockRejectedValueOnce(new HarnessError('FORBIDDEN', 'repository host resolves to a forbidden network', 403));
+
+    await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'issue_list' }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN', message: 'repository host resolves to a forbidden network' });
+    expect(repositoryPolicy.validateRepositoryUrl).toHaveBeenCalledWith(`https://github.com/${OWNER}/${REPOSITORY}.git`, config.allowedGitHosts);
+    expect(appAuth.installation).not.toHaveBeenCalled();
     expect(helperCalls()).toHaveLength(0);
   });
 
