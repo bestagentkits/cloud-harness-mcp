@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { AgentStatusDataSchema, ModelProfileIdSchema, RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema } from '@cloud-harness/contracts';
+import { AgentListDataSchema, AgentStatusDataSchema, ModelProfileIdSchema, RunnerAgentsConfigSchema, RuntimeAccountFlagsSchema } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ACCOUNT_REVOKED_REASON, NATIVE_LOGIN_REVOKED_REASON, AgentManager } from '../src/agent-manager.js';
 import { nativeLoginPort } from '../src/native-login.js';
@@ -109,11 +109,12 @@ function setup(options: SetupOptions = {}) {
     database: store.database, connections, flags, ...(capacity !== undefined ? { capacity: () => capacity } : {})
   });
   const project = { current: PROJECT_A as string | null };
+  const readVersion = vi.fn(async () => 'codex-cli 0.178.0');
   const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
   const runtimes = new AgentRuntimeRegistry([
     piCodingAdapter({ sessionPersistenceEnabled: false }),
     piDurableAdapter(sessions, { durableRuntimeEnabled: false }),
-    ...managedCliAdapters({ enabled: { codex: true, 'claude-code': false }, readVersion: async () => 'codex-cli 0.178.0' })
+    ...managedCliAdapters({ enabled: { codex: true, 'claude-code': false }, readVersion })
   ], 'pi-coding');
   const repository = new AgentStateRepository(store.database, config.limits);
   const launcher = new FakeLauncher();
@@ -140,7 +141,8 @@ function setup(options: SetupOptions = {}) {
       },
       projectOfWorkspace: () => project.current,
       onConnectionEnded: (listener) => { broker.onConnectionEnded(listener); },
-      admittedConnectionId: (principalId, agentId, generation) => admission.admittedConnectionId(principalId, agentId, generation)
+      admittedConnectionId: (principalId, agentId, generation) => admission.admittedConnectionId(principalId, agentId, generation),
+      admittedConnectionIds: (principalId, agentIds) => admission.admittedConnectionIds(principalId, agentIds)
     }
   });
   managers.push(manager);
@@ -177,7 +179,7 @@ function setup(options: SetupOptions = {}) {
     return { status: (response.data as { status: string }).status, text: JSON.stringify(response.data) };
   };
   const pinned = () => store.database.prepare('SELECT agent_id, connection_id, project_id, grant_revision FROM agent_account_admissions ORDER BY admitted_at, agent_id').all();
-  return { store, ownerId, record, manager, launcher, gateway, repository, connections, broker, project, connect, apiKeyAccount, spawn, agentFor, statusOf, pinned };
+  return { readVersion, store, ownerId, record, manager, launcher, gateway, repository, connections, broker, project, connect, apiKeyAccount, spawn, agentFor, statusOf, pinned };
 }
 
 describe('agent_spawn with runtime account admission on', () => {
@@ -253,6 +255,14 @@ describe('agent_spawn with runtime account admission on', () => {
     expect(status.runRecord).toEqual({
       runtime: 'codex', cliVersion: '0.178.0', adapterRevision: expect.any(Number), credentialMode: 'api-key', accountConnectionId: connection.connectionId
     });
+    // agent_list reads the page's records in one batch and projects exactly what agent_status does.
+    const pi = context.apiKeyAccount('pi-keyed');
+    await context.spawn('spawn-pi', { runtime: 'pi-coding', profileId: 'pi-keyed', accountConnectionId: pi.connectionId });
+    const piId = await context.agentFor('spawn-pi');
+    const listed = await context.manager.dispatch(context.ownerId, context.record, 'agent_list', { workspaceId: context.record.id, limit: 50 });
+    const agents = AgentListDataSchema.parse(listed.data).agents as Array<{ agentId: string; runRecord?: unknown }>;
+    expect(agents.find((agent) => agent.agentId === agentId)?.runRecord).toEqual(status.runRecord);
+    expect(agents.find((agent) => agent.agentId === piId)).not.toHaveProperty('runRecord');
   });
 
   it('refuses an API-key account the profile does not pay with, creating nothing', async () => {
@@ -346,5 +356,12 @@ describe('agent_spawn with runtime account admission on', () => {
     expect(byKind.codex).toMatchObject({ enabled: true, available: true, unavailableReason: null, cliVersion: '0.178.0', modelApis: ['openai-responses'] });
     expect(byKind.codex!.supportedVersions).toEqual({ min: expect.any(String), maxExclusive: expect.any(String) });
     expect(byKind.codex!.adapterRevision).toEqual(expect.any(Number));
+  });
+
+  it('reuses the launch options for a short TTL, so repeated reads probe the agent image once', async () => {
+    const context = setup();
+    await context.manager.launchOptions();
+    await context.manager.launchOptions();
+    expect(context.readVersion).toHaveBeenCalledTimes(1);
   });
 });

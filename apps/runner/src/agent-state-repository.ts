@@ -704,6 +704,27 @@ export class AgentStateRepository {
     return rows.map(agentFromRow);
   }
 
+  /**
+   * The run records of a page of owned agents in one query, keyed `agentId:generation`. A record this
+   * release cannot read is left out, as `findRunRecord` returns undefined for it.
+   */
+  findRunRecords(ownerId: string, workspaceId: string, agentIds: readonly string[]): Map<string, AgentRunRecord> {
+    const found = new Map<string, AgentRunRecord>();
+    if (agentIds.length === 0) return found;
+    const rows = this.database.prepare(`SELECT agent_id, generation, record_json FROM agent_run_records
+      WHERE owner_id=? AND workspace_id=? AND agent_id IN (${agentIds.map(() => '?').join(',')})`)
+      .all(ownerId, workspaceId, ...agentIds) as Array<{ agent_id: string; generation: number; record_json: string }>;
+    for (const row of rows) {
+      try {
+        const parsed = AgentRunRecordSchema.safeParse(JSON.parse(row.record_json));
+        if (parsed.success) found.set(`${row.agent_id}:${row.generation}`, parsed.data);
+      } catch {
+        // An unreadable record is treated as absent.
+      }
+    }
+    return found;
+  }
+
   /** The run record of one owned agent generation; undefined when none, or one this release cannot read. */
   findRunRecord(ownerId: string, workspaceId: string, agentId: string, generation: number): AgentRunRecord | undefined {
     const row = this.database.prepare('SELECT record_json FROM agent_run_records WHERE owner_id=? AND workspace_id=? AND agent_id=? AND generation=?')

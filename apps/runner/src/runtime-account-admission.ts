@@ -181,6 +181,17 @@ export class RuntimeAccountAdmission {
     return row?.connection_id;
   }
 
+  /** The admitted connections of a page of agents in one query, keyed `agentId:generation`. */
+  admittedConnectionIds(principalId: string, agentIds: readonly string[]): Map<string, string> {
+    const found = new Map<string, string>();
+    if (agentIds.length === 0 || !this.hasTable()) return found;
+    const rows = this.database.prepare(`SELECT agent_id, generation, connection_id FROM agent_account_admissions
+      WHERE owner_id = ? AND agent_id IN (${agentIds.map(() => '?').join(',')})`)
+      .all(principalId, ...agentIds) as Array<{ agent_id: string; generation: number; connection_id: string }>;
+    for (const row of rows) found.set(`${row.agent_id}:${row.generation}`, row.connection_id);
+    return found;
+  }
+
   private hasTable(): boolean {
     return Boolean(this.database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_account_admissions'").get());
   }

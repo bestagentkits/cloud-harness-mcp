@@ -129,6 +129,7 @@ export function accountAdmissionWiring(
     admission,
     projectOfWorkspace: (ownerId, workspaceId) => projects.projectOfWorkspace(ownerId, workspaceId),
     onConnectionEnded: (listener) => { broker.onConnectionEnded(listener); },
-    admittedConnectionId: (ownerId, agentId, generation) => admission.admittedConnectionId(ownerId, agentId, generation)
+    admittedConnectionId: (ownerId, agentId, generation) => admission.admittedConnectionId(ownerId, agentId, generation),
+    admittedConnectionIds: (ownerId, agentIds) => admission.admittedConnectionIds(ownerId, agentIds)
   };
 }
