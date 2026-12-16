@@ -138,11 +138,13 @@ export interface AgentNativeLoginPort {
 }
 
 /**
- * Quota-aware account admission (ADR 0016 section 4), present only when the owner enabled
- * `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED`. Absent, `accountConnectionId` keeps the native-login-only
- * path exactly as before.
+ * Quota-aware account admission (ADR 0016 section 4). `admissionEnabled` is the owner's
+ * `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED`: off, `accountConnectionId` keeps the native-login-only
+ * path exactly as before, while runs admitted when it was on are still re-checked at launch and ended
+ * when their account or grant is revoked.
  */
 export interface AgentAccountAdmissionPort {
+  admissionEnabled: boolean;
   admission: Pick<RuntimeAccountAdmission, 'admit' | 'commit' | 'assertStillUsable' | 'activeRuns'>;
   /** The run's admitted project: the active project the workspace was opened from, or null. */
   projectOfWorkspace(ownerId: string, workspaceId: string): string | null;
@@ -911,7 +913,7 @@ export class AgentManager {
     // creates no row, lease, network or container.
     const accountConnectionId = input.accountConnectionId as string | undefined;
     let nativeLogin: { connectionId: string } | undefined;
-    const accountAdmission = this.dependencies.accountAdmission;
+    const accountAdmission = this.dependencies.accountAdmission?.admissionEnabled === true ? this.dependencies.accountAdmission : undefined;
     // With account admission on, the account is admitted after the engine and the profile (below).
     if (accountConnectionId !== undefined && accountAdmission === undefined) {
       const port = this.dependencies.nativeLogin;

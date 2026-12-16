@@ -184,7 +184,7 @@ describe('runtime account contracts', () => {
   it('proposes only account reasons and redefines no lifecycle status', () => {
     expect(AccountReasonCodeSchema.options).toEqual([
       'AUTH_REQUIRED', 'REVOKED', 'QUOTA_LOW', 'QUOTA_EXHAUSTED', 'RATE_LIMITED', 'BILLING_EXHAUSTED',
-      'REQUEST_INVALID', 'MODEL_UNAVAILABLE', 'PROVIDER_UNAVAILABLE', 'QUOTA_UNKNOWN'
+      'REQUEST_INVALID', 'MODEL_UNAVAILABLE', 'PROVIDER_UNAVAILABLE', 'QUOTA_UNKNOWN', 'GRANTEE_NOT_YET_SUPPORTED'
     ]);
     const exported = Object.keys(accounts);
     expect(exported.filter((name) => /Status|Budget|Lifecycle/u.test(name) && !name.startsWith('AccountConnectionStatus'))).toEqual([]);

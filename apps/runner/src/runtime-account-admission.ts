@@ -94,6 +94,11 @@ export interface RuntimeAccountAdmissionOptions {
   /** A per-connection concurrent-run cap, when one is known; absent or undefined means none is enforced. */
   capacity?: ((connection: AccountConnection) => number | undefined) | undefined;
   now?: (() => number) | undefined;
+  /**
+   * False builds a reader that only re-checks and ends runs admitted while admission was on (the
+   * flag-off rollback path); it never creates the table. Default true.
+   */
+  createSchema?: boolean | undefined;
 }
 
 /** An admitted spawn: the schema-valid decision plus what the reservation needs to commit it. */
@@ -148,6 +153,8 @@ export function admissionRefusal(step: AdmissionStep, reason: AdmissionReason): 
       return step === 'provider-eligibility'
         ? refuse('FEATURE_DISABLED', 'the runtime account auth mode is not enabled for this runtime on this instance', 403)
         : refuse('UNAVAILABLE', 'the runtime account provider is unavailable', 503, true);
+    case 'GRANTEE_NOT_YET_SUPPORTED':
+      return refuse('NOT_SUPPORTED', 'a granted runtime account cannot run agents yet; use an account you own', 400);
     case 'RATE_LIMITED':
       return refuse('UNAVAILABLE', 'the runtime account has no free capacity; retry later', 503, true);
     default:
@@ -162,7 +169,12 @@ export class RuntimeAccountAdmission {
   constructor(private readonly options: RuntimeAccountAdmissionOptions) {
     this.database = options.database;
     this.now = options.now ?? Date.now;
-    initializeAccountAdmissionSchema(this.database);
+    // A reader for runs admitted earlier never creates the table: with admission off, nothing is written.
+    if (options.createSchema !== false) initializeAccountAdmissionSchema(this.database);
+  }
+
+  private hasTable(): boolean {
+    return Boolean(this.database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_account_admissions'").get());
   }
 
   /**
@@ -223,11 +235,14 @@ export class RuntimeAccountAdmission {
   }
 
   /**
-   * Commits an admission inside the spawn reservation transaction. The connection is re-read and its
-   * grant revision and status compare-and-set against the evaluation, the pool's generation likewise,
-   * and a known per-connection capacity is counted against the runs already admitted on it. Any
-   * change refuses with the account reason; the caller's transaction then rolls back, so no lease,
-   * row or attribution is left behind. Must run inside an open transaction.
+   * Commits an admission inside the spawn reservation transaction. The caller's entitlement is
+   * re-evaluated there: ownership or this project's grant, the same administering owner, an active
+   * status, and the credential the evaluation matched. A grant revision moved by an unrelated change
+   * (another member's grant) does not refuse a caller who is still entitled; the current revision is
+   * pinned. A lost entitlement refuses with the account reason; a change admission cannot decide
+   * without a fresh evaluation (a re-pointed credential or a changed pool) is a retryable CONFLICT.
+   * A known per-connection capacity is counted against the runs already admitted on it. Any refusal
+   * rolls the caller's transaction back, so no lease, row or attribution is left behind.
    */
   commit(admission: AccountAdmission, run: AccountAdmittedRun): void {
     if (!this.database.isTransaction) throw new Error('account admission commits only inside the spawn reservation transaction');
@@ -239,14 +254,18 @@ export class RuntimeAccountAdmission {
       if (error instanceof HarnessError && error.code === 'NOT_FOUND') throw admissionRefusal('principal-grant', account('REVOKED'));
       throw error;
     }
-    if (current.connection.grantRevision !== attribution.grantRevision || current.ownerPrincipalId !== admission.ownerPrincipalId) {
-      throw admissionRefusal('principal-grant', account('REVOKED'));
-    }
+    if (current.ownerPrincipalId !== admission.ownerPrincipalId) throw admissionRefusal('principal-grant', account('REVOKED'));
     const health = healthReason(current.connection);
     if (health) throw admissionRefusal('health-quota', health);
+    if (current.connection.grantRevision !== attribution.grantRevision
+      && (current.connection.credentialRef !== admission.connection.credentialRef
+        || !current.connection.runtimeKinds.includes(admission.runtimeKind))) {
+      throw undecided();
+    }
     if (attribution.poolId !== null) {
       const pool = this.options.pools?.find(admission.principalId, attribution.poolId);
-      if (!pool || pool.generation !== attribution.poolGeneration) throw admissionRefusal('principal-grant', account('REVOKED'));
+      if (!pool) throw admissionRefusal('principal-grant', account('REVOKED'));
+      if (pool.generation !== attribution.poolGeneration) throw undecided();
     }
     const limit = this.options.capacity?.(current.connection);
     if (limit !== undefined && this.activeCount(attribution.connectionId) >= limit) {
@@ -257,7 +276,7 @@ export class RuntimeAccountAdmission {
       connection_owner_id, project_id, grant_revision, pool_id, pool_generation, quota_observed_at, quota_unknown, admitted_at)
       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       run.agentId, run.ownerId, run.workspaceId, attribution.connectionId, admission.ownerPrincipalId, admission.projectId,
-      attribution.grantRevision, attribution.poolId, attribution.poolGeneration, attribution.quotaObservedAt,
+      current.connection.grantRevision, attribution.poolId, attribution.poolGeneration, attribution.quotaObservedAt,
       admission.decision.quotaUnknown ? 1 : 0, this.now()
     );
   }
@@ -268,6 +287,7 @@ export class RuntimeAccountAdmission {
    * is still entitled; a revoked grant, connection or sign-out does.
    */
   assertStillUsable(principalId: string, agentId: string): void {
+    if (!this.hasTable()) return;
     const row = this.database.prepare(`SELECT connection_id, project_id FROM agent_account_admissions
       WHERE owner_id = ? AND agent_id = ? AND generation = 1`).get(principalId, agentId) as { connection_id: string; project_id: string | null } | undefined;
     if (!row) return;
@@ -288,6 +308,7 @@ export class RuntimeAccountAdmission {
    * principal on the connection.
    */
   activeRuns(principalId: string, connectionId: string, scope?: { projectId: string }): AccountAdmittedRun[] {
+    if (!this.hasTable()) return [];
     const rows = (scope === undefined
       ? this.database.prepare(`SELECT x.owner_id, x.workspace_id, x.agent_id FROM agent_account_admissions x
           JOIN agents a ON a.id = x.agent_id AND a.owner_id = x.owner_id AND a.workspace_id = x.workspace_id
@@ -370,8 +391,12 @@ export class RuntimeAccountAdmission {
     // Compatibility: the connection serves this runtime, an API-key connection is the credential the
     // run's profile pays with, and a pool's model constraint admits the profile's model.
     if (!connection.runtimeKinds.includes(request.runtimeKind)) return refusedCandidate(id, 'compatibility', account('REQUEST_INVALID'));
+    // A grantee is entitled but cannot be admitted yet: the Model Gateway pays only with the run's own
+    // profile credential, never a granted one, and a grantee's workspace binds only the grantee's own
+    // projects, never the account owner's. Refused explicitly instead of as an invalid request.
+    if (usable.ownerPrincipalId !== request.principalId) return refusedCandidate(id, 'compatibility', account('GRANTEE_NOT_YET_SUPPORTED'));
     if (connection.authMode !== 'native-subscription'
-      && (connection.credentialRef === null || request.profileCredentialId !== connection.credentialRef || usable.ownerPrincipalId !== request.principalId)) {
+      && (connection.credentialRef === null || request.profileCredentialId !== connection.credentialRef)) {
       return refusedCandidate(id, 'compatibility', account('REQUEST_INVALID'));
     }
     if (pool && pool.constraints.models.length > 0 && (request.profileModel === null || !pool.constraints.models.includes(request.profileModel))) {
@@ -394,6 +419,11 @@ export class RuntimeAccountAdmission {
       evaluation: { connectionId: id, step: 'preference', outcome: 'eligible', reason: null, quotaUnknown: !fresh }
     };
   }
+}
+
+/** A change since evaluation that only a fresh evaluation can decide; the caller retries the spawn. */
+function undecided(): HarnessError {
+  return new HarnessError('CONFLICT', 'the runtime account changed while the agent was being admitted; retry the spawn', 409, true);
 }
 
 function healthReason(connection: AccountConnection): AdmissionReason | undefined {

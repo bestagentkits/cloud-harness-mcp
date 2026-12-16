@@ -139,10 +139,12 @@ describe('runtime account admission', () => {
     const context = setup();
     const { connection } = context.organization();
     context.broker.grant(context.owner, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: OWNER_PROJECT });
-    // Granted project: principal and grant pass; the run cannot pay with the owner's credential yet,
-    // so compatibility refuses it instead of pinning a connection that did not pay.
-    const granted = context.admission.preview(context.request({ principalId: context.member, connectionId: connection.connectionId, projectId: OWNER_PROJECT }));
-    expect(granted.candidates).toEqual([expect.objectContaining({ step: 'compatibility', outcome: 'refused', reason: { owner: 'account', code: 'REQUEST_INVALID' } })]);
+    // Granted project: principal and grant pass, then the grantee is refused explicitly, because the
+    // gateway cannot pay with a granted credential yet.
+    const grantedRequest = context.request({ principalId: context.member, connectionId: connection.connectionId, projectId: OWNER_PROJECT });
+    const granted = context.admission.preview(grantedRequest);
+    expect(granted.candidates).toEqual([expect.objectContaining({ step: 'compatibility', outcome: 'refused', reason: { owner: 'account', code: 'GRANTEE_NOT_YET_SUPPORTED' } })]);
+    expect(refusal(() => context.admission.admit(grantedRequest))).toEqual({ code: 'NOT_SUPPORTED', reason: 'GRANTEE_NOT_YET_SUPPORTED' });
     // Another project, no project, and a never-granted principal are all NOT_FOUND: no decision reveals the connection.
     for (const request of [
       context.request({ principalId: context.member, connectionId: connection.connectionId, projectId: OTHER_PROJECT }),
@@ -239,6 +241,25 @@ describe('runtime account admission', () => {
       .toThrow(/inside the spawn reservation transaction/u);
   });
 
+  it('commits a still-entitled caller across an unrelated revision bump and defers an undecidable change', () => {
+    const context = setup();
+    const { connection, credentialId } = context.apiKey();
+    const request = context.request({ connectionId: connection.connectionId, profileCredentialId: credentialId });
+    const admitted = context.admission.admit(request);
+    // Reconnecting onto the same key bumps the revision without changing what the caller may use.
+    const bumped = context.connections.reconnect(context.owner, connection.connectionId, 1, { credentialRef: credentialId });
+    context.commit(admitted, 'agent_entitled');
+    expect(context.store.database.prepare('SELECT grant_revision FROM agent_account_admissions WHERE agent_id = ?').get('agent_entitled'))
+      .toEqual({ grant_revision: bumped.grantRevision });
+    // Re-pointed at another key: the evaluation no longer matches the profile, so retry, not REVOKED.
+    const stale = context.admission.admit(context.request({ connectionId: connection.connectionId, profileCredentialId: credentialId }));
+    context.connections.reconnect(context.owner, connection.connectionId, bumped.grantRevision, { credentialRef: context.credential(context.owner) });
+    let error: { code?: string; retryable?: boolean } | undefined;
+    try { context.commit(stale, 'agent_stale'); } catch (caught) { error = caught as typeof error; }
+    expect(error).toMatchObject({ code: 'CONFLICT', retryable: true });
+    expect(context.admissionRows()).toEqual([expect.objectContaining({ agent_id: 'agent_entitled' })]);
+  });
+
   it('never substitutes a failing strict pin and otherwise takes the pool order', () => {
     const context = setup({ pools: true });
     const signedOut = context.native(false);
@@ -267,7 +288,9 @@ describe('runtime account admission', () => {
       displayLabel: 'Ordered', allowlist: [active.connectionId], preference: [], strictPin: null,
       selection: 'manual', constraints, billingClass: 'subscription', budgetRef: null
     });
-    expect(refusal(() => { context.commit(admitted, 'agent_pool'); }).reason).toBe('REVOKED');
+    // A changed pool cannot be decided without a fresh evaluation: retryable, never REVOKED.
+    const changed = (() => { try { context.commit(admitted, 'agent_pool'); } catch (error) { return error as { code?: string; retryable?: boolean }; } return undefined; })();
+    expect(changed).toMatchObject({ code: 'CONFLICT', retryable: true });
 
     const constrained = context.pools.create(context.owner, {
       displayLabel: 'Model', allowlist: [active.connectionId], preference: [], strictPin: null,
@@ -294,10 +317,15 @@ describe('runtime account admission', () => {
     });
     expect(agents.runtimeAccountAdmissionEnabled).toBe(false);
     const broker = new CredentialBroker({ connections, credentials: models, nativeHomeRoot: join(directory, 'homes') });
-    expect(accountAdmissionWiring(agents, store.database, connections, broker, { projectOfWorkspace: () => null })).toBeUndefined();
+    // Off: a reader that never admits and never creates the table, and nothing at all without the store.
+    const off = accountAdmissionWiring(agents, store.database, connections, broker, { projectOfWorkspace: () => null });
+    expect(off?.admissionEnabled).toBe(false);
+    expect(off?.admission.activeRuns('owner', 'acct_missing_connection_000000')).toEqual([]);
+    expect(() => { off?.admission.assertStillUsable('owner', 'agent_x'); }).not.toThrow();
     expect(store.database.prepare("SELECT name FROM sqlite_master WHERE name = 'agent_account_admissions'").get()).toBeUndefined();
+    expect(accountAdmissionWiring(agents, store.database, undefined, undefined, { projectOfWorkspace: () => null })).toBeUndefined();
     const on = accountAdmissionWiring({ ...agents, runtimeAccountAdmissionEnabled: true }, store.database, connections, broker, { projectOfWorkspace: () => null });
-    expect(on).toBeDefined();
+    expect(on?.admissionEnabled).toBe(true);
     expect(() => accountAdmissionWiring({ ...agents, runtimeAccountAdmissionEnabled: true }, store.database, undefined, broker, { projectOfWorkspace: () => null }))
       .toThrow(/MODEL_CREDENTIAL_KEYRING/u);
   });

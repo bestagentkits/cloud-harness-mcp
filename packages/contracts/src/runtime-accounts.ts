@@ -218,7 +218,10 @@ export const AccountReasonCodeSchema = z.enum([
   'REQUEST_INVALID',
   'MODEL_UNAVAILABLE',
   'PROVIDER_UNAVAILABLE',
-  'QUOTA_UNKNOWN'
+  'QUOTA_UNKNOWN',
+  // An entitled grantee of an organization account: not admitted until the gateway can pay with a
+  // granted credential and a shared project model exists.
+  'GRANTEE_NOT_YET_SUPPORTED'
 ]);
 export type AccountReasonCode = z.infer<typeof AccountReasonCodeSchema>;
 

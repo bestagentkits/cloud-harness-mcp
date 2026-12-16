@@ -335,9 +335,9 @@ export class CredentialBroker {
   }
 
   /**
-   * Revokes one member grant. Only the agents that member runs on the connection in the grant's
-   * project end, because admission pins each run's project; a run admitted under another grant of the
-   * same member keeps running.
+   * Revokes one member grant. The ended listener receives the grant's project, so only runs pinned to
+   * that project would end. Account admission refuses every grantee today (GRANTEE_NOT_YET_SUPPORTED),
+   * so no admitted run uses a grant yet and this scope matches none until grantee admission exists.
    */
   revokeGrant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
     const next = this.connections.revokeGrant(principalId, connectionId, expectedGrantRevision, input);

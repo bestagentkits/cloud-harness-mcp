@@ -102,9 +102,11 @@ export function runtimeAccountBroker(
 }
 
 /**
- * Builds account admission (ADR 0016 section 4) only when the owner enabled
- * `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED`. Off, nothing is constructed and spawns keep the
- * native-login-only path. Pools stay off: no model profile binds a pool yet, so no spawn names one.
+ * Builds account admission (ADR 0016 section 4). With `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on it
+ * admits spawns. Off, and with the runtime account store present, it builds only a reader that never
+ * admits and never creates its table: runs admitted before the flag was turned off are still re-checked
+ * at launch and ended on revocation. Without the store there is nothing to read. Pools stay off: no
+ * model profile binds a pool yet, so no spawn names one.
  */
 export function accountAdmissionWiring(
   agents: RunnerAgentsConfig,
@@ -113,15 +115,17 @@ export function accountAdmissionWiring(
   broker: Pick<CredentialBroker, 'onConnectionEnded'> | undefined,
   projects: { projectOfWorkspace(ownerId: string, workspaceId: string): string | null }
 ): AgentAccountAdmissionPort | undefined {
-  if (!agents.runtimeAccountAdmissionEnabled) return undefined;
+  const enabled = agents.runtimeAccountAdmissionEnabled;
+  if (!enabled && (!connections || !broker)) return undefined;
   if (!connections || !broker) throw new Error('runtime account admission needs the model credential store (MODEL_CREDENTIAL_KEYRING)');
   const flags = RuntimeAccountFlagsSchema.parse({
-    accountAdmission: true,
+    accountAdmission: enabled,
     accountGrants: agents.runtimeAccountGrantsEnabled,
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
   });
   return {
-    admission: new RuntimeAccountAdmission({ database, connections, flags }),
+    admissionEnabled: enabled,
+    admission: new RuntimeAccountAdmission({ database, connections, flags, createSchema: enabled }),
     projectOfWorkspace: (ownerId, workspaceId) => projects.projectOfWorkspace(ownerId, workspaceId),
     onConnectionEnded: (listener) => { broker.onConnectionEnded(listener); }
   };

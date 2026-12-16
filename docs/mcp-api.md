@@ -1568,7 +1568,12 @@ the first failure:
 2. Provider eligibility. A native login needs its runtime's native login flag.
 3. Compatibility. The connection serves the runtime. An API-key account must
    be the stored credential the selected model profile pays with, because the
-   Model Gateway pays with that credential.
+   Model Gateway pays with that credential. A grantee of an organization
+   account is entitled but cannot be admitted yet and is refused with
+   `GRANTEE_NOT_YET_SUPPORTED` (`NOT_SUPPORTED`). Two things are missing: the
+   gateway cannot pay with a granted credential, and no shared project model
+   puts a grantee's workspace in the account owner's project
+   ([#868](https://github.com/bestagentkits/cloud-harness-mcp/issues/868)).
 4. Budget. Spend and compute stay bounded by the spawn's own reservation; no
    separate budget decision exists yet.
 5. Health and quota. A revoked or disabled connection is refused, one that is
@@ -1580,13 +1585,18 @@ A refusal creates nothing. Its error message starts with the account reason:
 `REVOKED` (`FORBIDDEN`), `AUTH_REQUIRED` (`AUTHORIZATION_REQUIRED`),
 `PROVIDER_UNAVAILABLE` (`FEATURE_DISABLED`), `REQUEST_INVALID`
 (`INVALID_INPUT`), `QUOTA_EXHAUSTED` (`LIMIT_EXCEEDED`) or `RATE_LIMITED`
-(`UNAVAILABLE`, retryable). The spawn reservation re-checks the connection's
-grant revision and status in the same transaction that takes the run's lease.
-If either changed since evaluation, the spawn is refused with `REVOKED` and
-no row or lease is left. The account is checked again at launch. Each admitted
-run pins its connection, grant revision and project runner-side. Revoking the
-connection ends every run admitted on it, and revoking a member's project
-grant ends only that member's runs admitted in that project. None of this is
+(`UNAVAILABLE`, retryable), or `GRANTEE_NOT_YET_SUPPORTED` (`NOT_SUPPORTED`).
+The spawn reservation re-evaluates the caller's entitlement in the same
+transaction that takes the run's lease: ownership or the project grant, the
+status, and the credential matched. A lost entitlement is refused with its
+reason. A grant revision moved by an unrelated change is not a refusal; the
+current revision is pinned. A change only a fresh evaluation can decide, such
+as a re-pointed credential or a changed pool, is a retryable `CONFLICT`. A
+refusal leaves no row or lease. The account is checked again at launch. Each
+admitted run pins its connection, grant revision and project runner-side.
+Revoking the connection ends every run admitted on it, also after the owner
+turned admission off. Revoking a member's project grant would end only that
+member's runs in that project, but no grantee run can be admitted yet. None of this is
 part of a tool result yet. Pools and the read-only route preview exist
 runner-side, but no tool or model profile selects a pool yet.
 

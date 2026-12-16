@@ -3082,16 +3082,19 @@ Limits of this release:
   `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on, account admission
   (`apps/runner/src/runtime-account-admission.ts`) checks a grant against the
   run's project, which the runner derives from the workspace's project binding
-  and never takes from the caller. It then refuses the grantee at the
-  compatibility step, because the Model Gateway pays with the run's own model
-  profile credential and attributing a run to a connection that did not pay
-  would be false. A grantee's workspace is also bound to the grantee's own
-  projects, never the account owner's, so a grant matches no run until a
-  shared project model exists.
+  and never takes from the caller. It then refuses an entitled grantee
+  explicitly with `GRANTEE_NOT_YET_SUPPORTED` (`NOT_SUPPORTED`). Grantees
+  cannot be admitted until two things exist: the Model Gateway paying with a
+  granted credential, and a shared project model. Today the gateway pays only
+  with the run's own model profile credential, and a grantee's workspace is
+  bound to the grantee's own projects, never the account owner's
+  ([#868](https://github.com/bestagentkits/cloud-harness-mcp/issues/868)).
 - Admission pins every admitted run's connection, grant revision and project
-  in `agent_account_admissions`. Revoking one project grant therefore ends only
-  the member's runs admitted in that project. Revoking or deleting the
-  connection, or removing the member, still ends every run on it.
+  in `agent_account_admissions`. A grant revocation passes its project, so it
+  will end only the member's runs in that project once grantees can be
+  admitted; today no admitted run uses a grant. Revoking or deleting the
+  connection, or removing the member, ends every run on it. This includes runs
+  admitted before the owner turned admission off.
 - There is no MCP tool or Dashboard surface for grants. The Dashboard UI is
   tracked as #397 PR 5.
 

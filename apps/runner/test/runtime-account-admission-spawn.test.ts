@@ -76,6 +76,7 @@ const PROJECT_B = 'prj_account_owner_project_b_000';
 
 interface SetupOptions {
   capacity?: number;
+  admission?: { enabled: boolean };
   // Runs inside the reservation transaction, just before the commit.
   beforeCommit?: (connections: RuntimeAccountConnectionStore, ownerId: string) => void;
   // Runs after evaluation returned and before the reservation transaction opens.
@@ -122,6 +123,7 @@ function setup(options: SetupOptions = {}) {
     toolExecutor: vi.fn(async () => ({ ok: true as const, message: 'read', data: {}, truncated: false })),
     runtimes, durableSessions: sessions, nativeLogin, modelProfiles: models,
     accountAdmission: {
+      get admissionEnabled() { return options.admission?.enabled ?? true; },
       admission: {
         admit: (request) => {
           const admitted = admission.admit(request);
@@ -260,7 +262,7 @@ describe('agent_spawn with runtime account admission on', () => {
     expect(context.pinned()).toEqual([]);
   });
 
-  it('refuses a grant revision changed inside the reservation, rolling the whole reservation back', async () => {
+  it('admits a caller still entitled across a revision bump inside the reservation, pinning the current revision', async () => {
     let interleave = true;
     const context = setup({
       beforeCommit: (connections, ownerId) => {
@@ -272,10 +274,25 @@ describe('agent_spawn with runtime account admission on', () => {
       }
     });
     const connection = context.apiKeyAccount('keyed');
-    await expect(context.spawn('spawn-key', { runtime: 'pi-coding', profileId: 'keyed', accountConnectionId: connection.connectionId }))
-      .rejects.toMatchObject({ details: { reason: 'REVOKED' } });
-    expect(context.repository.findByIdempotency(context.ownerId, context.record.id, 'spawn-key')).toBeUndefined();
-    expect(context.pinned()).toEqual([]);
+    await context.spawn('spawn-key', { runtime: 'pi-coding', profileId: 'keyed', accountConnectionId: connection.connectionId });
+    await vi.waitFor(() => expect(context.launcher.launches).toHaveLength(1));
+    expect(context.pinned()).toEqual([expect.objectContaining({ connection_id: connection.connectionId, grant_revision: 2 })]);
+  });
+
+  it('still ends runs admitted before the owner turned admission off, and admits nothing new', async () => {
+    const state = { enabled: true };
+    const context = setup({ admission: state });
+    const connection = context.apiKeyAccount('keyed');
+    await context.spawn('spawn-key', { runtime: 'pi-coding', profileId: 'keyed', accountConnectionId: connection.connectionId });
+    await vi.waitFor(() => expect(context.launcher.launches).toHaveLength(1));
+    const agentId = await context.agentFor('spawn-key');
+    state.enabled = false;
+    // Off, the spawn takes the native-login-only path again, which has no API-key account.
+    await expect(context.spawn('spawn-key-later', { runtime: 'pi-coding', profileId: 'keyed', accountConnectionId: connection.connectionId })).rejects.toThrow();
+    expect(context.pinned()).toHaveLength(1);
+    context.broker.revoke(context.ownerId, connection.connectionId, connection.grantRevision);
+    await vi.waitFor(async () => expect((await context.statusOf(agentId)).status).toBe('CANCELLED'));
+    expect((await context.statusOf(agentId)).text).toContain(ACCOUNT_REVOKED_REASON);
   });
 
   it('admits exactly one run on a connection with capacity one', async () => {

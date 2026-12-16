@@ -568,9 +568,12 @@ its rows together with the workspace's agent rows. Back up the state database
 before enabling it, as in [Backup and restore](#backup-and-restore).
 
 To roll back, turn the flag off and restart the runner. Spawns go back to the
-native-login-only path. The pinned rows stay but are not read, so a later
-revocation no longer ends API-key runs that were admitted while the flag was
-on. Cancel those runs first if that matters. A release before admission never
+native-login-only path and no new row is written. The pinned rows stay
+readable. A run admitted while the flag was on is still re-checked at launch
+and is still ended when its account is revoked, so it does not have to be
+drained first. A release before admission does not end them on revocation,
+so before rolling back to one, cancel the runs listed in the table that are
+still unfinished. A release before admission never
 reads the table either, and its agent rows and run records are unchanged, so
 nothing has to be migrated back. Do not drop the table by hand while a
 rollback is possible: re-enabling the flag resumes per-project revocation for
