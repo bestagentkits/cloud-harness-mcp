@@ -1,3 +1,11 @@
+# [2.9.0-beta.19](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.18...v2.9.0-beta.19) (2026-12-16)
+
+
+### Features
+
+* **dashboard:** choose agent engine and runtime account at launch, show the run record ([#870](https://github.com/bestagentkits/cloud-harness-mcp/issues/870)) ([a08267c](https://github.com/bestagentkits/cloud-harness-mcp/commit/a08267c028eb54df020043e31842e4ce22333068))
+* promote repository-context reads into workspaces and add the React repository explorer ([#869](https://github.com/bestagentkits/cloud-harness-mcp/issues/869)) ([d16c02c](https://github.com/bestagentkits/cloud-harness-mcp/commit/d16c02c43dfe2d3a5b2082f79e17b65a596d4cdc))
+
 # [2.9.0-beta.18](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.17...v2.9.0-beta.18) (2026-12-16)
 
 
