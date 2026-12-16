@@ -1,0 +1,72 @@
+import { AgentRuntimeKindSchema, HarnessError, type AgentRuntimeKind } from '@cloud-harness/contracts';
+import {
+  AGENT_RUNTIME_ADAPTER_VERSION,
+  piCodingAdapter,
+  piDurableAdapter,
+  type AgentRuntimeAdapter,
+  type PiRuntimeOptions
+} from './agent-runtime-adapter.js';
+import type { DurableSessionStore } from './durable-session-store.js';
+
+/**
+ * The engines this runner can start agents on, keyed by runtime kind. The agent manager resolves
+ * every engine-specific decision through the registry and the adapter's capabilities, so adding an
+ * engine means registering an adapter rather than branching on its name in the manager.
+ *
+ * Construction fails closed: every kind the public contract accepts must have exactly one adapter,
+ * each built against this port version, and the default must be one of them and enabled.
+ */
+export class AgentRuntimeRegistry {
+  readonly defaultKind: AgentRuntimeKind;
+  readonly #adapters: ReadonlyMap<AgentRuntimeKind, AgentRuntimeAdapter>;
+
+  constructor(adapters: readonly AgentRuntimeAdapter[], defaultKind: AgentRuntimeKind) {
+    const byKind = new Map<AgentRuntimeKind, AgentRuntimeAdapter>();
+    for (const adapter of adapters) {
+      if (adapter.contractVersion !== AGENT_RUNTIME_ADAPTER_VERSION) {
+        throw new Error(`agent runtime adapter ${String(adapter.kind)} implements port version ${String(adapter.contractVersion)}; this runner supports ${AGENT_RUNTIME_ADAPTER_VERSION}`);
+      }
+      if (!AgentRuntimeKindSchema.safeParse(adapter.kind).success) {
+        throw new Error(`agent runtime adapter kind ${String(adapter.kind)} is not a known agent runtime`);
+      }
+      if (byKind.has(adapter.kind)) throw new Error(`agent runtime ${adapter.kind} is registered twice`);
+      byKind.set(adapter.kind, adapter);
+    }
+    const missing = AgentRuntimeKindSchema.options.filter((kind) => !byKind.has(kind));
+    if (missing.length > 0) throw new Error(`agent runtimes without an adapter: ${missing.join(', ')}`);
+    const fallback = byKind.get(defaultKind);
+    if (!fallback?.capabilities.enabled) throw new Error(`the default agent runtime ${defaultKind} must be registered and enabled`);
+    this.defaultKind = defaultKind;
+    this.#adapters = byKind;
+  }
+
+  /** The adapter of a kind. A kind with no adapter (for example a record written by a newer release) is a runner fault. */
+  get(kind: AgentRuntimeKind): AgentRuntimeAdapter {
+    const adapter = this.#adapters.get(kind);
+    if (!adapter) throw new HarnessError('INTERNAL_ERROR', `agent runtime ${String(kind)} has no adapter on this runner`, 500, false);
+    return adapter;
+  }
+
+  /** The adapter a new agent starts on, refusing an engine this instance has turned off. */
+  admit(kind: AgentRuntimeKind): AgentRuntimeAdapter {
+    const adapter = this.get(kind);
+    if (!adapter.capabilities.enabled) {
+      throw new HarnessError('NOT_SUPPORTED', `the ${kind} agent runtime is off on this instance`, 400, false);
+    }
+    return adapter;
+  }
+
+  /** Whether a kind is the default; projections name only a non-default engine, so default output is unchanged. */
+  isDefault(kind: AgentRuntimeKind): boolean {
+    return kind === this.defaultKind;
+  }
+
+  kinds(): AgentRuntimeKind[] {
+    return [...this.#adapters.keys()];
+  }
+}
+
+/** The production registry: the Pi coding runtime as the default, and the opt-in Pi durable engine. */
+export function piRuntimeRegistry(durableSessions: DurableSessionStore, options: PiRuntimeOptions): AgentRuntimeRegistry {
+  return new AgentRuntimeRegistry([piCodingAdapter(options), piDurableAdapter(durableSessions, options)], 'pi-coding');
+}

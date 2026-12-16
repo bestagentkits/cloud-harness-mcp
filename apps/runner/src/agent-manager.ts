@@ -103,7 +103,8 @@ import {
   type AgentStorageRequestRecord,
   type AgentToolOutcome
 } from './agent-protocol.js';
-import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeSession } from './agent-runtime-adapter.js';
+import type { AgentRuntimeSession } from './agent-runtime-adapter.js';
+import { piRuntimeRegistry, type AgentRuntimeRegistry } from './agent-runtime-registry.js';
 import { DurableSessionStore, sealedLineageError } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
 import type { StateStore, WorkspaceRecord } from './state-store.js';
@@ -342,6 +343,8 @@ export type AgentManagerDependencies = {
   checkpoints?: AgentCheckpointStore | undefined;
   /** Runner-side session stores of durable-runtime agents; absent means no store, so durable runs cannot start. */
   durableSessions?: DurableSessionStore | undefined;
+  /** The engines agents start on; absent means the production Pi registry built from this config. */
+  runtimes?: AgentRuntimeRegistry | undefined;
   now?: (() => number) | undefined;
   /** Durable trace recording; absent when agent traces are disabled. Its failures never fail an agent. */
   traceRecorder?: AgentTraceHooks | undefined;
@@ -548,7 +551,7 @@ export class AgentManager {
   private readonly missions: AgentMissionStore;
   /** Verifications running in this process, awaited by tests and stop(). */
   private readonly verifications = new Map<string, Promise<void>>();
-  private readonly adapters: Readonly<Record<AgentRuntimeKind, AgentRuntimeAdapter>>;
+  private readonly engines: AgentRuntimeRegistry;
   private lastSpendSweepAt = 0;
   /** Durable lineages whose sessions are all purged but whose store removal has not succeeded yet. */
   private readonly purgedLineageStores = new Set<string>();
@@ -587,7 +590,7 @@ export class AgentManager {
     this.durableSessions = dependencies.durableSessions ?? new DurableSessionStore({ stateDir: undefined, enabled: false });
     // The pool shares the state database so that a member's reservation commits atomically with its spawn.
     this.missions = new AgentMissionStore(store.database);
-    this.adapters = { 'pi-coding': piCodingAdapter, 'pi-durable': piDurableAdapter(this.durableSessions) };
+    this.engines = dependencies.runtimes ?? piRuntimeRegistry(this.durableSessions, config);
     // Durable lineage databases count toward the same aggregate session byte budgets as persisted logs.
     this.repository.countDurableStorage(this.durableSessions);
     this.parks = new AgentParkStore(store.database);
@@ -831,19 +834,17 @@ export class AgentManager {
       throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
     const runtime = this.spawnRuntime(ownerId, workspace.id, continueFrom, input.runtime as AgentRuntimeKind | undefined);
-    if (runtime === 'pi-durable' && !this.config.durableRuntimeEnabled) {
-      throw new HarnessError('NOT_SUPPORTED', 'the pi-durable agent runtime is off on this instance', 400, false);
+    const engine = this.engines.admit(runtime);
+    if (continueFrom !== undefined && !engine.capabilities.continuable) {
+      throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
-    // A lineage the previous durable engine wrote is sealed; its files stay as that engine left them.
+    // A lineage a previous engine release wrote may be sealed; its files stay as that release left them.
     // A retry of a continuation accepted before the upgrade is left to the reservation, which
     // replays the agent it created (or refuses a different payload) instead of refusing the lineage.
-    if (continueFrom !== undefined && runtime === 'pi-durable'
+    if (continueFrom !== undefined
       && !this.repository.findByIdempotency(ownerId, workspace.id, input.idempotencyKey as string)
-      && await this.durableSessions.isSealed(this.repository.lineageRoot(continueFrom))) {
+      && await engine.isLineageSealed(this.repository.lineageRoot(continueFrom))) {
       throw sealedLineageError();
-    }
-    if (continueFrom !== undefined && runtime === 'pi-coding' && !this.config.sessionPersistenceEnabled) {
-      throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
     const requestedProfileId = input.profileId as string | undefined;
     const profile = continueFrom !== undefined
@@ -931,8 +932,8 @@ export class AgentManager {
       expiresAt: Math.min(workspace.expiresAt, now + budget.ttlSeconds * 1_000,
         missionPlan?.kind === 'member' ? missionPlan.deadlineAt : missionPlan?.kind === 'root' ? now + missionPlan.mission.budget.maxDurationSeconds * 1_000 : Infinity),
       ...(missionPlan?.kind === 'member' && options.remediationOf !== undefined ? { admitSucceededParent: true } : {}),
-      // A durable agent always records its lineage, which names its runner-side session store.
-      ...(this.config.sessionPersistenceEnabled || runtime === 'pi-durable' ? {
+      // An engine with its own session store always records its lineage, which names that store.
+      ...(this.config.sessionPersistenceEnabled || engine.capabilities.sessionHost === 'runtime-store' ? {
         session: continueFrom === undefined ? {} : {
           continuedFrom: continueFrom,
           admitContinuation: (predecessor: AgentRecord, log: { bytes: number; messageCount: number }) => {
@@ -1264,7 +1265,7 @@ export class AgentManager {
       if (!this.stillSpawning(record)) return;
       // A persisting agent always receives its log, empty for a fresh one, and it is verified
       // before any lease exists so a corrupted log costs nothing.
-      const sessionLog = record.runtime === 'pi-coding' && this.repository.findSession(record.id)
+      const sessionLog = this.engines.get(record.runtime).capabilities.sessionHost === 'runner-log' && this.repository.findSession(record.id)
         ? this.repository.loadSessionLog(record.id, record.generation)
         : undefined;
       // Guidance is composed before any lease or container exists, so an agent never starts its
@@ -1286,7 +1287,7 @@ export class AgentManager {
       }
       // The engine session is opened before any lease exists: for the durable engine this claims
       // the lineage's session store, so a run that cannot own it costs nothing.
-      runSession = await this.adapters[record.runtime].open({
+      runSession = await this.engines.get(record.runtime).open({
         agentId: record.id,
         lineageRootId: this.repository.lineageRoot(record.id),
         epoch: this.epoch,
@@ -1341,7 +1342,7 @@ export class AgentManager {
         },
         async (content) => { this.appendLogOrLimit(record, 'stderr', content); },
         (error) => { void this.interrupt(record, error.message); },
-        record.runtime === 'pi-durable'
+        this.engines.get(record.runtime).capabilities.sessionHost === 'runtime-store'
           ? async (request) => {
             if (!contextRef.current) throw new Error('agent runtime emitted output before initialization');
             await this.onStorage(contextRef.current, request);
@@ -1413,7 +1414,7 @@ export class AgentManager {
    * inherits it, and a different one is refused.
    */
   private spawnRuntime(ownerId: string, workspaceId: string, continueFrom: string | undefined, requested: AgentRuntimeKind | undefined): AgentRuntimeKind {
-    if (continueFrom === undefined) return requested ?? 'pi-coding';
+    if (continueFrom === undefined) return requested ?? this.engines.defaultKind;
     const predecessor = this.repository.findAgent(ownerId, workspaceId, continueFrom);
     if (!predecessor) throw new HarnessError('NOT_FOUND', 'the agent to continue was not found in this workspace', 404, false);
     if (requested !== undefined && requested !== predecessor.runtime) {
@@ -1427,7 +1428,7 @@ export class AgentManager {
    * tasks are cancelled, never continued; only the new prompt runs.
    */
   private durableResume(record: AgentRecord): 'continue' | 'abort' | undefined {
-    if (record.runtime !== 'pi-durable') return undefined;
+    if (!this.engines.get(record.runtime).capabilities.resumesUnfinishedWork) return undefined;
     const predecessorId = this.repository.findSession(record.id)?.continuedFrom;
     if (!predecessorId) return undefined;
     return this.repository.findAgent(record.ownerId, record.workspaceId, predecessorId)?.status === 'CANCELLED' ? 'abort' : 'continue';
@@ -1609,7 +1610,7 @@ export class AgentManager {
         reads
       },
       ...session,
-      ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime }),
+      ...(this.engines.isDefault(record.runtime) ? {} : { runtime: record.runtime }),
       ...(this.config.missionsEnabled ? {
         latestCheckpoint: this.checkpoints?.latestForAgent(record.ownerId, record.workspaceId, record.id, this.now()) ?? null
       } : {}),
@@ -1915,7 +1916,7 @@ export class AgentManager {
       maxInputTokens: input.maxInputTokens,
       maxOutputTokens: input.maxOutputTokens,
       maxCostMicros: input.maxCostMicros,
-      ...(caller.runtime === 'pi-coding' ? {} : { runtime: caller.runtime }),
+      ...(this.engines.isDefault(caller.runtime) ? {} : { runtime: caller.runtime }),
       // A brokered child never installs dependencies itself: it shares the install of the running workspace
       // agents, and its parent may have been spawned not to install at all.
       dependencyBootstrap: 'none',
@@ -2859,12 +2860,13 @@ export class AgentManager {
    * message chain drained, so no storage request of the run is still in flight.
    */
   private async sealRun(record: AgentRecord, runtime: RuntimeContext | undefined, terminal: TerminalAgentStatus): Promise<boolean> {
-    if (record.runtime !== 'pi-durable') return false;
+    const engine = this.engines.get(record.runtime);
+    if (engine.capabilities.sessionHost !== 'runtime-store') return false;
     let sealed: { resumable: boolean; overCap: boolean };
     try {
       sealed = runtime
         ? await runtime.session.seal()
-        : await this.adapters[record.runtime].inspect(this.repository.lineageRoot(record.id));
+        : await engine.inspect(this.repository.lineageRoot(record.id));
     } catch {
       return false;
     }
@@ -3521,7 +3523,7 @@ export class AgentManager {
       outcomeUnknown: record.outcomeUnknown,
       ...this.sessionStatus(record),
       // Only a non-default engine is named, so the status of a coding-runtime agent is unchanged.
-      ...(record.runtime === 'pi-coding' ? {} : { runtime: record.runtime }),
+      ...(this.engines.isDefault(record.runtime) ? {} : { runtime: record.runtime }),
       ...this.governedRun(record),
       ...(projection?.status === 'WAITING_FOR_HUMAN' ? { pendingApprovalId: park!.approvalId } : {}),
       ...(projection?.status === 'CONTINUED' ? { continuedBy: park!.continuedBy } : {}),
@@ -3597,7 +3599,8 @@ export class AgentManager {
     if (!session) return {};
     // A durable lineage the previous engine wrote is sealed on this release, though its row is kept
     // as it was, so that a rollback to that engine can still continue it.
-    const sealed = record.runtime === 'pi-durable' && this.durableSessions.sealedLineage(this.repository.lineageRoot(record.id));
+    const engine = this.engines.get(record.runtime);
+    const sealed = engine.sealedLineage(this.repository.lineageRoot(record.id));
     return {
       session: {
         persisted: session.state !== 'PURGED',
@@ -3608,7 +3611,7 @@ export class AgentManager {
       // A run is never resumed in place; a sealed session is continued by a new agent. Only a
       // durable agent can leave unfinished work that the continuation resumes, and only while the
       // session can still be continued.
-      run: { resumable: record.runtime === 'pi-durable' && session.runResumable && session.continuable && !sealed },
+      run: { resumable: engine.capabilities.resumesUnfinishedWork && session.runResumable && session.continuable && !sealed },
       continuedFrom: session.continuedFrom
     };
   }

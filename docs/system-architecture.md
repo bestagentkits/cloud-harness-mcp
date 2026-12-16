@@ -130,6 +130,20 @@ opaque, short-lived capability leases with pre-reserved token and cost budgets.
 The agent container runs one of two engines behind the same protocol, chosen
 per spawn by an engine adapter in
 [`apps/runner/src/agent-runtime-adapter.ts`](../apps/runner/src/agent-runtime-adapter.ts).
+The agent manager reaches engines only through the runtime registry in
+[`apps/runner/src/agent-runtime-registry.ts`](../apps/runner/src/agent-runtime-registry.ts),
+and decides engine-specific behaviour (whether an engine is on, can be
+continued, where its session lives, and whether it resumes unfinished work)
+from the adapter's declared capabilities rather than from its name. This keeps
+the agent manager the runtime-neutral control plane: a further engine plugs in
+as an adapter against the versioned port, registered next to the Pi engines,
+and must pass the shared conformance suite in
+[`apps/runner/test/agent-runtime-adapter-conformance.test.ts`](../apps/runner/test/agent-runtime-adapter-conformance.test.ts).
+The registry fails closed when a public runtime kind has no adapter, an
+adapter targets another port version, or the default engine is off; the Pi
+coding runtime stays the default. The registry selects engines only; the
+container launch and its isolation stay with the launcher, a separate
+execution-backend boundary.
 The default coding runtime replays a persisted message log from its start
 record. The opt-in durable engine (pi-durable) keeps its session store in the
 runner instead: each storage call travels to the runner as a bounded request on
