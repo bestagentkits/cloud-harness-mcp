@@ -58,12 +58,14 @@ export function readPins(root) {
 /**
  * Classifies one runtime against the registry's `latest`. A value that is not a strict release
  * newer than the pin is ignored, so a lagging or prerelease tag never proposes a downgrade.
- * `pin-bump` stays inside the manifest range; `range-change` needs the range widened to admit it.
+ * `pin-bump` stays inside the manifest range. `range-change` moves the range to exactly the new
+ * release's minor line, so no untested version in between is admitted; the manifest holds one range,
+ * so the old pin is not kept and rollback is a revert of the bump (docs/operations.md).
  */
 export function classify(pin, latest) {
   if (!parseStrictVersion(latest) || compareVersions(latest, pin.pinned) <= 0) return { ...pin, latest, kind: 'current' };
   if (compareVersions(latest, pin.range.maxExclusive) < 0) return { ...pin, latest, kind: 'pin-bump', proposedRange: pin.range };
-  return { ...pin, latest, kind: 'range-change', proposedRange: { min: pin.range.min, maxExclusive: nextMinorBound(latest) } };
+  return { ...pin, latest, kind: 'range-change', proposedRange: { min: latest, maxExclusive: nextMinorBound(latest) } };
 }
 
 /** Reads the `latest` dist-tag. Registry output is untrusted: only a strict version is returned. */
@@ -90,7 +92,7 @@ export function renderIssueBody(findings) {
   const pending = findings.filter((finding) => finding.kind !== 'current');
   const rows = findings.map((finding) => {
     const range = `>=${finding.range.min} <${finding.range.maxExclusive}`;
-    const action = finding.kind === 'current' ? 'none' : finding.kind === 'pin-bump' ? 'pin bump inside the range' : `widen range to <${finding.proposedRange.maxExclusive}`;
+    const action = finding.kind === 'current' ? 'none' : finding.kind === 'pin-bump' ? 'pin bump inside the range' : `move range to >=${finding.proposedRange.min} <${finding.proposedRange.maxExclusive}`;
     return `| \`${finding.name}\` | ${finding.pinned} | ${finding.latest} | \`${range}\` | ${action} |`;
   });
   return [

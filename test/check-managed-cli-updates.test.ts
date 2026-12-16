@@ -64,7 +64,14 @@ describe('managed CLI upstream watcher', () => {
 
   it('proposes a pin bump inside the range and a widened range outside it', () => {
     expect(classify(pin, '0.178.4')).toMatchObject({ kind: 'pin-bump', proposedRange: pin.range });
-    expect(classify(pin, '0.179.1')).toMatchObject({ kind: 'range-change', proposedRange: { min: '0.178.0', maxExclusive: '0.180.0' } });
+    expect(classify(pin, '0.179.1')).toMatchObject({ kind: 'range-change', proposedRange: { min: '0.179.1', maxExclusive: '0.180.0' } });
+  });
+
+  it('admits only the tested release line across multi-minor and major jumps', () => {
+    expect(classify(pin, '0.183.2')).toMatchObject({ kind: 'range-change', proposedRange: { min: '0.183.2', maxExclusive: '0.184.0' } });
+    expect(classify(pin, '1.0.0')).toMatchObject({ kind: 'range-change', proposedRange: { min: '1.0.0', maxExclusive: '1.1.0' } });
+    const claude = { ...pin, pinned: '2.1.348', range: { min: '2.1.348', maxExclusive: '2.2.0' } };
+    expect(classify(claude, '3.0.1')).toMatchObject({ kind: 'range-change', proposedRange: { min: '3.0.1', maxExclusive: '3.1.0' } });
   });
 
   it('reads the checked-in pins and refuses a non-exact pin', () => {
@@ -106,7 +113,7 @@ describe('managed CLI upstream watcher', () => {
     expect(packageJson.dependencies[codex.name]).toBe(nextMinorBound(codex.pinned));
     expect(packageJson.dependencies[claude.name]).toBe(claude.pinned);
     const codexEntry = manifest.runtimes.find((entry: { id: string }) => entry.id === 'codex');
-    expect(codexEntry.supportedVersions).toEqual({ min: codex.range.min, maxExclusive: nextMinorBound(nextMinorBound(codex.pinned)) });
+    expect(codexEntry.supportedVersions).toEqual({ min: nextMinorBound(codex.pinned), maxExclusive: nextMinorBound(nextMinorBound(codex.pinned)) });
     expect(codexEntry.verification).toEqual({ status: 'unverified' });
   });
 

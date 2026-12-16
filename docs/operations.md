@@ -571,9 +571,10 @@ or merges. A scheduled workflow runs from the default branch, so the schedule
 starts once the workflow reaches `main`. The script reports one of two kinds:
 
 - a pin bump, when the release is inside the manifest range;
-- a range change, when it is not. The proposal widens `maxExclusive` to the
-  next minor line and keeps `min`, so the version the running image holds stays
-  accepted.
+- a range change, when it is not. The proposal moves the range to exactly the
+  new release's minor line (`>=new <next-minor`), so no untested version in
+  between is admitted. The manifest holds one range per runtime, so the old
+  version is no longer accepted once the change deploys.
 
 **Candidate.** On a branch from `dev`, run
 `node scripts/check-managed-cli-updates.mjs --apply`, then
@@ -588,7 +589,7 @@ against a loopback stub to prove the tool lockdown still holds. The adapter
 conformance and version-gate suites
 (`apps/runner/test/agent-runtime-adapter-conformance.test.ts`,
 `apps/runner/test/managed-cli-version-gate.test.ts`) run in the same CI. A
-failure there means the adapter needs work first; do not widen the range to
+failure there means the adapter needs work first; do not change the range to
 get past it.
 
 **Canary.** Before merging, build that branch's agent image on a non-production
@@ -606,27 +607,17 @@ follows the
 Merge only after the canary passes; promotion to production then follows the
 normal `dev` to `main` release.
 
-**Keep the previous image.** Every deploy rebuilds the agent image under the
-same local tag (`cloud-harness-agent:local`), so before deploying a CLI bump,
-tag the running image on the host, for example
-`docker tag cloud-harness-agent:local cloud-harness-agent:cli-<old-version>`.
-Remove that tag only once no running or continuable session uses the old CLI.
-
 **Rollback.** Turning `AGENT_CODEX_RUNTIME_ENABLED` or
 `AGENT_CLAUDE_CODE_RUNTIME_ENABLED` off and restarting the runner stops new
-runs of that CLI at once. To pin the previous image without a rebuild, set
-`AGENT_IMAGE=cloud-harness-agent:cli-<old-version>` in the Compose
-interpolation environment (the same route as
-`AGENT_INCLUDE_MANAGED_CLI_RUNTIMES`) and recreate the runner. The runner
-probes the CLI version before each admission, and a widened range still
-accepts the previous version, so runs keep being admitted. The lasting
-rollback is to revert the bump commit, which restores the lockfile pin and
-the manifest range together, and deploy it; then unset `AGENT_IMAGE`. A failed
-deploy restores the previous release's commit and images on its own (see
-[release rollback](#release-rollback)).
-Narrow `min` only in a later change, once no running or continuable session
-uses the older version. The per-run records keep the version each run used, so
-nothing in state needs rolling back.
+runs of that CLI at once. To return to the previous CLI, revert the bump
+commit, which restores the lockfile pin and the manifest range together, and
+deploy it; the deploy rebuilds the agent image from the restored lockfile. The
+runner and agent images must move together: the runner probes the CLI version
+against its own manifest before each admission, so pointing `AGENT_IMAGE` at an
+older agent image alone is refused after a range change. A failed deploy
+restores the previous release's commit and images on its own (see
+[release rollback](#release-rollback)). The per-run records keep the version
+each run used, so nothing in state needs rolling back.
 
 ## Revision pricing columns rollback
 

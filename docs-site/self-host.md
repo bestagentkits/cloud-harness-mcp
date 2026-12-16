@@ -40,7 +40,7 @@ A profile only supplies defaults. Any flag you set yourself wins, so `AGENT_CODI
 
 ### Keep the Codex and Claude Code CLIs current
 
-The optional Codex and Claude Code engines run CLI versions pinned in the repository, and an instance never updates them by itself. A scheduled workflow in the repository opens a "Managed CLI update available" issue when npm has a newer stable release. Each upgrade then goes through a pull request whose CI builds the agent image with the new CLI and runs the compatibility checks, and it is canaried on one workspace before it merges. To roll back, turn the runtime flag off for an immediate stop, or revert the version bump and redeploy. The [operations guide](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/operations.md#managed-cli-upgrade-canary-and-rollback) has the full procedure.
+The optional Codex and Claude Code engines run CLI versions pinned in the repository, and an instance never updates them by itself. A scheduled workflow in the repository opens a "Managed CLI update available" issue when npm has a newer stable release. Each upgrade then goes through a pull request whose CI builds the agent image with the new CLI and runs the compatibility checks, and it is canaried on one workspace before it merges. To roll back, turn the runtime flag off for an immediate stop, or revert the version bump and redeploy, which restores the previous CLI and its accepted version range together. The [operations guide](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/operations.md#managed-cli-upgrade-canary-and-rollback) has the full procedure.
 
 ### 2. Traditional NGINX Reverse Proxy Runbook
 
