@@ -1652,7 +1652,7 @@ Cloud Harness provides credential management partitioned by scope, lifecycle, an
 
 4. **GitHub Credential Injection (Explicit Owner-Approved Weakening):**
    - `GH_TOKEN` and `GITHUB_TOKEN` are accepted secret names, unlike every other control-plane, GitHub App, and toolchain name, so an operator can authenticate the executor's bundled `gh` CLI without an interactive login.
-   - Because they are ordinary runtime secrets, they are also inherited by every remote workspace of that principal (global scope) or by the selected project environment, and any process in the executor can read them. This is the only harness-supported path that places a repository credential inside an executor environment, and it is an operator opt-in rather than a default: no secret exists unless the operator creates one.
+   - Because they are ordinary runtime secrets, they are also inherited by every remote workspace of that principal (global scope) or by the selected project environment, and any process in the executor can read them. This is the only harness-supported path that places a repository credential inside an executor environment, and it is an operator opt-in rather than a default: no secret exists unless the operator creates one. (The [native subscription login exception](#native-subscription-login-the-second-owner-opt-in-credential-exception) places a provider login in an agent container, never in an executor.)
    - Egress is the shipped default, so a credential readable by repository-controlled code is exfiltratable by that code. Mitigate by using a fine-grained token limited to the repositories the workspace needs, or by switching the instance default or the individual workspace back to `network-none`.
    - `GITHUB_APP_*`, `RUNNER_*`, `ACCESS_*`, `CF_*`, `CLOUDFLARE_*`, `HARNESS_*`, `CH_*`, `DOCKER_*`, `XDG_*`, `NPM_*`, `UV_*`, `BUN_*`, `PNPM_*`, `GIT_*`, and `LD_*` names remain reserved and are rejected at both the dashboard and runner boundaries.
 
@@ -2823,12 +2823,13 @@ read-only in the image, so a CLI cannot update itself at runtime. Repository
 code and agent input never choose the package, version or installer.
 
 `AGENT_CODEX_RUNTIME_ENABLED` and `AGENT_CLAUDE_CODE_RUNTIME_ENABLED` let an
-agent run on one of those CLIs, in API-key mode only. The engine is the
+agent run on one of those CLIs, in API-key mode unless the owner also opted in
+to native login (below). The engine is the
 adapter in
 [`apps/runner/src/managed-cli-runtime-adapter.ts`](../apps/runner/src/managed-cli-runtime-adapter.ts)
 and the driver under
 [`apps/agent-runtime/src/managed-cli/`](../apps/agent-runtime/src/managed-cli/).
-It adds no credential, mount or network path:
+In API-key mode it adds no credential, mount or network path:
 
 - The CLI runs in the agent container with that container's confinement
   unchanged: read-only root, no capabilities, an internal network that reaches
@@ -2850,10 +2851,104 @@ It adds no credential, mount or network path:
 - Before a spawn, the runner probes the CLI's version in the agent image (no
   network, same confinement) and refuses one outside the manifest range.
 
-Native subscription login (ADR 0015 decision 6b, ADR 0016 section 1a) is not
-available: no connection home is mounted and no provider egress profile
-exists. It ships only together with the owner opt-in exception it needs here
-and in `AGENTS.md`.
+Each managed CLI run also stores a run record beside its agent row: the CLI
+version the probe accepted, the manifest adapter revision, the credential mode
+(`api-key` or `native-subscription`) and, for a native run, the opaque
+connection id. It holds no secret and no path, and is removed with the
+workspace's agent rows
+([`agent-state-repository.ts`](../apps/runner/src/agent-state-repository.ts)).
+
+#### Native subscription login: the second owner opt-in credential exception
+
+ADR 0015 decision 6b and ADR 0016 section 1a add a second exception to "no
+credential inside a harness container", next to the `GH_TOKEN`/`GITHUB_TOKEN`
+runtime secret above. A provider CLI signed in with a subscription
+authenticates itself, so its login cannot stay behind the Model Gateway. The
+exception is narrow and off by default:
+
+- **Owner opt-in, per runtime.** `AGENT_CODEX_NATIVE_LOGIN_ENABLED` and
+  `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED`
+  ([configuration](configuration.md#managed-agents)) are off. Off, nothing is
+  built: no credential home, no egress network, and every
+  `agent_spawn.accountConnectionId` is refused with `FEATURE_DISABLED` before
+  any connection is looked up. Turn one on only on a self-hosted instance,
+  and only after ADR 0016's open questions are closed for that provider and
+  CLI version. They are still open, so neither flag should be on in
+  production yet.
+- **Own connection only.** The runner's `CredentialBroker`
+  ([`credential-broker.ts`](../apps/runner/src/credential-broker.ts)) re-reads
+  the caller's own connection at spawn and again at launch. Another
+  principal's connection is `NOT_FOUND`, a revoked or disabled one is
+  `FORBIDDEN`, and one that is not signed in is `AUTHORIZATION_REQUIRED`, all
+  before any row, lease, network or container exists. There is no fallback to
+  another connection or member.
+- **One home, one container.** Each connection has one isolated home per
+  runtime under `AGENT_NATIVE_LOGIN_HOME_ROOT`, in directories the runner owns
+  with mode 0700. Only the per-runtime leaf is handed to the agent uid
+  (10001), so that agent's CLI can refresh its own login. The runner never
+  reads, copies or exports what the CLI writes there. That leaf is
+  bind-mounted read-write into that agent's container alone, by
+  [`agent-launcher.ts`](../apps/runner/src/agent-launcher.ts). It never goes
+  into a workspace executor, a tool sandbox, a helper, another connection's
+  session, a log, a trace, a result or the browser. A test checks that no
+  other runner module names the mount. The home path never appears in an
+  error, a run record or an agent projection. Revoking or deleting the
+  connection removes its home.
+- **Provider hosts only.** A native-login agent container still runs on its
+  own `--internal` network, but the Model Gateway never joins it. Instead the
+  runner starts a per-agent egress proxy
+  ([`native-login-egress.ts`](../apps/runner/src/native-login-egress.ts),
+  program
+  [`provider-egress-proxy.ts`](../apps/agent-runtime/src/provider-egress-proxy.ts)).
+  The proxy runs from the agent image with the agent container's hardening,
+  no mount and no secret. It joins the agent network and a runner-created
+  bridge (`AGENT_NATIVE_LOGIN_EGRESS_NETWORK`: not internal, no IPv6, no
+  inter-container traffic). It tunnels only HTTPS `CONNECT` on port 443, only
+  to that runtime's exact provider hosts (no subdomains, no IP literals), and
+  only to public IPv4 addresses. The agent container has no route to anything
+  else and no DNS of its own.
+- **Attested per start, fail closed.** Before the reservation, the runner checks
+  that the egress bridge exists with that shape and was created by this
+  runner. Before the agent container exists, it inspects the started proxy:
+  image, exact allowlist, read-only root, dropped capabilities, no mount, and
+  exactly the two networks. It also checks that the agent network is internal
+  and that the proxy is its only member. Any failure is
+  `DEPENDENCY_EGRESS_UNAVAILABLE`. Nothing falls back to the gateway, to
+  `dependency-access` or to a raw bridge. This attestation is Docker
+  inspection plus the proxy's own allowlist, not the host-firewall rules that
+  attest `dependency-access`.
+
+| Runtime | Hosts | Source |
+| --- | --- | --- |
+| `claude-code` | `api.anthropic.com`, `claude.ai`, `platform.claude.com` | The "Network access requirements" table of [Claude Code network configuration](https://code.claude.com/docs/en/network-config), checked 2026-12-17: API requests, claude.ai account authentication, and OAuth token exchange, refresh and revocation. Telemetry and error-report hosts are left out, and the driver turns that traffic off. |
+| `codex` | `chatgpt.com`, `auth.openai.com` | The [Codex authentication docs](https://learn.chatgpt.com/docs/auth) list no hosts. The hosts come from the [openai/codex](https://github.com/openai/codex) source: ChatGPT-mode model requests go to `https://chatgpt.com/backend-api/codex`, and token refresh goes to `https://auth.openai.com/oauth/token` (`codex-rs/login/src/auth/manager.rs`), checked 2026-12-17 on `main`. They are not yet verified against the pinned 0.178.0 release, and neither is the CLI's use of `HTTPS_PROXY`. |
+
+The risk is stated plainly. Repository-controlled code that runs inside that
+agent container can read the login for the session's lifetime: tool results,
+and any CLI tool the flags miss, run there. By turning the flag on, the owner
+accepts that exposure for the repositories they run with it. The allowlist is
+not an exfiltration boundary. The provider hosts are CDN-fronted and accept
+any account, so code that can read the login can send it, or the workspace's
+data, to the same provider under another account. Other limits:
+
+- The home persists across runs of the same connection. A run writes its own
+  files only into its private run directory. Codex runs with
+  `--ignore-user-config` and a file credential store, and Claude Code with its
+  built-in tools off and a strict MCP configuration. A file a run plants in
+  the home could still be read by the CLI on that connection's next run.
+- The run still takes a Model Gateway lease and reserves its cost cap, but the
+  CLI never calls the gateway. The gateway's token and cost caps are therefore
+  not enforced on a native run, and the provider's own subscription limits
+  apply instead.
+- A native-login agent cannot spawn mission members (`NOT_SUPPORTED`). A child
+  would run on a different credential.
+- Claude Code is still refused at admission in this release, because its
+  adapter requires a Model Gateway route that #856 adds. Its native launch,
+  allowlist and egress are in place for when that refusal is lifted.
+- This release has no sign-in surface. A native connection becomes `active`
+  only through a provider check (`CredentialBroker.preflight`), and nothing
+  wires that check or a login flow to an operator surface yet (#397 PR 5). So
+  the mode cannot be reached yet even with the flag on.
 
 ### Agent tool effect receipts
 
