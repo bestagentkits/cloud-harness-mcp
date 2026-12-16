@@ -265,6 +265,7 @@ export function loadRunnerConfigWithReadiness(): RunnerConfigLoadResult {
       claudeCodeRuntimeEnabled: process.env.AGENT_CLAUDE_CODE_RUNTIME_ENABLED,
       codexNativeLoginEnabled: process.env.AGENT_CODEX_NATIVE_LOGIN_ENABLED,
       claudeCodeNativeLoginEnabled: process.env.AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED,
+      runtimeAccountGrantsEnabled: process.env.AGENT_RUNTIME_ACCOUNT_GRANTS_ENABLED,
       nativeLoginHomeRoot: process.env.AGENT_NATIVE_LOGIN_HOME_ROOT || undefined,
       nativeLoginEgressNetwork: process.env.AGENT_NATIVE_LOGIN_EGRESS_NETWORK || undefined,
       autonomyEnabled: flag('AGENT_AUTONOMY_ENABLED'),

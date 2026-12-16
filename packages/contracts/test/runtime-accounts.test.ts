@@ -257,7 +257,7 @@ describe('runtime account contracts', () => {
 
   it('defaults every rollout flag off', () => {
     expect(RuntimeAccountFlagsSchema.parse({})).toEqual({
-      accountAdmission: false, accountPools: false, gatewayPreCommitFailover: false,
+      accountAdmission: false, accountGrants: false, accountPools: false, gatewayPreCommitFailover: false,
       nativeSubscriptionAuth: Object.fromEntries(ManagedCliRuntimeIdSchema.options.map((id) => [id, false]))
     });
     expect(RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { codex: true } }).nativeSubscriptionAuth).toEqual({ 'claude-code': false, codex: true });

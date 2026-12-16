@@ -2979,6 +2979,100 @@ data, to the same provider under another account. Other limits:
   wires that check or a login flow to an operator surface yet (#397 PR 5). So
   the mode cannot be reached yet even with the flag on.
 
+#### Runtime account ownership and member grants
+
+ADR 0016 section 2 separates personal from organization connections. The
+executable owners are
+[`runtime-account-connection-store.ts`](../apps/runner/src/runtime-account-connection-store.ts)
+and [`credential-broker.ts`](../apps/runner/src/credential-broker.ts), with
+negative tests in
+[`runtime-account-grants.test.ts`](../apps/runner/test/runtime-account-grants.test.ts).
+
+- **Personal connections are never shared.** An API-key or native-subscription
+  connection serves only its owner. A native login can never be granted, so
+  its home is never mounted into another member's session.
+- **Organization credentials are granted per project.** An organization
+  connection uses the `organization` auth mode. It references a credential in
+  the administering principal's encrypted model credential store. The
+  administrator grants it to a member for one project. The project id is in the
+  administrator's own project namespace, because projects are per owner today.
+  A member's run qualifies only when it is admitted into that project. Grants
+  live in their own table and carry identifiers only.
+- **Owner opt-in.** `AGENT_RUNTIME_ACCOUNT_GRANTS_ENABLED`
+  ([configuration](configuration.md#managed-agents)) is off by default. Off, no
+  organization account or grant can be created and an existing grant is not
+  honoured. Revoking a grant or removing a member always works.
+- **Verified project.** A grant's project id must be a well-formed `prj_` id
+  and an active project of the administrator. Any other project, including one
+  the member owns, reads as `NOT_FOUND`.
+- **API keys stay in the runner at run time.** The broker authorizes the
+  member's grant for the run's project first. It then decrypts the credential
+  as the administering principal, for the Model Gateway hand-off only. The key
+  is never copied to the member, never stored in the grant, and never enters an
+  agent container or a workspace executor.
+- **No existence leak.** A connection the caller neither owns nor holds a
+  grant on reads as `NOT_FOUND`, exactly like a missing one. This also covers a
+  grant for another project, a revoked grant and a removed member.
+  Administration (grant, revoke, delete, preflight, listing grants) is owner
+  only, and a grantee gets the same `NOT_FOUND`.
+- **Revocation.** Granting, revoking a grant, and removing a member each bump
+  the connection's grant revision in the same transaction, so every later
+  admission re-checks it. Revoking a grant or removing a member ends that
+  member's unfinished agents on the connection, through the same cancel path as
+  a connection revocation. Revoking or deleting the connection ends the agents
+  of the administrator and of every grantee.
+- **Reconnect.** The owner can re-point an API-key or organization connection
+  at another stored key of the same owner and provider, which makes it active
+  again. A native connection returns to `auth_required` and signs in again into
+  its own home. Each reconnect bumps the grant revision. A revoked or disabled
+  connection is final.
+- **Pools.** A pool lists only its owner's own connections. A connection the
+  owner merely holds a grant on cannot be pooled, so personal subscriptions of
+  several members are never gathered into one pool. Pools are metadata with a
+  generation that every change bumps. Nothing selects through them yet.
+- **Audit, fail closed.** Account changes are audited as
+  `runtime_account.organization_created`, `runtime_account.organization_revoked`,
+  `runtime_account.organization_deleted`, `runtime_account.grant_created`,
+  `runtime_account.grant_revoked`, `runtime_account.member_removed` and
+  `runtime_account.reconnected`. Each record carries the connection id, the
+  grant revision and, for grants, the grantee and project, never a secret. A
+  broken audit store never keeps access alive:
+  - Access-widening changes (creating an organization account, granting,
+    reconnecting) fail closed. The audit event is written in the same
+    transaction as the change. If the write fails, the change rolls back with a
+    retryable `UNAVAILABLE`.
+  - Access-narrowing changes (revoking a grant, removing a member, revoking or
+    deleting an account) always commit, and the affected agents are ended. The
+    audit event is written after the commit. If that write fails, the event is
+    kept in `runtime_account_pending_audits`. It is retried on runner start,
+    after the next successful narrowing audit, and by
+    `RuntimeAccountConnectionStore.flushPendingAudits`.
+
+  Every failed audit write is logged as a structured error with identifiers
+  only. There is no runner health signal for pending audits yet:
+  `pendingAuditCount()` is the hook for one, and a non-empty pending table
+  means the audit trail is behind.
+
+Limits of this release:
+
+- There is no member or team entity yet. A grant names the grantee's
+  principal id directly.
+- No run can use an organization connection yet. `agent_spawn` accepts only a
+  native-login `accountConnectionId`, and no caller supplies a run's project to
+  the broker. Grant resolution becomes reachable with account admission
+  (ADR 0016 phase 3). Until then, the cancel path ends only native-login runs,
+  so a grant revocation has no running agent to end.
+- Revoking one project grant cannot yet be limited to that project's runs.
+  The only runs that name a connection are native-login runs, and a native
+  connection can never be granted. Their run record (`AgentRunRecordSchema` in
+  `agent-state-repository.ts`) has no project field, and an API-key run records
+  no connection at all. The cancel path therefore ends the member's agents on
+  that connection in every project. Today there are none. Recording the
+  admitted project on the run lands with account admission, which creates the
+  first runs that use a grant.
+- There is no MCP tool or Dashboard surface for grants. The Dashboard UI is
+  tracked as #397 PR 5.
+
 ### Agent tool effect receipts
 
 The runner records every proxied agent tool call in an owner- and

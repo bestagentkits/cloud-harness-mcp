@@ -106,11 +106,16 @@ describe('runtime account connections', () => {
     }))).toMatchObject({ code: 'INVALID_INPUT' });
   });
 
-  it('refuses organization credentials until member grants exist', () => {
+  it('refuses an organization auth mode without organization ownership, and the reverse', () => {
     const context = setup();
+    const credential = context.models.createCredential(context.owner, { label: 'Org', provider: 'anthropic', apiKey: API_KEY });
     expect(captureError(() => context.connections.connect(context.owner, {
-      provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'organization', credentialRef: null, displayLabel: 'Org'
-    }))).toMatchObject({ code: 'NOT_SUPPORTED' });
+      provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'organization', credentialRef: credential.id, displayLabel: 'Org'
+    }))).toMatchObject({ code: 'INVALID_INPUT' });
+    expect(captureError(() => context.connections.connect(context.owner, {
+      provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'native-subscription', credentialRef: null, displayLabel: 'Org',
+      ownership: { kind: 'organization', organizationId: 'org-1' }
+    }))).toMatchObject({ code: 'INVALID_INPUT' });
   });
 
   it('refuses a revoked connection for the next run at once, and the refusal carries no secret', () => {

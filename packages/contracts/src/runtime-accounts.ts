@@ -369,6 +369,9 @@ const allNativeSubscriptionsOff = (): Record<ManagedCliRuntimeId, boolean> =>
  */
 export const RuntimeAccountFlagsSchema = z.strictObject({
   accountAdmission: z.boolean().default(false),
+  // Member grants on organization connections (ADR 0016 section 2). Off, no grant can be created
+  // and an existing one is not honoured; revoking a grant or removing a member always works.
+  accountGrants: z.boolean().default(false),
   accountPools: z.boolean().default(false),
   gatewayPreCommitFailover: z.boolean().default(false),
   nativeSubscriptionAuth: z.partialRecord(ManagedCliRuntimeIdSchema, z.boolean())
