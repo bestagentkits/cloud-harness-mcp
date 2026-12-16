@@ -16,6 +16,7 @@ import {
   type AgentRuntimeProbe
 } from './agent-runtime-adapter.js';
 import { runDocker } from './docker-engine.js';
+import { proxyBrokeredActions } from './agent-governance/runtime-adapters.js';
 import { assertManagedCliVersionSupported, ManagedCliVersionRefusedError } from './managed-cli-version-gate.js';
 
 /**
@@ -171,6 +172,8 @@ export function managedCliAdapter(
     contractVersion: AGENT_RUNTIME_ADAPTER_VERSION,
     kind,
     capabilities,
+    // The CLI's own tools are off and its only tool server is the harness bridge over the proxy.
+    actions: proxyBrokeredActions(kind),
     async probe(lineageRootId) {
       const probe = await check();
       return lineageRootId === undefined ? probe : { ...probe, nativeSession: { host: capabilities.sessionHost, lineageRootId } };

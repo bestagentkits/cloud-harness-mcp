@@ -1075,6 +1075,7 @@ export class AgentManager {
     if (tools.some((operation) => !profile.maxProxyOperations.includes(operation))) {
       throw new HarnessError('INVALID_INPUT', 'requested proxy operation exceeds the selected profile');
     }
+    this.engines.conform(engine, tools);
     // A preset spawn is admitted against the owner's policy in the reservation transaction below, and its
     // brokered tools are then decided action by action; without a preset nothing changes.
     const requestedPreset = input.preset as CapabilityPreset | undefined;

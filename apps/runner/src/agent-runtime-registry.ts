@@ -10,6 +10,7 @@ import {
   type PiRuntimeOptions
 } from './agent-runtime-adapter.js';
 import type { DurableSessionStore } from './durable-session-store.js';
+import { assertRuntimeConforms, manifestProblem } from './agent-governance/runtime-adapters.js';
 import { agentImageVersionReader, MANAGED_CLI_RUNTIMES_OFF, managedCliAdapters, type ManagedCliRuntimeOptions } from './managed-cli-runtime-adapter.js';
 
 /**
@@ -33,6 +34,8 @@ export class AgentRuntimeRegistry {
       if (!AgentRuntimeKindSchema.safeParse(adapter.kind).success) {
         throw new Error(`agent runtime adapter kind ${String(adapter.kind)} is not a known agent runtime`);
       }
+      const problem = manifestProblem(adapter.kind, adapter.actions);
+      if (problem !== undefined) throw new Error(`agent runtime adapter ${adapter.kind} ${problem}`);
       if (byKind.has(adapter.kind)) throw new Error(`agent runtime ${adapter.kind} is registered twice`);
       byKind.set(adapter.kind, adapter);
     }
@@ -85,6 +88,15 @@ export class AgentRuntimeRegistry {
       throw new HarnessError('NOT_SUPPORTED', probe.reason ?? `the ${kind} agent runtime is unavailable on this instance`, 400, false);
     }
     return { adapter, probe };
+  }
+
+  /**
+   * The conformance half of spawn admission, after `admitReadyProbe`: refuses, with the stable
+   * reason `RUNTIME_UNSUPPORTED`, an engine that cannot broker every operation the spawn grants or
+   * that performs native actions the policy gate cannot decide. Every engine passes the same check.
+   */
+  conform(adapter: AgentRuntimeAdapter, operations: readonly string[]): void {
+    assertRuntimeConforms(adapter, operations);
   }
 
   /** Whether a kind is the default; projections name only a non-default engine, so default output is unchanged. */

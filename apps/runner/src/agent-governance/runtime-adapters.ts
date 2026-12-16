@@ -1,6 +1,7 @@
 import {
   AgentProxyOperationSchema,
   CODING_PROXY_OPERATIONS,
+  HarnessError,
   type AgentProxyOperation,
   type TraceCoverage
 } from '@cloud-harness/contracts';
@@ -42,4 +43,43 @@ export function conformRuntime(manifest: RuntimeActionManifest, requested: reado
   const unsupported = [...invalid, ...requested.filter((operation) => !(known as readonly string[]).includes(operation))];
   if (unsupported.length > 0) return { ok: false, unsupported: [...new Set(unsupported)].sort() };
   return { ok: true, coverage: manifest.native.length === 0 ? 'full' : 'partial', operations: [...new Set(requested)] as AgentProxyOperation[] };
+}
+
+/**
+ * The manifest of an engine whose every tool is a runner proxy tool: it brokers each operation the
+ * proxy knows and performs nothing natively. The Pi engines and the managed CLIs (whose own tools
+ * are off and whose only tool server is the harness bridge over the same proxy) all declare it.
+ */
+export function proxyBrokeredActions(runtimeId: string): RuntimeActionManifest {
+  return Object.freeze({
+    runtimeId,
+    brokered: Object.freeze([...AgentProxyOperationSchema.options]),
+    native: Object.freeze([])
+  });
+}
+
+/** The stable `details.reason` of a spawn refused because its engine cannot broker what the spawn grants. */
+export const RUNTIME_UNSUPPORTED_REASON = 'RUNTIME_UNSUPPORTED';
+
+/**
+ * The spawn-admission conformance check every engine passes through, so the policy gate applies to
+ * each one identically. Before anything is reserved it refuses an engine that cannot broker an
+ * operation the spawn grants, and an engine that declares any native action, because the gate can
+ * neither decide nor trace an action a runtime performs inside its own process.
+ */
+export function assertRuntimeConforms(engine: { readonly kind: string; readonly actions: RuntimeActionManifest }, requested: readonly string[]): void {
+  const conformance = conformRuntime(engine.actions, requested);
+  if (!conformance.ok) {
+    throw new HarnessError('NOT_SUPPORTED', `${RUNTIME_UNSUPPORTED_REASON}: the ${engine.kind} agent runtime cannot broker ${conformance.unsupported.join(', ')}`, 400, false, { reason: RUNTIME_UNSUPPORTED_REASON });
+  }
+  if (conformance.coverage !== 'full') {
+    throw new HarnessError('NOT_SUPPORTED', `${RUNTIME_UNSUPPORTED_REASON}: the ${engine.kind} agent runtime performs native actions (${[...engine.actions.native].sort().join(', ')}) the policy gate cannot decide`, 400, false, { reason: RUNTIME_UNSUPPORTED_REASON });
+  }
+}
+
+/** Whether a manifest is well-formed for an engine: it names that engine and brokers only operations the proxy knows. */
+export function manifestProblem(kind: string, manifest: RuntimeActionManifest): string | undefined {
+  if (manifest.runtimeId !== kind) return `declares actions for ${manifest.runtimeId}`;
+  const conformance = conformRuntime(manifest, []);
+  return conformance.ok ? undefined : `brokers unknown operations ${conformance.unsupported.join(', ')}`;
 }

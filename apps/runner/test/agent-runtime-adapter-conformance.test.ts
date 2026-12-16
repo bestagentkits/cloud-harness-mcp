@@ -2,10 +2,12 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AgentRuntimeKindSchema } from '@cloud-harness/contracts';
+import { AgentProxyOperationSchema, AgentRuntimeKindSchema, type AgentRuntimeKind } from '@cloud-harness/contracts';
 import { AgentOutputRecordSchema, type AgentInputRecord, type AgentStartRecord } from '../src/agent-protocol.js';
 import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeTransport } from '../src/agent-runtime-adapter.js';
-import { piRuntimeRegistry } from '../src/agent-runtime-registry.js';
+import { AgentRuntimeRegistry, piRuntimeRegistry } from '../src/agent-runtime-registry.js';
+import { assertRuntimeConforms } from '../src/agent-governance/runtime-adapters.js';
+import { syntheticRuntimeAdapter } from './support/synthetic-runtime-adapter.js';
 import { applySqliteMigrations, SQLITE_MIGRATIONS } from '@earendil-works/pi-durable/storage/sqlite';
 import { openNodeSqliteDatabase } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { DurableSessionStore, type DurableSessionStoreOptions, type DurableStorageBackendLoader } from '../src/durable-session-store.js';
@@ -112,6 +114,8 @@ type EngineFixture = {
   build: () => Promise<AgentRuntimeAdapter>;
   withPendingWork?: () => Promise<AgentRuntimeAdapter>;
   withSealedLineage?: (lineageRootId: string) => Promise<AgentRuntimeAdapter>;
+  /** For an engine that is not shipped: the known kind whose registry slot it fills. */
+  slot?: AgentRuntimeKind;
 };
 const ENGINES: EngineFixture[] = [
   { name: 'pi-coding', build: async () => piCodingAdapter({ sessionPersistenceEnabled: true }), isDefault: true, nativeProtocol: true },
@@ -125,15 +129,18 @@ const ENGINES: EngineFixture[] = [
   },
   // The managed CLI drivers translate native events into runner records inside the agent container.
   { name: 'codex', isDefault: false, nativeProtocol: true, build: async () => managedCli('codex') },
-  { name: 'claude-code', isDefault: false, nativeProtocol: true, build: async () => managedCli('claude-code') }
+  { name: 'claude-code', isDefault: false, nativeProtocol: true, build: async () => managedCli('claude-code') },
+  // A fourth engine built on the port alone, filling a known kind's slot because the public kind list is closed.
+  { name: 'synthetic', slot: 'claude-code', isDefault: false, nativeProtocol: true, build: async () => syntheticRuntimeAdapter({ slot: 'claude-code' }) }
 ];
-describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, build, isDefault, nativeProtocol, withPendingWork, withSealedLineage }) => {
+describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, slot, build, isDefault, nativeProtocol, withPendingWork, withSealedLineage }) => {
   const fresh = { agentId: AGENT, lineageRootId: AGENT, epoch: 1, depth: 0 };
+  const kind = slot ?? kindOf(name);
 
   it('declares the supported port version, a known kind, and a frozen, consistent capability set', async () => {
     const adapter = await build();
     expect(adapter.contractVersion).toBe(AGENT_RUNTIME_ADAPTER_VERSION);
-    expect(adapter.kind).toBe(name);
+    expect(adapter.kind).toBe(kind);
     expect(AgentRuntimeKindSchema.safeParse(adapter.kind).success).toBe(true);
     expect(Object.isFrozen(adapter.capabilities)).toBe(true);
     expect(['runner-log', 'runtime-store']).toContain(adapter.capabilities.sessionHost);
@@ -142,20 +149,40 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
     if (adapter.capabilities.resumesUnfinishedWork) expect(adapter.capabilities.sessionHost).toBe('runtime-store');
   });
 
-  it('is registered in the production registry under its kind', async () => {
+  it.skipIf(slot !== undefined)('is registered in the production registry under its kind', async () => {
     const registry = piRuntimeRegistry(await durableStore(), { sessionPersistenceEnabled: true, durableRuntimeEnabled: true }, MANAGED_CLI_ON);
-    expect(registry.get(kindOf(name)).kind).toBe(name);
-    expect(registry.isDefault(kindOf(name))).toBe(isDefault);
+    expect(registry.get(kind).kind).toBe(name);
+    expect(registry.isDefault(kind)).toBe(isDefault);
+  });
+
+  it('declares a frozen action manifest for its own kind that brokers every proxy operation and nothing natively', async () => {
+    const adapter = await build();
+    expect(Object.isFrozen(adapter.actions)).toBe(true);
+    expect(adapter.actions.runtimeId).toBe(kind);
+    expect([...adapter.actions.brokered].sort()).toEqual([...AgentProxyOperationSchema.options].sort());
+    expect(adapter.actions.native).toEqual([]);
+    expect(() => assertRuntimeConforms(adapter, AgentProxyOperationSchema.options)).not.toThrow();
+  });
+
+  it('is admitted by a registry that holds it in its slot, through the same probe and conformance checks', async () => {
+    const adapter = await build();
+    const others = [piCodingAdapter({ sessionPersistenceEnabled: true }), piDurableAdapter(await durableStore(), { durableRuntimeEnabled: true }), ...managedCliAdapters(MANAGED_CLI_ON)]
+      .filter((other) => other.kind !== kind);
+    const registry = new AgentRuntimeRegistry([...others, adapter], 'pi-coding');
+    const { adapter: admitted, probe } = await registry.admitReadyProbe(kind);
+    expect(admitted).toBe(adapter);
+    expect(probe).toMatchObject({ kind, available: true });
+    expect(() => registry.conform(admitted, ['files_read', 'exec_run', 'files_delete'])).not.toThrow();
   });
 
   it('opens a session of its own kind whose start record keeps every engine-neutral field', async () => {
     const session = await (await build()).open(fresh);
-    expect(session.kind).toBe(name);
+    expect(session.kind).toBe(kind);
     const record = session.startRecord(BASE);
     expect(record).toMatchObject(BASE);
     // The default engine leaves a fresh start record untouched; any other engine names itself.
     if (isDefault) expect(record).toEqual(BASE);
-    else expect(record.runtime).toBe(name);
+    else expect(record.runtime).toBe(kind);
     expect(BASE).not.toHaveProperty('runtime');
   });
 
@@ -170,14 +197,14 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
   it('probes as available while enabled, without claiming state, and names a lineage native session by its host', async () => {
     const engine = await build();
     const probe = await engine.probe();
-    expect(probe).toMatchObject({ kind: name, available: true });
+    expect(probe).toMatchObject({ kind, available: true });
     expect(probe.reasonCode).toBeUndefined();
     expect(probe.reason).toBeUndefined();
     // Every engine speaks at least one model API the gateway routes.
     expect(engine.capabilities.modelApis?.length ?? 1).toBeGreaterThan(0);
     expect(probe.nativeSession).toBeUndefined();
     expect(await engine.probe(AGENT)).toMatchObject({
-      kind: name, available: true, nativeSession: { host: engine.capabilities.sessionHost, lineageRootId: AGENT }
+      kind, available: true, nativeSession: { host: engine.capabilities.sessionHost, lineageRootId: AGENT }
     });
     // Probing claims nothing: a run can still open the lineage afterwards.
     const session = await engine.open(fresh);

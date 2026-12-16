@@ -2856,6 +2856,14 @@ In API-key mode it adds no credential, mount or network path:
   against a loopback stub and fails when the model is offered a tool other
   than the harness bridge's, or when Claude Code calls a route the relay does
   not forward ([`docker/verify-managed-cli-runtimes.mjs`](../docker/verify-managed-cli-runtimes.mjs)).
+- After the probe, every engine (Pi included) passes the same conformance
+  check against the action manifest its adapter declares: an engine that
+  cannot broker a granted proxy operation, or that declares any native action
+  the policy gate cannot decide, is refused with `RUNTIME_UNSUPPORTED` before
+  anything is reserved
+  ([`runtime-adapters.ts`](../apps/runner/src/agent-governance/runtime-adapters.ts)).
+  The manifest is a declaration; the flags, the bridge and the build check
+  above are what keep a CLI's own tools off.
 - Claude Code's relay forwards only `/v1/messages`. Of the CLI's own headers
   it passes only `anthropic-version` and `anthropic-beta`; its key, session
   and client headers stay in the relay. The gateway accepts only a known

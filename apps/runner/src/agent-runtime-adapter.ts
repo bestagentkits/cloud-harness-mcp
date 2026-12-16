@@ -8,6 +8,7 @@ import type {
   AgentStorageResponseRecord
 } from './agent-protocol.js';
 import type { DurableSessionBudget, DurableSessionStore } from './durable-session-store.js';
+import { proxyBrokeredActions, type RuntimeActionManifest } from './agent-governance/runtime-adapters.js';
 
 /** What the runner knows about one run when it opens the run's engine session. */
 export type AgentRunDescriptor = {
@@ -99,7 +100,7 @@ export interface AgentRuntimeSealResult {
  * The version of the adapter port. A breaking change to `AgentRuntimeAdapter` adds a new version
  * instead of changing this one, and the registry refuses an adapter built against another version.
  */
-export const AGENT_RUNTIME_ADAPTER_VERSION = 2 as const;
+export const AGENT_RUNTIME_ADAPTER_VERSION = 3 as const;
 
 /**
  * What an engine supports, so the agent manager decides by capability rather than by engine name.
@@ -130,10 +131,18 @@ export interface AgentRuntimeCapabilities {
 /** The Model Gateway wire API a model profile names. */
 export type AgentModelApi = AgentStartRecord['model']['api'];
 
+/**
+ * The one runtime port: the engine lifecycle the agent manager drives and the governance view the
+ * policy gate relies on (ADR 0006's `RuntimeAdapter`, which `agent-governance/ports.ts` aliases to
+ * this interface). Spawn admission probes the engine and then checks the spawn's operations against
+ * `actions`, so every engine, whatever its name, is admitted and governed the same way.
+ */
 export interface AgentRuntimeAdapter {
   readonly contractVersion: typeof AGENT_RUNTIME_ADAPTER_VERSION;
   readonly kind: AgentRuntimeKind;
   readonly capabilities: AgentRuntimeCapabilities;
+  /** The actions the engine brokers through the runner proxy and any it performs natively; `runtimeId` is the kind. */
+  readonly actions: RuntimeActionManifest;
   /** Checks whether the engine can start a run now and, for a named lineage, where its native session lives. */
   probe(lineageRootId?: string): Promise<AgentRuntimeProbe>;
   /** Prepares one run before any lease or container exists. */
@@ -218,6 +227,7 @@ export function piCodingAdapter(options: Pick<PiRuntimeOptions, 'sessionPersiste
     kind: 'pi-coding',
     // Always on: it is the production default every instance can start.
     capabilities,
+    actions: proxyBrokeredActions('pi-coding'),
     probe: async (lineageRootId) => piProbe('pi-coding', capabilities, lineageRootId),
     async open(run) {
       const sessionLog = run.sessionLog;
@@ -261,6 +271,7 @@ export function piDurableAdapter(store: DurableSessionStore, options: Pick<PiRun
     kind: 'pi-durable',
     // A lineage the previous durable engine wrote is sealed, so continuation is refused per lineage.
     capabilities,
+    actions: proxyBrokeredActions('pi-durable'),
     probe: async (lineageRootId) => piProbe('pi-durable', capabilities, lineageRootId),
     async open(run) {
       const claim = await store.claim(run.lineageRootId, run.agentId, run.epoch, run.depth);

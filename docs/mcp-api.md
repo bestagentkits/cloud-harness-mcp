@@ -1186,6 +1186,12 @@ noninteractive CLI turn per agent:
   Anthropic Messages API (`apiMode: "messages"`, offered for the Anthropic and
   Custom providers). The Pi engines speak only the OpenAI APIs and refuse a
   Messages profile the same way. Nothing is created when a spawn is refused.
+- Every engine, the Pi engines included, then passes the same conformance
+  check: its declared action manifest must broker each granted
+  `proxyOperations` entry and perform no native action the policy gate cannot
+  decide. A spawn that fails it is refused with `NOT_SUPPORTED` and a message
+  starting `RUNTIME_UNSUPPORTED:`. Every shipped engine brokers every proxy
+  operation, so this refuses nothing today; it guards engines added later.
 - The CLI reaches the model only through the Model Gateway under the agent's
   own lease, budget and profile (API-key mode); no provider key enters the
   agent container. It reaches the workspace only through the agent's
