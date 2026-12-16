@@ -28,6 +28,8 @@ import { StateStore } from './state-store.js';
 import { WorkspaceService } from './workspace-service.js';
 import { DockerAgentGatewayControl } from './agent-gateway-control.js';
 import { ModelProfileStateRepository } from './model-profile-state-repository.js';
+import { DockerAgentLauncher } from './agent-launcher.js';
+import { nativeLoginWiring } from './native-login.js';
 import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { CloudflareAccessOAuthProvider } from './cloudflare-access-oauth-provider.js';
 import { OAuthGrantSettingsService } from './oauth-grant-settings-service.js';
@@ -120,12 +122,17 @@ const artifacts = new ArtifactStore(store.database, {
 });
 const gatewayControl = config.agents ? new DockerAgentGatewayControl(config.agentGatewayContainer) : undefined;
 const modelProfiles = keyring ? new ModelProfileStateRepository(store.database, keyring) : undefined;
+// Built only when the owner enabled native subscription login for a runtime (ADR 0016 section 1a).
+const nativeLogin = config.agents ? nativeLoginWiring(config.agents, store.database, modelProfiles, store.instanceId()) : undefined;
 // The catalog lives in the control service, which is built after the workspace service, so the lookup binds late.
 const catalogLookup: { capabilities?: (provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined } = {};
 const service = new WorkspaceService(config, store, metadata, githubInstallations, githubBinding, artifacts, {
   modelProfiles,
   modelCapabilities: (provider, model) => catalogLookup.capabilities?.(provider, model),
-  ...(gatewayControl !== undefined ? { gateway: gatewayControl } : {})
+  ...(gatewayControl !== undefined ? { gateway: gatewayControl } : {}),
+  ...(nativeLogin !== undefined && gatewayControl !== undefined
+    ? { nativeLogin: nativeLogin.port, launcher: new DockerAgentLauncher(gatewayControl, store.instanceId(), nativeLogin.egress) }
+    : {})
 });
 const decisionPlane = createRunnerDecisionPlane({
   purposes: config.decisionPlanePurposes,

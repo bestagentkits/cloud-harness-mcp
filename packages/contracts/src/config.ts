@@ -278,13 +278,34 @@ export const RunnerAgentsConfigSchema = z.object({
   // spawn until it finds the pinned CLI in the agent image at a supported version. Read at runner start.
   codexRuntimeEnabled: enabled,
   claudeCodeRuntimeEnabled: enabled,
+  // Owner opt-in exceptions for native subscription login (ADR 0016 section 1a), off by default and
+  // per runtime. On, `agent_spawn.accountConnectionId` may name the owner's own native-subscription
+  // connection: its isolated credential home is mounted into that agent's container only, which then
+  // reaches only the provider's hosts through an attested allowlist proxy. Read at runner start.
+  codexNativeLoginEnabled: enabled,
+  claudeCodeNativeLoginEnabled: enabled,
+  // Where the runner keeps per-connection native credential homes. The runner bind-mounts a home into
+  // an agent container by host path, so the host and runner paths must be equal (like PACKAGES_ROOT).
+  nativeLoginHomeRoot: z.string().min(2).max(1_024)
+    .refine((value) => value.startsWith('/') && !/[,\n\r\0]/u.test(value) && !value.split('/').includes('..'),
+      'AGENT_NATIVE_LOGIN_HOME_ROOT must be an absolute POSIX path without commas or parent segments')
+    .default('/var/lib/cloud-harness/runtime-homes'),
+  // The runner-created bridge that only the per-agent provider egress proxy joins.
+  nativeLoginEgressNetwork: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u).default('cloud-harness-native-login-egress'),
   // Kill switch for parking a preset agent whose tool call waits on an owner approval, on by default.
   // On, the agent's runtime and model lease are released while it waits and a continuation resumes it
   // after an approve; off (or without session persistence), the call is refused with the pending
   // approval and the same agent retries it once the owner decided.
   approvalParkEnabled: z.preprocess((value) => !(value === false || value === 'false'), z.boolean()).default(true),
   limits: RunnerAgentLimitsSchema.default(DEFAULT_RUNNER_AGENT_LIMITS)
-}).strict();
+}).strict().superRefine((agents, context) => {
+  if (agents.codexNativeLoginEnabled && !agents.codexRuntimeEnabled) {
+    context.addIssue({ code: 'custom', path: ['codexNativeLoginEnabled'], message: 'native Codex login needs the codex agent runtime enabled' });
+  }
+  if (agents.claudeCodeNativeLoginEnabled && !agents.claudeCodeRuntimeEnabled) {
+    context.addIssue({ code: 'custom', path: ['claudeCodeNativeLoginEnabled'], message: 'native Claude Code login needs the claude-code agent runtime enabled' });
+  }
+});
 
 export const ApiConfigSchema = z.object({
   host: z.string().default('0.0.0.0'),

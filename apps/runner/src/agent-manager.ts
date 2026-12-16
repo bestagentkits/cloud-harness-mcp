@@ -56,7 +56,9 @@ import {
   type AgentEffectKey,
   type AgentEffectRecord,
   type AgentEffectState,
+  AgentRunRecordSchema,
   type AgentRecord,
+  type AgentRunRecord,
   type AgentTombstone
 } from './agent-state-repository.js';
 import {
@@ -108,6 +110,30 @@ import type { AgentRuntimeSession } from './agent-runtime-adapter.js';
 import { productionRuntimeRegistry, type AgentRuntimeRegistry } from './agent-runtime-registry.js';
 import { DurableSessionStore, sealedLineageError } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
+import type { NativeCredentialHome } from './credential-broker.js';
+
+/**
+ * Native subscription login for managed CLI agents (ADR 0016 section 1a), the owner's opt-in
+ * exception. Absent, or off for a runtime, refuses every `accountConnectionId` spawn.
+ */
+export interface AgentNativeLoginPort {
+  /**
+   * Refuses a runtime the owner did not enable native login for (FEATURE_DISABLED), or one that
+   * drives no managed CLI and so has no native login (INVALID_INPUT).
+   */
+  assertEnabled(runtime: AgentRuntimeKind): void;
+  /**
+   * The CredentialBroker's run home of the caller's own signed-in connection. Throws NOT_FOUND for
+   * another principal's connection, so nothing about it is revealed.
+   */
+  homeForRun(ownerId: string, connectionId: string, runtime: AgentRuntimeKind): NativeCredentialHome;
+  /** Attests that the provider egress profile can be provided; throws DEPENDENCY_EGRESS_UNAVAILABLE. */
+  ensureEgress(): Promise<void>;
+}
+
+function nativeLoginDisabled(): HarnessError {
+  return new HarnessError('FEATURE_DISABLED', 'native subscription login is not enabled on this instance', 403, false);
+}
 import type { StateStore, WorkspaceRecord } from './state-store.js';
 import { truncateUtf8, type AgentTraceHooks } from './agent-trace-recorder.js';
 import { hasOpenBundle } from './agent-governance/deferred-bundle.js';
@@ -346,6 +372,8 @@ export type AgentManagerDependencies = {
   durableSessions?: DurableSessionStore | undefined;
   /** The engines agents start on; absent means the production Pi registry built from this config. */
   runtimes?: AgentRuntimeRegistry | undefined;
+  /** Native subscription login; absent refuses `accountConnectionId`. */
+  nativeLogin?: AgentNativeLoginPort | undefined;
   now?: (() => number) | undefined;
   /** Durable trace recording; absent when agent traces are disabled. Its failures never fail an agent. */
   traceRecorder?: AgentTraceHooks | undefined;
@@ -835,7 +863,20 @@ export class AgentManager {
       throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
     const runtime = this.spawnRuntime(ownerId, workspace.id, continueFrom, input.runtime as AgentRuntimeKind | undefined);
-    const engine = await this.engines.admitReady(runtime);
+    // A native login is admitted before anything else is checked or reserved: the owner's flag
+    // first, then the caller's own connection, then the attested egress path. A refusal here
+    // creates no row, lease, network or container.
+    const accountConnectionId = input.accountConnectionId as string | undefined;
+    let nativeLogin: { connectionId: string } | undefined;
+    if (accountConnectionId !== undefined) {
+      const port = this.dependencies.nativeLogin;
+      if (!port) throw nativeLoginDisabled();
+      port.assertEnabled(runtime);
+      port.homeForRun(ownerId, accountConnectionId, runtime);
+      await port.ensureEgress();
+      nativeLogin = { connectionId: accountConnectionId };
+    }
+    const { adapter: engine, probe: engineProbe } = await this.engines.admitReadyProbe(runtime);
     if (continueFrom !== undefined && !engine.capabilities.continuable) {
       throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
@@ -855,7 +896,9 @@ export class AgentManager {
       && (profile.id.startsWith('rev_') || this.config.profiles.every((p) => p.id !== profile.id));
     if (dashboardManaged) await this.ensureGatewaySynced();
     const modelApi = profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions';
-    if (engine.capabilities.modelApis !== undefined && !engine.capabilities.modelApis.includes(modelApi)) {
+    // A native-login run talks to its provider directly, never through the Model Gateway, so the
+    // profile names only its model; its token and cost caps are not enforced by the gateway.
+    if (nativeLogin === undefined && engine.capabilities.modelApis !== undefined && !engine.capabilities.modelApis.includes(modelApi)) {
       throw new HarnessError('NOT_SUPPORTED', `the ${runtime} agent runtime cannot use model profile ${profile.id}: it speaks ${engine.capabilities.modelApis.join(', ') || 'no Model Gateway API'} and the profile uses ${modelApi}`, 400, false);
     }
     const tools = AgentProxyOperationSchema.array().parse(input.proxyOperations);
@@ -908,6 +951,21 @@ export class AgentManager {
     const prompt = input.prompt as string;
     if (Buffer.byteLength(prompt, 'utf8') > this.config.limits.maxPromptBytes) {
       throw new HarnessError('LIMIT_EXCEEDED', 'agent prompt exceeds the configured byte limit', 413, false);
+    }
+    // What a managed CLI run runs on (ADR 0015 decision 7), checked before anything is reserved and
+    // written in the reservation transaction, so no run of a managed CLI exists without its record.
+    let runRecord: AgentRunRecord | undefined;
+    // An engine that drives a separately installed CLI reports its manifest adapter revision.
+    if (engine.capabilities.adapterRevision !== undefined) {
+      const parsed = AgentRunRecordSchema.safeParse({
+        runtime,
+        cliVersion: engineProbe.version,
+        adapterRevision: engine.capabilities.adapterRevision,
+        credentialMode: nativeLogin ? 'native-subscription' : 'api-key',
+        connectionRef: nativeLogin?.connectionId ?? null
+      });
+      if (!parsed.success) throw new HarnessError('UNAVAILABLE', `the ${runtime} agent runtime did not report its CLI version and adapter revision`, 503, true);
+      runRecord = parsed.data;
     }
     const now = this.now();
     const agentId = `agent_${randomBytes(24).toString('base64url')}`;
@@ -965,6 +1023,8 @@ export class AgentManager {
       // still enforces the cap itself; a policy only bounds how many caps may be outstanding.
       lookupSpendLineageRoot: (leaseId: string) => this.spendLedger.find(leaseId)?.lineageRootId ?? null,
       admit: ({ lineageRootId }) => {
+        // A new agent row is always generation 1.
+        if (runRecord) this.repository.recordRun({ ownerId, workspaceId: workspace.id, agentId, generation: 1, record: runRecord, now });
         const resume = options.resume;
         if (resume !== undefined) {
           const { predecessor } = resume;
@@ -1015,6 +1075,7 @@ export class AgentManager {
     if (reservation.replayed) {
       return success('Agent spawn replayed', spawnData(reservation.record, true));
     }
+
     const parentAgentId = reservation.record.parentAgentId;
     this.traced(reservation.record, (traces) => traces.begin({
       agentId: reservation.record.id,
@@ -1037,7 +1098,8 @@ export class AgentManager {
     const bootstrapAbort = new AbortController();
     this.launchAborts.set(reservation.record.id, bootstrapAbort);
     const launch = this.launch(reservation.record, prompt, profile, repositoryContext, dashboardManaged, guidanceRepositoryId,
-      workspace.networkProfile === 'dependency-access' ? { mode: dependencyBootstrap, signal: bootstrapAbort.signal } : undefined)
+      workspace.networkProfile === 'dependency-access' ? { mode: dependencyBootstrap, signal: bootstrapAbort.signal } : undefined,
+      nativeLogin)
       .finally(() => {
         this.launches.delete(reservation.record.id);
         this.launchAborts.delete(reservation.record.id);
@@ -1251,7 +1313,8 @@ export class AgentManager {
     repositoryContext: AgentRepositoryContext,
     reconcileGateway: boolean,
     guidanceRepositoryId?: string,
-    bootstrap?: { mode: AgentDependencyBootstrap; signal: AbortSignal }
+    bootstrap?: { mode: AgentDependencyBootstrap; signal: AbortSignal },
+    nativeLogin?: { connectionId: string }
   ): Promise<void> {
     const spec = this.launchSpec(record);
     let leaseMayExist = false;
@@ -1306,6 +1369,20 @@ export class AgentManager {
       if (!this.stillSpawning(record)) {
         await session.seal();
         return;
+      }
+      if (nativeLogin !== undefined) {
+        // Resolved again at launch, so a revocation or sign-out since the spawn stops the run here,
+        // before any lease or container; the home goes into this agent's container only.
+        const port = this.dependencies.nativeLogin;
+        if (!port) throw nativeLoginDisabled();
+        port.assertEnabled(record.runtime);
+        const home = port.homeForRun(record.ownerId, nativeLogin.connectionId, record.runtime);
+        await port.ensureEgress();
+        spec.nativeLogin = { runtime: home.runtime, homePath: home.homePath };
+        if (!this.stillSpawning(record)) {
+          await session.seal();
+          return;
+        }
       }
       // From here the lease may exist in the gateway, so an unsettled row is charged its whole cap.
       leaseMayExist = true;
@@ -1900,6 +1977,11 @@ export class AgentManager {
     // because its child would have no preset to inherit and would run ungoverned.
     if (this.dependencies.governedRunFor?.(caller.ownerId, caller.workspaceId, caller.id, caller.generation)?.preset === undefined) {
       throw new HarnessError('CONFLICT', 'the calling agent preset run could not be read', 409, false);
+    }
+    // A child inherits the caller's engine but never its login, so a native-login caller's child would
+    // silently run on another credential. It is refused instead.
+    if (this.repository.findRunRecord(caller.ownerId, caller.workspaceId, caller.id, caller.generation)?.credentialMode === 'native-subscription') {
+      throw new HarnessError('NOT_SUPPORTED', 'an agent running on a native subscription login cannot spawn mission members', 400, false);
     }
     const depth = this.missionDepth(caller, member.rootAgentId) + 1;
     if (depth > AGENT_MISSION_LIMITS.maxBrokeredSpawnDepth) {

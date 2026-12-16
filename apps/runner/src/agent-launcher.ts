@@ -1,7 +1,15 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { HarnessError } from '@cloud-harness/contracts';
+import { HarnessError, type ManagedCliRuntimeId } from '@cloud-harness/contracts';
 import { inspectContainer, runDocker, spawnDocker } from './docker-engine.js';
 import type { AgentGatewayControl } from './agent-gateway-control.js';
+import {
+  EGRESS_PROXY_LABEL,
+  NATIVE_HOME_MOUNT,
+  PROVIDER_EGRESS_ALIAS,
+  PROVIDER_EGRESS_PORT,
+  egressProxyName,
+  type NativeLoginEgress
+} from './native-login-egress.js';
 
 export type AgentLaunchSpec = {
   ownerId: string;
@@ -13,7 +21,51 @@ export type AgentLaunchSpec = {
   networkName: string;
   image: string;
   gatewayUrl: string;
+  /**
+   * Present only for a native-login run (ADR 0016 section 1a): the connection's credential home on
+   * the host, mounted into this agent container alone. The container then joins no Model Gateway and
+   * reaches only the provider's hosts through its own attested egress proxy.
+   */
+  nativeLogin?: { runtime: ManagedCliRuntimeId; homePath: string };
 };
+
+/**
+ * The complete `docker run` argv of one agent container. A native-login run adds exactly one bind
+ * mount (its connection's home, read-write because the CLI refreshes its own login there) and the
+ * proxy address; nothing else differs. The home path comes from the CredentialBroker, never from a
+ * caller, and a comma would split the mount option, so one is refused.
+ */
+export function agentContainerRunArgs(spec: AgentLaunchSpec, instanceId: string): string[] {
+  const native = spec.nativeLogin;
+  if (native !== undefined && (!native.homePath.startsWith('/') || /[,\n\r\0]/u.test(native.homePath))) {
+    throw new HarnessError('INTERNAL_ERROR', 'native credential home path cannot be mounted', 500, false);
+  }
+  return [
+    'run', '--interactive', '--pull', 'never', '--name', spec.containerName,
+    '--label', 'cloud-harness.agent-container=true',
+    '--label', `cloud-harness.instance=${instanceId}`,
+    '--label', `cloud-harness.workspace=${spec.workspaceId}`,
+    '--label', `cloud-harness.workspace-generation=${spec.workspaceGeneration}`,
+    '--label', `cloud-harness.agent=${spec.agentId}`,
+    '--label', `cloud-harness.agent-generation=${spec.agentGeneration}`,
+    '--network', spec.networkName,
+    '--network-alias', `agent-${spec.agentId.slice(-12)}`,
+    '--user', '10001:10001', '--read-only',
+    '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=64m',
+    '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+    '--pids-limit', '256', '--memory', '1g', '--memory-swap', '1g', '--cpus', '1',
+    ...(native === undefined
+      ? ['--env', `AGENT_MODEL_GATEWAY_URL=${spec.gatewayUrl.replace(/\/$/, '')}/v1`]
+      : [
+          '--mount', `type=bind,source=${native.homePath},target=${NATIVE_HOME_MOUNT}`,
+          '--label', 'cloud-harness.native-login=true',
+          '--env', `AGENT_NATIVE_LOGIN_HOME=${NATIVE_HOME_MOUNT}`,
+          '--env', `AGENT_EGRESS_PROXY_URL=http://${PROVIDER_EGRESS_ALIAS}:${PROVIDER_EGRESS_PORT}`
+        ]),
+    '--env', 'HOME=/tmp',
+    spec.image
+  ];
+}
 
 export type AgentRuntimeProcess = {
   process: ChildProcessWithoutNullStreams;
@@ -28,7 +80,11 @@ export interface AgentLauncher {
 }
 
 export class DockerAgentLauncher implements AgentLauncher {
-  constructor(private readonly gateway: AgentGatewayControl, private readonly instanceId: string) {}
+  constructor(
+    private readonly gateway: AgentGatewayControl,
+    private readonly instanceId: string,
+    private readonly egress?: NativeLoginEgress
+  ) {}
   async reconcile(): Promise<void> {
     const containers = await runDocker([
       'ps', '-a',
@@ -43,6 +99,21 @@ export class DockerAgentLauncher implements AgentLauncher {
       const removed = await runDocker(['rm', '--force', name], { timeoutMs: 30_000, maxBytes: 16_384 });
       if (removed.exitCode !== 0 && !/No such container/i.test(removed.stderr)) {
         throw new HarnessError('UNAVAILABLE', 'startup agent container cleanup failed', 503, true);
+      }
+    }
+    const proxies = await runDocker([
+      'ps', '-a',
+      '--filter', `label=${EGRESS_PROXY_LABEL}=true`,
+      '--filter', `label=cloud-harness.instance=${this.instanceId}`,
+      '--format', '{{.Names}}'
+    ], { timeoutMs: 30_000, maxBytes: 1_048_576 });
+    if (proxies.exitCode !== 0) {
+      throw new HarnessError('UNAVAILABLE', 'agent egress proxy inventory failed', 503, true);
+    }
+    for (const name of proxies.stdout.split('\n').filter(Boolean)) {
+      const removed = await runDocker(['rm', '--force', name], { timeoutMs: 30_000, maxBytes: 16_384 });
+      if (removed.exitCode !== 0 && !/No such container/i.test(removed.stderr)) {
+        throw new HarnessError('UNAVAILABLE', 'startup agent egress proxy cleanup failed', 503, true);
       }
     }
     const networks = await runDocker([
@@ -66,7 +137,11 @@ export class DockerAgentLauncher implements AgentLauncher {
 
 
   async launch(spec: AgentLaunchSpec): Promise<AgentRuntimeProcess> {
-    const gatewayContainer = await this.gateway.gatewayContainer();
+    if (spec.nativeLogin !== undefined && !this.egress) {
+      throw new HarnessError('DEPENDENCY_EGRESS_UNAVAILABLE', 'the native-login provider egress profile is not configured', 503, false);
+    }
+    // A native-login run never joins the Model Gateway: its egress is the provider proxy alone.
+    const gatewayContainer = spec.nativeLogin === undefined ? await this.gateway.gatewayContainer() : undefined;
     const network = await runDocker([
       'network', 'create', '--internal', '--driver', 'bridge',
       '--label', 'cloud-harness.agent-network=true',
@@ -76,30 +151,23 @@ export class DockerAgentLauncher implements AgentLauncher {
       spec.networkName
     ], { timeoutMs: 30_000, maxBytes: 16_384 });
     if (network.exitCode !== 0) throw new HarnessError('UNAVAILABLE', 'agent network creation failed', 503, true);
-    const connected = await runDocker(['network', 'connect', '--alias', 'model-gateway', spec.networkName, gatewayContainer], { timeoutMs: 30_000, maxBytes: 16_384 });
-    if (connected.exitCode !== 0) {
-      await runDocker(['network', 'rm', spec.networkName], { timeoutMs: 30_000, maxBytes: 16_384 });
-      throw new HarnessError('UNAVAILABLE', 'model gateway could not join the agent network', 503, true);
+    if (gatewayContainer !== undefined) {
+      const connected = await runDocker(['network', 'connect', '--alias', 'model-gateway', spec.networkName, gatewayContainer], { timeoutMs: 30_000, maxBytes: 16_384 });
+      if (connected.exitCode !== 0) {
+        await runDocker(['network', 'rm', spec.networkName], { timeoutMs: 30_000, maxBytes: 16_384 });
+        throw new HarnessError('UNAVAILABLE', 'model gateway could not join the agent network', 503, true);
+      }
+    } else if (spec.nativeLogin !== undefined && this.egress) {
+      // Attested before the agent container exists; a failure leaves the proxy and network to the
+      // launch failure's cleanup, which removes them by name.
+      await this.egress.start({
+        instanceId: this.instanceId, workspaceId: spec.workspaceId, agentId: spec.agentId,
+        agentContainerName: spec.containerName, egressNetwork: this.egress.networkName, image: spec.image,
+        runtime: spec.nativeLogin.runtime
+      }, spec.networkName);
     }
 
-    const child = spawnDocker([
-      'run', '--interactive', '--pull', 'never', '--name', spec.containerName,
-      '--label', 'cloud-harness.agent-container=true',
-      '--label', `cloud-harness.instance=${this.instanceId}`,
-      '--label', `cloud-harness.workspace=${spec.workspaceId}`,
-      '--label', `cloud-harness.workspace-generation=${spec.workspaceGeneration}`,
-      '--label', `cloud-harness.agent=${spec.agentId}`,
-      '--label', `cloud-harness.agent-generation=${spec.agentGeneration}`,
-      '--network', spec.networkName,
-      '--network-alias', `agent-${spec.agentId.slice(-12)}`,
-      '--user', '10001:10001', '--read-only',
-      '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=64m',
-      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-      '--pids-limit', '256', '--memory', '1g', '--memory-swap', '1g', '--cpus', '1',
-      '--env', `AGENT_MODEL_GATEWAY_URL=${spec.gatewayUrl.replace(/\/$/, '')}/v1`,
-      '--env', 'HOME=/tmp',
-      spec.image
-    ]);
+    const child = spawnDocker(agentContainerRunArgs(spec, this.instanceId));
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
       child.once('error', reject);
       child.once('close', (code, signal) => resolve({ code, signal }));
@@ -124,6 +192,11 @@ export class DockerAgentLauncher implements AgentLauncher {
     if (removed.exitCode !== 0 && !/No such container/i.test(removed.stderr)) {
       throw new HarnessError('UNAVAILABLE', 'agent container removal failed', 503, true);
     }
+    const proxyName = egressProxyName(spec.containerName);
+    const proxyRemoved = await runDocker(['rm', '--force', proxyName], { timeoutMs: 30_000, maxBytes: 16_384 });
+    if (proxyRemoved.exitCode !== 0 && !/No such container/i.test(proxyRemoved.stderr)) {
+      throw new HarnessError('UNAVAILABLE', 'agent egress proxy removal failed', 503, true);
+    }
     const gatewayContainer = await this.gateway.gatewayContainer();
     const disconnected = await runDocker(['network', 'disconnect', '--force', spec.networkName, gatewayContainer], {
       timeoutMs: 30_000,
@@ -143,11 +216,12 @@ export class DockerAgentLauncher implements AgentLauncher {
   }
 
   async inspect(spec: Pick<AgentLaunchSpec, 'containerName' | 'networkName'>): Promise<{ container: boolean; network: boolean }> {
-    const [container, network] = await Promise.all([
+    const [container, proxy, network] = await Promise.all([
       inspectContainer(spec.containerName),
+      inspectContainer(egressProxyName(spec.containerName)),
       runDocker(['network', 'inspect', spec.networkName], { timeoutMs: 10_000, maxBytes: 4_096 })
     ]);
-    return { container: container !== undefined, network: network.exitCode === 0 };
+    return { container: container !== undefined || proxy !== undefined, network: network.exitCode === 0 };
   }
 }
 

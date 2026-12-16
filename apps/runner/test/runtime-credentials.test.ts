@@ -353,4 +353,40 @@ describe('native credential homes', () => {
     mkdirSync(context.nativeHomeRoot);
     expect(() => context.broker.delete(context.owner, connection.connectionId, 1)).not.toThrow();
   });
+
+  it('gives a run the home of a signed-in connection only, and never another owner\'s', () => {
+    const context = setup({ native: true });
+    const connection = connectNative(context);
+    // A login still pending can be signed into, but no noninteractive run can use it.
+    expect(captureError(() => context.broker.nativeHomeForRun(context.owner, connection.connectionId, 'claude-code')))
+      .toMatchObject({ code: 'AUTHORIZATION_REQUIRED' });
+    context.connections.recordCheck(context.owner, connection.connectionId, 'active', true);
+    const home = context.broker.nativeHomeForRun(context.owner, connection.connectionId, 'claude-code');
+    expect(home.homePath.startsWith(context.nativeHomeRoot)).toBe(true);
+    expect(home.homePath.endsWith(join(connection.connectionId, 'claude-code'))).toBe(true);
+    expect(captureError(() => context.broker.nativeHomeForRun(context.other, connection.connectionId, 'claude-code')))
+      .toMatchObject({ code: 'NOT_FOUND' });
+    expect(captureError(() => context.broker.nativeHomeForRun(context.owner, connection.connectionId, 'codex')))
+      .toMatchObject({ code: 'FEATURE_DISABLED' });
+    context.broker.revoke(context.owner, connection.connectionId, 1);
+    expect(captureError(() => context.broker.nativeHomeForRun(context.owner, connection.connectionId, 'claude-code')))
+      .toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it.skipIf(isWindows || process.getuid?.() !== 0)('hands only the mounted home to the agent uid, keeping every ancestor the runner\'s', () => {
+    const base = setup({ native: true });
+    const broker = new CredentialBroker({
+      connections: base.connections, credentials: base.models, nativeHomeRoot: base.nativeHomeRoot,
+      flags: RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { 'claude-code': true } }), homeOwner: { uid: 10001, gid: 10001 }
+    });
+    const connection = connectNative(base);
+    base.connections.recordCheck(base.owner, connection.connectionId, 'active', true);
+    const home = broker.nativeHomeForRun(base.owner, connection.connectionId, 'claude-code');
+    expect(statSync(home.homePath)).toMatchObject({ uid: 10001, gid: 10001 });
+    expect(statSync(home.homePath).mode & 0o777).toBe(0o700);
+    expect(statSync(join(home.homePath, '..')).uid).toBe(0);
+    expect(statSync(base.nativeHomeRoot).uid).toBe(0);
+    // Resolving again accepts the handed-over home.
+    expect(broker.nativeHomeForRun(base.owner, connection.connectionId, 'claude-code').homePath).toBe(home.homePath);
+  });
 });

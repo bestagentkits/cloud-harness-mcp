@@ -98,6 +98,9 @@ services:
       # Managed toolbox releases. The runner mounts them into executors by host path, so the host and
       # container paths must stay equal.
       - ${HOST_PACKAGES_ROOT:-/var/lib/cloud-harness/packages}:${PACKAGES_ROOT:-/var/lib/cloud-harness/packages}
+      # Per-connection native credential homes (opt-in native subscription login). The runner mounts one
+      # into its own agent container by host path, so the host and runner paths must stay equal.
+      - ${AGENT_NATIVE_LOGIN_HOME_ROOT:-/var/lib/cloud-harness/runtime-homes}:${AGENT_NATIVE_LOGIN_HOME_ROOT:-/var/lib/cloud-harness/runtime-homes}
       - ${AGENT_PROFILES_HOST_FILE:-./config/runner-agent-profiles.json}:/run/agent-config/profiles.json:ro
     networks: [control, runner-egress]
     depends_on:

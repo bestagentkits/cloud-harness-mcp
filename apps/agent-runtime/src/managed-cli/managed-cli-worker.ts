@@ -14,6 +14,7 @@ import { isGatewayLimitError } from '../session-policy.js';
 import { usageFromCliTokens, type CliEventTranslator, type CliTokenUsage, type CliTranslation } from './cli-events.js';
 import { isManagedCliKind, MANAGED_CLI_DESCRIPTORS, type CliLaunch, type ManagedCliDescriptor } from './descriptors.js';
 import { startGatewayRelay, type GatewayRelay } from './gateway-relay.js';
+import { insideNativeHome, nativeCliLaunch, type NativeLoginOptions } from './native-login.js';
 import { startToolBridge, type ToolBridge } from './tool-bridge.js';
 
 const ZERO_TOKENS: CliTokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -38,6 +39,11 @@ export interface ManagedCliWorkerOptions {
   readonly resolveLaunch?: (launch: CliLaunch) => CliLaunch;
   /** The command that starts the harness MCP tool server; defaults to this runtime's entry point. */
   readonly toolServer?: { readonly command: string; readonly args: readonly string[] };
+  /**
+   * Present only when the runner started this container for a native-login run: the CLI uses the
+   * mounted login and the provider egress proxy, and no Model Gateway relay is started.
+   */
+  readonly nativeLogin?: NativeLoginOptions | undefined;
 }
 
 /**
@@ -140,7 +146,8 @@ export class ManagedCliWorker implements EngineWorker {
     }
     const descriptor = MANAGED_CLI_DESCRIPTORS[start.runtime];
     this.#descriptor = descriptor;
-    if (descriptor.gatewayPath === undefined || descriptor.modelApi !== start.model.api) {
+    const native = this.#options.nativeLogin;
+    if (native === undefined && (descriptor.gatewayPath === undefined || descriptor.modelApi !== start.model.api)) {
       await this.#finish('FAILED', `${descriptor.displayName} cannot use this model profile through the Model Gateway`);
       return;
     }
@@ -157,14 +164,17 @@ export class ManagedCliWorker implements EngineWorker {
       await mkdir(workDir, { mode: 0o700 });
       const relayKey = randomBytes(32).toString('base64url');
       redactor.addSecret(relayKey);
-      this.#relay = await startGatewayRelay({
-        gatewayBaseUrl: this.#options.gatewayBaseUrl,
-        path: descriptor.gatewayPath,
-        relayKey,
-        profile: start.gateway.profile,
-        agentId: start.agentId,
-        lease: start.gateway.lease
-      });
+      // A native-login run never reaches the Model Gateway: its container has no route to it.
+      if (native === undefined && descriptor.gatewayPath !== undefined) {
+        this.#relay = await startGatewayRelay({
+          gatewayBaseUrl: this.#options.gatewayBaseUrl,
+          path: descriptor.gatewayPath,
+          relayKey,
+          profile: start.gateway.profile,
+          agentId: start.agentId,
+          lease: start.gateway.lease
+        });
+      }
       // A run-private Unix socket in the agent container; a named pipe where Node has no Unix sockets.
       const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\cloud-harness-tools-${randomBytes(12).toString('hex')}` : join(runDir, 'tools.sock');
       this.#bridge = await startToolBridge({
@@ -178,19 +188,21 @@ export class ManagedCliWorker implements EngineWorker {
         }
       });
       const toolServer = this.#options.toolServer ?? { command: process.execPath, args: [fileURLToPath(new URL('./tool-server-entry.js', import.meta.url))] };
-      let launch = descriptor.launch({
-        start,
-        relayBaseUrl: this.#relay.baseUrl,
-        relayKey,
-        toolServer: { command: toolServer.command, args: toolServer.args, env: { CLOUD_HARNESS_TOOL_SOCKET: socketPath } },
-        workDir,
-        homeDir
-      });
+      const toolServerSpec = { command: toolServer.command, args: toolServer.args, env: { CLOUD_HARNESS_TOOL_SOCKET: socketPath } };
+      const relay = this.#relay;
+      let launch: CliLaunch;
+      if (native !== undefined) launch = nativeCliLaunch(descriptor.kind, { start, toolServer: toolServerSpec, workDir, runHome: homeDir, native });
+      else if (relay !== undefined) launch = descriptor.launch({ start, relayBaseUrl: relay.baseUrl, relayKey, toolServer: toolServerSpec, workDir, homeDir });
+      else throw new Error('the Model Gateway relay did not start');
       launch = this.#options.resolveLaunch?.(launch) ?? launch;
-      for (const file of launch.files) await writeFile(file.path, file.content, { mode: 0o600 });
+      for (const file of launch.files) {
+        // The run's own files never land in the mounted login, where a later run would find them.
+        if (native !== undefined && insideNativeHome(native.homeDir, file.path)) throw new Error('a run file would be written into the credential home');
+        await writeFile(file.path, file.content, { mode: 0o600 });
+      }
       if (this.#terminating || this.#finalizing) {
         // Ended while starting: release what was opened after the run finished.
-        await Promise.allSettled([this.#bridge.close(), this.#relay.close(), rm(runDir, { recursive: true, force: true })]);
+        await Promise.allSettled([this.#bridge.close(), this.#relay?.close(), rm(runDir, { recursive: true, force: true })]);
         return;
       }
       this.#launch(launch, workDir);
