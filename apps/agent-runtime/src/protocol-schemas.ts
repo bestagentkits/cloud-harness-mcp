@@ -128,7 +128,7 @@ export const StartRecordSchema = z.object({
       .optional()
   }).strict().optional(),
   // The agent engine; absent selects the default coding runtime.
-  runtime: z.enum(['pi-coding', 'pi-durable']).optional(),
+  runtime: z.enum(['pi-coding', 'pi-durable', 'codex', 'claude-code']).optional(),
   // Durable engine only, for a continuation: resume the lineage's unfinished tasks or cancel them first.
   durableResume: z.enum(['continue', 'abort']).optional()
 }).strict();

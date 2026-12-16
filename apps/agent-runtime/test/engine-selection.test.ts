@@ -41,6 +41,19 @@ describe('engine selection', () => {
     await expect(router.completion).resolves.toBeUndefined();
   });
 
+  it.each(['codex', 'claude-code'] as const)('hands a %s start to the loaded engine, never to the default worker', async (runtime) => {
+    const defaultWorker = fakeWorker();
+    const loaded = fakeWorker();
+    const loader = vi.fn(async () => loaded);
+    const router = new EngineRouter(defaultWorker, loader, vi.fn());
+    const start = createStartRecord({ runtime });
+    router.receive(start);
+    router.receive(message);
+    await vi.waitFor(() => expect(loaded.received).toEqual([message]));
+    expect(loader).toHaveBeenCalledWith(start);
+    expect(defaultWorker.received).toEqual([]);
+  });
+
   it('sends interrupts before any start to the default worker', () => {
     const defaultWorker = fakeWorker();
     const loader = vi.fn();
