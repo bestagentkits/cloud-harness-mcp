@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ModelCredentialIdSchema } from './identifiers.js';
-import { ManagedCliRuntimeIdSchema } from './managed-cli-runtime.js';
+import { ManagedCliRuntimeIdSchema, type ManagedCliRuntimeId } from './managed-cli-runtime.js';
 import { ModelProviderKindSchema } from './model-profile-schemas.js';
 import { AgentRuntimeKindSchema } from './runner-api.js';
 
@@ -33,6 +33,7 @@ const scopeIdSchema = z.string().trim().min(1).max(200);
 // Every runtime an account can serve: the Model Gateway engines and the managed native CLIs.
 export const AccountRuntimeKindSchema = z.enum([...AgentRuntimeKindSchema.options, ...ManagedCliRuntimeIdSchema.options]);
 export type AccountRuntimeKind = z.infer<typeof AccountRuntimeKindSchema>;
+const managedCliRuntimeIds = new Set<string>(ManagedCliRuntimeIdSchema.options);
 
 // `api-key` and `organization` credentials stay in the runner's encrypted store and reach the
 // upstream only through the gateway; `native-subscription` is the provider CLI's own login.
@@ -73,6 +74,13 @@ export const AccountConnectionSchema = z.strictObject({
   createdAt: timestampSchema,
   updatedAt: timestampSchema
 }).superRefine((connection, context) => {
+  if (connection.authMode === 'native-subscription') {
+    connection.runtimeKinds.forEach((kind, index) => {
+      if (!managedCliRuntimeIds.has(kind)) {
+        context.addIssue({ code: 'custom', path: ['runtimeKinds', index], message: 'a native subscription serves only the managed CLI runtimes' });
+      }
+    });
+  }
   const needsCredential = connection.authMode !== 'native-subscription';
   if (needsCredential !== (connection.credentialRef !== null)) {
     context.addIssue({
@@ -180,6 +188,15 @@ export const QuotaObservationSchema = z.strictObject({
   if (observation.scope === 'model' && observation.model === null) {
     context.addIssue({ code: 'custom', path: ['model'], message: 'a model-scoped observation names its model' });
   }
+  if (observation.windowType === 'unknown' && observation.windowSeconds !== null) {
+    context.addIssue({ code: 'custom', path: ['windowSeconds'], message: 'an unknown window has no length' });
+  }
+  if (observation.unit === 'percent') {
+    for (const field of ['used', 'remaining'] as const) {
+      const value = observation[field];
+      if (value !== null && value > 100) context.addIssue({ code: 'custom', path: [field], message: 'a percentage is at most 100' });
+    }
+  }
 });
 export type QuotaObservation = z.infer<typeof QuotaObservationSchema>;
 
@@ -213,13 +230,33 @@ export const AdmissionStepSchema = z.enum([
 ]);
 export type AdmissionStep = z.infer<typeof AdmissionStepSchema>;
 
-// A refusal at a step this ADR does not own carries the owning contract's code verbatim,
-// tagged by owner, so no code is redefined here.
+// Who owns the code a step refuses with. The runtime and budget steps relay the owning
+// contract's code verbatim, so no code is redefined here; every other step is an account check.
+export const AdmissionReasonOwnerSchema = z.enum(['account', 'runtime-registry', 'budget']);
+export type AdmissionReasonOwner = z.infer<typeof AdmissionReasonOwnerSchema>;
+
+export const ADMISSION_STEP_REASON_OWNER: Readonly<Record<AdmissionStep, AdmissionReasonOwner>> = Object.freeze({
+  runtime: 'runtime-registry',
+  'principal-grant': 'account',
+  'provider-eligibility': 'account',
+  compatibility: 'account',
+  budget: 'budget',
+  'health-quota': 'account',
+  preference: 'account'
+});
+
 export const AdmissionReasonSchema = z.discriminatedUnion('owner', [
   z.strictObject({ owner: z.literal('account'), code: AccountReasonCodeSchema }),
-  z.strictObject({ owner: z.enum(['runtime-registry', 'run-lifecycle', 'budget', 'policy']), code: z.string().regex(/^[A-Z][A-Z0-9_]{1,63}$/u) })
+  z.strictObject({ owner: z.enum(['runtime-registry', 'budget']), code: z.string().regex(/^[A-Z][A-Z0-9_]{1,63}$/u) })
 ]);
 export type AdmissionReason = z.infer<typeof AdmissionReasonSchema>;
+
+function checkReasonOwner(step: AdmissionStep, reason: AdmissionReason, context: z.RefinementCtx, path: PropertyKey[]): void {
+  const expected = ADMISSION_STEP_REASON_OWNER[step];
+  if (reason.owner !== expected) {
+    context.addIssue({ code: 'custom', path: [...path, 'owner'], message: `a refusal at step ${step} carries a ${expected} reason` });
+  }
+}
 
 export const AdmissionCandidateEvaluationSchema = z.strictObject({
   connectionId: AccountConnectionIdSchema,
@@ -232,6 +269,7 @@ export const AdmissionCandidateEvaluationSchema = z.strictObject({
   if ((evaluation.outcome === 'refused') !== (evaluation.reason !== null)) {
     context.addIssue({ code: 'custom', path: ['reason'], message: 'a refused candidate carries a reason and an eligible one does not' });
   }
+  if (evaluation.reason !== null) checkReasonOwner(evaluation.step, evaluation.reason, context, ['reason']);
 });
 export type AdmissionCandidateEvaluation = z.infer<typeof AdmissionCandidateEvaluationSchema>;
 
@@ -249,6 +287,14 @@ export const AdmissionAttributionSchema = z.strictObject({
 });
 export type AdmissionAttribution = z.infer<typeof AdmissionAttributionSchema>;
 
+const candidatesSchema = z.array(AdmissionCandidateEvaluationSchema).max(32);
+
+function checkEligible(candidates: readonly AdmissionCandidateEvaluation[], connectionId: string, context: z.RefinementCtx, path: PropertyKey[]): void {
+  if (!candidates.some((candidate) => candidate.connectionId === connectionId && candidate.outcome === 'eligible')) {
+    context.addIssue({ code: 'custom', path, message: 'the chosen connection must be an eligible candidate' });
+  }
+}
+
 export const AdmissionDecisionSchema = z.discriminatedUnion('outcome', [
   z.strictObject({
     outcome: z.literal('admitted'),
@@ -256,7 +302,7 @@ export const AdmissionDecisionSchema = z.discriminatedUnion('outcome', [
     binding: ModelProfileBindingSchema,
     attribution: AdmissionAttributionSchema,
     quotaUnknown: z.boolean(),
-    candidates: z.array(AdmissionCandidateEvaluationSchema).max(32),
+    candidates: candidatesSchema,
     decidedAt: timestampSchema
   }),
   z.strictObject({
@@ -265,35 +311,65 @@ export const AdmissionDecisionSchema = z.discriminatedUnion('outcome', [
     binding: ModelProfileBindingSchema,
     step: AdmissionStepSchema,
     reason: AdmissionReasonSchema,
-    candidates: z.array(AdmissionCandidateEvaluationSchema).max(32),
+    candidates: candidatesSchema,
     decidedAt: timestampSchema
   })
-]);
+]).superRefine((decision, context) => {
+  if (decision.outcome === 'refused') {
+    checkReasonOwner(decision.step, decision.reason, context, ['reason']);
+    return;
+  }
+  const expectedPool = decision.binding.kind === 'pool' ? decision.binding.poolId : null;
+  if (decision.attribution.poolId !== expectedPool) {
+    context.addIssue({ code: 'custom', path: ['attribution', 'poolId'], message: 'the pinned pool must match the binding' });
+  }
+  checkEligible(decision.candidates, decision.attribution.connectionId, context, ['attribution', 'connectionId']);
+});
 export type AdmissionDecision = z.infer<typeof AdmissionDecisionSchema>;
 
 // A read-only route preview: the same evaluation with no upstream call, grant or reservation.
-// It never promises the later admission.
+// It never promises the later admission. When nothing would be admitted, it names the step
+// and reason the admission would refuse with.
 export const AdmissionRoutePreviewSchema = z.strictObject({
   runtimeKind: AccountRuntimeKindSchema,
   binding: ModelProfileBindingSchema,
-  candidates: z.array(AdmissionCandidateEvaluationSchema).max(32),
+  candidates: candidatesSchema,
   wouldAdmit: AccountConnectionIdSchema.nullable(),
+  step: AdmissionStepSchema.nullable(),
+  reason: AdmissionReasonSchema.nullable(),
   previewedAt: timestampSchema
+}).superRefine((preview, context) => {
+  if (preview.wouldAdmit !== null) {
+    if (preview.step !== null || preview.reason !== null) {
+      context.addIssue({ code: 'custom', path: ['reason'], message: 'an admitting preview carries no refusal' });
+    }
+    checkEligible(preview.candidates, preview.wouldAdmit, context, ['wouldAdmit']);
+    return;
+  }
+  if (preview.step === null || preview.reason === null) {
+    context.addIssue({ code: 'custom', path: ['reason'], message: 'a refusing preview names its step and reason' });
+    return;
+  }
+  checkReasonOwner(preview.step, preview.reason, context, ['reason']);
 });
 export type AdmissionRoutePreview = z.infer<typeof AdmissionRoutePreviewSchema>;
+
+const allNativeSubscriptionsOff = (): Record<ManagedCliRuntimeId, boolean> =>
+  Object.fromEntries(ManagedCliRuntimeIdSchema.options.map((id) => [id, false])) as Record<ManagedCliRuntimeId, boolean>;
 
 /**
  * Instance rollout flags. Every flag defaults off, which keeps today's behavior: the
  * runtime registry's `admit` alone, profiles bound only to a credential, a single gateway
- * attempt, and native runtimes accepting only API keys.
+ * attempt, and native runtimes accepting only API keys. The per-provider subscription keys
+ * follow the managed CLI runtime list, so a new managed CLI starts off.
  */
 export const RuntimeAccountFlagsSchema = z.strictObject({
   accountAdmission: z.boolean().default(false),
   accountPools: z.boolean().default(false),
   gatewayPreCommitFailover: z.boolean().default(false),
-  nativeSubscriptionAuth: z.strictObject({
-    'claude-code': z.boolean().default(false),
-    codex: z.boolean().default(false)
-  }).default({ 'claude-code': false, codex: false })
+  nativeSubscriptionAuth: z.partialRecord(ManagedCliRuntimeIdSchema, z.boolean())
+    .default({})
+    .transform((flags): Record<ManagedCliRuntimeId, boolean> => ({ ...allNativeSubscriptionsOff(), ...flags }))
 });
 export type RuntimeAccountFlags = z.infer<typeof RuntimeAccountFlagsSchema>;
+

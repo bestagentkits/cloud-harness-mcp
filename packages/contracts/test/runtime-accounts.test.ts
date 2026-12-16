@@ -6,12 +6,14 @@ import {
   AccountConnectionSchema,
   AccountPoolSchema,
   AccountReasonCodeSchema,
+  AdmissionCandidateEvaluationSchema,
   AdmissionDecisionSchema,
   AdmissionRoutePreviewSchema,
   AgentModelProfileInputSchema,
   AgentModelProfileMetadataSchema,
   AgentModelProfileRevisionSchema,
   AgentMissionStateSchema,
+  ManagedCliRuntimeIdSchema,
   ModelProfileBindingSchema,
   QuotaObservationSchema,
   RuntimeAccountFlagsSchema,
@@ -60,26 +62,36 @@ const poolRecord = (overrides: Record<string, unknown> = {}) => ({
 
 const SECRET_NAME = /secret|passw(or)?d|api_?key|token|private_?key|authori[sz]ation|cookie|bearer|^credentials?$|session_?key|client_?secret/iu;
 
-// Walks a Zod 4 schema and collects every object key it can accept.
+// Schema kinds that hold no nested object keys.
+const LEAF_KINDS = new Set(['string', 'number', 'int', 'boolean', 'bigint', 'date', 'enum', 'literal', 'null', 'undefined', 'void', 'never', 'nan', 'symbol', 'transform', 'template_literal']);
+// Fields under which a wrapper kind keeps its child schemas.
+const CHILD_FIELDS = ['innerType', 'in', 'out', 'element', 'valueType', 'keyType', 'left', 'right', 'rest', 'catchall'];
+const WRAPPER_KINDS = new Set(['object', 'array', 'tuple', 'union', 'record', 'map', 'set', 'intersection', 'pipe', 'lazy', 'optional', 'nullable', 'default', 'prefault', 'catch', 'readonly', 'nonoptional', 'success', 'promise']);
+
+// Walks a Zod 4 schema and collects every object key it can accept. It fails closed on a
+// schema kind it does not know, so a new wrapper cannot hide a field from the check.
 function collectKeys(schema: z.ZodType, seen = new Set<z.ZodType>(), out = new Set<string>()): Set<string> {
   if (seen.has(schema)) return out;
   seen.add(schema);
   const def = (schema as unknown as { _zod: { def: Record<string, unknown> } })._zod.def;
+  const kind = def.type as string;
+  if (LEAF_KINDS.has(kind)) return out;
+  if (!WRAPPER_KINDS.has(kind)) throw new Error(`secret walker does not know schema kind ${kind}`);
   const visit = (value: unknown) => {
     if (value instanceof z.ZodType) collectKeys(value, seen, out);
   };
-  if (def.type === 'object') {
+  if (kind === 'object') {
     for (const [key, child] of Object.entries(def.shape as Record<string, z.ZodType>)) {
       out.add(key);
       visit(child);
     }
   }
-  for (const field of ['innerType', 'in', 'out', 'element', 'valueType', 'keyType', 'schema', 'left', 'right']) visit(def[field]);
+  if (kind === 'lazy') visit((def.getter as () => unknown)());
+  for (const field of CHILD_FIELDS) visit(def[field]);
   if (Array.isArray(def.options)) def.options.forEach(visit);
   if (Array.isArray(def.items)) def.items.forEach(visit);
   return out;
 }
-
 describe('runtime account contracts', () => {
   it('declares no secret-like field in any account schema', () => {
     const schemas = Object.entries(accounts).filter(([, value]) => value instanceof z.ZodType) as Array<[string, z.ZodType]>;
@@ -94,6 +106,11 @@ describe('runtime account contracts', () => {
     const leaky = z.object({ outer: z.array(z.union([z.object({ apiKey: z.string() }), z.null()])).optional() });
     expect([...collectKeys(leaky)].filter((key) => SECRET_NAME.test(key))).toEqual(['apiKey']);
     expect(collectKeys(AccountConnectionSchema).has('principalId')).toBe(true);
+    const secretsIn = (schema: z.ZodType) => [...collectKeys(schema)].filter((key) => SECRET_NAME.test(key));
+    expect(secretsIn(z.lazy(() => z.object({ token: z.string() })))).toEqual(['token']);
+    expect(secretsIn(z.tuple([z.string()], z.object({ password: z.string() })))).toEqual(['password']);
+    expect(secretsIn(z.object({}).catchall(z.object({ clientSecret: z.string() })))).toEqual(['clientSecret']);
+    expect(() => collectKeys(z.custom<string>(() => true))).toThrow(/does not know/u);
   });
 
   it('rejects any extra field, so a secret cannot be smuggled into a record', () => {
@@ -108,6 +125,10 @@ describe('runtime account contracts', () => {
     expect(AccountConnectionSchema.safeParse(connection({ credentialRef: null })).success).toBe(false);
     expect(AccountConnectionSchema.safeParse(connection({ runtimeKinds: ['codex', 'codex'] })).success).toBe(false);
     expect(AccountConnectionSchema.safeParse(connection({ runtimeKinds: ['pi-coding', 'pi-durable'] })).success).toBe(true);
+    const native = { authMode: 'native-subscription', credentialRef: null };
+    expect(AccountConnectionSchema.safeParse(connection({ ...native, runtimeKinds: ['claude-code', 'codex'] })).success).toBe(true);
+    expect(AccountConnectionSchema.safeParse(connection({ ...native, runtimeKinds: ['pi-coding'] })).success).toBe(false);
+    expect(AccountConnectionSchema.safeParse(connection({ ...native, runtimeKinds: ['codex', 'pi-durable'] })).success).toBe(false);
     expect(AccountConnectionSchema.safeParse(connection({ connectionId: 'acct_short' })).success).toBe(false);
     expect(AccountConnectionSchema.safeParse(connection({ status: 'expired' })).success).toBe(false);
   });
@@ -154,6 +175,10 @@ describe('runtime account contracts', () => {
     expect(QuotaObservationSchema.safeParse({ ...observation, scope: 'model' }).success).toBe(false);
     expect(QuotaObservationSchema.safeParse({ ...observation, source: 'scraped-web' }).success).toBe(false);
     expect(QuotaObservationSchema.safeParse({ ...observation, remaining: -1 }).success).toBe(false);
+    expect(QuotaObservationSchema.safeParse({ ...observation, windowSeconds: 60 }).success).toBe(false);
+    expect(QuotaObservationSchema.safeParse({ ...fiveHour, remaining: 101 }).success).toBe(false);
+    expect(QuotaObservationSchema.safeParse({ ...fiveHour, used: 100, remaining: 0 }).success).toBe(true);
+    expect(QuotaObservationSchema.safeParse({ ...fiveHour, unit: 'tokens', remaining: 500_000 }).success).toBe(true);
   });
 
   it('proposes only account reasons and redefines no lifecycle status', () => {
@@ -185,14 +210,58 @@ describe('runtime account contracts', () => {
     expect(AdmissionDecisionSchema.safeParse({ ...refused, reason: { owner: 'account', code: 'BUDGET_EXCEEDED' } }).success).toBe(false);
     expect(AdmissionDecisionSchema.safeParse({ ...admitted, attribution: { ...admitted.attribution, poolGeneration: null } }).success).toBe(false);
     expect(AdmissionDecisionSchema.safeParse({ ...admitted, candidates: [{ ...candidates[0], reason: null }] }).success).toBe(false);
-    expect(AdmissionRoutePreviewSchema.parse({ runtimeKind: 'codex', binding: { kind: 'pool', poolId: pool }, candidates, wouldAdmit: acct(2), previewedAt: now }).wouldAdmit).toBe(acct(2));
+  });
+
+  it('pins attribution that matches the binding and an eligible candidate', () => {
+    const eligible = { connectionId: acct(2), step: 'preference', outcome: 'eligible', reason: null, quotaUnknown: false };
+    const refusedCandidate = { connectionId: acct(1), step: 'principal-grant', outcome: 'refused', reason: { owner: 'account', code: 'REVOKED' }, quotaUnknown: false };
+    const credentialAdmitted = {
+      outcome: 'admitted', runtimeKind: 'pi-coding', binding: { kind: 'credential', credentialId: cred },
+      attribution: { connectionId: acct(2), grantRevision: 1, poolId: null, poolGeneration: null, quotaObservedAt: null },
+      quotaUnknown: false, candidates: [eligible, refusedCandidate], decidedAt: now
+    };
+    expect(AdmissionDecisionSchema.safeParse(credentialAdmitted).success).toBe(true);
+    expect(AdmissionDecisionSchema.safeParse({ ...credentialAdmitted, attribution: { ...credentialAdmitted.attribution, poolId: pool, poolGeneration: 1 } }).success).toBe(false);
+    const otherPool = `pool_${'q'.repeat(24)}`;
+    expect(AdmissionDecisionSchema.safeParse({ ...credentialAdmitted, binding: { kind: 'pool', poolId: otherPool }, attribution: { ...credentialAdmitted.attribution, poolId: pool, poolGeneration: 1 } }).success).toBe(false);
+    expect(AdmissionDecisionSchema.safeParse({ ...credentialAdmitted, binding: { kind: 'pool', poolId: pool } }).success).toBe(false);
+    expect(AdmissionDecisionSchema.safeParse({ ...credentialAdmitted, attribution: { ...credentialAdmitted.attribution, connectionId: acct(1) } }).success).toBe(false);
+    expect(AdmissionDecisionSchema.safeParse({ ...credentialAdmitted, candidates: [] }).success).toBe(false);
+  });
+
+  it('ties every refusal step to the owner of its reason', () => {
+    const refused = (step: string, reason: Record<string, string>) => AdmissionDecisionSchema.safeParse({
+      outcome: 'refused', runtimeKind: 'codex', binding: { kind: 'credential', credentialId: cred }, step, reason, candidates: [], decidedAt: now
+    }).success;
+    expect(refused('budget', { owner: 'budget', code: 'BUDGET_EXCEEDED' })).toBe(true);
+    expect(refused('runtime', { owner: 'runtime-registry', code: 'RUNTIME_DISABLED' })).toBe(true);
+    expect(refused('health-quota', { owner: 'account', code: 'QUOTA_EXHAUSTED' })).toBe(true);
+    expect(refused('budget', { owner: 'runtime-registry', code: 'RUNTIME_DISABLED' })).toBe(false);
+    expect(refused('health-quota', { owner: 'budget', code: 'BUDGET_EXCEEDED' })).toBe(false);
+    expect(refused('runtime', { owner: 'account', code: 'AUTH_REQUIRED' })).toBe(false);
+    expect(refused('budget', { owner: 'policy', code: 'DENIED' })).toBe(false);
+    expect(AdmissionCandidateEvaluationSchema.safeParse({ connectionId: acct(1), step: 'budget', outcome: 'refused', reason: { owner: 'account', code: 'QUOTA_LOW' }, quotaUnknown: false }).success).toBe(false);
+  });
+
+  it('route previews admit an eligible candidate or name the refusal', () => {
+    const base = { runtimeKind: 'codex', binding: { kind: 'pool', poolId: pool }, previewedAt: now };
+    const eligible = { connectionId: acct(2), step: 'preference', outcome: 'eligible', reason: null, quotaUnknown: true };
+    const refusedCandidate = { connectionId: acct(1), step: 'health-quota', outcome: 'refused', reason: { owner: 'account', code: 'QUOTA_EXHAUSTED' }, quotaUnknown: false };
+    expect(AdmissionRoutePreviewSchema.parse({ ...base, candidates: [refusedCandidate, eligible], wouldAdmit: acct(2), step: null, reason: null }).wouldAdmit).toBe(acct(2));
+    expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [refusedCandidate, eligible], wouldAdmit: acct(1), step: null, reason: null }).success).toBe(false);
+    expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [eligible], wouldAdmit: acct(2), step: 'budget', reason: { owner: 'budget', code: 'BUDGET_EXCEEDED' } }).success).toBe(false);
+    expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [refusedCandidate], wouldAdmit: null, step: 'health-quota', reason: { owner: 'account', code: 'QUOTA_EXHAUSTED' } }).success).toBe(true);
+    expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [refusedCandidate], wouldAdmit: null, step: null, reason: null }).success).toBe(false);
+    expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [], wouldAdmit: null, step: 'budget', reason: { owner: 'account', code: 'QUOTA_LOW' } }).success).toBe(false);
   });
 
   it('defaults every rollout flag off', () => {
     expect(RuntimeAccountFlagsSchema.parse({})).toEqual({
       accountAdmission: false, accountPools: false, gatewayPreCommitFailover: false,
-      nativeSubscriptionAuth: { 'claude-code': false, codex: false }
+      nativeSubscriptionAuth: Object.fromEntries(ManagedCliRuntimeIdSchema.options.map((id) => [id, false]))
     });
+    expect(RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { codex: true } }).nativeSubscriptionAuth).toEqual({ 'claude-code': false, codex: true });
+    expect(RuntimeAccountFlagsSchema.safeParse({ nativeSubscriptionAuth: { 'pi-coding': true } }).success).toBe(false);
   });
 
   it('is exported from the package entry point', () => {
