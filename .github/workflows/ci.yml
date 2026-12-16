@@ -182,10 +182,34 @@ jobs:
             agent-image.tags=cloud-harness-agent-durable:local
             agent-image.cache-from=type=gha,scope=agent-durable
             agent-image.cache-to=type=gha,scope=agent-durable,mode=max
+      # The opt-in managed CLI build runs only when a change can affect it. Any doubt (manual run,
+      # new branch, unreachable base) builds it rather than skipping.
+      - name: Detect managed CLI distribution changes
+        id: managed-cli
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          base=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then base="$PR_BASE_SHA"; elif [ "$EVENT_NAME" = "push" ]; then base="$PUSH_BEFORE_SHA"; fi
+          changed=true
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] && git fetch --no-tags --depth=1 origin "$base" 2>/dev/null; then
+            if [ -n "$(git diff --name-only "$base" HEAD -- \
+              docker/managed-cli-runtimes \
+              docker/verify-managed-cli-runtimes.mjs \
+              apps/runner/managed-cli-runtimes.json \
+              packages/contracts/src/managed-cli-runtime.ts \
+              docker/agent.Dockerfile \
+              .github/workflows/ci.yml)" ]; then changed=true; else changed=false; fi
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "managed CLI distribution changed: $changed"
       # Proves the opt-in managed CLI path: lockfile install, registry signatures and the offline
       # --version smoke against the manifest. Not loaded and not cached, so the CLIs (several
       # hundred megabytes) stay out of the layer cache; it reuses the default agent build cache.
       - name: Build the agent image with the opt-in managed coding CLIs
+        if: steps.managed-cli.outputs.changed == 'true'
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e
         with:
           source: .
