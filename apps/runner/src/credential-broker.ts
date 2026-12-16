@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, type Stats } from 'node:fs';
 import { dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { inspect } from 'node:util';
 import {
@@ -84,6 +84,13 @@ export type RuntimeCredentialCheck = 'verified' | 'auth_failed' | 'unavailable';
 export interface RuntimeCredentialPreflight {
   connection: AccountConnection;
   outcome: RuntimeCredentialCheck | 'not_checked';
+}
+
+export interface RuntimeConnectionRevocation {
+  connection: AccountConnection;
+  // The revocation committed but the native home could not be removed yet; retry with
+  // `cleanupNativeHome`, which needs no revision.
+  cleanupPending: boolean;
 }
 
 export interface CredentialBrokerOptions {
@@ -184,10 +191,19 @@ export class CredentialBroker {
     if (connection.status === 'revoked' || connection.status === 'disabled') return { connection, outcome: 'not_checked' };
     let outcome: RuntimeCredentialCheck | 'not_checked';
     if (connection.authMode === 'native-subscription') {
-      const runtime = connection.runtimeKinds.find((kind): kind is ManagedCliRuntimeId => ManagedCliRuntimeIdSchema.safeParse(kind).success);
-      if (!runtime || !this.flags.nativeSubscriptionAuth[runtime] || !this.verifier.verifyNativeLogin) return { connection, outcome: 'not_checked' };
-      const homePath = join(this.connectionHome(principalId, connection.connectionId), runtime);
-      outcome = await this.check(() => this.verifier.verifyNativeLogin!({ provider: connection.provider, runtime, homePath }));
+      const verify = this.verifier.verifyNativeLogin;
+      const runtimes = connection.runtimeKinds.filter((kind): kind is ManagedCliRuntimeId =>
+        ManagedCliRuntimeIdSchema.safeParse(kind).success && this.flags.nativeSubscriptionAuth[kind as ManagedCliRuntimeId]);
+      if (runtimes.length === 0 || !verify) return { connection, outcome: 'not_checked' };
+      // Every served runtime's home is checked; the connection is verified only when all are.
+      const outcomes: RuntimeCredentialCheck[] = [];
+      for (const runtime of runtimes) {
+        const homePath = join(this.connectionHome(principalId, connection.connectionId), runtime);
+        outcomes.push(this.isPrivateHome(principalId, connection.connectionId, runtime)
+          ? await this.check(() => verify({ provider: connection.provider, runtime, homePath }))
+          : 'unavailable');
+      }
+      outcome = outcomes.includes('auth_failed') ? 'auth_failed' : outcomes.every((item) => item === 'verified') ? 'verified' : 'unavailable';
     } else {
       if (connection.credentialRef === null || !this.verifier.verifyApiKey) return { connection, outcome: 'not_checked' };
       let secret: RedactedSecret;
@@ -204,11 +220,23 @@ export class CredentialBroker {
     return { connection, outcome };
   }
 
-  /** Revokes the connection for every later run and removes its native home. */
-  revoke(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
+  /**
+   * Revokes the connection for every later run, then removes its native home. The revocation
+   * stands even when the removal fails; the result says so and `cleanupNativeHome` retries it.
+   */
+  revoke(principalId: string, connectionId: string, expectedGrantRevision: number): RuntimeConnectionRevocation {
     const revoked = this.connections.revoke(principalId, connectionId, expectedGrantRevision);
-    this.removeNativeHome(principalId, revoked.connectionId);
-    return revoked;
+    try {
+      this.removeNativeHome(principalId, revoked.connectionId);
+      return { connection: revoked, cleanupPending: false };
+    } catch {
+      return { connection: revoked, cleanupPending: true };
+    }
+  }
+
+  /** Idempotently removes one connection's native home, keyed by owner and connection id only. */
+  cleanupNativeHome(principalId: string, connectionId: string): void {
+    this.removeNativeHome(principalId, AccountConnectionIdSchema.parse(connectionId));
   }
 
   /** Deletes the connection record and its native home. The referenced model credential is left alone. */
@@ -250,9 +278,40 @@ export class CredentialBroker {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
-    const stats = lstatSync(path);
-    if (!stats.isDirectory() || stats.isSymbolicLink()) {
+    this.assertPrivateDirectory(path, lstatSync(path));
+  }
+
+  private isPrivateHome(principalId: string, connectionId: string, runtime: ManagedCliRuntimeId): boolean {
+    const owner = this.ownerHome(principalId);
+    const connection = join(owner, connectionId);
+    try {
+      for (const path of [this.nativeHomeRoot, owner, connection, join(connection, runtime)]) this.assertPrivateDirectory(path, lstatSync(path));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Fails closed unless the path is a real directory, never a symlink. On POSIX it must also be
+   * owned by the runner's uid with mode 0700: a wider mode on our own directory is tightened, and
+   * a directory owned by anyone else is refused. Windows has no uid or mode bits to check, so
+   * only the directory and symlink checks apply there.
+   */
+  private assertPrivateDirectory(path: string, stats: Stats): void {
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
       throw new HarnessError('INTERNAL_ERROR', 'native credential home is not a private directory', 500, false);
+    }
+    if (process.platform === 'win32' || typeof process.getuid !== 'function') return;
+    if (stats.uid !== process.getuid()) {
+      throw new HarnessError('INTERNAL_ERROR', 'native credential home is not owned by the runner', 500, false);
+    }
+    if ((stats.mode & 0o777) !== 0o700) {
+      chmodSync(path, 0o700);
+      const tightened = lstatSync(path);
+      if (tightened.isSymbolicLink() || (tightened.mode & 0o777) !== 0o700) {
+        throw new HarnessError('INTERNAL_ERROR', 'native credential home could not be made private', 500, false);
+      }
     }
   }
 

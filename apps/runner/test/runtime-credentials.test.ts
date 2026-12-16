@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
@@ -10,7 +10,7 @@ import { ModelProfileStateRepository } from '../src/model-profile-state-reposito
 import { RuntimeAccountConnectionStore } from '../src/runtime-account-connection-store.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
-import { symlinksSupported } from './platform-support.js';
+import { isWindows, symlinksSupported } from './platform-support.js';
 
 const API_KEY = 'sk-ant-runtime-credential-never-log-me';
 const cleanups: Array<() => void> = [];
@@ -117,7 +117,7 @@ describe('runtime account connections', () => {
     const context = setup();
     const { connection } = connectApiKey(context);
     const revoked = context.broker.revoke(context.owner, connection.connectionId, 1);
-    expect(revoked).toMatchObject({ status: 'revoked', grantRevision: 2 });
+    expect(revoked).toEqual({ connection: expect.objectContaining({ status: 'revoked', grantRevision: 2 }), cleanupPending: false });
     const error = captureError(() => context.broker.resolveGatewayCredential(context.owner, connection.connectionId, 'claude-code'));
     expect(error).toMatchObject({ code: 'FORBIDDEN' });
     expect(`${error.message} ${inspect(error)}`).not.toContain(API_KEY);
@@ -235,7 +235,7 @@ describe('native credential homes', () => {
     expect(context.connections.list(context.owner).map((record) => record.connectionId)).toEqual([first.connectionId]);
   });
 
-  it.skipIf(!symlinksSupported)('never follows a planted symlink when cleaning up', () => {
+  it.skipIf(!symlinksSupported)('commits a revocation whose home cleanup fails, never follows the symlink, and retries the cleanup', () => {
     const context = setup({ native: true });
     const connection = connectNative(context);
     const home = context.broker.materializeNativeHome(context.owner, connection.connectionId, 'claude-code');
@@ -246,8 +246,75 @@ describe('native credential homes', () => {
     rmSync(connectionHome, { recursive: true, force: true });
     symlinkSync(outside, connectionHome, 'dir');
 
-    expect(captureError(() => context.broker.revoke(context.owner, connection.connectionId, 1))).toMatchObject({ code: 'INTERNAL_ERROR' });
+    const revoked = context.broker.revoke(context.owner, connection.connectionId, 1);
+    expect(revoked).toMatchObject({ cleanupPending: true, connection: { status: 'revoked', grantRevision: 2 } });
     expect(existsSync(join(outside, 'keep.txt'))).toBe(true);
+    expect(captureError(() => context.broker.cleanupNativeHome(context.owner, connection.connectionId))).toMatchObject({ code: 'INTERNAL_ERROR' });
+
+    rmSync(connectionHome, { recursive: true, force: true });
+    mkdirSync(connectionHome);
+    context.broker.cleanupNativeHome(context.owner, connection.connectionId);
+    context.broker.cleanupNativeHome(context.owner, connection.connectionId);
+    expect(existsSync(connectionHome)).toBe(false);
+    expect(existsSync(join(outside, 'keep.txt'))).toBe(true);
+  });
+
+  it.skipIf(!symlinksSupported)('refuses to produce a home under a symlinked owner directory', () => {
+    const context = setup({ native: true });
+    const connection = connectNative(context);
+    const home = context.broker.materializeNativeHome(context.owner, connection.connectionId, 'claude-code');
+    const ownerHome = join(home.homePath, '..', '..');
+    const outside = mkdtempSync(join(tmpdir(), 'runtime-credentials-outside-'));
+    cleanups.push(() => rmSync(outside, { recursive: true, force: true }));
+    rmSync(ownerHome, { recursive: true, force: true });
+    symlinkSync(outside, ownerHome, 'dir');
+    expect(captureError(() => context.broker.materializeNativeHome(context.owner, connection.connectionId, 'claude-code')))
+      .toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
+  // POSIX mode bits; Windows has none to check, so the broker skips the uid and mode checks there.
+  it.skipIf(isWindows)('tightens a widened home it owns back to 0700 on the next use', () => {
+    const context = setup({ native: true });
+    const connection = connectNative(context);
+    const home = context.broker.materializeNativeHome(context.owner, connection.connectionId, 'claude-code');
+    const ownerHome = join(home.homePath, '..', '..');
+    chmodSync(ownerHome, 0o755);
+    chmodSync(home.homePath, 0o777);
+    context.broker.materializeNativeHome(context.owner, connection.connectionId, 'claude-code');
+    expect(statSync(ownerHome).mode & 0o777).toBe(0o700);
+    expect(statSync(home.homePath).mode & 0o777).toBe(0o700);
+    expect(statSync(context.nativeHomeRoot).mode & 0o777).toBe(0o700);
+  });
+
+  it('verifies every served runtime home in preflight', async () => {
+    const checked: string[] = [];
+    const answers: Record<string, 'verified' | 'auth_failed'> = { codex: 'verified', 'claude-code': 'verified' };
+    const context = setup({ native: true });
+    context.broker = new CredentialBroker({
+      connections: context.connections,
+      credentials: context.models,
+      nativeHomeRoot: context.nativeHomeRoot,
+      flags: RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { 'claude-code': true, codex: true } }),
+      verifier: { async verifyNativeLogin({ runtime }) { checked.push(runtime); return answers[runtime]!; } }
+    });
+    const connection = context.connections.connect(context.owner, {
+      provider: 'anthropic', runtimeKinds: ['claude-code', 'codex'], authMode: 'native-subscription', credentialRef: null, displayLabel: 'Both'
+    });
+    context.broker.materializeNativeHome(context.owner, connection.connectionId, 'claude-code');
+
+    // The codex home was never produced, so the connection is not verified and its status is left alone.
+    expect(await context.broker.preflight(context.owner, connection.connectionId))
+      .toMatchObject({ outcome: 'unavailable', connection: { status: 'auth_required' } });
+    expect(checked).toEqual(['claude-code']);
+
+    context.broker.materializeNativeHome(context.owner, connection.connectionId, 'codex');
+    expect(await context.broker.preflight(context.owner, connection.connectionId))
+      .toMatchObject({ outcome: 'verified', connection: { status: 'active' } });
+    expect(checked).toEqual(['claude-code', 'claude-code', 'codex']);
+
+    answers.codex = 'auth_failed';
+    expect(await context.broker.preflight(context.owner, connection.connectionId))
+      .toMatchObject({ outcome: 'auth_failed', connection: { status: 'auth_required' } });
   });
 
   it.skipIf(!symlinksSupported)('keeps the record when its home cannot be removed, so the delete can be retried', () => {
@@ -268,6 +335,16 @@ describe('native credential homes', () => {
     context.broker.delete(context.owner, connection.connectionId, 1);
     expect(context.connections.list(context.owner)).toEqual([]);
     expect(existsSync(outside)).toBe(true);
+  });
+
+  it('refuses a stale-revision delete in the store and keeps the record', () => {
+    const context = setup({ native: true });
+    const connection = connectNative(context);
+    context.broker.revoke(context.owner, connection.connectionId, 1);
+    expect(captureError(() => context.connections.delete(context.owner, connection.connectionId, 1))).toMatchObject({ code: 'CONFLICT' });
+    expect(context.connections.get(context.owner, connection.connectionId).grantRevision).toBe(2);
+    context.connections.delete(context.owner, connection.connectionId, 2);
+    expect(context.connections.list(context.owner)).toEqual([]);
   });
 
   it('tolerates a home that was never produced', () => {

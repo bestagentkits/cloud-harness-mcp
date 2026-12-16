@@ -165,7 +165,11 @@ export class RuntimeAccountConnectionStore {
 
   delete(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
     const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
-    this.database.prepare('DELETE FROM runtime_account_connections WHERE principal_id = ? AND connection_id = ?').run(principalId, connectionId);
+    const result = this.database.prepare('DELETE FROM runtime_account_connections WHERE principal_id = ? AND connection_id = ? AND record_json = ?')
+      .run(principalId, connectionId, JSON.stringify(current));
+    if (Number(result.changes) !== 1) {
+      throw new HarnessError('CONFLICT', 'runtime account connection changed concurrently', 409, true);
+    }
     return current;
   }
 
