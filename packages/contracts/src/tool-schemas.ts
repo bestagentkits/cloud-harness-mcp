@@ -9,7 +9,7 @@ import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { AccountConnectionIdSchema } from './runtime-accounts.js';
 import { RuntimeAccountListToolInputSchema } from './runtime-accounts-api.js';
-import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema, GitHubRepositoryReferenceSchema } from './github-repository-schemas.js';
+import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema, GitHubRepositoryReferenceSchema, WorkspacePromotionSchema } from './github-repository-schemas.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
 import { CodingRemediateActionSchema, CodingShipActionSchema } from './coding-actions.js';
 import { ApprovalItemIdSchema } from './approvals-api.js';
@@ -1113,6 +1113,8 @@ const schemas = {
     omitProjectEnvironment: z.literal(true).optional()
       .describe('With projectId, skip the environment the project pins, so no project secrets are injected.'),
     repositoryUrl: z.url().optional(), ref: gitArgument.optional(), idempotencyKey: optionalCreateKey,
+    promoteFrom: WorkspacePromotionSchema.optional()
+      .describe('Open a workspace for a repository you have been reading with github_read `repository`, checked out at the exact commit you read. Pass the read\'s `repositoryContext.githubRepositoryId` and a full commit SHA (`repository_info` `headSha` or a read\'s `commitSha`); `ref` optionally names the branch to keep checked out at that commit. The runner re-checks the grant and the repository identity before any record or clone exists: a renamed or transferred name fails with CONFLICT `REPOSITORY_MOVED:`, and a name that now resolves to another repository id with CONFLICT `REPOSITORY_ID_CHANGED:`. A promoted workspace receives no secrets, global ones included, unless confirmEnvironmentInjection is true. Mutually exclusive with repositoryUrl, repositories, and projectId.'),
     repositories: z.array(WorkspaceRepositoryInputSchema).min(1).max(MAX_WORKSPACE_REPOSITORIES_LIMIT).optional()
       .describe('Open a multi-repository workspace: one independent checkout per entry under `repos/<alias>/`. Mutually exclusive with repositoryUrl and ref.'),
     primaryRepositoryAlias: RepositoryAliasSchema.optional()
@@ -1138,7 +1140,11 @@ const schemas = {
     idleTtlSeconds: z.number().int().min(WORKSPACE_LIFECYCLE_BOUNDS.idleTtlSeconds.min).max(WORKSPACE_LIFECYCLE_BOUNDS.idleTtlSeconds.max).optional()
       .describe('Requested idle timeout in seconds, clamped to the granted lifetime. Omitted keeps the instance default idle timeout.')
   }).superRefine((input, context) => {
-    if (input.projectId === undefined && (input.repositoryUrl === undefined) === (input.repositories === undefined)) {
+    if (input.promoteFrom !== undefined) {
+      for (const field of ['repositoryUrl', 'repositories', 'projectId'] as const) {
+        if (input[field] !== undefined) context.addIssue({ code: 'custom', path: [field], message: `promoteFrom names the repository; do not combine it with ${field}` });
+      }
+    } else if (input.projectId === undefined && (input.repositoryUrl === undefined) === (input.repositories === undefined)) {
       context.addIssue({ code: 'custom', path: ['repositoryUrl'], message: 'provide either repositoryUrl or repositories, but not both' });
     }
     if (input.projectId !== undefined && input.repositoryUrl !== undefined && input.repositories !== undefined) {
@@ -1179,7 +1185,8 @@ const schemas = {
     if (input.fetchDepth !== undefined && input.shallowSince !== undefined) {
       context.addIssue({ code: 'custom', path: ['shallowSince'], message: 'choose either fetchDepth or shallowSince, not both' });
     }
-    if (Boolean(input.environmentId) !== Boolean(input.confirmEnvironmentInjection)) {
+    // A promoted open may confirm injection without an environment: that opts in to the global secrets alone.
+    if (input.environmentId ? !input.confirmEnvironmentInjection : (input.confirmEnvironmentInjection && input.promoteFrom === undefined)) {
       context.addIssue({ code: 'custom', path: ['confirmEnvironmentInjection'], message: 'environment injection requires an explicit environment selection and confirmation' });
     }
     const hasWorkspaceScope = input.toolkits.some((t) => t.scope === 'workspace');

@@ -42,7 +42,20 @@ export function parseGitHubRepositoryReference(value: string): GitHubRepositoryR
 export const GitHubRepositoryReferenceSchema = z.string().min(3).max(170)
   .refine((value) => parseGitHubRepositoryReference(value) !== undefined, 'repository must be "owner/name" or https://github.com/owner/name');
 
-const singleLineText = (max: number, label: string) => z.string().max(max)
+/**
+ * What a caller read with a github_read `repository` reference, handed to workspace_open so the checkout is
+ * the same repository (by GitHub's immutable numeric id) at the same commit.
+ */
+export const WorkspacePromotionSchema = z.object({
+  repository: GitHubRepositoryReferenceSchema.describe('The reference you read: "owner/name" or https://github.com/owner/name.'),
+  githubRepositoryId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+    .describe('The numeric repository id the read reported as repositoryContext.githubRepositoryId.'),
+  commitSha: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, 'commitSha must be a full lowercase commit SHA')
+    .describe('The full commit SHA you read: repository_info headSha, or a read\'s commitSha.')
+}).strict();
+export type WorkspacePromotion = z.infer<typeof WorkspacePromotionSchema>;
+
+const singleLineText =(max: number, label: string) => z.string().max(max)
   .refine((value) => !/[\0\r\n]/.test(value), `${label} cannot contain null bytes or line breaks`);
 
 /** A .gitignore template name from GitHub's catalog, such as `Node` or `C++`. */

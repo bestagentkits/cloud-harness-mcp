@@ -125,6 +125,7 @@ import { CONTENTS_PERMISSION_MISSING_REASON, type GitHubInstallationRecord, type
 import type { MetadataStore } from './metadata-store.js';
 import { OperationManager, type TrackedOperation } from './operation-manager.js';
 import { validateRepositoryUrl } from './repository-policy.js';
+import { assertPinnedCheckout, resolveWorkspacePromotion } from './workspace-promotion.js';
 import { cloneHistorySpec, fetchHistorySpec } from './git-history-spec.js';
 import {
   ActiveWorkspaceLimitReachedError,
@@ -442,6 +443,8 @@ export function computeWorkspaceOpenFingerprint(input: {
   ttlSeconds?: number | undefined;
   idleTtlSeconds?: number | undefined;
   projectId?: string | undefined;
+  promoteFrom?: { repository: string; githubRepositoryId: number; commitSha: string } | undefined;
+  confirmEnvironmentInjection?: boolean | undefined;
 }): string {
   const canonicalToolkits = [...(input.toolkits ?? [])].sort((a, b) =>
     toolkitSelectionIdentity(a).localeCompare(toolkitSelectionIdentity(b)));
@@ -471,6 +474,11 @@ export function computeWorkspaceOpenFingerprint(input: {
     ...(input.idleTtlSeconds !== undefined ? { idleTtlSeconds: input.idleTtlSeconds } : {}),
     // A project launch joins only when made, so a replay through another project is a different request.
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    // A promotion and its secret opt-in join only when made, so earlier replays keep matching.
+    ...(input.promoteFrom !== undefined ? {
+      promoteFrom: { repository: input.promoteFrom.repository, githubRepositoryId: input.promoteFrom.githubRepositoryId, commitSha: input.promoteFrom.commitSha },
+      confirmEnvironmentInjection: input.confirmEnvironmentInjection === true
+    } : {}),
     // A repository set joins only multi-repository requests, so single-repository replays keep matching.
     ...(input.repositories !== undefined ? {
       repositories: input.repositories.map((entry) => ({ url: entry.url, alias: entry.alias, ref: entry.ref ?? null, access: entry.access })),
@@ -2520,7 +2528,8 @@ export class WorkspaceService {
     repositoryUrl: URL,
     ref?: string,
     historySpec = '',
-    destination?: { hostPath: string; jobPath: string }
+    destination?: { hostPath: string; jobPath: string },
+    pinCommit?: string
   ): Promise<string> {
     const jobPath = record.workspacePath;
     const repositoryPath = destination?.hostPath ?? checkoutHostPath(record);
@@ -2558,6 +2567,8 @@ export class WorkspaceService {
       '--read-only', '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=64m', '--cap-drop', 'ALL',
       '--security-opt', 'no-new-privileges', '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
       '--env', 'HOME=/tmp/cloud-harness-home', '--env', 'GIT_CONFIG_NOSYSTEM=1', '--env', 'GIT_TERMINAL_PROMPT=0',
+      // Passed by environment so an older helper ignores it; the caller verifies HEAD afterwards.
+      ...(pinCommit ? ['--env', `CLOUD_HARNESS_PIN_COMMIT=${pinCommit}`] : []),
       '--volume', `${jobPath}:/job`,
       ...(cachePath ? ['--volume', `${cachePath}:/job/cache:ro`] : []),
       '--entrypoint', '/opt/harness/clone-helper.sh', this.config.executorImage,
@@ -2891,12 +2902,20 @@ export class WorkspaceService {
     // Skill sets are resolved before a record, clone, or container exists, so an unknown set, a stale
     // generation, or an unusable member refuses the launch instead of dropping the selection.
     const skillSetPlan = this.planSkillSets(ownerId, parsed.skillSets);
+    // A promotion re-checks the grant, the repository identity, and the commit before any record exists.
+    const promotion = parsed.promoteFrom === undefined ? undefined : await resolveWorkspacePromotion(
+      parsed.promoteFrom,
+      async (value) => await validateRepositoryUrl(value, this.config.allowedGitHosts),
+      async (repositoryUrl, sha) => await this.runBrokeredGitHubAction({ ownerId, repositoryUrl }, 'repository_info', [sha], undefined, { repositoryIdentity: true })
+    );
     await this.ensureCapacity(ownerId);
     const now = Date.now();
     const workspaceId = opaqueId('ws');
     const repositories = await this.openRepositorySet(workspaceId, parsed);
     const primary = repositories.find((entry) => entry.primary);
-    const url = await validateRepositoryUrl(primary?.repositoryUrl ?? parsed.repositoryUrl ?? '', this.config.allowedGitHosts);
+    const url = await validateRepositoryUrl(promotion?.repositoryUrl ?? primary?.repositoryUrl ?? parsed.repositoryUrl ?? '', this.config.allowedGitHosts);
+    // A promoted workspace receives secrets, global ones included, only when the caller confirmed them.
+    const injectSecrets = promotion === undefined || parsed.confirmEnvironmentInjection === true;
     if (parsed.ref?.startsWith('-')) throw new HarnessError('INVALID_INPUT', 'ref cannot start with a dash');
     // The lifecycle policy is snapshotted here: a later Settings change applies to workspaces opened after
     // it and never shortens or extends this one. The hard deadline is the granted lifetime: the request
@@ -2933,8 +2952,8 @@ export class WorkspaceService {
     if (project) this.metadata?.projectDefaults.bindWorkspace(ownerId, project.summary.projectId, workspaceId, now);
     try {
       let environment: Record<string, string> = {};
-      const hasGlobals = Boolean(this.metadata?.hasActiveGlobalSecrets(ownerId));
-      if (parsed.environmentId || hasGlobals) {
+      const hasGlobals = injectSecrets && Boolean(this.metadata?.hasActiveGlobalSecrets(ownerId));
+      if (injectSecrets && (parsed.environmentId || hasGlobals)) {
         try {
           const globalEnvelopes = this.metadata?.globalSecretEnvelopes(ownerId) ?? [];
           let envEnvelopes: Array<{ name: string; version: number; envelope: EncryptedSecret }> = [];
@@ -2984,7 +3003,10 @@ export class WorkspaceService {
       const historySpec = cloneHistorySpec(parsed.fetchDepth, parsed.shallowSince);
       let repositoryPath: string;
       if (repositories.length === 0) {
-        repositoryPath = await this.clone(record, url, parsed.ref, historySpec);
+        repositoryPath = await this.clone(record, url, parsed.ref, historySpec, undefined, promotion?.commitSha);
+        if (promotion) {
+          assertPinnedCheckout(await this.runCheckoutGit(record, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], 8_192), promotion.commitSha);
+        }
         if (workspaceBundles.length > 0) {
           await this.applyWorkspaceToolkitPatches(record, workspaceBundles, repositoryPath);
         }
@@ -3026,6 +3048,7 @@ export class WorkspaceService {
         data: {
           ...this.withOpenedLifetime(this.publicWorkspaceRecord(active), active, parsed),
           ...(guidance ? { repositoryContext: repositoryGuidanceSummary(guidance.snapshot) } : {}),
+          ...(promotion ? { promotedFrom: { ...promotion, secretInjectionConfirmed: injectSecrets } } : {}),
           ...projectData
         },
         truncated: false

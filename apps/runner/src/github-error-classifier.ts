@@ -184,6 +184,8 @@ const CLASSIFIER_RULES: readonly ClassifierRule[] = [
       /Could not resolve to an issue or pull request/i,
       /no pull requests found/i,
       /no issues found/i,
+      // The commits API answers a revision that names no commit with 422 "No commit found for SHA".
+      /No commit found for SHA/i,
       /not found/i
     ]
   },

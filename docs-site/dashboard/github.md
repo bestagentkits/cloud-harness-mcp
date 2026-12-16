@@ -274,6 +274,17 @@ Accounts under **No App installation you can reach covers these accounts** are y
 
 AI clients get the same list from the `github_repositories_list` tool; see the [tool reference](/reference/tools).
 
+## Explore a repository without a workspace
+
+**Explore** on a repository row opens a read-only explorer above the list. It reads straight from GitHub through the same repository reads AI clients get from `github_read` with `repository`, so browsing starts no workspace, clone, or container. Your GitHub grant is checked again on every read.
+
+- **One commit.** The explorer first reads the repository's default branch and pins its commit; the header shows the branch, the short commit, and the visibility. Every directory and file you open is read at that commit, so the view stays consistent even if someone pushes meanwhile. Close and reopen the explorer to pick up newer commits.
+- **Files.** Click a directory to open it, and use the path above the list to go back. The top level comes from one listing of the whole tree (at most 10,000 entries, and less for very long paths). GitHub lists the tree depth first, so in a very large repository that listing can stop before later top-level directories; the explorer then says so, and you can open any directory by typing its path. Every other directory is listed exactly, one level at a time. Text files show as plain text, a page at a time, with **Load more** for long files. Binary files, files over 4 MiB, symbolic links (never followed), and submodules are named but not shown.
+- **Code search.** Search runs only when you press **Search**, because GitHub allows only a few code searches a minute. GitHub searches the default branch only and skips some files, so results are not pinned to the explorer's commit and a missing match is not proof the text is absent. Click a result to read that file at the pinned commit. When GitHub rate limits a read, the explorer says to wait.
+- **Open workspace at this commit** opens a workspace for the repository checked out at exactly the commit you were browsing, using `workspace_open` with `promoteFrom`. The workspace receives no secrets, not even your global secrets. If the repository was renamed, transferred, or replaced since you opened the explorer, the open is refused; close and reopen the explorer, then try again.
+
+Nothing the explorer reads is stored in the browser beyond the page's memory.
+
 ---
 
 ## Step 7: Verify Private Repository Access

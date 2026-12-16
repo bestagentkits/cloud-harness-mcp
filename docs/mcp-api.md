@@ -2655,7 +2655,8 @@ concurrency small: the runner does not queue or limit parallel calls.
     was measured: the fake helper has no container start or network cost, so
     any figure from it would mean nothing. The saving is per container start
     plus per identity round trip, and should be measured on a real host before
-    any latency figure is quoted.
+    any latency figure is quoted, with the procedure in
+    [operations](operations.md#measuring-repository-context-read-latency).
 - **Repository-context reads.** `github_read` also takes `repository`
   (`owner/name` or `https://github.com/owner/name[.git]`) in place of
   `workspaceId` and `repositoryId`; combining them fails validation. Every read
@@ -2701,6 +2702,36 @@ concurrency small: the runner does not queue or limit parallel calls.
     workspace repository (`FORBIDDEN`). `github_action` does not accept it.
     For a workspace, `workspace_capabilities.githubActions.repositoryReference`
     is `true` where the runner supports it; local mode returns `NOT_SUPPORTED`.
+  - **Promoting a read into a workspace.** When reading is not enough, call
+    `workspace_open` with `promoteFrom: { repository, githubRepositoryId,
+    commitSha }` instead of `repositoryUrl`: the reference you read, the
+    `repositoryContext.githubRepositoryId` it reported, and the full commit SHA
+    you read (`repository_info` `headSha`, or a read's `commitSha`). It cannot
+    be combined with `repositoryUrl`, `repositories`, or `projectId`; `ref`
+    optionally names the branch to keep checked out. Before any workspace
+    record, clone, or executor exists, the runner runs one brokered
+    `repository_info` read at that commit, with the same grant re-check and
+    identity preflight as every repository-context read: a renamed or
+    transferred name fails with `CONFLICT` `REPOSITORY_MOVED:`, a name that now
+    resolves to another numeric id fails with `CONFLICT`
+    `REPOSITORY_ID_CHANGED:`, a repository without a grant fails with
+    `REPOSITORY_OPERATION_NOT_AUTHORIZED`, and an unknown commit fails with
+    `NOT_FOUND`. The clone helper then moves the cloned branch to that commit
+    (fetching it when the branch has moved on since the read). The
+    remote-tracking branch keeps the remote's real tip, so when the branch has
+    moved on, `git_status` reports the checkout as behind it (or, in a shallow
+    clone that cannot prove ancestry, diverged). The runner
+    checks the checkout's `HEAD` before the executor starts. A checkout at any
+    other commit, which is what an executor image older than the pin produces,
+    fails the open with a retryable `UNAVAILABLE` and removes it. A promoted
+    workspace receives no secrets, global secrets included, unless the request
+    sets `confirmEnvironmentInjection: true` (with `environmentId` for an
+    environment, or alone for the global secrets). The result carries
+    `promotedFrom` (`provider`, `fullName`, `repositoryUrl`,
+    `githubRepositoryId`, `commitSha`, `secretInjectionConfirmed`); an
+    idempotent replay returns the workspace without it. The promotion joins
+    the idempotency fingerprint, so a key reused with another commit is a
+    `CONFLICT`. Local mode refuses `workspace_open` altogether.
 - `github_action` executes authenticated GitHub CLI actions (`pr_list`, `pr_view`,
   `pr_create`, `pr_update`, `pr_comment`, `pr_review`, `pr_review_comment`, `pr_review_reply`,
   `pr_review_thread_resolve`, `pr_review_thread_unresolve`, `pr_reviewers_request`,
