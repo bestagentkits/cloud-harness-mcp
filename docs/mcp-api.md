@@ -1441,6 +1441,20 @@ The Dashboard keeps the owner's decisions:
 the UTC day and month windows (settled, reserved, and unreconciled estimates)
 and the policies that bound them, optionally narrowed to one `period`.
 
+### Runtime accounts and admission (not yet exposed)
+
+[ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md) defines
+account connections, account pools, quota observations and admission
+decisions. Their schemas live in
+[`packages/contracts/src/runtime-accounts.ts`](../packages/contracts/src/runtime-accounts.ts)
+and are internal for now. No MCP tool accepts or returns them yet, and every
+rollout flag defaults off, so model profiles still bind one `credentialId`
+and agents start exactly as described above. The schemas carry no secret
+values; a connection only references a stored credential by id. The account
+reason codes there are proposals to the run lifecycle reason registry (#416),
+not a separate registry. This section will be replaced by tool documentation
+when a phase exposes these records over MCP.
+
 ### Repository guidance bootstrap
 
 Repositories ship guidance for coding agents (`AGENTS.md`, `CLAUDE.md`,
