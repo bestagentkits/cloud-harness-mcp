@@ -158,6 +158,7 @@ regression unless it appears below as unexplained.
 | `apps/runner/test/package-builder.test.ts`: release tree verification and the three apply builds that verify a release | Symlinks, POSIX mode and execute bits, setuid and sticky bits, and FIFOs |
 | `apps/runner/test/tree-digest.test.ts`: nested tree and multi-MiB file | Symlinks and POSIX mode bits |
 | `apps/runner/test/runtime-credentials.test.ts`: tightening a widened native credential home to 0700 | POSIX mode bits; the broker skips its uid and mode checks on Windows |
+| `apps/runner/test/runtime-credentials.test.ts`: handing only the mounted native home to the agent uid | Needs POSIX ownership and a root runner (only root can chown), so it also skips on non-root Linux; the production runner runs as root |
 | `apps/runner/test/worker-close-check.test.ts`: newline worktree path | Windows file names cannot contain a newline |
 | `apps/runner/test/worker-checkpoint.test.ts`, `apps/runner/test/workspace-emergency-checkpoint.test.ts`, `apps/runner/test/workspace-checkpoint-output-cap.test.ts` (whole files) | Symlink fixtures, `/dev/null` as the empty tree source, POSIX checkout paths in the helper volume, and a fake `docker` program started through its shebang |
 | `apps/runner/test/skill-extension-service.test.ts`: file name that is not UTF-8 | NTFS stores file names as UTF-16, so such a name cannot be created |

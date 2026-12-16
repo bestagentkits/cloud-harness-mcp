@@ -44,6 +44,22 @@ instead of copying behavior, defaults, command inventories, or configuration.
   exception is an operator-created GitHub runtime secret (`GH_TOKEN` or
   `GITHUB_TOKEN`), which is an explicit owner opt-in for authenticating the
   workspace `gh` CLI and is recorded in `docs/security-model.md`.
+- Native subscription login (ADR 0015 decision 6b, ADR 0016 section 1a) is the
+  second owner opt-in credential exception. It is off by default, enabled per
+  runtime (`AGENT_CODEX_NATIVE_LOGIN_ENABLED`,
+  `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED`), and only on a self-hosted
+  instance once ADR 0016's open questions are closed for that provider and CLI
+  version. The caller's own connection's home, resolved by the
+  `CredentialBroker`, is mounted only into the agent container running that
+  connection's session. It is never mounted into a workspace executor, tool
+  sandbox, helper or another session, and never appears in logs, traces,
+  results, run records or the browser. That container reaches only the
+  provider's hosts, through its own attested allowlist proxy. The proxy fails
+  closed with `DEPENDENCY_EGRESS_UNAVAILABLE` and never falls back to the
+  gateway, `dependency-access` or a raw bridge. Repository code that runs in
+  that agent container can read the login for the session's lifetime, and the
+  owner accepts that exposure by opting in. Keep this bullet and the matching
+  `docs/security-model.md` section in step.
 - Preserve the executor restrictions and resource bounds owned by
   `apps/runner/src/workspace-service.ts`. `dependency-access` is the
   owner-approved shipped network default and `network-none` remains the isolation

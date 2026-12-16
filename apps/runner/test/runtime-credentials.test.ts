@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, statSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readdirSync, mkdirSync, statSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
@@ -213,6 +213,21 @@ describe('native credential homes', () => {
       .toMatchObject({ code: 'NOT_FOUND' });
   });
 
+  it('reports a home it cannot create as UNAVAILABLE without naming the path', () => {
+    const context = setup({ native: true });
+    const connection = connectNative(context);
+    // The home root's parent is a file, so creating the root fails with a path-bearing ENOTDIR.
+    writeFileSync(context.nativeHomeRoot, 'not a directory');
+    const broker = new CredentialBroker({
+      connections: context.connections, credentials: context.models, nativeHomeRoot: join(context.nativeHomeRoot, 'runtime-homes'),
+      flags: RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { 'claude-code': true } })
+    });
+    const error = captureError(() => broker.materializeNativeHome(context.owner, connection.connectionId, 'claude-code'));
+    expect(error).toMatchObject({ code: 'UNAVAILABLE' });
+    expect(error.message).not.toContain('runtime-homes');
+    expect(JSON.stringify({ ...error, message: error.message })).not.toContain('runtime-homes');
+  });
+
   it('removes only the connection\'s own home on revoke and delete', () => {
     const context = setup({ native: true });
     const first = connectNative(context);
@@ -352,5 +367,54 @@ describe('native credential homes', () => {
     const connection = connectNative(context);
     mkdirSync(context.nativeHomeRoot);
     expect(() => context.broker.delete(context.owner, connection.connectionId, 1)).not.toThrow();
+  });
+
+  it('gives a run the home of a signed-in connection only, and never another owner\'s', () => {
+    const context = setup({ native: true });
+    const connection = connectNative(context);
+    // A login still pending can be signed into, but no noninteractive run can use it.
+    expect(captureError(() => context.broker.nativeHomeForRun(context.owner, connection.connectionId, 'claude-code')))
+      .toMatchObject({ code: 'AUTHORIZATION_REQUIRED' });
+    context.connections.recordCheck(context.owner, connection.connectionId, 'active', true);
+    const home = context.broker.nativeHomeForRun(context.owner, connection.connectionId, 'claude-code');
+    expect(home.homePath.startsWith(context.nativeHomeRoot)).toBe(true);
+    expect(home.homePath.endsWith(join(connection.connectionId, 'claude-code'))).toBe(true);
+    expect(captureError(() => context.broker.nativeHomeForRun(context.other, connection.connectionId, 'claude-code')))
+      .toMatchObject({ code: 'NOT_FOUND' });
+    expect(captureError(() => context.broker.nativeHomeForRun(context.owner, connection.connectionId, 'codex')))
+      .toMatchObject({ code: 'FEATURE_DISABLED' });
+    context.broker.revoke(context.owner, connection.connectionId, 1);
+    expect(captureError(() => context.broker.nativeHomeForRun(context.owner, connection.connectionId, 'claude-code')))
+      .toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it.skipIf(isWindows || process.getuid?.() === 0 || process.getuid?.() === 10001)('refuses a non-root runner before creating the agent\'s home', () => {
+    const base = setup({ native: true });
+    const broker = new CredentialBroker({
+      connections: base.connections, credentials: base.models, nativeHomeRoot: base.nativeHomeRoot,
+      flags: RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { 'claude-code': true } }), homeOwner: { uid: 10001, gid: 10001 }
+    });
+    const connection = connectNative(base);
+    base.connections.recordCheck(base.owner, connection.connectionId, 'active', true);
+    expect(captureError(() => broker.nativeHomeForRun(base.owner, connection.connectionId, 'claude-code')))
+      .toMatchObject({ code: 'UNAVAILABLE' });
+    expect(readdirSync(base.nativeHomeRoot, { recursive: true }).some((entry) => String(entry).endsWith('claude-code'))).toBe(false);
+  });
+
+  it.skipIf(isWindows || process.getuid?.() !== 0)('hands only the mounted home to the agent uid, keeping every ancestor the runner\'s', () => {
+    const base = setup({ native: true });
+    const broker = new CredentialBroker({
+      connections: base.connections, credentials: base.models, nativeHomeRoot: base.nativeHomeRoot,
+      flags: RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { 'claude-code': true } }), homeOwner: { uid: 10001, gid: 10001 }
+    });
+    const connection = connectNative(base);
+    base.connections.recordCheck(base.owner, connection.connectionId, 'active', true);
+    const home = broker.nativeHomeForRun(base.owner, connection.connectionId, 'claude-code');
+    expect(statSync(home.homePath)).toMatchObject({ uid: 10001, gid: 10001 });
+    expect(statSync(home.homePath).mode & 0o777).toBe(0o700);
+    expect(statSync(join(home.homePath, '..')).uid).toBe(0);
+    expect(statSync(base.nativeHomeRoot).uid).toBe(0);
+    // Resolving again accepts the handed-over home.
+    expect(broker.nativeHomeForRun(base.owner, connection.connectionId, 'claude-code').homePath).toBe(home.homePath);
   });
 });

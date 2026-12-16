@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, type Stats } from 'node:fs';
+import { chmodSync, chownSync, lstatSync, mkdirSync, realpathSync, rmSync, type Stats } from 'node:fs';
 import { dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { inspect } from 'node:util';
 import {
@@ -100,6 +100,12 @@ export interface CredentialBrokerOptions {
   nativeHomeRoot: string;
   flags?: RuntimeAccountFlags | undefined;
   verifier?: RuntimeCredentialVerifier | undefined;
+  /**
+   * The uid and gid the agent container runs the CLI as. Only the per-runtime home directory, the one
+   * mounted into that connection's agent container, is handed to it; every ancestor stays the runner's.
+   * Absent keeps the whole tree runner-owned.
+   */
+  homeOwner?: { uid: number; gid: number } | undefined;
 }
 
 function refused(code: 'AUTHORIZATION_REQUIRED' | 'FORBIDDEN', message: string): HarnessError {
@@ -120,11 +126,13 @@ function assertUsable(connection: AccountConnection, runtimeKind: AccountRuntime
  * owner's connection on every call, so a revocation applies to the next run at once.
  */
 export class CredentialBroker {
+  private readonly endedListeners = new Set<(principalId: string, connectionId: string) => void>();
   private readonly connections: RuntimeAccountConnectionStore;
   private readonly credentials: ModelCredentialResolver;
   private readonly nativeHomeRoot: string;
   private readonly flags: RuntimeAccountFlags;
   private readonly verifier: RuntimeCredentialVerifier;
+  private readonly homeOwner: { uid: number; gid: number } | undefined;
 
   constructor(options: CredentialBrokerOptions) {
     if (!isAbsolute(options.nativeHomeRoot)) throw new Error('native credential home root must be an absolute path');
@@ -133,6 +141,11 @@ export class CredentialBroker {
     this.nativeHomeRoot = options.nativeHomeRoot;
     this.flags = options.flags ?? RuntimeAccountFlagsSchema.parse({});
     this.verifier = options.verifier ?? {};
+    if (options.homeOwner !== undefined
+      && (!Number.isSafeInteger(options.homeOwner.uid) || options.homeOwner.uid < 1 || !Number.isSafeInteger(options.homeOwner.gid) || options.homeOwner.gid < 1)) {
+      throw new Error('native credential home owner must be a non-root uid and gid');
+    }
+    this.homeOwner = options.homeOwner;
   }
 
   /** Resolves an API-key connection for the Model Gateway. The result must stay runner-side. */
@@ -177,11 +190,37 @@ export class CredentialBroker {
     // A home may be produced while the login is still pending, so the CLI can sign in into it,
     // but never for a revoked or disabled connection.
     assertUsable(connection.status === 'auth_required' ? { ...connection, status: 'active' } : connection, runtime);
+    return this.home(principalId, connection, runtime);
+  }
+
+  /**
+   * The credential home a noninteractive run of this connection mounts. Unlike
+   * `materializeNativeHome`, the connection must already be signed in: a run cannot answer a login
+   * prompt. Checked against the caller's ownership on every call, so another principal's connection
+   * reads as NOT_FOUND and a revocation applies to the next run at once.
+   */
+  nativeHomeForRun(principalId: string, connectionId: string, runtime: ManagedCliRuntimeId): NativeCredentialHome {
+    this.assertNativeEnabled(runtime);
+    const connection = this.connections.get(principalId, connectionId);
+    if (connection.authMode !== 'native-subscription') {
+      throw new HarnessError('INVALID_INPUT', 'runtime account connection does not use a native subscription', 400, false);
+    }
+    assertUsable(connection, runtime);
+    return this.home(principalId, connection, runtime);
+  }
+
+  private home(principalId: string, connection: AccountConnection, runtime: ManagedCliRuntimeId): NativeCredentialHome {
     const homePath = join(this.connectionHome(principalId, connection.connectionId), runtime);
-    this.ensurePrivateDirectory(this.nativeHomeRoot);
-    this.ensurePrivateDirectory(this.ownerHome(principalId));
-    this.ensurePrivateDirectory(dirname(homePath));
-    this.ensurePrivateDirectory(homePath);
+    try {
+      this.ensurePrivateDirectory(this.nativeHomeRoot);
+      this.ensurePrivateDirectory(this.ownerHome(principalId));
+      this.ensurePrivateDirectory(dirname(homePath));
+      this.ensurePrivateDirectory(homePath, this.homeOwner);
+    } catch (error) {
+      // Filesystem errors carry the home path in their message; never let it reach a caller or a record.
+      if (error instanceof HarnessError) throw error;
+      throw new HarnessError('UNAVAILABLE', 'the native credential home is not available', 503, false);
+    }
     return { connectionId: connection.connectionId, grantRevision: connection.grantRevision, runtime, homePath };
   }
 
@@ -224,8 +263,20 @@ export class CredentialBroker {
    * Revokes the connection for every later run, then removes its native home. The revocation
    * stands even when the removal fails; the result says so and `cleanupNativeHome` retries it.
    */
+  /** Registers a callback run after a connection is revoked or deleted, so running agents on it end. */
+  onConnectionEnded(listener: (principalId: string, connectionId: string) => void): void {
+    this.endedListeners.add(listener);
+  }
+
+  private notifyEnded(principalId: string, connectionId: string): void {
+    for (const listener of this.endedListeners) {
+      try { listener(principalId, connectionId); } catch { /* one listener's failure never undoes the revocation */ }
+    }
+  }
+
   revoke(principalId: string, connectionId: string, expectedGrantRevision: number): RuntimeConnectionRevocation {
     const revoked = this.connections.revoke(principalId, connectionId, expectedGrantRevision);
+    this.notifyEnded(principalId, revoked.connectionId);
     try {
       this.removeNativeHome(principalId, revoked.connectionId);
       return { connection: revoked, cleanupPending: false };
@@ -246,6 +297,7 @@ export class CredentialBroker {
     const current = this.connections.getAtRevision(principalId, connectionId, expectedGrantRevision);
     this.removeNativeHome(principalId, current.connectionId);
     this.connections.delete(principalId, connectionId, expectedGrantRevision);
+    this.notifyEnded(principalId, current.connectionId);
   }
 
   private assertNativeEnabled(runtime: ManagedCliRuntimeId): void {
@@ -272,20 +324,40 @@ export class CredentialBroker {
     return join(this.ownerHome(principalId), AccountConnectionIdSchema.parse(connectionId));
   }
 
-  private ensurePrivateDirectory(path: string): void {
+  private ensurePrivateDirectory(path: string, owner?: { uid: number; gid: number }): void {
+    if (owner !== undefined && posixOwnership() && process.getuid!() !== 0 && process.getuid!() !== owner.uid) {
+      // A non-root runner cannot hand the home to the agent uid, and the CLI could not write it.
+      throw new HarnessError('UNAVAILABLE', 'the runner cannot hand a native credential home to the agent container; run the runner as root', 503, false);
+    }
+    let created = false;
     try {
       mkdirSync(path, { mode: 0o700 });
+      created = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
-    this.assertPrivateDirectory(path, lstatSync(path));
+    // Only a directory this call just created is handed over; an existing one must already be
+    // owned as expected, so a planted directory is never adopted.
+    if (created && owner !== undefined && posixOwnership() && process.getuid!() === 0) {
+      const stats = lstatSync(path);
+      if (stats.isSymbolicLink() || !stats.isDirectory()) {
+        throw new HarnessError('INTERNAL_ERROR', 'native credential home is not a private directory', 500, false);
+      }
+      try {
+        chownSync(path, owner.uid, owner.gid);
+      } catch {
+        throw new HarnessError('UNAVAILABLE', 'the native credential home could not be handed to the agent container', 503, false);
+      }
+    }
+    this.assertPrivateDirectory(path, lstatSync(path), owner?.uid);
   }
 
   private isPrivateHome(principalId: string, connectionId: string, runtime: ManagedCliRuntimeId): boolean {
     const owner = this.ownerHome(principalId);
     const connection = join(owner, connectionId);
     try {
-      for (const path of [this.nativeHomeRoot, owner, connection, join(connection, runtime)]) this.assertPrivateDirectory(path, lstatSync(path));
+      for (const path of [this.nativeHomeRoot, owner, connection]) this.assertPrivateDirectory(path, lstatSync(path));
+      this.assertPrivateDirectory(join(connection, runtime), lstatSync(join(connection, runtime)), this.homeOwner?.uid);
       return true;
     } catch {
       return false;
@@ -294,16 +366,17 @@ export class CredentialBroker {
 
   /**
    * Fails closed unless the path is a real directory, never a symlink. On POSIX it must also be
-   * owned by the runner's uid with mode 0700: a wider mode on our own directory is tightened, and
-   * a directory owned by anyone else is refused. Windows has no uid or mode bits to check, so
-   * only the directory and symlink checks apply there.
+   * owned by the expected uid (the runner's, or the agent's for a mounted home) with mode 0700: a
+   * wider mode on such a directory is tightened, and a directory owned by anyone else is refused.
+   * Windows has no uid or mode bits to check, so only the directory and symlink checks apply there.
    */
-  private assertPrivateDirectory(path: string, stats: Stats): void {
+  private assertPrivateDirectory(path: string, stats: Stats, expectedUid?: number): void {
     if (stats.isSymbolicLink() || !stats.isDirectory()) {
       throw new HarnessError('INTERNAL_ERROR', 'native credential home is not a private directory', 500, false);
     }
-    if (process.platform === 'win32' || typeof process.getuid !== 'function') return;
-    if (stats.uid !== process.getuid()) {
+    if (!posixOwnership()) return;
+    const runnerUid = process.getuid!();
+    if (stats.uid !== (expectedUid !== undefined && runnerUid === 0 ? expectedUid : runnerUid)) {
       throw new HarnessError('INTERNAL_ERROR', 'native credential home is not owned by the runner', 500, false);
     }
     if ((stats.mode & 0o777) !== 0o700) {
@@ -342,4 +415,9 @@ export class CredentialBroker {
     }
     rmSync(resolved, { recursive: true, force: false });
   }
+}
+
+/** Whether uid and mode bits exist to check here; Windows has neither. */
+function posixOwnership(): boolean {
+  return process.platform !== 'win32' && typeof process.getuid === 'function';
 }

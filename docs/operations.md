@@ -514,6 +514,27 @@ stay but no longer say which CLI ran them; none of them was continuable. Every
 deeper downgrade runs this check first. Turn `AGENT_CODEX_RUNTIME_ENABLED` and
 `AGENT_CLAUDE_CODE_RUNTIME_ENABLED` off before rolling back.
 
+The `agent_run_records` table, which holds each managed CLI run's version,
+adapter revision, credential mode and connection id, is additive: an older
+runner ignores it, and nothing needs to be rolled back.
+
+### Native login credential homes
+
+With a native login flag on, `AGENT_NATIVE_LOGIN_HOME_ROOT` (default
+`/var/lib/cloud-harness/runtime-homes`) holds provider logins, one directory
+per connection and runtime.
+
+- Treat it like the secret keyring: exclude it from shared backups, and never
+  copy it into a support bundle.
+- Revoking or deleting a connection removes that connection's home. To retire
+  the mode, turn both `AGENT_*_NATIVE_LOGIN_ENABLED` flags off, restart the
+  runner, then remove the directory's contents.
+- The runner also creates the `AGENT_NATIVE_LOGIN_EGRESS_NETWORK` bridge, and
+  one `<agent container>-egress` proxy container per running native-login
+  agent. Agent cleanup and startup reconciliation remove the proxies by label.
+  The bridge stays and can be removed with `docker network rm` once no
+  native-login agent runs.
+
 ## Revision pricing columns rollback
 
 Revision cache prices, long-prompt tiers, and price provenance are columns added in place

@@ -1050,6 +1050,13 @@ describe('contracts', () => {
     for (const mode of ['npm install', 'scripts', '', 'LOCKFILE']) {
       expect(TOOL_SCHEMA_BY_NAME.agent_spawn.safeParse({ ...spawnBase, dependencyBootstrap: mode }).success, mode).toBe(false);
     }
+    // accountConnectionId is optional with no default; only an opaque connection id is accepted.
+    expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse(spawnBase)).not.toHaveProperty('accountConnectionId');
+    const accountConnectionId = `acct_${'a'.repeat(24)}`;
+    expect(TOOL_SCHEMA_BY_NAME.agent_spawn.parse({ ...spawnBase, runtime: 'codex', accountConnectionId })).toMatchObject({ accountConnectionId });
+    for (const value of ['', 'acct_', 'pool_aaaaaaaaaaaaaaaaaaaaaaaa', '/var/lib/cloud-harness/runtime-homes', `acct_${'a'.repeat(24)}/../x`]) {
+      expect(TOOL_SCHEMA_BY_NAME.agent_spawn.safeParse({ ...spawnBase, accountConnectionId: value }).success, value).toBe(false);
+    }
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, agentId })).not.toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, idempotencyKey: 'spawn-key-1234' })).not.toThrow();
     expect(() => TOOL_SCHEMA_BY_NAME.agent_status.parse({ workspaceId, agentId, idempotencyKey: 'spawn-key-1234' })).toThrow();
