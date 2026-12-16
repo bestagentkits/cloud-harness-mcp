@@ -3,10 +3,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { ModelProfileIdSchema, RunnerAgentsConfigSchema, buildRepositoryGuidanceSnapshot, type RunnerOperation } from '@cloud-harness/contracts';
+import { ModelProfileIdSchema, RunnerAgentsConfigSchema, buildRepositoryGuidanceSnapshot, type RunnerAgentsConfig, type RunnerOperation } from '@cloud-harness/contracts';
 import { createHash, randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentManager, type AgentManagerDependencies } from '../src/agent-manager.js';
+import { AgentManager, modelApiForMode, type AgentManagerDependencies } from '../src/agent-manager.js';
 import { DurableCleanupError, DurableSessionStore } from '../src/durable-session-store.js';
 import { piCodingAdapter, piDurableAdapter } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
@@ -2264,6 +2264,57 @@ describe('AgentManager agent runtime registry', () => {
     expect((status.data as { session?: { continuable?: boolean } }).session?.continuable ?? false).toBe(false);
     await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
     await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('"type":"cancel"'));
+  });
+
+  it('resolves a profile without an apiMode as chat completions for every engine', async () => {
+    // Built directly, as the Docker e2e config is, so the schema default never fills apiMode in.
+    const unparsed = { ...agentsConfig, profiles: agentsConfig.profiles.map((profile) => { const legacy: Partial<typeof profile> = { ...profile }; delete legacy.apiMode; return legacy; }) } as unknown as RunnerAgentsConfig;
+    expect(unparsed.profiles[0]).not.toHaveProperty('apiMode');
+    expect(modelApiForMode(undefined)).toBe('openai-completions');
+    const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
+    const pi = [piCodingAdapter({ sessionPersistenceEnabled: false }), piDurableAdapter(sessions, { durableRuntimeEnabled: true })];
+    for (const engine of pi) expect(engine.capabilities.modelApis).toContain(modelApiForMode(undefined));
+    const runtimes = new AgentRuntimeRegistry([
+      ...pi,
+      ...managedCliAdapters({ enabled: { codex: true, 'claude-code': true }, readVersion: async () => '2.1.348 (Claude Code)' })
+    ], 'pi-coding');
+    const { manager, record, launcher } = setup('network-none', unparsed, undefined, { runtimes, durableSessions: sessions });
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { runtime: 'claude-code', idempotencyKey: 'claude-spawn-key' })))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/speaks anthropic-messages and the profile uses openai-completions/) });
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    const chunks: Buffer[] = [];
+    launcher.inputs[0]!.on('data', (chunk: Buffer) => chunks.push(chunk));
+    await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('"type":"start"'));
+    expect(JSON.parse(Buffer.concat(chunks).toString('utf8').split('\n')[0]!)).toMatchObject({ type: 'start', model: { api: 'openai-completions' } });
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
+  });
+
+  it('starts Claude Code on an Anthropic Messages profile and refuses that profile to the Pi engine', async () => {
+    const config = RunnerAgentsConfigSchema.parse({
+      ...agentsConfig,
+      profiles: agentsConfig.profiles.map((profile) => ({ ...profile, apiMode: 'messages' }))
+    });
+    const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
+    const runtimes = new AgentRuntimeRegistry([
+      piCodingAdapter({ sessionPersistenceEnabled: false }),
+      piDurableAdapter(sessions, { durableRuntimeEnabled: false }),
+      ...managedCliAdapters({ enabled: { codex: false, 'claude-code': true }, readVersion: async () => '2.1.348 (Claude Code)' })
+    ], 'pi-coding');
+    const { manager, record, launcher, repository } = setup('network-none', config, undefined, { runtimes, durableSessions: sessions });
+    await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { idempotencyKey: 'pi-spawn-key' })))
+      .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/speaks openai-completions, openai-responses and the profile uses anthropic-messages/) });
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'pi-spawn-key')).toBeUndefined();
+    expect(launcher.launches).toHaveLength(0);
+
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { runtime: 'claude-code' }));
+    const agentId = await waitForRunning(manager, record);
+    const chunks: Buffer[] = [];
+    launcher.inputs[0]!.on('data', (chunk: Buffer) => chunks.push(chunk));
+    await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('"type":"start"'));
+    const start = JSON.parse(Buffer.concat(chunks).toString('utf8').split('\n')[0]!) as Record<string, unknown>;
+    expect(start).toMatchObject({ type: 'start', runtime: 'claude-code', model: { api: 'anthropic-messages' } });
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
   });
 
   it('projects and finishes an agent whose stored runtime this release does not know, as before', async () => {

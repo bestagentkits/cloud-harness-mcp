@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { classifyModelError, projectAgentEvent, turnOutcome } from '../src/events.js';
+import { classifyCliError } from '../src/managed-cli/cli-events.js';
 import { SafeEventSchema } from '../src/protocol-schemas.js';
 import { createRedactor } from '../src/redaction.js';
 
@@ -91,5 +92,16 @@ describe('compaction notices', () => {
     expect(projected).toMatchObject({ kind: 'notice' });
     expect(JSON.stringify(projected)).toContain('context compaction failed (threshold)');
     expect(JSON.stringify(projected)).not.toContain('lease-secret-value');
+  });
+});
+
+describe('managed CLI error classes', () => {
+  it.each([
+    // What the pinned Claude Code prints for the gateway's budget refusal.
+    ['API Error: Request rejected (429) · model_cost_budget_exhausted: cost budget exhausted: requested 10, remaining 0 of 100', 'budget'],
+    ['API Error: Request rejected (429) · rate limit reached', 'rate_limit'],
+    ['API Error: 401 invalid_gateway_lease', 'auth']
+  ])('classifies %s as %s', (message, expected) => {
+    expect(classifyCliError(message)).toBe(expected);
   });
 });

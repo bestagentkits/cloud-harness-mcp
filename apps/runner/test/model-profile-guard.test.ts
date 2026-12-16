@@ -22,6 +22,7 @@ function revision(overrides: Partial<GuardedRevision> = {}): GuardedRevision {
     credentialId: 'cred_00000000000000000000000000000001',
     model: 'vendor/model',
     upstreamUrl: 'https://api.openai.com/v1/chat/completions',
+    apiMode: 'chat-completions',
     pricing: { inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000 },
     priceProvenance: DEFAULT_USER_PRICE_PROVENANCE,
     limits: { maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
@@ -148,6 +149,10 @@ describe('profile escalation classifier', () => {
     expect(guard(typed(toOpenAi), typed(fromOpenRouter), 'openrouter', 'openai')).toEqual(['credential_changed']);
     // Without the current provider both sides resolve as the next one, which hides the drop.
     expect(guard(typed(fromOpenRouter), typed(toOpenAi), 'openai')).toEqual(['credential_changed']);
+    // Leaving the Anthropic Messages route lowers an unstated write from twice the input to the input.
+    const onMessages = typed(revision({ apiMode: 'messages' }));
+    expect(guard(onMessages, typed(revision()), 'anthropic')).toEqual(['price_lowered']);
+    expect(guard(typed(revision()), onMessages, 'anthropic')).toEqual([]);
   });
 
   it('fails closed for an update with no readable current revision', () => {

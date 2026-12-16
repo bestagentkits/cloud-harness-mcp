@@ -31,6 +31,7 @@ describe('model provider registry', () => {
     expect(resolveProviderUpstreamUrl('openai', 'responses')).toBe('https://api.openai.com/v1/responses');
     expect(resolveProviderUpstreamUrl('openrouter', 'chat-completions')).toBe('https://openrouter.ai/api/v1/chat/completions');
     expect(resolveProviderUpstreamUrl('anthropic', 'chat-completions')).toBe('https://api.anthropic.com/v1/chat/completions');
+    expect(resolveProviderUpstreamUrl('anthropic', 'messages')).toBe('https://api.anthropic.com/v1/messages');
     expect(resolveProviderUpstreamUrl('deepseek', 'chat-completions')).toBe('https://api.deepseek.com/chat/completions');
     expect(resolveProviderUpstreamUrl('opencode-go', 'chat-completions')).toBe('https://opencode.ai/inference/go/openai/v1/chat/completions');
     expect(resolveProviderUpstreamUrl('opencode-go', 'responses')).toBe('https://opencode.ai/inference/go/openai/v1/responses');
@@ -73,6 +74,9 @@ describe('model provider registry', () => {
 
   it('rejects API modes and custom URLs a provider cannot serve', () => {
     expect(providerSupportsApiMode('anthropic', 'responses')).toBe(false);
+    // Only Anthropic and a custom endpoint speak the Anthropic Messages API.
+    expect(providerSupportsApiMode('openai', 'messages')).toBe(false);
+    expect(providerSupportsApiMode('custom', 'messages')).toBe(true);
     expect(providerSupportsApiMode('custom', 'responses')).toBe(true);
     expect(() => resolveProviderUpstreamUrl('anthropic', 'responses')).toThrow('does not support the responses API mode');
     expect(() => resolveProviderUpstreamUrl('custom', 'chat-completions')).toThrow('customUpstreamUrl is required');

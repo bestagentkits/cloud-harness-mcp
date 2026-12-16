@@ -187,6 +187,12 @@ export const runnerProtocolLifecycle: Pick<AgentRuntimeSession, 'startRun' | 'ob
   }
 });
 
+/**
+ * The Model Gateway wire APIs the Pi engines drive. They speak the OpenAI protocols only, so a
+ * spawn on an Anthropic Messages profile is refused instead of handing Pi a route it cannot use.
+ */
+export const PI_MODEL_APIS: readonly AgentModelApi[] = Object.freeze(['openai-completions', 'openai-responses'] as const);
+
 function piProbe(kind: AgentRuntimeKind, capabilities: AgentRuntimeCapabilities, lineageRootId: string | undefined): AgentRuntimeProbe {
   return {
     kind,
@@ -202,7 +208,8 @@ export function piCodingAdapter(options: Pick<PiRuntimeOptions, 'sessionPersiste
     enabled: true,
     continuable: options.sessionPersistenceEnabled,
     sessionHost: PI_SESSION_HOSTS['pi-coding'],
-    resumesUnfinishedWork: false
+    resumesUnfinishedWork: false,
+    modelApis: PI_MODEL_APIS
   });
   return {
     contractVersion: AGENT_RUNTIME_ADAPTER_VERSION,
@@ -244,7 +251,8 @@ export function piDurableAdapter(store: DurableSessionStore, options: Pick<PiRun
     enabled: options.durableRuntimeEnabled,
     continuable: true,
     sessionHost: PI_SESSION_HOSTS['pi-durable'],
-    resumesUnfinishedWork: true
+    resumesUnfinishedWork: true,
+    modelApis: PI_MODEL_APIS
   });
   return {
     contractVersion: AGENT_RUNTIME_ADAPTER_VERSION,

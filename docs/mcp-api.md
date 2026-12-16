@@ -1182,9 +1182,10 @@ noninteractive CLI turn per agent:
   agent image lacks the CLI, while the installed CLI version is outside the
   supported range of `apps/runner/managed-cli-runtimes.json`, and while the
   model profile uses an API the CLI cannot drive through the Model Gateway.
-  Codex needs a profile on the Responses API. Claude Code needs an Anthropic
-  Messages route, which the gateway does not have yet, so every `claude-code`
-  spawn is refused in this release. Nothing is created when a spawn is refused.
+  Codex needs a profile on the Responses API and Claude Code one on the
+  Anthropic Messages API (`apiMode: "messages"`, offered for the Anthropic and
+  Custom providers). The Pi engines speak only the OpenAI APIs and refuse a
+  Messages profile the same way. Nothing is created when a spawn is refused.
 - The CLI reaches the model only through the Model Gateway under the agent's
   own lease, budget and profile (API-key mode); no provider key enters the
   agent container. It reaches the workspace only through the agent's
@@ -1219,8 +1220,7 @@ noninteractive CLI turn per agent:
   The connection is checked again at launch, so a revocation in between fails
   the agent before it starts. Such an agent reaches only its provider's hosts
   and never the Model Gateway, so the gateway does not enforce its token and
-  cost caps. It cannot spawn mission members. `claude-code` is still refused
-  at admission in this release. Omitting the field keeps API-key mode exactly
+  cost caps. It cannot spawn mission members. Omitting the field keeps API-key mode exactly
   as before. Each managed CLI run also records its CLI version, adapter
   revision, credential mode and opaque connection id runner-side. That record
   is not part of any tool result yet.

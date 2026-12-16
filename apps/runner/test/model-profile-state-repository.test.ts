@@ -456,6 +456,12 @@ describe('ModelProfileStateRepository', () => {
         expect(() => repo.createProfile(p1, input), provider).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }));
       });
       expect(repo.listProfiles(p1)).toEqual([]);
+      // On the Messages route an unstated tier write resolves to twice its input, above the base write.
+      const route = setup();
+      const anthropic = route.repo.createCredential(route.p1, { label: 'anthropic', provider: 'anthropic', apiKey: 'sk-anthropic' }).id;
+      const messages = route.repo.createProfile(route.p1, { ...pricedProfile(anthropic, 'messages-route'), apiMode: 'messages', pricing: refused[2]!.pricing });
+      expect(messages.activeRevision?.downstreamPath).toBe('/v1/messages');
+      expect(messages.activeRevision?.upstreamUrl).toBe('https://api.anthropic.com/v1/messages');
 
       const cred = credential('openai');
       const created = repo.createProfile(p1, pricedProfile(cred, 'accepted'));

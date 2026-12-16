@@ -20,15 +20,18 @@ same list, with their own key metadata, through `model_provider_list`.
 | Provider | Auth header | API modes | Catalog source | Cache-write billing assumed | API keys |
 | --- | --- | --- | --- | --- | --- |
 | OpenAI | Bearer | Chat Completions, Responses | Provider's models endpoint, with your key | No | [platform.openai.com](https://platform.openai.com/api-keys) |
-| Anthropic Claude | Bearer or `x-api-key` | Chat Completions (OpenAI SDK compatibility) | Provider's models endpoint, with your key | No | [console.anthropic.com](https://console.anthropic.com/settings/keys) |
+| Anthropic Claude | Bearer or `x-api-key` (the Messages API always uses `x-api-key`) | Chat Completions (OpenAI SDK compatibility), Anthropic Messages | Provider's models endpoint, with your key | No; yes on the Anthropic Messages API mode, for any provider | [console.anthropic.com](https://console.anthropic.com/settings/keys) |
 | OpenRouter | Bearer | Chat Completions, Responses | OpenRouter's public catalog | Yes | [openrouter.ai](https://openrouter.ai/settings/keys) |
 | Google Gemini | Bearer | Chat Completions (OpenAI-compatible endpoint) | Provider's models endpoint, with your key | No | [aistudio.google.com](https://aistudio.google.com/apikey) |
 | DeepSeek | Bearer | Chat Completions | Provider's models endpoint, with your key | No | [platform.deepseek.com](https://platform.deepseek.com/api_keys) |
 | OpenCode Go | Bearer | Chat Completions, Responses (OpenAI-compatible paths) | Provider's public models endpoint, without your key; prices from [models.dev](https://models.dev) | Yes | [opencode.ai/console](https://opencode.ai/console) |
-| Custom (OpenAI-compatible) | Bearer or `x-api-key` | Chat Completions or Responses, at the one HTTPS URL you enter | None: you enter the model ID | Yes | Your provider's console |
+| Custom (OpenAI-compatible) | Bearer or `x-api-key` | Chat Completions, Responses or Anthropic Messages, at the one HTTPS URL you enter | None: you enter the model ID | Yes | Your provider's console |
 
 OpenCode asks clients to send a session header, and the harness always sends it for OpenCode
 Go; see [OpenCode Go](#opencode-go).
+
+The Anthropic Messages API mode exists for the managed Claude Code engine, which speaks only
+that API. The Pi engines speak only the OpenAI modes and refuse a Messages profile.
 
 What the columns mean:
 
@@ -48,7 +51,7 @@ What the columns mean:
 | --- | --- |
 | ChatGPT plan sign-in ("Sign in with ChatGPT" plan usage) | Not offered to remotely hosted apps without OpenAI's approval. See the [feasibility record](#chatgpt-plan-sign-in). |
 | Consumer chat sessions (cookies or scraped web sessions) | Not a provider API contract. The harness accepts only provider API keys. |
-| Anthropic Messages and Google-native protocols | The gateway speaks only the OpenAI Chat Completions and Responses protocols. Use a provider's OpenAI-compatible endpoint instead. |
+| Google-native protocols | The gateway speaks the OpenAI Chat Completions and Responses protocols and the Anthropic Messages API. Use Google's OpenAI-compatible endpoint instead. |
 
 ## OpenCode Go
 

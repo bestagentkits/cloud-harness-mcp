@@ -82,7 +82,8 @@ export const ProviderCredentialMetadataSchema = z.object({
 }).strict();
 export type ProviderCredentialMetadata = z.infer<typeof ProviderCredentialMetadataSchema>;
 
-export const AgentModelApiModeSchema = z.enum(['chat-completions', 'responses']);
+// `messages` is the Anthropic Messages API; only the Claude Code engine drives it.
+export const AgentModelApiModeSchema = z.enum(['chat-completions', 'responses', 'messages']);
 export type AgentModelApiMode = z.infer<typeof AgentModelApiModeSchema>;
 
 // Prices pinned on a revision, in integer micro-USD per one million tokens. A

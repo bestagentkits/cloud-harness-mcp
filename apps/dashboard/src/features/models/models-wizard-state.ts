@@ -1,6 +1,7 @@
 import { dollarsFromMicros, microsFromDollars, profileVerification } from './models-pricing';
 import { restoreCatalogEntry, restoreProvenance, restoreVerifyResult } from './models-restore-shapes';
-import type { ApiMode, CatalogEntry, ModelProfile, ModelProvider, PriceProvenance, ProviderCredential, ThinkingLevel, VerifyResult } from './models-types';
+import { API_MODES, type ApiMode } from './models-types';
+import type { CatalogEntry, ModelProfile, ModelProvider, PriceProvenance, ProviderCredential, ThinkingLevel, VerifyResult } from './models-types';
 
 /**
  * The profile wizard's rules, ported from the classic Dashboard's pure helpers: slugs,
@@ -140,11 +141,16 @@ export function deriveProfileSlug(model: string, takenIds: readonly string[] = [
   }
 }
 
-/** API modes a provider offers. A custom provider accepts either. */
+/** API modes a provider offers. A custom provider accepts any. */
 export function providerApiModes(provider: ModelProvider | null | undefined): ApiMode[] {
   if (!provider) return [];
-  if (provider.requiresCustomUpstream) return ['chat-completions', 'responses'];
-  return (['chat-completions', 'responses'] as const).filter((mode) => provider.endpoints?.[mode]);
+  if (provider.requiresCustomUpstream) return [...API_MODES];
+  return API_MODES.filter((mode) => provider.endpoints?.[mode]);
+}
+
+/** A known API mode, or Chat Completions for anything else. */
+export function parseApiMode(value: unknown): ApiMode {
+  return API_MODES.find((mode) => mode === value) ?? 'chat-completions';
 }
 
 /** The provider settings a connection depends on; a verification applies only while this is unchanged. */
@@ -497,7 +503,7 @@ export function parseStoredWizard(raw: unknown): StoredWizard | undefined {
   const step = Number(input.step);
   state.step = Number.isInteger(step) && step >= 0 && step < WIZARD_STEPS.length ? step : 0;
   state.credentialChoice = input.credentialChoice === 'new' ? 'new' : 'saved';
-  state.apiMode = input.apiMode === 'responses' ? 'responses' : 'chat-completions';
+  state.apiMode = parseApiMode(input.apiMode);
   state.operations = normalizeOperations(strings(input.operations));
   state.baseOperations = normalizeOperations(strings(input.baseOperations));
   state.touched = strings(input.touched);

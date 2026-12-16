@@ -12,6 +12,8 @@ import {
   findResolvedPriceTierIssues,
   getModelProvider,
   resolveEffectivePricing,
+  routePriceBasis,
+  effectiveApiMode,
   type ModelProviderKind
 } from '../src/index.js';
 
@@ -79,6 +81,17 @@ describe('resolveEffectivePricing', () => {
     for (const provider of ModelProviderKindSchema.options) {
       expect(getModelProvider(provider).billsCacheWrites, provider).toBe(expected[provider]);
     }
+  });
+
+  it('assumes billed cache writes on the Anthropic Messages route whatever the provider', () => {
+    const base = { inputMicrosPerMillionTokens: 1_000, outputMicrosPerMillionTokens: 4_000 };
+    expect(routePriceBasis('anthropic', 'chat-completions')).toBe('anthropic');
+    // A profile that states no API mode keeps the provider basis, as chat completions.
+    expect(effectiveApiMode(undefined)).toBe('chat-completions');
+    expect(routePriceBasis('anthropic', undefined)).toBe('anthropic');
+    expect(resolveEffectivePricing(base, routePriceBasis('anthropic', 'chat-completions')).cacheWriteMicrosPerMillionTokens).toBe(1_000);
+    expect(resolveEffectivePricing(base, routePriceBasis('anthropic', 'messages')).cacheWriteMicrosPerMillionTokens).toBe(2_000);
+    expect(resolveEffectivePricing({ ...base, cacheWriteMicrosPerMillionTokens: 1_250 }, routePriceBasis('anthropic', 'messages')).cacheWriteMicrosPerMillionTokens).toBe(1_250);
   });
 
   it('defaults unknown cache prices per provider and never to zero', () => {

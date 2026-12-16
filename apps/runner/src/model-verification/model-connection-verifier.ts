@@ -117,6 +117,56 @@ function credentialHeaders(style: HeaderStyle, secret: string): Record<string, s
 }
 
 /**
+ * Headers for a model call in the target's API mode. The Anthropic Messages API needs its version
+ * header, and Anthropic itself accepts an API key only as x-api-key there, as the gateway sends it.
+ */
+function inferenceHeaders(target: VerificationTarget): Record<string, string> {
+  const { provider, secret, authMode } = target.credential;
+  if (target.apiMode !== 'messages') return credentialHeaders(authMode, secret);
+  return provider === 'anthropic'
+    ? credentialHeaders('anthropic', secret)
+    : { ...credentialHeaders(authMode, secret), 'anthropic-version': ANTHROPIC_VERSION };
+}
+
+/** The streamed check's request body in the target's API mode. */
+function inferenceBody(target: VerificationTarget): Record<string, unknown> {
+  const { provider } = target.credential;
+  switch (target.apiMode) {
+    case 'chat-completions':
+      return { model: target.model, messages: [{ role: 'user', content: PROMPT }], ...chatOutputCap(provider, target.upstreamUrl(), INFERENCE_MAX_OUTPUT_TOKENS), stream: true, stream_options: { include_usage: true } };
+    case 'responses':
+      return { model: target.model, input: PROMPT, max_output_tokens: INFERENCE_MAX_OUTPUT_TOKENS, stream: true };
+    case 'messages':
+      return { model: target.model, messages: [{ role: 'user', content: PROMPT }], max_tokens: INFERENCE_MAX_OUTPUT_TOKENS, stream: true };
+  }
+}
+
+/** The non-streamed tool-call check's request body in the target's API mode. */
+function toolCallBody(target: VerificationTarget, prompt: string, description: string, parameters: Record<string, unknown>): Record<string, unknown> {
+  const { provider } = target.credential;
+  switch (target.apiMode) {
+    case 'chat-completions':
+      return {
+        model: target.model, messages: [{ role: 'user', content: prompt }], ...chatOutputCap(provider, target.upstreamUrl(), TOOL_MAX_OUTPUT_TOKENS), stream: false,
+        tools: [{ type: 'function', function: { name: TOOL_NAME, description, parameters } }],
+        tool_choice: { type: 'function', function: { name: TOOL_NAME } }
+      };
+    case 'responses':
+      return {
+        model: target.model, input: prompt, max_output_tokens: TOOL_MAX_OUTPUT_TOKENS, stream: false,
+        tools: [{ type: 'function', name: TOOL_NAME, description, parameters }],
+        tool_choice: { type: 'function', name: TOOL_NAME }
+      };
+    case 'messages':
+      return {
+        model: target.model, messages: [{ role: 'user', content: prompt }], max_tokens: TOOL_MAX_OUTPUT_TOKENS, stream: false,
+        tools: [{ name: TOOL_NAME, description, input_schema: parameters }],
+        tool_choice: { type: 'tool', name: TOOL_NAME }
+      };
+  }
+}
+
+/**
  * The Chat Completions output cap, named as the model gateway names it: OpenAI
  * (the provider, or a custom upstream on api.openai.com) takes
  * `max_completion_tokens` because its reasoning models refuse `max_tokens`;
@@ -508,21 +558,19 @@ export class ModelConnectionVerifier {
   }
 
   private async checkInference(target: VerificationTarget, deadline: number): Promise<InferenceEvidence> {
-    const { provider, secret, authMode } = target.credential;
+    const { provider, secret } = target.credential;
     const started = this.now();
     const timeoutMs = this.remaining(deadline, INFERENCE_TIMEOUT_MS);
     if (timeoutMs < MIN_REQUEST_MS) {
       const exhausted = this.budgetExhausted('protocol');
       return { protocol: exhausted, streaming: { ...exhausted, name: 'streaming_inference' } };
     }
-    const body = target.apiMode === 'chat-completions'
-      ? { model: target.model, messages: [{ role: 'user', content: PROMPT }], ...chatOutputCap(provider, target.upstreamUrl(), INFERENCE_MAX_OUTPUT_TOKENS), stream: true, stream_options: { include_usage: true } }
-      : { model: target.model, input: PROMPT, max_output_tokens: INFERENCE_MAX_OUTPUT_TOKENS, stream: true };
+    const body = inferenceBody(target);
     const probe = createStreamProbe(target.apiMode);
     let response: ProviderHttpResponse;
     try {
       response = await this.send(target, {
-        url: target.upstreamUrl(), method: 'POST', headers: credentialHeaders(authMode, secret), body: JSON.stringify(body),
+        url: target.upstreamUrl(), method: 'POST', headers: inferenceHeaders(target), body: JSON.stringify(body),
         timeoutMs, maxResponseBytes: INFERENCE_MAX_BYTES, onLine: probe.onLine
       });
     } catch (error) {
@@ -576,27 +624,17 @@ export class ModelConnectionVerifier {
   }
 
   private async checkToolCall(target: VerificationTarget, deadline: number): Promise<{ check: ModelVerificationCheck; usage?: ModelVerificationUsage }> {
-    const { provider, secret, authMode } = target.credential;
+    const { provider, secret } = target.credential;
     const started = this.now();
     const timeoutMs = this.remaining(deadline, TOOL_TIMEOUT_MS);
     if (timeoutMs < MIN_REQUEST_MS) return { check: this.budgetExhausted('tool_call') };
     const parameters = { type: 'object', properties: { status: { type: 'string' } }, required: ['status'], additionalProperties: false };
     const description = 'Report the status of this connection check.';
     const prompt = `Call ${TOOL_NAME} with status "ok".`;
-    const body = target.apiMode === 'chat-completions'
-      ? {
-        model: target.model, messages: [{ role: 'user', content: prompt }], ...chatOutputCap(provider, target.upstreamUrl(), TOOL_MAX_OUTPUT_TOKENS), stream: false,
-        tools: [{ type: 'function', function: { name: TOOL_NAME, description, parameters } }],
-        tool_choice: { type: 'function', function: { name: TOOL_NAME } }
-      }
-      : {
-        model: target.model, input: prompt, max_output_tokens: TOOL_MAX_OUTPUT_TOKENS, stream: false,
-        tools: [{ type: 'function', name: TOOL_NAME, description, parameters }],
-        tool_choice: { type: 'function', name: TOOL_NAME }
-      };
+    const body = toolCallBody(target, prompt, description, parameters);
     try {
       const response = await this.send(target, {
-        url: target.upstreamUrl(), method: 'POST', headers: credentialHeaders(authMode, secret), body: JSON.stringify(body),
+        url: target.upstreamUrl(), method: 'POST', headers: inferenceHeaders(target), body: JSON.stringify(body),
         timeoutMs, maxResponseBytes: INFERENCE_MAX_BYTES
       });
       const elapsed = this.now() - started;

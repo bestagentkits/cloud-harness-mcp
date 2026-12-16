@@ -38,6 +38,9 @@ function text(value: unknown): string | undefined {
 
 /** A bounded class for a CLI-reported failure, from its message only; the message itself stays in the runtime. */
 export function classifyCliError(message: string): z.infer<typeof TurnErrorClassSchema> {
+  // The gateway answers a spent budget with 429 and a model_*_budget_exhausted code, which
+  // the CLI quotes; it is a budget stop, not a transient rate limit.
+  if (/\b(?:budget_exceeded|model_(?:(?:input|output|cost)_)?budget_exhausted)\b/u.test(message)) return 'budget';
   if (/\b(401|403)\b|unauthori[sz]ed|forbidden|invalid_gateway_lease|authentication/iu.test(message)) return 'auth';
   if (/\b429\b|rate.?limit|too many requests/iu.test(message)) return 'rate_limit';
   if (/budget|quota|limit_exceeded|insufficient/iu.test(message)) return 'budget';

@@ -132,7 +132,7 @@ export const AgentModelProfileSchema = z.object({
   displayName: z.string().min(1).max(120),
   provider: z.string().regex(/^[A-Za-z0-9._-]{1,80}$/),
   model: z.string().regex(/^[A-Za-z0-9._:/-]{1,200}$/),
-  apiMode: z.enum(['chat-completions', 'responses']).default('chat-completions'),
+  apiMode: z.enum(['chat-completions', 'responses', 'messages']).default('chat-completions'),
   inputMicrosPerMillionTokens: z.coerce.number().int().min(0).max(1_000_000_000),
   outputMicrosPerMillionTokens: z.coerce.number().int().min(0).max(1_000_000_000),
   // Optional cache prices; when absent the agent is told the conservative default

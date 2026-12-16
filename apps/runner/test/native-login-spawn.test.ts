@@ -67,7 +67,7 @@ class FakeLauncher implements AgentLauncher {
   async inspect(): Promise<{ container: boolean; network: boolean }> { return { container: false, network: false }; }
 }
 
-function setup(options: { flag?: boolean; port?: boolean; egressFails?: boolean; onEgress?: () => void } = {}) {
+function setup(options: { flag?: boolean; port?: boolean; egressFails?: boolean; onEgress?: () => void; claudeCode?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'native-login-spawn-'));
   directories.push(directory);
   const homeRoot = join(directory, 'homes');
@@ -91,7 +91,7 @@ function setup(options: { flag?: boolean; port?: boolean; egressFails?: boolean;
   const connections = new RuntimeAccountConnectionStore(store.database, lookup);
   const broker = new CredentialBroker({
     connections, credentials: lookup, nativeHomeRoot: homeRoot,
-    flags: RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { codex: flag } })
+    flags: RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { codex: flag, 'claude-code': options.claudeCode === true } })
   });
   const ensureEgress = vi.fn(async () => {
     options.onEgress?.();
@@ -99,12 +99,15 @@ function setup(options: { flag?: boolean; port?: boolean; egressFails?: boolean;
       throw new HarnessError('DEPENDENCY_EGRESS_UNAVAILABLE', 'the native-login provider egress profile is unavailable: the egress network is internal', 503, false);
     }
   });
-  const nativeLogin = nativeLoginPort(RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { codex: flag } }), broker, ensureEgress);
+  const nativeLogin = nativeLoginPort(RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { codex: flag, 'claude-code': options.claudeCode === true } }), broker, ensureEgress);
   const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
   const runtimes = new AgentRuntimeRegistry([
     piCodingAdapter({ sessionPersistenceEnabled: false }),
     piDurableAdapter(sessions, { durableRuntimeEnabled: false }),
-    ...managedCliAdapters({ enabled: { codex: true, 'claude-code': false }, readVersion: async () => 'codex-cli 0.178.0' })
+    ...managedCliAdapters({
+      enabled: { codex: true, 'claude-code': options.claudeCode === true },
+      readVersion: async (entry) => (entry.id === 'claude-code' ? '2.1.348 (Claude Code)' : 'codex-cli 0.178.0')
+    })
   ], 'pi-coding');
   const repository = new AgentStateRepository(store.database, config.limits);
   const launcher = new FakeLauncher();
@@ -122,6 +125,12 @@ function setup(options: { flag?: boolean; port?: boolean; egressFails?: boolean;
     });
     return active ? connections.recordCheck(owner, connection.connectionId, 'active', true) : connection;
   };
+  const connectFor = (provider: 'openai' | 'anthropic', runtimeKind: 'codex' | 'claude-code') => {
+    const connection = connections.connect(ownerId, {
+      provider, runtimeKinds: [runtimeKind], authMode: 'native-subscription', credentialRef: null, displayLabel: 'Plan'
+    });
+    return connections.recordCheck(ownerId, connection.connectionId, 'active', true);
+  };
   const spawn = async (overrides: Record<string, unknown>) => await manager.dispatch(ownerId, record, 'agent_spawn', {
     workspaceId: record.id, prompt: 'inspect the repository', idempotencyKey: 'spawn-key', profileId: 'default',
     proxyOperations: ['files_read'], ttlSeconds: 60, maxOutputBytes: 262_144,
@@ -137,7 +146,7 @@ function setup(options: { flag?: boolean; port?: boolean; egressFails?: boolean;
     const response = await manager.dispatch(ownerId, record, 'agent_status', { workspaceId: record.id, idempotencyKey: 'spawn-key' });
     return (response.data as { agentId: string }).agentId;
   };
-  return { store, ownerId, record, manager, launcher, gateway, repository, connect, spawn, nothingStarted, running, ensureEgress, homeRoot, broker };
+  return { store, ownerId, record, manager, launcher, gateway, repository, connect, connectFor, spawn, nothingStarted, running, ensureEgress, homeRoot, broker };
 }
 
 describe('agent_spawn with a native subscription login', () => {
@@ -172,6 +181,15 @@ describe('agent_spawn with a native subscription login', () => {
     const connection = pi.connect(pi.ownerId);
     await expect(pi.spawn({ runtime: 'pi-coding', accountConnectionId: connection.connectionId })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
     pi.nothingStarted();
+  });
+
+  it('admits Claude Code on a native login whatever the profile API, since the run never reaches the Model Gateway', async () => {
+    const context = setup({ claudeCode: true });
+    const claude = context.connectFor('anthropic', 'claude-code');
+    // The default test profile speaks chat completions, which API-key mode refuses to Claude Code.
+    await context.spawn({ runtime: 'claude-code', accountConnectionId: claude.connectionId });
+    await context.running();
+    expect(context.launcher.launches[0]!.nativeLogin?.runtime).toBe('claude-code');
   });
 
   it('fails closed when the provider egress profile cannot be attested', async () => {

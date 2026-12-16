@@ -1,6 +1,8 @@
 import {
   ModelProfileEscalationSchema,
   resolveEffectivePricing,
+  routePriceBasis,
+  type AgentModelApiMode,
   type AgentModelLimits,
   type AgentModelPriceProvenance,
   type AgentModelPricing,
@@ -17,6 +19,7 @@ export interface GuardedRevision {
   credentialId: string;
   model: string;
   upstreamUrl: string;
+  apiMode: AgentModelApiMode;
   pricing: AgentModelPricing;
   priceProvenance: AgentModelPriceProvenance;
   limits: AgentModelLimits;
@@ -116,8 +119,8 @@ export function profileEscalations(input: ProfileEscalationInput): ModelProfileE
     if (LIMIT_KEYS.some((key) => next.limits[key] > current.limits[key])) found.add('limits_raised');
 
     if (!catalogVerified(next.priceProvenance)) {
-      const before = resolveEffectivePricing(current.pricing, input.currentProvider ?? provider);
-      const after = resolveEffectivePricing(next.pricing, provider);
+      const before = resolveEffectivePricing(current.pricing, routePriceBasis(input.currentProvider ?? provider, current.apiMode));
+      const after = resolveEffectivePricing(next.pricing, routePriceBasis(provider, next.apiMode));
       if (anyPriceLowered(before, after)) found.add('price_lowered');
     }
 

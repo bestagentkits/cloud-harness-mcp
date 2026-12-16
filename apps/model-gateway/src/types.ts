@@ -1,5 +1,13 @@
 export type GatewayMode = 'production' | 'test';
 
+/** The routes the gateway serves: OpenAI Chat Completions and Responses, and the Anthropic Messages API. */
+export const GATEWAY_DOWNSTREAM_PATHS = Object.freeze(['/v1/chat/completions', '/v1/responses', '/v1/messages'] as const);
+export type GatewayDownstreamPath = typeof GATEWAY_DOWNSTREAM_PATHS[number];
+
+export function isGatewayDownstreamPath(value: unknown): value is GatewayDownstreamPath {
+  return typeof value === 'string' && (GATEWAY_DOWNSTREAM_PATHS as readonly string[]).includes(value);
+}
+
 export interface ProfileLimits {
   maxRequestBytes: number;
   maxResponseBytes: number;
@@ -16,7 +24,7 @@ export interface GatewayProfile {
   id: string;
   provider: string;
   model: string;
-  downstreamPath: '/v1/chat/completions' | '/v1/responses';
+  downstreamPath: GatewayDownstreamPath;
   upstream: URL;
   credentialFile: string;
   credentialSecret?: string | undefined;
