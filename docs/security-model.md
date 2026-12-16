@@ -3018,11 +3018,23 @@ negative tests in
   `runtime_account.organization_deleted`, `runtime_account.grant_created`,
   `runtime_account.grant_revoked`, `runtime_account.member_removed` and
   `runtime_account.reconnected`. Each record carries the connection id, the
-  grant revision and, for grants, the grantee and project, never a secret. The
-  audit event is written in the same transaction as the change. If the audit
-  write fails, the change rolls back with a retryable `UNAVAILABLE`, and the
-  runner logs a structured error with identifiers only. A failed audit can
-  therefore delay a revocation, but never lets one apply unrecorded.
+  grant revision and, for grants, the grantee and project, never a secret. A
+  broken audit store never keeps access alive:
+  - Access-widening changes (creating an organization account, granting,
+    reconnecting) fail closed. The audit event is written in the same
+    transaction as the change. If the write fails, the change rolls back with a
+    retryable `UNAVAILABLE`.
+  - Access-narrowing changes (revoking a grant, removing a member, revoking or
+    deleting an account) always commit, and the affected agents are ended. The
+    audit event is written after the commit. If that write fails, the event is
+    kept in `runtime_account_pending_audits`. It is retried on runner start,
+    after the next successful narrowing audit, and by
+    `RuntimeAccountConnectionStore.flushPendingAudits`.
+
+  Every failed audit write is logged as a structured error with identifiers
+  only. There is no runner health signal for pending audits yet:
+  `pendingAuditCount()` is the hook for one, and a non-empty pending table
+  means the audit trail is behind.
 
 Limits of this release:
 

@@ -292,33 +292,80 @@ describe('runtime account grants', () => {
     expect(context.connections.listGrants(context.admin, connection.connectionId)).toEqual([]);
   });
 
-  it('rolls a change back when its audit write fails and logs only identifiers', () => {
+  it('rolls an access-widening change back when its audit write fails and logs only identifiers', () => {
     const context = setup();
     const connection = connectOrganization(context);
+    const credential = context.models.createCredential(context.admin, { label: 'Next', provider: 'anthropic', apiKey: `${ORG_KEY}-next` });
     context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
     context.auditControl.fail = true;
     const refusals = [
       () => context.broker.grant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.stranger, projectId: PROJECT_A }),
-      () => context.broker.revokeGrant(context.admin, connection.connectionId, 2, { granteePrincipalId: context.member, projectId: PROJECT_A }),
-      () => context.broker.removeMember(context.admin, context.member),
-      () => context.broker.revoke(context.admin, connection.connectionId, 2),
-      () => context.broker.delete(context.admin, connection.connectionId, 2)
+      () => context.broker.reconnect(context.admin, connection.connectionId, 2, { credentialRef: credential.id }),
+      () => context.connections.connect(context.admin, {
+        provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'organization', credentialRef: credential.id, displayLabel: 'Org 2',
+        ownership: { kind: 'organization', organizationId: 'org-1' }
+      })
     ];
     for (const refusal of refusals) {
       const error = captureError(refusal);
       expect(error).toMatchObject({ code: 'UNAVAILABLE' });
       expect(`${error.message} ${inspect(error)}`).not.toContain(ORG_KEY);
     }
-    // Nothing changed: the revision, the grants and the connection all stand.
-    expect(context.connections.get(context.admin, connection.connectionId)).toMatchObject({ status: 'active', grantRevision: 2 });
+    // Nothing changed: the revision, the credential, the grants and the connection list all stand.
+    expect(context.connections.get(context.admin, connection.connectionId)).toMatchObject({ grantRevision: 2, credentialRef: connection.credentialRef });
     expect(context.connections.granteesOf(connection.connectionId)).toEqual([context.member]);
-    expect(context.ended).toEqual([]);
+    expect(context.connections.list(context.admin).map((item) => item.connectionId)).toEqual([connection.connectionId]);
+    expect(context.connections.pendingAuditCount()).toBe(0);
     expect(context.logged.length).toBe(refusals.length);
     expect(JSON.stringify(context.logged)).not.toContain(ORG_KEY);
     expect(context.logged[0]).toEqual({
       level: 'error', time: expect.any(Number), msg: 'runtime account audit write failed',
       action: 'runtime_account.grant_created', connectionId: connection.connectionId, grantRevision: 3
     });
+  });
+
+  it('never lets a broken audit store block an access-narrowing change, and keeps the audit pending', () => {
+    const context = setup();
+    const revokedGrant = connectOrganization(context);
+    const removed = connectOrganization(context);
+    const revoked = connectOrganization(context);
+    const deleted = connectOrganization(context);
+    for (const connection of [revokedGrant, removed, revoked, deleted]) {
+      context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: PROJECT_A });
+    }
+    context.broker.grant(context.admin, removed.connectionId, 2, { granteePrincipalId: context.stranger, projectId: PROJECT_A });
+    context.audit.length = 0;
+    context.auditControl.fail = true;
+
+    expect(context.broker.revokeGrant(context.admin, revokedGrant.connectionId, 2, { granteePrincipalId: context.member, projectId: PROJECT_A }).grantRevision).toBe(3);
+    expect(context.broker.removeMember(context.admin, context.stranger).map((item) => item.connectionId)).toEqual([removed.connectionId]);
+    expect(context.broker.revoke(context.admin, revoked.connectionId, 2).connection.status).toBe('revoked');
+    context.broker.delete(context.admin, deleted.connectionId, 2);
+
+    // Every change committed and every affected agent was ended.
+    expect(captureError(() => context.broker.resolveGatewayCredential(context.member, revokedGrant.connectionId, 'claude-code', { projectId: PROJECT_A })))
+      .toMatchObject({ code: 'NOT_FOUND' });
+    expect(context.connections.find(context.admin, deleted.connectionId)).toBeUndefined();
+    expect(context.ended).toEqual(expect.arrayContaining([
+      [context.member, revokedGrant.connectionId], [context.stranger, removed.connectionId],
+      [context.admin, revoked.connectionId], [context.member, revoked.connectionId],
+      [context.admin, deleted.connectionId], [context.member, deleted.connectionId]
+    ]));
+    // The audits wait as pending records, logged with identifiers only.
+    expect(context.connections.pendingAuditCount()).toBe(4);
+    expect(context.logged.map((entry) => entry.action)).toEqual([
+      'runtime_account.grant_revoked', 'runtime_account.member_removed', 'runtime_account.organization_revoked', 'runtime_account.organization_deleted'
+    ]);
+    expect(JSON.stringify(context.logged)).not.toContain(ORG_KEY);
+
+    context.auditControl.fail = false;
+    expect(context.connections.flushPendingAudits()).toBe(0);
+    expect(context.audit.map((event) => [event.action, event.subjectId])).toEqual([
+      ['runtime_account.grant_revoked', revokedGrant.connectionId],
+      ['runtime_account.member_removed', removed.connectionId],
+      ['runtime_account.organization_revoked', revoked.connectionId],
+      ['runtime_account.organization_deleted', deleted.connectionId]
+    ]);
   });
 
   it('audits creating, revoking and deleting an organization account', () => {

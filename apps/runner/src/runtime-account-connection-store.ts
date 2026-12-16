@@ -42,6 +42,15 @@ export function initializeRuntimeAccountConnectionSchema(database: DatabaseSync)
     );
     CREATE INDEX IF NOT EXISTS runtime_account_grants_grantee_idx
       ON runtime_account_grants(grantee_principal_id, connection_id);
+    CREATE TABLE IF NOT EXISTS runtime_account_pending_audits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      principal_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      subject_id TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      details_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
   `);
 }
 
@@ -153,6 +162,8 @@ export class RuntimeAccountConnectionStore {
     this.grantsEnabled = options.grantsEnabled ?? false;
     this.log = options.log ?? ((entry) => { process.stderr.write(`${JSON.stringify(entry)}\n`); });
     initializeRuntimeAccountConnectionSchema(database);
+    // A restart retries narrowing audits a previous run could not write.
+    if (this.audit && this.pendingAuditCount() > 0) this.flushPendingAudits();
   }
 
   /**
@@ -319,10 +330,9 @@ export class RuntimeAccountConnectionStore {
         WHERE connection_id = ? AND grantee_principal_id = ? AND project_id = ?`)
         .run(current.connectionId, input.granteePrincipalId, input.projectId);
       if (Number(removed.changes) === 0) throw new HarnessError('NOT_FOUND', 'runtime account grant was not found', 404, false);
-      const next = this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: this.now() });
-      this.recordAudit(principalId, 'runtime_account.grant_revoked', next, { granteePrincipalId: input.granteePrincipalId, projectId: input.projectId });
-      return next;
+      return this.write(principalId, current, { ...current, grantRevision: current.grantRevision + 1, updatedAt: this.now() });
     });
+    this.recordNarrowingAudit(principalId, 'runtime_account.grant_revoked', next, { granteePrincipalId: input.granteePrincipalId, projectId: input.projectId });
     return next;
   }
 
@@ -337,12 +347,11 @@ export class RuntimeAccountConnectionStore {
         const removed = this.database.prepare('DELETE FROM runtime_account_grants WHERE connection_id = ? AND grantee_principal_id = ?')
           .run(connection.connectionId, granteePrincipalId);
         if (Number(removed.changes) === 0) continue;
-        const next = this.write(principalId, connection, { ...connection, grantRevision: connection.grantRevision + 1, updatedAt: this.now() });
-        this.recordAudit(principalId, 'runtime_account.member_removed', next, { granteePrincipalId });
-        changed.push(next);
+        changed.push(this.write(principalId, connection, { ...connection, grantRevision: connection.grantRevision + 1, updatedAt: this.now() }));
       }
       return changed;
     });
+    for (const connection of affected) this.recordNarrowingAudit(principalId, 'runtime_account.member_removed', connection, { granteePrincipalId });
     return affected;
   }
 
@@ -407,31 +416,30 @@ export class RuntimeAccountConnectionStore {
   revoke(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
     const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
     if (current.status === 'revoked') return current;
-    return this.inTransaction(() => {
-      const next = this.write(principalId, current, {
-        ...current,
-        status: 'revoked',
-        grantRevision: current.grantRevision + 1,
-        updatedAt: this.now()
-      });
-      if (next.ownership.kind === 'organization') this.recordAudit(principalId, 'runtime_account.organization_revoked', next, {});
-      return next;
+    const next = this.write(principalId, current, {
+      ...current,
+      status: 'revoked',
+      grantRevision: current.grantRevision + 1,
+      updatedAt: this.now()
     });
+    if (next.ownership.kind === 'organization') this.recordNarrowingAudit(principalId, 'runtime_account.organization_revoked', next, {});
+    return next;
   }
 
   /** Deletes an owned connection together with every grant on it. */
   delete(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
     const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
-    return this.inTransaction(() => {
+    const deleted = this.inTransaction(() => {
       const result = this.database.prepare('DELETE FROM runtime_account_connections WHERE principal_id = ? AND connection_id = ? AND record_json = ?')
         .run(principalId, connectionId, JSON.stringify(current));
       if (Number(result.changes) !== 1) {
         throw new HarnessError('CONFLICT', 'runtime account connection changed concurrently', 409, true);
       }
       this.database.prepare('DELETE FROM runtime_account_grants WHERE connection_id = ?').run(current.connectionId);
-      if (current.ownership.kind === 'organization') this.recordAudit(principalId, 'runtime_account.organization_deleted', current, {});
       return current;
     });
+    if (deleted.ownership.kind === 'organization') this.recordNarrowingAudit(principalId, 'runtime_account.organization_deleted', deleted, {});
+    return deleted;
   }
 
   private assertRevision(current: AccountConnection, expected: number): void {
@@ -452,18 +460,72 @@ export class RuntimeAccountConnectionStore {
   }
 
   /**
-   * Audits a change inside its transaction. A failed audit write fails the change closed: the
-   * caller's transaction rolls back, and a redacted entry (identifiers only, never the error text,
-   * which could quote a row) is logged.
+   * Narrowing audits that could not be written yet. A non-zero count is the operator's signal that
+   * the audit trail is behind; `flushPendingAudits` retries them.
+   */
+  pendingAuditCount(): number {
+    const row = this.database.prepare('SELECT count(*) AS count FROM runtime_account_pending_audits').get() as { count: number };
+    return Number(row.count);
+  }
+
+  /** Retries pending narrowing audits in order and returns how many are still pending. */
+  flushPendingAudits(): number {
+    if (!this.audit) return this.pendingAuditCount();
+    const rows = this.database.prepare('SELECT id, principal_id, action, subject_id, generation, details_json FROM runtime_account_pending_audits ORDER BY id')
+      .all() as Array<{ id: number; principal_id: string; action: string; subject_id: string; generation: number; details_json: string }>;
+    for (const row of rows) {
+      try {
+        this.inTransaction(() => {
+          this.audit!.record(this.database, row.principal_id, row.action, row.subject_id, row.generation, JSON.parse(row.details_json) as Record<string, string | number>);
+          this.database.prepare('DELETE FROM runtime_account_pending_audits WHERE id = ?').run(row.id);
+        });
+      } catch {
+        break;
+      }
+    }
+    return this.pendingAuditCount();
+  }
+
+  /**
+   * Audits an access-narrowing change after it committed. A broken audit store must never keep
+   * access alive, so this never throws: a failed write is logged with identifiers only and kept
+   * as a pending audit record for `flushPendingAudits`.
+   */
+  private recordNarrowingAudit(principalId: string, action: string, connection: AccountConnection, details: Record<string, string | number>): void {
+    if (!this.audit) return;
+    try {
+      this.inTransaction(() => {
+        this.audit!.record(this.database, principalId, action, connection.connectionId, connection.grantRevision, details);
+      });
+      // The audit trail works again, so older pending records are retried behind this one.
+      if (this.pendingAuditCount() > 0) this.flushPendingAudits();
+      return;
+    } catch {
+      this.safeLog({ level: 'error', time: this.now(), msg: 'runtime account audit write failed; kept as pending', action, connectionId: connection.connectionId, grantRevision: connection.grantRevision });
+    }
+    try {
+      this.database.prepare(`INSERT INTO runtime_account_pending_audits (principal_id, action, subject_id, generation, details_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(principalId, action, connection.connectionId, connection.grantRevision, JSON.stringify(details), this.now());
+    } catch {
+      this.safeLog({ level: 'error', time: this.now(), msg: 'runtime account pending audit could not be stored', action, connectionId: connection.connectionId, grantRevision: connection.grantRevision });
+    }
+  }
+
+  private safeLog(entry: Record<string, string | number>): void {
+    try { this.log(entry); } catch { /* logging never changes the outcome */ }
+  }
+
+  /**
+   * Audits an access-widening change inside its transaction. A failed audit write fails the change
+   * closed: the caller's transaction rolls back, and a redacted entry (identifiers only, never the
+   * error text, which could quote a row) is logged.
    */
   private recordAudit(principalId: string, action: string, connection: AccountConnection, details: Record<string, string | number>): void {
     if (!this.audit) return;
     try {
       this.audit.record(this.database, principalId, action, connection.connectionId, connection.grantRevision, details);
     } catch {
-      try {
-        this.log({ level: 'error', time: this.now(), msg: 'runtime account audit write failed', action, connectionId: connection.connectionId, grantRevision: connection.grantRevision });
-      } catch { /* logging must not mask the refusal */ }
+      this.safeLog({ level: 'error', time: this.now(), msg: 'runtime account audit write failed', action, connectionId: connection.connectionId, grantRevision: connection.grantRevision });
       throw new HarnessError('UNAVAILABLE', 'the runtime account change could not be audited and was not applied', 503, true);
     }
   }
