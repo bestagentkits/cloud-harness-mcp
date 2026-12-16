@@ -56,6 +56,19 @@ const BASE_ENV = Object.freeze({
   CI: '1'
 });
 
+/**
+ * The Codex CLI features the driver turns off: its own shell, exec, image, browser, computer and
+ * app tools. Feature names change between releases, and an unknown name would silently leave a
+ * tool on, so the list is pinned to the manifest range it was checked against. The agent image
+ * build (`docker/verify-managed-cli-runtimes.mjs`) fails when the installed CLI does not know a
+ * name or still exposes such a tool; a unit test fails when the manifest range moves without
+ * this range moving with it.
+ */
+export const CODEX_DISABLED_FEATURES = Object.freeze(['shell_tool', 'unified_exec', 'view_image', 'browser_use', 'computer_use', 'apps'] as const);
+export const CODEX_DISABLED_FEATURES_CHECKED_FOR = Object.freeze({ min: '0.178.0', maxExclusive: '0.179.0' });
+/** Tool names a Codex model request must not offer once the features above are off. */
+export const CODEX_FORBIDDEN_TOOL_PATTERN = /shell|exec|apply_patch|patch|web_search|browser|computer|view_image|image_gen/iu;
+
 /** A TOML basic string; JSON string escaping is a subset TOML accepts for the values used here. */
 function toml(value: string): string {
   return JSON.stringify(value);
@@ -85,8 +98,7 @@ const codex: ManagedCliDescriptor = {
     const args = [
       'exec', '--json', '--color', 'never', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules',
       '--sandbox', 'read-only', '--cd', context.workDir, '--model', start.model.id,
-      '--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'view_image',
-      '--disable', 'browser_use', '--disable', 'computer_use', '--disable', 'apps',
+      ...CODEX_DISABLED_FEATURES.flatMap((feature) => ['--disable', feature]),
       '-c', `model_provider=${toml('cloudharness')}`,
       '-c', `model_providers.cloudharness.name=${toml('Cloud Harness Model Gateway')}`,
       '-c', `model_providers.cloudharness.base_url=${toml(`${context.relayBaseUrl}/v1`)}`,

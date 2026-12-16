@@ -204,6 +204,10 @@ export class ManagedCliWorker implements EngineWorker {
     // Its own process group, so cancellation reaches every process the CLI started.
     const child = spawn(launch.command, launch.args, { cwd, env: { ...launch.env }, detached: process.platform !== 'win32', windowsHide: true });
     this.#child = child;
+    // When the CLI itself exits, anything it left in its process group is ended too: its output
+    // already sits in the pipe, and a leftover child must neither outlive the run nor hold the
+    // pipe open and delay the run's end.
+    child.once('exit', () => this.#signalGroup(child, 'SIGKILL'));
     this.#childClosed = new Promise<void>((resolve) => {
       child.once('close', (code, signal) => {
         resolve();
@@ -300,14 +304,7 @@ export class ManagedCliWorker implements EngineWorker {
   async #killProcessTree(): Promise<void> {
     const child = this.#child;
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    const signal = (name: NodeJS.Signals) => {
-      try {
-        if (process.platform !== 'win32' && child.pid !== undefined) process.kill(-child.pid, name);
-        else child.kill(name);
-      } catch {
-        // The group is already gone.
-      }
-    };
+    const signal = (name: NodeJS.Signals) => this.#signalGroup(child, name);
     signal('SIGTERM');
     const grace = this.#options.killGraceMs ?? 2_000;
     const closed = this.#childClosed ?? Promise.resolve();
@@ -315,6 +312,16 @@ export class ManagedCliWorker implements EngineWorker {
     if (await Promise.race([closed.then(() => 'closed' as const), timer]) === 'timeout') {
       signal('SIGKILL');
       await Promise.race([closed, new Promise<void>((resolve) => setTimeout(resolve, 1_000).unref())]);
+    }
+  }
+
+  /** Signals the CLI's process group; on win32, where there are no groups, the CLI process. */
+  #signalGroup(child: ChildProcessWithoutNullStreams, name: NodeJS.Signals): void {
+    try {
+      if (process.platform !== 'win32' && child.pid !== undefined) process.kill(-child.pid, name);
+      else if (child.exitCode === null && child.signalCode === null) child.kill(name);
+    } catch {
+      // The group is already gone.
     }
   }
 

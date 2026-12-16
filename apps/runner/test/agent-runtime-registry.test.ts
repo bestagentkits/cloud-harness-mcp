@@ -6,7 +6,7 @@ import { AgentRuntimeKindSchema, type ManagedCliRuntimeEntry } from '@cloud-harn
 import { AGENT_RUNTIME_ADAPTER_VERSION, piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry, piRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { DurableSessionStore } from '../src/durable-session-store.js';
-import { loadManagedCliRuntimeManifest, MANAGED_CLI_RUNTIMES_OFF, managedCliAdapter, managedCliAdapters } from '../src/managed-cli-runtime-adapter.js';
+import { loadManagedCliRuntimeManifest, MANAGED_CLI_REFUSAL_TTL_MS, MANAGED_CLI_RUNTIMES_OFF, managedCliAdapter, managedCliAdapters } from '../src/managed-cli-runtime-adapter.js';
 
 describe('managed CLI engines', () => {
   const entry = (kind: 'codex' | 'claude-code') => loadManagedCliRuntimeManifest().runtimes.find((runtime) => runtime.id === kind)!;
@@ -25,13 +25,33 @@ describe('managed CLI engines', () => {
     expect(readVersion).not.toHaveBeenCalled();
   });
 
-  it('admits Codex once the agent image reports a supported version, and remembers it', async () => {
+  it('admits Codex once the agent image reports a supported version', async () => {
     const readVersion = vi.fn(async (runtime: ManagedCliRuntimeEntry) => `codex-cli ${runtime.supportedVersions.min}\n`);
     const registry = registryWith(readVersion);
     expect((await registry.admitReady('codex')).kind).toBe('codex');
     expect(await registry.get('codex').probe()).toEqual({ kind: 'codex', available: true, version: entry('codex').supportedVersions.min });
-    expect(readVersion).toHaveBeenCalledTimes(1);
     expect(registry.get('codex').capabilities.modelApis).toEqual(['openai-responses']);
+  });
+
+  it('shares one version check among concurrent probes and reuses a refusal until it expires', async () => {
+    let clock = 0;
+    let release: (output: string) => void = () => undefined;
+    const readVersion = vi.fn(() => new Promise<string>((resolve) => { release = resolve; }));
+    const adapter = managedCliAdapter('codex', true, entry('codex'), readVersion, { now: () => clock });
+    const probes = Promise.all(Array.from({ length: 8 }, () => adapter.probe()));
+    await vi.waitFor(() => expect(readVersion).toHaveBeenCalledTimes(1));
+    release('codex-cli 9.0.0');
+    for (const probe of await probes) expect(probe).toMatchObject({ available: false, reasonCode: 'unsupported-version' });
+    expect(readVersion).toHaveBeenCalledTimes(1);
+    // Within the TTL the refusal is reused without starting another check.
+    clock = MANAGED_CLI_REFUSAL_TTL_MS - 1;
+    expect(await adapter.probe()).toMatchObject({ reasonCode: 'unsupported-version' });
+    expect(readVersion).toHaveBeenCalledTimes(1);
+    // After it, the image is checked again and a fixed image is admitted.
+    clock = MANAGED_CLI_REFUSAL_TTL_MS + 1;
+    readVersion.mockImplementation(async () => `codex-cli ${entry('codex').supportedVersions.min}`);
+    expect(await adapter.probe()).toMatchObject({ available: true });
+    expect(readVersion).toHaveBeenCalledTimes(2);
   });
 
   it('refuses a version outside the manifest range and an image without the CLI, with fixed reasons', async () => {

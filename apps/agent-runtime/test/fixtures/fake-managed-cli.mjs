@@ -80,4 +80,10 @@ if (prompt.includes('hang')) {
   emit({ type: 'item.completed', item: { id: 'msg-1', type: 'agent_message', text: `gateway:${response.status}:${gateway}` } });
   if (tool) emit({ type: 'item.completed', item: { id: 'msg-2', type: 'agent_message', text: `tools:${tool.tools.join(',')} result:${tool.call.content[0].text} error:${tool.call.isError}` } });
   emit({ type: 'turn.completed', usage: { input_tokens: 120, cached_input_tokens: 20, output_tokens: 30 } });
+  if (prompt.includes('leave-child') && process.platform !== 'win32') {
+    // A child left running in the CLI's process group after a normal exit.
+    const leftover = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    leftover.unref();
+    if (process.env.FAKE_CLI_PID_FILE) writeFileSync(process.env.FAKE_CLI_PID_FILE, String(leftover.pid));
+  }
 }

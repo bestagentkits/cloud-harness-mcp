@@ -503,6 +503,17 @@ discards every persisted conversation and receipt: the affected agents can no
 longer be continued with `continueFrom`, while their records, logs, and usage
 stay intact.
 
+State schema v19 widens the agent engine constraint for the managed CLI
+engines (`codex`, `claude-code`). An older runner refuses a v19 database, so
+release rollback again relies on the pre-deploy recovery set. With the runner
+stopped, `downgradeStateSchemaToV18` in `apps/runner/src/principal-store.ts`
+rebuilds the agents table with the v18 constraint. It refuses while any agent
+of a managed CLI engine exists. With explicit data loss (`allowDataLoss`) it
+rewrites those agents' engine to `pi-coding`, so their records, logs and usage
+stay but no longer say which CLI ran them; none of them was continuable. Every
+deeper downgrade runs this check first. Turn `AGENT_CODEX_RUNTIME_ENABLED` and
+`AGENT_CLAUDE_CODE_RUNTIME_ENABLED` off before rolling back.
+
 ## Revision pricing columns rollback
 
 Revision cache prices, long-prompt tiers, and price provenance are columns added in place

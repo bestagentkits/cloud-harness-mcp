@@ -35,6 +35,9 @@ export const MANAGED_CLI_MODEL_APIS: Readonly<Record<ManagedCliRuntimeId, readon
   'claude-code': Object.freeze([] as const)
 });
 
+/** How long a refused version check is reused before the agent image is checked again. */
+export const MANAGED_CLI_REFUSAL_TTL_MS = 30_000;
+
 /** Reads the installed CLI's `--version` output; rejects when the CLI cannot be run. */
 export type ManagedCliVersionReader = (entry: ManagedCliRuntimeEntry) => Promise<string>;
 
@@ -60,21 +63,38 @@ export function loadManagedCliRuntimeManifest(path = fileURLToPath(new URL('../m
  * so the probe sees the exact executable a session would start.
  */
 export function agentImageVersionReader(image: string): ManagedCliVersionReader {
+  // Keyed by image ID and command, so the same image is run once and a retagged image again.
+  const byImage = new Map<string, Promise<string>>();
   return async (entry) => {
-    const result = await runDocker([
-      'run', '--rm', '--pull', 'never', '--network', 'none',
-      '--user', '10001:10001', '--read-only',
-      '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m',
-      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-      '--pids-limit', '64', '--memory', '256m', '--cpus', '0.5',
-      '--env', 'HOME=/tmp',
-      '--label', 'cloud-harness.managed-cli-probe=true',
-      '--entrypoint', `${MANAGED_CLI_BIN_DIR}/${entry.command}`,
-      image, '--version'
-    ], { timeoutMs: 30_000, maxBytes: 4_096 });
-    if (result.exitCode !== 0) throw new Error(`${entry.displayName} is not installed in the agent image; rebuild it with INCLUDE_MANAGED_CLI_RUNTIMES=true`);
-    return result.stdout;
+    const inspected = await runDocker(['image', 'inspect', '--format', '{{.Id}}', image], { timeoutMs: 15_000, maxBytes: 1_024 });
+    const imageId = inspected.stdout.trim();
+    if (inspected.exitCode !== 0 || !/^sha256:[0-9a-f]{64}$/u.test(imageId)) throw new Error(`the agent image ${image} is not available`);
+    const key = `${imageId}:${entry.command}`;
+    let pending = byImage.get(key);
+    if (!pending) {
+      pending = readImageVersion(imageId, entry);
+      byImage.set(key, pending);
+      // Only an accepted read is kept; a failure is retried by the next probe after the adapter's TTL.
+      pending.catch(() => byImage.delete(key));
+    }
+    return await pending;
   };
+}
+
+async function readImageVersion(image: string, entry: ManagedCliRuntimeEntry): Promise<string> {
+  const result = await runDocker([
+    'run', '--rm', '--pull', 'never', '--network', 'none',
+    '--user', '10001:10001', '--read-only',
+    '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m',
+    '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+    '--pids-limit', '64', '--memory', '256m', '--cpus', '0.5',
+    '--env', 'HOME=/tmp',
+    '--label', 'cloud-harness.managed-cli-probe=true',
+    '--entrypoint', `${MANAGED_CLI_BIN_DIR}/${entry.command}`,
+    image, '--version'
+  ], { timeoutMs: 30_000, maxBytes: 4_096 });
+  if (result.exitCode !== 0) throw new Error(`${entry.displayName} is not installed in the agent image; rebuild it with INCLUDE_MANAGED_CLI_RUNTIMES=true`);
+  return result.stdout;
 }
 
 /**
@@ -84,15 +104,16 @@ export function agentImageVersionReader(image: string): ManagedCliVersionReader 
  * continued: a run interrupted by a runner restart ends interrupted and is never replayed.
  *
  * The probe refuses the engine while it is off, while the agent image lacks the CLI, and while
- * the installed version falls outside the manifest range. A version found supported is kept for
- * the runner's lifetime, since the image cannot change under a running runner; a failure is
- * re-checked on the next probe.
+ * the installed version falls outside the manifest range. Concurrent probes share one check; a
+ * refusal is reused for `MANAGED_CLI_REFUSAL_TTL_MS`. The image reader caches accepted output per
+ * image ID, so a retagged image is checked again.
  */
 export function managedCliAdapter(
   kind: ManagedCliRuntimeId,
   enabled: boolean,
   entry: ManagedCliRuntimeEntry | undefined,
-  readVersion: ManagedCliVersionReader | undefined
+  readVersion: ManagedCliVersionReader | undefined,
+  options: { readonly now?: () => number } = {}
 ): AgentRuntimeAdapter {
   if (enabled && (!entry || !readVersion)) throw new Error(`the ${kind} agent runtime is enabled without a manifest entry and version reader`);
   if (entry && entry.id !== kind) throw new Error(`manifest entry ${entry.id} does not describe the ${kind} agent runtime`);
@@ -106,30 +127,45 @@ export function managedCliAdapter(
     resumesUnfinishedWork: false,
     modelApis: MANAGED_CLI_MODEL_APIS[kind]
   });
-  let acceptedVersion: string | undefined;
+  const now = options.now ?? Date.now;
+  /** The version check in flight, shared by concurrent probes. */
+  let inFlight: Promise<AgentRuntimeProbe | string> | undefined;
+  /** A failed check, reused until it expires so a burst of spawns does not start a container each. */
+  let refused: { probe: AgentRuntimeProbe; until: number } | undefined;
 
   const unavailable = (reasonCode: NonNullable<AgentRuntimeProbe['reasonCode']>, reason: string, version?: string): AgentRuntimeProbe => ({
     kind, available: false, reasonCode, reason, ...(version === undefined ? {} : { version })
   });
 
+  /** The accepted version, or the refusing probe. */
+  const readAccepted = async (runtime: ManagedCliRuntimeEntry, reader: ManagedCliVersionReader): Promise<AgentRuntimeProbe | string> => {
+    let output: string;
+    try {
+      output = await reader(runtime);
+    } catch (error) {
+      return unavailable('unavailable', error instanceof Error && /not installed/.test(error.message)
+        ? error.message
+        : `${runtime.displayName} could not be checked in the agent image`);
+    }
+    try {
+      return assertManagedCliVersionSupported(runtime, output);
+    } catch (error) {
+      if (error instanceof ManagedCliVersionRefusedError) return unavailable('unsupported-version', error.message, error.reportedVersion);
+      throw error;
+    }
+  };
+
   const check = async (): Promise<AgentRuntimeProbe> => {
     if (!enabled || !entry || !readVersion) return unavailable('disabled', `the ${kind} agent runtime is off on this instance`);
-    if (acceptedVersion === undefined) {
-      let output: string;
-      try {
-        output = await readVersion(entry);
-      } catch (error) {
-        return unavailable('unavailable', error instanceof Error && /not installed/.test(error.message)
-          ? error.message
-          : `${entry.displayName} could not be checked in the agent image`);
-      }
-      try {
-        acceptedVersion = assertManagedCliVersionSupported(entry, output);
-      } catch (error) {
-        if (error instanceof ManagedCliVersionRefusedError) return unavailable('unsupported-version', error.message, error.reportedVersion);
-        throw error;
-      }
+    if (refused && refused.until > now()) return refused.probe;
+    inFlight ??= readAccepted(entry, readVersion).finally(() => { inFlight = undefined; });
+    const accepted = await inFlight;
+    if (typeof accepted !== 'string') {
+      refused = { probe: accepted, until: now() + MANAGED_CLI_REFUSAL_TTL_MS };
+      return accepted;
     }
+    refused = undefined;
+    const acceptedVersion = accepted;
     if (MANAGED_CLI_MODEL_APIS[kind].length === 0) {
       return unavailable('unavailable', `${entry.displayName} needs an Anthropic Messages route on the Model Gateway, which this release does not provide`, acceptedVersion);
     }
@@ -165,13 +201,14 @@ export function managedCliAdapter(
 }
 
 /** Both managed CLI engines, built from the instance switches; the manifest is read only when one is on. */
-export function managedCliAdapters(options: ManagedCliRuntimeOptions): AgentRuntimeAdapter[] {
+export function managedCliAdapters(options: ManagedCliRuntimeOptions & { readonly now?: () => number }): AgentRuntimeAdapter[] {
   const anyEnabled = Object.values(options.enabled).some(Boolean);
   const manifest = anyEnabled ? (options.manifest ?? loadManagedCliRuntimeManifest)() : undefined;
   return (['codex', 'claude-code'] as const).map((kind) => managedCliAdapter(
     kind,
     options.enabled[kind],
     manifest?.runtimes.find((entry) => entry.id === kind),
-    options.readVersion
+    options.readVersion,
+    options.now === undefined ? {} : { now: options.now }
   ));
 }

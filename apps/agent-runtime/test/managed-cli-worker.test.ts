@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { claudeCodeEventTranslator, codexEventTranslator, usageFromCliTokens } from '../src/managed-cli/cli-events.js';
-import { MANAGED_CLI_DESCRIPTORS } from '../src/managed-cli/descriptors.js';
+import { CODEX_DISABLED_FEATURES, CODEX_DISABLED_FEATURES_CHECKED_FOR, CODEX_FORBIDDEN_TOOL_PATTERN, MANAGED_CLI_DESCRIPTORS } from '../src/managed-cli/descriptors.js';
 import { startGatewayRelay } from '../src/managed-cli/gateway-relay.js';
 import { ManagedCliWorker, splitUtf8 } from '../src/managed-cli/managed-cli-worker.js';
 import { serveMcpTools } from '../src/managed-cli/mcp-tool-server.js';
@@ -136,6 +136,24 @@ describe('managed CLI driver', () => {
     const sequences = records.flatMap((record) => 'sequence' in record ? [record.sequence] : []);
     expect(sequences).toEqual([...sequences].sort((a, b) => a - b));
     expect(new Set(sequences).size).toBe(sequences.length);
+  }, 30_000);
+
+  it.skipIf(isWindows)('ends what the CLI left in its process group when it exits normally', async () => {
+    // POSIX only: win32 has no process groups; docs/development.md lists it.
+    const pidFile = join(tmpRoot, 'leftover.pid');
+    const run = harness({ FAKE_CLI_PID_FILE: pidFile });
+    run.worker.receive(codexStart('leave-child'));
+    await run.worker.completion;
+    expect(terminal(run.records())).toMatchObject({ state: 'SUCCEEDED' });
+    const leftover = Number(readFileSync(pidFile, 'utf8'));
+    await until(() => {
+      try {
+        process.kill(leftover, 0);
+        return undefined;
+      } catch {
+        return true;
+      }
+    }, 5_000);
   }, 30_000);
 
   it('ends a provider-limited turn as FAILED with a bounded reason', async () => {
@@ -288,6 +306,20 @@ describe('managed CLI launch descriptors', () => {
       expect(Object.keys(launch.env).sort()).not.toContain('AGENT_MODEL_GATEWAY_URL');
       expect(commandLine).not.toMatch(/dangerously|yolo|bypass/iu);
     }
+  });
+
+  it('pins the disabled Codex feature names to the manifest range they were checked against', () => {
+    // A manifest bump must revisit CODEX_DISABLED_FEATURES (and the image build re-checks them).
+    const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../../runner/managed-cli-runtimes.json', import.meta.url)), 'utf8')) as {
+      runtimes: Array<{ id: string; supportedVersions: { min: string; maxExclusive: string } }>;
+    };
+    expect(manifest.runtimes.find((runtime) => runtime.id === 'codex')?.supportedVersions).toEqual(CODEX_DISABLED_FEATURES_CHECKED_FOR);
+    expect(CODEX_DISABLED_FEATURES).toEqual(['shell_tool', 'unified_exec', 'view_image', 'browser_use', 'computer_use', 'apps']);
+    // The tool names the real 0.178.0 CLI offered with these features off pass the guard.
+    for (const name of ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'message_user', 'list_agent_models', 'multi_agent_v1', 'mcp__cloudharness', 'goals']) {
+      expect(CODEX_FORBIDDEN_TOOL_PATTERN.test(name)).toBe(false);
+    }
+    for (const name of ['shell', 'exec_command', 'apply_patch', 'web_search', 'view_image']) expect(CODEX_FORBIDDEN_TOOL_PATTERN.test(name)).toBe(true);
   });
 
   it('turns off Codex built-in tools and Claude Code built-in tools, leaving only the harness tools', () => {
