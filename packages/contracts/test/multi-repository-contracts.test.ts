@@ -75,7 +75,11 @@ describe('multi-repository workspace contracts', () => {
       workflow_runs_list: { action: 'workflow_runs_list' },
       workflow_run_view: { action: 'workflow_run_view', runId: 1 },
       pr_diff: { action: 'pr_diff', prNumber: 1 },
-      file_read: { action: 'file_read', path: 'README.md', sha: 'main' }
+      file_read: { action: 'file_read', path: 'README.md', sha: 'main' },
+      tree_list: { action: 'tree_list', path: 'src', sha: 'main' },
+      repository_info: { action: 'repository_info' },
+      code_search: { action: 'code_search', query: 'parseConfig' },
+      batch_read: { action: 'batch_read', sha: 'main', items: [{ action: 'file_read', path: 'README.md' }] }
     };
 
     for (const action of GITHUB_READ_ACTIONS) {

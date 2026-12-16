@@ -25,6 +25,11 @@ which authenticated dashboard sessions can read at `GET /api/v1/model-providers`
 | OpenCode Go | `opencode.ai/inference/go/openai/v1/chat/completions` | `opencode.ai/inference/go/openai/v1/responses` | Bearer (the gateway also sends `x-opencode-session`; see [OpenCode Go](/reference/model-providers#opencode-go)) |
 | Custom | Your HTTPS URL on port 443 naming one fixed request path, with no userinfo, query string, or fragment (SSRF-validated; endpoints that need a query string such as `?api-version=` are not supported, because the gateway sends only the URL path) | Your HTTPS URL | Bearer or `x-api-key` |
 
+Anthropic also offers the **Anthropic Messages** API mode (`api.anthropic.com/v1/messages`,
+always authenticated with `x-api-key`), and a Custom endpoint may use it too. Only the managed
+Claude Code engine can run on such a profile; the default engines need Chat Completions or
+Responses.
+
 Saving a profile with an API mode its provider does not offer, or a credential with an auth
 header its provider does not accept, is refused with a message naming the supported values.
 A credential stored with an auth header its provider no longer accepts cannot back a profile:

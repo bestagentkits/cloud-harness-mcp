@@ -71,10 +71,18 @@ describe('managed CLI engines', () => {
     expect(await broken.get('codex').probe()).toMatchObject({ available: false, reasonCode: 'unavailable', reason: 'Codex CLI could not be checked in the agent image' });
   });
 
-  it('refuses Claude Code while the Model Gateway has no Anthropic Messages route', async () => {
+  it('admits Claude Code on the Anthropic Messages API once the agent image reports a supported version', async () => {
     const registry = registryWith(async (runtime) => `${runtime.supportedVersions.min} (Claude Code)`);
-    await expect(registry.admitReady('claude-code')).rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: expect.stringMatching(/Anthropic Messages route/) });
-    expect(registry.get('claude-code').capabilities.modelApis).toEqual([]);
+    expect((await registry.admitReady('claude-code')).kind).toBe('claude-code');
+    expect(await registry.get('claude-code').probe()).toEqual({ kind: 'claude-code', available: true, version: entry('claude-code').supportedVersions.min });
+    expect(registry.get('claude-code').capabilities.modelApis).toEqual(['anthropic-messages']);
+  });
+
+  it('limits both Pi engines to the OpenAI APIs', () => {
+    const registry = registryWith(async () => '');
+    for (const kind of ['pi-coding', 'pi-durable'] as const) {
+      expect(registry.get(kind).capabilities.modelApis).toEqual(['openai-completions', 'openai-responses']);
+    }
   });
 
   it('refuses a manifest entry for another port version or runtime, and an enabled engine without one', () => {

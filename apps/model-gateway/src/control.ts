@@ -1,7 +1,7 @@
 import { chmod, rm } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
 import { createHash } from 'node:crypto';
-import type { GatewayConfig, GatewayProfile, LeaseIssueInput, ProfileLimits } from './types.js';
+import { isGatewayDownstreamPath, type GatewayConfig, type GatewayProfile, type LeaseIssueInput, type ProfileLimits } from './types.js';
 import type { LeaseRegistry } from './lease-registry.js';
 import { assertProductionHostname, assertSessionHeaderName, parsePricing } from './config.js';
 
@@ -154,16 +154,22 @@ export async function startControlServer(options: {
                 assertProductionHostname(upstreamUrl.hostname);
               }
 
+              const downstreamPath: unknown = revData.downstreamPath ?? '/v1/chat/completions';
+              if (!isGatewayDownstreamPath(downstreamPath)) throw new Error(`unsupported downstreamPath for profile revision ${revId}`);
+              // Anthropic's native Messages API authenticates an API key only through x-api-key;
+              // a bearer credential there is an OAuth token, which the gateway never holds.
+              const apiKeyHeader = cred.authMode === 'x-api-key' || (downstreamPath === '/v1/messages' && cred.provider === 'anthropic');
+
               const profile: GatewayProfile = {
                 id: revId,
                 provider: cred.provider,
                 model: revData.model ?? 'default',
-                downstreamPath: revData.downstreamPath ?? '/v1/chat/completions',
+                downstreamPath,
                 upstream: upstreamUrl,
                 credentialFile: '',
                 credentialSecret: cred.secret,
-                credentialHeader: cred.authMode === 'x-api-key' ? 'x-api-key' : 'authorization',
-                credentialScheme: cred.authMode === 'x-api-key' ? '' : 'Bearer',
+                credentialHeader: apiKeyHeader ? 'x-api-key' : 'authorization',
+                credentialScheme: apiKeyHeader ? '' : 'Bearer',
                 ...pricing,
                 limits,
                 testOnly: config.mode === 'test',

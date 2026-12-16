@@ -19,7 +19,7 @@ export const noOpBudgetHooks: BudgetHooks = {
 export const MEDIA_PART_RESERVE_TOKENS = 8_192;
 
 const MEDIA_PART_TYPES: ReadonlySet<string> = new Set([
-  'image', 'image_url', 'input_image', 'audio', 'input_audio', 'video', 'video_url', 'input_video', 'file', 'input_file'
+  'image', 'image_url', 'input_image', 'audio', 'input_audio', 'video', 'video_url', 'input_video', 'file', 'input_file', 'document'
 ]);
 /**
  * Media fields that hold a URL. Only a `data:` URL is inline; any other URL is
@@ -53,6 +53,13 @@ const PROVIDER_SIDE_FIELDS = ['plugins', 'web_search_options'] as const;
  * types (local shell, apply patch) are outside the contract the gateway checks.
  */
 const CALLER_TOOL_TYPES: ReadonlySet<string> = new Set(['function', 'custom']);
+/**
+ * Anthropic Messages fields that attach provider-run MCP servers or a provider
+ * code-execution container: tools the gateway cannot see or bound.
+ */
+const PROVIDER_RUN_MESSAGES_FIELDS = ['mcp_servers', 'container'] as const;
+/** Anthropic's minimum extended-thinking budget; a smaller output cap turns thinking off. */
+const MIN_THINKING_BUDGET_TOKENS = 1_024;
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
@@ -155,13 +162,14 @@ export function usageFromProvider(value: unknown, profile: GatewayProfile): Usag
  */
 function outputTokenField(profile: GatewayProfile): string {
   if (profile.downstreamPath === '/v1/responses') return 'max_output_tokens';
+  if (profile.downstreamPath === '/v1/messages') return 'max_tokens';
   const openai = profile.provider.toLowerCase() === 'openai' || profile.upstream.hostname.toLowerCase() === 'api.openai.com';
   return openai ? 'max_completion_tokens' : 'max_tokens';
 }
 
 function requestedOutputTokens(body: Record<string, unknown>, profile: GatewayProfile): number {
-  const fields = profile.downstreamPath === '/v1/responses'
-    ? ['max_output_tokens']
+  const fields = profile.downstreamPath === '/v1/responses' ? ['max_output_tokens']
+    : profile.downstreamPath === '/v1/messages' ? ['max_tokens']
     : ['max_tokens', 'max_completion_tokens'];
   const requested: number[] = [];
   for (const field of fields) {
@@ -193,15 +201,58 @@ function assertBoundedRequest(body: Record<string, unknown>, profile: GatewayPro
   if (responses && body.prompt !== null && typeof body.prompt === 'object') {
     refuse('an object-valued prompt is not supported: the gateway cannot bound a stored prompt template; send the input inline');
   }
+  const messages = profile.downstreamPath === '/v1/messages';
+  for (const field of messages ? PROVIDER_RUN_MESSAGES_FIELDS : []) {
+    if (present(field)) refuse(`${field} is not supported: the gateway does not allow provider-run tools`);
+  }
+  // `auto` may bill the priority tier above the profile's pinned standard prices.
+  if (messages && present('service_tier') && body.service_tier !== 'standard_only') {
+    refuse('service_tier must be standard_only: profile prices cover only the standard tier');
+  }
   if (body.tools === undefined || body.tools === null) return;
   if (!Array.isArray(body.tools)) refuse('tools must be an array');
   for (const tool of body.tools as unknown[]) {
+    if (messages) {
+      assertMessagesClientTool(tool);
+      continue;
+    }
     const type = tool !== null && typeof tool === 'object' ? (tool as Record<string, unknown>).type : undefined;
     if (typeof type !== 'string') refuse('every tools entry needs a type');
     if (!CALLER_TOOL_TYPES.has(type)) {
       refuse(`tool type ${JSON.stringify(type).slice(0, 80)} is not supported through the model gateway: use function or custom tools`);
     }
   }
+}
+
+/**
+ * An Anthropic Messages client tool has no `type` (or `custom`) and a name; every
+ * typed tool (web search or fetch, bash, text editor, computer use, code
+ * execution, an MCP toolset) is run or defined by the provider instead.
+ */
+function assertMessagesClientTool(tool: unknown): void {
+  if (tool === null || typeof tool !== 'object' || Array.isArray(tool)) refuse('every tools entry must be an object');
+  const { type, name } = tool as Record<string, unknown>;
+  if (type !== undefined && type !== null && type !== 'custom') {
+    refuse(`tool type ${JSON.stringify(type).slice(0, 80)} is not supported through the model gateway: use client tools with a name and input_schema`);
+  }
+  if (typeof name !== 'string' || name.length === 0) refuse('every tools entry needs a name');
+}
+
+/**
+ * Keeps an extended-thinking budget below the output cap the gateway reserved,
+ * which Anthropic requires. A cap below the minimum budget turns thinking off.
+ */
+function clampThinkingBudget(body: Record<string, unknown>, outputTokens: number): void {
+  const thinking = body.thinking;
+  if (thinking === null || typeof thinking !== 'object' || Array.isArray(thinking)) return;
+  const record = thinking as Record<string, unknown>;
+  if (record.type !== 'enabled') return;
+  const budget = record.budget_tokens;
+  if (!Number.isSafeInteger(budget) || (budget as number) < 1) refuse('thinking.budget_tokens must be a positive integer');
+  if ((budget as number) < outputTokens) return;
+  body.thinking = outputTokens > MIN_THINKING_BUDGET_TOKENS
+    ? { ...record, budget_tokens: outputTokens - 1 }
+    : { type: 'disabled' };
 }
 
 /**
@@ -297,7 +348,14 @@ export function reserveBudget(
     body.stream_options = { include_usage: true };
   }
   body.model = profile.model;
-  body.stream = true;
+  if (profile.downstreamPath === '/v1/messages') {
+    // Messages reports usage in both forms, so the caller's choice is kept; absent means a JSON answer.
+    if (body.stream !== undefined && typeof body.stream !== 'boolean') refuse('stream must be a boolean');
+    body.stream = body.stream === true;
+    clampThinkingBudget(body, outputTokens);
+  } else {
+    body.stream = true;
+  }
   const reservation: BudgetReservation = {
     lease,
     inputTokens,

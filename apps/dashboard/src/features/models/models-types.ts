@@ -6,7 +6,8 @@
  */
 
 export type VerificationOutcome = 'verified' | 'limited' | 'failed' | 'not_tested';
-export type ApiMode = 'chat-completions' | 'responses';
+export const API_MODES = ['chat-completions', 'responses', 'messages'] as const;
+export type ApiMode = typeof API_MODES[number];
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high';
 
 export type ProviderCredential = {

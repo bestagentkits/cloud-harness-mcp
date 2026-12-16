@@ -7,11 +7,11 @@ import { StatusBadge } from '../shared/status-badge';
 import { CATALOG_PRICE_LABEL, CUSTOM_PRICE_LABEL, KEPT_PRICE_LABEL, availabilityLabel, formatPrice, microsFromDollars, priceProvenanceText } from './models-pricing';
 import {
   MUTATING_PROXY_OPERATIONS, PERMISSION_PRESETS, applyCustomModel, PROXY_OPERATIONS, type WizardState, normalizeOperations, permissionDiff, retainedOperations,
-  permissionPresetFor, pricingSaveKind, providerApiModes, setField, THINKING_LEVELS, thinkingLevelOf
+  parseApiMode, permissionPresetFor, pricingSaveKind, providerApiModes, setField, THINKING_LEVELS, thinkingLevelOf
 } from './models-wizard-state';
 import { ChoiceCard, type WizardStepProps } from './profile-wizard-steps';
 
-const API_MODE_LABELS = { 'chat-completions': 'Chat Completions', responses: 'Responses' } as const;
+const API_MODE_LABELS = { 'chat-completions': 'Chat Completions', responses: 'Responses', messages: 'Anthropic Messages' } as const;
 const SAVE_KIND_LABELS = { catalog: CATALOG_PRICE_LABEL, kept: KEPT_PRICE_LABEL, override: CUSTOM_PRICE_LABEL } as const;
 
 export function Facts({ rows }: { rows: Array<[string, ReactNode]> }) {
@@ -137,7 +137,7 @@ export function ReviewStep(props: WizardStepProps & { advancedOpen: boolean; onA
             <Input maxLength={80} pattern="[A-Za-z0-9._\-]+" disabled={state.mode === 'edit'} value={state.profileId} onChange={set('profileId')} className="font-mono" />
           </Field>
           <Field label="API mode" error={errors.apiMode} description={modes.length === 1 ? `${provider?.displayName ?? 'This provider'} offers only ${API_MODE_LABELS[modes[0] ?? 'chat-completions']}.` : undefined}>
-            <NativeSelect value={state.apiMode} onChange={(event) => { const value = event.target.value === 'responses' ? 'responses' : 'chat-completions'; update((current) => ({ ...current, apiMode: value })); }}>
+            <NativeSelect value={state.apiMode} onChange={(event) => { const value = parseApiMode(event.target.value); update((current) => ({ ...current, apiMode: value })); }}>
               {modes.map((mode) => <option key={mode} value={mode}>{API_MODE_LABELS[mode]}</option>)}
             </NativeSelect>
           </Field>

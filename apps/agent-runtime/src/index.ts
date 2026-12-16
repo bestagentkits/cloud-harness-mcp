@@ -28,6 +28,9 @@ async function loadDurableEngine(start: StartRecord): Promise<EngineWorker> {
     managed.receive(start);
     return managed;
   }
+  // The runner refuses this pairing before launch; a start record that still carries it fails here.
+  const model = start.model;
+  if (model.api === 'anthropic-messages') throw new Error('the Pi engines speak only the OpenAI APIs; this model profile uses the Anthropic Messages API');
   const { runDurableWorker } = await import('@cloud-harness/agent-runtime-durable');
   return runDurableWorker({
     gatewayBaseUrl,
@@ -37,7 +40,7 @@ async function loadDurableEngine(start: StartRecord): Promise<EngineWorker> {
     isOutputLimitError: (error) => error instanceof OutputLimitError,
     sendStorage: (record) => writer.write(record),
     terminal: (state, usage, error) => output.terminal(state, usage, error)
-  }, { ...start, runtime });
+  }, { ...start, model: { ...model, api: model.api }, runtime });
 }
 
 const worker = new EngineRouter(

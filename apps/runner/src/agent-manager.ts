@@ -13,6 +13,7 @@ import {
   presetWithin,
   composeAgentBootstrapPrompt,
   resolveEffectivePricing,
+  routePriceBasis,
   TOOL_SCHEMA_BY_NAME,
   type AgentBudget,
   type AgentDependencyBootstrap,
@@ -45,7 +46,9 @@ import {
   type RunnerResponse,
   type ProjectKnowledgeSuggestionCard,
   type FailureDiagnosis,
-  type SupervisionAdvice
+  type SupervisionAdvice,
+  effectiveApiMode,
+  type AgentModelApiMode
 } from '@cloud-harness/contracts';
 import type { z } from 'zod';
 import type { ProjectKnowledgeReport } from './project-knowledge.js';
@@ -191,6 +194,15 @@ const OBSERVES_TARGET_BEFORE_DISPATCH: ReadonlySet<string> = new Set(['files_app
 const AGENT_START_PROMPT_MAX_BYTES = 256 * 1024;
 /** Room kept in a start record for every field other than the prompt and the replayed session. */
 const START_RECORD_FIXED_RESERVE_BYTES = 16 * 1024;
+
+/** The Model Gateway wire API an engine must speak for a profile's API mode. */
+export function modelApiForMode(apiMode: AgentModelApiMode | undefined): AgentStartRecord['model']['api'] {
+  switch (effectiveApiMode(apiMode)) {
+    case 'chat-completions': return 'openai-completions';
+    case 'responses': return 'openai-responses';
+    case 'messages': return 'anthropic-messages';
+  }
+}
 
 /**
  * Bytes left in a start record after the replayed session (each stored message's JSON plus its
@@ -904,7 +916,7 @@ export class AgentManager {
     const dashboardManaged = this.modelProfiles !== undefined
       && (profile.id.startsWith('rev_') || this.config.profiles.every((p) => p.id !== profile.id));
     if (dashboardManaged) await this.ensureGatewaySynced();
-    const modelApi = profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions';
+    const modelApi = modelApiForMode(profile.apiMode);
     // A native-login run talks to its provider directly, never through the Model Gateway, so the
     // profile names only its model; its token and cost caps are not enforced by the gateway.
     if (nativeLogin === undefined && engine.capabilities.modelApis !== undefined && !engine.capabilities.modelApis.includes(modelApi)) {
@@ -3555,7 +3567,7 @@ export class AgentManager {
         const rev = matched.activeRevision;
         // A missing credential resolves as `custom`, the most conservative defaults.
         const provider = this.modelProfiles.getCredentialProvider(ownerId, rev.credentialId) ?? 'custom';
-        const pricing = resolveEffectivePricing(rev.pricing, provider);
+        const pricing = resolveEffectivePricing(rev.pricing, routePriceBasis(provider, rev.apiMode));
         return {
           id: rev.id,
           spendProfileKey: savedProfileSpendKey(matched.id),
@@ -3581,7 +3593,7 @@ export class AgentManager {
     const staticProfile = this.config.profiles.find((candidate) => candidate.id === id);
     if (!staticProfile) throw new HarnessError('INVALID_INPUT', 'unknown agent model profile');
     // The gateway charges a static profile's unknown cache prices at its input
-    // price, whatever the provider, so the agent reports the same prices.
+    // price, whatever the provider or API mode, so the agent reports the same prices.
     const pricing = resolveEffectivePricing(staticProfile, { billsCacheWrites: false });
     return {
       ...staticProfile,
@@ -3761,7 +3773,7 @@ export class AgentManager {
       type: 'start', requestId: randomUUID(), agentId: record.id, prompt, tools: record.proxyOperations,
       gateway: { profile: profile.id, lease },
       model: {
-        id: profile.model, name: profile.displayName, api: profile.apiMode === 'responses' ? 'openai-responses' : 'openai-completions',
+        id: profile.model, name: profile.displayName, api: modelApiForMode(profile.apiMode),
         // A model marked reasoning is sent an explicit effort even when thinking is off, which
         // some providers refuse, so it is marked only when the profile opted in.
         reasoning: thinkingLevel !== 'off',

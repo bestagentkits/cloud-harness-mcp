@@ -24,7 +24,7 @@ export interface ModelProviderDefinition {
   authModes: readonly ProviderAuthMode[];
   defaultAuthMode: ProviderAuthMode;
   // Full upstream URL per supported API mode. A mode that is absent is not
-  // offered by the provider's OpenAI-compatible surface and is rejected.
+  // offered by the provider and is rejected.
   endpoints: Partial<Record<AgentModelApiMode, string>>;
   modelsEndpoint: ModelProviderModelsEndpoint | null;
   catalogStrategy: ModelCatalogStrategy;
@@ -67,19 +67,21 @@ const definitions: readonly ModelProviderDefinition[] = [
   {
     id: 'anthropic',
     displayName: 'Anthropic Claude',
-    description: 'Claude models through Anthropic\'s OpenAI SDK compatibility endpoint.',
+    description: 'Claude models through Anthropic\'s OpenAI SDK compatibility endpoint or the native Messages API.',
     docsUrl: 'https://docs.anthropic.com/en/api/openai-sdk',
     apiKeyUrl: 'https://console.anthropic.com/settings/keys',
     authModes: ['bearer', 'x-api-key'],
     defaultAuthMode: 'bearer',
     endpoints: {
-      'chat-completions': 'https://api.anthropic.com/v1/chat/completions'
+      'chat-completions': 'https://api.anthropic.com/v1/chat/completions',
+      messages: 'https://api.anthropic.com/v1/messages'
     },
     modelsEndpoint: { url: 'https://api.anthropic.com/v1/models', auth: 'anthropic' },
     catalogStrategy: 'provider-models',
     openRouterVendor: 'anthropic',
     requiresCustomUpstream: false,
-    // The OpenAI SDK compatibility endpoint does not support prompt caching.
+    // The OpenAI SDK compatibility endpoint does not support prompt caching. The
+    // native Messages API does bill writes; routePriceBasis covers that mode.
     billsCacheWrites: false,
     sessionHeader: null
   },
@@ -169,7 +171,7 @@ const definitions: readonly ModelProviderDefinition[] = [
   {
     id: 'custom',
     displayName: 'Custom (OpenAI-compatible)',
-    description: 'Any HTTPS endpoint that speaks the OpenAI Chat Completions or Responses protocol.',
+    description: 'Any HTTPS endpoint that speaks the OpenAI Chat Completions or Responses protocol, or the Anthropic Messages API.',
     docsUrl: null,
     apiKeyUrl: null,
     authModes: ['bearer', 'x-api-key'],

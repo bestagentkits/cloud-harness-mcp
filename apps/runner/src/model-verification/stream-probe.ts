@@ -99,6 +99,31 @@ function applyResponsesEvent(state: StreamProbeState, event: Record<string, unkn
   }
 }
 
+/**
+ * Anthropic Messages events: `message_start` carries the prompt count, `message_delta` the
+ * cumulative output count, and `message_stop` ends the answer.
+ */
+function applyMessagesEvent(state: StreamProbeState, event: Record<string, unknown>): void {
+  const type = typeof event.type === 'string' ? event.type : '';
+  if (type === 'error') {
+    state.streamError = streamErrorFrom(event.error);
+    return;
+  }
+  if (!(type.startsWith('message_') || type.startsWith('content_block_') || type === 'ping')) {
+    if (isChatChunk(event) || type.startsWith('response.')) state.foreignEvents += 1;
+    return;
+  }
+  state.protocolEvents += 1;
+  const reported = asRecord(event.usage) ?? asRecord(asRecord(event.message)?.usage);
+  if (reported) {
+    const input = reported.input_tokens ?? state.usage?.inputTokens ?? 0;
+    const output = reported.output_tokens ?? state.usage?.outputTokens ?? 0;
+    const usage = usageFrom({ input_tokens: input, output_tokens: output });
+    if (usage) state.usage = usage;
+  }
+  if (type === 'message_stop') state.completed = true;
+}
+
 export function createStreamProbe(apiMode: AgentModelApiMode): { state: StreamProbeState; onLine: (line: string) => boolean } {
   const state: StreamProbeState = { jsonEvents: 0, protocolEvents: 0, foreignEvents: 0, completed: false };
   const onLine = (line: string): boolean => {
@@ -118,10 +143,11 @@ export function createStreamProbe(apiMode: AgentModelApiMode): { state: StreamPr
     if (!event) return true;
     state.jsonEvents += 1;
     if (apiMode === 'chat-completions') applyChatEvent(state, event);
-    else applyResponsesEvent(state, event);
+    else if (apiMode === 'responses') applyResponsesEvent(state, event);
+    else applyMessagesEvent(state, event);
     // Stop once the answer is complete and usage is known, or the stream reported an error.
     if (state.streamError !== undefined) return false;
-    return !(state.completed && (state.usage !== undefined || apiMode === 'responses'));
+    return !(state.completed && (state.usage !== undefined || apiMode !== 'chat-completions'));
   };
   return { state, onLine };
 }
@@ -142,7 +168,9 @@ export function parseNonStreamedAnswer(apiMode: AgentModelApiMode, body: string)
   const usage = usageFrom(document.usage);
   const matches = apiMode === 'chat-completions'
     ? Array.isArray(document.choices) && document.choices.some((choice) => asRecord(asRecord(choice)?.message) !== undefined)
-    : document.object === 'response' || Array.isArray(document.output);
+    : apiMode === 'responses'
+      ? document.object === 'response' || Array.isArray(document.output)
+      : document.type === 'message' && Array.isArray(document.content);
   return usage ? { matches, usage } : { matches };
 }
 
@@ -164,9 +192,12 @@ export function calledTool(apiMode: AgentModelApiMode, body: string, name: strin
       const calls = asRecord(asRecord(choice)?.message)?.tool_calls;
       return Array.isArray(calls) && calls.some((call) => asRecord(asRecord(call)?.function)?.name === name);
     });
-  } else {
+  } else if (apiMode === 'responses') {
     const output = Array.isArray(document.output) ? document.output : [];
     called = output.some((item) => asRecord(item)?.type === 'function_call' && asRecord(item)?.name === name);
+  } else {
+    const content = Array.isArray(document.content) ? document.content : [];
+    called = content.some((block) => asRecord(block)?.type === 'tool_use' && asRecord(block)?.name === name);
   }
   return usage ? { called, usage, parsed: true } : { called, parsed: true };
 }

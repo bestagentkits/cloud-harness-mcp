@@ -42,7 +42,7 @@ export interface ManagedCliDescriptor {
   readonly kind: ManagedCliKind;
   readonly displayName: string;
   /** The Model Gateway route the relay forwards, or undefined when the gateway has none for this CLI. */
-  readonly gatewayPath: '/v1/responses' | undefined;
+  readonly gatewayPath: '/v1/responses' | '/v1/messages' | undefined;
   /** The model API the start record must name. */
   readonly modelApi: StartRecord['model']['api'] | undefined;
   launch(context: CliLaunchContext): CliLaunch;
@@ -125,15 +125,29 @@ const codex: ManagedCliDescriptor = {
 };
 
 /**
- * Claude Code: built-in tools off, only the harness tool bridge as MCP server, and only its tools
- * allowed. Its API-key mode needs an Anthropic Messages route on the Model Gateway, which this
- * release does not have, so the driver refuses the run (and the runner refuses the spawn before it).
+ * The Claude Code flags that leave the model only the harness tools: `--tools ""` turns every
+ * built-in tool off (shell, file, web, notebook, task), `--strict-mcp-config` ignores every MCP
+ * server but the harness bridge, and `--allowedTools` admits only the bridge's tools. Flag
+ * behaviour changes between releases, so the set is pinned to the manifest range it was checked
+ * against: the agent image build (`docker/verify-managed-cli-runtimes.mjs`) runs the installed CLI
+ * with these exact arguments against a loopback stub and fails when the model is offered any other
+ * tool, and a unit test fails when the manifest range moves without this range moving with it.
+ */
+export const CLAUDE_CODE_TOOL_LOCKDOWN_CHECKED_FOR = Object.freeze({ min: '2.1.348', maxExclusive: '2.2.0' });
+/** The only tool names a Claude Code model request may offer: the harness bridge's MCP tools. */
+export const CLAUDE_CODE_ALLOWED_TOOL_PATTERN = new RegExp(`^mcp__${TOOL_SERVER_NAME}__[A-Za-z0-9_-]+$`, 'u');
+
+/**
+ * Claude Code in API-key mode: its only model endpoint is the in-container relay to the Model
+ * Gateway's Anthropic Messages route, its built-in tools are off, the harness tool bridge is its
+ * only MCP server, and only that server's tools are allowed. Nonessential traffic (telemetry,
+ * update and error reporting) is off, so the relay is the only network peer it needs.
  */
 const claudeCode: ManagedCliDescriptor = {
   kind: 'claude-code',
   displayName: 'Claude Code',
-  gatewayPath: undefined,
-  modelApi: undefined,
+  gatewayPath: '/v1/messages',
+  modelApi: 'anthropic-messages',
   launch(context) {
     const { start } = context;
     const mcpConfig = `${context.homeDir}/mcp.json`;
@@ -153,7 +167,9 @@ const claudeCode: ManagedCliDescriptor = {
         DISABLE_AUTOUPDATER: '1',
         DISABLE_TELEMETRY: '1',
         DISABLE_ERROR_REPORTING: '1',
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        // Deferred tool loading adds a placeholder tool and, for some models, a provider-run search tool.
+        ENABLE_TOOL_SEARCH: 'false'
       },
       stdin: start.prompt,
       files: [{

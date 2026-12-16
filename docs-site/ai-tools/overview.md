@@ -134,7 +134,8 @@ up to about one second ahead of its stored session, so a continuation may not re
 reported as successful. The operator can also enable the official Codex CLI or Claude Code as
 engines (`runtime: "codex"` or `"claude-code"`): each agent is one noninteractive CLI turn that works
 through the same workspace tools and model gateway, is never continuable, and does not take
-steering messages. If the instance owner opts in, `accountConnectionId` runs such an agent on the
+steering messages. Codex needs a model profile on the Responses API and Claude Code one on the
+Anthropic Messages API. If the instance owner opts in, `accountConnectionId` runs such an agent on the
 owner's own subscription login instead: the login is mounted only into that agent's container, which
 reaches only the provider's hosts. Field details are in the [tool reference](/reference/tools#agent-spawn),
 and the errors you may see are in [Troubleshooting](/troubleshooting#_32-agent-spawn-returns-not-supported-for-continuefrom-or-runtime-pi-durable).

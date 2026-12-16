@@ -98,7 +98,7 @@ export const StartRecordSchema = z.object({
   model: z.object({
     id: z.string().min(1).max(200),
     name: z.string().min(1).max(200),
-    api: z.enum(['openai-completions', 'openai-responses']),
+    api: z.enum(['openai-completions', 'openai-responses', 'anthropic-messages']),
     reasoning: z.boolean(),
     // Opt-in reasoning effort; absent is off. Reasoning tokens are output tokens, bounded by maxTokens.
     thinkingLevel: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
