@@ -153,6 +153,7 @@ export default defineConfig({
           { text: 'Audit Logs', link: '/dashboard/audit' },
           { text: 'Settings', link: '/dashboard/settings' },
           { text: 'Agent Policies', link: '/dashboard/agent-policies' },
+          { text: 'Runtime Accounts', link: '/dashboard/runtime-accounts' },
           { text: 'Profile & Themes', link: '/dashboard/profile' }
         ]
       },

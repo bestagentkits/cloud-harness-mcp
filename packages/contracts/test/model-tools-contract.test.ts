@@ -34,7 +34,8 @@ describe('model tool contract', () => {
       model_profile_validate: { readOnly: true, destructive: false, idempotent: true, openWorld: false },
       model_profile_create: { readOnly: false, destructive: false, idempotent: true, openWorld: false },
       model_profile_update: { readOnly: false, destructive: true, idempotent: true, openWorld: false },
-      model_spend_summary: { readOnly: true, destructive: false, idempotent: true, openWorld: false }
+      model_spend_summary: { readOnly: true, destructive: false, idempotent: true, openWorld: false },
+      runtime_account_list: { readOnly: true, destructive: false, idempotent: true, openWorld: false }
     };
     expect([...MODEL_TOOL_OPERATIONS].sort()).toEqual(Object.keys(expected).sort());
     for (const name of MODEL_TOOL_OPERATIONS) {
@@ -66,7 +67,8 @@ describe('model tool contract', () => {
       model_profile_validate: { action: 'update', profileId: 'coding', expectedGeneration: 1 },
       model_profile_create: CREATE,
       model_profile_update: UPDATE,
-      model_spend_summary: {}
+      model_spend_summary: {},
+      runtime_account_list: { runtime: 'codex' }
     };
     for (const name of MODEL_TOOL_OPERATIONS) {
       expect(() => TOOL_SCHEMA_BY_NAME[name].parse(valid[name]), name).not.toThrow();

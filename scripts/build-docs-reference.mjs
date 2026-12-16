@@ -57,8 +57,8 @@ const CATEGORIES = [
   },
   {
     title: 'Models and Spend',
-    description: 'Choose a provider and model, check a connection, save agent model profiles (created disabled; the owner activates them on the Dashboard), and read estimated model spend. Keys, activation, deletion, and spend policies stay on the Dashboard.',
-    names: ['model_provider_list', 'model_catalog_search', 'model_connection_verify', 'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update', 'model_spend_summary']
+    description: 'Choose a provider and model, check a connection, save agent model profiles (created disabled; the owner activates them on the Dashboard), and read estimated model spend, and list runtime accounts for the managed coding CLIs. Keys, activation, deletion, spend policies, and runtime account sign-in stay on the Dashboard.',
+    names: ['model_provider_list', 'model_catalog_search', 'model_connection_verify', 'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update', 'model_spend_summary', 'runtime_account_list']
   },
   {
     title: 'Agent Traces',

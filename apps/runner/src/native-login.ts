@@ -15,25 +15,38 @@ export interface NativeLoginWiring {
 }
 
 /**
+ * The runner's one runtime account connection store. Native login, the credential broker and the
+ * operator surface all share it, so every write goes through the same audit sink, project lookup,
+ * grants flag and pending-audit retry.
+ */
+export function runtimeAccountConnectionsWiring(
+  agents: RunnerAgentsConfig,
+  database: DatabaseSync,
+  credentials: ModelCredentialLookup,
+  accounts: { audit?: RuntimeAccountAuditSink | undefined; projects?: RuntimeAccountProjectLookup | undefined } = {}
+): RuntimeAccountConnectionStore {
+  return new RuntimeAccountConnectionStore(database, credentials, { ...accounts, grantsEnabled: agents.runtimeAccountGrantsEnabled });
+}
+
+/**
  * Builds the native subscription login path (ADR 0016 section 1a) only when the owner turned it on
  * for at least one runtime. Off, nothing is constructed, so no home directory, egress network or
  * broker exists and every `accountConnectionId` spawn is refused.
  */
 export function nativeLoginWiring(
   agents: RunnerAgentsConfig,
-  database: DatabaseSync,
+  connections: RuntimeAccountConnectionStore | undefined,
   credentials: (ModelCredentialResolver & ModelCredentialLookup) | undefined,
-  instanceId: string,
-  accounts: { audit?: RuntimeAccountAuditSink | undefined; projects?: RuntimeAccountProjectLookup | undefined } = {}
+  instanceId: string
 ): NativeLoginWiring | undefined {
   const flags = RuntimeAccountFlagsSchema.parse({
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled },
     accountGrants: agents.runtimeAccountGrantsEnabled
   });
   if (!flags.nativeSubscriptionAuth.codex && !flags.nativeSubscriptionAuth['claude-code']) return undefined;
-  if (!credentials) throw new Error('native subscription login needs the model credential store (MODEL_CREDENTIAL_KEYRING)');
+  if (!credentials || !connections) throw new Error('native subscription login needs the model credential store (MODEL_CREDENTIAL_KEYRING)');
   const broker = new CredentialBroker({
-    connections: new RuntimeAccountConnectionStore(database, credentials, { ...accounts, grantsEnabled: flags.accountGrants }),
+    connections,
     credentials,
     nativeHomeRoot: agents.nativeLoginHomeRoot,
     flags,

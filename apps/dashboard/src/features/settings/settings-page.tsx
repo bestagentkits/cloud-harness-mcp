@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { InfoIcon, ShieldCheckIcon } from 'lucide-react';
+import { InfoIcon, ShieldCheckIcon, UserRoundKeyIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import type { BffEnvelope } from '@/lib/bff-query';
 import { rec } from '@/lib/format';
@@ -30,6 +30,10 @@ export function SettingsPage() {
       <p className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-surface p-3 text-sm">
         <span>The execution policy coding agents run under (allowed actions, hard denies, approvals, scope, budgets and the risk advisor) has its own page.</span>
         <Button asChild variant="outline" size="sm"><Link to="/settings/agent-policies"><ShieldCheckIcon aria-hidden="true" />Agent policies</Link></Button>
+      </p>
+      <p className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-surface p-3 text-sm">
+        <span>The accounts the managed Codex CLI and Claude Code runtimes run on (stored provider keys and subscription sign-in) have their own page.</span>
+        <Button asChild variant="outline" size="sm"><Link to="/settings/runtime-accounts"><UserRoundKeyIcon aria-hidden="true" />Runtime accounts</Link></Button>
       </p>
       <SectionRead query={settings} what="Instance settings">
         {(body) => {

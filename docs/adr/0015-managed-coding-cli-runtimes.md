@@ -173,8 +173,11 @@ home is mounted into that agent container only. The container reaches only the
 provider's hosts through a per-agent allowlist proxy, attested at spawn and at
 launch, which fails closed with `DEPENDENCY_EGRESS_UNAVAILABLE`. The decision
 6b exception landed in `docs/security-model.md` and `AGENTS.md` in the same
-change. ADR 0016's open questions stay open, so the flags stay off, and there
-is no sign-in surface yet. Still to come: the Dashboard and MCP surfaces, and
+change. ADR 0016's open questions stay open, so the flags stay off. #397 PR 5
+added the Dashboard runtime accounts page, a Codex device-code sign-in in a
+short-lived container bound to the same home and egress, and the read-only
+`runtime_account_list` MCP tool. Claude Code sign-in (#863) and launch-dialog
+choices (#864) are tracked. Still to come:
 the upstream watcher with upgrade canary and rollback.
 
 ## Consequences

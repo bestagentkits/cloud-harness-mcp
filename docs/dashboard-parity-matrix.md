@@ -115,6 +115,7 @@ are never answered by the fallback.
 | `/dashboard/knowledge[/:kn_id]` | knowledge / `loadKnowledge` | `knowledge` | P3 | `kind`, `scope`, `projectId`, `q`, `cursor` | `/knowledge`, `/knowledge/:id`, `/knowledge-graph`, `POST /knowledge/search`; create dialog reads `/projects`; React only: `POST /knowledge/memory-migration` | Markdown escaped; no `style=`, no `<style>`; the memory-note copy is React only (no Classic control), previews before it writes, and names conflicts by memory id and reason only | `knowledge-dashboard-ui` (c), `knowledge-api` (a), `features/knowledge/memory-migration-panel.test.tsx` |
 | `/dashboard/artifacts` | artifacts / `loadArtifacts` | `artifacts` | P4 | `cursor` | `/artifacts?limit=…`; download is a native link to `/artifacts/:id/download` | Download stays under `/dashboard/api/v1/artifacts/` | `dashboard-ui-contract` (c) |
 | `/dashboard/api-keys` | api-keys / `loadApiKeys` | `api-keys` | P4 | none | `/api-keys` | One-time reveal (D3) | `dashboard-ui-behavior` (b) |
+| `/dashboard/settings/runtime-accounts` | none (React only) | `runtime-accounts` | #397 PR 5, done | none | `/runtime-accounts`, `/runtime-account-sign-ins/:id` (polled only while a sign-in is open), `/provider-credentials` (stored key picker) | Not in nav: `navParent: settings`; create sends a credential id, never a key; revoke and delete send `expectedGrantRevision` after a confirmation; a native sign-in shows only the https verification URL and the one-time code, kept in memory | `dashboard-runtime-accounts-router` (a), `features/runtime-accounts/runtime-accounts-page.test.tsx`, `apps/runner/test/runtime-account-service.test.ts` |
 | `/dashboard/settings/agent-policies`, `/dashboard/projects/:prj_id/agent-policies` | agent-policies / `loadAgentPolicies` | `agent-policies` | P4c (#558), done | none | `/agent-policies` (global only), `/agent-policies/{global,projects/:id}`, `…/history` (`beforeVersion`), `/agent-policies/revisions/:id`, `/agent-policies/diff`, `/projects` (names); the global route also reads `/typesafe/status` and `/agent-policies/recipes` | Not in nav: React page ids `agent-policies` (`navParent: settings`) and `project-agent-policies` (`navParent: projects`); every preview is the runner's answer; saves, removals and rollbacks send `expectedVersion` and confirm a weakening change with its `weakeningDigest`; a capability preset is bound and its rules applied to the draft in the form (React only, no Classic control), then saved through the same confirmation; a project's auto-merge opt-in (merge method, and the approving-review requirement that is on by default) is a project-only form field and the effective view reports it (React only) | `dashboard-policies-ui` (b), `dashboard-policies-router` (a), `features/agent-policies/policy-model.test.ts`, `features/agent-policies/policy-editor.test.tsx`, `features/agent-policies/preset-parity.test.ts`, `features/agent-policies/task-recipes-panel.test.tsx`, `e2e/agent-policies.spec.ts`, `e2e/complex-write-security.spec.ts` |
 | `/dashboard/settings` | settings / `loadSettings` | `settings` | P3 (lifecycle, network, OAuth session), P4 (TypeSafe credential) | none | `/settings`, `/settings/oauth` (`fetchOAuthSettings`), `/typesafe/status` and `/integration-credentials` (`fetchTypesafeSettings`) | `settings_*` responses pass through unmapped (F7); TypeSafe key write-only | `dashboard-lifecycle-settings` (b), `dashboard-oauth-settings` (b), `dashboard-typesafe` (a+b), `dashboard-router` (a) |
 | `/dashboard/changelog` | changelog / `loadChangelog` | `changelog` | P3 | none | `/changelog`; the sidebar version foot links here | Release notes arrive as structured segments; only `https://github.com/` links render, never raw Markdown or HTML | `dashboard-changelog` (a+b), `features/changelog/changelog-model.test.ts` |
@@ -524,6 +525,10 @@ legend as in section 4. In the Override column, **reject** means a conflicting b
 | POST | `/agent-policies/revisions/:revisionId/rollback` | policies router | `expectedVersion`; `weakeningDigest`; confirm | **reject** | agent policies page | `agent-policies` | P4c (#558) | |
 | GET | `/agent-policies/recipes` (`repository`) | policies router | — | — | agent policies page (Task recipes) | `agent-policies` | #776 | The runner's recipe views; React-only, Classic has no recipes |
 | POST | `/agent-policies/recipes/approve`, `/agent-policies/recipes/revoke` | policies router | approve: compare-and-set on the detected `argv` and `manifestDigest`; confirm | **reject** | agent policies page (Task recipes) | `agent-policies` | #776 | Approving is never available over MCP |
+| GET | `/runtime-accounts`, `/runtime-account-sign-ins/:signInId` | control router | — | — | runtime accounts page | `runtime-accounts` | React only (#397 PR 5) | Redacted projections only: no owner, key or token; a sign-in carries the verification URL and one-time code only while open |
+| POST | `/runtime-accounts` | control router | strict body (`credentialId` or `runtime`; never a key) | — | runtime accounts page (Add account) | `runtime-accounts` | React only (#397 PR 5) | A subscription account starts signed out |
+| POST, DELETE | `/runtime-accounts/:connectionId/revoke`, `/runtime-accounts/:connectionId` | control router | `expectedGrantRevision`; confirm | — | runtime accounts page | `runtime-accounts` | React only (#397 PR 5) | Revoke stops agents running on the account; another principal's id reads as 404 |
+| POST | `/runtime-accounts/:connectionId/sign-in`, `/runtime-account-sign-ins/:signInId/cancel` | control router | CSRF | — | runtime accounts page | `runtime-accounts` | React only (#397 PR 5) | One open sign-in per account; Codex only (Claude Code: #863) |
 | GET | `/workspaces/:id/repositories` | router | `status` is `true` or `false` | — | cockpit summary, repository selector | `workspace-cockpit` | P4c (#559) | A failed status read degrades to the registry |
 | any | `repositoryId` on `/workspaces/:id/files*`, `/git/*`, `/worktrees*`, `POST /terminals` | router, terminal router | `RepositorySelectorSchema`; terminal refuses an unknown repository | — | cockpit Files, Git, Terminal | `workspace-cockpit` | P4c (#559) | Query on reads, body on writes |
 | POST | `/workspaces/:id/skills/:name/run` with `approvalGrantToken`, then `/privilege-grants/:id/{approve,reject}` | router, control router | grant bound to the run | — | cockpit Automation | `workspace-cockpit` | P4c (#565) | Done in both shells. React: `tabs/skill-run-dialog.tsx` and `skill-run-grant.ts` show the 428 request, approve or reject the grant and retry the frozen body plus `approvalGrantToken`; the token stays in the retry closure and is rejected on cancel, close and unmount (`skill-run-grant.test.ts`, `skill-run-dialog.test.tsx`, `e2e/workspace-skill-run-approval.spec.ts`) |
@@ -860,16 +865,20 @@ column. T1 (skill import) is a query-owned poller that stops on a terminal
 state, an error, the legacy read limit or unmount. T15 (approvals summary)
 refreshes with the Activity page's reads.
 
-The managed CLI engines (`agent_spawn.runtime` `codex` and `claude-code`,
-default off) have no Dashboard control yet: choosing an engine, connecting an
-account and seeing a CLI's install and version state are deferred to
-[#397](https://github.com/bestagentkits/cloud-harness-mcp/issues/397) PR 5
-(Dashboard and MCP surfaces). Until then they are reachable through MCP only,
-and only when the operator enables them. The same deferral covers native
-subscription login (`agent_spawn.accountConnectionId`, owner opt-in, default
-off): signing a connection in, choosing it on a spawn and showing a run's
-recorded CLI version and credential mode all wait for PR 5. The login itself
-never reaches the browser.
+Runtime accounts for the managed CLI engines are React only, on
+`/dashboard/settings/runtime-accounts` (no Classic control). The page lists
+accounts, creates API-key accounts on a stored credential, revokes and deletes
+them, and runs the native Codex sign-in, which relays only the verification URL
+and one-time code. Three things are still MCP only:
+
+- Choosing `runtime` `codex` or `claude-code` and an `accountConnectionId` on an
+  agent launch, the CLI version state, and a run's recorded CLI version and
+  credential mode:
+  [#864](https://github.com/bestagentkits/cloud-harness-mcp/issues/864).
+- Claude Code native sign-in. The pinned CLI has no headless device flow:
+  [#863](https://github.com/bestagentkits/cloud-harness-mcp/issues/863).
+
+No login or token ever reaches the browser.
 
 ### 12.2 P4a status
 

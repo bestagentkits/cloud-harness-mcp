@@ -7,16 +7,19 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import {
-  MODEL_TOOL_OPERATIONS, MODEL_TOOL_RESULT_SCHEMAS, ToolResultSchema,
+  MODEL_TOOL_OPERATIONS, MODEL_TOOL_RESULT_SCHEMAS, RuntimeAccountFlagsSchema, ToolResultSchema,
   type ApiConfig, type MetadataRunnerRequest, type ModelToolOperation, type RunnerConfig
 } from '@cloud-harness/contracts';
 import { createApiApp, type ApiRuntime } from '../../apps/api/src/app.js';
 import { createRunnerApp } from '../../apps/runner/src/app.js';
 import { ArtifactStore } from '../../apps/runner/src/artifact-store.js';
+import { CredentialBroker } from '../../apps/runner/src/credential-broker.js';
 import { DashboardControlService } from '../../apps/runner/src/dashboard-control-service.js';
 import { MetadataStore } from '../../apps/runner/src/metadata-store.js';
 import { ModelProfileStateRepository } from '../../apps/runner/src/model-profile-state-repository.js';
 import type { ProviderHttpClient } from '../../apps/runner/src/model-provider-http.js';
+import { RuntimeAccountConnectionStore } from '../../apps/runner/src/runtime-account-connection-store.js';
+import { RuntimeAccountService } from '../../apps/runner/src/runtime-account-service.js';
 import { SecretKeyring } from '../../apps/runner/src/secret-keyring.js';
 import { StateStore } from '../../apps/runner/src/state-store.js';
 import type { WorkspaceService } from '../../apps/runner/src/workspace-service.js';
@@ -68,6 +71,13 @@ beforeAll(async () => {
     new ArtifactStore(store.database, { root: join(root, 'artifacts'), maxArtifactBytes: 1024, maxPrincipalBytes: 4096, defaultRetentionMs: 60_000, maxRetentionMs: 120_000 }),
     {} as WorkspaceService, undefined, undefined, new ModelProfileStateRepository(store.database, keyring), undefined, keyring, undefined, http
   );
+  {
+    const models = new ModelProfileStateRepository(store.database, keyring);
+    const connections = new RuntimeAccountConnectionStore(store.database, models);
+    const flags = RuntimeAccountFlagsSchema.parse({});
+    const broker = new CredentialBroker({ connections, credentials: models, nativeHomeRoot: join(root, 'native-homes'), flags });
+    controls.useRuntimeAccounts(new RuntimeAccountService({ connections, broker, credentials: models, flags }));
+  }
   // Workspace tools are not under test; any that reaches the workspace service is recorded.
   const workspaces = {
     execute: async (_principal: unknown, operation: string) => {
@@ -171,6 +181,9 @@ describe('model tools over MCP HTTP', () => {
     const spend = await run('model_spend_summary', {});
     // The same body the Dashboard's spend route serves.
     expect(spend).toEqual((await controls.execute({ version: 2, principal: owner, operation: 'model_spend_summary', input: {} } as MetadataRunnerRequest)).data);
+
+    const accounts = await run('runtime_account_list', { runtime: 'codex' });
+    expect(accounts).toEqual({ accounts: [], nativeSignIn: { codex: 'disabled', 'claude-code': 'unsupported' } });
 
     expect(Object.keys(results).sort()).toEqual([...MODEL_TOOL_OPERATIONS].sort());
     expect(workspaceCalls).toEqual([]);

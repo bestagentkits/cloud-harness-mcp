@@ -8,6 +8,7 @@ import { MAX_WORKSPACE_REPOSITORIES_LIMIT } from './config.js';
 import { KitLockSchema } from './kit-lock.js';
 import { WORKSPACE_LIFECYCLE_BOUNDS } from './workspace-lifecycle.js';
 import { AccountConnectionIdSchema } from './runtime-accounts.js';
+import { RuntimeAccountListToolInputSchema } from './runtime-accounts-api.js';
 import { GitHubRepositoriesListInputSchema, GitHubRepositoryCreateInputSchema, GitHubRepositoryReferenceSchema } from './github-repository-schemas.js';
 import { CapabilityPresetSchema } from './capability-presets.js';
 import { CodingRemediateActionSchema, CodingShipActionSchema } from './coding-actions.js';
@@ -1363,6 +1364,7 @@ const schemas = {
   model_profile_create: ModelProfileCreateToolInputSchema,
   model_profile_update: ModelProfileUpdateToolInputSchema,
   model_spend_summary: ModelSpendSummaryToolInputSchema,
+  runtime_account_list: RuntimeAccountListToolInputSchema,
   agent_traces_list: AgentTracesListInputSchema,
   agent_trace_get: AgentTraceGetInputSchema,
   agent_trace_spans: AgentTraceSpansInputSchema,
@@ -1789,6 +1791,7 @@ const titles: Record<RunnerOperation, string> = {
   model_provider_list: 'List model providers', model_catalog_search: 'Search model catalog', model_connection_verify: 'Check model connection',
   model_profile_list: 'List agent model profiles', model_profile_validate: 'Dry-run agent model profile change', model_profile_create: 'Create agent model profile',
   model_profile_update: 'Update agent model profile', model_spend_summary: 'Read estimated model spend',
+  runtime_account_list: 'List runtime accounts',
   agent_traces_list: 'List agent traces', agent_trace_get: 'Read agent trace', agent_trace_spans: 'List agent trace spans', agent_trace_export: 'Export agent trace',
   shell_open: 'Open shell', shell_io: 'Use shell', shell_close: 'Close shell', tasks_list: 'List tasks', tasks_run: 'Run task', tasks_status: 'Task status', tasks_cancel: 'Cancel task',
   sessions_list: 'List coding sessions', sessions_open: 'Open coding session', sessions_io: 'Use coding session', sessions_close: 'Close coding session',
@@ -1863,6 +1866,7 @@ const descriptions: Record<RunnerOperation, string> = {
   model_profile_create: 'Create an agent model profile on one of your stored credentials. Profiles created over MCP start DISABLED: the owner activates them on the Dashboard before agent_spawn can use them. Needs an idempotencyKey; replaying the same key and input returns the first result with replayed true, and the same key with other input returns CONFLICT. A custom upstream URL that none of your profiles on that credential uses returns OWNER_APPROVAL_REQUIRED and creates nothing.',
   model_profile_update: 'Create a new revision of one of your profiles, guarded by expectedGeneration (a moved generation returns CONFLICT: re-read it with model_profile_list) and an idempotencyKey. Omitted fields keep their current values. Moving to another credentialId, raising a limit, lowering a price that is not catalog-verified, carrying override prices to another model or credential, widening proxy operations, or using an unbound custom upstream returns OWNER_APPROVAL_REQUIRED and changes nothing, whatever the profile status; the owner makes those changes on the Dashboard. Status is never changed here.',
   model_spend_summary: 'Read your estimated model spend for the current UTC day and month windows (settled, reserved by open runs, and unreconciled), and the owner-set spend policies that bound it. Read-only. Figures are gateway-side estimates from pinned profile prices, not provider invoices. Spend policies are changed only on the Dashboard. Optional period narrows windows and policies to "day" or "month".',
+  runtime_account_list: 'List your runtime account connections for the managed coding CLIs: opaque connectionId (agent_spawn accepts an active native-subscription one as accountConnectionId), provider, runtime kinds, auth mode, status (active, auth_required, revoked, disabled), grantRevision and last check, plus whether native sign-in is available per CLI on this instance. Read-only; no key or login is ever returned. Accounts are created, signed in, revoked and deleted by the owner on the Dashboard. Optional runtime narrows the list.',
   shell_open: 'Open an idempotent ephemeral interactive shell in the workspace.',
   shell_io: 'Send input to or poll bounded output from an open interactive shell.',
   shell_close: 'Terminate an interactive shell and release its in-memory state.',
@@ -1955,7 +1959,7 @@ const readOnly = new Set<RunnerOperation>([
   'artifacts_list', 'artifacts_read', 'secrets_list', 'github_read', 'github_repositories_list',
   'packages_list', 'packages_status',
   'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_list',
-  'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_spend_summary',
+  'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_spend_summary', 'runtime_account_list',
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
 const destructive = new Set<RunnerOperation>([
@@ -1985,7 +1989,7 @@ const idempotent = new Set<RunnerOperation>([
   'packages_apply', 'packages_list', 'packages_status', 'packages_rollback',
   'agent_spawn', 'agent_status', 'agent_result', 'agent_logs', 'agent_events', 'agent_message', 'agent_cancel', 'agent_list', 'agent_verify',
   'model_provider_list', 'model_catalog_search', 'model_profile_list', 'model_profile_validate', 'model_profile_create', 'model_profile_update',
-  'model_spend_summary',
+  'model_spend_summary', 'runtime_account_list',
   'agent_traces_list', 'agent_trace_get', 'agent_trace_spans', 'agent_trace_export'
 ]);
 const openWorld = new Set<RunnerOperation>([

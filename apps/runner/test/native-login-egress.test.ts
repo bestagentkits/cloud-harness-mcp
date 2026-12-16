@@ -48,11 +48,11 @@ describe('agent container argv', () => {
     }
   });
 
-  it('is the only runner code that names the native home mount, so no executor, sandbox or helper gets it', () => {
+  it('names the native home mount only in the agent launcher and the sign-in launcher, so no executor, sandbox or helper gets it', () => {
     const sourceDir = join(import.meta.dirname, '../src');
     const files = readdirSync(sourceDir, { recursive: true, encoding: 'utf8' }).filter((file) => file.endsWith('.ts'));
     const naming = files.filter((file) => /NATIVE_HOME_MOUNT|nativeLogin\.homePath|native\.homePath/u.test(readFileSync(join(sourceDir, file), 'utf8')));
-    expect(naming.map((file) => file.replaceAll('\\', '/')).sort()).toEqual(['agent-launcher.ts', 'native-login-egress.ts']);
+    expect(naming.map((file) => file.replaceAll('\\', '/')).sort()).toEqual(['agent-launcher.ts', 'native-login-egress.ts', 'native-signin.ts']);
   });
 });
 

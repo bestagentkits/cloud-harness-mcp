@@ -18,6 +18,7 @@ import {
   ModelConnectionVerifyResultSchema
 } from './model-verification-schemas.js';
 import type { RunnerOperation } from './runner-api.js';
+import { RuntimeAccountListResultSchema } from './runtime-accounts-api.js';
 
 /**
  * Public MCP tools for choosing a model, checking a connection, saving agent model
@@ -34,7 +35,8 @@ export const MODEL_TOOL_OPERATIONS = [
   'model_profile_validate',
   'model_profile_create',
   'model_profile_update',
-  'model_spend_summary'
+  'model_spend_summary',
+  'runtime_account_list'
 ] as const satisfies readonly RunnerOperation[];
 export type ModelToolOperation = typeof MODEL_TOOL_OPERATIONS[number];
 
@@ -176,5 +178,6 @@ export const MODEL_TOOL_RESULT_SCHEMAS = {
   model_profile_validate: ModelProfileValidateResultSchema,
   model_profile_create: ModelProfileCreateToolResultSchema,
   model_profile_update: ModelProfileUpdateToolResultSchema,
-  model_spend_summary: ModelSpendSummaryToolResultSchema
+  model_spend_summary: ModelSpendSummaryToolResultSchema,
+  runtime_account_list: RuntimeAccountListResultSchema
 } as const satisfies Record<ModelToolOperation, z.ZodType>;

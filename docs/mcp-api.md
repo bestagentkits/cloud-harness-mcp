@@ -1497,14 +1497,51 @@ The Dashboard keeps the owner's decisions:
 the UTC day and month windows (settled, reserved, and unreconciled estimates)
 and the policies that bound them, optionally narrowed to one `period`.
 
+### Runtime accounts
+
+`runtime_account_list` (read-only, idempotent) lists the caller's runtime
+account connections for the managed CLIs. It runs on the same control service
+as the model tools above, and its strict result schema
+(`RuntimeAccountListResultSchema` in
+[`packages/contracts/src/runtime-accounts-api.ts`](../packages/contracts/src/runtime-accounts-api.ts))
+is enforced before it returns. Each account has these fields:
+
+- an opaque `connectionId`, which is what `agent_spawn.accountConnectionId`
+  takes;
+- `provider`, `runtimeKinds` and `authMode` (`api-key` or
+  `native-subscription`);
+- `credentialId`, the id of the stored key behind an API-key account, never
+  the key itself;
+- `status`, `grantRevision`, `lastVerifiedAt` and `displayLabel`.
+
+`nativeSignIn` says, per CLI, whether native sign-in is `available`,
+`disabled` on this instance or `unsupported` by the pinned CLI. Another
+principal's accounts are never listed, and the result never names the owner.
+Optional `runtime` filters by runtime kind.
+
+No MCP tool creates, signs in, revokes or deletes an account. Those are owner
+actions on the Dashboard Runtime accounts page
+(`/dashboard/settings/runtime-accounts`), through the BFF routes listed in
+the [parity matrix](dashboard-parity-matrix.md):
+
+- An API-key account references a stored model credential of the same
+  provider by id.
+- Revoke and delete are fenced on `expectedGrantRevision`. A stale revision is
+  `CONFLICT`.
+- Revoking stops the agents running on the account.
+- A native sign-in is a runner-side device-code flow. Only the verification
+  URL and the one-time code reach the browser. The
+  [security model](security-model.md#native-subscription-login-the-second-owner-opt-in-credential-exception)
+  owns its isolation rules.
+
 ### Runtime accounts and admission (not yet exposed)
 
 [ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md) defines
 account connections, account pools, quota observations and admission
 decisions. Their schemas live in
 [`packages/contracts/src/runtime-accounts.ts`](../packages/contracts/src/runtime-accounts.ts)
-and are internal for now. No MCP tool accepts or returns them yet, and every
-rollout flag defaults off, so model profiles still bind one `credentialId`
+and are internal for now. Apart from the redacted connection listing above, no
+MCP tool accepts or returns them, and every rollout flag defaults off, so model profiles still bind one `credentialId`
 and agents start exactly as described above. The schemas carry no secret
 values; a connection only references a stored credential by id. The account
 reason codes there are proposals to the run lifecycle reason registry (#416),

@@ -7,12 +7,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   HarnessError, MODEL_TOOL_OPERATIONS, MODEL_TOOL_RESULT_SCHEMAS,
   type AgentModelProfileMetadata, type MetadataRunnerRequest, type ModelConnectionVerifyResult,
-  type ModelToolOperation, type RunnerConfig
+  type ModelToolOperation, type RunnerAgentsConfig, type RunnerConfig
 } from '@cloud-harness/contracts';
 import { gatewaySnapshotDigest, runSnapshotSync, type AgentGatewayControl, type GatewaySnapshot } from '../src/agent-gateway-control.js';
 import { ArtifactStore } from '../src/artifact-store.js';
 import { DashboardControlService } from '../src/dashboard-control-service.js';
 import { MetadataStore } from '../src/metadata-store.js';
+import { runtimeAccountConnectionsWiring } from '../src/native-login.js';
+import { runtimeAccountServiceWiring } from '../src/runtime-account-service.js';
 import { ModelConnectionVerifier } from '../src/model-verification/model-connection-verifier.js';
 import { MODEL_TOOL_IDEMPOTENCY_TTL_MS, ModelToolIdempotencyStore, modelToolFingerprint } from '../src/model-tool-idempotency.js';
 import { executeModelToolOperation, modelToolResult } from '../src/model-tool-operations.js';
@@ -91,6 +93,12 @@ function setup() {
     { artifactRetentionSeconds: 60 } as RunnerConfig, principals, metadata, artifacts, {} as WorkspaceService,
     undefined, undefined, repo, gateway, keyring, undefined, http
   );
+  {
+    const agents = { runtimeAccountGrantsEnabled: false, codexNativeLoginEnabled: false, claudeCodeNativeLoginEnabled: false, nativeLoginHomeRoot: join(root, 'homes') } as RunnerAgentsConfig;
+    const runtimeAccounts = runtimeAccountServiceWiring(agents, runtimeAccountConnectionsWiring(agents, principals.database, repo), repo, undefined, 'instance');
+    cleanups.push(() => { void runtimeAccounts.close(); });
+    controls.useRuntimeAccounts(runtimeAccounts);
+  }
   const outputs: unknown[] = [];
   const called = new Set<ModelToolOperation>();
   /** One MCP model tool call, its result checked against the published result schema. */
@@ -498,6 +506,10 @@ describe('MCP model reads and checks', () => {
     await ctx.tool('model_profile_validate', { action: 'create', ...body(customId, 'draft', { customUpstreamUrl: CUSTOM_URL }) });
     await ctx.tool('model_catalog_search', { provider: 'openai', credentialId });
     await ctx.tool('model_spend_summary', {});
+    // A runtime account on the same stored key: the listing names the credential by id only.
+    await ctx.dashboard('runtime_account_create', { authMode: 'api-key', credentialId, runtimeKinds: ['codex'], displayLabel: 'Work' });
+    const accounts = await ctx.tool<{ accounts: Array<{ credentialId: string }> }>('runtime_account_list', {});
+    expect(accounts.accounts).toEqual([expect.objectContaining({ credentialId })]);
 
     expect([...ctx.called].sort()).toEqual([...MODEL_TOOL_OPERATIONS].sort());
     const stored = ctx.principals.database.prepare('SELECT result_json FROM model_tool_idempotency').all();
