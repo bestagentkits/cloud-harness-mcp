@@ -3078,19 +3078,20 @@ Limits of this release:
 
 - There is no member or team entity yet. A grant names the grantee's
   principal id directly.
-- No run can use an organization connection yet. `agent_spawn` accepts only a
-  native-login `accountConnectionId`, and no caller supplies a run's project to
-  the broker. Grant resolution becomes reachable with account admission
-  (ADR 0016 phase 3). Until then, the cancel path ends only native-login runs,
-  so a grant revocation has no running agent to end.
-- Revoking one project grant cannot yet be limited to that project's runs.
-  The only runs that name a connection are native-login runs, and a native
-  connection can never be granted. Their run record (`AgentRunRecordSchema` in
-  `agent-state-repository.ts`) has no project field, and an API-key run records
-  no connection at all. The cancel path therefore ends the member's agents on
-  that connection in every project. Today there are none. Recording the
-  admitted project on the run lands with account admission, which creates the
-  first runs that use a grant.
+- No run can pay with an organization connection yet. With
+  `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on, account admission
+  (`apps/runner/src/runtime-account-admission.ts`) checks a grant against the
+  run's project, which the runner derives from the workspace's project binding
+  and never takes from the caller. It then refuses the grantee at the
+  compatibility step, because the Model Gateway pays with the run's own model
+  profile credential and attributing a run to a connection that did not pay
+  would be false. A grantee's workspace is also bound to the grantee's own
+  projects, never the account owner's, so a grant matches no run until a
+  shared project model exists.
+- Admission pins every admitted run's connection, grant revision and project
+  in `agent_account_admissions`. Revoking one project grant therefore ends only
+  the member's runs admitted in that project. Revoking or deleting the
+  connection, or removing the member, still ends every run on it.
 - There is no MCP tool or Dashboard surface for grants. The Dashboard UI is
   tracked as #397 PR 5.
 

@@ -1225,6 +1225,12 @@ noninteractive CLI turn per agent:
   revision, credential mode and opaque connection id runner-side. That record
   is not part of any tool result yet.
 
+  When the owner enabled runtime account admission, the field changes as
+  described in [Runtime accounts and admission](#runtime-accounts-and-admission):
+  it may also name an API-key account, and the native-login checks above run
+  after the engine and model profile are admitted, inside the ordered account
+  checks.
+
 #### Agent tool receipts and replay
 
 An agent's proxied workspace tool calls are not MCP tools, but the runner keeps
@@ -1534,19 +1540,54 @@ the [parity matrix](dashboard-parity-matrix.md):
   [security model](security-model.md#native-subscription-login-the-second-owner-opt-in-credential-exception)
   owns its isolation rules.
 
-### Runtime accounts and admission (not yet exposed)
+### Runtime accounts and admission
 
 [ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md) defines
 account connections, account pools, quota observations and admission
 decisions. Their schemas live in
-[`packages/contracts/src/runtime-accounts.ts`](../packages/contracts/src/runtime-accounts.ts)
-and are internal for now. Apart from the redacted connection listing above, no
-MCP tool accepts or returns them, and every rollout flag defaults off, so model profiles still bind one `credentialId`
-and agents start exactly as described above. The schemas carry no secret
-values; a connection only references a stored credential by id. The account
-reason codes there are proposals to the run lifecycle reason registry (#416),
-not a separate registry. This section will be replaced by tool documentation
-when a phase exposes these records over MCP.
+[`packages/contracts/src/runtime-accounts.ts`](../packages/contracts/src/runtime-accounts.ts).
+The schemas carry no secret values; a connection only references a stored
+credential by id. The account reason codes there are proposals to the run
+lifecycle reason registry (#416), not a separate registry.
+
+Account admission is off by default
+(`AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED`, see
+[configuration](configuration.md#managed-agents)). Off, `agent_spawn` behaves
+exactly as described above. On, a spawn that names `accountConnectionId` is
+admitted by
+[`apps/runner/src/runtime-account-admission.ts`](../apps/runner/src/runtime-account-admission.ts)
+after the runtime registry admitted the engine and the model profile resolved,
+and before anything is reserved. The checks run in the ADR's order and stop at
+the first failure:
+
+1. Principal and grant. The caller owns the connection, or holds a grant on
+   it for the run's project, which the runner derives from the workspace's
+   project binding. Anything else is `NOT_FOUND`, exactly like a missing
+   connection.
+2. Provider eligibility. A native login needs its runtime's native login flag.
+3. Compatibility. The connection serves the runtime. An API-key account must
+   be the stored credential the selected model profile pays with, because the
+   Model Gateway pays with that credential.
+4. Budget. Spend and compute stay bounded by the spawn's own reservation; no
+   separate budget decision exists yet.
+5. Health and quota. A revoked or disabled connection is refused, one that is
+   not signed in needs sign-in, and fresh documented quota evidence with
+   nothing remaining refuses until its reset. Missing or stale quota never
+   refuses: the admission is labelled quota-unknown.
+
+A refusal creates nothing. Its error message starts with the account reason:
+`REVOKED` (`FORBIDDEN`), `AUTH_REQUIRED` (`AUTHORIZATION_REQUIRED`),
+`PROVIDER_UNAVAILABLE` (`FEATURE_DISABLED`), `REQUEST_INVALID`
+(`INVALID_INPUT`), `QUOTA_EXHAUSTED` (`LIMIT_EXCEEDED`) or `RATE_LIMITED`
+(`UNAVAILABLE`, retryable). The spawn reservation re-checks the connection's
+grant revision and status in the same transaction that takes the run's lease.
+If either changed since evaluation, the spawn is refused with `REVOKED` and
+no row or lease is left. The account is checked again at launch. Each admitted
+run pins its connection, grant revision and project runner-side. Revoking the
+connection ends every run admitted on it, and revoking a member's project
+grant ends only that member's runs admitted in that project. None of this is
+part of a tool result yet. Pools and the read-only route preview exist
+runner-side, but no tool or model profile selects a pool yet.
 
 ### Repository guidance bootstrap
 

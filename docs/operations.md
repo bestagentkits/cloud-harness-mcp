@@ -554,6 +554,27 @@ legacy single-credential model profiles keep working. Upgrading again restores
 the organization connections and their grants as they were. Do not drop the
 table or delete the rows by hand while a rollback is possible.
 
+### Runtime account admission migration and rollback
+
+With `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on, the runner creates the
+`agent_account_admissions` table in its state database at start
+(`initializeAccountAdmissionSchema` in
+`apps/runner/src/runtime-account-admission.ts`). It is a side table: one row
+per admitted agent generation with the connection, its owner, the grant
+revision, the pool and generation, the quota observation time and the run's
+project. It holds no secret. No existing table or column changes, and with the
+flag off the table is neither created nor written. Back up the state database
+before enabling it, as in [Backup and restore](#backup-and-restore).
+
+To roll back, turn the flag off and restart the runner. Spawns go back to the
+native-login-only path. The pinned rows stay but are not read, so a later
+revocation no longer ends API-key runs that were admitted while the flag was
+on. Cancel those runs first if that matters. A release before admission never
+reads the table either, and its agent rows and run records are unchanged, so
+nothing has to be migrated back. Do not drop the table by hand while a
+rollback is possible: re-enabling the flag resumes per-project revocation for
+the runs it lists.
+
 ## Revision pricing columns rollback
 
 Revision cache prices, long-prompt tiers, and price provenance are columns added in place

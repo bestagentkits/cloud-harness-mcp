@@ -255,6 +255,19 @@ describe('runtime account contracts', () => {
     expect(AdmissionRoutePreviewSchema.safeParse({ ...base, candidates: [], wouldAdmit: null, step: 'budget', reason: { owner: 'account', code: 'QUOTA_LOW' } }).success).toBe(false);
   });
 
+  it('records no binding for a connection named directly under a profile that binds no credential', () => {
+    const eligible = { connectionId: acct(2), step: 'preference', outcome: 'eligible', reason: null, quotaUnknown: true };
+    const admitted = {
+      outcome: 'admitted', runtimeKind: 'codex', binding: null,
+      attribution: { connectionId: acct(2), grantRevision: 1, poolId: null, poolGeneration: null, quotaObservedAt: null },
+      quotaUnknown: true, candidates: [eligible], decidedAt: now
+    };
+    expect(AdmissionDecisionSchema.safeParse(admitted).success).toBe(true);
+    // Without a pool binding, no pool can be pinned.
+    expect(AdmissionDecisionSchema.safeParse({ ...admitted, attribution: { ...admitted.attribution, poolId: pool, poolGeneration: 1 } }).success).toBe(false);
+    expect(AdmissionRoutePreviewSchema.safeParse({ runtimeKind: 'codex', binding: null, candidates: [eligible], wouldAdmit: acct(2), step: null, reason: null, previewedAt: now }).success).toBe(true);
+  });
+
   it('defaults every rollout flag off', () => {
     expect(RuntimeAccountFlagsSchema.parse({})).toEqual({
       accountAdmission: false, accountGrants: false, accountPools: false, gatewayPreCommitFailover: false,

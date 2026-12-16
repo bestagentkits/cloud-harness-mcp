@@ -293,6 +293,11 @@ export type AdmissionAttribution = z.infer<typeof AdmissionAttributionSchema>;
 
 const candidatesSchema = z.array(AdmissionCandidateEvaluationSchema).max(32);
 
+// The profile binding the decision was made under. Null when the run names a connection directly and
+// its model profile binds no stored credential (a static profile driving a native-subscription run):
+// such a run has neither a credential nor a pool binding, and none is invented for it.
+const admissionBindingSchema = ModelProfileBindingSchema.nullable();
+
 function checkEligible(candidates: readonly AdmissionCandidateEvaluation[], connectionId: string, context: z.RefinementCtx, path: PropertyKey[]): void {
   if (!candidates.some((candidate) => candidate.connectionId === connectionId && candidate.outcome === 'eligible')) {
     context.addIssue({ code: 'custom', path, message: 'the chosen connection must be an eligible candidate' });
@@ -303,7 +308,7 @@ export const AdmissionDecisionSchema = z.discriminatedUnion('outcome', [
   z.strictObject({
     outcome: z.literal('admitted'),
     runtimeKind: AccountRuntimeKindSchema,
-    binding: ModelProfileBindingSchema,
+    binding: admissionBindingSchema,
     attribution: AdmissionAttributionSchema,
     quotaUnknown: z.boolean(),
     candidates: candidatesSchema,
@@ -312,7 +317,7 @@ export const AdmissionDecisionSchema = z.discriminatedUnion('outcome', [
   z.strictObject({
     outcome: z.literal('refused'),
     runtimeKind: AccountRuntimeKindSchema,
-    binding: ModelProfileBindingSchema,
+    binding: admissionBindingSchema,
     step: AdmissionStepSchema,
     reason: AdmissionReasonSchema,
     candidates: candidatesSchema,
@@ -323,7 +328,7 @@ export const AdmissionDecisionSchema = z.discriminatedUnion('outcome', [
     checkReasonOwner(decision.step, decision.reason, context, ['reason']);
     return;
   }
-  const expectedPool = decision.binding.kind === 'pool' ? decision.binding.poolId : null;
+  const expectedPool = decision.binding?.kind === 'pool' ? decision.binding.poolId : null;
   if (decision.attribution.poolId !== expectedPool) {
     context.addIssue({ code: 'custom', path: ['attribution', 'poolId'], message: 'the pinned pool must match the binding' });
   }
@@ -336,7 +341,7 @@ export type AdmissionDecision = z.infer<typeof AdmissionDecisionSchema>;
 // and reason the admission would refuse with.
 export const AdmissionRoutePreviewSchema = z.strictObject({
   runtimeKind: AccountRuntimeKindSchema,
-  binding: ModelProfileBindingSchema,
+  binding: admissionBindingSchema,
   candidates: candidatesSchema,
   wouldAdmit: AccountConnectionIdSchema.nullable(),
   step: AdmissionStepSchema.nullable(),

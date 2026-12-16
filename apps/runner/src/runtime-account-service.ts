@@ -43,12 +43,13 @@ export function runtimeAccountServiceWiring(
   connections: RuntimeAccountConnectionStore,
   credentials: ModelCredentialResolver & ModelCredentialLookup,
   nativeLogin: NativeLoginWiring | undefined,
-  instanceId: string
+  instanceId: string,
+  sharedBroker?: CredentialBroker | undefined
 ): RuntimeAccountService {
   const flags = RuntimeAccountFlagsSchema.parse({
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
   });
-  const broker = nativeLogin?.broker ?? new CredentialBroker({ connections, credentials, nativeHomeRoot: agents.nativeLoginHomeRoot });
+  const broker = sharedBroker ?? nativeLogin?.broker ?? new CredentialBroker({ connections, credentials, nativeHomeRoot: agents.nativeLoginHomeRoot });
   const signIn = nativeLogin
     ? new NativeSignInManager({
       launcher: new DockerNativeSignInLauncher(nativeLogin.egress, agents.image, instanceId),

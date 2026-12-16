@@ -86,6 +86,9 @@ export interface RuntimeCredentialPreflight {
   outcome: RuntimeCredentialCheck | 'not_checked';
 }
 
+/** Called after access to a connection ended; `scope` names the one project a revoked grant covered. */
+export type RuntimeConnectionEndedListener = (principalId: string, connectionId: string, scope?: { projectId: string }) => void;
+
 export interface RuntimeConnectionRevocation {
   connection: AccountConnection;
   // The revocation committed but the native home could not be removed yet; retry with
@@ -126,7 +129,7 @@ function assertUsable(connection: AccountConnection, runtimeKind: AccountRuntime
  * owner's connection on every call, so a revocation applies to the next run at once.
  */
 export class CredentialBroker {
-  private readonly endedListeners = new Set<(principalId: string, connectionId: string) => void>();
+  private readonly endedListeners = new Set<RuntimeConnectionEndedListener>();
   private readonly connections: RuntimeAccountConnectionStore;
   private readonly credentials: ModelCredentialResolver;
   private readonly nativeHomeRoot: string;
@@ -273,19 +276,23 @@ export class CredentialBroker {
   }
 
   /**
-   * Revokes the connection for every later run, then removes its native home. The revocation
-   * stands even when the removal fails; the result says so and `cleanupNativeHome` retries it.
+   * Registers a callback run after a connection is revoked or deleted, or a grant on it is revoked, so
+   * running agents on it end. A grant revocation names its project, and only that project's runs end.
    */
-  /** Registers a callback run after a connection is revoked or deleted, so running agents on it end. */
-  onConnectionEnded(listener: (principalId: string, connectionId: string) => void): void {
+  onConnectionEnded(listener: RuntimeConnectionEndedListener): void {
     this.endedListeners.add(listener);
   }
 
-  private notifyEnded(principalId: string, connectionId: string): void {
+  private notifyEnded(principalId: string, connectionId: string, scope?: { projectId: string }): void {
     for (const listener of this.endedListeners) {
-      try { listener(principalId, connectionId); } catch { /* one listener's failure never undoes the revocation */ }
+      try { listener(principalId, connectionId, scope); } catch { /* one listener's failure never undoes the revocation */ }
     }
   }
+
+  /**
+   * Revokes the connection for every later run, then removes its native home. The revocation
+   * stands even when the removal fails; the result says so and `cleanupNativeHome` retries it.
+   */
 
   revoke(principalId: string, connectionId: string, expectedGrantRevision: number): RuntimeConnectionRevocation {
     const revoked = this.connections.revoke(principalId, connectionId, expectedGrantRevision);
@@ -328,13 +335,13 @@ export class CredentialBroker {
   }
 
   /**
-   * Revokes one member grant. Every agent that member still runs on the connection is ended
-   * through the same path as a connection revocation, also in projects where another grant
-   * remains, because a run does not pin the project it was admitted in; the member starts again.
+   * Revokes one member grant. Only the agents that member runs on the connection in the grant's
+   * project end, because admission pins each run's project; a run admitted under another grant of the
+   * same member keeps running.
    */
   revokeGrant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
     const next = this.connections.revokeGrant(principalId, connectionId, expectedGrantRevision, input);
-    this.notifyEnded(input.granteePrincipalId, next.connectionId);
+    this.notifyEnded(input.granteePrincipalId, next.connectionId, { projectId: input.projectId });
     return next;
   }
 

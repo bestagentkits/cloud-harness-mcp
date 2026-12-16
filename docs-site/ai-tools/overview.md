@@ -137,7 +137,9 @@ through the same workspace tools and model gateway, is never continuable, and do
 steering messages. Codex needs a model profile on the Responses API and Claude Code one on the
 Anthropic Messages API. If the instance owner opts in, `accountConnectionId` runs such an agent on the
 owner's own subscription login instead: the login is mounted only into that agent's container, which
-reaches only the provider's hosts. Field details are in the [tool reference](/reference/tools#agent-spawn),
+reaches only the provider's hosts. With runtime account admission on, it may also name the API-key
+account whose key the chosen model profile uses; a refused spawn's message starts with the account
+reason, such as `REVOKED` or `QUOTA_EXHAUSTED`. Field details are in the [tool reference](/reference/tools#agent-spawn),
 and the errors you may see are in [Troubleshooting](/troubleshooting#_32-agent-spawn-returns-not-supported-for-continuefrom-or-runtime-pi-durable).
 
 ---
