@@ -114,3 +114,9 @@ The last panel stores your write-only TypeSafe API key and shows whether it is c
 
 **Agent policies** at the top of the page opens the global execution policy for
 coding agents. See [Agent Policies](/dashboard/agent-policies).
+
+## Runtime accounts
+
+**Runtime accounts** at the top of the page opens the accounts the managed
+Codex CLI and Claude Code runtimes run on: stored provider keys and
+subscription sign-in. See [Runtime Accounts](/dashboard/runtime-accounts).

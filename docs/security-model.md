@@ -2905,7 +2905,8 @@ exception is narrow and off by default:
   (10001), so that agent's CLI can refresh its own login. The runner never
   reads, copies or exports what the CLI writes there. That leaf is
   bind-mounted read-write into that agent's container alone, by
-  [`agent-launcher.ts`](../apps/runner/src/agent-launcher.ts). It never goes
+  [`agent-launcher.ts`](../apps/runner/src/agent-launcher.ts), and into the
+  short-lived sign-in container of that connection described below. It never goes
   into a workspace executor, a tool sandbox, a helper, another connection's
   session, a log, a trace, a result or the browser. A test checks that no
   other runner module names the mount. The home path never appears in an
@@ -2974,10 +2975,30 @@ data, to the same provider under another account. Other limits:
   `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED`. A native run skips the model
   profile's API check, because it never reaches the Model Gateway; in API-key
   mode Claude Code needs an Anthropic Messages profile.
-- This release has no sign-in surface. A native connection becomes `active`
-  only through a provider check (`CredentialBroker.preflight`), and nothing
-  wires that check or a login flow to an operator surface yet (#397 PR 5). So
-  the mode cannot be reached yet even with the flag on.
+- **Sign-in.** The owner signs a connection in from the Dashboard Runtime
+  accounts page. The runner runs the pinned CLI's own device-code login
+  ([`native-signin.ts`](../apps/runner/src/native-signin.ts)) in a short-lived
+  agent-image container. That container has the agent container's hardening,
+  that connection's home as its only mount, and the same attested
+  provider-only egress proxy, and it fails closed with the same
+  `DEPENDENCY_EGRESS_UNAVAILABLE` checks. The runner reads only the CLI's
+  stdout and relays exactly two values to the browser: the verification URL,
+  which must equal the CLI's fixed address, and a one-time code matching a
+  strict shape. Everything else, including stderr, is dropped unread. The
+  code is cleared once the sign-in ends. The connection becomes `active` only
+  when the CLI exits successfully after the provider issued its login. The
+  runner never reads the home to decide this.
+- Each connection has one open sign-in at a time, bounded by the CLI's
+  15-minute expiry. Revoking or deleting the connection, cancelling, or a
+  runner shutdown stops the container. The runner's startup agent reconcile
+  removes a sign-in container that a crash left behind.
+- Only Codex has such a flow. Codex 0.178.0 `codex login --device-auth`
+  reaches only `auth.openai.com`
+  (`codex-rs/login/src/device_code_auth.rs` at `rust-v0.178.0`, checked
+  2026-12-17). Claude Code 2.1.348 has no device-code flow:
+  `claude setup-token` prints its token on stdout, and `claude auth login`
+  needs a code pasted back into a TTY. Its sign-in is therefore reported
+  `unsupported` and tracked in #863.
 
 ### Agent tool effect receipts
 
