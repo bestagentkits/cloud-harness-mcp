@@ -89,6 +89,9 @@ describe('brokered GitHub helper', () => {
     const optionLike = helper(['repository_info', '--jq=.']);
     expect(optionLike.status).toBe(1);
     expect(optionLike.stderr).toContain('Revision must be a branch, tag, or commit SHA');
+    const widened = helper(['code_search', 'needle repo:evil/x', '1', '20', '1000']);
+    expect(widened.status).toBe(1);
+    expect(widened.stderr).toContain('narrowed only by path:, language:, extension:, or filename:');
     // Without network the identity preflight cannot resolve the repository, so it fails before the action
     // and never prints an identity line the runner would accept.
     const offline = helper(['tag_list', '5'], ['--env', 'GH_REPOSITORY_IDENTITY=required']);

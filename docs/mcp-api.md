@@ -2334,7 +2334,7 @@ concurrency small: the runner does not queue or limit parallel calls.
 - `github_read` is a read-only, non-destructive tool sharing the same broker
   and handler as `github_action`, restricted to the read actions (`pr_list`,
   `pr_view`, `pr_diff`, `pr_review_threads`, `pr_reviews`, `issue_list`, `issue_view`,
-  `commit_list`, `compare`, `file_read`, `tree_list`, `repository_info`,
+  `commit_list`, `compare`, `file_read`, `tree_list`, `repository_info`, `code_search`,
   `release_list`, `tag_list`, `ref_get`, `commit_status_get`, `check_runs_list`, `workflow_runs_list`, and
   `workflow_run_view`). It exists because MCP client approval prompts key off tool-level
   annotations: `github_action` is annotated destructive as a whole (there is no
@@ -2343,8 +2343,8 @@ concurrency small: the runner does not queue or limit parallel calls.
   which clients may use to group it or let the user pre-allow it; whether and how
   often a client prompts is the client's decision, not a server guarantee. Prefer
   `github_read` for any read; `github_action` still accepts the older read actions
-  for backward compatibility, but `pr_diff`, `file_read`, `tree_list`, and
-  `repository_info` exist only on `github_read`. `commit_list` supports `limit`, `sha`, `path`, `since`, and
+  for backward compatibility, but `pr_diff`, `file_read`, `tree_list`,
+  `repository_info`, and `code_search` exist only on `github_read`. `commit_list` supports `limit`, `sha`, `path`, `since`, and
   `until` filters; `compare` returns commits and a changed-file summary (no patch
   text) between `base` and `head`. `workspace_capabilities` reports the current
   read/gated split under `githubActions`.
@@ -2421,6 +2421,40 @@ concurrency small: the runner does not queue or limit parallel calls.
   its `headSha`: the commit of the optional `sha`, or of the default branch when
   it is omitted, and `null` for an empty repository. Both actions mint a
   `contents: read` token and exist only on `github_read`.
+- `code_search` searches file contents with GitHub's code search API, scoped to
+  the bound or named repository, without a checkout. It takes `query` (at most
+  200 characters), `limit` (results per call, default 20, at most 100), and
+  `cursor`. The query may be narrowed only by `path:`, `language:`,
+  `extension:`, and `filename:` (optionally negated with `-`) and must keep
+  a search term; any other qualifier (`repo:`, `org:`, `user:`, `in:`, ...),
+  `AND`/`OR`/`NOT`, a parenthesis outside double quotes, an unbalanced quote,
+  or a control character fails with `INVALID_INPUT`, and the helper checks
+  the same rules before it calls GitHub. The helper, not the caller, appends
+  `repo:<owner>/<name>`, and a result from any other repository fails the read
+  (on a repository-context read, so does a result whose numeric repository id
+  differs from the resolved one). Each result has `path`, `name`, the
+  matched blob `sha`, `url`, and up to three text-match `fragments` of at
+  most 1,000 characters (`fragmentsTruncated` says when any was cut). The
+  response carries `searchedRef: "default_branch"`, `totalCount`,
+  `startIndex`, `resultsReturned`, `nextCursor`, and `truncated` with
+  `truncation`: `incompleteResults` (GitHub's search timed out before
+  finding every match) and `resultLimit` (more than the 1,000 results GitHub
+  returns for one query) mean some matches can never be returned, so
+  `truncated: true` asks for a narrower query; `byteLimit` only means this
+  response stopped at `maxOutputBytes` and `nextCursor` continues from the
+  first result left out. The cursor is bound to the principal (or workspace),
+  the exact query, and `limit`, and on a repository-context read to the
+  numeric repository id, like the other cursors.
+  - GitHub's code search indexes only the default branch, and not every file
+    (large files and some repositories, such as forks and archives, may not be
+    indexed), so results are not pinned to a commit and no match is not proof
+    that the text is absent. Read a hit with `file_read` at a pinned commit
+    (`repository_info` gives the default branch's `headSha`) before citing it.
+  - GitHub allows only a few code searches per minute per token, separately from
+    the general API limit. A code search rate limit returns a retryable
+    `UNAVAILABLE` with `retryAfterMs` rather than `GITHUB_RATE_LIMITED`.
+    It mints a `contents: read` token. An executor image without
+    `code_search` returns a retryable `UNAVAILABLE` until the image is updated.
 - **Repository-context reads.** `github_read` also takes `repository`
   (`owner/name` or `https://github.com/owner/name[.git]`) in place of
   `workspaceId` and `repositoryId`; combining them fails validation. Every read
@@ -2460,7 +2494,7 @@ concurrency small: the runner does not queue or limit parallel calls.
     message starts with `REPOSITORY_ID_CHANGED:`, and a cursor from another principal or from a
     workspace is refused with `INVALID_INPUT`.
   - GitHub failures keep their typed codes (`GITHUB_RATE_LIMITED` with
-    `retryable` and `retryAfterMs`, `NOT_FOUND`, `LIMIT_EXCEEDED`); an App mint
+    `retryable` and `retryAfterMs`, except for `code_search` above, `NOT_FOUND`, `LIMIT_EXCEEDED`); an App mint
     failure is raised rather than retried with another credential.
   - Coding agents cannot use it: an agent's `github_read` stays confined to its
     workspace repository (`FORBIDDEN`). `github_action` does not accept it.

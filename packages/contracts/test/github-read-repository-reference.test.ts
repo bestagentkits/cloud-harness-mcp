@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { GITHUB_READ_ACTIONS, GitHubListedRepositorySchema, parseGitHubRepositoryReference, TOOL_SCHEMA_BY_NAME } from '../src/index.js';
+import { codeSearchQueryProblem, GITHUB_READ_ACTIONS, GitHubListedRepositorySchema, parseGitHubRepositoryReference, TOOL_SCHEMA_BY_NAME } from '../src/index.js';
 
 const required: Record<string, Record<string, unknown>> = {
   pr_view: { prNumber: 1 }, pr_reviews: { prNumber: 1 }, pr_review_threads: { prNumber: 1 }, pr_diff: { prNumber: 1 },
   issue_view: { issueNumber: 1 }, compare: { base: 'main', head: 'dev' }, ref_get: { ref: 'refs/heads/main' },
   commit_status_get: { sha: 'main' }, check_runs_list: { sha: 'main' }, workflow_run_view: { runId: 1 },
-  file_read: { path: 'README.md', sha: 'main' }
+  file_read: { path: 'README.md', sha: 'main' }, code_search: { query: 'needle' }
 };
 
 describe('github_read repository reference', () => {
@@ -76,6 +76,39 @@ describe('github_read repository reference', () => {
         expect(() => read().parse({ repository: 'acme/widgets', action: 'tree_list', ...input })).toThrow();
       }
       expect(() => read().parse({ repository: 'acme/widgets', action: 'repository_info', sha: '-x' })).toThrow();
+    });
+  });
+
+  describe('code_search', () => {
+    const read = () => TOOL_SCHEMA_BY_NAME.github_read;
+    const search = (query: string, extra: Record<string, unknown> = {}) => read().parse({ repository: 'acme/widgets', action: 'code_search', query, ...extra });
+
+    it('is a github_read-only action with a bounded page size', () => {
+      expect(GITHUB_READ_ACTIONS).toContain('code_search');
+      expect(() => TOOL_SCHEMA_BY_NAME.github_action.parse({ workspaceId: `ws_${'a'.repeat(24)}`, action: 'code_search', query: 'x' })).toThrow();
+      expect(search('needle')).toEqual({ repository: 'acme/widgets', action: 'code_search', query: 'needle', limit: 20 });
+      expect(search('needle', { limit: 100 })).toMatchObject({ limit: 100 });
+      for (const limit of [0, 101, 2.5]) expect(() => search('needle', { limit })).toThrow();
+    });
+
+    it('accepts search text narrowed by the allowlisted qualifiers and quoted text', () => {
+      for (const query of [
+        'needle', 'useState path:src/app language:typescript', 'needle -path:test extension:ts filename:index.ts',
+        '"repo:evil/x is literal text"', '"a OR (b)"', 'c++ language:c#'
+      ]) {
+        expect(codeSearchQueryProblem(query), query).toBeUndefined();
+        expect(search(query)).toMatchObject({ query });
+      }
+    });
+
+    it('refuses qualifiers, operators, and grouping that could widen the search past the repository', () => {
+      for (const query of [
+        '', '   ', 'needle repo:evil/x', 'needle REPO:evil/x', 'needle -repo:acme/widgets', 'needle org:evil', 'needle user:evil',
+        'needle fork:true', 'needle in:file', 'needle OR repo', 'needle AND x', 'NOT needle', '(needle)', 'needle path:', 'needle path:"a b"',
+        'needle "unbalanced', 'path:src language:go', '""', 'needle\nrepo:x', 'needle\trepo:x', 'x'.repeat(201)
+      ]) {
+        expect(() => search(query), JSON.stringify(query)).toThrow();
+      }
     });
   });
 });

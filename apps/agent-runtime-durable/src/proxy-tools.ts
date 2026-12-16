@@ -19,7 +19,7 @@ const literal = <const V extends string>(value: V): Schema<V> => unsafe<V>({ typ
 /** Read-only GitHub actions an agent may ask for; the runner re-validates each one against its own list. */
 export const GITHUB_READ_ACTIONS = [
   'pr_list', 'pr_view', 'pr_review_threads', 'pr_reviews', 'issue_list', 'issue_view', 'commit_list', 'compare', 'release_list', 'tag_list',
-  'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view', 'pr_diff', 'file_read', 'tree_list', 'repository_info'
+  'ref_get', 'commit_status_get', 'check_runs_list', 'workflow_runs_list', 'workflow_run_view', 'pr_diff', 'file_read', 'tree_list', 'repository_info', 'code_search'
 ] as const;
 export const PROXY_PARAMETERS: Record<ProxyOperation, Schema> = {
   files_list: obj({
@@ -133,6 +133,7 @@ export const PROXY_PARAMETERS: Record<ProxyOperation, Schema> = {
     runId: opt(int({ minimum: 1 })),
     limit: opt(int({ minimum: 1, maximum: 100 })),
     maxEntries: opt(int({ minimum: 1, maximum: 10_000 })),
+    query: opt(str({ minLength: 1, maxLength: 200 })),
     cursor: opt(str({ maxLength: 256 }))
   }),
   // Runner-side mission operations: the runner forces the child's parent, profile and runtime, and the

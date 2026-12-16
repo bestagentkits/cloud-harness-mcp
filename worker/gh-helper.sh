@@ -250,6 +250,45 @@ case "$action" in
           type: (if .type == "tree" then "dir" elif .type == "commit" then "submodule" elif .mode == "120000" then "symlink" else "file" end) }] }' \
       "$tree_json"
     ;;
+  code_search)
+    query="${1:-}"
+    page="${2:-}"
+    per_page="${3:-}"
+    cap="${4:-}"
+    require_number "$page" "Page"
+    require_number "$per_page" "Page size"
+    require_number "$cap" "Download cap"
+    if (( page < 1 || per_page < 1 || per_page > 100 || page * per_page > 1000 )); then
+      echo "Search page must lie within GitHub's first 1000 results, with at most 100 per page" >&2
+      exit 1
+    fi
+    # The same rules as the runner's contract: only path:, language:, extension:, and filename: may narrow the
+    # search, and no other qualifier, boolean operator, or parenthesis can widen it past the repo: added below.
+    if ! jq -en --arg q "$query" '
+      def tokens: [scan("\"[^\"]*\"|[^\\s\"]+")];
+      def quoted: startswith("\"");
+      ($q | length) <= 200 and ($q | test("[[:cntrl:]]") | not)
+      and ($q | gsub("\"[^\"]*\"|[^\\s\"]+"; "") | test("^\\s*$"))
+      and ($q | tokens | all(quoted or (
+        . != "AND" and . != "OR" and . != "NOT" and (test("[()]") | not)
+        and ((contains(":") | not) or test("^-?(path|language|extension|filename):[^\\s:\"()]+$")))))
+      and ($q | tokens | any(if quoted then length > 2 else (contains(":") | not) end))' >/dev/null; then
+      echo "Search query must be at most 200 characters of search text narrowed only by path:, language:, extension:, or filename:" >&2
+      exit 1
+    fi
+    search_json=$(mktemp)
+    bounded_api "$search_json" "$cap" -X GET -H 'Accept: application/vnd.github.text-match+json' search/code \
+      -f q="$query repo:$GH_REPO" -f per_page="$per_page" -f page="$page"
+    # GitHub applies the repo: qualifier; a result from any other repository is refused rather than filtered.
+    if ! jq -e --arg repo "$GH_REPO" '[.items[] | .repository.full_name | ascii_downcase] | all(. == ($repo | ascii_downcase))' "$search_json" >/dev/null; then
+      echo "GitHub code search returned a result outside $GH_REPO" >&2
+      exit 1
+    fi
+    # Selected fields only; text-match fragments are the matched file content around each hit.
+    jq -c '{ totalCount: .total_count, incompleteResults: (.incomplete_results // false),
+      items: [.items[] | { path, name, sha, url: .html_url, repositoryId: .repository.id,
+        fragments: [(.text_matches // [])[] | select(.property == "content") | .fragment] }] }' "$search_json"
+    ;;
   pr_list)
     limit="${1:-20}"
     state="${2:-open}"

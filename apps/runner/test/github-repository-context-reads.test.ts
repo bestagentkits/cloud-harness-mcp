@@ -564,4 +564,154 @@ describe('github_read with a repository reference', () => {
       expect(result).toMatchObject({ ok: false, error: { code: 'LIMIT_EXCEEDED' }, truncated: true, data: { repositoryContext: { githubRepositoryId: 4242 } } });
     });
   });
+
+  describe('code_search', () => {
+    const hit = (index: number, repositoryId = 4242) => ({
+      path: `src/file-${String(index).padStart(4, '0')}.ts`, name: `file-${index}.ts`, sha: 'b'.repeat(40),
+      url: `https://github.com/${OWNER}/${REPOSITORY}/blob/main/src/file-${index}.ts`, repositoryId, fragments: [`const needle${index} = 1;`]
+    });
+    const results = (totalCount: number, count: number, from = 0, incompleteResults = false, repositoryId = 4242) => ok(JSON.stringify({
+      totalCount, incompleteResults, items: Array.from({ length: count }, (_, index) => hit(from + index, repositoryId))
+    }));
+    const cap = String(8 * 1_024 * 1_024);
+
+    it('searches the named repository with a contents read token and reports a complete result set', async () => {
+      const { store, service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [results(2, 2)];
+
+      const result = await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'code_search', query: 'needle path:src' });
+
+      expect(output(result)).toMatchObject({
+        query: 'needle path:src', searchedRef: 'default_branch', totalCount: 2, startIndex: 0, resultsReturned: 2, truncated: false,
+        truncation: { incompleteResults: false, resultLimit: false, byteLimit: false }, nextCursor: null,
+        items: [{ path: 'src/file-0000.ts', sha: 'b'.repeat(40), fragments: ['const needle0 = 1;'], fragmentsTruncated: false }, { path: 'src/file-0001.ts' }]
+      });
+      expect(helperArgs(helperCalls()[0]!)).toEqual(['code_search', 'needle path:src', '1', '20', cap]);
+      expect(helperCalls()[0]![0]).toContain('GH_REPOSITORY_IDENTITY=required');
+      expect(result.data).toMatchObject({ repositoryContext: { fullName: `${OWNER}/${REPOSITORY}`, githubRepositoryId: 4242 } });
+      expect(appAuth.installation).toHaveBeenCalledWith(expect.objectContaining({ permissions: expect.objectContaining({ contents: 'read' }) }));
+      expect(store.list(alice.id)).toHaveLength(0);
+    });
+
+    it('pages with a cursor bound to the principal, query, page size, and repository id, resuming after a byte cut', async () => {
+      const { service, principal, grant } = fixture({ maxOutputBytes: 2_048 });
+      const alice = principal('alice');
+      const bob = principal('bob');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      grant(bob.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const search = { repository: `${OWNER}/${REPOSITORY}`, action: 'code_search', query: 'needle', limit: 20 };
+
+      docker.ghQueue = [results(40, 20)];
+      const first = output(await service.execute(alice.selector, 'github_read', search));
+      expect(first.truncation.byteLimit).toBe(true);
+      expect(first.resultsReturned).toBeGreaterThan(0);
+      expect(first.resultsReturned).toBeLessThan(20);
+      expect(first.truncated).toBe(false);
+      expect(first.nextCursor).toEqual(expect.any(String));
+
+      // The next page starts exactly where the byte cut stopped.
+      const resumeAt = first.resultsReturned as number;
+      docker.ghQueue = [results(40, 20, resumeAt)];
+      const second = output(await service.execute(alice.selector, 'github_read', { ...search, cursor: first.nextCursor }));
+      expect(second.startIndex).toBe(resumeAt);
+      expect(second.items[0].path).toBe(`src/file-${String(resumeAt).padStart(4, '0')}.ts`);
+      const [, , page, perPage] = helperArgs(helperCalls()[1]!);
+      expect((Number(page) - 1) * Number(perPage)).toBe(resumeAt);
+
+      const calls = helperCalls().length;
+      for (const replay of [{ ...search, query: 'other' }, { ...search, limit: 10 }]) {
+        await expect(service.execute(alice.selector, 'github_read', { ...replay, cursor: first.nextCursor })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+      }
+      await expect(service.execute(bob.selector, 'github_read', { ...search, cursor: first.nextCursor })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+      expect(helperCalls()).toHaveLength(calls);
+
+      docker.repositoryId = 9_999;
+      docker.ghQueue = [results(40, 20, resumeAt, false, 9_999)];
+      await expect(service.execute(alice.selector, 'github_read', { ...search, cursor: first.nextCursor }))
+        .rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringMatching(/^REPOSITORY_ID_CHANGED: /) });
+    });
+
+    it('marks results GitHub will not return as truncated: an incomplete search and matches past 1,000', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const search = { repository: `${OWNER}/${REPOSITORY}`, action: 'code_search', query: 'needle', limit: 5 };
+
+      docker.ghQueue = [results(3, 3, 0, true)];
+      expect(output(await service.execute(alice.selector, 'github_read', search)))
+        .toMatchObject({ truncated: true, truncation: { incompleteResults: true, resultLimit: false, byteLimit: false }, nextCursor: null });
+
+      docker.ghQueue = [results(5_000, 5)];
+      const many = output(await service.execute(alice.selector, 'github_read', search));
+      expect(many).toMatchObject({ totalCount: 5_000, truncated: true, truncation: { resultLimit: true }, nextCursor: expect.any(String) });
+    });
+
+    it('refuses a result from another repository instead of returning it', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [results(1, 1, 0, false, 77)];
+
+      await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'code_search', query: 'needle' }))
+        .rejects.toMatchObject({ code: 'UNAVAILABLE', message: expect.stringContaining('another repository') });
+    });
+
+    it('returns a code search rate limit as a retryable UNAVAILABLE with a retry delay', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      docker.ghQueue = [{ stdout: '', stderr: 'gh: You have exceeded a secondary rate limit (HTTP 403)', exitCode: 1, truncated: false }];
+
+      const result = await service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'code_search', query: 'needle' });
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: 'UNAVAILABLE', retryable: true, retryAfterMs: expect.any(Number), message: expect.stringContaining('code search rate limit') },
+        data: { repositoryContext: { fullName: `${OWNER}/${REPOSITORY}` } }
+      });
+    });
+
+    it('refuses a renamed repository and maps an executor image without code_search to a retryable UNAVAILABLE', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const search = { repository: `${OWNER}/${REPOSITORY}`, action: 'code_search', query: 'needle' };
+
+      docker.ghQueue = [{ stdout: '', exitCode: 4, truncated: false, stderr: `GITHUB_REPOSITORY_MOVED: ${OWNER}/${REPOSITORY} now resolves to new-owner/renamed (repository id 4242)\n` }];
+      await expect(service.execute(alice.selector, 'github_read', search))
+        .rejects.toMatchObject({ code: 'CONFLICT', repository: 'new-owner/renamed', details: { reason: 'REPOSITORY_MOVED' } });
+
+      docker.ghQueue = [{ stdout: '', exitCode: 1, truncated: false, stderr: 'Unsupported or forbidden GitHub action: code_search\n' }];
+      await expect(service.execute(alice.selector, 'github_read', search))
+        .rejects.toMatchObject({ code: 'UNAVAILABLE', retryable: true, message: expect.stringContaining('executor image') });
+    });
+
+    it('refuses qualifier injection at the contract before any helper runs', async () => {
+      const { service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+
+      for (const query of ['needle repo:evil/x', 'needle OR x', 'needle org:evil', '(needle)', '"unbalanced', 'path:src', 'x'.repeat(201)]) {
+        await expect(service.execute(alice.selector, 'github_read', { repository: `${OWNER}/${REPOSITORY}`, action: 'code_search', query }))
+          .rejects.toMatchObject({ name: 'ZodError' });
+      }
+      expect(helperCalls()).toHaveLength(0);
+    });
+
+    it('searches a workspace repository without the identity preflight', async () => {
+      const { store, config, service, principal, grant } = fixture();
+      const alice = principal('alice');
+      grant(alice.id, [{ owner: OWNER, repository: REPOSITORY }]);
+      const record = workspaceRecord(alice.id, config.jobsRoot);
+      mkdirSync(join(record.workspacePath, 'repo'), { recursive: true });
+      store.create(record);
+      docker.ghQueue = [results(1, 1)];
+
+      const result = await service.execute(alice.selector, 'github_read', { workspaceId: record.id, action: 'code_search', query: 'needle' });
+      expect(output(result)).toMatchObject({ resultsReturned: 1, nextCursor: null });
+      expect(helperCalls()[0]![0]).not.toContain('GH_REPOSITORY_IDENTITY=required');
+      expect(result.data).not.toHaveProperty('repositoryContext');
+    });
+  });
 });
