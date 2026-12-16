@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { CredentialBroker } from '../src/credential-broker.js';
 import { ModelProfileStateRepository } from '../src/model-profile-state-repository.js';
 import { RuntimeAccountConnectionStore } from '../src/runtime-account-connection-store.js';
+import { RuntimeAccountPoolStore, type RuntimeAccountPoolInput } from '../src/runtime-account-pool-store.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
 
@@ -20,7 +21,7 @@ afterEach(() => {
   }
 });
 
-function setup() {
+function setup(options: { grants?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'runtime-grants-'));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const store = new StateStore(join(directory, 'state.sqlite'));
@@ -35,11 +36,12 @@ function setup() {
     record: (principalId, action, subjectId, generation, details) => { audit.push({ principalId, action, subjectId, generation, details }); }
   });
   const broker = new CredentialBroker({
-    connections, credentials: models, nativeHomeRoot: join(directory, 'homes'), flags: RuntimeAccountFlagsSchema.parse({})
+    connections, credentials: models, nativeHomeRoot: join(directory, 'homes'), flags: RuntimeAccountFlagsSchema.parse({ accountGrants: options.grants ?? true })
   });
   const ended: Array<[string, string]> = [];
   broker.onConnectionEnded((principalId, connectionId) => { ended.push([principalId, connectionId]); });
-  return { store, models, admin, member, stranger, connections, broker, audit, ended };
+  const pools = new RuntimeAccountPoolStore(store.database, connections);
+  return { store, models, admin, member, stranger, connections, broker, audit, ended, pools };
 }
 
 type Context = ReturnType<typeof setup>;
@@ -255,5 +257,105 @@ describe('runtime account grants', () => {
     // Re-opening the schema over existing tables is a no-op.
     expect(() => new RuntimeAccountConnectionStore(context.store.database, context.models)).not.toThrow();
     expect(context.connections.granteesOf(organization.connectionId)).toEqual([context.member]);
+  });
+
+  it('refuses grant creation and ignores existing grants while the owner flag is off, but still revokes', () => {
+    const enabled = setup();
+    const connection = connectOrganization(enabled);
+    enabled.broker.grant(enabled.admin, connection.connectionId, 1, { granteePrincipalId: enabled.member, projectId: 'project-a' });
+    // The same database, read by a broker with grants off.
+    const off = new CredentialBroker({
+      connections: enabled.connections, credentials: enabled.models, nativeHomeRoot: join(tmpdir(), 'unused-homes'), flags: RuntimeAccountFlagsSchema.parse({})
+    });
+    expect(captureError(() => off.grant(enabled.admin, connection.connectionId, 2, { granteePrincipalId: enabled.stranger, projectId: 'project-a' })))
+      .toMatchObject({ code: 'FEATURE_DISABLED' });
+    expect(captureError(() => off.resolveGatewayCredential(enabled.member, connection.connectionId, 'claude-code', { projectId: 'project-a' })))
+      .toMatchObject({ code: 'NOT_FOUND' });
+    expect(off.resolveGatewayCredential(enabled.admin, connection.connectionId, 'claude-code').connectionId).toBe(connection.connectionId);
+    expect(off.revokeGrant(enabled.admin, connection.connectionId, 2, { granteePrincipalId: enabled.member, projectId: 'project-a' }).grantRevision).toBe(3);
+  });
+});
+
+describe('runtime account reconnect', () => {
+  it('re-points an API-key connection at a new key of the same owner and provider and bumps the revision', () => {
+    const context = setup();
+    const connection = connectOrganization(context);
+    context.connections.recordCheck(context.admin, connection.connectionId, 'auth_required', false);
+    const replacement = context.models.createCredential(context.admin, { label: 'New', provider: 'anthropic', apiKey: `${ORG_KEY}-2` });
+    const other = context.models.createCredential(context.admin, { label: 'OpenAI', provider: 'openai', apiKey: `${ORG_KEY}-3` });
+    expect(captureError(() => context.broker.reconnect(context.admin, connection.connectionId, 1, { credentialRef: other.id }))).toMatchObject({ code: 'INVALID_INPUT' });
+    const foreign = context.models.createCredential(context.member, { label: 'Theirs', provider: 'anthropic', apiKey: `${ORG_KEY}-4` });
+    expect(captureError(() => context.broker.reconnect(context.admin, connection.connectionId, 1, { credentialRef: foreign.id }))).toMatchObject({ code: 'INVALID_INPUT' });
+    expect(captureError(() => context.broker.reconnect(context.member, connection.connectionId, 1, { credentialRef: replacement.id }))).toMatchObject({ code: 'NOT_FOUND' });
+
+    const reconnected = context.broker.reconnect(context.admin, connection.connectionId, 1, { credentialRef: replacement.id });
+    expect(reconnected).toMatchObject({ status: 'active', grantRevision: 2, credentialRef: replacement.id, lastVerifiedAt: null });
+    expect(context.broker.resolveGatewayCredential(context.admin, connection.connectionId, 'claude-code').secret.reveal()).toBe(`${ORG_KEY}-2`);
+    expect(context.audit.at(-1)).toMatchObject({ action: 'runtime_account.reconnected', generation: 2, details: {} });
+    expect(JSON.stringify(context.audit)).not.toContain(ORG_KEY);
+  });
+
+  it('returns a native connection to auth_required and refuses a revoked one', () => {
+    const context = setup();
+    const native = context.connections.connect(context.admin, {
+      provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'native-subscription', credentialRef: null, displayLabel: 'Login'
+    });
+    context.connections.recordCheck(context.admin, native.connectionId, 'active', true);
+    expect(context.broker.reconnect(context.admin, native.connectionId, 1, { credentialRef: null }))
+      .toMatchObject({ status: 'auth_required', grantRevision: 2, lastVerifiedAt: null });
+    context.broker.revoke(context.admin, native.connectionId, 2);
+    expect(captureError(() => context.broker.reconnect(context.admin, native.connectionId, 3, { credentialRef: null }))).toMatchObject({ code: 'INVALID_INPUT' });
+  });
+});
+
+describe('runtime account pools', () => {
+  function poolInput(allowlist: string[], overrides: Partial<RuntimeAccountPoolInput> = {}): RuntimeAccountPoolInput {
+    return {
+      displayLabel: 'Primary', allowlist, preference: allowlist, strictPin: null, selection: 'strict-priority',
+      constraints: { models: [], protocols: [], capabilities: [], dataPolicy: null }, billingClass: 'organization', budgetRef: null, ...overrides
+    };
+  }
+
+  it('stores owner-scoped pools with a generation every change bumps', () => {
+    const context = setup();
+    const first = connectOrganization(context);
+    const second = connectOrganization(context);
+    const pool = context.pools.create(context.admin, poolInput([first.connectionId, second.connectionId]));
+    expect(pool).toMatchObject({ generation: 1, ownership: { kind: 'personal', principalId: context.admin } });
+    expect(captureError(() => context.pools.update(context.admin, pool.poolId, 2, poolInput([first.connectionId])))).toMatchObject({ code: 'CONFLICT' });
+    const updated = context.pools.update(context.admin, pool.poolId, 1, poolInput([first.connectionId], { strictPin: first.connectionId }));
+    expect(updated).toMatchObject({ generation: 2, allowlist: [first.connectionId], strictPin: first.connectionId, createdAt: pool.createdAt });
+    expect(context.pools.list(context.admin).map((item) => item.poolId)).toEqual([pool.poolId]);
+    context.pools.delete(context.admin, pool.poolId, 2);
+    expect(context.pools.list(context.admin)).toEqual([]);
+  });
+
+  it('pools only the owner\'s own connections and hides other owners\' pools', () => {
+    const context = setup();
+    const connection = connectOrganization(context);
+    context.broker.grant(context.admin, connection.connectionId, 1, { granteePrincipalId: context.member, projectId: 'project-a' });
+    // A grantee cannot pool a connection it merely holds a grant on.
+    expect(captureError(() => context.pools.create(context.member, poolInput([connection.connectionId])))).toMatchObject({ code: 'INVALID_INPUT' });
+    expect(captureError(() => context.pools.create(context.admin, poolInput([connection.connectionId], { preference: ['acct_not_on_the_allowlist_000000'] }))))
+      .toMatchObject({ code: 'INVALID_INPUT' });
+    const pool = context.pools.create(context.admin, poolInput([connection.connectionId]));
+    for (const run of [
+      () => context.pools.get(context.member, pool.poolId),
+      () => context.pools.update(context.member, pool.poolId, 1, poolInput([connection.connectionId])),
+      () => context.pools.delete(context.member, pool.poolId, 1)
+    ]) {
+      expect(captureError(run)).toMatchObject({ code: 'NOT_FOUND' });
+    }
+  });
+
+  it('skips a pool row this release cannot read without rewriting it', () => {
+    const context = setup();
+    const connection = connectOrganization(context);
+    const pool = context.pools.create(context.admin, poolInput([connection.connectionId]));
+    context.store.database.prepare('INSERT INTO runtime_account_pools (pool_id, principal_id, record_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run('pool_future_record_from_newer_release', context.admin, JSON.stringify({ ...pool, poolId: 'pool_future_record_from_newer_release', selection: 'round-robin' }), 1);
+    expect(context.pools.list(context.admin).map((item) => item.poolId)).toEqual([pool.poolId]);
+    const count = context.store.database.prepare('SELECT count(*) AS count FROM runtime_account_pools').get() as { count: number };
+    expect(count.count).toBe(2);
   });
 });

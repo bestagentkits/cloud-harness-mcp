@@ -2977,8 +2977,14 @@ negative tests in
 - **Organization credentials are granted per project.** An organization
   connection uses the `organization` auth mode. It references a credential in
   the administering principal's encrypted model credential store. The
-  administrator grants it to a member for one project. Grants live in their own
-  table and carry identifiers only.
+  administrator grants it to a member for one project. The project id is in the
+  administrator's own project namespace, because projects are per owner today.
+  A member's run qualifies only when it is admitted into that project. Grants
+  live in their own table and carry identifiers only.
+- **Owner opt-in.** `AGENT_RUNTIME_ACCOUNT_GRANTS_ENABLED`
+  ([configuration](configuration.md#managed-agents)) is off by default. Off, no
+  grant can be created and an existing grant is not honoured. Revoking a grant
+  or removing a member always works.
 - **API keys stay in the runner at run time.** The broker authorizes the
   member's grant for the run's project first. It then decrypts the credential
   as the administering principal, for the Model Gateway hand-off only. The key
@@ -2995,10 +3001,20 @@ negative tests in
   member's unfinished agents on the connection, through the same cancel path as
   a connection revocation. Revoking or deleting the connection ends the agents
   of the administrator and of every grantee.
-- **Audit.** Grant changes are audited as `runtime_account.grant_created`,
-  `runtime_account.grant_revoked` and `runtime_account.member_removed`, with
-  the connection id, grant revision, grantee and project. They never include
-  a secret.
+- **Reconnect.** The owner can re-point an API-key or organization connection
+  at another stored key of the same owner and provider, which makes it active
+  again. A native connection returns to `auth_required` and signs in again into
+  its own home. Each reconnect bumps the grant revision. A revoked or disabled
+  connection is final.
+- **Pools.** A pool lists only its owner's own connections. A connection the
+  owner merely holds a grant on cannot be pooled, so personal subscriptions of
+  several members are never gathered into one pool. Pools are metadata with a
+  generation that every change bumps. Nothing selects through them yet.
+- **Audit.** Grant changes and reconnects are audited as
+  `runtime_account.grant_created`, `runtime_account.grant_revoked`,
+  `runtime_account.member_removed` and `runtime_account.reconnected`. Each
+  record carries the connection id, the grant revision and, for grants, the
+  grantee and project. They never include a secret.
 
 Limits of this release:
 
@@ -3009,8 +3025,14 @@ Limits of this release:
   the broker. Grant resolution becomes reachable with account admission
   (ADR 0016 phase 3). Until then, the cancel path ends only native-login runs,
   so a grant revocation has no running agent to end.
-- Revoking one project grant ends the member's agents on that connection in
-  every project, because a run does not record the project it was admitted in.
+- Revoking one project grant cannot yet be limited to that project's runs.
+  The only runs that name a connection are native-login runs, and a native
+  connection can never be granted. Their run record (`AgentRunRecordSchema` in
+  `agent-state-repository.ts`) has no project field, and an API-key run records
+  no connection at all. The cancel path therefore ends the member's agents on
+  that connection in every project. Today there are none. Recording the
+  admitted project on the run lands with account admission, which creates the
+  first runs that use a grant.
 - There is no MCP tool or Dashboard surface for grants. The Dashboard UI is
   tracked as #397 PR 5.
 

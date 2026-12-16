@@ -160,7 +160,10 @@ export class CredentialBroker {
     runtimeKind: AccountRuntimeKind,
     scope: RuntimeAccountUseScope = { projectId: null }
   ): GatewayCredential {
-    const { connection, ownerPrincipalId } = this.connections.getUsable(principalId, connectionId, scope);
+    // With grants off, only the caller's own connection is usable; a grant is not honoured.
+    const { connection, ownerPrincipalId } = this.flags.accountGrants
+      ? this.connections.getUsable(principalId, connectionId, scope)
+      : { connection: this.connections.get(principalId, connectionId), ownerPrincipalId: principalId };
     if (connection.authMode === 'native-subscription' || connection.credentialRef === null) {
       throw new HarnessError('INVALID_INPUT', 'runtime account connection does not use an API key', 400, false);
     }
@@ -311,8 +314,19 @@ export class CredentialBroker {
     this.notifyEndedForAll(principalId, current.connectionId, grantees);
   }
 
-  /** Grants a member an owned organization connection in one project (see the store). */
+  /**
+   * Reconnects an owned connection (see the store). A native connection keeps its home, so the
+   * provider CLI signs in again into the same isolated directory.
+   */
+  reconnect(principalId: string, connectionId: string, expectedGrantRevision: number, input: { credentialRef: string | null }): AccountConnection {
+    return this.connections.reconnect(principalId, connectionId, expectedGrantRevision, input);
+  }
+
+  /** Grants a member an owned organization connection in one of the owner's projects (see the store). Off unless the owner enabled grants. */
   grant(principalId: string, connectionId: string, expectedGrantRevision: number, input: RuntimeAccountGrantInput): AccountConnection {
+    if (!this.flags.accountGrants) {
+      throw new HarnessError('FEATURE_DISABLED', 'runtime account grants are not enabled on this instance', 403, false);
+    }
     return this.connections.grant(principalId, connectionId, expectedGrantRevision, input);
   }
 

@@ -284,6 +284,9 @@ export const RunnerAgentsConfigSchema = z.object({
   // reaches only the provider's hosts through an attested allowlist proxy. Read at runner start.
   codexNativeLoginEnabled: enabled,
   claudeCodeNativeLoginEnabled: enabled,
+  // Owner opt-in for member grants on organization runtime accounts (ADR 0016 section 2), off by
+  // default. Off, no grant can be created or used. Read at runner start.
+  runtimeAccountGrantsEnabled: enabled,
   // Where the runner keeps per-connection native credential homes. The runner bind-mounts a home into
   // an agent container by host path, so the host and runner paths must be equal (like PACKAGES_ROOT).
   nativeLoginHomeRoot: z.string().min(2).max(1_024)

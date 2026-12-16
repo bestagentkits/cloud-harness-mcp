@@ -27,7 +27,8 @@ export function nativeLoginWiring(
   audit?: RuntimeAccountAuditSink | undefined
 ): NativeLoginWiring | undefined {
   const flags = RuntimeAccountFlagsSchema.parse({
-    nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
+    nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled },
+    accountGrants: agents.runtimeAccountGrantsEnabled
   });
   if (!flags.nativeSubscriptionAuth.codex && !flags.nativeSubscriptionAuth['claude-code']) return undefined;
   if (!credentials) throw new Error('native subscription login needs the model credential store (MODEL_CREDENTIAL_KEYRING)');

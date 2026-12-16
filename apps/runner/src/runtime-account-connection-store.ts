@@ -320,6 +320,41 @@ export class RuntimeAccountConnectionStore {
     });
   }
 
+  /**
+   * Reconnects an owned connection that needs signing in again or a replacement key. An API-key or
+   * organization connection is re-pointed at a credential of the same owner and provider and is
+   * active again; a native subscription returns to `auth_required`, because only a provider check
+   * can make it active. The grant revision is bumped, so every later admission re-checks it. A
+   * revoked or disabled connection is final and is refused: connect a new one instead.
+   */
+  reconnect(principalId: string, connectionId: string, expectedGrantRevision: number, input: { credentialRef: string | null }): AccountConnection {
+    const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
+    if (current.status === 'revoked' || current.status === 'disabled') {
+      throw new HarnessError('INVALID_INPUT', `a ${current.status} connection cannot be reconnected`, 400, false);
+    }
+    if (current.authMode === 'native-subscription') {
+      if (input.credentialRef !== null) {
+        throw new HarnessError('INVALID_INPUT', 'a native subscription connection never references a stored credential', 400, false);
+      }
+    } else {
+      const provider = input.credentialRef === null ? undefined : this.credentials.getCredentialProvider(principalId, input.credentialRef);
+      if (provider === undefined) throw new HarnessError('INVALID_INPUT', 'the referenced model credential was not found', 400, false);
+      if (provider !== current.provider) {
+        throw new HarnessError('INVALID_INPUT', 'the referenced model credential belongs to a different provider', 400, false);
+      }
+    }
+    const next = this.write(principalId, current, {
+      ...current,
+      credentialRef: current.authMode === 'native-subscription' ? null : input.credentialRef as AccountConnection['credentialRef'],
+      status: current.authMode === 'native-subscription' ? 'auth_required' : 'active',
+      grantRevision: current.grantRevision + 1,
+      lastVerifiedAt: null,
+      updatedAt: this.now()
+    });
+    this.recordAudit(principalId, 'runtime_account.reconnected', next, {});
+    return next;
+  }
+
   /** Revokes for every later run at once by bumping the grant revision admission re-checks. */
   revoke(principalId: string, connectionId: string, expectedGrantRevision: number): AccountConnection {
     const current = this.getAtRevision(principalId, connectionId, expectedGrantRevision);
