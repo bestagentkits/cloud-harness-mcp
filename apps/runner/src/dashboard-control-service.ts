@@ -96,6 +96,7 @@ import {
 } from './model-profile-guard.js';
 import { ModelToolIdempotencyStore, modelToolFingerprint } from './model-tool-idempotency.js';
 import { ProfileChangeRefusal, modelToolResult, ownerApprovalRequired } from './model-tool-operations.js';
+import type { RuntimeAccountService } from './runtime-account-service.js';
 import { ModelCatalogService, type CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { reviewPricing, savedPriceProvenance } from './model-catalog/pricing-review.js';
 import { createProviderHttpClient, type ProviderHttpClient } from './model-provider-http.js';
@@ -128,6 +129,18 @@ export class DashboardControlService {
     private readonly providerHttp?: ProviderHttpClient,
     private spendLedger?: ModelSpendLedger
   ) {}
+
+  private runtimeAccounts?: RuntimeAccountService;
+
+  /** Binds the runtime account surface; absent (no agents or no model credential store) answers UNAVAILABLE. */
+  useRuntimeAccounts(service: RuntimeAccountService): void {
+    this.runtimeAccounts = service;
+  }
+
+  private accounts(): RuntimeAccountService {
+    if (!this.runtimeAccounts) throw new HarnessError('UNAVAILABLE', 'runtime accounts need agents and the model credential store (MODEL_CREDENTIAL_KEYRING) on this runner', 503, false);
+    return this.runtimeAccounts;
+  }
 
   /** Receives failures the service reports as a result rather than throws, so they still reach the runner log. */
   useDiagnosticLog(log: (record: Record<string, unknown>) => void): void {
@@ -612,6 +625,13 @@ export class DashboardControlService {
           return ok('Package uninstalled', removed);
         }
         case 'model_credential_list': return ok('Model provider credentials listed', { credentials: this.models().listCredentials(principalId) });
+        case 'runtime_account_list': return ok('Runtime accounts listed', this.accounts().dashboardList(principalId));
+        case 'runtime_account_create': return ok('Runtime account created', { account: this.accounts().create(principalId, parsed.input) });
+        case 'runtime_account_revoke': return ok('Runtime account revoked', this.accounts().revoke(principalId, parsed.input));
+        case 'runtime_account_delete': return ok('Runtime account deleted', this.accounts().delete(principalId, parsed.input));
+        case 'runtime_account_signin_start': return ok('Native sign-in started', { signIn: await this.accounts().startSignIn(principalId, parsed.input) });
+        case 'runtime_account_signin_status': return ok('Native sign-in read', { signIn: this.accounts().signInStatus(principalId, parsed.input) });
+        case 'runtime_account_signin_cancel': return ok('Native sign-in cancelled', { signIn: this.accounts().cancelSignIn(principalId, parsed.input) });
         case 'model_credential_create': {
           const created = this.models().createCredential(principalId, parsed.input);
           await this.syncGateway();
@@ -1892,6 +1912,8 @@ export class DashboardControlService {
         return this.createProfileOverMcp(principalId, TOOL_SCHEMA_BY_NAME.model_profile_create.parse(input));
       case 'model_profile_update':
         return await this.updateProfileOverMcp(principalId, TOOL_SCHEMA_BY_NAME.model_profile_update.parse(input));
+      case 'runtime_account_list':
+        return modelToolResult(operation, 'Runtime accounts listed', this.accounts().list(principalId, TOOL_SCHEMA_BY_NAME.runtime_account_list.parse(input)));
       case 'model_spend_summary': {
         const { period } = TOOL_SCHEMA_BY_NAME.model_spend_summary.parse(input);
         const { summary, policies } = this.spendSummary(principalId);

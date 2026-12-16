@@ -112,6 +112,16 @@ export function registerDashboardControlRoutes(
   router.post('/api/v1/provider-credentials', endpoint('model_credential_create', (request) => (request.body && typeof request.body === 'object' ? request.body : {})));
   router.put('/api/v1/provider-credentials/:id/rotate', endpoint('model_credential_rotate', (request) => withPathIds(request.body, { credentialId: internalId('cred').parse(request.params.id) })));
   router.delete('/api/v1/provider-credentials/:id', endpoint('model_credential_delete', (request) => ({ credentialId: internalId('cred').parse(request.params.id), ...generation.parse(request.body) })));
+  // Runtime accounts for the managed coding CLIs. An API-key account names a stored model credential by
+  // id, never a key; a native sign-in relays only the provider's verification URL and one-time code.
+  // Revoke and delete are fenced on the connection's grant revision.
+  router.get('/api/v1/runtime-accounts', endpoint('runtime_account_list', () => ({})));
+  router.post('/api/v1/runtime-accounts', endpoint('runtime_account_create', (request) => jsonObject(request.body)));
+  router.post('/api/v1/runtime-accounts/:connectionId/revoke', endpoint('runtime_account_revoke', (request) => withPathIds(request.body, { connectionId: internalId('acct').parse(request.params.connectionId) })));
+  router.delete('/api/v1/runtime-accounts/:connectionId', endpoint('runtime_account_delete', (request) => withPathIds(request.body, { connectionId: internalId('acct').parse(request.params.connectionId) })));
+  router.post('/api/v1/runtime-accounts/:connectionId/sign-in', endpoint('runtime_account_signin_start', (request) => ({ connectionId: internalId('acct').parse(request.params.connectionId) })));
+  router.get('/api/v1/runtime-account-sign-ins/:signInId', endpoint('runtime_account_signin_status', (request) => ({ signInId: internalId('signin').parse(request.params.signInId) })));
+  router.post('/api/v1/runtime-account-sign-ins/:signInId/cancel', endpoint('runtime_account_signin_cancel', (request) => ({ signInId: internalId('signin').parse(request.params.signInId) })));
   // Integration keys are write-only: the value travels inbound to the runner's keyring and every
   // response is metadata mapped through the strict credential key allowlist.
   router.get('/api/v1/integration-credentials', endpoint('integration_credential_list', () => ({})));

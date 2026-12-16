@@ -30,6 +30,7 @@ import { DockerAgentGatewayControl } from './agent-gateway-control.js';
 import { ModelProfileStateRepository } from './model-profile-state-repository.js';
 import { DockerAgentLauncher } from './agent-launcher.js';
 import { nativeLoginWiring } from './native-login.js';
+import { runtimeAccountServiceWiring } from './runtime-account-service.js';
 import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { CloudflareAccessOAuthProvider } from './cloudflare-access-oauth-provider.js';
 import { OAuthGrantSettingsService } from './oauth-grant-settings-service.js';
@@ -147,6 +148,11 @@ service.useDecisionPlane(decisionPlane);
 const controls = new DashboardControlService(config, store, metadata, artifacts, service, githubInstallations, githubBinding, modelProfiles, gatewayControl, keyring, decisionPlane);
 catalogLookup.capabilities = (provider, model) => controls.cachedModelCapabilities(provider, model);
 controls.useDiagnosticLog((record) => logger.warn(record, 'skill library operation failed'));
+// Runtime account connections and native sign-in (ADR 0016 section 7); needs the model credential store.
+const runtimeAccounts = config.agents && modelProfiles
+  ? runtimeAccountServiceWiring(config.agents, store.database, modelProfiles, nativeLogin, store.instanceId())
+  : undefined;
+if (runtimeAccounts) controls.useRuntimeAccounts(runtimeAccounts);
 // A job row outlives the process that wrote it, so startup is where an import interrupted by a restart is
 // turned into a terminal state rather than left as a spinner that never ends.
 controls.reconcileInterruptedImports();
@@ -388,6 +394,7 @@ async function shutdown(signal: string) {
   await interactiveCoding.stop();
   await notificationDispatcher.stop();
   await service.stop();
+  await runtimeAccounts?.close();
   metadata.close();
   keyring?.close();
   store.close();

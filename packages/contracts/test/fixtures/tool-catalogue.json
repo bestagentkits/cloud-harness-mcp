@@ -346,6 +346,14 @@
       "openWorld": false
     },
     {
+      "name": "runtime_account_list",
+      "title": "List runtime accounts",
+      "readOnly": true,
+      "destructive": false,
+      "idempotent": true,
+      "openWorld": false
+    },
+    {
       "name": "agent_traces_list",
       "title": "List agent traces",
       "readOnly": true,

@@ -240,3 +240,25 @@ owner. No MCP tool sets or clears the default.
 <!-- cloudharness-example:model_spend_summary
 {"period":"day"}
 -->
+
+<!-- cloudharness-tool:runtime_account_list -->
+### `runtime_account_list`
+
+- Read-only. Lists the caller's runtime account connections for the managed
+  coding CLIs (`codex`, `claude-code`): opaque `connectionId`, `provider`,
+  `runtimeKinds`, `authMode` (`api-key` or `native-subscription`), `status`
+  (`active`, `auth_required`, `revoked`, `disabled`), `grantRevision` and
+  `lastVerifiedAt`, plus `nativeSignIn`, which says per CLI whether native
+  sign-in is `available`, `disabled` on this instance or `unsupported` by the
+  pinned CLI.
+- No key, token or login is ever returned. An API-key account names its stored
+  credential only by `credentialId`.
+- Pass an `active` native connection's `connectionId` to `agent_spawn` as
+  `accountConnectionId`, only when the owner named it. Creating, signing in,
+  revoking and deleting accounts are owner actions on the Dashboard Runtime
+  accounts page; no MCP tool does them.
+- Optional `runtime` narrows the list to accounts serving that runtime kind.
+
+<!-- cloudharness-example:runtime_account_list
+{"runtime":"codex"}
+-->

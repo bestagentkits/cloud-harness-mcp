@@ -84,7 +84,7 @@ See [models and spend](models-and-spend.md).
 
 `model_provider_list` `model_catalog_search` `model_connection_verify`
 `model_profile_list` `model_profile_validate` `model_profile_create`
-`model_profile_update` `model_spend_summary`
+`model_profile_update` `model_spend_summary` `runtime_account_list`
 
 Profiles created here arrive disabled; keys, activation, deletion, and spend
 policies stay with the owner on the Dashboard.

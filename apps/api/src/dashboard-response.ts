@@ -401,6 +401,8 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
   'privilege_grant_list', 'privilege_grant_approve', 'privilege_grant_reject',
   'package_overview', 'package_plan_list', 'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',
   'model_credential_list', 'model_credential_create', 'model_credential_rotate', 'model_credential_delete',
+  'runtime_account_list', 'runtime_account_create', 'runtime_account_revoke', 'runtime_account_delete',
+  'runtime_account_signin_start', 'runtime_account_signin_status', 'runtime_account_signin_cancel',
   'model_profile_list', 'model_profile_create', 'model_profile_update', 'model_profile_activate', 'model_profile_disable', 'model_profile_delete',
   'model_profile_validate', 'model_default_profile_get', 'model_default_profile_set',
   'model_config_status', 'model_provider_list',
@@ -619,6 +621,9 @@ function githubRepositoryListing(data: Record<string, unknown>): Record<string, 
  * literal, so the boundary can be named instead of left as `unknown` that every caller must re-check.
  */
 export type DashboardProjection = Record<string, unknown>;
+
+const runtimeAccountKeys = ['connectionId', 'provider', 'runtimeKinds', 'authMode', 'credentialId', 'status', 'grantRevision', 'lastVerifiedAt', 'displayLabel', 'createdAt', 'updatedAt'] as const;
+const runtimeAccountSignInKeys = ['signInId', 'connectionId', 'runtime', 'state', 'verificationUrl', 'userCode', 'failure', 'startedAt', 'expiresAt', 'updatedAt'] as const;
 
 export function mapDashboardData(operation: DashboardResponseOperation, value: unknown): DashboardProjection {
   const data = value && typeof value === 'object' ? value as Record<string, unknown> : {};
@@ -884,6 +889,21 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
   if (operation === 'integration_credential_delete') return pick(data, ['id', 'deleted']);
   if (operation === 'integration_credential_create' || operation === 'integration_credential_rotate') return pick(data, integrationCredentialKeys);
   if (operation === 'skill_revision_create') return pick(data, ['sourceId', 'revisionId']);
+  // Runtime accounts: the redacted connection and sign-in projections only. A connection names its
+  // stored credential by id and a sign-in relays only the verification URL and one-time user code.
+  if (operation === 'runtime_account_list') {
+    return {
+      accounts: listOf(data.accounts, runtimeAccountKeys),
+      nativeSignIn: pick(data.nativeSignIn, ['codex', 'claude-code']),
+      signIns: listOf(data.signIns, runtimeAccountSignInKeys)
+    };
+  }
+  if (operation === 'runtime_account_create') return { account: pick(data.account, runtimeAccountKeys) };
+  if (operation === 'runtime_account_revoke') return { account: pick(data.account, runtimeAccountKeys), cleanupPending: data.cleanupPending === true };
+  if (operation === 'runtime_account_delete') return { deleted: data.deleted === true };
+  if (operation === 'runtime_account_signin_start' || operation === 'runtime_account_signin_status' || operation === 'runtime_account_signin_cancel') {
+    return { signIn: pick(data.signIn, runtimeAccountSignInKeys) };
+  }
   // The upload reports one row per skill, so the per-item results are passed through as a whole rather
   // than flattened: the dashboard shows which entries were created and which conflicted.
   if (operation === 'skill_archive_import') return pick(data, ['results']);
@@ -920,6 +940,9 @@ const descriptiveOperations = new Set<string>([
   // Model setup refusals come from the provider registry (unsupported API or auth mode, custom URL rules)
   // and name the supported values without echoing a credential or URL.
   'model_credential_create', 'model_profile_create', 'model_profile_update', 'model_profile_validate',
+  // Runtime account refusals are runner-composed (credential not found, flag off, CLI unsupported,
+  // stale grant revision) and carry no credential or CLI output.
+  'runtime_account_create', 'runtime_account_revoke', 'runtime_account_delete', 'runtime_account_signin_start',
   // The runner composes credential-free check refusals (unknown or disabled credential, rate limit).
   'model_connection_verify',
   // Spawn refusals are runner-composed admission rules (network-enabled workspace, unknown or disabled

@@ -45,6 +45,12 @@ import {
 import { OAuthGrantSettingsUpdateInputSchema, OAuthRedirectUrisUpdateInputSchema } from './oauth-grant-settings.js';
 import { OAuthClientRegistrationInputSchema } from './oauth-client-registration.js';
 import { ModelConnectionVerifyInputSchema } from './model-verification-schemas.js';
+import {
+  RuntimeAccountCreateInputSchema,
+  RuntimeAccountRevisionInputSchema,
+  RuntimeAccountSignInRefInputSchema,
+  RuntimeAccountSignInStartInputSchema
+} from './runtime-accounts-api.js';
 import { ModelSpendPolicyDeleteInputSchema, ModelSpendPolicyInputSchema } from './model-spend-schemas.js';
 import {
   PackageOverviewInputSchema, PackagePlanApproveInputSchema, PackagePlanListInputSchema, PackagePlanRejectInputSchema, PackageRemoveInputSchema, PackageRollbackInputSchema
@@ -218,6 +224,8 @@ export const MetadataRunnerOperationSchema = z.enum([
   'privilege_grant_list', 'privilege_grant_approve', 'privilege_grant_reject',
   'package_overview', 'package_plan_list', 'package_plan_approve', 'package_plan_reject', 'package_rollback', 'package_remove',
   'model_credential_list', 'model_credential_create', 'model_credential_rotate', 'model_credential_delete',
+  'runtime_account_list', 'runtime_account_create', 'runtime_account_revoke', 'runtime_account_delete',
+  'runtime_account_signin_start', 'runtime_account_signin_status', 'runtime_account_signin_cancel',
   'model_profile_list', 'model_profile_create', 'model_profile_update', 'model_profile_activate', 'model_profile_disable', 'model_profile_delete',
   'model_profile_validate', 'model_default_profile_get', 'model_default_profile_set',
   'model_config_status', 'model_provider_list',
@@ -403,6 +411,13 @@ const metadataInputs = {
     expectedGeneration: generation
   }).strict(),
   model_credential_delete: z.object({ credentialId: ModelCredentialIdSchema, expectedGeneration: generation }).strict(),
+  runtime_account_list: z.object({}).strict(),
+  runtime_account_create: RuntimeAccountCreateInputSchema,
+  runtime_account_revoke: RuntimeAccountRevisionInputSchema,
+  runtime_account_delete: RuntimeAccountRevisionInputSchema,
+  runtime_account_signin_start: RuntimeAccountSignInStartInputSchema,
+  runtime_account_signin_status: RuntimeAccountSignInRefInputSchema,
+  runtime_account_signin_cancel: RuntimeAccountSignInRefInputSchema,
   model_profile_list: z.object({}).strict(),
   model_profile_create: AgentModelProfileInputSchema,
   model_profile_update: AgentModelProfileUpdateInputSchema.extend({ profileId: ModelProfileIdSchema }).strict(),
@@ -715,6 +730,8 @@ export const MetadataRunnerRequestSchema = z.discriminatedUnion('operation', [
   metadataRequest('package_overview'), metadataRequest('package_plan_list'), metadataRequest('package_plan_approve'),
   metadataRequest('package_plan_reject'), metadataRequest('package_rollback'), metadataRequest('package_remove'),
   metadataRequest('model_credential_list'), metadataRequest('model_credential_create'), metadataRequest('model_credential_rotate'), metadataRequest('model_credential_delete'),
+  metadataRequest('runtime_account_list'), metadataRequest('runtime_account_create'), metadataRequest('runtime_account_revoke'), metadataRequest('runtime_account_delete'),
+  metadataRequest('runtime_account_signin_start'), metadataRequest('runtime_account_signin_status'), metadataRequest('runtime_account_signin_cancel'),
   metadataRequest('model_profile_list'), metadataRequest('model_profile_create'), metadataRequest('model_profile_update'), metadataRequest('model_profile_activate'), metadataRequest('model_profile_disable'), metadataRequest('model_profile_delete'),
   metadataRequest('model_profile_validate'), metadataRequest('model_default_profile_get'), metadataRequest('model_default_profile_set'),
   metadataRequest('model_config_status'), metadataRequest('model_provider_list'),
