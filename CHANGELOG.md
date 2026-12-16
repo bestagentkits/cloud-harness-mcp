@@ -1,3 +1,16 @@
+# [2.9.0-beta.15](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.14...v2.9.0-beta.15) (2026-12-16)
+
+
+### Bug Fixes
+
+* **contracts:** preserve repositoryId for pr_diff and file_read in github_read ([#838](https://github.com/bestagentkits/cloud-harness-mcp/issues/838)) ([65adbc0](https://github.com/bestagentkits/cloud-harness-mcp/commit/65adbc0c38495be71f3f005322acb61b1a2cb909))
+
+
+### Features
+
+* **agents:** native subscription login mode for managed CLI agents (Part of [#397](https://github.com/bestagentkits/cloud-harness-mcp/issues/397)) ([#859](https://github.com/bestagentkits/cloud-harness-mcp/issues/859)) ([783d1f7](https://github.com/bestagentkits/cloud-harness-mcp/commit/783d1f74f3b5b09052ca7be15b02b682e004470e))
+* **model-gateway:** route the Anthropic Messages API and run Claude Code on it ([#858](https://github.com/bestagentkits/cloud-harness-mcp/issues/858)) ([08aa015](https://github.com/bestagentkits/cloud-harness-mcp/commit/08aa015bc52d9cb586948507e5a37168e4204b1c))
+
 # [2.9.0-beta.14](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.13...v2.9.0-beta.14) (2026-12-16)
 
 
