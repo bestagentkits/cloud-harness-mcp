@@ -47,6 +47,14 @@ export class AgentRuntimeRegistry {
     return adapter;
   }
 
+  /**
+   * The adapter of a kind, or undefined for a kind this release does not know, such as a row a
+   * newer release wrote before a rollback. Read paths use it to treat such a record neutrally.
+   */
+  find(kind: AgentRuntimeKind): AgentRuntimeAdapter | undefined {
+    return this.#adapters.get(kind);
+  }
+
   /** The adapter a new agent starts on, refusing an engine this instance has turned off. */
   admit(kind: AgentRuntimeKind): AgentRuntimeAdapter {
     const adapter = this.get(kind);

@@ -2148,10 +2148,34 @@ describe('AgentManager agent runtime registry', () => {
     expect(open.mock.calls[0]?.[0]).toMatchObject({ depth: 0 });
   });
 
-  it('refuses an engine its registry reports as off, before anything is reserved', async () => {
-    const { manager, record, launcher } = setup();
+  it('refuses an engine its registry reports as off, even when the instance config turns it on', async () => {
+    const durableOn = RunnerAgentsConfigSchema.parse({ ...agentsConfig, durableRuntimeEnabled: true });
+    const sessions = new DurableSessionStore({ stateDir: undefined, enabled: false });
+    const runtimes = new AgentRuntimeRegistry([
+      piCodingAdapter({ sessionPersistenceEnabled: false }),
+      piDurableAdapter(sessions, { durableRuntimeEnabled: false })
+    ], 'pi-coding');
+    const { manager, record, launcher, repository } = setup('network-none', durableOn, undefined, { runtimes, durableSessions: sessions });
     await expect(manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record, { runtime: 'pi-durable' })))
       .rejects.toMatchObject({ code: 'NOT_SUPPORTED', message: 'the pi-durable agent runtime is off on this instance' });
     expect(launcher.launches).toHaveLength(0);
+    expect(repository.findByIdempotency(record.ownerId, record.id, 'spawn-key')).toBeUndefined();
+  });
+
+  it('projects and finishes an agent whose stored runtime this release does not know, as before', async () => {
+    // Persistence on, so the status also projects the session and the run.
+    const { manager, record, store } = setup('network-none', RunnerAgentsConfigSchema.parse({ ...agentsConfig, sessionPersistenceEnabled: true }));
+    await manager.dispatch(record.ownerId, record, 'agent_spawn', spawnInput(record));
+    const agentId = await waitForRunning(manager, record);
+    // As a newer release that adds an engine (and widens the column check) would leave the row before a rollback.
+    store.database.exec('PRAGMA ignore_check_constraints = ON');
+    store.database.prepare('UPDATE agents SET runtime=? WHERE id=?').run('future-engine', agentId);
+    store.database.exec('PRAGMA ignore_check_constraints = OFF');
+    await expect(manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId }))
+      .resolves.toMatchObject({ data: { agentId, runtime: 'future-engine', session: { persisted: true }, run: { resumable: false } } });
+    await expect(manager.dispatch(record.ownerId, record, 'agent_list', { workspaceId: record.id })).resolves.toBeDefined();
+    await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId });
+    await vi.waitFor(() => expect(manager.dispatch(record.ownerId, record, 'agent_status', { workspaceId: record.id, agentId }))
+      .resolves.toMatchObject({ data: { status: 'CANCELLED' } }));
   });
 });

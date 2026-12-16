@@ -1265,7 +1265,7 @@ export class AgentManager {
       if (!this.stillSpawning(record)) return;
       // A persisting agent always receives its log, empty for a fresh one, and it is verified
       // before any lease exists so a corrupted log costs nothing.
-      const sessionLog = this.engines.get(record.runtime).capabilities.sessionHost === 'runner-log' && this.repository.findSession(record.id)
+      const sessionLog = this.engines.find(record.runtime)?.capabilities.sessionHost === 'runner-log' && this.repository.findSession(record.id)
         ? this.repository.loadSessionLog(record.id, record.generation)
         : undefined;
       // Guidance is composed before any lease or container exists, so an agent never starts its
@@ -1342,7 +1342,7 @@ export class AgentManager {
         },
         async (content) => { this.appendLogOrLimit(record, 'stderr', content); },
         (error) => { void this.interrupt(record, error.message); },
-        this.engines.get(record.runtime).capabilities.sessionHost === 'runtime-store'
+        this.engines.find(record.runtime)?.capabilities.sessionHost === 'runtime-store'
           ? async (request) => {
             if (!contextRef.current) throw new Error('agent runtime emitted output before initialization');
             await this.onStorage(contextRef.current, request);
@@ -1428,7 +1428,7 @@ export class AgentManager {
    * tasks are cancelled, never continued; only the new prompt runs.
    */
   private durableResume(record: AgentRecord): 'continue' | 'abort' | undefined {
-    if (!this.engines.get(record.runtime).capabilities.resumesUnfinishedWork) return undefined;
+    if (!this.engines.find(record.runtime)?.capabilities.resumesUnfinishedWork) return undefined;
     const predecessorId = this.repository.findSession(record.id)?.continuedFrom;
     if (!predecessorId) return undefined;
     return this.repository.findAgent(record.ownerId, record.workspaceId, predecessorId)?.status === 'CANCELLED' ? 'abort' : 'continue';
@@ -2860,8 +2860,9 @@ export class AgentManager {
    * message chain drained, so no storage request of the run is still in flight.
    */
   private async sealRun(record: AgentRecord, runtime: RuntimeContext | undefined, terminal: TerminalAgentStatus): Promise<boolean> {
-    const engine = this.engines.get(record.runtime);
-    if (engine.capabilities.sessionHost !== 'runtime-store') return false;
+    // A runtime this release does not know has no session store it could seal.
+    const engine = this.engines.find(record.runtime);
+    if (engine?.capabilities.sessionHost !== 'runtime-store') return false;
     let sealed: { resumable: boolean; overCap: boolean };
     try {
       sealed = runtime
@@ -3599,8 +3600,9 @@ export class AgentManager {
     if (!session) return {};
     // A durable lineage the previous engine wrote is sealed on this release, though its row is kept
     // as it was, so that a rollback to that engine can still continue it.
-    const engine = this.engines.get(record.runtime);
-    const sealed = engine.sealedLineage(this.repository.lineageRoot(record.id));
+    // A runtime this release does not know is projected neutrally: not sealed, nothing to resume.
+    const engine = this.engines.find(record.runtime);
+    const sealed = engine?.sealedLineage(this.repository.lineageRoot(record.id)) ?? false;
     return {
       session: {
         persisted: session.state !== 'PURGED',
@@ -3611,7 +3613,7 @@ export class AgentManager {
       // A run is never resumed in place; a sealed session is continued by a new agent. Only a
       // durable agent can leave unfinished work that the continuation resumes, and only while the
       // session can still be continued.
-      run: { resumable: engine.capabilities.resumesUnfinishedWork && session.runResumable && session.continuable && !sealed },
+      run: { resumable: (engine?.capabilities.resumesUnfinishedWork ?? false) && session.runResumable && session.continuable && !sealed },
       continuedFrom: session.continuedFrom
     };
   }

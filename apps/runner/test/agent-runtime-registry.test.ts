@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { AgentRuntimeKindSchema } from '@cloud-harness/contracts';
 import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
@@ -64,8 +66,29 @@ describe('AgentRuntimeRegistry', () => {
 });
 
 describe('runtime-neutral agent manager', () => {
-  it('decides engine behaviour by capability, never by naming an engine', () => {
-    const source = readFileSync(new URL('../src/agent-manager.ts', import.meta.url), 'utf8');
-    for (const kind of AgentRuntimeKindSchema.options) expect(source).not.toContain(`'${kind}'`);
+  /**
+   * Walks the manager's syntax tree, so comments are ignored and every literal form counts: a
+   * quoted or template string naming an engine, or picking a kind out of the runtime enum by
+   * position, is a name branch in disguise.
+   */
+  function engineNameBranches(): string[] {
+    const path = fileURLToPath(new URL('../src/agent-manager.ts', import.meta.url));
+    const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
+    const kinds: readonly string[] = AgentRuntimeKindSchema.options;
+    const found: string[] = [];
+    const visit = (node: ts.Node): void => {
+      const at = () => `${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}: ${node.getText()}`;
+      if ((ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) && kinds.some((kind) => node.text.includes(kind))) found.push(at());
+      if (ts.isIdentifier(node) && /^pi(Coding|Durable)/i.test(node.text)) found.push(at());
+      if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+        && node.expression.getText().endsWith('AgentRuntimeKindSchema')) found.push(at());
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    return found;
+  }
+
+  it('decides engine behaviour by capability, never by naming an engine in code', () => {
+    expect(engineNameBranches()).toEqual([]);
   });
 });
