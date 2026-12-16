@@ -159,8 +159,12 @@ describe.each(ENGINES)('agent runtime adapter conformance: $name', ({ name, buil
   it('probes as available while enabled, without claiming state, and names a lineage native session by its host', async () => {
     const engine = await build();
     const probe = await engine.probe();
-    expect(probe).toEqual({ kind: name, available: true });
-    expect(await engine.probe(AGENT)).toEqual({
+    expect(probe).toMatchObject({ kind: name, available: true });
+    // A reason is given exactly when the engine is unavailable.
+    expect(probe.reasonCode).toBeUndefined();
+    expect(probe.reason).toBeUndefined();
+    expect(probe.nativeSession).toBeUndefined();
+    expect(await engine.probe(AGENT)).toMatchObject({
       kind: name, available: true, nativeSession: { host: engine.capabilities.sessionHost, lineageRootId: AGENT }
     });
     // Probing claims nothing: a run can still open the lineage afterwards.
