@@ -1,6 +1,7 @@
 # ADR 0015: Managed Codex CLI and Claude Code Runtimes
 
-- **Status:** Accepted
+- **Status:** Accepted. Amended 2026-12-16 by the distribution change: decision
+  5 installs into the trusted agent image, where decision 6 runs each session.
 - **Date:** 2026-12-16
 - **Related Issues:** Issue #397 (umbrella). It builds on the engine port and
   runtime registry described in [system architecture](../system-architecture.md)
@@ -57,9 +58,12 @@ system would split the control plane.
    kind with `NOT_SUPPORTED` through `AgentRuntimeRegistry.admit`, and it
    updates `docs/mcp-api.md`, the CloudHarness skill and the docs-site
    reference together.
-5. **Distribution: pinned in the executor image first.** The first release
+5. **Distribution: pinned in the agent image first.** The first release
    installs the exact manifest versions of the official packages into the
-   trusted executor image at build time, with lockfile integrity. Repository
+   trusted agent image at build time, with lockfile integrity. It is the agent
+   container, not a workspace executor, that runs a session and holds its
+   native login (decision 6b), so the manifest's `distribution` is
+   `agent-image`. Repository
    code and agent input can never choose an installer, package or URL. The
    tradeoff is that each upgrade rebuilds the image and running workspaces keep
    their old image. That tradeoff is acceptable because it reuses the
@@ -126,8 +130,15 @@ system would split the control plane.
 
 ## Delivery
 
-This ADR ships with the contracts and the manifest only. The remaining parts
-of #397 are trusted package distribution, encrypted runtime credentials,
+This ADR shipped with the contracts and the manifest. Trusted package
+distribution followed: the opt-in `INCLUDE_MANAGED_CLI_RUNTIMES` agent image
+build argument (default `false`) installs the CLIs from
+`docker/managed-cli-runtimes/package-lock.json`, runs `npm audit signatures`,
+and smoke-checks `--version` against the manifest without network. The
+runner's `assertManagedCliVersionSupported` guard is provided for the session
+adapters (PR 4), whose version probe will call it before a session starts;
+nothing calls it yet. The CLIs stay disabled and outside the public runtime kinds. The
+remaining parts of #397 are encrypted runtime credentials,
 session adapters (public kinds plus flags), Dashboard and MCP surfaces, and the
 upstream watcher with upgrade canary and rollback.
 

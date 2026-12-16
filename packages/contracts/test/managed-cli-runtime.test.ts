@@ -8,6 +8,7 @@ import {
   ManagedCliVersionRangeSchema,
   compareManagedCliVersions,
   isManagedCliVersionSupported,
+  parseManagedCliReportedVersion,
   type ManagedCliRuntimeEntry
 } from '../src/index.js';
 
@@ -16,7 +17,7 @@ const entry = (overrides: Partial<ManagedCliRuntimeEntry> = {}): ManagedCliRunti
   displayName: 'Codex CLI',
   command: 'codex',
   package: { registry: 'npm', name: '@openai/codex' },
-  distribution: 'executor-image',
+  distribution: 'agent-image',
   supportedVersions: { min: '1.2.0', maxExclusive: '1.3.0' },
   adapterRevision: 1,
   agentRuntimePortVersion: 1,
@@ -102,5 +103,13 @@ describe('managed CLI runtime contracts', () => {
     const [codex, claude] = both();
     expect(ManagedCliRuntimeManifestSchema.safeParse(manifest([codex!, { ...claude!, command: 'codex' }])).success).toBe(false);
     expect(ManagedCliRuntimeManifestSchema.safeParse({ manifestVersion: 2, runtimes: both() }).success).toBe(false);
+  });
+
+  it('extracts a single exact release version from --version output', () => {
+    expect(parseManagedCliReportedVersion('codex-cli 0.178.0\n')).toBe('0.178.0');
+    expect(parseManagedCliReportedVersion('2.1.348 (Claude Code)')).toBe('2.1.348');
+    for (const output of ['', 'latest', '1.2', '1.2.0-beta.1', '1.2.0+build', 'v1.2.0', '1.2.0.4', '1.2.0 and 1.3.0']) {
+      expect(parseManagedCliReportedVersion(output), output).toBeUndefined();
+    }
   });
 });

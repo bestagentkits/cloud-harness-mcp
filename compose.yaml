@@ -155,6 +155,8 @@ services:
       args:
         # The opt-in durable agent engine; the default image omits it (docs/operations.md).
         INCLUDE_DURABLE_RUNTIME: ${AGENT_INCLUDE_DURABLE_RUNTIME:-false}
+        # The opt-in official Codex and Claude Code CLIs (ADR 0015); the default image omits them.
+        INCLUDE_MANAGED_CLI_RUNTIMES: ${AGENT_INCLUDE_MANAGED_CLI_RUNTIMES:-false}
     profiles: [images]
     command: ["true"]
 

@@ -59,8 +59,12 @@ export type ManagedCliAuthMethod = z.infer<typeof ManagedCliAuthMethodSchema>;
 export const ManagedCliExecutionModeSchema = z.enum(['noninteractive']);
 export type ManagedCliExecutionMode = z.infer<typeof ManagedCliExecutionModeSchema>;
 
-/** Where the CLI executable comes from. Executor-image pinning is the first distribution model. */
-export const ManagedCliDistributionSchema = z.enum(['executor-image']);
+/**
+ * Where the CLI executable comes from. The first distribution model pins the exact versions into
+ * the trusted agent image at build time (ADR 0015 decision 5): the CLI runs in the agent container
+ * of its session and never in a workspace executor.
+ */
+export const ManagedCliDistributionSchema = z.enum(['agent-image']);
 export type ManagedCliDistribution = z.infer<typeof ManagedCliDistributionSchema>;
 
 /** The official npm package and command of each managed runtime; the manifest cannot name another. */
@@ -156,4 +160,16 @@ export type ManagedCliRuntimeManifest = z.infer<typeof ManagedCliRuntimeManifest
 export function isManagedCliVersionSupported(range: ManagedCliVersionRange, version: string): boolean {
   if (!ManagedCliVersionSchema.safeParse(version).success) return false;
   return compareManagedCliVersions(range.min, version) <= 0 && compareManagedCliVersions(version, range.maxExclusive) < 0;
+}
+
+const REPORTED_VERSION_PATTERN = /(?<![\w.-])(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?![\w.+-])/g;
+
+/**
+ * Extracts the release version from a CLI's `--version` output, for example `codex-cli 0.178.0`
+ * or `2.1.348 (Claude Code)`. Returns undefined unless exactly one exact release version appears,
+ * so prerelease builds and ambiguous output are refused instead of guessed.
+ */
+export function parseManagedCliReportedVersion(output: string): string | undefined {
+  const versions = new Set(Array.from(output.slice(0, 4096).matchAll(REPORTED_VERSION_PATTERN), (match) => match[0]));
+  return versions.size === 1 ? [...versions][0] : undefined;
 }

@@ -1126,6 +1126,16 @@ The durable engine ships only in an agent image built with the
 are unchanged. Turning `AGENT_DURABLE_RUNTIME_ENABLED` on without that image fails
 each durable run at start with an error that names the build argument.
 
+The official Codex and Claude Code CLIs of
+[ADR 0015](adr/0015-managed-coding-cli-runtimes.md) ship only in an agent image
+built with the `INCLUDE_MANAGED_CLI_RUNTIMES=true` build argument (Compose reads
+`AGENT_INCLUDE_MANAGED_CLI_RUNTIMES`). It defaults to `false`, so the default
+image and its size are unchanged. The pinned versions live in
+`docker/managed-cli-runtimes/package-lock.json` and must stay inside the ranges
+of `apps/runner/managed-cli-runtimes.json`; the build fails otherwise. Building
+the image with the CLIs does not enable them: no public agent runtime kind
+selects them yet.
+
 ## Compose and logging overrides
 
 `CLOUD_HARNESS_ENV_FILE` selects the runtime environment file. `API_HOST_PORT`

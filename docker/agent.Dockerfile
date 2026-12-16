@@ -1,7 +1,29 @@
+# The official Codex and Claude Code CLIs are opt-in (ADR 0015). Only this stage reaches the npm
+# registry for them, and only with INCLUDE_MANAGED_CLI_RUNTIMES=true: `npm ci` installs the exact
+# versions and sha512 integrity hashes of the checked-in lockfile, then `npm audit signatures`
+# verifies their registry signatures and provenance before any package script runs. Only Claude
+# Code's own postinstall, which places its native binary, then runs through `npm rebuild`. The default image copies an empty directory.
+FROM node:24.11.0-alpine3.22 AS managed-cli-runtimes
+ARG INCLUDE_MANAGED_CLI_RUNTIMES=false
+WORKDIR /opt/managed-cli-runtimes
+COPY docker/managed-cli-runtimes/package.json docker/managed-cli-runtimes/package-lock.json ./
+RUN set -eu; \
+  mkdir -p /managed; \
+  if [ "$INCLUDE_MANAGED_CLI_RUNTIMES" = "true" ]; then \
+    npm ci --omit=dev --no-audit --no-fund --ignore-scripts; \
+    npm audit signatures; \
+    npm rebuild @anthropic-ai/claude-code; \
+    cp -a package.json package-lock.json node_modules /managed/; \
+    chmod -R a-w /managed; \
+  elif [ "$INCLUDE_MANAGED_CLI_RUNTIMES" != "false" ]; then \
+    echo "INCLUDE_MANAGED_CLI_RUNTIMES must be true or false" >&2; exit 1; \
+  fi
+
 FROM node:24.11.0-alpine3.22 AS build
 # The durable agent engine is opt-in. The default image leaves it, its dependencies, and the
 # shared contracts it reads out entirely, so its size and contents match an image without it.
 ARG INCLUDE_DURABLE_RUNTIME=false
+ARG INCLUDE_MANAGED_CLI_RUNTIMES=false
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json ./
 COPY apps/api/package.json apps/api/tsconfig.json ./apps/api/
@@ -20,6 +42,15 @@ COPY docker/drop-durable-runtime.mjs /tmp/drop-durable-runtime.mjs
 RUN npm run build -w @cloud-harness/contracts \
   && npm run build -w @cloud-harness/agent-runtime-durable \
   && npm run build -w @cloud-harness/agent-runtime
+# Smoke-checks the pinned CLIs without network, credentials or a model call: each must report a
+# `--version` inside the checked-in manifest range, read through the shared contracts.
+COPY --from=managed-cli-runtimes /managed /opt/managed-cli-runtimes
+COPY apps/runner/managed-cli-runtimes.json /tmp/managed-cli-runtimes.json
+COPY docker/verify-managed-cli-runtimes.mjs ./docker/verify-managed-cli-runtimes.mjs
+RUN --network=none set -eu; \
+  if [ "$INCLUDE_MANAGED_CLI_RUNTIMES" = "true" ]; then \
+    node docker/verify-managed-cli-runtimes.mjs /tmp/managed-cli-runtimes.json /opt/managed-cli-runtimes; \
+  fi
 # /optional holds what only the durable engine needs and stays empty in the default image. Without
 # the engine, its workspace is dropped before pruning, so its dependencies leave the image too.
 RUN set -eu; \
@@ -52,5 +83,9 @@ COPY --from=build --chown=node:node --chmod=0444 /app/apps/agent-runtime/package
 COPY --from=build --chown=node:node /app/apps/agent-runtime/dist ./apps/agent-runtime/dist
 # Empty unless the image was built with INCLUDE_DURABLE_RUNTIME=true.
 COPY --from=build --chown=node:node /optional/ ./
+# Empty unless the image was built with INCLUDE_MANAGED_CLI_RUNTIMES=true. Root-owned, with write bits
+# removed and the packaged modes otherwise kept,
+# so neither a CLI self-updater nor the agent can replace the pinned, verified executables.
+COPY --from=managed-cli-runtimes --chown=root:root /managed/ /opt/managed-cli-runtimes/
 USER node
 ENTRYPOINT ["/sbin/tini", "--", "node", "apps/agent-runtime/dist/index.js"]

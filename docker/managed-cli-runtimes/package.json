@@ -1,0 +1,10 @@
+{
+  "name": "cloud-harness-managed-cli-runtimes",
+  "private": true,
+  "description": "Pinned official coding CLIs for the opt-in agent image build (ADR 0015). Versions must stay inside apps/runner/managed-cli-runtimes.json.",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.348",
+    "@openai/codex": "0.178.0"
+  }
+}

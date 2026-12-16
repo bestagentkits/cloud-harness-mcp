@@ -2813,6 +2813,15 @@ the flag is on, and handed JSON data only; with the flag off it is never
 loaded. The agent image carries the engine only when built with
 `INCLUDE_DURABLE_RUNTIME=true`, so the default image runs no pi-durable code.
 
+The official Codex and Claude Code CLIs of ADR 0015 follow the same opt-in:
+only an agent image built with `INCLUDE_MANAGED_CLI_RUNTIMES=true` carries them.
+That build installs the exact lockfile versions with their integrity hashes and
+no package scripts, runs `npm audit signatures`, then runs only Claude Code's own
+install script to place its native binary, and smoke-checks `--version` against the manifest
+range with no network and no credentials. The install is root-owned and
+read-only in the image, so a CLI cannot update itself at runtime. Repository
+code and agent input never choose the package, version or installer.
+
 ### Agent tool effect receipts
 
 The runner records every proxied agent tool call in an owner- and
