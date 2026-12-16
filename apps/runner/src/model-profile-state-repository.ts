@@ -17,6 +17,7 @@ import {
   findResolvedPriceTierIssues,
   getModelProvider,
   resolveEffectivePricing,
+  routePriceBasis,
   resolveProviderUpstreamUrl,
   type AgentModelApiMode,
   type AgentModelDefaultProfile,
@@ -73,8 +74,8 @@ function normalizePricing(pricing: AgentModelPricing): AgentModelPricing {
  * Refuses pricing the model gateway would refuse once unknown cache prices resolve
  * for `provider`, so a saved revision never breaks the snapshot the gateway applies.
  */
-function assertResolvedPriceTiers(pricing: AgentModelPricing, provider: ModelProviderKind): void {
-  const issues = findResolvedPriceTierIssues(pricing, provider);
+function assertResolvedPriceTiers(pricing: AgentModelPricing, provider: ModelProviderKind, apiMode: AgentModelApiMode): void {
+  const issues = findResolvedPriceTierIssues(pricing, routePriceBasis(provider, apiMode));
   if (issues.length > 0) {
     throw new HarnessError('INVALID_INPUT', `pricing tiers must not charge less than the level below for ${provider}: ${issues.join('; ')}`);
   }
@@ -835,7 +836,7 @@ export class ModelProfileStateRepository {
     const revId = ModelRevisionIdSchema.parse(`rev_${randomBytes(16).toString('hex')}`);
     const now = Date.now();
     const pricing = normalizePricing(input.pricing);
-    assertResolvedPriceTiers(pricing, cred.provider);
+    assertResolvedPriceTiers(pricing, cred.provider, input.apiMode);
     const priceProvenance = AgentModelPriceProvenanceSchema.parse(options.priceProvenance ?? DEFAULT_USER_PRICE_PROVENANCE);
 
     const modelOptionFields = modelOptions(input.thinkingLevel ?? 'off', input.imageInput ?? false);
@@ -1034,15 +1035,15 @@ export class ModelProfileStateRepository {
     let priceProvenance: AgentModelPriceProvenance;
     if (currentRev && (!input.pricing || restatesStoredPrices(input.pricing, currentRev))) {
       pricing = pricingFromRow(currentRev);
-      // Another credential can resolve unknown cache prices differently, so kept
-      // tiers must still satisfy the gateway's ordering for its provider.
-      if (credentialId !== currentRev.credential_id) assertResolvedPriceTiers(pricing, cred.provider);
+      // Another credential or API mode can resolve unknown cache prices differently, so
+      // kept tiers must still satisfy the gateway's ordering for the new route.
+      if (credentialId !== currentRev.credential_id || apiMode !== currentRev.api_mode) assertResolvedPriceTiers(pricing, cred.provider, apiMode);
       const stored = provenanceFromRow(currentRev);
       const servesSameModel = model === currentRev.model && credentialId === currentRev.credential_id;
       priceProvenance = servesSameModel ? stored : { ...stored, isOverride: true, confidence: 'unknown' };
     } else if (input.pricing) {
       pricing = normalizePricing(input.pricing);
-      assertResolvedPriceTiers(pricing, cred.provider);
+      assertResolvedPriceTiers(pricing, cred.provider, apiMode);
       priceProvenance = AgentModelPriceProvenanceSchema.parse(options.priceProvenance ?? DEFAULT_USER_PRICE_PROVENANCE);
     } else {
       // Never invent prices: an unknown price would be charged as free.
@@ -1303,7 +1304,7 @@ export class ModelProfileStateRepository {
         // conservative defaults for the credential's provider. A revision whose
         // provider cannot be read resolves as `custom`, the most conservative case.
         const provider = ModelProviderKindSchema.safeParse(rev.credential_provider);
-        revision.pricing = resolveEffectivePricing(revision.pricing, provider.success ? provider.data : 'custom');
+        revision.pricing = resolveEffectivePricing(revision.pricing, routePriceBasis(provider.success ? provider.data : 'custom', revision.apiMode));
         profiles[rev.id] = revision;
 
         credentialIdsToExport.add(revision.credentialId);

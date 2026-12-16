@@ -20,7 +20,7 @@ same list, with their own key metadata, through `model_provider_list`.
 | Provider | Auth header | API modes | Catalog source | Cache-write billing assumed | API keys |
 | --- | --- | --- | --- | --- | --- |
 | OpenAI | Bearer | Chat Completions, Responses | Provider's models endpoint, with your key | No | [platform.openai.com](https://platform.openai.com/api-keys) |
-| Anthropic Claude | Bearer or `x-api-key` (the Messages API always uses `x-api-key`) | Chat Completions (OpenAI SDK compatibility), Anthropic Messages | Provider's models endpoint, with your key | Yes | [console.anthropic.com](https://console.anthropic.com/settings/keys) |
+| Anthropic Claude | Bearer or `x-api-key` (the Messages API always uses `x-api-key`) | Chat Completions (OpenAI SDK compatibility), Anthropic Messages | Provider's models endpoint, with your key | No; yes on the Anthropic Messages API mode, for any provider | [console.anthropic.com](https://console.anthropic.com/settings/keys) |
 | OpenRouter | Bearer | Chat Completions, Responses | OpenRouter's public catalog | Yes | [openrouter.ai](https://openrouter.ai/settings/keys) |
 | Google Gemini | Bearer | Chat Completions (OpenAI-compatible endpoint) | Provider's models endpoint, with your key | No | [aistudio.google.com](https://aistudio.google.com/apikey) |
 | DeepSeek | Bearer | Chat Completions | Provider's models endpoint, with your key | No | [platform.deepseek.com](https://platform.deepseek.com/api_keys) |

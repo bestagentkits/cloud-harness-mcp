@@ -12,6 +12,7 @@ import {
   findResolvedPriceTierIssues,
   getModelProvider,
   resolveEffectivePricing,
+  routePriceBasis,
   type ModelProviderKind
 } from '../src/index.js';
 
@@ -74,11 +75,19 @@ function gatewayParsePricing(value: unknown): void {
 describe('resolveEffectivePricing', () => {
   it('declares which providers bill cache writes', () => {
     const expected: Record<ModelProviderKind, boolean> = {
-      openai: false, anthropic: true, google: false, deepseek: false, openrouter: true, 'opencode-go': true, custom: true
+      openai: false, anthropic: false, google: false, deepseek: false, openrouter: true, 'opencode-go': true, custom: true
     };
     for (const provider of ModelProviderKindSchema.options) {
       expect(getModelProvider(provider).billsCacheWrites, provider).toBe(expected[provider]);
     }
+  });
+
+  it('assumes billed cache writes on the Anthropic Messages route whatever the provider', () => {
+    const base = { inputMicrosPerMillionTokens: 1_000, outputMicrosPerMillionTokens: 4_000 };
+    expect(routePriceBasis('anthropic', 'chat-completions')).toBe('anthropic');
+    expect(resolveEffectivePricing(base, routePriceBasis('anthropic', 'chat-completions')).cacheWriteMicrosPerMillionTokens).toBe(1_000);
+    expect(resolveEffectivePricing(base, routePriceBasis('anthropic', 'messages')).cacheWriteMicrosPerMillionTokens).toBe(2_000);
+    expect(resolveEffectivePricing({ ...base, cacheWriteMicrosPerMillionTokens: 1_250 }, routePriceBasis('anthropic', 'messages')).cacheWriteMicrosPerMillionTokens).toBe(1_250);
   });
 
   it('defaults unknown cache prices per provider and never to zero', () => {
@@ -137,7 +146,7 @@ describe('resolveEffectivePricing', () => {
     const statedBaseWrite = resolveEffectivePricing({
       inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000, cacheWriteMicrosPerMillionTokens: 3_750_000,
       tiers: [{ minPromptTokens: 200_000, inputMicrosPerMillionTokens: 3_000_000, outputMicrosPerMillionTokens: 15_000_000 }]
-    }, { billsCacheWrites: false });
+    }, 'anthropic');
     expect(statedBaseWrite.tiers?.[0]?.cacheWriteMicrosPerMillionTokens).toBe(3_750_000);
     for (const effective of [gemini, openrouter, statedBaseWrite]) expect(() => gatewayParsePricing(effective)).not.toThrow();
   });

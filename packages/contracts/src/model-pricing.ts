@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { getModelProvider } from './model-provider-registry.js';
-import type { ModelProviderKind } from './model-profile-schemas.js';
+import type { AgentModelApiMode, ModelProviderKind } from './model-profile-schemas.js';
 
 // Price primitives shared by the model catalog and saved profile revisions. This
 // module imports no runtime schema from either, so both can build on it without
@@ -142,6 +142,14 @@ export interface PinnedModelPricing extends PriceLevel {
  * cache-write rule for prices that belong to no registry provider (static profiles).
  */
 export type PriceResolutionBasis = ModelProviderKind | { billsCacheWrites: boolean };
+
+/**
+ * The basis for one profile route. The Anthropic Messages API bills cache writes above
+ * the input price whatever the provider's other modes do, so that mode always assumes it.
+ */
+export function routePriceBasis(provider: ModelProviderKind, apiMode: AgentModelApiMode): PriceResolutionBasis {
+  return apiMode === 'messages' ? { billsCacheWrites: true } : provider;
+}
 
 function billsCacheWrites(basis: PriceResolutionBasis): boolean {
   return typeof basis === 'string' ? getModelProvider(basis).billsCacheWrites : basis.billsCacheWrites;

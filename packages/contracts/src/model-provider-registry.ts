@@ -80,9 +80,9 @@ const definitions: readonly ModelProviderDefinition[] = [
     catalogStrategy: 'provider-models',
     openRouterVendor: 'anthropic',
     requiresCustomUpstream: false,
-    // The native Messages API bills cache writes above the input price; the OpenAI SDK
-    // compatibility endpoint does not cache, so it never reports a write to charge.
-    billsCacheWrites: true,
+    // The OpenAI SDK compatibility endpoint does not support prompt caching. The
+    // native Messages API does bill writes; routePriceBasis covers that mode.
+    billsCacheWrites: false,
     sessionHeader: null
   },
   {

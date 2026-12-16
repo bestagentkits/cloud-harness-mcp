@@ -24,10 +24,10 @@ const PROFILE_ID_PATTERN = /^[A-Za-z0-9._-]{1,80}$/;
 /** Anthropic API versions the Messages route forwards; the first is sent when the caller names none. */
 export const ANTHROPIC_VERSIONS: readonly string[] = Object.freeze(['2023-06-01']);
 /**
- * Anthropic beta flags the Messages route forwards. Each changes only how the model
- * thinks, streams, caches or trims context; none adds a provider-run tool, file
- * storage, or a credential. Any other flag the caller sends is dropped. The set
- * includes every flag the pinned Claude Code release sends (gateway tests).
+ * Anthropic beta flags the Messages route forwards: exactly the flags the pinned
+ * Claude Code release was seen sending (gateway tests). Any other flag is dropped.
+ * The body checks in budget.ts, not this list, are what keep provider-run tools,
+ * MCP servers and stored files out of a request.
  */
 export const ANTHROPIC_BETAS: ReadonlySet<string> = new Set([
   'claude-code-20250219',
@@ -35,12 +35,6 @@ export const ANTHROPIC_BETAS: ReadonlySet<string> = new Set([
   'context-management-2025-06-27',
   'thinking-token-count-2026-05-13',
   'thinking-display-updates-2026-08-18',
-  'fine-grained-tool-streaming-2025-05-14',
-  'token-efficient-tools-2025-02-19',
-  'prompt-caching-2024-07-31',
-  'extended-cache-ttl-2025-04-11',
-  'output-128k-2025-02-19',
-  'context-1m-2025-08-07',
   'effort-2025-11-24',
   'per-turn-control-2026-07-01',
   'mid-conversation-tool-changes-2026-07-01'

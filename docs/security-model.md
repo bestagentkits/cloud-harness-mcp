@@ -2856,9 +2856,15 @@ It adds no credential, mount or network path:
 - Claude Code's relay forwards only `/v1/messages`. Of the CLI's own headers
   it passes only `anthropic-version` and `anthropic-beta`; its key, session
   and client headers stay in the relay. The gateway accepts only a known
-  `anthropic-version` and forwards only allowlisted beta flags, none of which
-  adds a provider-run tool, file storage or a credential. The provider key is
-  sent as `x-api-key` from the gateway alone.
+  `anthropic-version` and forwards only the beta flags the pinned CLI was seen
+  sending. The gateway's body checks (Bounded Model Requests), not that list,
+  keep provider-run tools, MCP servers and stored files out of the request.
+  The provider key is sent as `x-api-key` from the gateway alone. The pinned
+  CLI does not retry a budget refusal, but it answers a stream cut before
+  `message_stop` with one streamed retry and one non-streamed fallback, and
+  `CLAUDE_CODE_MAX_RETRIES` does not change that. Each failed request keeps
+  its reservation, so one cut can hold up to three reservations, all within
+  the lease's budget.
 
 Native subscription login (ADR 0015 decision 6b, ADR 0016 section 1a) is not
 available: no connection home is mounted and no provider egress profile

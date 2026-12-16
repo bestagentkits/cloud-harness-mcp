@@ -13,6 +13,7 @@ import {
   presetWithin,
   composeAgentBootstrapPrompt,
   resolveEffectivePricing,
+  routePriceBasis,
   TOOL_SCHEMA_BY_NAME,
   type AgentBudget,
   type AgentDependencyBootstrap,
@@ -3466,7 +3467,7 @@ export class AgentManager {
         const rev = matched.activeRevision;
         // A missing credential resolves as `custom`, the most conservative defaults.
         const provider = this.modelProfiles.getCredentialProvider(ownerId, rev.credentialId) ?? 'custom';
-        const pricing = resolveEffectivePricing(rev.pricing, provider);
+        const pricing = resolveEffectivePricing(rev.pricing, routePriceBasis(provider, rev.apiMode));
         return {
           id: rev.id,
           spendProfileKey: savedProfileSpendKey(matched.id),
@@ -3492,7 +3493,7 @@ export class AgentManager {
     const staticProfile = this.config.profiles.find((candidate) => candidate.id === id);
     if (!staticProfile) throw new HarnessError('INVALID_INPUT', 'unknown agent model profile');
     // The gateway charges a static profile's unknown cache prices at its input
-    // price, whatever the provider, so the agent reports the same prices.
+    // price, whatever the provider or API mode, so the agent reports the same prices.
     const pricing = resolveEffectivePricing(staticProfile, { billsCacheWrites: false });
     return {
       ...staticProfile,
