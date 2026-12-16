@@ -60,4 +60,16 @@ fi
 if [[ -n $repository_ref ]]; then arguments+=(--branch "$repository_ref"); fi
 arguments+=(-- "$repository_url" "$destination")
 git "${arguments[@]}"
+# A promoted open pins the checkout to the commit the caller read. The branch (or default branch) stays
+# checked out and is moved to that commit; the runner verifies HEAD afterwards, so an older helper that
+# ignores this variable fails the open instead of handing over another commit.
+pin_commit=${CLOUD_HARNESS_PIN_COMMIT:-}
+if [[ -n $pin_commit ]]; then
+  if [[ ! $pin_commit =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then printf 'invalid pinned commit\n' >&2; exit 2; fi
+  if [[ $(git -C "$destination" rev-parse HEAD) != "$pin_commit" ]]; then
+    git -C "$destination" -c http.followRedirects=false -c core.hooksPath=/dev/null -c filter.lfs.smudge= \
+      fetch ${history_arguments[@]+"${history_arguments[@]}"} --no-tags --no-recurse-submodules ${filter_arguments[@]+"${filter_arguments[@]}"} origin "$pin_commit"
+    git -C "$destination" -c core.hooksPath=/dev/null -c filter.lfs.smudge= reset --quiet --hard "$pin_commit"
+  fi
+fi
 git -C "$destination" remote set-url origin "$repository_url"

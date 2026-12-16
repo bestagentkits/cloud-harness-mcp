@@ -251,7 +251,7 @@ held edit's `ACTION_DEFERRED` waits for a review bundle ([Subagents](references/
 | Long-running build / test suite | `tasks_run` | long synchronous command |
 | Branch isolation in workspace | `worktrees_*` | manual Git branching |
 | Stage, commit, preflight, push | `workspace_finalize` | sequence of manual `git_*` calls |
-| GitHub PRs / Issues / files / CI, even with no workspace | `github_read` (`repository: "owner/name"` needs no workspace), then `github_action` for writes | `workspace_open` only to run, build, or edit |
+| GitHub PRs / Issues / files / CI, even with no workspace | `github_read` (`repository: "owner/name"` needs no workspace), then `github_action` for writes | `workspace_open` only to run, build, or edit; `promoteFrom` opens the exact repository and commit you read |
 | Which repositories can be opened | `github_repositories_list` | guessing URLs and reading clone failures |
 | New organization repository (user asked for it) | `workspace_capabilities` (`githubRepositoryCreate`), then `github_repository_create` | creating it on github.com by hand |
 | Helper / workflow discovery | native `skills/*` if supported, else `skills_list` then `skills_read` | `skills_run` after review |

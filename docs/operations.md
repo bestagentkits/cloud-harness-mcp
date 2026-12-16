@@ -898,6 +898,46 @@ the revocation outcome. Keep callback URLs, secrets, and payload contents out
 of the receipt. Label mock-receiver test runs as mock evidence, never as live
 ChatGPT verification.
 
+## Measuring repository-context read latency
+
+[Repository-context reads](mcp-api.md#semantics-that-are-easy-to-misread) exist to inspect a repository
+without a workspace, and `batch_read` folds several reads into one helper
+container. Runner tests prove the container and token counts with a fake
+helper. They cannot measure latency, because the fake has no container start
+and no network cost. Only an owner-authorized run on a deployed instance can
+produce latency figures. Do not quote one from tests or from a local Docker
+host.
+
+Run the comparison from one MCP client against one deployed instance. Use a
+private test repository the owner has granted to the instance's GitHub App, of
+a size you record (files and `repository_info` `sizeKb`). Pick one commit with
+`repository_info` and pass it as `sha` to every read, so all runs read the
+same objects. Time each call client-side, from the request to the complete
+response. Make five runs of each step, discard the first as warm-up, and
+report the median and the slowest.
+
+1. **Read path, single reads.** `github_read` with `repository` and, in turn,
+   `repository_info`, `tree_list` (whole tree), and three `file_read` calls of
+   different sizes.
+2. **Read path, one batch.** `github_read` `batch_read` with the same
+   `tree_list` and three `file_read` items at the same `sha`.
+3. **Workspace path.** `workspace_open` with `repositoryUrl` and the default
+   shallow clone, timed until it returns `ACTIVE`. Then time `files_read` of
+   the same three files and `workspace_close`. Time the open again with
+   `promoteFrom` at the same commit, which adds one `repository_info` read
+   before the clone.
+4. **Containers.** On the host, count the containers each step starts with
+   `docker events --filter label=cloud-harness.managed=true --filter
+   event=start` running for the duration of the step. Expect one `gh-helper`
+   per single read, one for the whole batch, and a clone helper plus an
+   executor for the workspace path.
+
+Record the results in the tracking issue: release SHA, date, instance region,
+repository size, client, and per-step median and slowest times with container
+counts. Keep the repository name and any output out of the receipt if the
+repository is private. Rate limits distort the result, so repeat a run that
+returned `GITHUB_RATE_LIMITED` rather than averaging it in.
+
 ## Release rollback
 
 Each merge to `main` deploys once. When Release cuts a version, it requests CI
