@@ -1,3 +1,15 @@
+# [2.9.0-beta.12](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.11...v2.9.0-beta.12) (2026-12-16)
+
+
+### Bug Fixes
+
+* **worker:** remove created parent directories on batch rollback on win32 ([#851](https://github.com/bestagentkits/cloud-harness-mcp/issues/851)) ([371b80c](https://github.com/bestagentkits/cloud-harness-mcp/commit/371b80c0f69c29dd8ebd8031b4563618e6d5d77b))
+
+
+### Features
+
+* **agent-image:** opt-in pinned Codex and Claude Code CLI distribution ([#852](https://github.com/bestagentkits/cloud-harness-mcp/issues/852)) ([e9c2cbb](https://github.com/bestagentkits/cloud-harness-mcp/commit/e9c2cbbc9390acfd89affd29790850c60cded6d6))
+
 # [2.9.0-beta.11](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.10...v2.9.0-beta.11) (2026-12-16)
 
 
