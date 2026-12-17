@@ -537,7 +537,7 @@ describe('stuck-loop supervision', () => {
     const agentId = await harness.spawn();
     await harness.waitForStatus(agentId, 'RUNNING');
     for (const call of ['loop-a', 'loop-b']) await writeFrom(harness, agentId, call, 'same.txt');
-    await vi.waitFor(() => expect(command).toHaveBeenCalledWith(expect.anything(), { type: 'message', behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE }), { timeout: 5_000, interval: 5 });
+    await vi.waitFor(() => expect(command).toHaveBeenCalledWith(expect.anything(), { type: 'message', behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE, requestId: expect.stringMatching(/^cmd-/u) }), { timeout: 5_000, interval: 5 });
   });
 
   it('does not count failures of different calls', async () => {

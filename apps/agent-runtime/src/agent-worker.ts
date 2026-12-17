@@ -7,6 +7,7 @@ import { type AgentSessionFactory, type AgentSessionLike, usageFromSession } fro
 import { ProxyToolBroker, ToolResultLimitError } from './proxy-tools.js';
 import { isGatewayLimitError, providerFailureReason } from './session-policy.js';
 import {
+  type CommandReceiptRecord,
   type InputRecord,
   type MessageRecord,
   type StartRecord,
@@ -73,6 +74,8 @@ export class AgentWorker {
   #terminationState: TerminalState | undefined;
   #pendingMessages: MessageRecord[] = [];
   #pendingMessageBytes = 0;
+  /** Request ids of delivered messages, oldest first, per queue; the session drains each queue in order. */
+  readonly #queued: { steer: string[]; followUp: string[] } = { steer: [], followUp: [] };
   // Set only for an agent that persists its session.
   #sessionSeq: number | undefined;
   #historyLength = 0;
@@ -115,6 +118,7 @@ export class AgentWorker {
         this.#acceptMessage(record);
         break;
       case 'cancel':
+        this.#receipt(record.requestId, 'acknowledged');
         void this.#terminate('CANCELLED', record.reason ?? 'agent cancelled');
         break;
     }
@@ -216,7 +220,13 @@ export class AgentWorker {
       if (!session) throw new Error('agent session is unavailable');
       if (record.behavior === 'steer') await session.steer(record.text);
       else await session.followUp(record.text);
+      // Tracked only once the session queued it: the session runs input handlers before queueing, so a
+      // drain it reports meanwhile is never counted against a message it has not queued yet. A message
+      // the session already delivered before this line stays acknowledged, never claimed applied.
+      this.#queued[record.behavior].push(record.requestId);
+      this.#receipt(record.requestId, 'acknowledged');
     } catch (error) {
+      this.#receipt(record.requestId, 'rejected', 'the agent session could not take the message');
       await this.#terminate('FAILED', this.#redactor.error(error));
     }
   }
@@ -227,10 +237,23 @@ export class AgentWorker {
     if (!start || !session || this.#finalizing || this.#terminating) return;
     const projected = projectAgentEvent(event, this.#redactor, Math.max(1, Math.floor((start.limits.maxEventBytes - 192) / 6)));
     if (event.type === 'message_end') this.#emitSessionMessage(event.message);
+    if (event.type === 'queue_update') this.#drained(event.steering.length, event.followUp.length);
     if (projected) this.#emit({ type: 'event', sequence: ++this.#sequence, event: projected });
     if (event.type === 'turn_end' || event.type === 'agent_end') {
       this.#emit({ type: 'usage', sequence: ++this.#sequence, usage: this.#safeUsage() });
     }
+  }
+
+  /** Messages the session took out of its queues reached the model: each queue drains oldest first. */
+  #drained(steering: number, followUp: number): void {
+    for (const [queue, left] of [[this.#queued.steer, steering], [this.#queued.followUp, followUp]] as const) {
+      while (queue.length > left) this.#receipt(queue.shift()!, 'applied');
+    }
+  }
+
+  #receipt(requestId: string, state: CommandReceiptRecord['state'], reason?: string): void {
+    if (this.#finalizing) return;
+    this.#emit({ type: 'command_receipt', requestId, state, ...(reason === undefined ? {} : { reason }) });
   }
 
   #emit(record: Parameters<BoundedOutput['emit']>[0]): void {

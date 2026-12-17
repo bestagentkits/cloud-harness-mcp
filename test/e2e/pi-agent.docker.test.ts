@@ -290,9 +290,16 @@ describe.skipIf(Boolean(prerequisiteIssue))('actual Pi agent through MCP and the
       message: 'Keep the deterministic file unchanged.'
     };
     const message = await call('agent_message', messageInput);
-    expect(message.data).toMatchObject({ agentId: heldAgentId, state: 'SENT', replayed: false });
+    // The state is a receipt the engine moves forward: a replay reports where it stands now, never earlier.
+    const progression = ['SENT', 'ACKNOWLEDGED', 'APPLIED'];
+    expect(message.data).toMatchObject({ agentId: heldAgentId, replayed: false });
+    const firstState = (message.data as { state: string }).state;
+    expect(progression).toContain(firstState);
     const messageReplay = await call('agent_message', messageInput);
-    expect(messageReplay.data).toMatchObject({ agentId: heldAgentId, state: 'SENT', replayed: true });
+    expect(messageReplay.data).toMatchObject({ agentId: heldAgentId, replayed: true });
+    const replayState = (messageReplay.data as { state: string }).state;
+    expect(progression).toContain(replayState);
+    expect(progression.indexOf(replayState)).toBeGreaterThanOrEqual(progression.indexOf(firstState));
     expect(JSON.stringify((await call('agent_list', { workspaceId, status: 'RUNNING', limit: 50 })).data.agents)).toContain(heldAgentId);
     const cancelled = await call('agent_cancel', { workspaceId, agentId: heldAgentId });
     expect(cancelled.data).toMatchObject({ agentId: heldAgentId, status: 'CANCELLED' });

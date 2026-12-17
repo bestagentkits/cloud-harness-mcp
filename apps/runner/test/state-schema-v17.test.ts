@@ -76,11 +76,11 @@ describe('state schema v17', () => {
   it('adds the agent engine and resumable-run columns idempotently, defaulting to the coding engine', () => {
     const { store } = open();
     try {
-      expect(schemaVersion(store.database)).toBe(19);
+      expect(schemaVersion(store.database)).toBe(20);
       expect(columns(store.database, 'agents')).toContain('runtime');
       expect(columns(store.database, 'agent_sessions')).toContain('run_resumable');
       migratePrincipalSchema(store.database);
-      expect(schemaVersion(store.database)).toBe(19);
+      expect(schemaVersion(store.database)).toBe(20);
       const ids = workspace(store);
       const repository = new AgentStateRepository(store.database, limits);
       reserve(repository, ids, `agent_${'a'.repeat(24)}`);
@@ -160,7 +160,7 @@ describe('state schema v17', () => {
       const ids = workspace(store);
       reserve(new AgentStateRepository(store.database, limits), ids, `agent_${'d'.repeat(24)}`, { runtime: 'pi-durable' });
       expect(() => downgradeStateSchemaToV16(store.database)).toThrow(/durable-runtime agents exist/);
-      expect(schemaVersion(store.database)).toBe(19);
+      expect(schemaVersion(store.database)).toBe(20);
       downgradeStateSchemaToV16(store.database, true);
       expect(schemaVersion(store.database)).toBe(16);
       expect(columns(store.database, 'agents')).not.toContain('runtime');
@@ -178,7 +178,7 @@ describe('state schema v17', () => {
     store.close();
     const reopened = new StateStore(path);
     try {
-      expect(schemaVersion(reopened.database)).toBe(19);
+      expect(schemaVersion(reopened.database)).toBe(20);
       expect(reopened.database.prepare('SELECT runtime FROM agents').get()).toEqual({ runtime: 'pi-coding' });
       expect(reopened.database.prepare('SELECT run_resumable FROM agent_sessions').get()).toEqual({ run_resumable: 0 });
     } finally {

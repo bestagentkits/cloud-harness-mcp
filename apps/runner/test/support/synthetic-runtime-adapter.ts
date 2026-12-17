@@ -81,8 +81,8 @@ export function syntheticRuntimeAdapter(options: SyntheticRuntimeOptions): Agent
         startRun: (transport, start) => transport.send(start),
         observe: (output) => output,
         command: (transport, command) => transport.send(command.type === 'message'
-          ? { type: 'message', requestId: randomUUID(), behavior: command.behavior, text: command.text }
-          : { type: 'cancel', requestId: randomUUID(), ...(command.reason === undefined ? {} : { reason: command.reason }) }),
+          ? { type: 'message', requestId: command.requestId ?? randomUUID(), behavior: command.behavior, text: command.text }
+          : { type: 'cancel', requestId: command.requestId ?? randomUUID(), ...(command.reason === undefined ? {} : { reason: command.reason }) }),
         handleStorage: async (request) => ({
           response: { type: 'storage_response', id: request.id, ok: false, error: { code: 'unavailable', message: 'the synthetic engine has no session store', retryable: false } },
           limitExceeded: false

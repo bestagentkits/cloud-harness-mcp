@@ -116,8 +116,10 @@ export class ManagedCliWorker implements EngineWorker {
           this.#messageNoticeSent = true;
           this.#emitEvent({ kind: 'notice', message: `${this.#descriptor?.displayName ?? 'this runtime'} runs one noninteractive turn; steering and follow-up messages are not delivered` });
         }
+        this.#emit({ type: 'command_receipt', requestId: record.requestId, state: 'rejected', reason: 'this runtime runs one noninteractive turn and does not deliver messages' });
         return;
       case 'cancel':
+        this.#emit({ type: 'command_receipt', requestId: record.requestId, state: 'acknowledged' });
         void this.#terminate('CANCELLED', record.reason ?? 'agent cancelled');
         return;
     }

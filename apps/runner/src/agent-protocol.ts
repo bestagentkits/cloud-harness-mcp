@@ -48,6 +48,8 @@ export const AgentOutputRecordSchema = z.discriminatedUnion('type', [
     operation: AgentProxyOperationSchema, input: boundedJson
   }).strict(),
   z.object({ type: z.literal('tool_cancel'), requestId, reason: z.string().max(1_024).optional() }).strict(),
+  // What the engine can prove about a message or cancel the runner sent it, by the runner's request id.
+  z.object({ type: z.literal('command_receipt'), requestId, state: z.enum(['acknowledged', 'applied', 'rejected']), reason: z.string().max(512).optional() }).strict(),
   z.object({ type: z.literal('usage'), sequence: z.number().int().positive(), usage }).strict(),
   // The message role is checked when the record is appended, so an unexpected message stops the
   // persisted log instead of closing the channel and failing the run.

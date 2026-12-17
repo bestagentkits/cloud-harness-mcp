@@ -96,6 +96,10 @@ describe('AgentSession worker lifecycle', () => {
     expect(session.steering).toEqual(['change direction']);
     expect(session.followUps).toEqual(['then summarize']);
     const output = records() as Array<Record<string, unknown>>;
+    expect(output.filter((record) => record.type === 'command_receipt')).toEqual([
+      { type: 'command_receipt', requestId: 'message-1', state: 'acknowledged' },
+      { type: 'command_receipt', requestId: 'message-2', state: 'acknowledged' }
+    ]);
     expect(JSON.stringify(output)).not.toContain('lease-secret-value');
     expect(JSON.stringify(output)).not.toContain('hidden');
     expect(output).toContainEqual(expect.objectContaining({ type: 'usage', usage: expect.objectContaining({ total: 23 }) }));
@@ -104,6 +108,23 @@ describe('AgentSession worker lifecycle', () => {
     ]);
   });
 
+  it('reports a message applied once the session drains it from its queue, oldest first per queue', async () => {
+    const session = new FakeSession();
+    const { worker, writer, records } = createWorker(session);
+    worker.receive(createStartRecord());
+    worker.receive({ type: 'message', requestId: 'steer-1', behavior: 'steer', text: 'first' });
+    worker.receive({ type: 'message', requestId: 'steer-2', behavior: 'steer', text: 'second' });
+    worker.receive({ type: 'message', requestId: 'follow-1', behavior: 'followUp', text: 'later' });
+    await vi.waitFor(() => expect(session.steering).toHaveLength(2));
+    const receipts = () => (records() as Array<Record<string, unknown>>).filter((record) => record.type === 'command_receipt');
+    session.emit({ type: 'queue_update', steering: ['second'], followUp: ['later'] } as unknown as AgentSessionEvent);
+    await vi.waitFor(() => expect(receipts()).toContainEqual({ type: 'command_receipt', requestId: 'steer-1', state: 'applied' }));
+    session.emit({ type: 'queue_update', steering: [], followUp: [] } as unknown as AgentSessionEvent);
+    await vi.waitFor(() => expect(receipts().filter((record) => record.state === 'applied').map((record) => record.requestId)).toEqual(['steer-1', 'steer-2', 'follow-1']));
+    session.promptGate.resolve();
+    await worker.completion;
+    await writer.close();
+  });
   it('maps gateway budget/bound errors and output-token exhaustion to LIMIT_EXCEEDED', async () => {
     const failures = [
       { stopReason: 'error', errorMessage: '429 budget_exceeded: model budget exhausted' },
