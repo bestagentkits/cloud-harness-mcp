@@ -2909,8 +2909,9 @@ exception is narrow and off by default:
   any connection is looked up. Compose still mounts the empty home root into
   the runner. Turn one on only on a self-hosted instance,
   and only after ADR 0016's open questions are closed for that provider and
-  CLI version. They are still open, so neither flag should be on in
-  production yet.
+  CLI version. Their status is in the table below. Neither provider's
+  questions are all closed, and the owner-authorized canary has not run, so
+  neither flag should be on in production yet.
 - **Own connection only.** The runner's `CredentialBroker`
   ([`credential-broker.ts`](../apps/runner/src/credential-broker.ts)) re-reads
   the caller's own connection at spawn and again at launch. Another
@@ -3018,6 +3019,32 @@ data, to the same provider under another account. Other limits:
   `claude auth login --help` or `claude setup-token --help`, and its binary
   asks for a code to be pasted back ("Paste code here"). Neither command was
   run. Its sign-in is therefore reported `unsupported` and tracked in #863.
+
+ADR 0016 open questions for native login. Each one was checked on 2026-12-17
+against the source named in its row, for the pinned Claude Code 2.1.348 and
+Codex 0.178.0:
+
+| Question | Claude Code | Codex |
+| --- | --- | --- |
+| 1, 2. Headless use of a subscription login | Answered. [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) lets an end user sign the unmodified binary in with their own subscription, including where a platform hosts Claude Code. It forbids a developer routing requests through plan credentials on behalf of their users, or collecting, storing or intermediating them, and says advertised plan limits assume ordinary, individual use. No per-account concurrency limit is documented. | Answered. [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode) says `codex exec` reuses saved CLI authentication, that ChatGPT-managed auth is for when you "specifically need to run as your Codex account", and "Do not use this workflow for public or open-source repositories". Device-code login is not described there. Run a Codex login only on the owner's private repositories. |
+| 3. Quota interface | Closed for exhaustion only. The documented [`SDKRateLimitEvent`](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent) (Claude Code 2.1.181 or later) is the one signal read. Its `resetsAt` has no documented unit, and its `utilization` and warnings have no harness threshold, so neither is used. | Open. The documented `codex exec --json` events carry no usage window or reset, so nothing is read. |
+| 4. Logout and revocation | Open: the canary has not run. | Open: the canary has not run. |
+| 5. Credential storage | Recorded above (`CLAUDE_CONFIG_DIR`). | Recorded above (`CODEX_HOME`, file store). |
+| 6. Organization credentials | Not used: a native login is never granted. | Not used: a native login is never granted. |
+
+- **Exhaustion stays on the same login.** A native run never fails over, and
+  no waiting-for-quota state exists yet. That status belongs to #416, and the
+  checkpoint and resume path to #682 and #726. When Claude Code's documented
+  `rate_limit_event` reports `credits_required`, the run ends `FAILED` with a
+  fixed reason. With account admission on, the runner stores exhausted quota
+  evidence for that login with no reset time
+  ([`runtime-account-health.ts`](../apps/runner/src/runtime-account-health.ts)).
+  New spawns on the same login are refused with `QUOTA_EXHAUSTED` until the
+  evidence goes stale. The harness never substitutes another login or
+  account. The report comes from the agent container. A native login belongs
+  to one principal and is never granted, so forged evidence only refuses the
+  forging principal's own login. API-key and organization accounts ignore
+  the report.
 
 #### Runtime account ownership and member grants
 
@@ -3128,7 +3155,9 @@ successes that hide real ones. The harness therefore treats them as
 self-reported and bounds their blast radius to the principal's own spawns:
 
 - A forged rate limit cools down only the account the forging run was admitted
-  on, which belongs to that run's principal.
+  on, which belongs to that run's principal. A forged exhaustion counts only
+  on a native subscription login, which is personal and never granted, so it
+  refuses only that principal's own login until the evidence goes stale.
 - The provider circuit is kept per principal and provider (per account for a
   `custom` endpoint). One principal's reports, failures or successes, never
   open or close another principal's circuit.

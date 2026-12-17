@@ -1418,7 +1418,7 @@ event-to-span mapping by
   [`apps/model-gateway/src/budget.ts`](../apps/model-gateway/src/budget.ts)),
   and, unless the run already recorded another limit, the run's
   `budget.limit` span with `limit: "model_budget"`. Provider throttling, including a provider quota
-  429, stays `rate_limit`. Raise the agent's budget for the first; wait and
+  429 and a native login's exhausted subscription usage, stays `rate_limit`. Raise the agent's budget for the first; wait and
   retry for the second. A stream the gateway cuts off at the reserved output
   cap ends with an in-band SSE `error` event carrying `model_bound_exceeded`
   ([`apps/model-gateway/src/upstream.ts`](../apps/model-gateway/src/upstream.ts)),
@@ -1619,8 +1619,19 @@ the first failure:
    window, such as a five-hour and a weekly one, and an exhausted window
    refuses until its reset or until the evidence goes stale, even while
    another window has room. A model-scoped window refuses only that model. Health only gates new admissions; it never stops a run
-   that was already admitted. No provider quota interface is read yet, so
-   quota stays unknown unless a documented source reports it.
+   that was already admitted. No provider quota interface is polled, so
+   quota stays unknown unless a documented source reports it. The one such
+   source is Claude Code's documented `rate_limit_event`. On a native
+   subscription login, a `credits_required` rejection means the plan's
+   included usage is spent. It is stored as exhausted account quota with no
+   reset time, because the event's reset field has no documented unit. It
+   refuses new spawns on that same login with `QUOTA_EXHAUSTED` until the
+   evidence goes stale, and a later successful turn on the login clears it.
+   Any other rejection is a rate limit. The run that hit the limit ends
+   `FAILED` with a fixed reason saying the included usage is exhausted. A
+   native login is never failed over or continued on another account. Codex
+   documents no such event, so exhaustion on a Codex login is not
+   classified. API-key and organization accounts ignore the signal.
 
 A refusal creates nothing. Its error message starts with the account reason:
 `REVOKED` (`FORBIDDEN`), `AUTH_REQUIRED` (`AUTHORIZATION_REQUIRED`),

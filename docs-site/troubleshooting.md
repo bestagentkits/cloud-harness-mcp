@@ -691,3 +691,10 @@ An agent ending `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP` repeated
 **Fix:**
 1. Wait a few minutes and spawn again with the same account. One successful turn on the account ends its cooldown and closes the circuit.
 2. If it keeps happening, check the provider's status page and your provider rate limits. The harness does not guess vendor limits; it only reacts to what runs report.
+
+### 55. A native Claude Code agent ends `FAILED` because "the account's included usage is exhausted", then `agent_spawn` returns `QUOTA_EXHAUSTED`
+**Cause:** The agent ran on your own Claude subscription login, and Claude Code reported that the plan's included usage is spent. With runtime account admission on, the harness records this for that login only. New spawns on it are refused with `QUOTA_EXHAUSTED` (`LIMIT_EXCEEDED`) for a while, because Claude Code does not document when the usage resets. A native run never moves to another login or account.
+
+**Fix:**
+1. Wait for your plan's usage to reset, then spawn again on the same login. A successful turn on the login clears the refusal at once, and otherwise it lapses after a short time.
+2. To keep working now, spawn without `accountConnectionId` to run in API-key mode through the Model Gateway. The harness never makes that switch for you.
