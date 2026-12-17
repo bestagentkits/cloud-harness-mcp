@@ -3141,15 +3141,20 @@ self-reported and bounds their blast radius to the principal's own spawns:
   affects only its own principal's circuit. The gateway keeps the last 32
   such statuses per lease, as numbers with a profile id, and no provider text.
 - With `MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED` on, a lease may name up to
-  two failover profiles, each paid by a different credential on the same
-  route. A request moves to the next one only when the provider refused it
-  (401, 429 or a 5xx) before any byte reached the agent. The discarded
-  answer is never forwarded, and each credential is still sent only to its
-  own profile's upstream and checked against that answer. Each attempt is
-  reserved on the same lease, so a failover never resets the budget, and the
-  gateway already refuses provider-stateful references
-  (`previous_response_id`, `conversation`), so none is replayed on another
-  account. Only the runner can name failover profiles, and it names none yet.
+  two failover profiles. Each must have the same provider, model and route
+  as the lease's own profile and be paid by a different credential. A request
+  moves to the next one only when the provider refused it (401, 429 or a
+  5xx) before any byte reached the agent. The discarded answer is never
+  forwarded, and each credential is still sent only to its own profile's
+  upstream and checked against that answer. Each attempt is reserved on the
+  same lease, so a failover never resets the budget. The gateway already
+  refuses stored conversations, previous responses and file ids, and a
+  request that carries other provider-issued state (encrypted reasoning,
+  signed or redacted thinking blocks, item references) is never failed over,
+  so no such state is replayed on another account. The agent id still goes
+  to the next account in the provider's session header when the provider
+  asks for one. Only the runner can name failover profiles, and it names
+  none yet.
 - Health rows hold identifiers, counts and timestamps only, no provider text
   or secret, and are capped. A live cooldown, open circuit or exhausted quota
   window is never evicted to make room; a new signal is dropped instead.

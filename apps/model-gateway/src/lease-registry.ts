@@ -87,19 +87,28 @@ export const MAX_FAILOVER_PROFILES = 2;
 /** Provider faults kept per lease; older ones are dropped, never the newest. */
 export const MAX_UPSTREAM_FAULTS = 32;
 
-/** Records one provider 5xx on a lease. Any other status is ignored. */
-export function recordUpstreamFault(grant: LeaseGrant, profileId: string, status: number, at: number): void {
-  if (!Number.isInteger(status) || status < 500 || status > 599) return;
+/**
+ * Records one provider status on a lease. A 5xx is kept as a fault; a 2xx means the provider
+ * answered that profile again, so its faults not read yet are dropped and an outage the agent's
+ * own retry already got past is never counted later. Any other status changes nothing.
+ */
+export function recordUpstreamStatus(grant: LeaseGrant, profileId: string, status: number, at: number): void {
   const log = grant.upstreamFaults;
+  if (Number.isInteger(status) && status >= 200 && status <= 299) {
+    log.entries = log.entries.filter((entry) => entry.profileId !== profileId);
+    return;
+  }
+  if (!Number.isInteger(status) || status < 500 || status > 599) return;
   log.sequence += 1;
   log.entries.push({ sequence: log.sequence, profileId, status, at });
   if (log.entries.length > MAX_UPSTREAM_FAULTS) log.entries.splice(0, log.entries.length - MAX_UPSTREAM_FAULTS);
 }
 
 /**
- * Validates a lease's failover profiles: each one known, distinct, not the lease's own, on the
- * same route, and paid by a different credential, because failing over to the same account
- * cannot help. Throws when failover is disabled and any is named.
+ * Validates a lease's failover profiles: each one known, distinct, not the lease's own, for the
+ * same provider, model and route (ADR 0016 section 3 compatibility, so a failover never silently
+ * substitutes a model), and paid by a different credential, because failing over to the same
+ * account cannot help. Throws when failover is disabled and any is named.
  */
 function failoverProfiles(
   input: LeaseIssueInput,
@@ -117,13 +126,18 @@ function failoverProfiles(
   for (const id of ids) {
     if (typeof id !== 'string' || seen.has(id)) throw new Error('failoverProfileIds is invalid');
     const candidate = resolve(id);
-    if (!candidate || candidate.downstreamPath !== profile.downstreamPath) throw new Error('failover profile is unknown or on another route');
+    if (!candidate || !failoverCompatible(profile, candidate)) throw new Error('failover profile is unknown or incompatible');
     const identity = credentialIdentity(candidate);
     if (credentials.has(identity)) throw new Error('failover profile uses the same credential');
     seen.add(id);
     credentials.add(identity);
   }
   return [...ids];
+}
+
+/** Same provider, model and route; a profile changed by a later snapshot is checked again per request. */
+export function failoverCompatible(profile: GatewayProfile, candidate: GatewayProfile): boolean {
+  return candidate.provider === profile.provider && candidate.model === profile.model && candidate.downstreamPath === profile.downstreamPath;
 }
 
 /** A comparable identity of the credential a profile pays with; a digest, so no secret is held twice. */

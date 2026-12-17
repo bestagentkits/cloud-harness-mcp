@@ -600,6 +600,13 @@ Health is advisory state: dropping both tables only forgets cooldowns, open
 circuits and quota evidence, which later turns rebuild, but keep them while a
 rollback is possible so the state stays as it was.
 
+The provider circuit is fed by the Model Gateway's `upstream_faults` control
+operation, which keeps its fault log in memory only. A gateway restart forgets
+unread faults, and no migration is involved. A runner paired with an older
+gateway gets a refusal for that operation, drops it, and the circuit simply
+stays closed. `MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED` is read at gateway
+start; to roll it back, set it to `false` and recreate the gateway container.
+
 ## Managed CLI upgrade, canary and rollback
 
 The Codex and Claude Code CLIs are pinned twice: the exact version in

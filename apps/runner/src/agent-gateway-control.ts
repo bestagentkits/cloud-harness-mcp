@@ -101,7 +101,9 @@ export const AgentUpstreamFaultsSchema = z.object({
   faults: z.array(z.object({
     sequence: CounterSchema,
     profileId: z.string().min(1).max(256),
-    status: z.number().int().min(500).max(599)
+    status: z.number().int().min(500).max(599),
+    /** When the gateway received it, on the gateway's clock (the same host as the runner). */
+    at: CounterSchema
   })).max(64)
 });
 export type AgentUpstreamFaults = z.infer<typeof AgentUpstreamFaultsSchema>;

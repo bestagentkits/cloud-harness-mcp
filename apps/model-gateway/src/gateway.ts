@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { BudgetExhaustedError, ModelRequestError, noOpBudgetHooks, reconcileBudget, reserveBudget, settleFailedRequest, type BudgetHooks, type ReconcileResult } from './budget.js';
 import { startControlServer } from './control.js';
-import { LeaseRegistry, recordUpstreamFault } from './lease-registry.js';
+import { failoverCompatible, LeaseRegistry, recordUpstreamStatus } from './lease-registry.js';
 import { startUpstreamRequest, UpstreamError, UpstreamPreCommitFailure, type UpstreamHandle, type UpstreamResult } from './upstream.js';
 import type {
   BudgetReservation,
@@ -49,7 +49,7 @@ const consoleLogger: GatewayLogger = {
 };
 
 interface ActiveRequest {
-  handle?: UpstreamHandle;
+  handle?: UpstreamHandle | undefined;
   cancelled?: string;
   ready: Promise<void>;
   grant: LeaseGrant;
@@ -108,6 +108,35 @@ function isRetryableTransportFailure(error: unknown): boolean {
  * ambiguous, so it is committed as the provider sent it.
  */
 const FAILOVER_STATUSES: ReadonlySet<number> = new Set([401, 429, 500, 502, 503, 504, 529]);
+
+/** Keys that carry provider-issued state: encrypted reasoning, and thinking-block signatures. */
+const PROVIDER_STATE_KEYS: ReadonlySet<string> = new Set(['encrypted_content', 'signature']);
+/** Item and block types that refer to, or replay, state one account's provider issued. */
+const PROVIDER_STATE_TYPES: ReadonlySet<string> = new Set(['item_reference', 'reasoning', 'compaction', 'thinking', 'redacted_thinking']);
+
+/**
+ * True when a request carries state a provider issued to one account: encrypted reasoning, a
+ * signed or redacted thinking block, or a reference to a stored item. Such a request is never
+ * failed over, because another account cannot validate it (ADR 0016 section 6: provider stateful
+ * references are not replayed across accounts). Stored conversations, previous responses and file
+ * ids are refused before this, in budget.ts. The body is already bounded in size.
+ */
+export function carriesProviderState(body: Record<string, unknown>): boolean {
+  const pending: unknown[] = [body];
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    if (next === null || typeof next !== 'object') continue;
+    if (Array.isArray(next)) {
+      pending.push(...next);
+      continue;
+    }
+    for (const [key, value] of Object.entries(next)) {
+      if (PROVIDER_STATE_KEYS.has(key) && value !== undefined && value !== null) return true;
+      if (key === 'type' && typeof value === 'string' && PROVIDER_STATE_TYPES.has(value)) return true;
+      if (value !== null && typeof value === 'object') pending.push(value);
+    }
+  }
+  return false;
+}
 
 /** A failure that happened before any byte reached the agent and that another account may not share. */
 function failsOverFrom(error: unknown): boolean {
@@ -271,12 +300,19 @@ export function createGatewayRuntime(
         errorResponse(response, 401, 'invalid_gateway_lease');
         return;
       }
-      let readyResolve: (() => void) | undefined;
+      let readyResolve: () => void = () => undefined;
       const current: ActiveRequest = {
         grant,
         ready: new Promise<void>((resolve) => { readyResolve = resolve; }),
         abortPending: () => request.destroy(new Error('explicit cancellation')),
-        markReady: () => readyResolve?.()
+        markReady: () => readyResolve()
+      };
+      // Before a failover attempt: a cancellation waits for the new attempt's handle, never the
+      // spent one. A cancellation already waiting is released together with the new one.
+      const rearm = (): void => {
+        const previous = readyResolve;
+        current.handle = undefined;
+        current.ready = new Promise<void>((resolve) => { readyResolve = () => { previous(); resolve(); }; });
       };
       active.set(requestId, current);
       let reservation: BudgetReservation | undefined;
@@ -292,12 +328,19 @@ export function createGatewayRuntime(
       try {
         const rawBody = await readBoundedBody(request, profile.limits.maxRequestBytes);
         // The lease's own profile first, then its failover profiles while failover is enabled. A
-        // profile removed by a later snapshot is skipped rather than failed over to.
-        const candidates = [profile, ...(config.preCommitFailover === true ? grant.failoverProfileIds : [])
+        // profile a later snapshot removed or made incompatible is skipped, never failed over to.
+        // A request carrying provider-issued state is never sent to another account.
+        const failover = config.preCommitFailover === true && grant.failoverProfileIds.length > 0
+          && !carriesProviderState(parseObjectBody(rawBody));
+        const candidates = [profile, ...(failover ? grant.failoverProfileIds : [])
           .map((id) => resolveProfile(id))
-          .filter((candidate): candidate is GatewayProfile => candidate !== undefined && candidate.downstreamPath === profile.downstreamPath)];
+          .filter((candidate): candidate is GatewayProfile => candidate !== undefined && failoverCompatible(profile, candidate))];
         let result: UpstreamResult | undefined;
         for (let attempt = 0; result === undefined; attempt += 1) {
+          if (attempt > 0) {
+            if (current.cancelled !== undefined) throw new Error(current.cancelled);
+            rearm();
+          }
           const target = candidates[attempt] as GatewayProfile;
           const last = attempt === candidates.length - 1;
           // Each attempt parses the caller's body afresh, since a reservation rewrites it for its profile.
@@ -319,7 +362,7 @@ export function createGatewayRuntime(
               requestId,
               maxOutputTokens: reservation.outputTokens,
               protocolHeaders,
-              onUpstreamStatus: (status) => recordUpstreamFault(grant, target.id, status, Date.now()),
+              onUpstreamStatus: (status) => recordUpstreamStatus(grant, target.id, status, Date.now()),
               // The last candidate always commits, so the agent sees the provider's own answer.
               ...(last ? {} : { discardBeforeCommit: (status: number) => FAILOVER_STATUSES.has(status) }),
               ...(sessionHeader === undefined ? {} : { sessionHeader, sessionId: agentId })

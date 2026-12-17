@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadGatewayConfig } from '../src/config.js';
 import { createGatewayRuntime, type GatewayRuntime } from '../src/gateway.js';
-import { MAX_UPSTREAM_FAULTS, recordUpstreamFault, createLeaseGrant } from '../src/lease-registry.js';
+import { MAX_UPSTREAM_FAULTS, recordUpstreamStatus, createLeaseGrant } from '../src/lease-registry.js';
 import type { BudgetReservation, GatewayConfig, GatewayProfile, LeaseIssueInput, Usage } from '../src/types.js';
 
 /** As in model-gateway.test.ts: the fake providers need `openssl` for their certificate. */
@@ -29,7 +29,7 @@ function profile(id: string, upstream: URL, overrides: Partial<GatewayProfile> =
   return {
     id,
     provider: 'fake',
-    model: `${id}-model`,
+    model: 'shared-model',
     downstreamPath: '/v1/chat/completions',
     upstream,
     credentialFile,
@@ -221,11 +221,13 @@ describe('pre-commit failover flag', () => {
 describe('lease failover validation', () => {
   itWithTls.each([
     ['the same credential', (upstream: URL) => profile('backup', upstream)],
-    ['another route', (upstream: URL) => otherAccount('backup', upstream, { downstreamPath: '/v1/responses' })]
+    ['another route', (upstream: URL) => otherAccount('backup', upstream, { downstreamPath: '/v1/responses' })],
+    ['another model', (upstream: URL) => otherAccount('backup', upstream, { model: 'other-model' })],
+    ['another provider', (upstream: URL) => otherAccount('backup', upstream, { provider: 'other' })]
   ] as const)('refuses a failover profile with %s', async (_label, build) => {
     const provider = await fakeProvider(answer(200, '{"choices":[]}'));
     const running = await gateway([profile('primary', provider.upstream), build(provider.upstream)], true);
-    expect(() => running.runtime.issueLease(issue(['backup']))).toThrow(/same credential|another route/u);
+    expect(() => running.runtime.issueLease(issue(['backup']))).toThrow(/same credential|incompatible/u);
   });
 
   itWithTls('refuses unknown, repeated, self and too many failover profiles', async () => {
@@ -256,9 +258,9 @@ describe('pre-commit failover', () => {
     expect(text).not.toContain('primary failed');
     expect(primary.requests()).toBe(1);
     expect(backup.requests()).toBe(1);
-    // Each attempt is sent for its own profile, never with the other account's model.
-    expect(primary.models).toEqual(['primary-model']);
-    expect(backup.models).toEqual(['backup-model']);
+    // Every candidate serves the same model, so a failover never substitutes another.
+    expect(primary.models).toEqual(['shared-model']);
+    expect(backup.models).toEqual(['shared-model']);
     // Two reservations on one grant: the failed attempt keeps its whole reservation, nothing resets.
     expect(recording.reserved).toHaveLength(2);
     await running.runtime.revokeAndDrain(input.leaseId);
@@ -317,6 +319,34 @@ describe('pre-commit failover', () => {
     expect(response.status).toBe(429);
     expect(((await response.json()) as { error: { code: string } }).error.code).toBe('model_input_budget_exhausted');
     expect(primary.requests()).toBe(1);
+    expect(backup.requests()).toBe(0);
+  });
+
+  itWithTls('fails over when the provider cannot be reached, and records no provider fault for it', async () => {
+    const unreachable = await fakeProvider(answer(200, '{}'));
+    const server = tlsServers.pop() as TlsServer;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const backup = await fakeProvider(answer(200, '{"choices":[{"message":{"content":"from backup"}}]}'));
+    const running = await gateway([profile('primary', unreachable.upstream), otherAccount('backup', backup.upstream)], true);
+    const input = issue(['backup']);
+    const response = await send(running.baseUrl, { ...input, lease: running.runtime.issueLease(input) });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('from backup');
+    expect(await control(running.controlSocket, { operation: 'upstream_faults', leaseId: input.leaseId })).toMatchObject({ sequence: 0, faults: [] });
+  });
+
+  itWithTls.each([
+    ['a signed thinking block', { messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: 'sig' }] }] }],
+    ['encrypted reasoning', { messages: [], reasoning: { encrypted_content: 'opaque' } }],
+    ['a stored item reference', { messages: [{ type: 'item_reference', id: 'msg_1' }] }]
+  ])('never fails over a request carrying %s', async (_label, payload) => {
+    const primary = await fakeProvider(answer(503, '{"error":{"message":"down"}}'));
+    const backup = await fakeProvider(answer(200, '{"choices":[]}'));
+    const running = await gateway([profile('primary', primary.upstream), otherAccount('backup', backup.upstream)], true);
+    const input = issue(['backup']);
+    const response = await send(running.baseUrl, { ...input, lease: running.runtime.issueLease(input) }, JSON.stringify({ ...payload, max_tokens: 64 }));
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe('{"error":{"message":"down"}}');
     expect(backup.requests()).toBe(0);
   });
 
@@ -381,11 +411,20 @@ describe('upstream fault relay', () => {
 
   it('keeps a bounded log of the newest faults', () => {
     const grant = createLeaseGrant({ agentId: AGENT_ID, profileId: 'primary', expiresAt: Date.now() + 1_000, inputTokens: 1, outputTokens: 1, costMicros: 0 });
-    for (let index = 0; index < MAX_UPSTREAM_FAULTS + 5; index += 1) recordUpstreamFault(grant, 'primary', 503, index);
-    recordUpstreamFault(grant, 'primary', 200, 0);
-    recordUpstreamFault(grant, 'primary', 499, 0);
+    for (let index = 0; index < MAX_UPSTREAM_FAULTS + 5; index += 1) recordUpstreamStatus(grant, 'primary', 503, index);
+    recordUpstreamStatus(grant, 'primary', 429, 0);
+    recordUpstreamStatus(grant, 'primary', 499, 0);
     expect(grant.upstreamFaults.sequence).toBe(MAX_UPSTREAM_FAULTS + 5);
     expect(grant.upstreamFaults.entries).toHaveLength(MAX_UPSTREAM_FAULTS);
     expect(grant.upstreamFaults.entries[0]?.sequence).toBe(6);
+  });
+
+  it('drops a profile\'s unread faults once the provider answers that profile again', () => {
+    const grant = createLeaseGrant({ agentId: AGENT_ID, profileId: 'primary', expiresAt: Date.now() + 1_000, inputTokens: 1, outputTokens: 1, costMicros: 0 });
+    recordUpstreamStatus(grant, 'primary', 503, 1);
+    recordUpstreamStatus(grant, 'backup', 502, 2);
+    recordUpstreamStatus(grant, 'primary', 200, 3);
+    expect(grant.upstreamFaults.entries).toEqual([{ sequence: 2, profileId: 'backup', status: 502, at: 2 }]);
+    expect(grant.upstreamFaults.sequence).toBe(2);
   });
 });

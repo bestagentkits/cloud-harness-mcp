@@ -61,7 +61,7 @@ describe('agent manager account health hook', () => {
 
 describe('agent manager gateway fault relay', () => {
   it('accepts only bounded provider 5xx entries from the gateway', () => {
-    const fault = (status: number) => ({ sequence: 1, profileId: 'p', status });
+    const fault = (status: number) => ({ sequence: 1, profileId: 'p', status, at: 1 });
     expect(AgentUpstreamFaultsSchema.safeParse({ sequence: 1, faults: [fault(503)] }).success).toBe(true);
     for (const status of [429, 499, 600, 503.5]) expect(AgentUpstreamFaultsSchema.safeParse({ sequence: 1, faults: [fault(status)] }).success).toBe(false);
     expect(AgentUpstreamFaultsSchema.safeParse({ sequence: 1, faults: Array.from({ length: 65 }, () => fault(503)) }).success).toBe(false);
@@ -83,14 +83,25 @@ describe('agent manager gateway fault relay', () => {
     await harness.waitForStatus(agentId, 'RUNNING');
     const { leaseId, profileId } = harness.gateway.issued[0]!;
     harness.gateway.faults.set(leaseId, [
-      { sequence: 1, profileId, status: 503 },
-      { sequence: 2, profileId: 'failover-target', status: 502 }
+      { sequence: 1, profileId, status: 503, at: Date.now() },
+      { sequence: 2, profileId: 'failover-target', status: 502, at: Date.now() },
+      // Older than a breaker streak: it could only revive a streak that already lapsed.
+      { sequence: 3, profileId, status: 500, at: Date.now() - 16 * 60_000 }
     ]);
     harness.send(agentId, new RecordScript().turn({ outcome: 'error', errorClass: 'server' }));
     await vi.waitFor(() => expect(relayed).toEqual([[503]]));
     expect(relay.mock.calls[0]?.slice(0, 3)).toEqual([harness.ownerId, agentId, 1]);
     harness.send(agentId, new RecordScript().turn({ outcome: 'error', errorClass: 'server' }));
-    await vi.waitFor(() => expect(harness.gateway.faultReads).toEqual([{ leaseId, after: 0 }, { leaseId, after: 2 }]));
+    await vi.waitFor(() => expect(harness.gateway.faultReads).toEqual([{ leaseId, after: 0 }, { leaseId, after: 3 }]));
+  });
+
+  it('reads nothing after a locally cancelled turn', async () => {
+    const { harness, relay } = relayingHarness();
+    const agentId = await harness.spawn();
+    await harness.waitForStatus(agentId, 'RUNNING');
+    harness.send(agentId, new RecordScript().turn({ outcome: 'aborted', errorClass: 'aborted' }).turn({ outcome: 'error', errorClass: 'server' }));
+    await vi.waitFor(() => expect(relay).toHaveBeenCalledTimes(1));
+    expect(harness.gateway.faultReads).toHaveLength(1);
   });
 
   it('reads nothing after a successful turn and ignores an upstream status the agent claims', async () => {

@@ -118,6 +118,7 @@ import { DurableSessionStore, sealedLineageError } from './durable-session-store
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
 import type { NativeCredentialHome, RuntimeConnectionEndedListener } from './credential-broker.js';
 import type { AccountAdmission, RuntimeAccountAdmission } from './runtime-account-admission.js';
+import { DEFAULT_ACCOUNT_HEALTH_POLICY } from './runtime-account-health.js';
 
 /**
  * Native subscription login for managed CLI agents (ADR 0016 section 1a), the owner's opt-in
@@ -3660,7 +3661,9 @@ export class AgentManager {
     } catch {
       // Health is advisory for later admissions; the run continues.
     }
-    // A successful turn needs no read; the agent can only withhold faults from its own principal's breaker.
+    // A successful or locally cancelled turn needs no read. Withholding a failed turn only keeps faults
+    // out of the agent's own principal's breaker.
+    if (signal.outcome === 'aborted') return;
     if (signal.outcome !== undefined && SUCCESSFUL_TURN_OUTCOMES.has(signal.outcome) && signal.errorClass === undefined) return;
     void this.relayUpstreamFaults(record);
   }
@@ -3691,8 +3694,10 @@ export class AgentManager {
       await relay(record.ownerId, record.id, record.generation, async () => {
         const result = await readFaults(leaseId, after);
         next = Math.max(after, result.sequence);
-        // Faults of another profile on the lease (a failover target) belong to another account.
-        return result.faults.filter((fault) => fault.profileId === record.profileId).map((fault) => fault.status);
+        // Faults of another profile on the lease (a failover target) belong to another account, and a
+        // fault older than a breaker streak would only revive a streak that already lapsed.
+        const since = this.now() - DEFAULT_ACCOUNT_HEALTH_POLICY.streakResetMs;
+        return result.faults.filter((fault) => fault.profileId === record.profileId && fault.at >= since).map((fault) => fault.status);
       });
     } catch {
       // The gateway may be restarting; the next failed turn reads again.

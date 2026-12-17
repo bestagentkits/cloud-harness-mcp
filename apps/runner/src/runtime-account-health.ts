@@ -54,10 +54,10 @@ export interface AccountTurnSignal {
   outcome: string | undefined;
   errorClass: string | undefined;
   /**
-   * The provider's own HTTP status for a failed turn, as a structured field the Model Gateway relays
-   * for an upstream response. It is never derived from error text, and the gateway's own refusals
-   * (including its own 502 or 503) never carry it. Nothing produces it yet, so in production the
-   * breaker stays closed until the gateway relays it.
+   * The provider's own HTTP status, as the Model Gateway recorded it on the run's lease and the
+   * runner read it over the gateway control socket. It is never derived from error text or taken
+   * from the agent's own report, and the gateway's own refusals (including its own 502 or 503) never
+   * carry it.
    */
   upstreamStatus?: number | undefined;
 }
@@ -150,8 +150,9 @@ type HealthScope = 'provider' | 'connection';
 interface HealthRow { failures: number; last_failure_at: number; last_run: string; until: number }
 
 /**
- * The breaker's key: per principal and provider. The signals are reported by the agent container,
- * which runs repository code that can forge them, so a principal's runs only ever affect that
+ * The breaker's key: per principal and provider. A fault comes from the gateway, but the agent
+ * container, which runs repository code, can still cause real provider errors with its own requests
+ * or report successes that close the circuit, so a principal's runs only ever affect that
  * principal's own spawns. `custom` is any endpoint the owner configured, so its circuit is kept per
  * connection and unrelated endpoints never share it.
  */

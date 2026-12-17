@@ -125,8 +125,9 @@ export function accountAdmissionWiring(
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
   });
   // Upstream health and quota (ADR 0016 section 5) are kept only while admission is on: off, nothing
-  // is created or written. The only production signal is a run's reported turn end; no quota source
-  // is polled until a provider's quota interface is verified (ADR 0016 open question 3).
+  // is created or written. The production signals are a run's reported turn end and the provider 5xx
+  // statuses the Model Gateway recorded on its lease; no quota source is polled until a provider's
+  // quota interface is verified (ADR 0016 open question 3).
   const health = enabled ? new RuntimeAccountHealth({ database }) : undefined;
   const admission = new RuntimeAccountAdmission({
     database, connections, flags, createSchema: enabled,
