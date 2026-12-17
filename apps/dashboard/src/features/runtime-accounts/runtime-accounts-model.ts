@@ -42,11 +42,77 @@ export type SignIn = {
   updatedAt: number;
 };
 
+/** One quota window as the runner read it; unknown numbers stay null and are never shown as zero. */
+export type QuotaWindow = {
+  scope: 'account' | 'model' | 'organization';
+  model: string | null;
+  windowType: 'rolling' | 'fixed' | 'unknown';
+  windowSeconds: number | null;
+  used: number | null;
+  remaining: number | null;
+  unit: 'requests' | 'tokens' | 'percent' | 'unknown';
+  resetAt: number | null;
+  source: 'response-headers' | 'usage-api' | 'cli-status' | 'reported-failure';
+  observedAt: number;
+  freshness: 'fresh' | 'stale' | 'unknown';
+  confidence: 'high' | 'medium' | 'low';
+  exhausted: boolean;
+};
+
+export type AccountHealth = {
+  connectionId: string;
+  standing: string | null;
+  cooldownUntil: number | null;
+  circuit: { state: 'closed' | 'open'; failures: number; openUntil: number | null };
+  quota: QuotaWindow[];
+};
+
 export type RuntimeAccountList = {
   accounts: RuntimeAccount[];
   nativeSignIn: Partial<Record<ManagedCli, SignInAvailability>>;
   signIns: SignIn[];
+  /** Tracked only while the owner enabled runtime account admission; untracked is not healthy. */
+  health?: { tracking: boolean; accounts: AccountHealth[] };
 };
+
+/** What a new agent on the account would be refused with, in operator words. */
+const STANDING_TEXT: Record<string, { label: string; tone: BadgeTone; detail: string }> = {
+  AUTH_REQUIRED: { label: 'Sign-in required', tone: 'warning', detail: 'Sign the account in before agents can use it.' },
+  REVOKED: { label: 'Revoked', tone: 'neutral', detail: 'The account was revoked or disabled.' },
+  PROVIDER_UNAVAILABLE: { label: 'Provider unavailable', tone: 'danger', detail: 'Native sign-in is off for this CLI, or the provider failed several of your runs in a row. New agents wait until the circuit closes.' },
+  RATE_LIMITED: { label: 'Cooling down', tone: 'warning', detail: 'The provider rate-limited a recent run. New agents wait for the cooldown; this is backoff, not exhausted quota.' },
+  QUOTA_EXHAUSTED: { label: 'Quota exhausted', tone: 'danger', detail: 'A fresh quota window shows nothing left. New agents are refused until it resets or the evidence goes stale.' },
+  QUOTA_UNKNOWN: { label: 'Quota unknown', tone: 'neutral', detail: 'No fresh quota window is known. Agents are still admitted and labelled quota-unknown.' }
+};
+
+export function standingText(standing: string | null): { label: string; tone: BadgeTone; detail: string } {
+  if (standing === null) return { label: 'Admittable', tone: 'success', detail: 'Nothing known refuses a new agent on this account.' };
+  return STANDING_TEXT[standing] ?? { label: standing, tone: 'neutral', detail: 'Refused with this account reason.' };
+}
+
+const SOURCE_LABELS: Record<QuotaWindow['source'], string> = {
+  'response-headers': 'Provider headers', 'usage-api': 'Usage API', 'cli-status': 'CLI usage-limit event', 'reported-failure': 'Reported failure'
+};
+
+function windowLength(seconds: number | null): string {
+  if (seconds === null) return 'Unknown window';
+  if (seconds % 86_400 === 0) return `${seconds / 86_400}-day window`;
+  if (seconds % 3_600 === 0) return `${seconds / 3_600}-hour window`;
+  return `${Math.round(seconds / 60)}-minute window`;
+}
+
+/** A window's one-line description. A null remaining reads "unknown", never zero or unlimited. */
+export function describeQuotaWindow(window: QuotaWindow): { title: string; usage: string; source: string } {
+  const scope = window.scope === 'model' ? `Model ${window.model ?? ''}` : window.scope === 'organization' ? 'Organization' : 'Account';
+  const unit = window.unit === 'percent' ? '%' : window.unit === 'unknown' ? '' : ` ${window.unit}`;
+  const remaining = window.remaining === null ? 'Remaining unknown' : `${window.remaining}${unit} remaining`;
+  const used = window.used === null ? '' : `, ${window.used}${unit} used`;
+  return {
+    title: `${scope} · ${windowLength(window.windowSeconds)}`,
+    usage: window.exhausted ? `Exhausted${used}` : `${remaining}${used}`,
+    source: `${SOURCE_LABELS[window.source] ?? window.source}, ${window.freshness}`
+  };
+}
 
 export const RUNTIME_ACCOUNTS_READ = '/runtime-accounts';
 export const MANAGED_CLIS: readonly ManagedCli[] = ['codex', 'claude-code'];

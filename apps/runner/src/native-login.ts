@@ -103,6 +103,14 @@ export function runtimeAccountBroker(
 }
 
 /**
+ * The upstream health and quota store (ADR 0016 section 5), shared by admission and the runtime
+ * account listing. Built only while account admission is enabled; off, no table is created.
+ */
+export function accountHealthWiring(agents: RunnerAgentsConfig, database: DatabaseSync): RuntimeAccountHealth | undefined {
+  return agents.runtimeAccountAdmissionEnabled ? new RuntimeAccountHealth({ database }) : undefined;
+}
+
+/**
  * Builds account admission (ADR 0016 section 4). With `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on it
  * admits spawns. Off, and with the runtime account store present, it builds only a reader that never
  * admits and never creates its table: runs admitted before the flag was turned off are still re-checked
@@ -114,7 +122,8 @@ export function accountAdmissionWiring(
   database: DatabaseSync,
   connections: RuntimeAccountConnectionStore | undefined,
   broker: Pick<CredentialBroker, 'onConnectionEnded'> | undefined,
-  projects: { projectOfWorkspace(ownerId: string, workspaceId: string): string | null }
+  projects: { projectOfWorkspace(ownerId: string, workspaceId: string): string | null },
+  sharedHealth?: RuntimeAccountHealth | undefined
 ): AgentAccountAdmissionPort | undefined {
   const enabled = agents.runtimeAccountAdmissionEnabled;
   if (!enabled && (!connections || !broker)) return undefined;
@@ -128,7 +137,7 @@ export function accountAdmissionWiring(
   // is created or written. The production signals are a run's reported turn end and the provider 5xx
   // statuses the Model Gateway recorded on its lease; no quota source is polled until a provider's
   // quota interface is verified (ADR 0016 open question 3).
-  const health = enabled ? new RuntimeAccountHealth({ database }) : undefined;
+  const health = enabled ? sharedHealth ?? accountHealthWiring(agents, database) : undefined;
   const admission = new RuntimeAccountAdmission({
     database, connections, flags, createSchema: enabled,
     ...(health ? {

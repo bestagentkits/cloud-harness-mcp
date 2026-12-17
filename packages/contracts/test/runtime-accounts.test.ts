@@ -280,4 +280,23 @@ describe('runtime account contracts', () => {
   it('is exported from the package entry point', () => {
     expect(contracts.AccountConnectionSchema).toBe(AccountConnectionSchema);
   });
+
+  it('lists account health with nullable unknown quota and refuses untracked entries', () => {
+    const window = {
+      scope: 'account', model: null, windowType: 'rolling', windowSeconds: 18_000, used: null, remaining: null, unit: 'unknown', resetAt: null,
+      source: 'response-headers', observedAt: 1, freshness: 'stale', confidence: 'low', exhausted: false
+    };
+    const entry = {
+      connectionId: `acct_${'a'.repeat(24)}`, standing: 'QUOTA_UNKNOWN', cooldownUntil: null,
+      circuit: { state: 'closed', failures: 0, openUntil: null }, quota: [window]
+    };
+    expect(contracts.RuntimeAccountHealthListSchema.parse({ tracking: true, accounts: [entry] }).accounts[0]?.quota[0]?.remaining).toBeNull();
+    expect(contracts.RuntimeAccountHealthListSchema.safeParse({ tracking: false, accounts: [entry] }).success).toBe(false);
+    // Strict: a breaker key, the connection id inside a window or an owner never fit the projection.
+    expect(contracts.RuntimeAccountHealthViewSchema.safeParse({ ...entry, ownerId: 'user-1' }).success).toBe(false);
+    expect(contracts.RuntimeAccountHealthViewSchema.safeParse({ ...entry, circuit: { ...entry.circuit, key: 'user-1' } }).success).toBe(false);
+    expect(contracts.RuntimeAccountQuotaWindowViewSchema.safeParse({ ...window, connectionId: entry.connectionId }).success).toBe(false);
+    expect(contracts.RuntimeAccountHealthViewSchema.safeParse({ ...entry, standing: 'BUDGET_EXCEEDED' }).success).toBe(false);
+    expect(contracts.RuntimeAccountListResultSchema.safeParse({ accounts: [], nativeSignIn: { codex: 'disabled', 'claude-code': 'unsupported' } }).success).toBe(false);
+  });
 });

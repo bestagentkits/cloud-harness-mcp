@@ -20,7 +20,7 @@ import { Section } from '../shared/section';
 import { StatusBadge } from '../shared/status-badge';
 import { RuntimeAccountCreateDialog } from './runtime-account-create-dialog';
 import {
-  AUTH_MODE_LABELS, CLI_LABELS, isSignInOpen, MANAGED_CLIS, RUNTIME_ACCOUNTS_READ, runtimeAccountsApi, safeVerificationUrl,
+  AUTH_MODE_LABELS, CLI_LABELS, describeQuotaWindow, isSignInOpen, standingText, type AccountHealth, MANAGED_CLIS, RUNTIME_ACCOUNTS_READ, runtimeAccountsApi, safeVerificationUrl,
   signInFailureText, STATUS_LABELS, STATUS_TONES, type ManagedCli, type RuntimeAccount, type RuntimeAccountList, type SignIn
 } from './runtime-accounts-model';
 
@@ -79,6 +79,75 @@ function SignInPanel({ initial, onSettled, onDismiss }: { initial: SignIn; onSet
         <span className="mt-2 block"><Button size="sm" variant="outline" onClick={onDismiss}>Dismiss</Button></span>
       )}
     </Callout>
+  );
+}
+
+/**
+ * Upstream health and quota per account (ADR 0016 section 5), as the runner reads it for you: the
+ * standing a new agent would meet, the cooldown, your own provider circuit and every known quota
+ * window. Read-only; nothing here resets a cooldown or a circuit.
+ */
+function AccountHealthSection({ accounts, health }: { accounts: RuntimeAccount[]; health: RuntimeAccountList['health'] }) {
+  if (!health?.tracking) {
+    return (
+      <Callout title="Account health is not tracked on this instance" testId="runtime-account-health-untracked">
+        Cooldowns, provider circuits and quota windows are recorded only while the instance owner enables runtime account
+        admission (<code className="font-mono text-xs">AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED</code>). Nothing is known, which does not mean healthy.
+      </Callout>
+    );
+  }
+  const byId = new Map(health.accounts.map((entry) => [entry.connectionId, entry]));
+  const rows = accounts.flatMap((account) => {
+    const entry = byId.get(account.connectionId);
+    return entry ? [{ account, health: entry }] : [];
+  });
+  return (
+    <Section title="Health and quota" description="What a new agent on each account would meet now. This is not a promise of admission.">
+      <DataTable
+        caption="Runtime account health"
+        rows={rows}
+        rowKey={(row) => row.account.connectionId}
+        empty={<EmptyState icon={UserRoundKeyIcon} title="No accounts to report on." />}
+        columns={[
+          { id: 'label', header: 'Account', cell: (row) => <span className="font-medium">{row.account.displayLabel}</span> },
+          {
+            id: 'standing',
+            header: 'Admission',
+            cell: (row) => {
+              const text = standingText(row.health.standing);
+              return <span className="grid gap-1"><StatusBadge tone={text.tone}>{text.label}</StatusBadge><span className="text-xs text-muted-foreground">{text.detail}</span></span>;
+            }
+          },
+          { id: 'cooldown', header: 'Cooldown', cell: (row) => <span className="whitespace-nowrap">{row.health.cooldownUntil === null ? 'None' : `Until ${formatTime(row.health.cooldownUntil)}`}</span> },
+          { id: 'circuit', header: 'Provider circuit', cell: (row) => <CircuitCell circuit={row.health.circuit} /> },
+          { id: 'quota', header: 'Quota windows', cell: (row) => <QuotaCell health={row.health} /> }
+        ]}
+      />
+    </Section>
+  );
+}
+
+function CircuitCell({ circuit }: { circuit: AccountHealth['circuit'] }) {
+  if (circuit.state === 'open') {
+    return <span className="grid gap-1"><StatusBadge tone="danger">Open</StatusBadge><span className="text-xs whitespace-nowrap">Until {formatTime(circuit.openUntil)}</span></span>;
+  }
+  return <span>{circuit.failures === 0 ? 'Closed' : `Closed, ${circuit.failures} recent provider failure${circuit.failures === 1 ? '' : 's'}`}</span>;
+}
+
+function QuotaCell({ health }: { health: AccountHealth }) {
+  if (health.quota.length === 0) return <span className="text-muted-foreground">Unknown</span>;
+  return (
+    <ul className="grid gap-1" aria-label="Quota windows">
+      {health.quota.map((window, index) => {
+        const text = describeQuotaWindow(window);
+        return (
+          <li key={`${window.scope}-${window.model ?? ''}-${window.windowSeconds ?? 0}-${index}`} className="grid">
+            <span>{text.title}: <strong>{text.usage}</strong></span>
+            <span className="text-xs text-muted-foreground">{text.source}, observed {formatTime(window.observedAt)}{window.resetAt === null ? ', reset time unknown' : `, resets ${formatTime(window.resetAt)}`}</span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -160,6 +229,7 @@ function RuntimeAccountsBody({ list, onCreate }: { list: RuntimeAccountList; onC
           ]}
         />
       </Section>
+      {accounts.length > 0 ? <AccountHealthSection accounts={accounts} health={list.health} /> : null}
       <ConfirmDialog
         open={revoking !== undefined}
         onOpenChange={(open) => { if (!open) setRevoking(undefined); }}

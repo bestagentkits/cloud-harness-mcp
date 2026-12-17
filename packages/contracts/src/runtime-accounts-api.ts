@@ -6,7 +6,13 @@ import {
   AccountAuthModeSchema,
   AccountConnectionIdSchema,
   AccountConnectionStatusSchema,
+  AccountReasonCodeSchema,
   AccountRuntimeKindSchema,
+  QuotaConfidenceSchema,
+  QuotaFreshnessSchema,
+  QuotaScopeSchema,
+  QuotaSourceSchema,
+  QuotaWindowTypeSchema,
   type AccountConnection
 } from './runtime-accounts.js';
 
@@ -144,9 +150,64 @@ export type RuntimeAccountRevisionInput = z.infer<typeof RuntimeAccountRevisionI
 export const RuntimeAccountSignInStartInputSchema = z.strictObject({ connectionId: AccountConnectionIdSchema });
 export const RuntimeAccountSignInRefInputSchema = z.strictObject({ signInId: RuntimeAccountSignInIdSchema });
 
+/**
+ * One stored quota window of a connection, read at the time of the listing (ADR 0016 section 5).
+ * Unknown numbers stay null: unknown quota is never zero and never unlimited. `exhausted` is true
+ * only for a fresh window with nothing remaining, which is what admission refuses on.
+ */
+export const RuntimeAccountQuotaWindowViewSchema = z.strictObject({
+  scope: QuotaScopeSchema,
+  model: z.string().min(1).max(100).nullable(),
+  windowType: QuotaWindowTypeSchema,
+  windowSeconds: z.number().int().positive().nullable(),
+  used: z.number().nonnegative().nullable(),
+  remaining: z.number().nonnegative().nullable(),
+  unit: z.enum(['requests', 'tokens', 'percent', 'unknown']),
+  resetAt: timestamp.nullable(),
+  source: QuotaSourceSchema,
+  observedAt: timestamp,
+  freshness: QuotaFreshnessSchema,
+  confidence: QuotaConfidenceSchema,
+  exhausted: z.boolean()
+});
+export type RuntimeAccountQuotaWindowView = z.infer<typeof RuntimeAccountQuotaWindowViewSchema>;
+
+/**
+ * The upstream health of one connection for the calling principal. `standing` is the account reason
+ * a new spawn on it would be refused with by its status, cooldown, provider circuit or an exhausted
+ * quota window, or `QUOTA_UNKNOWN` when nothing refuses it but no fresh window is known (admitted and
+ * labelled), or null. It is computed without a model, a project or a reservation, so like the route
+ * preview it does not promise a later admission. The circuit is the caller's own (per principal and
+ * provider; per connection for a custom endpoint).
+ */
+export const RuntimeAccountHealthViewSchema = z.strictObject({
+  connectionId: AccountConnectionIdSchema,
+  standing: AccountReasonCodeSchema.nullable(),
+  cooldownUntil: timestamp.nullable(),
+  circuit: z.strictObject({
+    state: z.enum(['closed', 'open']),
+    failures: z.number().int().nonnegative(),
+    openUntil: timestamp.nullable()
+  }),
+  quota: z.array(RuntimeAccountQuotaWindowViewSchema).max(16)
+});
+export type RuntimeAccountHealthView = z.infer<typeof RuntimeAccountHealthViewSchema>;
+
+/**
+ * Health is tracked only while the owner enabled runtime account admission
+ * (`AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED`). Off, `tracking` is false and `accounts` is empty:
+ * nothing is known, which never means healthy.
+ */
+export const RuntimeAccountHealthListSchema = z.strictObject({
+  tracking: z.boolean(),
+  accounts: z.array(RuntimeAccountHealthViewSchema)
+}).refine((health) => health.tracking || health.accounts.length === 0, 'untracked health lists no account');
+export type RuntimeAccountHealthList = z.infer<typeof RuntimeAccountHealthListSchema>;
+
 export const RuntimeAccountListResultSchema = z.strictObject({
   accounts: z.array(RuntimeAccountViewSchema),
-  nativeSignIn: NativeSignInCapabilitiesSchema
+  nativeSignIn: NativeSignInCapabilitiesSchema,
+  health: RuntimeAccountHealthListSchema
 });
 export type RuntimeAccountListResult = z.infer<typeof RuntimeAccountListResultSchema>;
 

@@ -675,6 +675,29 @@ export type DashboardProjection = Record<string, unknown>;
 const runtimeAccountKeys = ['connectionId', 'provider', 'runtimeKinds', 'authMode', 'credentialId', 'status', 'grantRevision', 'lastVerifiedAt', 'displayLabel', 'createdAt', 'updatedAt'] as const;
 const runtimeAccountSignInKeys = ['signInId', 'connectionId', 'runtime', 'state', 'verificationUrl', 'userCode', 'failure', 'startedAt', 'expiresAt', 'updatedAt'] as const;
 
+const runtimeAccountQuotaKeys = ['scope', 'model', 'windowType', 'windowSeconds', 'used', 'remaining', 'unit', 'resetAt', 'source', 'observedAt', 'freshness', 'confidence', 'exhausted'] as const;
+
+/**
+ * Account health: reason codes, timestamps and quota numbers only. The breaker's key and the run that
+ * last failed never leave the runner; untracked health lists nothing.
+ */
+function runtimeAccountHealthProjection(value: unknown): DashboardProjection {
+  const health = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  if (health.tracking !== true) return { tracking: false, accounts: [] };
+  const accounts = Array.isArray(health.accounts) ? health.accounts : [];
+  return {
+    tracking: true,
+    accounts: accounts.map((entry) => {
+      const account = entry && typeof entry === 'object' ? entry as Record<string, unknown> : {};
+      return {
+        ...pick(account, ['connectionId', 'standing', 'cooldownUntil']),
+        circuit: pick(account.circuit, ['state', 'failures', 'openUntil']),
+        quota: listOf(account.quota, runtimeAccountQuotaKeys)
+      };
+    })
+  };
+}
+
 export function mapDashboardData(operation: DashboardResponseOperation, value: unknown): DashboardProjection {
   const data = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   if (operation === 'workspace_list') {
@@ -949,7 +972,8 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
     return {
       accounts: listOf(data.accounts, runtimeAccountKeys),
       nativeSignIn: pick(data.nativeSignIn, ['codex', 'claude-code']),
-      signIns: listOf(data.signIns, runtimeAccountSignInKeys)
+      signIns: listOf(data.signIns, runtimeAccountSignInKeys),
+      health: runtimeAccountHealthProjection(data.health)
     };
   }
   // Engine switches, probe codes and CLI versions only: the probe's own text, the image name and any
