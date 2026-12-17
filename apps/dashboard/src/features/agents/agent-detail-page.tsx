@@ -16,6 +16,7 @@ import { agentLogKey, useAgentLogTail } from './agent-log-tail';
 import { AgentLogs } from './agent-logs';
 import { AgentMessageForm } from './agent-message-form';
 import { AgentCancelControl } from './agent-cancel-control';
+import { AgentReceipts, useReceiptLog } from './agent-receipts';
 import { type Agent, agentTtl, isControllableAgent, isLiveAgent } from './agent-model';
 import { AgentMissionSection } from './agent-mission';
 import { agentDetailQuery, type AgentDetailEnvelope, agentResultQuery } from './agent-queries';
@@ -48,6 +49,8 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
   // Started beside the detail read, as the classic page read both at once.
   const logs = useAgentLogTail(agentId, workspaceId, { poll: follow && live });
   const tracesOn = tracesShown(useTracesStatus().data);
+  // Above the early return so hook order is stable; kept here so a cancel that ends the agent keeps its receipts.
+  const receipts = useReceiptLog();
 
   const invalidate = useCallback(() => Promise.all([
     queryClient.invalidateQueries({ queryKey: agentDetailQuery(agentId, workspaceId).queryKey }),
@@ -88,14 +91,15 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
             <AgentLogs logs={logs} live={live} follow={follow} onFollowChange={setFollow} />
             <Section title="Messages" id="agent-messages" description={isControllableAgent(current.status) ? 'Send the running agent a steering message or queue a follow-up.' : undefined}>
               {isControllableAgent(current.status)
-                ? <AgentMessageForm agentId={agentId} workspaceId={scope} invalidate={invalidate} />
+                ? <AgentMessageForm agentId={agentId} workspaceId={scope} invalidate={invalidate} onReceipt={receipts.add} />
                 : <p className="text-sm text-muted-foreground">This agent is not running, so it cannot receive messages.</p>}
             </Section>
             {isControllableAgent(current.status) ? (
               <Section title="Control" id="agent-control" description="Stop this agent and every agent it spawned.">
-                <AgentCancelControl agentId={agentId} workspaceId={scope} invalidate={invalidate} />
+                <AgentCancelControl agentId={agentId} workspaceId={scope} invalidate={invalidate} onReceipt={receipts.add} />
               </Section>
             ) : null}
+            <AgentReceipts log={receipts} />
           </div>
         );
       }}

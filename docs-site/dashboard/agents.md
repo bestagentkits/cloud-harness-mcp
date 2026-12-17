@@ -114,6 +114,14 @@ Opening an agent shows four sections, plus a fifth for a mission agent:
 - **Messages** — steer a running agent or queue a follow-up. Each message carries a
   client-generated idempotency key, so a retry cannot double-deliver. **Cancel** cascades
   to every child agent and asks for confirmation first.
+- **Command receipts** — every message and cancel sent from the page, with when it was
+  sent and last checked. A message shows one receipt state; a cancel shows one per
+  affected agent that had a live run. `RESERVED`, `SENT` and `ACKNOWLEDGED` are not
+  final, so the page checks again every few seconds by replaying the same request and
+  key, which never sends the command twice. `APPLIED`, `REJECTED` and `UNKNOWN` are
+  final. Codex and Claude Code agents reject every message. A state the Dashboard does
+  not know yet is shown as not final and still followed. After three failed checks the
+  follow stops and **Check again** resumes it. Receipts live only in the open page.
 
 An agent that belongs to a mission also shows a **Mission** section:
 - the shared budget pool (committed cost and tokens against the pool caps, members, active children and the deadline) and the Definition of Done recipes;

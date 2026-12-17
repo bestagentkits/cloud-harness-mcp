@@ -4,6 +4,7 @@
  * and the detail page share. Owner ids, credentials, prompts and raw transcripts never
  * reach this projection; log content arrives already bounded and redacted.
  */
+import type { StatusTone } from '@/components/data/status-badge';
 import { formatCostMicros, formatNumber } from '@/lib/format';
 
 export const AGENT_STATUSES = ['SPAWNING', 'RUNNING', 'CANCELLING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED', 'WAITING_FOR_HUMAN', 'CONTINUED'] as const;
@@ -173,6 +174,52 @@ export function agentStatusLabel(status: unknown): string {
 const LIVE_STATUSES = new Set<string>(['SPAWNING', 'RUNNING', 'CANCELLING']);
 export function isLiveAgent(status: unknown): boolean {
   return LIVE_STATUSES.has(String(status));
+}
+
+/**
+ * Lifecycle-command receipt states (`AgentMessageDeliveryStateSchema` in
+ * `packages/contracts/src/runner-api.ts`). Only `APPLIED`, `REJECTED` and `UNKNOWN` are final;
+ * states may grow, so a state this build does not know is treated as not final and followed.
+ */
+const FINAL_RECEIPT_STATES = new Set<string>(['APPLIED', 'REJECTED', 'UNKNOWN']);
+const RECEIPT_STATE_DESCRIPTIONS: Record<string, string> = {
+  RESERVED: 'Admitted, not yet written to the agent.',
+  SENT: 'Written to the agent channel; the engine has not confirmed it yet.',
+  ACKNOWLEDGED: 'The engine accepted it into its own queue.',
+  APPLIED: 'The engine reports it took effect.',
+  REJECTED: 'Refused, so it never took effect. Codex and Claude Code reject every message.',
+  UNKNOWN: 'A restart, a lost transport or the run ending left the outcome unproven. It is never resent.'
+};
+const RECEIPT_TONES: Record<string, StatusTone> = {
+  RESERVED: 'neutral', SENT: 'info', ACKNOWLEDGED: 'info', APPLIED: 'success', REJECTED: 'danger', UNKNOWN: 'warning'
+};
+
+export type LifecycleReceipt = { agentId: string; state: string };
+
+export function isFinalReceiptState(state: unknown): boolean {
+  return typeof state === 'string' && FINAL_RECEIPT_STATES.has(state);
+}
+
+export function receiptStateDescription(state: string): string {
+  return RECEIPT_STATE_DESCRIPTIONS[state] ?? 'A state this Dashboard does not know yet; still following it.';
+}
+
+export function receiptTone(state: string): StatusTone {
+  return RECEIPT_TONES[state] ?? 'neutral';
+}
+
+/**
+ * Reads the receipts of a message or cancel response from the BFF projection. A message has
+ * one receipt (its `state`), a cancel one per affected agent with a live run.
+ */
+export function receiptsFromResponse(kind: 'message' | 'cancel', agentId: string, data: unknown): LifecycleReceipt[] {
+  const body = data && typeof data === 'object' ? data as { state?: unknown; receipts?: unknown } : {};
+  if (kind === 'message') return typeof body.state === 'string' ? [{ agentId, state: body.state }] : [];
+  if (!Array.isArray(body.receipts)) return [];
+  return body.receipts.flatMap((entry: unknown) => {
+    const item = entry && typeof entry === 'object' ? entry as { agentId?: unknown; state?: unknown } : {};
+    return typeof item.agentId === 'string' && typeof item.state === 'string' ? [{ agentId: item.agentId, state: item.state }] : [];
+  });
 }
 
 /** States that accept a steering message or a cancel (a cancelling agent is already stopping). */
