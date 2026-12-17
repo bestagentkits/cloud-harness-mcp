@@ -22,7 +22,6 @@ import { chmod, chown, cp, lstat, mkdir, readFile, readdir, realpath, rename, rm
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import {
   AgentProxyOperationSchema,
-  BROKERED_ONLY_PROXY_OPERATIONS,
   isMissionProxyOperation,
   type AgentLaunchOptions,
   type MissionProxyOperation,
@@ -186,6 +185,7 @@ import { AgentTraceStore, executeAgentTraceOperation, traceIdFor } from './agent
 import { AgentTraceRecorder, redactSecretPatterns, redactTraceText, type AgentActionTraceSink, type AgentApprovalTraceSink } from './agent-trace-recorder.js';
 import { composeProjectKnowledgeBlock, truncateUtf8Bytes, type ProjectKnowledgeReport, type ProjectKnowledgeSnippet } from './project-knowledge.js';
 import { githubRepositoryOf, type CodingActionBroker, type CodingRecipes, type CodingWorkspaceFacts } from './agent-governance/action-broker.js';
+import { AgentCommandBroker } from './agent-governance/command-broker.js';
 import {
   TASK_RECIPE_MANIFEST_FILES, UNREADABLE_MANIFEST, detectTaskRecipes, parseCommittedManifests, taskRecipeRepository, uncommittedManifests,
   type TaskRecipeManifests, type TaskRecipeStore
@@ -862,6 +862,11 @@ export class WorkspaceService {
   readonly actionTraces: (AgentActionTraceSink & AgentApprovalTraceSink) | undefined;
   /** The coding action broker, attached only when coding automations are enabled. */
   private codingBroker: CodingActionBroker | undefined;
+  /** The one broker every engine's proxied operations pass; it reads the coding broker on each call. */
+  private readonly agentCommands = new AgentCommandBroker({
+    gate: () => this.codingBroker,
+    executor: async (request) => await this.executeAgentProxy(request)
+  });
   /** Owner approvals parked agents wait for; wired once the approval service exists. */
   private agentApprovals: AgentParkApprovals | undefined;
   private approvalFeed: ApprovalWaitFeed | undefined;
@@ -988,20 +993,8 @@ export class WorkspaceService {
             enabled: config.agents.durableRuntimeEnabled,
             maxLineageBytes: config.agents.limits.maxDurableLineageBytes
           }),
-          // Every agent tool call passes the coding broker when one is attached; without it the
-          // brokered-only operations are refused here as well as at spawn.
-          toolExecutor: async (request) => {
-            // A mission operation runs in the runner, never the executor, and only after the broker decided it.
-            if (this.codingBroker) {
-              return await this.codingBroker.executeAgentTool(request, async (brokered) => request.runInRunner && isMissionProxyOperation(brokered.operation)
-                ? await request.runInRunner(brokered)
-                : await this.executeAgentProxy(brokered));
-            }
-            if ((BROKERED_ONLY_PROXY_OPERATIONS as readonly string[]).includes(request.operation)) {
-              throw new HarnessError('FORBIDDEN', `${request.operation} is available only to a coding workflow agent`, 403, false);
-            }
-            return await this.executeAgentProxy(request);
-          },
+          // Every engine's proxied operations pass the one command broker, which owns the gate and routing.
+          toolExecutor: async (request) => await this.agentCommands.execute(request),
           repositoryGuidance: async (request) => {
             const record = this.requireWorkspaceForAgent(request.ownerId, request.workspaceId);
             if (record.generation !== request.workspaceGeneration) {

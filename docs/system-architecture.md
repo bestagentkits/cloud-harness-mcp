@@ -164,6 +164,16 @@ probe (`admitReadyProbe`), then conformance (`conform`), which refuses with a
 operation or that declares any native action the policy gate cannot decide.
 The registry refuses at startup a manifest naming another engine or an unknown
 operation.
+At run time every engine's proxied operations (files, commands, Git, GitHub
+reads, mission operations) take one path: the agent manager's grant check and
+effect ledger, then the one command broker
+([`command-broker.ts`](../apps/runner/src/agent-governance/command-broker.ts)).
+It routes by an exhaustive operation table, refuses any other name, puts every
+operation through the coding broker's gate when one is attached (approvals,
+receipts, traces, redaction), and otherwise refuses the brokered-only
+operations. It holds no engine knowledge, so a new engine on the port is gated
+exactly as Pi is. Lifecycle commands (steer, follow-up, cancel) go through the
+engine session's `command` and do not yet carry delivery receipts.
 [ADR 0015](adr/0015-managed-coding-cli-runtimes.md) records how official
 coding CLIs (Codex CLI, Claude Code) join this registry as versioned adapters:
 the compatibility manifest in

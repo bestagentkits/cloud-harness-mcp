@@ -2864,6 +2864,11 @@ In API-key mode it adds no credential, mount or network path:
   ([`runtime-adapters.ts`](../apps/runner/src/agent-governance/runtime-adapters.ts)).
   The manifest is a declaration; the flags, the bridge and the build check
   above are what keep a CLI's own tools off.
+- At tool time every engine's proxied calls pass one command broker
+  ([`command-broker.ts`](../apps/runner/src/agent-governance/command-broker.ts)),
+  so the policy gate, owner approvals, receipts and redaction apply to a
+  managed CLI exactly as to Pi. An operation name outside its routing table is
+  refused before the gate or the executor sees it.
 - Claude Code's relay forwards only `/v1/messages`. Of the CLI's own headers
   it passes only `anthropic-version` and `anthropic-beta`; its key, session
   and client headers stay in the relay. The gateway accepts only a known
