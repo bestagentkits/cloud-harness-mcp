@@ -484,7 +484,10 @@ describe('parking an agent on an owner approval', () => {
     await vi.waitFor(() => expect(cancelled.manager.hasParkedAgents(cancelled.ownerId, WORKSPACE)).toBe(true));
     await vi.waitFor(() => expect(cancelled.repository.findAgent(cancelled.ownerId, WORKSPACE, cancelledId)?.status).toBe('CANCELLED'));
     const response = await cancelled.manager.dispatch(cancelled.ownerId, cancelled.record, 'agent_cancel', { workspaceId: WORKSPACE, agentId: cancelledId });
-    expect(response.data).toMatchObject({ status: 'CANCELLED', affectedAgentIds: [cancelledId] });
+    expect(response.data).toMatchObject({ status: 'CANCELLED', affectedAgentIds: [cancelledId], receipts: [{ agentId: cancelledId, state: 'APPLIED' }] });
+    // A repeated cancel returns the same receipt instead of an empty list or a second one.
+    const again = await cancelled.manager.dispatch(cancelled.ownerId, cancelled.record, 'agent_cancel', { workspaceId: WORKSPACE, agentId: cancelledId });
+    expect(again.data).toMatchObject({ receipts: [{ agentId: cancelledId, state: 'APPLIED' }] });
     expect(cancelled.port.expired).toEqual([`${APPROVAL}:AGENT_CANCELLED`]);
     expect(cancelled.port.failed).toEqual([{ agentId: cancelledId, code: 'CODING_AGENT_CANCELLED' }]);
     expect(await cancelled.status(cancelledId)).toMatchObject({ status: 'CANCELLED' });

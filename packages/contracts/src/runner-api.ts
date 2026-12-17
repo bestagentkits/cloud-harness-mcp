@@ -743,7 +743,8 @@ export const AgentCancelDataSchema = z.object({
   status: AgentStatusSchema,
   affectedAgentIds: z.array(AgentIdSchema).max(1_000),
   /** The cancel receipt of each affected agent that had a live run to cancel. */
-  receipts: z.array(z.object({ agentId: AgentIdSchema, state: AgentMessageDeliveryStateSchema }).strict()).max(1_000)
+  // Optional so a consumer built before receipts existed still accepts the result; the runner always sends it.
+  receipts: z.array(z.object({ agentId: AgentIdSchema, state: AgentMessageDeliveryStateSchema }).strict()).max(1_000).optional()
 }).strict();
 
 export const AgentListDataSchema = z.object({

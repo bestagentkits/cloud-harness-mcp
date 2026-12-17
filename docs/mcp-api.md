@@ -1047,7 +1047,13 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   are not restarted. `receipts` holds one cancel receipt per affected agent that
   had a live run, keyed by its generation, so a repeated cancel returns the same
   receipts: `APPLIED` once the agent ended cancelled, `UNKNOWN` when it ended
-  otherwise first.
+  otherwise first. A parked agent's cancel takes effect as it is recorded, so its
+  receipt is `APPLIED` at once. A cancel receipt is a stored record that counts
+  against the workspace lifetime record capacity; once that is exhausted the
+  cancel still happens and its receipt is omitted. `receipts` is optional in the
+  schema for older consumers, though the runner always sends it.
+- Receipt states may grow. A client must treat a state it does not know as not
+  final and keep following the receipt, rather than rejecting the result.
 - `agent_list` returns a bounded workspace-scoped page of live `agent_status`
   entries (including `lease`, `lineageSpend`, and `terminalReasonCode`) without log payloads.
   Its cursor is opaque (unlike a log cursor), and optional parent/status

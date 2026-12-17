@@ -1243,15 +1243,28 @@ export class AgentStateRepository {
    * Reserves the cancel receipt of one agent generation, keyed by the generation, so a repeated
    * cancel finds the same receipt instead of minting another. Returns the receipt either way.
    */
-  reserveCancelReceipt(input: { ownerId: string; workspaceId: string; agentId: string; generation: number; runtimeEpoch: number; requestId: string; now: number }): AgentMessageRecord {
+  reserveCancelReceipt(input: {
+    ownerId: string; workspaceId: string; agentId: string; generation: number; runtimeEpoch: number; requestId: string; now: number;
+    /** `APPLIED` for an agent with no run left to answer, whose cancel took effect when it was recorded. */
+    state?: 'RESERVED' | 'APPLIED';
+  }): AgentMessageRecord | undefined {
     const key = cancelReceiptKey(input.generation);
-    this.database.prepare(`INSERT OR IGNORE INTO agent_messages
-      (owner_id, workspace_id, agent_id, agent_generation, runner_epoch, idempotency_key, payload_hash, mode, state, created_at, updated_at, error, request_id)
-      VALUES (?, ?, ?, ?, ?, ?, 'cancel', 'cancel', 'RESERVED', ?, ?, NULL, ?)`)
-      .run(input.ownerId, input.workspaceId, input.agentId, input.generation, input.runtimeEpoch, key, input.now, input.now, input.requestId);
-    return messageFromRow(this.database.prepare(`SELECT * FROM agent_messages
-      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND idempotency_key=?`)
-      .get(input.ownerId, input.workspaceId, input.agentId, key) as MessageRow);
+    return immediate(this.database, () => {
+      const existing = this.cancelReceipt(input.ownerId, input.workspaceId, input.agentId, input.generation);
+      if (existing) return existing;
+      // A new receipt is a stored record like a message, so it counts against the workspace lifetime
+      // capacity. At capacity the cancel still happens; only its receipt is not recorded.
+      const admission = this.database.prepare(`SELECT lifetime_records FROM agent_workspace_admission
+        WHERE owner_id=? AND workspace_id=?`).get(input.ownerId, input.workspaceId) as { lifetime_records: number } | undefined;
+      if (!admission || admission.lifetime_records >= this.limits.workspaceLifetimeRecords) return undefined;
+      this.database.prepare(`INSERT INTO agent_messages
+        (owner_id, workspace_id, agent_id, agent_generation, runner_epoch, idempotency_key, payload_hash, mode, state, created_at, updated_at, error, request_id)
+        VALUES (?, ?, ?, ?, ?, ?, 'cancel', 'cancel', ?, ?, ?, NULL, ?)`)
+        .run(input.ownerId, input.workspaceId, input.agentId, input.generation, input.runtimeEpoch, key, input.state ?? 'RESERVED', input.now, input.now, input.requestId);
+      this.database.prepare(`UPDATE agent_workspace_admission SET lifetime_records=lifetime_records+1, updated_at=?
+        WHERE owner_id=? AND workspace_id=?`).run(input.now, input.ownerId, input.workspaceId);
+      return this.cancelReceipt(input.ownerId, input.workspaceId, input.agentId, input.generation);
+    });
   }
 
   /** A receipt by its key, whatever its state. */

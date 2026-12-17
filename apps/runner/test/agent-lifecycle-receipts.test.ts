@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentCancelDataSchema, AgentMessageDataSchema, AgentMessageDeliveryStateSchema, type AgentMessageDeliveryState, type AgentRuntimeKind } from '@cloud-harness/contracts';
-import { RECEIPT_TRANSITIONS, receiptPredecessors } from '../src/agent-governance/command-broker.js';
+import { AgentLifecycleCommands, RECEIPT_TRANSITIONS, receiptPredecessors, type LifecycleReceiptStore } from '../src/agent-governance/command-broker.js';
 import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { DurableSessionStore } from '../src/durable-session-store.js';
@@ -212,5 +212,37 @@ describe('receipts across a runner restart', () => {
       expect(harness.repository.recordEngineReceipt({ ...ids, requestId: 'cmd-cancel-guard', state, now: Date.now() })).toBeUndefined();
     }
     expect(harness.repository.recordEngineReceipt({ ...ids, requestId: 'cmd-cancel-guard', state: 'ACKNOWLEDGED', now: Date.now() })?.state).toBe('ACKNOWLEDGED');
+  });
+
+  it('counts a cancel receipt against the workspace lifetime capacity, and still cancels when it is exhausted', async () => {
+    const counted = await running('pi-coding', engines());
+    const lifetime = (run: typeof counted) => (run.harness.store.database.prepare('SELECT lifetime_records FROM agent_workspace_admission').get() as { lifetime_records: number }).lifetime_records;
+    const before = lifetime(counted);
+    await counted.dispatch('agent_cancel', {});
+    expect(lifetime(counted)).toBe(before + 1);
+
+    const full = await running('pi-coding', engines());
+    full.harness.store.database.prepare('UPDATE agent_workspace_admission SET lifetime_records=?').run(CONFIG.limits.workspaceLifetimeRecords);
+    const data = AgentCancelDataSchema.parse((await full.dispatch('agent_cancel', {})).data);
+    expect(data).toMatchObject({ status: 'CANCELLED', receipts: [] });
+  });
+});
+
+describe('lifecycle broker receipt reasons', () => {
+  it('redacts and bounds an engine reason to 1 KiB before storing it', () => {
+    const stored: (string | null | undefined)[] = [];
+    const store = {
+      recordEngineReceipt: (input: { error?: string | null }) => { stored.push(input.error); return undefined; }
+    } as unknown as LifecycleReceiptStore; // Only the method under test is exercised.
+    const broker = new AgentLifecycleCommands(store);
+    const lease = 'lease-secret-value-0123456789';
+    broker.observe({ ownerId: 'o', workspaceId: 'w', agentId: 'a', generation: 1 },
+      { requestId: 'cmd-1', state: 'rejected', reason: `${lease} ${'é'.repeat(2_000)}` },
+      { now: 1, redact: (text) => text.replaceAll(lease, '[REDACTED]') });
+    const reason = stored[0] ?? '';
+    expect(reason.startsWith('[REDACTED] ')).toBe(true);
+    expect(reason).not.toContain(lease);
+    expect(Buffer.byteLength(reason, 'utf8')).toBeLessThanOrEqual(1_024);
+    expect(reason).not.toContain('�');
   });
 });

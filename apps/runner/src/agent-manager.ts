@@ -2391,7 +2391,14 @@ export class AgentManager {
         port?.expireApproval(park.approvalId, 'AGENT_CANCELLED');
         port?.failRun(ownerId, workspaceId, agentId, root.generation, 'CODING_AGENT_CANCELLED');
       }
-      return success('Agent cancellation complete', { agentId: root.id, status: 'CANCELLED', affectedAgentIds: [root.id], receipts: [] });
+      // Nothing is left to answer for a parked agent, so its cancel takes effect as it is recorded.
+      const receipt = this.repository.reserveCancelReceipt({
+        ownerId, workspaceId, agentId: root.id, generation: root.generation, runtimeEpoch: this.epoch,
+        requestId: this.lifecycle.requestId(), now: this.now(), state: 'APPLIED'
+      });
+      return success('Agent cancellation complete', {
+        agentId: root.id, status: 'CANCELLED', affectedAgentIds: [root.id], receipts: receipt ? [{ agentId: root.id, state: receipt.state }] : []
+      });
     }
     const descendants = this.repository.descendants(ownerId, workspaceId, agentId)
       .filter((record) => !terminalStatuses.has(record.status));
