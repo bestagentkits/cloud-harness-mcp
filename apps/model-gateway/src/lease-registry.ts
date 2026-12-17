@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { saturatingAdd } from './budget.js';
-import type { GatewayProfile, LeaseGrant, LeaseIssueInput, LeaseSettlement } from './types.js';
+import type { GatewayProfile, LeaseGrant, LeaseIssueInput, LeaseSettlement, UpstreamFault } from './types.js';
 
 const AGENT_ID_PATTERN = /^agent_[A-Za-z0-9_-]{20,80}$/;
 const LEASE_PATTERN = /^[A-Za-z0-9_-]{43,256}$/;
@@ -27,8 +27,11 @@ export function createLeaseGrant(input: {
   inputTokens: number;
   outputTokens: number;
   costMicros: number;
+  failoverProfileIds?: readonly string[] | undefined;
 }): LeaseGrant {
   return {
+    failoverProfileIds: Object.freeze([...(input.failoverProfileIds ?? [])]),
+    upstreamFaults: { sequence: 0, entries: [] },
     agentId: input.agentId,
     profileId: input.profileId,
     expiresAt: input.expiresAt,
@@ -79,6 +82,70 @@ function settlementOf(leaseId: string, retired: RetiredLease): LeaseSettlement {
   };
 }
 
+/** Failover profiles one lease may name, so a request makes at most this many plus one attempts. */
+export const MAX_FAILOVER_PROFILES = 2;
+/** Provider faults kept per lease; older ones are dropped, never the newest. */
+export const MAX_UPSTREAM_FAULTS = 32;
+
+/**
+ * Records one provider status on a lease. A 5xx is kept as a fault; a 2xx means the provider
+ * answered that profile again, so its faults not read yet are dropped and an outage the agent's
+ * own retry already got past is never counted later. Any other status changes nothing.
+ */
+export function recordUpstreamStatus(grant: LeaseGrant, profileId: string, status: number, at: number): void {
+  const log = grant.upstreamFaults;
+  if (Number.isInteger(status) && status >= 200 && status <= 299) {
+    log.entries = log.entries.filter((entry) => entry.profileId !== profileId);
+    return;
+  }
+  if (!Number.isInteger(status) || status < 500 || status > 599) return;
+  log.sequence += 1;
+  log.entries.push({ sequence: log.sequence, profileId, status, at });
+  if (log.entries.length > MAX_UPSTREAM_FAULTS) log.entries.splice(0, log.entries.length - MAX_UPSTREAM_FAULTS);
+}
+
+/**
+ * Validates a lease's failover profiles: each one known, distinct, not the lease's own, for the
+ * same provider, model and route (ADR 0016 section 3 compatibility, so a failover never silently
+ * substitutes a model), and paid by a different credential, because failing over to the same
+ * account cannot help. Throws when failover is disabled and any is named.
+ */
+function failoverProfiles(
+  input: LeaseIssueInput,
+  profile: GatewayProfile,
+  resolve: ((profileId: string) => GatewayProfile | undefined) | undefined,
+  enabled: boolean
+): string[] {
+  const ids = input.failoverProfileIds;
+  if (ids === undefined) return [];
+  if (!Array.isArray(ids) || ids.length > MAX_FAILOVER_PROFILES) throw new Error('failoverProfileIds is invalid');
+  if (ids.length === 0) return [];
+  if (!enabled || resolve === undefined) throw new Error('pre-commit failover is disabled');
+  const seen = new Set<string>([profile.id]);
+  const credentials = new Set<string>([credentialIdentity(profile)]);
+  for (const id of ids) {
+    if (typeof id !== 'string' || seen.has(id)) throw new Error('failoverProfileIds is invalid');
+    const candidate = resolve(id);
+    if (!candidate || !failoverCompatible(profile, candidate)) throw new Error('failover profile is unknown or incompatible');
+    const identity = credentialIdentity(candidate);
+    if (credentials.has(identity)) throw new Error('failover profile uses the same credential');
+    seen.add(id);
+    credentials.add(identity);
+  }
+  return [...ids];
+}
+
+/** Same provider, model and route; a profile changed by a later snapshot is checked again per request. */
+export function failoverCompatible(profile: GatewayProfile, candidate: GatewayProfile): boolean {
+  return candidate.provider === profile.provider && candidate.model === profile.model && candidate.downstreamPath === profile.downstreamPath;
+}
+
+/** A comparable identity of the credential a profile pays with; a digest, so no secret is held twice. */
+function credentialIdentity(profile: GatewayProfile): string {
+  const source = profile.credentialSecret !== undefined ? `secret\u0000${profile.credentialSecret}` : `file\u0000${profile.credentialFile}`;
+  return `${profile.upstream.origin}\u0000${digest(source).toString('hex')}`;
+}
+
 function boundedInteger(value: number, label: string, min: number, max: number): number {
   if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${label} is out of bounds`);
   return value;
@@ -102,13 +169,18 @@ export class LeaseRegistry {
     this.#prune();
     return this.#leases.size + this.#active.size;
   }
-  issue(input: LeaseIssueInput, profile: GatewayProfile): string {
+  issue(
+    input: LeaseIssueInput,
+    profile: GatewayProfile,
+    failover: { enabled: boolean; resolve: (profileId: string) => GatewayProfile | undefined } | undefined = undefined
+  ): string {
     this.#prune();
     if (this.#leases.size + this.#active.size + this.#used.size >= this.#maxEntries) throw new Error('lease capacity reached');
     if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(input.leaseId)) throw new Error('leaseId is invalid');
     if (this.#keysByLeaseId.has(input.leaseId)) throw new Error('leaseId already registered');
     if (!AGENT_ID_PATTERN.test(input.agentId)) throw new Error('agentId is invalid');
     if (input.profileId !== profile.id) throw new Error('profile mismatch');
+    const failoverProfileIds = failoverProfiles(input, profile, failover?.resolve, failover?.enabled === true);
     let lease = randomBytes(48).toString('base64url');
     let key = digest(lease).toString('hex');
     while (this.#leases.has(key) || this.#active.has(key) || this.#used.has(key)) {
@@ -122,7 +194,8 @@ export class LeaseRegistry {
       expiresAt: this.#now() + ttlMs,
       inputTokens: Math.min(boundedInteger(input.maxInputTokens, 'maxInputTokens', 1, 10_000_000), profile.limits.maxInputTokens),
       outputTokens: Math.min(boundedInteger(input.maxOutputTokens, 'maxOutputTokens', 1, 2_000_000), profile.limits.maxOutputTokens),
-      costMicros: Math.min(boundedInteger(input.maxCostMicros, 'maxCostMicros', 0, 1_000_000_000_000), profile.limits.maxCostMicros)
+      costMicros: Math.min(boundedInteger(input.maxCostMicros, 'maxCostMicros', 0, 1_000_000_000_000), profile.limits.maxCostMicros),
+      failoverProfileIds
     }));
     this.#keysByLeaseId.set(input.leaseId, key);
     this.#leaseIdsByKey.set(key, input.leaseId);
@@ -159,6 +232,18 @@ export class LeaseRegistry {
   bindingFor(leaseId: string): LeaseGrant | undefined {
     const key = this.#keysByLeaseId.get(leaseId);
     return key === undefined ? undefined : this.#leases.get(key) ?? this.#active.get(key) ?? this.#used.get(key)?.grant;
+  }
+
+  /**
+   * The provider faults recorded on a lease after `after`, live or retired, with the latest
+   * sequence. Undefined for a lease this gateway does not know (never issued, or past retention).
+   */
+  upstreamFaultsFor(leaseId: string, after: number): { sequence: number; faults: UpstreamFault[] } | undefined {
+    this.#prune();
+    const grant = this.bindingFor(leaseId);
+    if (grant === undefined) return undefined;
+    const log = grant.upstreamFaults;
+    return { sequence: log.sequence, faults: log.entries.filter((entry) => entry.sequence > after).map((entry) => ({ ...entry })) };
   }
 
   /**

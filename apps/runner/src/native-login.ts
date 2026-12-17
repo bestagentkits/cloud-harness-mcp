@@ -125,8 +125,9 @@ export function accountAdmissionWiring(
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
   });
   // Upstream health and quota (ADR 0016 section 5) are kept only while admission is on: off, nothing
-  // is created or written. The only production signal is a run's reported turn end; no quota source
-  // is polled until a provider's quota interface is verified (ADR 0016 open question 3).
+  // is created or written. The production signals are a run's reported turn end and the provider 5xx
+  // statuses the Model Gateway recorded on its lease; no quota source is polled until a provider's
+  // quota interface is verified (ADR 0016 open question 3).
   const health = enabled ? new RuntimeAccountHealth({ database }) : undefined;
   const admission = new RuntimeAccountAdmission({
     database, connections, flags, createSchema: enabled,
@@ -152,6 +153,19 @@ export function accountAdmissionWiring(
         const connection = connections.find(admitted.connectionOwnerId, admitted.connectionId);
         // Keyed by the run's own principal: a run's self-reported signals only affect that principal's spawns.
         if (connection) health.recordTurn(connection, ownerId, signal, `${agentId}:${generation}`);
+      },
+      relayUpstreamStatuses: async (ownerId: string, agentId: string, generation: number, read: () => Promise<readonly number[]>) => {
+        // Only an admitted run's lease is read, so other runs cost no gateway round trip.
+        if (!admission.admittedAccount(ownerId, agentId)) return;
+        const statuses = await read();
+        // Re-checked after the read: the connection may have ended meanwhile.
+        const admitted = admission.admittedAccount(ownerId, agentId);
+        const connection = admitted ? connections.find(admitted.connectionOwnerId, admitted.connectionId) : undefined;
+        if (!connection) return;
+        // The gateway's own record of the provider's status; same run key, so the run counts once.
+        for (const upstreamStatus of statuses) {
+          health.recordTurn(connection, ownerId, { outcome: 'error', errorClass: undefined, upstreamStatus }, `${agentId}:${generation}`);
+        }
       }
     } : {}),
     projectOfWorkspace: (ownerId, workspaceId) => projects.projectOfWorkspace(ownerId, workspaceId),

@@ -493,4 +493,45 @@ describe('account health wiring', () => {
     broker.revoke(owner, connection.connectionId, connection.grantRevision);
     expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_health').get()).toEqual({ count: 0 });
   });
+
+  it('opens the provider circuit from gateway-relayed 5xx statuses of admitted runs only, each run once', async () => {
+    const store = database();
+    const models = new ModelProfileStateRepository(store.database, new SecretKeyring(1, [{ version: 1, key: randomBytes(32) }]));
+    const owner = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+    const connections = new RuntimeAccountConnectionStore(store.database, models);
+    const broker = new CredentialBroker({ connections, credentials: models, nativeHomeRoot: join(tmpdir(), 'unused-homes') });
+    const agents = RunnerAgentsConfigSchema.parse({
+      image: 'agent:test', gatewayUrl: 'http://model-gateway:3210', runtimeAccountAdmissionEnabled: true,
+      profiles: [{
+        id: 'default', displayName: 'Default', provider: 'test', model: 'test/model', apiMode: 'responses',
+        inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 1,
+        maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000, maxProxyOperations: ['files_read']
+      }]
+    });
+    const port = accountAdmissionWiring(agents, store.database, connections, broker, { projectOfWorkspace: () => null })!;
+    const credentialId = models.createCredential(owner, { label: 'key', provider: 'anthropic', apiKey: `sk-${randomBytes(12).toString('hex')}` }).id;
+    const connection = connections.connect(owner, {
+      provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'api-key', credentialRef: credentialId, displayLabel: 'Key'
+    });
+    const request = {
+      principalId: owner, runtimeKind: 'claude-code' as const, projectId: null, profileCredentialId: credentialId, profileModel: null,
+      target: { kind: 'connection' as const, connectionId: connection.connectionId }
+    };
+    for (const agentId of ['agent_a', 'agent_b', 'agent_c']) {
+      const admitted = port.admission.admit(request);
+      store.database.exec('BEGIN IMMEDIATE');
+      port.admission.commit(admitted, { ownerId: owner, workspaceId: 'ws_test', agentId });
+      store.database.exec('COMMIT');
+    }
+    // A run that was not admitted never reads the gateway.
+    const unread = vi.fn(async () => [503]);
+    await port.relayUpstreamStatuses!(owner, 'agent_other', 1, unread);
+    expect(unread).not.toHaveBeenCalled();
+    // One run's repeated faults count once, so two runs leave the circuit closed.
+    await port.relayUpstreamStatuses!(owner, 'agent_a', 1, async () => [503, 502, 500]);
+    await port.relayUpstreamStatuses!(owner, 'agent_b', 1, async () => [529]);
+    expect(port.admission.admit(request).decision.outcome).toBe('admitted');
+    await port.relayUpstreamStatuses!(owner, 'agent_c', 1, async () => [503]);
+    expect(() => port.admission.admit(request)).toThrow(/^PROVIDER_UNAVAILABLE/u);
+  });
 });

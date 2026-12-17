@@ -50,6 +50,7 @@ requireBoundary(sameNames(environmentNames(gateway), [
   'MODEL_GATEWAY_HOST',
   'MODEL_GATEWAY_MODE',
   'MODEL_GATEWAY_PORT',
+  'MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED',
   'MODEL_GATEWAY_PROFILES_FILE',
   'MODEL_GATEWAY_SESSION_HEADER'
 ]), 'model gateway environment allowlist changed');

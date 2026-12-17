@@ -1605,10 +1605,12 @@ the first failure:
    provider; a `custom` endpoint's circuit is per account. A success closes
    only that principal's circuit. When the open window ends, admissions
    resume and the next such error reopens it. One run's own retries count
-   once. Only a structured upstream status relayed by the Model Gateway
-   counts, never an error class matched from text and never the gateway's
-   own 502 or 503. The gateway does not relay that status yet, so in this
-   release the circuit never opens. Local cancellation, the harness's own
+   once. Only a provider 5xx status the Model Gateway itself received on
+   the run's lease counts. The runner reads it from the gateway after a
+   failed turn, so an error class matched from text, a status the agent
+   claims and the gateway's own 502 or 503 never count. A run that does not
+   go through the gateway, such as a native-login run, has no such status
+   and never opens the circuit. Local cancellation, the harness's own
    budget, invalid requests, network errors and timeouts, adapter faults and
    sign-in or lease refusals never change health. These signals are
    reported by the agent container, so the

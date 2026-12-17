@@ -21,6 +21,16 @@ export class UpstreamError extends Error {
   }
 }
 
+/**
+ * The provider answered with an error status that the caller chose to fail over from before
+ * anything was written downstream. The response was discarded unread, so the agent saw nothing.
+ */
+export class UpstreamPreCommitFailure extends Error {
+  constructor(readonly status: number) {
+    super(`upstream answered ${status} before commitment`);
+  }
+}
+
 export interface UpstreamHandle {
   result: Promise<UpstreamResult>;
   abort(reason: string): Promise<void>;
@@ -135,6 +145,16 @@ export async function startUpstreamRequest(options: {
   sessionId?: string | undefined;
   /** Vetted protocol headers for the route, such as `anthropic-version`. */
   protocolHeaders?: Readonly<Record<string, string>> | undefined;
+  /**
+   * Called once with the provider's own HTTP status when its response headers arrive, before
+   * anything is committed downstream. Never called for a transport failure or a gateway refusal.
+   */
+  onUpstreamStatus?: ((status: number) => void) | undefined;
+  /**
+   * Decides, from the provider's status alone, whether to discard the response instead of
+   * committing it downstream. True rejects with `UpstreamPreCommitFailure` and writes nothing.
+   */
+  discardBeforeCommit?: ((status: number) => boolean) | undefined;
 }): Promise<UpstreamHandle> {
   const { profile, body, downstream, requestId, maxOutputTokens } = options;
   const sessionHeader = options.sessionHeader;
@@ -207,6 +227,17 @@ export async function startUpstreamRequest(options: {
   let upstream: ClientRequest | undefined;
   const result = new Promise<UpstreamResult>((resolve, reject) => {
     upstream = httpsRequest(requestOptions, (response) => {
+      // Classification happens here, on the provider's status alone; commitment is the writeHead below.
+      const providerStatus = response.statusCode;
+      if (providerStatus !== undefined) options.onUpstreamStatus?.(providerStatus);
+      if (providerStatus !== undefined && options.discardBeforeCommit?.(providerStatus) === true) {
+        settled = true;
+        abortReason = 'upstream response discarded before commitment';
+        response.destroy();
+        upstream?.destroy();
+        reject(new UpstreamPreCommitFailure(providerStatus));
+        return;
+      }
       if (response.rawHeaders.length / 2 > profile.limits.maxHeaders) {
         abortReason = 'upstream response header limit exceeded';
         settled = true;

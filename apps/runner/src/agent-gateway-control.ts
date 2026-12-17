@@ -92,6 +92,22 @@ export function isDefiniteIssueRefusal(error: unknown): boolean {
   return error instanceof GatewayControlRejection && error.gatewayError !== 'leaseId already registered';
 }
 
+/**
+ * The gateway's provider-fault read for one lease. Only a provider status in 500..599 is accepted,
+ * and the entry count is bounded, so a malformed answer can never open a breaker on its own.
+ */
+export const AgentUpstreamFaultsSchema = z.object({
+  sequence: CounterSchema,
+  faults: z.array(z.object({
+    sequence: CounterSchema,
+    profileId: z.string().min(1).max(256),
+    status: z.number().int().min(500).max(599),
+    /** When the gateway received it, on the gateway's clock (the same host as the runner). */
+    at: CounterSchema
+  })).max(64)
+});
+export type AgentUpstreamFaults = z.infer<typeof AgentUpstreamFaultsSchema>;
+
 const BootIdSchema = z.string().min(1).max(256);
 const IssueResponseSchema = z.object({ gatewayBootId: BootIdSchema.optional() });
 export type GatewaySnapshot = {
@@ -156,6 +172,11 @@ export interface AgentGatewayControl {
   /** Revokes the lease after its in-flight requests drain. A fake or older control may return nothing. */
   revokeAndDrain(leaseId: string): Promise<AgentLeaseRevocation | void>;
   cancelAndDrain(requestId: string): Promise<void>;
+  /**
+   * Provider 5xx statuses the gateway itself received on a lease after sequence `after`. Optional so
+   * lease-only test doubles stay small; an unknown lease reads as no faults.
+   */
+  upstreamFaults?(leaseId: string, after: number): Promise<AgentUpstreamFaults>;
   queryDigest(): Promise<{ gatewayBootId: string; snapshotDigest: string; activeProfileCount: number; activeCredentialCount: number; activeLeaseCount: number }>;
   /** The shared record of every snapshot push outcome. Optional so lease-only test doubles stay small. */
   snapshotPushState?(): GatewaySnapshotPushState;
@@ -264,6 +285,13 @@ export class DockerAgentGatewayControl implements AgentGatewayControl {
 
   async cancelAndDrain(requestId: string): Promise<void> {
     await this.control({ operation: 'cancel', requestId });
+  }
+
+  async upstreamFaults(leaseId: string, after: number): Promise<AgentUpstreamFaults> {
+    const response = await this.control({ operation: 'upstream_faults', leaseId, after }) as ControlResponse & Record<string, unknown>;
+    const parsed = AgentUpstreamFaultsSchema.safeParse(response);
+    if (!parsed.success) throw new HarnessError('UNAVAILABLE', 'model gateway returned an invalid upstream fault read', 503, true);
+    return parsed.data;
   }
 
   /**

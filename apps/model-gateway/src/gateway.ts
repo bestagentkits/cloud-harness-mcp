@@ -6,12 +6,13 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { BudgetExhaustedError, ModelRequestError, noOpBudgetHooks, reconcileBudget, reserveBudget, settleFailedRequest, type BudgetHooks, type ReconcileResult } from './budget.js';
 import { startControlServer } from './control.js';
-import { LeaseRegistry } from './lease-registry.js';
-import { startUpstreamRequest, UpstreamError, type UpstreamHandle } from './upstream.js';
+import { failoverCompatible, LeaseRegistry, recordUpstreamStatus } from './lease-registry.js';
+import { startUpstreamRequest, UpstreamError, UpstreamPreCommitFailure, type UpstreamHandle, type UpstreamResult } from './upstream.js';
 import type {
   BudgetReservation,
   GatewayConfig,
   GatewayLogger,
+  GatewayProfile,
   LeaseGrant,
   LeaseIssueInput
 } from './types.js';
@@ -48,7 +49,7 @@ const consoleLogger: GatewayLogger = {
 };
 
 interface ActiveRequest {
-  handle?: UpstreamHandle;
+  handle?: UpstreamHandle | undefined;
   cancelled?: string;
   ready: Promise<void>;
   grant: LeaseGrant;
@@ -98,6 +99,51 @@ function errorResponse(
  */
 function isRetryableTransportFailure(error: unknown): boolean {
   return error instanceof UpstreamError && error.usage === undefined && error.message.startsWith('upstream request failed:');
+}
+
+/**
+ * Provider statuses a request may fail over from before commitment (ADR 0016 section 6): an
+ * account signed out (401), throttled or out of quota (429), or a failed or unavailable provider
+ * (500, 502, 503, 504, and Anthropic's 529 overloaded). Anything else is the request's own fault or
+ * ambiguous, so it is committed as the provider sent it.
+ */
+const FAILOVER_STATUSES: ReadonlySet<number> = new Set([401, 429, 500, 502, 503, 504, 529]);
+
+/** Keys that carry provider-issued state: encrypted reasoning, and thinking-block signatures. */
+const PROVIDER_STATE_KEYS: ReadonlySet<string> = new Set(['encrypted_content', 'signature']);
+/** Item and block types that refer to, or replay, state one account's provider issued. */
+const PROVIDER_STATE_TYPES: ReadonlySet<string> = new Set(['item_reference', 'reasoning', 'compaction', 'thinking', 'redacted_thinking']);
+
+/**
+ * True when a request carries state a provider issued to one account: encrypted reasoning, a
+ * signed or redacted thinking block, or a reference to a stored item. Such a request is never
+ * failed over, because another account cannot validate it (ADR 0016 section 6: provider stateful
+ * references are not replayed across accounts). Stored conversations, previous responses and file
+ * ids are refused before this, in budget.ts. The body is already bounded in size.
+ */
+export function carriesProviderState(body: Record<string, unknown>): boolean {
+  const pending: unknown[] = [body];
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    if (next === null || typeof next !== 'object') continue;
+    if (Array.isArray(next)) {
+      pending.push(...next);
+      continue;
+    }
+    for (const [key, value] of Object.entries(next)) {
+      if (PROVIDER_STATE_KEYS.has(key) && value !== undefined && value !== null) return true;
+      if (key === 'type' && typeof value === 'string' && PROVIDER_STATE_TYPES.has(value)) return true;
+      // An OpenAI stored prompt is scoped to the account that saved it.
+      if (key === 'prompt' && value !== null && typeof value === 'object' && !Array.isArray(value) && 'id' in value) return true;
+      if (typeof value === 'string' && value.startsWith('pmpt_')) return true;
+      if (value !== null && typeof value === 'object') pending.push(value);
+    }
+  }
+  return false;
+}
+
+/** A failure that happened before any byte reached the agent and that another account may not share. */
+function failsOverFrom(error: unknown): boolean {
+  return error instanceof UpstreamPreCommitFailure || isRetryableTransportFailure(error);
 }
 
 function headerValue(request: IncomingMessage, name: string): string | undefined {
@@ -189,6 +235,7 @@ export function createGatewayRuntime(
     snapshotDigest: '',
     gatewayBootId
   };
+  const resolveProfile = (profileId: string): GatewayProfile | undefined => registry.profiles.get(profileId) ?? config.profiles.get(profileId);
 
   const cancelAndDrain = async (requestId: string): Promise<boolean> => {
     const request = active.get(requestId);
@@ -256,12 +303,19 @@ export function createGatewayRuntime(
         errorResponse(response, 401, 'invalid_gateway_lease');
         return;
       }
-      let readyResolve: (() => void) | undefined;
+      let readyResolve: () => void = () => undefined;
       const current: ActiveRequest = {
         grant,
         ready: new Promise<void>((resolve) => { readyResolve = resolve; }),
         abortPending: () => request.destroy(new Error('explicit cancellation')),
-        markReady: () => readyResolve?.()
+        markReady: () => readyResolve()
+      };
+      // Before a failover attempt: a cancellation waits for the new attempt's handle, never the
+      // spent one. A cancellation already waiting is released together with the new one.
+      const rearm = (): void => {
+        const previous = readyResolve;
+        current.handle = undefined;
+        current.ready = new Promise<void>((resolve) => { readyResolve = () => { previous(); resolve(); }; });
       };
       active.set(requestId, current);
       let reservation: BudgetReservation | undefined;
@@ -276,25 +330,76 @@ export function createGatewayRuntime(
       }, profile.limits.deadlineMs);
       try {
         const rawBody = await readBoundedBody(request, profile.limits.maxRequestBytes);
-        const parsed = parseObjectBody(rawBody);
-        reservation = reserveBudget(parsed, rawBody.byteLength, grant, profile);
-        await hooks.reserve(reservation);
-        const outboundBody = Buffer.from(JSON.stringify(parsed));
-        // The provider's own session header wins; the instance-wide one is the fallback.
-        const sessionHeader = profile.sessionHeader ?? config.sessionHeader;
-        if (outboundBody.byteLength > profile.limits.maxRequestBytes) throw new Error('clamped request body is too large');
-        current.handle = await startUpstreamRequest({
-          profile,
-          body: outboundBody,
-          downstream: response,
-          requestId,
-          maxOutputTokens: reservation.outputTokens,
-          protocolHeaders,
-          ...(sessionHeader === undefined ? {} : { sessionHeader, sessionId: agentId })
-        });
-        current.markReady();
-        if (current.cancelled) await current.handle.abort(current.cancelled);
-        const result = await current.handle.result;
+        // The lease's own profile first, then its failover profiles while failover is enabled. A
+        // profile a later snapshot removed or made incompatible is skipped, never failed over to.
+        // A request carrying provider-issued state is never sent to another account.
+        const failover = config.preCommitFailover === true && grant.failoverProfileIds.length > 0
+          && !carriesProviderState(parseObjectBody(rawBody));
+        const candidates = [profile, ...(failover ? grant.failoverProfileIds : [])
+          .map((id) => resolveProfile(id))
+          .filter((candidate): candidate is GatewayProfile => candidate !== undefined && failoverCompatible(profile, candidate))];
+        let result: UpstreamResult | undefined;
+        for (let attempt = 0; result === undefined; attempt += 1) {
+          if (attempt > 0) {
+            if (current.cancelled !== undefined) throw new Error(current.cancelled);
+            rearm();
+          }
+          const target = candidates[attempt] as GatewayProfile;
+          const next = candidates[attempt + 1];
+          // An attempt is last when no candidate follows or the grant could not reserve the next one,
+          // so the agent gets the provider's own answer, never a budget refusal in its place. Checked
+          // on a copy of the grant, which already holds this attempt's reservation.
+          const affordsNext = (): boolean => {
+            if (next === undefined) return false;
+            try {
+              reserveBudget(parseObjectBody(rawBody), rawBody.byteLength, { ...grant, accounting: { ...grant.accounting } }, next);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          const last = next === undefined;
+          // Each attempt parses the caller's body afresh, since a reservation rewrites it for its profile.
+          const parsed = parseObjectBody(rawBody);
+          // A fresh reservation on the same grant: a failed attempt keeps its whole reservation, so
+          // every attempt is charged conservatively and the budget never resets across accounts.
+          reservation = reserveBudget(parsed, rawBody.byteLength, grant, target);
+          settled = false;
+          await hooks.reserve(reservation);
+          // A cancellation or revocation that arrived while reserving stops before any upstream call.
+          if (current.cancelled !== undefined) throw new Error(current.cancelled);
+          const outboundBody = Buffer.from(JSON.stringify(parsed));
+          // The provider's own session header wins; the instance-wide one is the fallback.
+          const sessionHeader = target.sessionHeader ?? config.sessionHeader;
+          if (outboundBody.byteLength > target.limits.maxRequestBytes) throw new Error('clamped request body is too large');
+          try {
+            current.handle = await startUpstreamRequest({
+              profile: target,
+              body: outboundBody,
+              downstream: response,
+              requestId,
+              maxOutputTokens: reservation.outputTokens,
+              protocolHeaders,
+              onUpstreamStatus: (status) => recordUpstreamStatus(grant, target.id, status, Date.now()),
+              // The last candidate always commits, so the agent sees the provider's own answer.
+              ...(last ? {} : { discardBeforeCommit: (status: number) => FAILOVER_STATUSES.has(status) && affordsNext() }),
+              ...(sessionHeader === undefined ? {} : { sessionHeader, sessionId: agentId })
+            });
+            current.markReady();
+            if (current.cancelled) await current.handle.abort(current.cancelled);
+            result = await current.handle.result;
+          } catch (error) {
+            if (last || current.cancelled !== undefined || response.headersSent || response.destroyed || !failsOverFrom(error)) throw error;
+            // A transport failure is reported as itself when the next attempt could not be reserved.
+            if (!(error instanceof UpstreamPreCommitFailure) && !affordsNext()) throw error;
+            settle(settleFailedRequest(reservation, undefined));
+            logger.warn({
+              requestId, agentId, profileId, attemptProfileId: target.id, attempt: attempt + 1,
+              ...(error instanceof UpstreamPreCommitFailure ? { upstreamStatus: error.status } : {})
+            }, 'model request failing over before commitment');
+          }
+        }
+        if (reservation === undefined || result === undefined) throw new Error('model request made no attempt');
         const reconciled = reconcileBudget(reservation, result.usage);
         settle(reconciled);
         await hooks.reconcile(reservation, reconciled.charged);
@@ -353,9 +458,9 @@ export function createGatewayRuntime(
     httpServer,
     leases,
     issueLease(input) {
-      const profile = registry.profiles.get(input.profileId) ?? config.profiles.get(input.profileId);
+      const profile = resolveProfile(input.profileId);
       if (!profile) throw new Error('unknown profile');
-      return leases.issue(input, profile);
+      return leases.issue(input, profile, { enabled: config.preCommitFailover === true, resolve: resolveProfile });
     },
     cancelAndDrain,
     revokeAndDrain,
