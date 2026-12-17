@@ -214,6 +214,25 @@ describe('runtime account health', () => {
     expect(health.observations(CONNECTION).map((entry) => entry.windowSeconds)).toEqual([WEEK]);
   });
 
+  it('lets a success clear only the exhaustion evidence it wrote, and only on a native login', () => {
+    const { health } = healthAt();
+    const native = { ...provider, authMode: 'native-subscription' as const };
+    // Account-wide rows from another source, an unknown window with a reset, and a documented window all survive.
+    health.recordObservation(observation({ windowType: 'unknown', windowSeconds: null, remaining: 0, unit: 'unknown', source: 'usage-api', resetAt: null }));
+    health.recordObservation(observation({ windowSeconds: WEEK, remaining: 0 }));
+    for (const connection of [provider, { ...provider, authMode: 'api-key' as const }, native]) {
+      health.recordTurn(connection, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-s1');
+    }
+    expect(health.observations(CONNECTION).map((entry) => entry.source).sort()).toEqual(['cli-status', 'usage-api']);
+    // A non-native success never clears the evidence; a native one does.
+    health.recordTurn(native, PRINCIPAL, { outcome: 'error', errorClass: 'quota_exhausted' }, 'run-s2');
+    health.recordTurn({ ...provider, authMode: 'api-key' }, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-s3');
+    expect(health.observations(CONNECTION).filter((entry) => entry.windowSeconds === null && entry.source === 'cli-status')).toHaveLength(1);
+    health.recordTurn(native, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-s4');
+    expect(health.observations(CONNECTION).filter((entry) => entry.windowSeconds === null && entry.source === 'cli-status')).toHaveLength(0);
+    expect(health.observations(CONNECTION).map((entry) => entry.windowSeconds)).toEqual([WEEK]);
+  });
+
   it('ignores a reported exhaustion on an API-key or organization account and after local cancellation', () => {
     const { health } = healthAt();
     for (const authMode of ['api-key', 'organization'] as const) {

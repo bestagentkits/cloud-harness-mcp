@@ -94,6 +94,19 @@ describe('agent trace recorder failure matrix', () => {
     expect(traceErrorClassOf(undefined)).toBeNull();
   });
 
+  it('records exhaustion only on a model call still open, and never invents a span for a standalone turn end', () => {
+    const t = setup();
+    const key = t.begin();
+    // An open model call that ends with the class is recorded as a provider throttle.
+    t.turn(key, { outcome: 'error', errorClass: 'quota_exhausted' });
+    // Claude Code closes each turn on its assistant record, so its usage-limit event arrives with no open call.
+    t.turn(key, { outcome: 'unknown' });
+    t.event(key, { kind: 'lifecycle', phase: 'turn_ended', outcome: 'error', errorClass: 'quota_exhausted' });
+    t.finish(key, 'FAILED', null);
+    const models = t.read(key).byKind('model_call');
+    expect(models.map((span) => [span.state, span.errorClass])).toEqual([['ERROR', 'rate_limit'], ['OK', null]]);
+  });
+
   it('records two model calls and two tools in one trace with the profile revision', () => {
     const t = setup();
     const key = t.begin();

@@ -1435,7 +1435,10 @@ event-to-span mapping by
   [`apps/model-gateway/src/budget.ts`](../apps/model-gateway/src/budget.ts)),
   and, unless the run already recorded another limit, the run's
   `budget.limit` span with `limit: "model_budget"`. Provider throttling, including a provider quota
-  429 and a native login's exhausted subscription usage, stays `rate_limit`. Raise the agent's budget for the first; wait and
+  429, stays `rate_limit`. A native login's exhausted subscription usage is
+  recorded as `rate_limit` only on a model call that is still open. Claude Code
+  reports it after closing its turn, so it usually adds no trace span; the
+  run's `FAILED` reason carries it instead. Raise the agent's budget for the first; wait and
   retry for the second. A stream the gateway cuts off at the reserved output
   cap ends with an in-band SSE `error` event carrying `model_bound_exceeded`
   ([`apps/model-gateway/src/upstream.ts`](../apps/model-gateway/src/upstream.ts)),

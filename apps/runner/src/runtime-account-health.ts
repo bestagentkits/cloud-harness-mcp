@@ -269,9 +269,14 @@ export class RuntimeAccountHealth {
     if (effect === 'success') {
       this.database.prepare("DELETE FROM runtime_account_health WHERE (scope = 'provider' AND key = ?) OR (scope = 'connection' AND key = ?)")
         .run(breakerKey(connection, principalId), connection.connectionId);
-      // A turn that went through shows the included usage is no longer spent.
-      this.database.prepare("DELETE FROM runtime_account_quota WHERE connection_id = ? AND scope = 'account' AND model = '' AND window_seconds = ?")
-        .run(connection.connectionId, EXHAUSTION_WINDOW_SECONDS);
+      // A turn that went through on a native login shows its included usage is no longer spent. Only the
+      // exhaustion evidence this class wrote goes; any other observation of the connection stays.
+      if (connection.authMode === 'native-subscription') {
+        this.database.prepare(`DELETE FROM runtime_account_quota WHERE connection_id = ? AND scope = 'account' AND model = ''
+          AND window_seconds = ? AND exhausted = 1 AND json_extract(observation, '$.source') = 'cli-status'
+          AND json_extract(observation, '$.windowType') = 'unknown' AND json_extract(observation, '$.resetAt') IS NULL`)
+          .run(connection.connectionId, EXHAUSTION_WINDOW_SECONDS);
+      }
     } else if (effect === 'exhausted') {
       return this.recordExhaustion(connection, now) ? effect : 'none';
     } else if (effect === 'throttled') {
