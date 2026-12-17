@@ -1,3 +1,11 @@
+# [2.9.0-beta.23](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.22...v2.9.0-beta.23) (2026-12-17)
+
+
+### Features
+
+* **accounts:** show runtime account health and quota on the Dashboard and over MCP ([#888](https://github.com/bestagentkits/cloud-harness-mcp/issues/888)) ([a3f4625](https://github.com/bestagentkits/cloud-harness-mcp/commit/a3f4625e6b675f08a294997b4412fb6665257494))
+* **agents:** canonical principal-scoped sessionId and continuity claims (ADR 0017) ([#886](https://github.com/bestagentkits/cloud-harness-mcp/issues/886)) ([fb85c26](https://github.com/bestagentkits/cloud-harness-mcp/commit/fb85c266786b13921934c033b0bfc0f413d0bba1)), closes [#397](https://github.com/bestagentkits/cloud-harness-mcp/issues/397)
+
 # [2.9.0-beta.22](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.21...v2.9.0-beta.22) (2026-12-17)
 
 
