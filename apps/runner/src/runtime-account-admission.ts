@@ -96,7 +96,7 @@ export interface RuntimeAccountAdmissionOptions {
    * Upstream health of a candidate (ADR 0016 section 5): an open provider circuit or a connection in
    * cooldown. Read-only; consulted for new admissions only, never to stop a run already admitted.
    */
-  health?: ((connection: AccountConnection) => AccountReasonCode | undefined) | undefined;
+  health?: ((connection: AccountConnection, principalId: string) => AccountReasonCode | undefined) | undefined;
   /** Consumed, never computed here: absent means no budget decision refuses, and the spawn's own lease reservation still bounds spend. */
   budget?: AccountBudgetCheck | undefined;
   /** A per-connection concurrent-run cap, when one is known; absent or undefined means none is enforced. */
@@ -189,11 +189,15 @@ export class RuntimeAccountAdmission {
     return row?.connection_id;
   }
 
-  /** The connection and its administering owner one agent generation was admitted on; undefined when none. */
-  admittedAccount(principalId: string, agentId: string, generation: number): { connectionId: string; connectionOwnerId: string } | undefined {
+  /**
+   * The connection and its administering owner an agent was admitted on, whatever generation it now
+   * runs: an agent keeps its admission across restarts, as revocation and the launch re-check assume.
+   * Undefined when it was not admitted on an account.
+   */
+  admittedAccount(principalId: string, agentId: string): { connectionId: string; connectionOwnerId: string } | undefined {
     if (!this.hasTable()) return undefined;
     const row = this.database.prepare(`SELECT connection_id, connection_owner_id FROM agent_account_admissions
-      WHERE owner_id = ? AND agent_id = ? AND generation = ?`).get(principalId, agentId, generation) as { connection_id: string; connection_owner_id: string } | undefined;
+      WHERE owner_id = ? AND agent_id = ? ORDER BY generation DESC LIMIT 1`).get(principalId, agentId) as { connection_id: string; connection_owner_id: string } | undefined;
     return row ? { connectionId: row.connection_id, connectionOwnerId: row.connection_owner_id } : undefined;
   }
 
@@ -443,7 +447,7 @@ export class RuntimeAccountAdmission {
     // Health and quota.
     const health = healthReason(connection);
     if (health) return refusedCandidate(id, 'health-quota', health);
-    const upstream = this.options.health?.(connection);
+    const upstream = this.options.health?.(connection, request.principalId);
     if (upstream) return refusedCandidate(id, 'health-quota', account(upstream));
     const observation = this.options.quota?.(id, request.profileModel);
     const now = this.now();

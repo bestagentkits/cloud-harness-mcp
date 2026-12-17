@@ -3104,6 +3104,32 @@ Limits of this release:
 - There is no MCP tool or Dashboard surface for grants. The Dashboard UI is
   tracked as #397 PR 5.
 
+#### Runtime account health signals
+
+With account admission on, upstream health
+([`runtime-account-health.ts`](../apps/runner/src/runtime-account-health.ts))
+is fed by the turn ends an admitted agent reports. Those reports come from the
+agent container, which runs repository-controlled code, so that code can forge
+them: it can report rate limits or provider errors that never happened, or
+successes that hide real ones. The harness therefore treats them as
+self-reported and bounds their blast radius to the principal's own spawns:
+
+- A forged rate limit cools down only the account the forging run was admitted
+  on, which belongs to that run's principal.
+- The provider circuit is kept per principal and provider (per account for a
+  `custom` endpoint). One principal's reports, failures or successes, never
+  open or close another principal's circuit.
+- Health only refuses new admissions with retryable reasons. It never stops a
+  running agent, never marks an account signed out or revoked, and never
+  decides which identity pays.
+- The circuit counts only a structured upstream status relayed by the Model
+  Gateway, never an error class matched from text, and never the gateway's own
+  refusals. The gateway does not relay that status yet, so the circuit cannot
+  open in this release.
+- Health rows hold identifiers, counts and timestamps only, no provider text
+  or secret, and are capped. A live cooldown, open circuit or exhausted quota
+  window is never evicted to make room; a new signal is dropped instead.
+
 ### Agent tool effect receipts
 
 The runner records every proxied agent tool call in an owner- and

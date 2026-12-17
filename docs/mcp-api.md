@@ -1589,14 +1589,21 @@ the first failure:
    [`apps/runner/src/runtime-account-health.ts`](../apps/runner/src/runtime-account-health.ts).
    A reported rate limit puts that account in a short cooldown that grows
    with each consecutive one (`RATE_LIMITED`); it is backoff, never
-   exhaustion. Provider server errors (5xx or overloaded) in several runs in
-   a row open that provider's circuit for every account of the provider on
-   the instance (`PROVIDER_UNAVAILABLE`); a `custom` endpoint's circuit is
-   per account. When the open window ends, admissions resume and the next
-   such error reopens it. One run's own retries count once. Local
-   cancellation, the harness's own budget, invalid requests, network errors
-   and timeouts (usually the hop to the Model Gateway), adapter faults and
-   sign-in or lease refusals never change health. Quota evidence is kept per
+   exhaustion. A provider circuit (`PROVIDER_UNAVAILABLE`) opens after the
+   provider's own 5xx responses in several runs in a row, and only for the
+   principal whose runs reported them, on that principal's accounts of the
+   provider; a `custom` endpoint's circuit is per account. A success closes
+   only that principal's circuit. When the open window ends, admissions
+   resume and the next such error reopens it. One run's own retries count
+   once. Only a structured upstream status relayed by the Model Gateway
+   counts, never an error class matched from text and never the gateway's
+   own 502 or 503. The gateway does not relay that status yet, so in this
+   release the circuit never opens. Local cancellation, the harness's own
+   budget, invalid requests, network errors and timeouts, adapter faults and
+   sign-in or lease refusals never change health. These signals are
+   reported by the agent container, so the
+   [security model](security-model.md#runtime-account-health-signals)
+   limits their effect to the principal's own spawns. Quota evidence is kept per
    window, such as a five-hour and a weekly one, and an exhausted window
    refuses until its reset or until the evidence goes stale, even while
    another window has room. A model-scoped window refuses only that model. Health only gates new admissions; it never stops a run

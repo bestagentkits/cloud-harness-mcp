@@ -130,7 +130,10 @@ export function accountAdmissionWiring(
   const health = enabled ? new RuntimeAccountHealth({ database }) : undefined;
   const admission = new RuntimeAccountAdmission({
     database, connections, flags, createSchema: enabled,
-    ...(health ? { health: (connection) => health.reason(connection), quota: (connectionId, model) => health.quota(connectionId, model) } : {})
+    ...(health ? {
+      health: (connection, principalId) => health.reason(connection, principalId),
+      quota: (connectionId, model) => health.quota(connectionId, model)
+    } : {})
   });
   if (health) {
     broker.onConnectionEnded((_principalId, connectionId, scope) => {
@@ -143,10 +146,12 @@ export function accountAdmissionWiring(
     admission,
     ...(health ? {
       observeTurn: (ownerId: string, agentId: string, generation: number, signal: { outcome: string | undefined; errorClass: string | undefined }) => {
-        const admitted = admission.admittedAccount(ownerId, agentId, generation);
+        // Looked up whatever generation the agent now runs, so a restarted admitted agent still reports.
+        const admitted = admission.admittedAccount(ownerId, agentId);
         if (!admitted) return;
         const connection = connections.find(admitted.connectionOwnerId, admitted.connectionId);
-        if (connection) health.recordTurn(connection, signal, `${agentId}:${generation}`);
+        // Keyed by the run's own principal: a run's self-reported signals only affect that principal's spawns.
+        if (connection) health.recordTurn(connection, ownerId, signal, `${agentId}:${generation}`);
       }
     } : {}),
     projectOfWorkspace: (ownerId, workspaceId) => projects.projectOfWorkspace(ownerId, workspaceId),

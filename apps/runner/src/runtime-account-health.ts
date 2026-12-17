@@ -32,6 +32,8 @@ export interface AccountHealthPolicy {
   /** How long an open circuit refuses; admissions then resume and the next fault reopens it at once. */
   breakerOpenMs: number;
   maxQuotaRows: number;
+  /** Windows kept per connection, so one connection's observations can never evict another's. */
+  maxQuotaRowsPerConnection: number;
   maxHealthRows: number;
 }
 
@@ -43,6 +45,7 @@ export const DEFAULT_ACCOUNT_HEALTH_POLICY: Readonly<AccountHealthPolicy> = Obje
   breakerThreshold: 3,
   breakerOpenMs: 2 * 60_000,
   maxQuotaRows: 256,
+  maxQuotaRowsPerConnection: 16,
   maxHealthRows: 1024
 });
 
@@ -50,6 +53,13 @@ export const DEFAULT_ACCOUNT_HEALTH_POLICY: Readonly<AccountHealthPolicy> = Obje
 export interface AccountTurnSignal {
   outcome: string | undefined;
   errorClass: string | undefined;
+  /**
+   * The provider's own HTTP status for a failed turn, as a structured field the Model Gateway relays
+   * for an upstream response. It is never derived from error text, and the gateway's own refusals
+   * (including its own 502 or 503) never carry it. Nothing produces it yet, so in production the
+   * breaker stays closed until the gateway relays it.
+   */
+  upstreamStatus?: number | undefined;
 }
 
 /** What one reported turn does to health. Exported for the classification fixtures. */
@@ -62,18 +72,19 @@ const SUCCESS_OUTCOMES = new Set(['stop', 'toolUse', 'length']);
  * conservatively:
  * - `rate_limit` is throttling: a connection cooldown, never exhaustion. It cannot tell a short rate
  *   limit from a spent quota, so no `remaining: 0` is ever made up from it.
- * - `server` (a 5xx or an overloaded provider) counts toward the provider's breaker, which needs
- *   several runs in a row. `network` and `timeout` are not counted: for a run through the Model
- *   Gateway they usually describe the local hop to the gateway, an adapter-side fault.
+ * - Only a structured `upstreamStatus` in 500..599 counts toward the provider's breaker, which needs
+ *   several runs in a row. The `server` class is a pattern match over free text that cannot tell the
+ *   provider from the gateway or an adapter, so it is never counted; nor are `network` and `timeout`.
  * - `auth` also covers the gateway's own lease refusals, so it never marks the connection signed out.
  * - `budget` is the harness's own budget; `aborted`, `invalid_request`, `context_length` and `other`
  *   are local cancellation, request faults or adapter faults. None changes upstream health.
  */
 export function classifyTurnForHealth(signal: AccountTurnSignal): AccountHealthEffect {
   if (signal.outcome === 'aborted') return 'none';
+  const status = signal.upstreamStatus;
+  if (status !== undefined && Number.isInteger(status) && status >= 500 && status <= 599) return 'provider-fault';
   if (signal.errorClass === undefined) return signal.outcome !== undefined && SUCCESS_OUTCOMES.has(signal.outcome) ? 'success' : 'none';
   if (signal.errorClass === 'rate_limit') return 'throttled';
-  if (signal.errorClass === 'server') return 'provider-fault';
   return 'none';
 }
 
@@ -118,6 +129,8 @@ export function initializeAccountHealthSchema(database: DatabaseSync): void {
       window_seconds INTEGER NOT NULL,
       observation TEXT NOT NULL,
       observed_at INTEGER NOT NULL,
+      reset_at INTEGER,
+      exhausted INTEGER NOT NULL,
       PRIMARY KEY (connection_id, scope, model, window_seconds)
     );
     CREATE TABLE IF NOT EXISTS runtime_account_health (
@@ -137,11 +150,13 @@ type HealthScope = 'provider' | 'connection';
 interface HealthRow { failures: number; last_failure_at: number; last_run: string; until: number }
 
 /**
- * The breaker's key. A provider kind names one upstream, except `custom`, which is any endpoint the
- * owner configured: its circuit is kept per connection so unrelated endpoints never share it.
+ * The breaker's key: per principal and provider. The signals are reported by the agent container,
+ * which runs repository code that can forge them, so a principal's runs only ever affect that
+ * principal's own spawns. `custom` is any endpoint the owner configured, so its circuit is kept per
+ * connection and unrelated endpoints never share it.
  */
-function breakerKey(connection: Pick<AccountConnection, 'connectionId' | 'provider'>): string {
-  return connection.provider === 'custom' ? `custom:${connection.connectionId}` : connection.provider;
+function breakerKey(connection: Pick<AccountConnection, 'connectionId' | 'provider'>, principalId: string): string {
+  return connection.provider === 'custom' ? `custom\u0000${connection.connectionId}` : `${principalId}\u0000${connection.provider}`;
 }
 
 export interface RuntimeAccountHealthOptions {
@@ -176,12 +191,16 @@ export class RuntimeAccountHealth {
     const model = observation.model ?? '';
     const windowSeconds = observation.windowSeconds ?? 0;
     const stored = JSON.stringify({ ...observation, freshness: 'fresh' });
-    const result = this.database.prepare(`INSERT INTO runtime_account_quota (connection_id, scope, model, window_seconds, observation, observed_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT (connection_id, scope, model, window_seconds) DO UPDATE SET observation = excluded.observation, observed_at = excluded.observed_at
+    const known = this.database.prepare('SELECT 1 FROM runtime_account_quota WHERE connection_id = ? AND scope = ? AND model = ? AND window_seconds = ?')
+      .get(observation.connectionId, observation.scope, model, windowSeconds);
+    if (!known && !this.makeQuotaRoom(observation.connectionId)) return false;
+    const result = this.database.prepare(`INSERT INTO runtime_account_quota
+      (connection_id, scope, model, window_seconds, observation, observed_at, reset_at, exhausted) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (connection_id, scope, model, window_seconds) DO UPDATE SET observation = excluded.observation,
+        observed_at = excluded.observed_at, reset_at = excluded.reset_at, exhausted = excluded.exhausted
       WHERE excluded.observed_at >= runtime_account_quota.observed_at`)
-      .run(observation.connectionId, observation.scope, model, windowSeconds, stored, observation.observedAt);
-    this.pruneQuota();
+      .run(observation.connectionId, observation.scope, model, windowSeconds, stored, observation.observedAt, observation.resetAt,
+        observation.remaining === 0 ? 1 : 0);
     return Number(result.changes) > 0;
   }
 
@@ -210,9 +229,9 @@ export class RuntimeAccountHealth {
    * `PROVIDER_UNAVAILABLE`; a connection in cooldown after a reported rate limit is `RATE_LIMITED`
    * (backoff, not exhaustion). Read-only.
    */
-  reason(connection: Pick<AccountConnection, 'connectionId' | 'provider'>): AccountReasonCode | undefined {
+  reason(connection: Pick<AccountConnection, 'connectionId' | 'provider'>, principalId: string): AccountReasonCode | undefined {
     const now = this.now();
-    const provider = this.row('provider', breakerKey(connection));
+    const provider = this.row('provider', breakerKey(connection, principalId));
     if (provider && provider.failures >= this.policy.breakerThreshold && provider.until > now) return 'PROVIDER_UNAVAILABLE';
     const cooldown = this.row('connection', connection.connectionId);
     if (cooldown && cooldown.until > now) return 'RATE_LIMITED';
@@ -220,26 +239,28 @@ export class RuntimeAccountHealth {
   }
 
   /**
-   * Applies one reported turn of the run `run` (an opaque per-run key) admitted on `connection`.
-   * Success closes the provider's circuit and ends the connection's cooldown. Throttling extends the
+   * Applies one reported turn of the run `run` (an opaque per-run key) of `principalId` admitted on
+   * `connection`. Success closes that principal's circuit for the provider and ends the connection's cooldown. Throttling extends the
    * connection's cooldown with exponential backoff. A provider fault counts toward the breaker, which
    * opens at the threshold; once its open window ends admissions resume, and the next fault reopens
    * it at once. A run's own retries repeat one failure, so a further failure from the run that
    * caused the last one restarts that cooldown or open window without growing the streak.
    * Everything else changes nothing.
    */
-  recordTurn(connection: Pick<AccountConnection, 'connectionId' | 'provider'>, signal: AccountTurnSignal, run: string): AccountHealthEffect {
+  recordTurn(
+    connection: Pick<AccountConnection, 'connectionId' | 'provider'>, principalId: string, signal: AccountTurnSignal, run: string
+  ): AccountHealthEffect {
     const effect = classifyTurnForHealth(signal);
     const now = this.now();
     if (effect === 'success') {
       this.database.prepare("DELETE FROM runtime_account_health WHERE (scope = 'provider' AND key = ?) OR (scope = 'connection' AND key = ?)")
-        .run(breakerKey(connection), connection.connectionId);
+        .run(breakerKey(connection, principalId), connection.connectionId);
     } else if (effect === 'throttled') {
       const failures = this.failures('connection', connection.connectionId, now, run);
       const delay = Math.min(this.policy.cooldownMaxMs, this.policy.cooldownBaseMs * 2 ** Math.min(failures - 1, 30));
       this.write('connection', connection.connectionId, failures, now, run, now + delay);
     } else if (effect === 'provider-fault') {
-      const key = breakerKey(connection);
+      const key = breakerKey(connection, principalId);
       const failures = this.failures('provider', key, now, run);
       this.write('provider', key, failures, now, run, failures >= this.policy.breakerThreshold ? now + this.policy.breakerOpenMs : 0);
     }
@@ -265,23 +286,58 @@ export class RuntimeAccountHealth {
   }
 
   private write(scope: HealthScope, key: string, failures: number, at: number, run: string, until: number): void {
+    if (!this.row(scope, key) && !this.makeHealthRoom(at)) return;
     this.database.prepare(`INSERT INTO runtime_account_health (scope, key, failures, last_failure_at, last_run, until) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (scope, key) DO UPDATE SET failures = excluded.failures, last_failure_at = excluded.last_failure_at,
         last_run = excluded.last_run, until = excluded.until`)
       .run(scope, key, failures, at, run, until);
-    this.pruneHealth(at);
   }
 
-  private pruneHealth(now: number): void {
-    // A row whose streak has lapsed and whose cooldown or open circuit has ended no longer changes anything.
+  private count(sql: string, ...values: Array<string | number>): number {
+    return Number((this.database.prepare(sql).get(...values) as { count: number }).count);
+  }
+
+  /**
+   * Frees a row for a new health key, or returns false. Only a row whose cooldown or open circuit has
+   * ended is evicted, the lapsed and the oldest first. An open circuit or an active cooldown is never
+   * evicted: when only live rows remain, the new signal is dropped instead.
+   */
+  private makeHealthRoom(now: number): boolean {
     this.database.prepare('DELETE FROM runtime_account_health WHERE until <= ? AND last_failure_at < ?').run(now, now - this.policy.streakResetMs);
-    this.database.prepare(`DELETE FROM runtime_account_health WHERE rowid IN (
-      SELECT rowid FROM runtime_account_health ORDER BY last_failure_at DESC LIMIT -1 OFFSET ?)`).run(this.policy.maxHealthRows);
+    const excess = this.count('SELECT count(*) AS count FROM runtime_account_health') - this.policy.maxHealthRows + 1;
+    if (excess > 0) {
+      this.database.prepare(`DELETE FROM runtime_account_health WHERE rowid IN (
+        SELECT rowid FROM runtime_account_health WHERE until <= ? ORDER BY last_failure_at ASC LIMIT ?)`).run(now, excess);
+    }
+    return this.count('SELECT count(*) AS count FROM runtime_account_health') < this.policy.maxHealthRows;
   }
 
-  private pruneQuota(): void {
-    this.database.prepare(`DELETE FROM runtime_account_quota WHERE rowid IN (
-      SELECT rowid FROM runtime_account_quota ORDER BY observed_at DESC LIMIT -1 OFFSET ?)`).run(this.policy.maxQuotaRows);
+  /**
+   * Frees a row for a new window of `connectionId`, or returns false. Within the connection's own cap
+   * only its own rows are evicted: first those that decide nothing (stale, or past their reset), then
+   * healthy windows, oldest first. Across connections only rows that decide nothing are evicted. A
+   * live exhausted window is never evicted, so one connection can never evict another's; when no
+   * row can go, the new observation is dropped instead.
+   */
+  private makeQuotaRoom(connectionId: string): boolean {
+    const now = this.now();
+    const freshSince = now - this.policy.staleAfterMs;
+    const own = this.count('SELECT count(*) AS count FROM runtime_account_quota WHERE connection_id = ?', connectionId);
+    if (own >= this.policy.maxQuotaRowsPerConnection) {
+      this.database.prepare(`DELETE FROM runtime_account_quota WHERE rowid IN (SELECT rowid FROM runtime_account_quota
+        WHERE connection_id = ? AND (observed_at < ? OR (reset_at IS NOT NULL AND reset_at <= ?) OR exhausted = 0)
+        ORDER BY (observed_at < ? OR (reset_at IS NOT NULL AND reset_at <= ?)) DESC, observed_at ASC LIMIT ?)`)
+        .run(connectionId, freshSince, now, freshSince, now, own - this.policy.maxQuotaRowsPerConnection + 1);
+      if (this.count('SELECT count(*) AS count FROM runtime_account_quota WHERE connection_id = ?', connectionId) >= this.policy.maxQuotaRowsPerConnection) {
+        return false;
+      }
+    }
+    const excess = this.count('SELECT count(*) AS count FROM runtime_account_quota') - this.policy.maxQuotaRows + 1;
+    if (excess > 0) {
+      this.database.prepare(`DELETE FROM runtime_account_quota WHERE rowid IN (SELECT rowid FROM runtime_account_quota
+        WHERE observed_at < ? OR (reset_at IS NOT NULL AND reset_at <= ?) ORDER BY observed_at ASC LIMIT ?)`).run(freshSince, now, excess);
+    }
+    return this.count('SELECT count(*) AS count FROM runtime_account_quota') < this.policy.maxQuotaRows;
   }
 }
 

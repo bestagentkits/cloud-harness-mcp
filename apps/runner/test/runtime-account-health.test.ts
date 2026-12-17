@@ -23,6 +23,7 @@ const OTHER = 'acct_health_connection_b_0000000';
 const FIVE_HOURS = 5 * 3600;
 const WEEK = 7 * 24 * 3600;
 const MINUTE = 60_000;
+const PRINCIPAL = 'principal-a';
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -114,16 +115,39 @@ describe('runtime account quota observations', () => {
   });
 
   it('keeps persistence bounded and forgets a revoked connection', () => {
-    const { health, store } = healthAt({ maxQuotaRows: 3 });
+    const { health, store } = healthAt({ maxQuotaRowsPerConnection: 3 });
     for (let index = 0; index < 5; index += 1) {
       health.recordObservation(observation({ windowSeconds: 60 + index, observedAt: 990_000 + index }));
     }
     const rows = store.database.prepare('SELECT window_seconds FROM runtime_account_quota ORDER BY window_seconds').all();
     expect(rows).toEqual([{ window_seconds: 62 }, { window_seconds: 63 }, { window_seconds: 64 }]);
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-1');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-1');
     health.forgetConnection(CONNECTION);
     expect(health.observations(CONNECTION)).toEqual([]);
-    expect(health.reason(provider)).toBeUndefined();
+  });
+
+  it('never lets one account evict another account\'s exhausted window', () => {
+    const { health } = healthAt({ maxQuotaRows: 2, maxQuotaRowsPerConnection: 2 });
+    health.recordObservation(observation({ remaining: 0, windowSeconds: WEEK }));
+    health.recordObservation(observation({ connectionId: OTHER as QuotaObservation['connectionId'], windowSeconds: 60 }));
+    // The table is full of decisive rows: the other account's new window is dropped, not the exhausted one.
+    expect(health.recordObservation(observation({ connectionId: OTHER as QuotaObservation['connectionId'], windowSeconds: 61 }))).toBe(false);
+    expect(health.quota(CONNECTION, null)?.remaining).toBe(0);
+    // Within its own cap an account replaces its own healthy windows, never its exhausted one.
+    const own = healthAt({ maxQuotaRowsPerConnection: 2 }).health;
+    own.recordObservation(observation({ remaining: 0, windowSeconds: WEEK }));
+    own.recordObservation(observation({ windowSeconds: FIVE_HOURS, remaining: 10 }));
+    expect(own.recordObservation(observation({ windowSeconds: 120, remaining: 10 }))).toBe(true);
+    expect(own.observations(CONNECTION).map((entry) => entry.windowSeconds).sort()).toEqual([120, WEEK]);
+    expect(own.quota(CONNECTION, null)?.remaining).toBe(0);
+  });
+
+  it('forgets a revoked connection', () => {
+    const { health } = healthAt();
+    health.recordObservation(observation());
+    health.forgetConnection(CONNECTION);
+    expect(health.observations(CONNECTION)).toEqual([]);
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
   });
 });
 
@@ -132,7 +156,7 @@ describe('runtime account health', () => {
     expect(classifyTurnForHealth({ outcome: 'stop', errorClass: undefined })).toBe('success');
     expect(classifyTurnForHealth({ outcome: 'toolUse', errorClass: undefined })).toBe('success');
     expect(classifyTurnForHealth({ outcome: 'error', errorClass: 'rate_limit' })).toBe('throttled');
-    expect(classifyTurnForHealth({ outcome: 'error', errorClass: 'server' })).toBe('provider-fault');
+    expect(classifyTurnForHealth({ outcome: 'error', errorClass: 'server', upstreamStatus: 503 })).toBe('provider-fault');
     // Local cancellation, the harness's own budget, request and adapter faults (including the local hop to the
     // gateway), and lease or auth refusals never change health.
     for (const errorClass of ['aborted', 'budget', 'invalid_request', 'context_length', 'other', 'auth', 'network', 'timeout']) {
@@ -144,36 +168,36 @@ describe('runtime account health', () => {
 
   it('treats throttling as a backoff that expires, never as exhaustion', () => {
     const { clock, health } = healthAt({ cooldownBaseMs: MINUTE, cooldownMaxMs: 3 * MINUTE });
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-2');
-    expect(health.reason(provider)).toBe('RATE_LIMITED');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-2');
+    expect(health.reason(provider, PRINCIPAL)).toBe('RATE_LIMITED');
     expect(health.quota(CONNECTION, null)).toBeUndefined();
     clock.now += MINUTE;
-    expect(health.reason(provider)).toBeUndefined();
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
     // Consecutive throttles double the cooldown up to its cap.
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-3');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-3');
     clock.now += MINUTE;
-    expect(health.reason(provider)).toBe('RATE_LIMITED');
+    expect(health.reason(provider, PRINCIPAL)).toBe('RATE_LIMITED');
     clock.now += MINUTE;
-    expect(health.reason(provider)).toBeUndefined();
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-4');
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-5');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-4');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-5');
     clock.now += 3 * MINUTE - 1;
-    expect(health.reason(provider)).toBe('RATE_LIMITED');
+    expect(health.reason(provider, PRINCIPAL)).toBe('RATE_LIMITED');
     clock.now += 1;
-    expect(health.reason(provider)).toBeUndefined();
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
     // A success ends the streak.
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'rate_limit' }, 'run-6');
-    health.recordTurn(provider, { outcome: 'stop', errorClass: undefined }, 'run-7');
-    expect(health.reason(provider)).toBeUndefined();
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-6');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-7');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
   });
 
   it('does not let local cancellation or request faults poison health', () => {
     const { health, store } = healthAt({ breakerThreshold: 1 });
     for (const errorClass of ['aborted', 'budget', 'invalid_request', 'context_length', 'other', 'auth']) {
-      health.recordTurn(provider, { outcome: 'error', errorClass }, 'run-8');
+      health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass }, 'run-8');
     }
-    health.recordTurn(provider, { outcome: 'aborted', errorClass: 'server' }, 'run-9');
-    expect(health.reason(provider)).toBeUndefined();
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'aborted', errorClass: 'server', upstreamStatus: 503 }, 'run-9');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
     expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_health').get()).toEqual({ count: 0 });
   });
 
@@ -181,59 +205,93 @@ describe('runtime account health', () => {
     const { clock, health } = healthAt({ breakerThreshold: 3, breakerOpenMs: 2 * MINUTE });
     const sibling = { connectionId: OTHER, provider: 'anthropic' as const };
     const elsewhere = { connectionId: OTHER, provider: 'openai' as const };
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-10');
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-11');
-    expect(health.reason(provider)).toBeUndefined();
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-12');
-    expect(health.reason(provider)).toBe('PROVIDER_UNAVAILABLE');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-10');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-11');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-12');
+    expect(health.reason(provider, PRINCIPAL)).toBe('PROVIDER_UNAVAILABLE');
     // Per provider: another connection of that provider is refused too, another provider is not.
-    expect(health.reason(sibling)).toBe('PROVIDER_UNAVAILABLE');
-    expect(health.reason(elsewhere)).toBeUndefined();
+    expect(health.reason(sibling, PRINCIPAL)).toBe('PROVIDER_UNAVAILABLE');
+    expect(health.reason(elsewhere, PRINCIPAL)).toBeUndefined();
     clock.now += 2 * MINUTE;
-    expect(health.reason(provider)).toBeUndefined();
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-13');
-    expect(health.reason(provider)).toBe('PROVIDER_UNAVAILABLE');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-13');
+    expect(health.reason(provider, PRINCIPAL)).toBe('PROVIDER_UNAVAILABLE');
     clock.now += 2 * MINUTE;
-    health.recordTurn(sibling, { outcome: 'stop', errorClass: undefined }, 'run-14');
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-15');
-    expect(health.reason(provider)).toBeUndefined();
+    health.recordTurn(sibling, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-14');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-15');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
   });
 
   it('counts one run\'s retries once, so a single run never opens the circuit or escalates its own backoff', () => {
     const { clock, health } = healthAt({ breakerThreshold: 2, cooldownBaseMs: MINUTE });
-    for (let attempt = 0; attempt < 5; attempt += 1) health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-a');
-    expect(health.reason(provider)).toBeUndefined();
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-b');
-    expect(health.reason(provider)).toBe('PROVIDER_UNAVAILABLE');
+    for (let attempt = 0; attempt < 5; attempt += 1) health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-a');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-b');
+    expect(health.reason(provider, PRINCIPAL)).toBe('PROVIDER_UNAVAILABLE');
     const throttled = { connectionId: OTHER, provider: 'openai' as const };
-    for (let attempt = 0; attempt < 5; attempt += 1) health.recordTurn(throttled, { outcome: 'error', errorClass: 'rate_limit' }, 'run-c');
+    for (let attempt = 0; attempt < 5; attempt += 1) health.recordTurn(throttled, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-c');
     clock.now += MINUTE;
-    expect(health.reason(throttled)).toBeUndefined();
+    expect(health.reason(throttled, PRINCIPAL)).toBeUndefined();
   });
 
   it('keeps a custom endpoint\'s circuit per connection', () => {
     const { health } = healthAt({ breakerThreshold: 1 });
     const custom = { connectionId: CONNECTION, provider: 'custom' as const };
     const otherCustom = { connectionId: OTHER, provider: 'custom' as const };
-    health.recordTurn(custom, { outcome: 'error', errorClass: 'server' }, 'run-a');
-    expect(health.reason(custom)).toBe('PROVIDER_UNAVAILABLE');
-    expect(health.reason(otherCustom)).toBeUndefined();
+    health.recordTurn(custom, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-a');
+    expect(health.reason(custom, PRINCIPAL)).toBe('PROVIDER_UNAVAILABLE');
+    expect(health.reason(otherCustom, PRINCIPAL)).toBeUndefined();
   });
 
   it('starts a fault streak over after a quiet period', () => {
     const { clock, health } = healthAt({ breakerThreshold: 2, streakResetMs: 5 * MINUTE });
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-16');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-16');
     clock.now += 5 * MINUTE + 1;
-    health.recordTurn(provider, { outcome: 'error', errorClass: 'server' }, 'run-17');
-    expect(health.reason(provider)).toBeUndefined();
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-17');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
   });
 
-  it('keeps the health table bounded', () => {
-    const { health, store } = healthAt({ maxHealthRows: 2 });
-    for (let index = 0; index < 4; index += 1) {
-      health.recordTurn({ connectionId: `acct_health_bounded_${index}_000000000`, provider: 'anthropic' }, { outcome: 'error', errorClass: 'rate_limit' }, 'run-18');
-    }
+  it('keeps the health table bounded without ever evicting a live cooldown or open circuit', () => {
+    const { clock, health, store } = healthAt({ maxHealthRows: 2, cooldownBaseMs: MINUTE, breakerThreshold: 1 });
+    const account = (index: number) => ({ connectionId: `acct_health_bounded_${index}_000000000`, provider: 'anthropic' as const });
+    health.recordTurn(account(0), PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-0');
+    health.recordTurn(account(1), PRINCIPAL, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, 'run-1');
+    // Both rows are live: a third signal is dropped rather than evicting either.
+    health.recordTurn(account(2), PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-2');
     expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_health').get()).toEqual({ count: 2 });
+    expect(health.reason(account(0), PRINCIPAL)).toBe('PROVIDER_UNAVAILABLE');
+    expect(health.reason(account(2), 'principal-b')).toBeUndefined();
+    // Once the cooldown has ended, its row is the one evicted; the open circuit stays.
+    clock.now += MINUTE;
+    health.recordTurn(account(3), 'principal-b', { outcome: 'error', errorClass: 'rate_limit' }, 'run-3');
+    expect(health.reason(account(3), 'principal-b')).toBe('RATE_LIMITED');
+    expect(health.reason(account(1), PRINCIPAL)).toBe('PROVIDER_UNAVAILABLE');
+    expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_health').get()).toEqual({ count: 2 });
+  });
+
+  it('never counts a free-text server class, the gateway\'s own 502 or 503, or an adapter fault toward the breaker', () => {
+    const { health, store } = healthAt({ breakerThreshold: 1 });
+    // A runtime's `server` class is a pattern match over text such as "overloaded" or a gateway's own 503.
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'server' }, 'run-overloaded');
+    health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'network' }, 'run-adapter');
+    expect(classifyTurnForHealth({ outcome: 'error', errorClass: 'server', upstreamStatus: 429 })).toBe('none');
+    expect(classifyTurnForHealth({ outcome: 'error', errorClass: 'server', upstreamStatus: 503.5 })).toBe('none');
+    expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
+    expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_health').get()).toEqual({ count: 0 });
+  });
+
+  it('keeps each principal\'s breaker apart: one principal\'s faults or successes never affect another', () => {
+    const { health } = healthAt({ breakerThreshold: 1 });
+    const fault = { outcome: 'error', errorClass: 'server', upstreamStatus: 503 };
+    health.recordTurn(provider, 'principal-a', fault, 'run-a');
+    expect(health.reason(provider, 'principal-a')).toBe('PROVIDER_UNAVAILABLE');
+    expect(health.reason({ connectionId: OTHER, provider: 'anthropic' }, 'principal-b')).toBeUndefined();
+    health.recordTurn({ connectionId: OTHER, provider: 'anthropic' }, 'principal-b', fault, 'run-b');
+    // Principal A's success closes only A's circuit.
+    health.recordTurn(provider, 'principal-a', { outcome: 'stop', errorClass: undefined }, 'run-c');
+    expect(health.reason(provider, 'principal-a')).toBeUndefined();
+    expect(health.reason({ connectionId: OTHER, provider: 'anthropic' }, 'principal-b')).toBe('PROVIDER_UNAVAILABLE');
   });
 
   it('rejects a policy that is not a positive integer', () => {
@@ -330,7 +388,7 @@ describe('admission with quota and health', () => {
     const admission = new RuntimeAccountAdmission({
       database: store.database, connections, now: () => clock.now,
       flags: RuntimeAccountFlagsSchema.parse({ accountAdmission: true }),
-      health: (connection) => health.reason(connection),
+      health: (connection, principalId) => health.reason(connection, principalId),
       quota: (connectionId, model) => health.quota(connectionId, model)
     });
     const credentialId = models.createCredential(owner, { label: 'key', provider: 'anthropic', apiKey: `sk-${randomBytes(12).toString('hex')}` }).id;
@@ -357,7 +415,7 @@ describe('admission with quota and health', () => {
 
   it('refuses a throttled connection as a retryable RATE_LIMITED and admits it again once the cooldown ends', () => {
     const context = admissionSetup();
-    context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'rate_limit' }, 'run-19');
+    context.health.recordTurn(context.connection, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-19');
     expect(reasonOf(() => context.admission.admit(context.request()))).toEqual({ code: 'UNAVAILABLE', reason: 'RATE_LIMITED', retryable: true });
     context.clock.now += 30_000;
     expect(context.admission.admit(context.request()).decision.outcome).toBe('admitted');
@@ -365,7 +423,7 @@ describe('admission with quota and health', () => {
 
   it('refuses an open provider circuit as a retryable PROVIDER_UNAVAILABLE', () => {
     const context = admissionSetup();
-    for (let index = 0; index < 3; index += 1) context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'server' }, `run-${index}`);
+    for (let index = 0; index < 3; index += 1) context.health.recordTurn(context.connection, context.request().principalId, { outcome: 'error', errorClass: 'server', upstreamStatus: 503 }, `run-${index}`);
     expect(reasonOf(() => context.admission.admit(context.request()))).toEqual({ code: 'UNAVAILABLE', reason: 'PROVIDER_UNAVAILABLE', retryable: true });
   });
 
@@ -391,7 +449,7 @@ describe('admission with quota and health', () => {
 
   it('previews health refusals without writing any health state', () => {
     const context = admissionSetup();
-    context.health.recordTurn(context.connection, { outcome: 'error', errorClass: 'rate_limit' }, 'run-21');
+    context.health.recordTurn(context.connection, PRINCIPAL, { outcome: 'error', errorClass: 'rate_limit' }, 'run-21');
     const before = context.healthRows();
     expect(context.admission.preview(context.request())).toMatchObject({ wouldAdmit: null, step: 'health-quota', reason: { code: 'RATE_LIMITED' } });
     expect(context.healthRows()).toEqual(before);
@@ -429,7 +487,8 @@ describe('account health wiring', () => {
     // A run that was not admitted on an account never touches health.
     port.observeTurn!(owner, 'agent_other', 1, { outcome: 'error', errorClass: 'rate_limit' });
     expect(port.admission.admit(request).decision.outcome).toBe('admitted');
-    port.observeTurn!(owner, 'agent_admitted', 1, { outcome: 'error', errorClass: 'rate_limit' });
+    // The agent restarted into generation 2; its admission was pinned at generation 1 and still applies.
+    port.observeTurn!(owner, 'agent_admitted', 2, { outcome: 'error', errorClass: 'rate_limit' });
     expect(() => port.admission.admit(request)).toThrow(/^RATE_LIMITED/u);
     broker.revoke(owner, connection.connectionId, connection.grantRevision);
     expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_health').get()).toEqual({ count: 0 });

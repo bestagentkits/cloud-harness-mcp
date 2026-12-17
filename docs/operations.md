@@ -586,9 +586,11 @@ side tables at start (`initializeAccountHealthSchema` in
 `apps/runner/src/runtime-account-health.ts`): `runtime_account_quota`, the
 latest quota observation per connection, scope, model and window, and
 `runtime_account_health`, the cooldown of each connection and the circuit of
-each provider. Both hold timestamps and counts only, no secret and no provider
-text. Both have a fixed row cap and are pruned on every write, and revoking or
-deleting a connection removes its rows. No existing table or column changes,
+each principal and provider. Both hold timestamps and counts only, no secret
+and no provider text. Both have fixed row caps, and quota also has a cap per
+connection. Only rows that no longer decide anything are evicted; when only
+live cooldowns, open circuits or exhausted windows remain, a new signal is
+dropped instead. Revoking or deleting a connection removes its rows. No existing table or column changes,
 and with the flag off neither table is created or written. Back up the state
 database before enabling it, as in [Backup and restore](#backup-and-restore).
 
