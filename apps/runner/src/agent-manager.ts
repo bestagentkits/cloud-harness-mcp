@@ -1010,6 +1010,12 @@ export class AgentManager {
       throw new HarnessError('NOT_SUPPORTED', 'continueFrom needs agent session persistence, which is off on this instance', 400, false);
     }
     const runtime = this.spawnRuntime(ownerId, workspace.id, continueFrom, input.runtime as AgentRuntimeKind | undefined);
+    const tools = AgentProxyOperationSchema.array().parse(input.proxyOperations);
+    // Conformance needs only the engine's declared actions, so it runs before any egress proxy,
+    // gateway sync or probe: a refused spawn starts and syncs nothing. A kind with no adapter is
+    // refused by the registry's admission below.
+    const declared = this.engines.find(runtime);
+    if (declared) this.engines.conform(declared, tools);
     // A native login is admitted before anything else is checked or reserved: the owner's flag
     // first, then the caller's own connection, then the attested egress path. A refusal here
     // creates no row, lease, network or container.
@@ -1071,7 +1077,6 @@ export class AgentManager {
     if (nativeLogin === undefined && engine.capabilities.modelApis !== undefined && !engine.capabilities.modelApis.includes(modelApi)) {
       throw new HarnessError('NOT_SUPPORTED', `the ${runtime} agent runtime cannot use model profile ${profile.id}: it speaks ${engine.capabilities.modelApis.join(', ') || 'no Model Gateway API'} and the profile uses ${modelApi}`, 400, false);
     }
-    const tools = AgentProxyOperationSchema.array().parse(input.proxyOperations);
     if (tools.some((operation) => !profile.maxProxyOperations.includes(operation))) {
       throw new HarnessError('INVALID_INPUT', 'requested proxy operation exceeds the selected profile');
     }

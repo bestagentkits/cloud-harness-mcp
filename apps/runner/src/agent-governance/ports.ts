@@ -6,6 +6,7 @@ import type {
   PolicyAdvisor
 } from '@cloud-harness/contracts';
 import type { AdvisorAnswer, GateEvaluation, GateSubject, PolicySnapshot } from './gate-evaluator.js';
+import type { AgentRuntimeAdapter } from '../agent-runtime-adapter.js';
 
 /**
  * Port contracts for policy-governed coding agents (ADR 0006). Interfaces only: this module holds
@@ -90,12 +91,13 @@ export interface ActionBroker extends Versioned {
   authorize(request: { principalId: string; projectId: string | null; runId: string; descriptor: AgentActionDescriptor; context: GateContext }): Promise<GateDecision>;
 }
 
-/** Starts and stops a coding-agent runtime (for example a CLI agent) inside an execution backend. */
-export interface RuntimeAdapter extends Versioned {
-  readonly runtimeId: string;
-  start(request: { principalId: string; runId: string; workspaceId: string; instructions: string; signal: AbortSignal }): Promise<{ sessionId: string }>;
-  cancel(sessionId: string, reason: string): Promise<void>;
-}
+/**
+ * A coding-agent runtime. There is one runtime port, shared by every engine: the engine adapter the
+ * agent manager drives, which also declares the actions the gate governs. It is versioned by
+ * `AGENT_RUNTIME_ADAPTER_VERSION` rather than by this module's version, and starting or cancelling
+ * a run goes through its `open` session (`startRun`, `command`).
+ */
+export type RuntimeAdapter = AgentRuntimeAdapter;
 
 /** The constrained executor the runtime runs in. Platform invariants are enforced here as well as in the gate. */
 export interface ExecutionBackend extends Versioned {

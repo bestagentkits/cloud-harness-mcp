@@ -10,6 +10,7 @@ import {
   type PiRuntimeOptions
 } from './agent-runtime-adapter.js';
 import type { DurableSessionStore } from './durable-session-store.js';
+import { assertRuntimeConforms, manifestProblem } from './agent-governance/runtime-adapters.js';
 import { agentImageVersionReader, MANAGED_CLI_RUNTIMES_OFF, managedCliAdapters, type ManagedCliRuntimeOptions } from './managed-cli-runtime-adapter.js';
 
 /**
@@ -23,8 +24,14 @@ import { agentImageVersionReader, MANAGED_CLI_RUNTIMES_OFF, managedCliAdapters, 
 export class AgentRuntimeRegistry {
   readonly defaultKind: AgentRuntimeKind;
   readonly #adapters: ReadonlyMap<AgentRuntimeKind, AgentRuntimeAdapter>;
+  readonly #log: (entry: Record<string, unknown>) => void;
 
-  constructor(adapters: readonly AgentRuntimeAdapter[], defaultKind: AgentRuntimeKind) {
+  constructor(
+    adapters: readonly AgentRuntimeAdapter[],
+    defaultKind: AgentRuntimeKind,
+    options: { readonly log?: (entry: Record<string, unknown>) => void } = {}
+  ) {
+    this.#log = options.log ?? ((entry) => { process.stderr.write(`${JSON.stringify(entry)}\n`); });
     const byKind = new Map<AgentRuntimeKind, AgentRuntimeAdapter>();
     for (const adapter of adapters) {
       if (adapter.contractVersion !== AGENT_RUNTIME_ADAPTER_VERSION) {
@@ -33,6 +40,8 @@ export class AgentRuntimeRegistry {
       if (!AgentRuntimeKindSchema.safeParse(adapter.kind).success) {
         throw new Error(`agent runtime adapter kind ${String(adapter.kind)} is not a known agent runtime`);
       }
+      const problem = manifestProblem(adapter.kind, adapter.actions);
+      if (problem !== undefined) throw new Error(`agent runtime adapter ${adapter.kind} ${problem}`);
       if (byKind.has(adapter.kind)) throw new Error(`agent runtime ${adapter.kind} is registered twice`);
       byKind.set(adapter.kind, adapter);
     }
@@ -80,11 +89,29 @@ export class AgentRuntimeRegistry {
   /** As `admitReady`, also returning the accepting probe, which names the version it found. */
   async admitReadyProbe(kind: AgentRuntimeKind): Promise<{ adapter: AgentRuntimeAdapter; probe: AgentRuntimeProbe }> {
     const adapter = this.admit(kind);
-    const probe = await adapter.probe();
+    let probe: AgentRuntimeProbe;
+    try {
+      probe = await adapter.probe();
+    } catch (error) {
+      // Only a transient failure (a system error such as a refused or timed-out call) becomes a
+      // retryable UNAVAILABLE; anything else, such as an unexpected version-check fault, surfaces as it is.
+      if (!isTransientProbeFailure(error)) throw error;
+      this.#log({ level: 'warn', time: Date.now(), msg: 'agent runtime probe failed', runtime: kind, error: transientCode(error) });
+      throw new HarnessError('UNAVAILABLE', `the ${kind} agent runtime could not be checked right now; retry shortly`, 503, true);
+    }
     if (!probe.available) {
       throw new HarnessError('NOT_SUPPORTED', probe.reason ?? `the ${kind} agent runtime is unavailable on this instance`, 400, false);
     }
     return { adapter, probe };
+  }
+
+  /**
+   * The conformance half of spawn admission, after `admitReadyProbe`: refuses, with the stable
+   * reason `RUNTIME_UNSUPPORTED`, an engine that cannot broker every operation the spawn grants or
+   * that performs native actions the policy gate cannot decide. Every engine passes the same check.
+   */
+  conform(adapter: AgentRuntimeAdapter, operations: readonly string[]): void {
+    assertRuntimeConforms(adapter, operations);
   }
 
   /** Whether a kind is the default; projections name only a non-default engine, so default output is unchanged. */
@@ -102,8 +129,23 @@ export class AgentRuntimeRegistry {
   }
 }
 
+const TRANSIENT_ERROR_NAMES = new Set(['AbortError', 'TimeoutError']);
+
+/** A system error code such as `ECONNREFUSED` or `ETIMEDOUT`, the only failure detail ever logged. */
+function transientCode(error: unknown): string {
+  if (error instanceof Error && TRANSIENT_ERROR_NAMES.has(error.name)) return error.name;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : 'unknown';
+}
+
+/** Whether a probe failure is a transient system or timeout error rather than a fault in the probe itself. */
+function isTransientProbeFailure(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof HarnessError) return false;
+  return TRANSIENT_ERROR_NAMES.has(error.name) || /^E[A-Z0-9_]+$/u.test(transientCode(error));
+}
+
 /**
- * The production registry: the Pi coding runtime as the default, the opt-in Pi durable engine,
+ * The production registry:the Pi coding runtime as the default, the opt-in Pi durable engine,
  * and the opt-in managed official CLI engines, which stay off unless the instance enables them.
  */
 export function piRuntimeRegistry(

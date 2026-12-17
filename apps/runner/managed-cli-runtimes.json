@@ -9,7 +9,7 @@
       "distribution": "agent-image",
       "supportedVersions": { "min": "0.178.0", "maxExclusive": "0.179.0" },
       "adapterRevision": 1,
-      "agentRuntimePortVersion": 2,
+      "agentRuntimePortVersion": 3,
       "capabilities": {
         "authMethods": ["api-key", "cli-login"],
         "executionModes": ["noninteractive"],
@@ -28,7 +28,7 @@
       "distribution": "agent-image",
       "supportedVersions": { "min": "2.1.348", "maxExclusive": "2.2.0" },
       "adapterRevision": 1,
-      "agentRuntimePortVersion": 2,
+      "agentRuntimePortVersion": 3,
       "capabilities": {
         "authMethods": ["api-key", "cli-login", "long-lived-token"],
         "executionModes": ["noninteractive"],

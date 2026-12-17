@@ -198,11 +198,16 @@ boundary is described in the
   Decision Plane id when the advisor was consulted. Simulation keeps calling
   `evaluate`, which never contacts the advisor.
 - **Ports.** `ActionBroker` (`CodingActionBroker`) and `ExecutionBackend`
-  (`WorkspaceExecutionBackend`) are now implemented. `RuntimeAdapter` start and
-  cancel are not: the Pi runtime declares the actions it can broker in a
-  manifest, and the engine checks a coding spawn against it
-  ([`runtime-adapters.ts`](../../apps/runner/src/agent-governance/runtime-adapters.ts))
-  so a runtime that cannot broker an operation is never granted it.
+  (`WorkspaceExecutionBackend`) are now implemented. `RuntimeAdapter` is now
+  the engine adapter port (`AgentRuntimeAdapter` in
+  [`agent-runtime-adapter.ts`](../../apps/runner/src/agent-runtime-adapter.ts)),
+  one port shared by the Pi engines and the managed CLIs; starting and
+  cancelling a run go through its session. Every adapter declares the actions
+  it brokers in a manifest
+  ([`runtime-adapters.ts`](../../apps/runner/src/agent-governance/runtime-adapters.ts)),
+  and spawn admission checks each spawn against it after the probe, so a
+  runtime that cannot broker an operation, or that acts natively where the
+  gate cannot decide, is never granted it.
 - **Package manifests are installs.** A write to a lockfile or package manifest
   is classified `package_install`, not `edit`, so a policy that allows edits
   does not silently allow dependency changes. The lockfile install runs once,

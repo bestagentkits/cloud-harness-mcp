@@ -147,16 +147,23 @@ execution-backend boundary. The manager drives each run through its engine
 session: `startRun` delivers the start record, `observe` normalizes what the
 engine emits before the shared agent event pipeline reads it, and `command`
 delivers messages and cancels. Each adapter also offers `probe`, a
-side-effect-free availability check that names a lineage's native session; no
-admission path consults it yet. An engine with its own wire format translates there, so
+side-effect-free availability check that names a lineage's native session. An
+engine with its own wire format translates in `observe`, so
 the manager never writes engine records. Storage that runs before the registry
 is wired, such as the state repository's session-budget and purge queries,
-scopes by declared session host rather than by engine name. This engine port owns a run's session lifecycle. It is
-distinct from the governance seams in
-[`apps/runner/src/agent-governance/`](../apps/runner/src/agent-governance/ports.ts):
-the `RuntimeAdapter` port there (start and cancel of a policy-governed runtime,
-not yet implemented) and the action manifest in `runtime-adapters.ts`, which
-declares the actions a runtime brokers.
+scopes by declared session host rather than by engine name.
+
+This engine port is also the one governance runtime port: the `RuntimeAdapter`
+of [`agent-governance/ports.ts`](../apps/runner/src/agent-governance/ports.ts)
+is an alias of it. Each adapter declares an action manifest (`actions`, shaped
+by [`runtime-adapters.ts`](../apps/runner/src/agent-governance/runtime-adapters.ts)):
+the proxy operations it brokers and any action it performs natively. Spawn
+admission runs two engine-agnostic checks before anything is reserved: the
+probe (`admitReadyProbe`), then conformance (`conform`), which refuses with a
+`RUNTIME_UNSUPPORTED:` message an engine that cannot broker a granted
+operation or that declares any native action the policy gate cannot decide.
+The registry refuses at startup a manifest naming another engine or an unknown
+operation.
 [ADR 0015](adr/0015-managed-coding-cli-runtimes.md) records how official
 coding CLIs (Codex CLI, Claude Code) join this registry as versioned adapters:
 the compatibility manifest in

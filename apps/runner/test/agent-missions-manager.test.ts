@@ -9,6 +9,7 @@ import { AgentOutputRecordSchema } from '../src/agent-protocol.js';
 import type { MissionGitPort, MissionRecipeRunner } from '../src/agent-mission-verifier.js';
 import { STUCK_LOOP_STEER_MESSAGE } from '../src/agent-stuck-loop.js';
 import { createAgentHarness, RecordScript, spyingRuntimeRegistry, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
+import { narrowableRegistry } from './support/synthetic-runtime-adapter.js';
 
 const harnesses: AgentHarness[] = [];
 afterEach(async () => {
@@ -991,5 +992,47 @@ describe('brokered mission operations', () => {
       expect(AgentProxyOperationSchema.safeParse(operation).success, operation).toBe(false);
       expect(AgentOutputRecordSchema.safeParse({ type: 'tool_request', requestId: 'req-1', toolCallId: 'req-1', operation, input: {} }).success, operation).toBe(false);
     }
+  });
+});
+
+describe('engine conformance on derived spawns', () => {
+  it('refuses a mission child once its engine no longer brokers what the child asks for, creating nothing', async () => {
+    const engines = narrowableRegistry(false);
+    const { harness } = setup({ dependencies: { runtimes: engines.runtimes } });
+    const root = await harness.spawn(missionSpawn());
+    await harness.waitForStatus(root, 'RUNNING');
+    const issued = harness.gateway.issued.length;
+    engines.narrow(['files_read']);
+    await expect(harness.spawn({ parentAgentId: root, isolation: 'worktree' })).rejects.toThrow(/RUNTIME_UNSUPPORTED: the pi-coding agent runtime cannot broker files_write/u);
+    expect((await result(harness, root)).mission).toMatchObject({ members: 1 });
+    expect(harness.gateway.issued).toHaveLength(issued);
+  });
+
+  it('refuses a brokered mission_spawn child the same way', async () => {
+    const engines = narrowableRegistry(false);
+    const { harness } = orchestratorSetup(undefined, { dependencies: { runtimes: engines.runtimes } });
+    const root = await harness.spawn(missionSpawn({ preset: 'safe-coding', proxyOperations: [...MISSION_OPERATIONS] }));
+    await harness.waitForStatus(root, 'RUNNING');
+    engines.narrow(['mission_spawn', 'mission_status']);
+    const answer = await proxyCall(harness, root, 'spawn-narrow', 'mission_spawn', childRequest());
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toMatch(/RUNTIME_UNSUPPORTED/u);
+    expect((await result(harness, root)).mission).toMatchObject({ members: 1 });
+  });
+
+  it('admits no remediation child when the engine refuses it, leaving the FAILED verification as the answer', async () => {
+    const engines = narrowableRegistry(false);
+    const { harness, recipes } = setup({ dependencies: { runtimes: engines.runtimes } });
+    const root = await harness.spawn(missionSpawn());
+    await harness.waitForStatus(root, 'RUNNING');
+    await succeed(harness, root);
+    const issued = harness.gateway.issued.length;
+    engines.narrow(['files_read']);
+    recipes.state.outcome = 'failed';
+    await harness.manager.dispatch(harness.ownerId, harness.workspace, 'agent_verify', verifyInput(harness, root, 'narrow', true));
+    await harness.manager.settledVerifications();
+    const failed = await result(harness, root);
+    expect(failed).toMatchObject({ verification: { state: 'FAILED', remediationAgentId: null }, mission: { members: 1 } });
+    expect(harness.gateway.issued).toHaveLength(issued);
   });
 });

@@ -22,6 +22,8 @@ import { AgentManager, type AgentApprovalParkPort, type AgentToolExecutor } from
 import type { AgentGatewayControl, AgentLeaseGrant, AgentLeaseRevocation } from '../src/agent-gateway-control.js';
 import type { AgentLaunchSpec, AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
 import { AgentStateRepository } from '../src/agent-state-repository.js';
+import type { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
+import { narrowableRegistry } from './support/synthetic-runtime-adapter.js';
 import { ApprovalRememberService } from '../src/approval-feed/approval-remember.js';
 import { initializeAutomationSchema } from '../src/automation-schema.js';
 import { ModelSpendLedger } from '../src/model-spend-ledger.js';
@@ -313,7 +315,7 @@ const APPROVAL = `apv_${'7'.repeat(32)}`;
 
 type ManagerWiring = { executor: AgentToolExecutor; port: AgentApprovalParkPort };
 
-function managerSetup(options: { approvalParkEnabled?: boolean; parkable?: boolean; wire?: (store: StateStore) => ManagerWiring } = {}) {
+function managerSetup(options: { approvalParkEnabled?: boolean; parkable?: boolean; wire?: (store: StateStore) => ManagerWiring; runtimes?: AgentRuntimeRegistry } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-approval-park-'));
   directories.push(directory);
   const store = new StateStore(join(directory, 'state.db'));
@@ -354,7 +356,8 @@ function managerSetup(options: { approvalParkEnabled?: boolean; parkable?: boole
   const gateway = new FakeGateway();
   const manager = new AgentManager(agentsConfig(options.approvalParkEnabled ?? true), store, {
     repository, launcher, gateway, toolExecutor: wired?.executor ?? executor, approvalPark: wired?.port ?? port,
-    spendLedger: new ModelSpendLedger(store.database, { log: vi.fn() })
+    spendLedger: new ModelSpendLedger(store.database, { log: vi.fn() }),
+    ...(options.runtimes ? { runtimes: options.runtimes } : {})
   });
   cleanups.push(async () => { store.close(); });
   cleanups.push(async () => await manager.stop());
@@ -430,6 +433,21 @@ describe('parking an agent on an owner approval', () => {
     expect(JSON.stringify(start)).toContain(`approval ${APPROVAL}`);
     expect(await context.status(agentId)).toMatchObject({ status: 'CONTINUED', continuedBy: successorId });
     expect(context.manager.hasParkedAgents(context.ownerId, WORKSPACE)).toBe(false);
+  });
+
+  it('fails the park as stale and launches no continuation when the engine refuses the resumed spawn', async () => {
+    const engines = narrowableRegistry(true);
+    const context = managerSetup({ runtimes: engines.runtimes });
+    const agentId = await spawnHeld(context);
+    await vi.waitFor(() => expect(context.repository.findAgent(context.ownerId, WORKSPACE, agentId)?.status).toBe('CANCELLED'));
+    await vi.waitFor(() => expect(context.manager.hasParkedAgents(context.ownerId, WORKSPACE)).toBe(true));
+    engines.narrow(['files_read']);
+    context.approval.state = 'APPROVED';
+    await context.manager.onApprovalSettled(APPROVAL, 'APPROVED', null);
+    await vi.waitFor(() => expect(context.port.failed).toEqual([{ agentId, code: 'APPROVAL_STALE' }]));
+    expect(context.port.resumed).toEqual([]);
+    expect(context.launcher.launches).toHaveLength(1);
+    expect(context.repository.findByIdempotency(context.ownerId, WORKSPACE, `approval-resume:${APPROVAL}`)).toBeUndefined();
   });
 
   it('reports a parked agent to operation_wait, then follows its continuation to the agent doing the work', async () => {
