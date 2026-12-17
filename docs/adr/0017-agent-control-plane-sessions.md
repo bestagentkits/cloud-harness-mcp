@@ -75,7 +75,8 @@ own (ADR 0015, ADR 0016 section 1a).
 | --- | --- | --- |
 | Session | `sessionId` (`ses_` + 24 hex) | One conversation: a `continueFrom` chain. Derived from the owning principal and the chain's root agent. |
 | Agent | `agentId` | One agent record: the public addressing key of every tool, Dashboard URL and idempotency record. Unchanged. |
-| Run | `runId` | As shipped in #745 and unchanged here. `agent_events` sets it to the continuation root; checkpoints set it to the spend lineage root, which also follows `parentAgentId`. |
+| Run | `runId` | The root agent of the `continueFrom` chain, so a run lies inside one session. `agent_events` already sets it so. Checkpoints still record the spend lineage root, which differs only for a delegated child, until they are aligned (#879). |
+| Spend lineage | `lineageRootId` (`lineageSpend.lineageRootId`, `AgentExecutionIdentity.lineageRootId`) | A budget lineage, not a run: the root agent, its continuations and its delegated children, for cumulative cost attribution and `AGENT_MAX_COST_MICROS_PER_LINEAGE`. No tool addresses a run or session by it. |
 | Attempt | `attemptId` (`att_` + 24 hex) | One `(agentId, generation)` execution. A restart or reconciliation never reuses a generation. |
 | Trace | `traceId` (`trc_…`) | The #394 trace of one attempt's model and tool calls. |
 | Native session | `AgentNativeSessionRef` | The engine's own session reference. Runner-internal and opaque; never projected to callers and never equated with `sessionId`. |
@@ -91,16 +92,13 @@ session, because they start their own conversation. Including the owner keeps
 the ID principal scoped: the same root under another principal yields another
 ID, and every lookup still filters by owner.
 
-`runId` keeps its #745 meanings rather than being redefined around sessions,
-because checkpoint manifests already store it and `agent_events` already
-returns it. As a result, the hierarchy is not yet a strict session, then run,
-then attempt tree. A session holds the agents of several continuations. A
-checkpoint's `runId`, keyed on the spend lineage, can also span several
-sessions, because a delegated child has its own session but shares its parent's
-spend lineage. A later slice that introduces a runtime-neutral `agent_run` must
-settle which way the containment goes before any tool is addressed by session
-or run.
-
+`runId` follows #416's nesting: session, then run, then attempt (owner decision
+on #879). Because a delegated child is its own session by design, a run cannot
+span a delegation tree. Budget attribution across that tree is a separate,
+legitimate need, which the spend lineage (`lineageRootId`) covers. Before this
+ADR, checkpoints wrote the spend lineage root into `runId`. Aligning them with
+the continuation root changes stored checkpoint manifests (#682), so it is a
+tracked follow-up on #879 rather than part of this slice.
 ### 3. Continuity claims
 
 Each live agent status carries `continuity` with four claims that are never
@@ -128,8 +126,8 @@ absent field.
     workspace closed, so it gets `null` rather than a guessed ID that would be
     wrong for a continuation.
 
-  Because the ID is a pure function, a downgrade followed by a re-upgrade
-  reproduces it wherever the root is still recorded.
+  The backfill fills only agents with no stored ID, so a downgrade followed by
+  a re-upgrade keeps every ID already stored.
 - **Tombstones.** v21 also adds a nullable `agent_tombstones.session_id`, which
   compaction copies from the agent row. A tombstone written before v21 has
   `null`.
@@ -150,8 +148,11 @@ absent field.
 - The public change is additive: optional `sessionId` and `continuity` on the
   live status and `agent_list`, optional nullable `sessionId` on the compacted
   status. No input schema changes, so the tools list hash is unchanged.
-- Schema v21 downgrades to v20 through `downgradeStateSchemaToV20`, which drops
-  both `session_id` columns. The runbook entry is in `docs/operations.md`.
+- Schema v21 downgrades to v20 through `downgradeStateSchemaToV20`. It only
+  resets the version and keeps both nullable `session_id` columns, which a v20
+  runner never names, because the IDs of a closed workspace's continuations and
+  of compacted agents cannot be derived again. The downgrade loses nothing. The
+  runbook entry is in `docs/operations.md`.
 - The Dashboard BFF does not project the new fields yet; the deferral is
   tracked in `docs/dashboard-parity-matrix.md`.
 
@@ -193,7 +194,7 @@ extraction must leave them unedited.
 
 - Clients can group agents by conversation and read continuity without
   inferring it from absent fields.
-- `runId` and `sessionId` intentionally differ in scope; the runtime-neutral
-  run API must settle their relation before it introduces session-addressed
-  tools.
+- A run lies inside one session, and the spend lineage is a separate budget
+  ID. Checkpoints must move `runId` to the continuation root before any tool is
+  addressed by run.
 - Agents compacted before v21, and agents of a workspace that was no longer active at the v21 migration and had no session row left, report `sessionId: null` permanently.

@@ -536,11 +536,13 @@ the agents column from the recorded continuation roots. An agent of a workspace
 that is no longer active and has no session row left gets `null`. An older
 runner refuses a v21 database, so release rollback relies on the pre-deploy
 recovery set. With the runner stopped, `downgradeStateSchemaToV20` in
-`apps/runner/src/principal-store.ts` drops both columns, and every deeper
-downgrade steps through it first. It needs no `allowDataLoss`, because the ID
-is a pure function of the owner and the root agent. A re-upgrade reproduces it
-wherever the root is still recorded. Agents compacted in the meantime report
-`sessionId: null`, as tombstones written before v21 do. The agent image needs no
+`apps/runner/src/principal-store.ts` only sets the version back. It keeps both
+columns, which a v20 runner never reads or names, so no session ID is lost. That
+matters because a closed workspace's continuations and compacted agents can no
+longer have theirs derived. Every deeper downgrade steps through it first. The
+re-upgrade keeps every stored ID and backfills only the agents a v20 runner
+added. Tombstones a v20 runner writes in the meantime get none. The agent image
+needs no rollback for this version.
 rollback for this version.
 
 The `agent_run_records` table, which holds each managed CLI run's version,

@@ -21,8 +21,11 @@ export const AgentEventIdSchema = z.string().regex(/^aev_[a-f0-9]{24}$/u);
  * Shared execution identity across runs, attempts, events (#416), and checkpoints (#682).
  *
  * - `missionId`: nullable until Phase 4 mission records exist.
- * - `lineageRootId`: root agent ID shared across `continueFrom` chains and `parentAgentId` trees.
- * - `runId`: stable logical run ID across continuations (currently equals `lineageRootId`).
+ * - `lineageRootId`: the spend (budget) lineage, shared across `continueFrom` chains and
+ *   `parentAgentId` trees. It attributes cumulative cost; it is not a run and no tool addresses one by it.
+ * - `runId`: the run (ADR 0017): the root agent of the `continueFrom` chain, so a run lies inside
+ *   one session. `agent_events` sets it so; checkpoints still record the spend lineage root here,
+ *   which differs only for a delegated child, until they are aligned (#879).
  * - `attemptId`: deterministic ID for `(agentId, generation)` (`att_<sha256 prefix>`).
  */
 export const AgentExecutionIdentitySchema = z.object({

@@ -548,7 +548,8 @@ export const AgentLeaseAccountingSchema = z.object({
 
 /**
  * Cumulative estimated spend across an agent lineage (the root agent, its continuations, and its
- * delegated children) from the durable spend ledger. Null when the ledger holds no row for the
+ * delegated children) from the durable spend ledger. `lineageRootId` is this budget lineage, not a
+ * run or a session (ADR 0017). Null when the ledger holds no row for the
  * agent's lease or after compaction. `limitMicros` and `remainingMicros` are null unless the
  * operator configured `AGENT_MAX_COST_MICROS_PER_LINEAGE`.
  */
@@ -694,7 +695,9 @@ export const AgentLiveStatusDataSchema = z.object({
   terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
   // Optional only so a payload from a runner before ADR 0017 still parses; a current runner always sets both.
-  // Null only for an agent whose continuation root was already deleted when state schema v21 arrived.
+  // Null only for an agent with no stored session: one that, when state schema v21 first arrived, sat
+  // in a workspace that was no longer active and had no session row left (its root was unknown, even
+  // if it was its own), or one a v20 runner spawned after a rollback that the re-upgrade could not root.
   sessionId: AgentSessionIdSchema.nullable().optional(),
   continuity: AgentContinuitySchema.optional(),
   // Present only for agents spawned with session persistence on.

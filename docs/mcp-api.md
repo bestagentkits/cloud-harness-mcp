@@ -1089,8 +1089,11 @@ uses, and no tool accepts a `sessionId` yet.
   reports the same value; an agent spawned without persistence, and a
   delegated child (`parentAgentId`), starts its own session. It is scoped to
   the owning principal, fixed at spawn, and kept when the workspace closes.
-  It is `null` only for an agent whose continuation root was already deleted
-  when state schema v21 arrived.
+  It is `null` only for an agent with no stored session. That is an agent that,
+  when state schema v21 first arrived, sat in a workspace that was no longer
+  active and had no session row left, so its root was unknown even if it was
+  its own. It is also an agent a v20 runner spawned after a rollback whose root
+  the re-upgrade could not find.
 - `continuity` states four separate claims, never one for another:
   `sessionPersisted` (the conversation log is stored), `sessionContinuable`
   (a new agent may continue it through `continueFrom`, which can still be

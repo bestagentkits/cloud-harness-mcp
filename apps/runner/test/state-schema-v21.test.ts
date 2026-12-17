@@ -112,7 +112,8 @@ describe('state schema v21', () => {
       store.database.prepare(`INSERT INTO agent_sessions (agent_id, owner_id, workspace_id, workspace_generation, root_agent_id, continued_from, head_sha256, state, created_at, updated_at)
         VALUES (?, ?, ?, 1, ?, ?, 'h', 'SEALED', 1, 1)`).run(continued, ownerId, open1, root, root);
       downgradeStateSchemaToV20(store.database);
-      expect(hasSessionColumn(store.database, 'agents')).toBe(false);
+      // A database that never had v21 stored no session at all.
+      store.database.exec('UPDATE agents SET session_id=NULL');
     } finally {
       store.close();
     }
@@ -128,14 +129,34 @@ describe('state schema v21', () => {
     }
   });
 
-  it('downgrades to v20 by dropping the stored sessions, and an upgrade leaves the old tombstone without one', () => {
+  it('downgrades to v20 and upgrades again without losing a session that can no longer be derived', () => {
     const { store, path } = open();
+    const continued = `agent_${'k'.repeat(24)}`;
+    const root = `agent_${'q'.repeat(24)}`;
+    let ownerId = '';
     try {
-      compactOne(store);
+      ({ ownerId } = compactOne(store));
+      // A continuation in a closed workspace: its session row is gone, only its stored ID names the root.
+      const other = `ws_${'o'.repeat(24)}`;
+      const now = Date.now();
+      store.create({
+        id: other, ownerId, idempotencyKey: 'other-key', repositoryUrl: 'https://github.com/example/repository.git', repositoryRef: null,
+        containerName: 'executor-other', workspacePath: '/tmp/workspace', environmentId: null, status: 'ACTIVE', networkProfile: 'network-none',
+        createdAt: now, lastActivityAt: now, expiresAt: now + 600_000, hardExpiresAt: now + 3_600_000,
+        gitAuthorName: null, gitAuthorEmail: null, mutationLockedUntil: null, generation: 1, error: null
+      });
+      new AgentStateRepository(store.database, limits).reserveSpawn({
+        id: continued, ownerId, workspaceId: other, workspaceGeneration: 1, idempotencyKey: 'spawn-continued',
+        payloadHash: 'p'.repeat(64), promptHash: 'q'.repeat(64), profileId: 'default', proxyOperations: ['files_read'],
+        budget: { ttlSeconds: 30, maxOutputBytes: 262_144, maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000 },
+        containerName: `container-${continued}`, networkName: `network-${continued}`, gatewayLeaseId: `lease-${continued}`,
+        now, expiresAt: now + 30_000, runtime: 'pi-coding'
+      });
+      store.database.prepare('UPDATE agents SET session_id=? WHERE id=?').run(agentSessionId(ownerId, root), continued);
+      store.updateFenced(other, 1, ['ACTIVE'], { status: 'CLOSED' });
+
       downgradeStateSchemaToV20(store.database);
       expect(schemaVersion(store.database)).toBe(20);
-      expect(hasSessionColumn(store.database)).toBe(false);
-      expect(store.database.prepare('SELECT count(*) AS count FROM agent_tombstones').get()).toEqual({ count: 1 });
       expect(() => downgradeStateSchemaToV20(store.database)).toThrow(/must be version 21/u);
     } finally {
       store.close();
@@ -143,8 +164,9 @@ describe('state schema v21', () => {
     const reopened = new StateStore(path);
     try {
       expect(schemaVersion(reopened.database)).toBe(21);
-      const ownerId = reopened.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
-      expect(new AgentStateRepository(reopened.database, limits).findTombstone(ownerId, WORKSPACE, AGENT)?.sessionId).toBeNull();
+      const repository = new AgentStateRepository(reopened.database, limits);
+      expect(repository.findTombstone(ownerId, WORKSPACE, AGENT)?.sessionId).toBe(agentSessionId(ownerId, AGENT));
+      expect(repository.findAgent(ownerId, `ws_${'o'.repeat(24)}`, continued)?.sessionId).toBe(agentSessionId(ownerId, root));
     } finally {
       reopened.close();
     }
