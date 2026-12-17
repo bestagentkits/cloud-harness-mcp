@@ -120,14 +120,16 @@ function claudeCodeRateLimit(record: JsonObject): CliTranslation[] {
  * Claude Code `claude -p --output-format stream-json --verbose`: a `system`/`init` record, one
  * `assistant` record per model message with its content blocks and usage, `user` records carrying
  * tool results, `rate_limit_event` records, and a final `result` record with cumulative usage.
+ * `rate_limit_event` is read only on a native subscription login: in API-key mode the Model Gateway
+ * owns provider limits, and its records are dropped like any other unhandled line.
  */
-export function claudeCodeEventTranslator(): CliEventTranslator {
+export function claudeCodeEventTranslator(options: { readonly nativeLogin: boolean } = { nativeLogin: false }): CliEventTranslator {
   return {
     translate(line) {
       const record = object(line);
       switch (record?.type) {
         case 'rate_limit_event':
-          return claudeCodeRateLimit(record);
+          return options.nativeLogin ? claudeCodeRateLimit(record) : [];
         case 'system':
           return record.subtype === 'init' ? [{ kind: 'event', event: { kind: 'lifecycle', phase: 'started' } }] : [];
         case 'assistant': {

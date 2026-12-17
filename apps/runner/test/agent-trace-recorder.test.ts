@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentProxyOperationSchema, AgentTracesListInputSchema, HarnessError, TRACE_SPAN_KINDS, TraceSpanSchema, type TraceSpan } from '@cloud-harness/contracts';
 import type { AgentLeaseSettlement } from '../src/agent-gateway-control.js';
-import { AgentTraceRecorder, redactJwts, redactSecretPatterns, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
+import { AgentTraceRecorder, traceErrorClassOf, redactJwts, redactSecretPatterns, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
 import { renderTraceExport } from '../src/agent-trace-export.js';
 import { AgentTraceStore, traceIdFor } from '../src/agent-trace-store.js';
 import { StateStore } from '../src/state-store.js';
@@ -87,6 +87,13 @@ function setup(options: { maxSpansPerTrace?: number; previewBytes?: number; rete
 }
 
 describe('agent trace recorder failure matrix', () => {
+  it('records a native login\'s exhausted usage as a provider throttle and an unknown class as other', () => {
+    expect(traceErrorClassOf('quota_exhausted')).toBe('rate_limit');
+    expect(traceErrorClassOf('rate_limit')).toBe('rate_limit');
+    expect(traceErrorClassOf('something_new')).toBe('other');
+    expect(traceErrorClassOf(undefined)).toBeNull();
+  });
+
   it('records two model calls and two tools in one trace with the profile revision', () => {
     const t = setup();
     const key = t.begin();

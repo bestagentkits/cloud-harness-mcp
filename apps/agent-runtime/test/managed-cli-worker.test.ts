@@ -367,7 +367,7 @@ describe('managed CLI event translation', () => {
   });
 
   it('reads only the documented exhaustion of Claude Code\'s rate_limit_event as quota exhausted', () => {
-    const translator = claudeCodeEventTranslator();
+    const translator = claudeCodeEventTranslator({ nativeLogin: true });
     const event = (info: unknown) => translator.translate({ type: 'rate_limit_event', rate_limit_info: info, uuid: 'u', session_id: 's' });
     expect(event({ status: 'rejected', resetsAt: 1_900_000_000, errorCode: 'credits_required', canUserPurchaseCredits: true })).toEqual([
       { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'error', errorClass: 'quota_exhausted' } }
@@ -384,6 +384,8 @@ describe('managed CLI event translation', () => {
     expect(event({ status: 'allowed' })).toEqual([]);
     expect(event('rejected')).toEqual([]);
     expect(translator.translate({ type: 'rate_limit_event' })).toEqual([]);
+    // In API-key mode the Model Gateway owns provider limits, so the event is dropped.
+    expect(claudeCodeEventTranslator().translate({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', errorCode: 'credits_required' } })).toEqual([]);
     // Codex documents no usage-limit event, so its stream never yields exhaustion.
     expect(codexEventTranslator().translate({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', errorCode: 'credits_required' } })).toEqual([]);
   });

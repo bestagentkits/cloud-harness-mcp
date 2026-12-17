@@ -46,7 +46,8 @@ export interface ManagedCliDescriptor {
   /** The model API the start record must name. */
   readonly modelApi: StartRecord['model']['api'] | undefined;
   launch(context: CliLaunchContext): CliLaunch;
-  translator(): CliEventTranslator;
+  /** `nativeLogin`: the run is on the owner's own subscription login, so usage-limit events are read. */
+  translator(options?: { readonly nativeLogin: boolean }): CliEventTranslator;
 }
 
 export const BASE_ENV = Object.freeze({

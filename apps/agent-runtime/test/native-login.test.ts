@@ -139,7 +139,7 @@ describe('managed CLI driver in native-login mode', () => {
       'process.stdin.resume();process.stdin.on("end",()=>{',
       'e({type:"system",subtype:"init"});',
       'e({type:"rate_limit_event",rate_limit_info:{status:"rejected",resetsAt:1900000000,errorCode:"credits_required"},uuid:"u",session_id:"s"});',
-      'e({type:"result",subtype:"error_during_execution",is_error:true,result:"usage limit for sk-secret-login"});process.exit(1);});'
+      'e({type:"result",subtype:"error_during_execution",is_error:true,result:"quota exceeded: insufficient credits for sk-secret-login"});process.exit(1);});'
     ].join('');
     const worker = new ManagedCliWorker({
       output: new BoundedOutput(new JsonlWriter(captured.stream)),

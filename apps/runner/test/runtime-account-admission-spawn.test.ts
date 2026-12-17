@@ -202,6 +202,25 @@ describe('agent_spawn with runtime account admission on', () => {
     expect((await context.statusOf(agentId)).text).toContain(NATIVE_LOGIN_REVOKED_REASON);
   });
 
+  it('never continues a native-login run, on its own login or another identity', async () => {
+    const context = setup();
+    const connection = context.connect();
+    const other = context.connect();
+    await context.spawn('spawn-native', { accountConnectionId: connection.connectionId });
+    await vi.waitFor(() => expect(context.launcher.launches).toHaveLength(1));
+    const agentId = await context.agentFor('spawn-native');
+    // A managed CLI session is not continuable, so an exhausted native run is resumed only by a new
+    // spawn the caller makes on a login it names; no continuation can move it to another identity.
+    for (const [key, overrides] of [
+      ['continue-same', { accountConnectionId: connection.connectionId }],
+      ['continue-other', { accountConnectionId: other.connectionId }],
+      ['continue-none', {}]
+    ] as const) {
+      await expect(context.spawn(key, { continueFrom: agentId, ...overrides })).rejects.toMatchObject({ code: 'NOT_SUPPORTED' });
+    }
+    expect(context.launcher.launches).toHaveLength(1);
+  });
+
   it('ends only the runs admitted in the revoked grant\'s project', async () => {
     const context = setup();
     const connection = context.connect();
