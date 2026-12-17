@@ -8,7 +8,7 @@ import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../
 import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
 import { DurableSessionStore } from '../src/durable-session-store.js';
 import { managedCliAdapters } from '../src/managed-cli-runtime-adapter.js';
-import { createAgentHarness, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
+import { createAgentHarness, RecordScript, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
 import { syntheticRuntimeAdapter } from './support/synthetic-runtime-adapter.js';
 
 const FINAL: AgentMessageDeliveryState[] = ['APPLIED', 'REJECTED', 'UNKNOWN'];
@@ -145,6 +145,32 @@ describe.each(ENGINES)('lifecycle receipts through the command broker: $name', (
     expect(rows).toEqual([{ requestId: cancelRequest }]);
   });
 
+  it('settles open receipts as UNKNOWN when the engine ends the run on its own', async () => {
+    const run = await running(kind, registry());
+    await run.message('message-key-5');
+    run.answer(await run.lastRequestId('message'), 'acknowledged');
+    await run.receipt('message-key-5', 'ACKNOWLEDGED');
+    await run.message('message-key-6');
+    await run.lastRequestId('message', 2);
+    run.harness.send(run.agentId, new RecordScript().turn({}).terminal('SUCCEEDED'));
+    await run.harness.waitForStatus(run.agentId, 'SUCCEEDED');
+    expect((await run.message('message-key-5')).state).toBe('UNKNOWN');
+    expect((await run.message('message-key-6')).state).toBe('UNKNOWN');
+  });
+
+  it('lets the engine acknowledge a cancel but never settle it, and ignores ids it was never sent', async () => {
+    const run = await running(kind, registry());
+    run.answer('cmd-never-sent', 'applied');
+    await run.message('message-key-7');
+    const messageId = await run.lastRequestId('message');
+    const cancelled = run.dispatch('agent_cancel', {});
+    const cancelId = await run.lastRequestId('cancel');
+    run.answer(cancelId, 'rejected');
+    expect(AgentCancelDataSchema.parse((await cancelled).data).receipts).toEqual([{ agentId: run.agentId, state: 'APPLIED' }]);
+    expect(messageId).not.toBe(cancelId);
+    const states = run.harness.store.database.prepare('SELECT mode, state FROM agent_messages ORDER BY mode').all();
+    expect(states).toEqual([{ mode: 'cancel', state: 'APPLIED' }, { mode: 'steer', state: 'UNKNOWN' }]);
+  });
   it('redacts the run lease out of an engine reason', async () => {
     const run = await running(kind, registry());
     await run.message('message-key-4');
@@ -175,5 +201,16 @@ describe('receipts across a runner restart', () => {
       { key: 'restart-applied', state: 'APPLIED' },
       { key: 'restart-sent', state: 'UNKNOWN' }
     ]);
+  });
+
+  it('refuses an engine answer that would settle a cancel receipt', async () => {
+    const run = await running('pi-coding', engines());
+    const { harness, agentId } = run;
+    const ids = { ownerId: harness.ownerId, workspaceId: harness.workspace.id, agentId, generation: 1 };
+    harness.repository.reserveCancelReceipt({ ...ids, runtimeEpoch: 1, requestId: 'cmd-cancel-guard', now: Date.now() });
+    for (const state of ['APPLIED', 'REJECTED'] as const) {
+      expect(harness.repository.recordEngineReceipt({ ...ids, requestId: 'cmd-cancel-guard', state, now: Date.now() })).toBeUndefined();
+    }
+    expect(harness.repository.recordEngineReceipt({ ...ids, requestId: 'cmd-cancel-guard', state: 'ACKNOWLEDGED', now: Date.now() })?.state).toBe('ACKNOWLEDGED');
   });
 });

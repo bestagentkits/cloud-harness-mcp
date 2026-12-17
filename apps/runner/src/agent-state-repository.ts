@@ -1227,10 +1227,11 @@ export class AgentStateRepository {
     now: number;
   }): AgentMessageRecord | undefined {
     const from = receiptPredecessors(input.state);
+    // An engine may acknowledge a cancel, but only the runner settles one, from how the agent ended.
     const result = this.database.prepare(`UPDATE agent_messages SET state=?, updated_at=?, error=COALESCE(?, error)
       WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? AND request_id=?
-        AND state IN (${from.map(() => '?').join(', ')})`)
-      .run(input.state, input.now, input.error ?? null, input.ownerId, input.workspaceId, input.agentId, input.generation, input.requestId, ...from);
+        AND (mode <> 'cancel' OR ? = 'ACKNOWLEDGED') AND state IN (${from.map(() => '?').join(', ')})`)
+      .run(input.state, input.now, input.error ?? null, input.ownerId, input.workspaceId, input.agentId, input.generation, input.requestId, input.state, ...from);
     if (result.changes !== 1) return undefined;
     const row = this.database.prepare(`SELECT * FROM agent_messages
       WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? AND request_id=?`)
@@ -1251,6 +1252,14 @@ export class AgentStateRepository {
     return messageFromRow(this.database.prepare(`SELECT * FROM agent_messages
       WHERE owner_id=? AND workspace_id=? AND agent_id=? AND idempotency_key=?`)
       .get(input.ownerId, input.workspaceId, input.agentId, key) as MessageRow);
+  }
+
+  /** A receipt by its key, whatever its state. */
+  findMessage(ownerId: string, workspaceId: string, agentId: string, idempotencyKey: string): AgentMessageRecord | undefined {
+    const row = this.database.prepare(`SELECT * FROM agent_messages
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND idempotency_key=?`)
+      .get(ownerId, workspaceId, agentId, idempotencyKey) as MessageRow | undefined;
+    return row ? messageFromRow(row) : undefined;
   }
 
   /** The cancel receipt of an agent generation, when an owner cancel reserved one. */

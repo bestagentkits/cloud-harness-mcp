@@ -113,7 +113,7 @@ import {
   type AgentToolOutcome
 } from './agent-protocol.js';
 import type { AgentRuntimeSession } from './agent-runtime-adapter.js';
-import { AgentLifecycleCommands, ENGINE_RECEIPT_STATES } from './agent-governance/command-broker.js';
+import { AgentLifecycleCommands } from './agent-governance/command-broker.js';
 import { productionRuntimeRegistry, type AgentRuntimeRegistry } from './agent-runtime-registry.js';
 import { DurableSessionStore, sealedLineageError } from './durable-session-store.js';
 import { DockerAgentLauncher, type AgentLaunchSpec, type AgentLauncher, type AgentRuntimeProcess } from './agent-launcher.js';
@@ -327,6 +327,8 @@ type RuntimeContext = {
   cleanupTerminal?: TerminalAgentStatus;
   deadline?: NodeJS.Timeout;
   messageChain: Promise<void>;
+  /** Request ids of receipted commands sent to this run that the engine has not settled yet. */
+  sentCommands: Set<string>;
   pendingMessages: number;
   pendingMessageBytes: number;
   /** Set when a tool call was held for an owner approval and the agent parks once that call settles. */
@@ -654,7 +656,7 @@ export class AgentManager {
   private spendSweep?: Promise<void> | undefined;
   private readonly runtimes = new Map<string, RuntimeContext>();
   /** Every engine's messages and cancels go out through the command broker's lifecycle half. */
-  private readonly lifecycle = new AgentLifecycleCommands();
+  private readonly lifecycle: AgentLifecycleCommands;
   private readonly launches = new Map<string, Promise<void>>();
   /** Aborts a launch's dependency bootstrap when the agent is cancelled before it starts. */
   private readonly launchAborts = new Map<string, AbortController>();
@@ -680,6 +682,7 @@ export class AgentManager {
     this.repository = dependencies.repository ?? new AgentStateRepository(store.database, config.limits, store.instanceId(), {
       agentNetworkProfiles: dependencies.dependencyBootstrap ? ['network-none', 'dependency-access'] : ['network-none']
     });
+    this.lifecycle = new AgentLifecycleCommands(this.repository);
     this.gateway = dependencies.gateway ?? new DockerAgentGatewayControl();
     this.launcher = dependencies.launcher ?? new DockerAgentLauncher(this.gateway, store.instanceId());
     this.now = dependencies.now ?? Date.now;
@@ -1639,6 +1642,7 @@ export class AgentManager {
         usageRecords: 0,
         usageRecordsExceeded: false,
         messageChain: Promise.resolve(),
+      sentCommands: new Set(),
         pendingMessages: 0,
         pendingMessageBytes: 0,
         stuckLoop: new StuckLoopGuard(this.config.limits.stuckLoopSteerAfter, this.config.limits.stuckLoopStopAfter),
@@ -2361,18 +2365,14 @@ export class AgentManager {
     runtime.pendingMessages += 1;
     runtime.pendingMessageBytes += messageBytes;
     let delivered = reserved.message;
+    const receipt = { ownerId, workspaceId, agentId: record.id, generation: record.generation, idempotencyKey: input.idempotencyKey as string, requestId };
+    runtime.sentCommands.add(requestId);
     runtime.messageChain = runtime.messageChain.then(async () => {
-      await this.lifecycle.send({ session: runtime.session, transport: runtime.channel }, { type: 'message', behavior: input.mode as 'steer' | 'followUp', text }, requestId);
-      delivered = this.repository.transitionMessage({
-        ownerId, workspaceId, agentId: record.id, generation: record.generation,
-        idempotencyKey: input.idempotencyKey as string, expectedState: 'RESERVED', state: 'SENT', now: this.now()
-      }) ?? delivered;
-    }).catch((error: unknown) => {
-      delivered = this.repository.transitionMessage({
-        ownerId, workspaceId, agentId: record.id, generation: record.generation,
-        idempotencyKey: input.idempotencyKey as string, expectedState: 'RESERVED', state: 'UNKNOWN', now: this.now(),
-        error: truncateUtf8(error instanceof Error ? error.message : 'message delivery failed', AGENT_REASON_MAX_BYTES)
-      }) ?? delivered;
+      delivered = await this.lifecycle.deliver({ session: runtime.session, transport: runtime.channel },
+        { type: 'message', behavior: input.mode as 'steer' | 'followUp', text }, receipt, { now: () => this.now(), redact: (value) => redactLease(value, runtime.lease) }) ?? delivered;
+    }).catch(() => {
+      // The broker recorded the failed delivery as UNKNOWN; the response reports the receipt as it stands.
+      delivered = this.repository.findMessage(ownerId, workspaceId, record.id, input.idempotencyKey as string) ?? delivered;
     }).finally(() => {
       runtime.pendingMessages -= 1;
       runtime.pendingMessageBytes -= messageBytes;
@@ -2474,12 +2474,11 @@ export class AgentManager {
     }
     if (output.type === 'command_receipt') {
       const record = context.record;
-      this.repository.recordEngineReceipt({
-        ownerId: record.ownerId, workspaceId: record.workspaceId, agentId: record.id, generation: record.generation,
-        requestId: output.requestId, state: ENGINE_RECEIPT_STATES[output.state],
-        error: output.reason === undefined ? null : truncateUtf8(redactLease(output.reason, context.lease), AGENT_REASON_MAX_BYTES),
-        now: this.now()
-      });
+      // Only an id the runner sent this run is looked up, so an engine cannot drive unbounded state writes.
+      if (!context.sentCommands.delete(output.requestId)) return;
+      if (output.state === 'acknowledged') context.sentCommands.add(output.requestId);
+      this.lifecycle.observe({ ownerId: record.ownerId, workspaceId: record.workspaceId, agentId: record.id, generation: record.generation },
+        output, { now: this.now(), redact: (value) => redactLease(value, context.lease) });
       return;
     }
     if (output.type === 'tool_cancel') {
@@ -2939,7 +2938,7 @@ export class AgentManager {
     if (advisor) this.adviseSupervision(context, advisor, { operation, inputDigest, ok: !failed, errorCode, mutation });
     if (decision === 'steer' && !context.channel.isClosed) {
       context.messageChain = context.messageChain.then(async () => {
-        await this.lifecycle.send({ session: context.session, transport: context.channel }, { type: 'message', behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE }, this.lifecycle.requestId());
+        await this.lifecycle.deliver({ session: context.session, transport: context.channel }, { type: 'message', behavior: 'steer', text: STUCK_LOOP_STEER_MESSAGE }, undefined, { now: () => this.now(), redact: (value) => redactLease(value, context.lease) });
       }).catch(() => undefined);
       this.appendLogOrLimit(context.record, 'event', JSON.stringify({ type: 'supervision', action: 'steer', repeatedFailures: guard.state().repeatedFailures }));
     } else if (decision === 'stop') {
@@ -3098,19 +3097,17 @@ export class AgentManager {
    * goes out under and records as sent; a runner-initiated cancel (deadline, limit) has none.
    */
   private async sendCancel(record: AgentRecord, runtime: RuntimeContext, reason: string): Promise<void> {
-    const receipt = this.repository.cancelReceipt(record.ownerId, record.workspaceId, record.id, record.generation);
-    const requestId = receipt?.state === 'RESERVED' && receipt.requestId !== null ? receipt.requestId : this.lifecycle.requestId();
+    const reserved = this.repository.cancelReceipt(record.ownerId, record.workspaceId, record.id, record.generation);
+    const receipt = reserved?.state === 'RESERVED' && reserved.requestId !== null
+      ? { ownerId: record.ownerId, workspaceId: record.workspaceId, agentId: record.id, generation: record.generation, idempotencyKey: reserved.idempotencyKey, requestId: reserved.requestId }
+      : undefined;
+    const requestId = receipt?.requestId ?? this.lifecycle.requestId();
+    runtime.sentCommands.add(requestId);
     try {
-      await this.lifecycle.send({ session: runtime.session, transport: runtime.channel }, { type: 'cancel', reason: reason.slice(0, 1_024) }, requestId);
+      await this.lifecycle.deliver({ session: runtime.session, transport: runtime.channel }, { type: 'cancel', reason: reason.slice(0, 1_024) }, receipt,
+        { now: () => this.now(), redact: (value) => redactLease(value, runtime.lease), requestId });
     } catch {
       // The run is cleaned up whether or not the cancel reached it; its receipt settles with the run.
-      return;
-    }
-    if (receipt?.requestId === requestId) {
-      this.repository.transitionMessage({
-        ownerId: record.ownerId, workspaceId: record.workspaceId, agentId: record.id, generation: record.generation,
-        idempotencyKey: receipt.idempotencyKey, expectedState: 'RESERVED', state: 'SENT', now: this.now()
-      });
     }
   }
 

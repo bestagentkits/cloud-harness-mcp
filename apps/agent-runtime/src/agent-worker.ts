@@ -218,17 +218,12 @@ export class AgentWorker {
     try {
       const session = this.#session;
       if (!session) throw new Error('agent session is unavailable');
-      // Queued before the call, so a drain the session reports while the call settles still counts it.
-      const queue = this.#queued[record.behavior];
-      queue.push(record.requestId);
-      try {
-        if (record.behavior === 'steer') await session.steer(record.text);
-        else await session.followUp(record.text);
-      } catch (error) {
-        const index = queue.indexOf(record.requestId);
-        if (index >= 0) queue.splice(index, 1);
-        throw error;
-      }
+      if (record.behavior === 'steer') await session.steer(record.text);
+      else await session.followUp(record.text);
+      // Tracked only once the session queued it: the session runs input handlers before queueing, so a
+      // drain it reports meanwhile is never counted against a message it has not queued yet. A message
+      // the session already delivered before this line stays acknowledged, never claimed applied.
+      this.#queued[record.behavior].push(record.requestId);
       this.#receipt(record.requestId, 'acknowledged');
     } catch (error) {
       this.#receipt(record.requestId, 'rejected', 'the agent session could not take the message');

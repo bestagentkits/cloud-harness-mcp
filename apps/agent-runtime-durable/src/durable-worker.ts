@@ -304,11 +304,12 @@ class DurableAgentWorker implements DurableWorker {
     let admitted = false;
     const delivered = root.submit({ type: 'input', content: record.text, requestId: record.requestId, whenBusy: record.behavior }, context)
       .then(async (submission) => {
-        // The session admitted the input; it is applied once the submission settles.
+        // The session admitted the input; it is applied once the submission settles answered.
         admitted = true;
         this.#receipt(record.requestId, 'acknowledged');
         const settled = await submission.wait(context);
-        this.#receipt(record.requestId, 'applied');
+        // Only an answered input reached the model; any other settlement stays unproven.
+        if (settled.status === 'done') this.#receipt(record.requestId, 'applied');
         return settled;
       });
     this.#latestSubmission = delivered.catch(async (error: unknown) => {

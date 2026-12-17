@@ -9,6 +9,7 @@ import {
 import type { AgentToolExecutor } from '../agent-manager.js';
 import type { AgentToolRequest } from './action-broker.js';
 import type { AgentRuntimeSession, AgentRuntimeTransport } from '../agent-runtime-adapter.js';
+import type { AgentMessageRecord, AgentStateRepository } from '../agent-state-repository.js';
 
 /** One proxied operation as the agent manager hands it over, whichever engine asked for it. */
 export type AgentCommandRequest = Parameters<AgentToolExecutor>[0];
@@ -129,26 +130,88 @@ export type LifecycleCommand =
   | { readonly type: 'message'; readonly behavior: 'steer' | 'followUp'; readonly text: string }
   | { readonly type: 'cancel'; readonly reason?: string | undefined };
 
+/** The receipt a command is sent under: its row key and the request id the engine answers by. */
+export type LifecycleReceiptRef = {
+  readonly ownerId: string;
+  readonly workspaceId: string;
+  readonly agentId: string;
+  readonly generation: number;
+  readonly idempotencyKey: string;
+  readonly requestId: string;
+};
+
+/** The receipt store the lifecycle broker writes through; the agent state repository implements it. */
+export type LifecycleReceiptStore = Pick<AgentStateRepository, 'transitionMessage' | 'recordEngineReceipt' | 'findMessage'>;
+
+/** The bound, in UTF-8 bytes, of a stored receipt reason. */
+const RECEIPT_REASON_MAX_BYTES = 1_024;
+
+function boundedReason(text: string): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= RECEIPT_REASON_MAX_BYTES) return text;
+  return bytes.subarray(0, RECEIPT_REASON_MAX_BYTES).toString('utf8').replace(/�+$/u, '');
+}
+
 /**
- * The lifecycle half of the command broker: every engine's message and cancel go out through `send`,
- * with a runner-minted request id the engine's `command_receipt` answers by, so receipts follow one
- * state machine whatever the engine.
+ * The lifecycle half of the command broker. Every engine's message and cancel go out through
+ * `deliver` under a runner-minted request id, and every engine answer comes back through `observe`,
+ * so one state machine moves every receipt whatever the engine. Receipt reasons pass the caller's
+ * redaction (the run's lease) and are bounded before they are stored.
  */
 export class AgentLifecycleCommands {
-  constructor(private readonly mintRequestId: () => string = () => `cmd-${randomUUID()}`) {}
+  constructor(
+    private readonly store: LifecycleReceiptStore,
+    private readonly mintRequestId: () => string = () => `cmd-${randomUUID()}`
+  ) {}
 
   /** A fresh request id for a command whose receipt is reserved before it is sent. */
   requestId(): string {
     return this.mintRequestId();
   }
 
-  /** Sends one command under `requestId`; rejects when the channel write fails. */
-  async send(target: LifecycleTarget, command: LifecycleCommand, requestId: string): Promise<void> {
-    await target.session.command(target.transport, { ...command, requestId });
+  /**
+   * Sends one command. With a receipt, a written command moves it to `SENT` and a failed write to
+   * `UNKNOWN` (it may have reached the engine), and the receipt as it now stands is returned; the
+   * engine may already have answered. Without one (a runner-initiated command) it only sends.
+   * Rejects when the write fails.
+   */
+  async deliver(
+    target: LifecycleTarget,
+    command: LifecycleCommand,
+    receipt: LifecycleReceiptRef | undefined,
+    options: { now: () => number; redact: (text: string) => string; requestId?: string | undefined }
+  ): Promise<AgentMessageRecord | undefined> {
+    const requestId = receipt?.requestId ?? options.requestId ?? this.requestId();
+    try {
+      await target.session.command(target.transport, { ...command, requestId });
+    } catch (error) {
+      if (receipt) {
+        this.store.transitionMessage({
+          ...this.key(receipt), expectedState: 'RESERVED', state: 'UNKNOWN', now: options.now(),
+          error: boundedReason(options.redact(error instanceof Error ? error.message : 'command delivery failed'))
+        });
+      }
+      throw error;
+    }
+    if (!receipt) return undefined;
+    return this.store.transitionMessage({ ...this.key(receipt), expectedState: 'RESERVED', state: 'SENT', now: options.now() })
+      ?? this.store.findMessage(receipt.ownerId, receipt.workspaceId, receipt.agentId, receipt.idempotencyKey);
   }
 
-  /** The receipt state an engine answer moves a receipt to. */
-  engineState(state: EngineReceiptState): AgentMessageDeliveryState {
-    return ENGINE_RECEIPT_STATES[state];
+  /** Records an engine's `command_receipt` for one of the run's commands; a move the state machine forbids is ignored. */
+  observe(
+    run: { readonly ownerId: string; readonly workspaceId: string; readonly agentId: string; readonly generation: number },
+    answer: { readonly requestId: string; readonly state: EngineReceiptState; readonly reason?: string | undefined },
+    options: { now: number; redact: (text: string) => string }
+  ): AgentMessageRecord | undefined {
+    return this.store.recordEngineReceipt({
+      ...run, requestId: answer.requestId, state: ENGINE_RECEIPT_STATES[answer.state],
+      error: answer.reason === undefined ? null : boundedReason(options.redact(answer.reason)),
+      now: options.now
+    });
+  }
+
+  private key(receipt: LifecycleReceiptRef) {
+    return { ownerId: receipt.ownerId, workspaceId: receipt.workspaceId, agentId: receipt.agentId, generation: receipt.generation, idempotencyKey: receipt.idempotencyKey };
   }
 }

@@ -521,10 +521,13 @@ rollback relies on the pre-deploy recovery set. With the runner stopped,
 `downgradeStateSchemaToV19` in `apps/runner/src/principal-store.ts` maps
 `ACKNOWLEDGED` and `APPLIED` back to `SENT`, drops the cancel receipts (no
 caller replays them) and rebuilds the table with the v19 constraints; every
-deeper downgrade steps through it first. Roll the agent images back with the
-runner: an older runner does not know the `command_receipt` record a newer agent
-image sends, and treats it as a protocol violation that interrupts the run on
-its first message or cancel.
+deeper downgrade steps through it first. It needs no `allowDataLoss`: no caller
+replays a cancel receipt, and a mapped receipt still answers its key. The agent
+image must roll back with the runner, because an older runner does not know the
+`command_receipt` record a newer agent image sends and treats it as a protocol
+violation that interrupts the run at its first message or cancel. The release
+rollback already restores both: `deploy/scripts/release-runtime.sh` records the
+agent image next to the runner image for each release.
 
 The `agent_run_records` table, which holds each managed CLI run's version,
 adapter revision, credential mode and connection id, is additive: an older
