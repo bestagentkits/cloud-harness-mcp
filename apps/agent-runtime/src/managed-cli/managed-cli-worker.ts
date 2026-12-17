@@ -71,6 +71,8 @@ export class ManagedCliWorker implements EngineWorker {
   #sequence = 0;
   #tokens: CliTokenUsage = ZERO_TOKENS;
   #result: Extract<CliTranslation, { kind: 'result' }> | undefined;
+  /** The CLI's documented usage-limit event said the account's included usage is exhausted. */
+  #quotaExhausted = false;
   #stderrTail = '';
   #terminating = false;
   #finalizing = false;
@@ -255,6 +257,7 @@ export class ManagedCliWorker implements EngineWorker {
     for (const translation of this.#translator?.translate(parsed) ?? []) {
       switch (translation.kind) {
         case 'event':
+          if (translation.event.kind === 'lifecycle' && translation.event.errorClass === 'quota_exhausted') this.#quotaExhausted = true;
           this.#emitEvent(translation.event);
           break;
         case 'usage':
@@ -280,7 +283,9 @@ export class ManagedCliWorker implements EngineWorker {
     // native-login run reports only a fixed reason.
     const native = this.#options.nativeLogin !== undefined;
     const reason = native
-      ? `${name} ${result && !result.ok ? 'reported a failure' : `exited ${signal ? `on ${signal}` : `with code ${String(code)}`}`}`
+      ? this.#quotaExhausted
+        ? `${name} reported that the account's included usage is exhausted`
+        : `${name} ${result && !result.ok ? 'reported a failure' : `exited ${signal ? `on ${signal}` : `with code ${String(code)}`}`}`
       : result && !result.ok
         ? result.error ?? `${name} reported a failure`
         : `${name} exited ${signal ? `on ${signal}` : `with code ${String(code)}`}${this.#stderrTail.trim() ? `: ${this.#stderrTail.trim()}` : ''}`;

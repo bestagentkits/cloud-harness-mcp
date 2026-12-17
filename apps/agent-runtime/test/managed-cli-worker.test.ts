@@ -366,6 +366,28 @@ describe('managed CLI event translation', () => {
     expect(translator.translate({ type: 'result', subtype: 'error_max_turns', is_error: true })).toMatchObject([{ kind: 'usage' }, { kind: 'result', ok: false, error: 'the CLI run ended with error_max_turns' }]);
   });
 
+  it('reads only the documented exhaustion of Claude Code\'s rate_limit_event as quota exhausted', () => {
+    const translator = claudeCodeEventTranslator();
+    const event = (info: unknown) => translator.translate({ type: 'rate_limit_event', rate_limit_info: info, uuid: 'u', session_id: 's' });
+    expect(event({ status: 'rejected', resetsAt: 1_900_000_000, errorCode: 'credits_required', canUserPurchaseCredits: true })).toEqual([
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'error', errorClass: 'quota_exhausted' } }
+    ]);
+    // Any other rejection cannot be told apart from a short rate limit: backoff, never exhaustion.
+    expect(event({ status: 'rejected', resetsAt: 1_900_000_000 })).toEqual([
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'error', errorClass: 'rate_limit' } }
+    ]);
+    expect(event({ status: 'rejected', errorCode: 'something_new' })).toEqual([
+      { kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'error', errorClass: 'rate_limit' } }
+    ]);
+    // A warning or an allowed request has no threshold to act on, and a malformed record is dropped.
+    expect(event({ status: 'allowed_warning', utilization: 0.95, overageEnabled: false })).toEqual([]);
+    expect(event({ status: 'allowed' })).toEqual([]);
+    expect(event('rejected')).toEqual([]);
+    expect(translator.translate({ type: 'rate_limit_event' })).toEqual([]);
+    // Codex documents no usage-limit event, so its stream never yields exhaustion.
+    expect(codexEventTranslator().translate({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', errorCode: 'credits_required' } })).toEqual([]);
+  });
+
   it('prices CLI tokens with the start record costs and splits text without breaking characters', () => {
     expect(usageFromCliTokens({ input: 1_000_000, output: 500_000, cacheRead: 0, cacheWrite: 0 }, { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }))
       .toEqual({ input: 1_000_000, output: 500_000, cacheRead: 0, cacheWrite: 0, total: 1_500_000, cost: 2 });

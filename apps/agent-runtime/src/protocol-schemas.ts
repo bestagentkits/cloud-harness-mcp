@@ -199,8 +199,9 @@ export const InputRecordSchema = z.discriminatedUnion('type', [
 /** How a model turn ended, from the assistant message's stop reason. */
 export const TurnOutcomeSchema = z.enum(['stop', 'length', 'toolUse', 'error', 'aborted', 'deferred', 'pending', 'unknown']);
 /** Bounded classification of a failed model turn. */
+// `quota_exhausted` comes only from a CLI's documented structured usage-limit event, never from error text.
 export const TurnErrorClassSchema = z.enum([
-  'auth', 'rate_limit', 'budget', 'server', 'timeout', 'network', 'context_length', 'aborted', 'invalid_request', 'other'
+  'auth', 'rate_limit', 'quota_exhausted', 'budget', 'server', 'timeout', 'network', 'context_length', 'aborted', 'invalid_request', 'other'
 ]);
 
 export const SafeEventSchema = z.discriminatedUnion('kind', [

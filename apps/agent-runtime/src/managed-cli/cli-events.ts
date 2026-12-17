@@ -103,15 +103,31 @@ export function codexEventTranslator(): CliEventTranslator {
 }
 
 /**
+ * Claude Code's documented `rate_limit_event` (`SDKRateLimitEvent` in the Agent SDK TypeScript
+ * reference, Claude Code 2.1.181 or later). Only `errorCode: "credits_required"` is documented as a
+ * subscription whose included usage is exhausted; any other rejection cannot be told apart from a
+ * short rate limit, so it is backoff. `allowed` and `allowed_warning` change nothing. `resetsAt` is
+ * not read: its unit is not documented.
+ */
+function claudeCodeRateLimit(record: JsonObject): CliTranslation[] {
+  const info = object(record.rate_limit_info);
+  if (info?.status !== 'rejected') return [];
+  const errorClass = info.errorCode === 'credits_required' ? 'quota_exhausted' : 'rate_limit';
+  return [{ kind: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'error', errorClass } }];
+}
+
+/**
  * Claude Code `claude -p --output-format stream-json --verbose`: a `system`/`init` record, one
  * `assistant` record per model message with its content blocks and usage, `user` records carrying
- * tool results, and a final `result` record with cumulative usage.
+ * tool results, `rate_limit_event` records, and a final `result` record with cumulative usage.
  */
 export function claudeCodeEventTranslator(): CliEventTranslator {
   return {
     translate(line) {
       const record = object(line);
       switch (record?.type) {
+        case 'rate_limit_event':
+          return claudeCodeRateLimit(record);
         case 'system':
           return record.subtype === 'init' ? [{ kind: 'event', event: { kind: 'lifecycle', phase: 'started' } }] : [];
         case 'assistant': {

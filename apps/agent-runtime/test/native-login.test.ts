@@ -130,6 +130,37 @@ describe('managed CLI driver in native-login mode', () => {
     expect(terminal).toMatchObject({ state: 'FAILED' });
     expect(JSON.stringify(captured.records())).not.toContain('sk-secret-login');
   });
+
+  it('reports a documented usage-limit exhaustion as a lifecycle class and a fixed reason, never the CLI\'s text', async () => {
+    const captured = captureOutput();
+    // A stand-in Claude Code that hits its subscription's included usage, as its rate_limit_event documents it.
+    const script = [
+      'const e=(x)=>process.stdout.write(JSON.stringify(x)+"\\n");',
+      'process.stdin.resume();process.stdin.on("end",()=>{',
+      'e({type:"system",subtype:"init"});',
+      'e({type:"rate_limit_event",rate_limit_info:{status:"rejected",resetsAt:1900000000,errorCode:"credits_required"},uuid:"u",session_id:"s"});',
+      'e({type:"result",subtype:"error_during_execution",is_error:true,result:"usage limit for sk-secret-login"});process.exit(1);});'
+    ].join('');
+    const worker = new ManagedCliWorker({
+      output: new BoundedOutput(new JsonlWriter(captured.stream)),
+      redactor: createRedactor(),
+      gatewayBaseUrl: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}/v1`,
+      tmpRoot,
+      nativeLogin: { homeDir: join(tmpRoot, 'native-home'), proxyUrl: PROXY },
+      resolveLaunch: (launch) => ({ ...launch, command: process.execPath, args: ['-e', script] })
+    });
+    worker.receive(start('claude-code'));
+    await worker.completion;
+    const records = captured.records().map((record) => OutputRecordSchema.parse(record));
+    expect(records).toContainEqual(expect.objectContaining({
+      type: 'event', event: { kind: 'lifecycle', phase: 'turn_ended', outcome: 'error', errorClass: 'quota_exhausted' }
+    }));
+    expect(records.find((record) => record.type === 'terminal')).toMatchObject({
+      state: 'FAILED', error: expect.stringContaining('reported that the account\'s included usage is exhausted')
+    });
+    expect(JSON.stringify(captured.records())).not.toContain('sk-secret-login');
+    expect(gatewayHits).toBe(0);
+  });
 });
 
 describe('provider egress proxy', () => {

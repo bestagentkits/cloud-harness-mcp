@@ -358,6 +358,8 @@ type Run = {
 
 function errorClassOf(value: string | undefined): TraceErrorClass | null {
   if (value === undefined) return null;
+  // A provider's usage limit stays a provider throttle in traces, as a provider quota 429 does.
+  if (value === 'quota_exhausted') return 'rate_limit';
   const parsed = TraceErrorClassSchema.safeParse(value);
   return parsed.success ? parsed.data : 'other';
 }

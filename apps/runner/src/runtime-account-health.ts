@@ -63,7 +63,16 @@ export interface AccountTurnSignal {
 }
 
 /** What one reported turn does to health. Exported for the classification fixtures. */
-export type AccountHealthEffect = 'success' | 'throttled' | 'provider-fault' | 'none';
+export type AccountHealthEffect = 'success' | 'throttled' | 'exhausted' | 'provider-fault' | 'none';
+
+/** The connection fields a turn's effect depends on. */
+export type AccountHealthConnection = Pick<AccountConnection, 'connectionId' | 'provider'> & Partial<Pick<AccountConnection, 'authMode'>>;
+
+/**
+ * The one window an exhaustion report stores: account scope, no model and no window length, so it
+ * never replaces a documented window and a later report replaces it.
+ */
+const EXHAUSTION_WINDOW_SECONDS = 0;
 
 const SUCCESS_OUTCOMES = new Set(['stop', 'toolUse', 'length']);
 
@@ -72,6 +81,9 @@ const SUCCESS_OUTCOMES = new Set(['stop', 'toolUse', 'length']);
  * conservatively:
  * - `rate_limit` is throttling: a connection cooldown, never exhaustion. It cannot tell a short rate
  *   limit from a spent quota, so no `remaining: 0` is ever made up from it.
+ * - `quota_exhausted` comes only from a CLI's documented structured usage-limit event (Claude Code's
+ *   `rate_limit_event` with `credits_required`), never from error text: the account's included usage
+ *   is spent.
  * - Only a structured `upstreamStatus` in 500..599 counts toward the provider's breaker, which needs
  *   several runs in a row. The `server` class is a pattern match over free text that cannot tell the
  *   provider from the gateway or an adapter, so it is never counted; nor are `network` and `timeout`.
@@ -85,6 +97,7 @@ export function classifyTurnForHealth(signal: AccountTurnSignal): AccountHealthE
   if (status !== undefined && Number.isInteger(status) && status >= 500 && status <= 599) return 'provider-fault';
   if (signal.errorClass === undefined) return signal.outcome !== undefined && SUCCESS_OUTCOMES.has(signal.outcome) ? 'success' : 'none';
   if (signal.errorClass === 'rate_limit') return 'throttled';
+  if (signal.errorClass === 'quota_exhausted') return 'exhausted';
   return 'none';
 }
 
@@ -249,13 +262,18 @@ export class RuntimeAccountHealth {
    * Everything else changes nothing.
    */
   recordTurn(
-    connection: Pick<AccountConnection, 'connectionId' | 'provider'>, principalId: string, signal: AccountTurnSignal, run: string
+    connection: AccountHealthConnection, principalId: string, signal: AccountTurnSignal, run: string
   ): AccountHealthEffect {
     const effect = classifyTurnForHealth(signal);
     const now = this.now();
     if (effect === 'success') {
       this.database.prepare("DELETE FROM runtime_account_health WHERE (scope = 'provider' AND key = ?) OR (scope = 'connection' AND key = ?)")
         .run(breakerKey(connection, principalId), connection.connectionId);
+      // A turn that went through shows the included usage is no longer spent.
+      this.database.prepare("DELETE FROM runtime_account_quota WHERE connection_id = ? AND scope = 'account' AND model = '' AND window_seconds = ?")
+        .run(connection.connectionId, EXHAUSTION_WINDOW_SECONDS);
+    } else if (effect === 'exhausted') {
+      return this.recordExhaustion(connection, now) ? effect : 'none';
     } else if (effect === 'throttled') {
       const failures = this.failures('connection', connection.connectionId, now, run);
       const delay = Math.min(this.policy.cooldownMaxMs, this.policy.cooldownBaseMs * 2 ** Math.min(failures - 1, 30));
@@ -266,6 +284,20 @@ export class RuntimeAccountHealth {
       this.write('provider', key, failures, now, run, failures >= this.policy.breakerThreshold ? now + this.policy.breakerOpenMs : 0);
     }
     return effect;
+  }
+
+  /**
+   * Stores a reported exhaustion as quota evidence. The report comes from the agent container, which
+   * runs repository code, so only a native-subscription connection takes it: such a connection is
+   * personal and never granted, so the report can only refuse its own principal's next spawns on it.
+   * The reset time is unknown, so the evidence refuses until it goes stale and no window is assumed.
+   */
+  private recordExhaustion(connection: AccountHealthConnection, now: number): boolean {
+    if (connection.authMode !== 'native-subscription') return false;
+    return this.recordObservation({
+      connectionId: connection.connectionId, scope: 'account', model: null, windowType: 'unknown', windowSeconds: null,
+      used: null, remaining: 0, unit: 'unknown', resetAt: null, source: 'cli-status', observedAt: now, freshness: 'fresh', confidence: 'high'
+    });
   }
 
   /** Drops a revoked or deleted connection's cooldown and quota; provider health is shared and kept. */
