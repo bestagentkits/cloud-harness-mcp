@@ -21,6 +21,7 @@ import {
 import { emitAgentTerminalEvent, withEventSavepoint } from './event-outbox.js';
 import { PI_DEFAULT_RUNTIME, PI_SESSION_HOSTS, runtimeStoreKindsOf } from './agent-runtime-adapter.js';
 import type { EffectPreEntry } from './agent-effect-reconciler.js';
+import { receiptPredecessors } from './agent-governance/command-broker.js';
 
 const EFFECT_PRE_ENTRIES: ReadonlySet<string> = new Set<EffectPreEntry>(['file', 'directory', 'absent']);
 
@@ -112,12 +113,17 @@ export type AgentMessageRecord = {
   runnerEpoch: number;
   idempotencyKey: string;
   payloadHash: string;
-  mode: AgentMessageMode;
+  mode: AgentCommandKind;
   state: AgentMessageDeliveryState;
   createdAt: number;
   updatedAt: number;
   error: string | null;
+  /** The runner's request id the engine answers by; null until the command is sent. */
+  requestId: string | null;
 };
+
+/** A lifecycle command a receipt records: a message's mode, or a cancel. */
+export type AgentCommandKind = AgentMessageMode | 'cancel';
 
 export type AgentEffectState = 'INTENT' | 'DISPATCHED' | 'APPLIED' | 'REJECTED' | 'UNKNOWN';
 
@@ -388,11 +394,12 @@ type MessageRow = {
   runner_epoch: number;
   idempotency_key: string;
   payload_hash: string;
-  mode: AgentMessageMode;
+  mode: AgentCommandKind;
   state: AgentMessageDeliveryState;
   created_at: number;
   updated_at: number;
   error: string | null;
+  request_id: string | null;
 };
 
 type UsageRow = {
@@ -468,6 +475,13 @@ function agentFromRow(row: AgentRow): AgentRecord {
   };
 }
 
+/** The key of an agent generation's cancel receipt. `#` is outside the caller key alphabet, so no message key collides. */
+export function cancelReceiptKey(generation: number): string {
+  return `#cancel:${generation}`;
+}
+
+const RUN_ENDED_RECEIPT_ERROR = 'the run ended before the engine reported the command applied';
+
 function messageFromRow(row: MessageRow): AgentMessageRecord {
   return {
     ownerId: row.owner_id,
@@ -481,7 +495,8 @@ function messageFromRow(row: MessageRow): AgentMessageRecord {
     state: row.state,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    error: row.error
+    error: row.error,
+    requestId: row.request_id ?? null
   };
 }
 
@@ -1125,6 +1140,8 @@ export class AgentStateRepository {
     idempotencyKey: string;
     payloadHash: string;
     mode: AgentMessageMode;
+    /** The request id the message is sent under, so the engine's receipt finds it. */
+    requestId?: string | undefined;
     now: number;
   }): { replayed: boolean; message: AgentMessageRecord } {
     return immediate(this.database, () => {
@@ -1156,9 +1173,9 @@ export class AgentStateRepository {
         throw new HarnessError('LIMIT_EXCEEDED', 'workspace agent lifetime record capacity is exhausted', 429, false);
       }
       this.database.prepare(`INSERT INTO agent_messages
-        (owner_id, workspace_id, agent_id, agent_generation, runner_epoch, idempotency_key, payload_hash, mode, state, created_at, updated_at, error)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, NULL)`)
-        .run(input.ownerId, input.workspaceId, input.agentId, input.generation, (input as { runtimeEpoch?: number }).runtimeEpoch ?? 1, input.idempotencyKey, input.payloadHash, input.mode, input.now, input.now);
+        (owner_id, workspace_id, agent_id, agent_generation, runner_epoch, idempotency_key, payload_hash, mode, state, created_at, updated_at, error, request_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, NULL, ?)`)
+        .run(input.ownerId, input.workspaceId, input.agentId, input.generation, (input as { runtimeEpoch?: number }).runtimeEpoch ?? 1, input.idempotencyKey, input.payloadHash, input.mode, input.now, input.now, input.requestId ?? null);
       this.database.prepare(`UPDATE agent_workspace_admission SET lifetime_records=lifetime_records+1, updated_at=?
         WHERE owner_id=? AND workspace_id=? AND message_open=1`)
         .run(input.now, input.ownerId, input.workspaceId);
@@ -1175,7 +1192,7 @@ export class AgentStateRepository {
     agentId: string;
     generation: number;
     idempotencyKey: string;
-    expectedState: 'RESERVED';
+    expectedState: AgentMessageDeliveryState;
     state: Exclude<AgentMessageDeliveryState, 'RESERVED'>;
     now: number;
     error?: string | null;
@@ -1193,6 +1210,75 @@ export class AgentStateRepository {
     return messageFromRow(row);
   }
 
+
+  /**
+   * Records what an engine reported about a command it was sent, found by the runner's request id
+   * within the agent generation. Only a move the receipt state machine allows is applied, so a
+   * settled receipt stays settled. Returns the receipt, or undefined when nothing moved.
+   */
+  recordEngineReceipt(input: {
+    ownerId: string;
+    workspaceId: string;
+    agentId: string;
+    generation: number;
+    requestId: string;
+    state: 'ACKNOWLEDGED' | 'APPLIED' | 'REJECTED';
+    error?: string | null;
+    now: number;
+  }): AgentMessageRecord | undefined {
+    const from = receiptPredecessors(input.state);
+    const result = this.database.prepare(`UPDATE agent_messages SET state=?, updated_at=?, error=COALESCE(?, error)
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? AND request_id=?
+        AND state IN (${from.map(() => '?').join(', ')})`)
+      .run(input.state, input.now, input.error ?? null, input.ownerId, input.workspaceId, input.agentId, input.generation, input.requestId, ...from);
+    if (result.changes !== 1) return undefined;
+    const row = this.database.prepare(`SELECT * FROM agent_messages
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? AND request_id=?`)
+      .get(input.ownerId, input.workspaceId, input.agentId, input.generation, input.requestId) as MessageRow;
+    return messageFromRow(row);
+  }
+
+  /**
+   * Reserves the cancel receipt of one agent generation, keyed by the generation, so a repeated
+   * cancel finds the same receipt instead of minting another. Returns the receipt either way.
+   */
+  reserveCancelReceipt(input: { ownerId: string; workspaceId: string; agentId: string; generation: number; runtimeEpoch: number; requestId: string; now: number }): AgentMessageRecord {
+    const key = cancelReceiptKey(input.generation);
+    this.database.prepare(`INSERT OR IGNORE INTO agent_messages
+      (owner_id, workspace_id, agent_id, agent_generation, runner_epoch, idempotency_key, payload_hash, mode, state, created_at, updated_at, error, request_id)
+      VALUES (?, ?, ?, ?, ?, ?, 'cancel', 'cancel', 'RESERVED', ?, ?, NULL, ?)`)
+      .run(input.ownerId, input.workspaceId, input.agentId, input.generation, input.runtimeEpoch, key, input.now, input.now, input.requestId);
+    return messageFromRow(this.database.prepare(`SELECT * FROM agent_messages
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND idempotency_key=?`)
+      .get(input.ownerId, input.workspaceId, input.agentId, key) as MessageRow);
+  }
+
+  /** The cancel receipt of an agent generation, when an owner cancel reserved one. */
+  cancelReceipt(ownerId: string, workspaceId: string, agentId: string, generation: number): AgentMessageRecord | undefined {
+    const row = this.database.prepare(`SELECT * FROM agent_messages
+      WHERE owner_id=? AND workspace_id=? AND agent_id=? AND idempotency_key=?`)
+      .get(ownerId, workspaceId, agentId, cancelReceiptKey(generation)) as MessageRow | undefined;
+    return row ? messageFromRow(row) : undefined;
+  }
+
+  /**
+   * Settles every receipt of a finished run that is not final yet. A cancel receipt is applied when
+   * the run ended cancelled; anything else was never shown applied, so it is unknown and not resent.
+   */
+  settleRunReceipts(input: { ownerId: string; workspaceId: string; agentId: string; generation: number; cancelled: boolean; now: number }): void {
+    const open = receiptPredecessors('UNKNOWN');
+    const placeholders = open.map(() => '?').join(', ');
+    immediate(this.database, () => {
+      if (input.cancelled) {
+        this.database.prepare(`UPDATE agent_messages SET state='APPLIED', updated_at=?
+          WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? AND mode='cancel' AND state IN (${placeholders})`)
+          .run(input.now, input.ownerId, input.workspaceId, input.agentId, input.generation, ...open);
+      }
+      this.database.prepare(`UPDATE agent_messages SET state='UNKNOWN', updated_at=?, error=?
+        WHERE owner_id=? AND workspace_id=? AND agent_id=? AND agent_generation=? AND state IN (${placeholders})`)
+        .run(input.now, RUN_ENDED_RECEIPT_ERROR, input.ownerId, input.workspaceId, input.agentId, input.generation, ...open);
+    });
+  }
 
   /**
    * Adds usage to an agent. With `fence`, usage from a stale writer (an earlier runner epoch or
@@ -1755,10 +1841,11 @@ export class AgentStateRepository {
       this.database.prepare(`UPDATE agents SET spawn_admission_open=0, message_admission_open=0
         WHERE owner_id=? AND workspace_id=? AND workspace_generation=? AND status IN ('SPAWNING','RUNNING','CANCELLING')`)
         .run(ownerId, workspaceId, workspaceGeneration);
+      // The engine that held these commands is gone, so none can still be acknowledged or applied.
       this.database.prepare(`UPDATE agent_messages SET state='UNKNOWN', updated_at=?, error='runner restart interrupted delivery'
         WHERE owner_id=? AND workspace_id=? AND agent_generation IN (
           SELECT generation FROM agents WHERE owner_id=? AND workspace_id=? AND workspace_generation=?
-        ) AND state='RESERVED'`)
+        ) AND state IN ('RESERVED', 'SENT', 'ACKNOWLEDGED')`)
         .run(now, ownerId, workspaceId, ownerId, workspaceId, workspaceGeneration);
       this.database.prepare(`UPDATE agent_effects SET state='UNKNOWN', updated_at=?
         WHERE owner_id=? AND workspace_id=? AND agent_generation IN (

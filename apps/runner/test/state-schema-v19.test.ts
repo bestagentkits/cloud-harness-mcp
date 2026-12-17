@@ -65,11 +65,11 @@ describe('state schema v19', () => {
   it('accepts the managed CLI engines, keeps rejecting unknown ones, and is idempotent', () => {
     const { store } = open();
     try {
-      expect(schemaVersion(store.database)).toBe(19);
+      expect(schemaVersion(store.database)).toBe(20);
       expect(agentsSql(store.database)).toContain("'codex', 'claude-code'");
       const indexes = agentIndexes(store.database);
       migratePrincipalSchema(store.database);
-      expect(schemaVersion(store.database)).toBe(19);
+      expect(schemaVersion(store.database)).toBe(20);
       expect(agentIndexes(store.database)).toEqual(indexes);
       const ids = seed(store);
       reserve(ids, CODEX_AGENT, 'codex');
@@ -95,7 +95,7 @@ describe('state schema v19', () => {
     store.close();
     const reopened = new StateStore(path);
     try {
-      expect(schemaVersion(reopened.database)).toBe(19);
+      expect(schemaVersion(reopened.database)).toBe(20);
       expect(agentIndexes(reopened.database)).toEqual(indexes);
       expect((reopened.database.prepare('SELECT runtime FROM agents WHERE id=?').get(PI_AGENT) as { runtime: string }).runtime).toBe('pi-durable');
       expect((reopened.database.prepare('SELECT count(*) as count FROM agent_sessions').get() as { count: number }).count).toBe(childRows);
@@ -114,7 +114,7 @@ describe('state schema v19', () => {
       expect(() => downgradeStateSchemaToV18(store.database)).toThrow(/managed CLI runtime exist/);
       // A deeper downgrade refuses before stepping down from the head.
       expect(() => downgradeStateSchemaToV16(store.database)).toThrow(/managed CLI runtime exist/);
-      expect(schemaVersion(store.database)).toBe(19);
+      expect(schemaVersion(store.database)).toBe(20);
       downgradeStateSchemaToV18(store.database, true);
       expect(schemaVersion(store.database)).toBe(18);
       expect((store.database.prepare('SELECT runtime FROM agents WHERE id=?').get(CODEX_AGENT) as { runtime: string }).runtime).toBe('pi-coding');

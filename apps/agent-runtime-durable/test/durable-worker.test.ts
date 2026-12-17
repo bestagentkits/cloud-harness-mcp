@@ -176,6 +176,40 @@ describe('durable worker', () => {
     expect(records).toContainEqual(expect.objectContaining({ type: 'tool_cancel' }));
   });
 
+  it('acknowledges a follow-up when the session admits it and reports it applied once it settles', async () => {
+    let started: (() => void) | undefined;
+    const toolStarted = new Promise<void>((resolve) => { started = resolve; });
+    let release: (() => void) | undefined;
+    const { worker, records, terminal } = await run(startRecord(), [
+      fauxAssistantMessage(fauxToolCall('files_read', { path: 'README.md' }, { id: 'call-1' }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage('Read it.'),
+      fauxAssistantMessage('Here is the summary.')
+    ], (request, deliver) => {
+      release = () => deliver({ type: 'tool_result', requestId: request.requestId as string, final: true, isError: false, content: [{ type: 'text', text: '# Project' }] });
+      started?.();
+    });
+    await toolStarted;
+    worker.receive({ type: 'message', requestId: 'message-1', behavior: 'followUp', text: 'then summarize' });
+    release?.();
+    expect((await terminal).state).toBe('SUCCEEDED');
+    await worker.completion;
+    expect(records.filter((record) => record.type === 'command_receipt')).toEqual([
+      { type: 'command_receipt', requestId: 'message-1', state: 'acknowledged' },
+      { type: 'command_receipt', requestId: 'message-1', state: 'applied' }
+    ]);
+  });
+
+  it('acknowledges a cancel before it stops the run', async () => {
+    let started: (() => void) | undefined;
+    const toolStarted = new Promise<void>((resolve) => { started = resolve; });
+    const { worker, records, terminal } = await run(startRecord(), [
+      fauxAssistantMessage(fauxToolCall('files_read', { path: 'README.md' }, { id: 'call-1' }), { stopReason: 'toolUse' })
+    ], () => started?.());
+    await toolStarted;
+    worker.receive({ type: 'cancel', requestId: 'cancel-1', reason: 'caller cancelled' });
+    expect((await terminal).state).toBe('CANCELLED');
+    expect(records).toContainEqual({ type: 'command_receipt', requestId: 'cancel-1', state: 'acknowledged' });
+  });
   it('marks a reply cut off by the token limit as limit exceeded', async () => {
     const { terminal } = await run(startRecord(), [fauxAssistantMessage('partial', { stopReason: 'length' })], () => undefined);
     expect((await terminal).state).toBe('LIMIT_EXCEEDED');

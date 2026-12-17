@@ -129,6 +129,7 @@ export type DurableOutputRecord =
   | { type: 'event'; sequence: number; event: SafeEvent }
   | { type: 'tool_request'; requestId: string; toolCallId: string; operation: ProxyOperation; input: unknown }
   | { type: 'tool_cancel'; requestId: string; reason?: string }
+  | { type: 'command_receipt'; requestId: string; state: 'acknowledged' | 'applied' | 'rejected'; reason?: string }
   | { type: 'usage'; sequence: number; usage: Usage };
 
 export interface DurableRedactor {

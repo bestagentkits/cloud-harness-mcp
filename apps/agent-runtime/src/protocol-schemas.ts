@@ -267,8 +267,21 @@ export const SessionMessageRecordSchema = z.object({
   message: SessionMessageSchema
 }).strict();
 
+/**
+ * What the engine can prove about one lifecycle command (message or cancel) the runner sent it, by the
+ * runner's request id: it took the command into its own queue, the command reached the model, or the
+ * engine refused it. The reason is fixed engine text, never the message itself.
+ */
+export const CommandReceiptRecordSchema = z.object({
+  type: z.literal('command_receipt'),
+  requestId: RequestIdSchema,
+  state: z.enum(['acknowledged', 'applied', 'rejected']),
+  reason: z.string().max(512).optional()
+}).strict();
+
 export const OutputRecordSchema = z.discriminatedUnion('type', [
   EventRecordSchema,
+  CommandReceiptRecordSchema,
   ToolRequestRecordSchema,
   ToolCancelRecordSchema,
   UsageRecordSchema,
@@ -287,6 +300,7 @@ export type TerminalState = z.infer<typeof TerminalStateSchema>;
 export type OutputRecord = z.infer<typeof OutputRecordSchema>;
 
 export type MessageRecord = z.infer<typeof MessageRecordSchema>;
+export type CommandReceiptRecord = z.infer<typeof CommandReceiptRecordSchema>;
 export type SessionMessageRecord = z.infer<typeof SessionMessageRecordSchema>;
 export type StorageRequestRecord = z.infer<typeof StorageRequestRecordSchema>;
 export type StorageResponseRecord = z.infer<typeof StorageResponseRecordSchema>;
