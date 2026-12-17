@@ -814,6 +814,24 @@ provider's own header when it has one and falls back to
 the variable is needed only for a Custom route to a provider that asks for a
 session header, and setting it never changes the header OpenCode Go receives.
 
+## Model gateway pre-commit failover
+
+`MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED` (default `false`) is the owner
+opt-in for [ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md)
+section 6. On, a lease may name ordered failover profiles, and a request that
+the provider refused with 401, 429 or a 5xx before any byte reached the agent
+moves to the next one; after the first committed byte nothing is retried. Off,
+a lease naming failover profiles is refused and every request makes one
+upstream attempt. The candidate rules, the attempt cap and the statuses are
+owned by
+[`apps/model-gateway/src/lease-registry.ts`](../apps/model-gateway/src/lease-registry.ts)
+and [`apps/model-gateway/src/gateway.ts`](../apps/model-gateway/src/gateway.ts).
+The runner issues no failover profiles yet: no model profile binds a pool, and
+the gateway cannot pay with another account's credential until
+[#868](https://github.com/bestagentkits/cloud-harness-mcp/issues/868). So
+turning the flag on changes no request today. Production Compose forwards it
+into the gateway container, which reads it at start.
+
 ## Optional GitHub App repository access
 
 The same GitHub App settings also govern authenticated fetch, pull, and push.
@@ -1112,7 +1130,7 @@ Session persistence is an opt-in:
 | `AGENT_CODEX_NATIVE_LOGIN_ENABLED` | `false` | Owner opt-in for the native subscription login exception ([security model](security-model.md#native-subscription-login-the-second-owner-opt-in-credential-exception), ADR 0016 section 1a) for Codex. It requires `AGENT_CODEX_RUNTIME_ENABLED`. On, `agent_spawn.accountConnectionId` may name the caller's own signed-in native connection. That connection's credential home is then mounted into that agent's container only, and the container reaches only the provider's hosts through an attested per-agent proxy. Off, such spawns are refused with `FEATURE_DISABLED`. Leave it off until ADR 0016's open questions are closed for the pinned CLI version. Read at runner start. |
 | `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED` | `false` | The same opt-in for Claude Code. It requires `AGENT_CLAUDE_CODE_RUNTIME_ENABLED`. |
 | `AGENT_RUNTIME_ACCOUNT_GRANTS_ENABLED` | `false` | Owner opt-in for member grants on organization runtime accounts ([security model](security-model.md#runtime-account-ownership-and-member-grants), ADR 0016 section 2). On, the owner of an organization account may grant it to a member for one of the owner's projects, and the runner's credential broker honours that grant. The key still stays in the runner. Off, no organization account or grant can be created and an existing grant is not honoured, while revoking a grant or removing a member always works. No run can pay with an organization account yet, because the Model Gateway pays with the run's model profile credential; with account admission on, a grant passes the grant check and is then refused at compatibility. Read at runner start. |
-| `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` | `false` | Owner opt-in for quota-aware runtime account admission ([ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md) section 4; [MCP API](mcp-api.md#runtime-accounts-and-admission)). On, every `agent_spawn.accountConnectionId` passes the ordered account checks after the engine is admitted and before anything is reserved, `accountConnectionId` may also name an API-key account that is the stored credential of the selected model profile, and each admitted run pins its account, grant revision and project, so revoking a grant ends only that project's runs. On, it also keeps each account's upstream health from the model turns of its admitted runs: a reported rate limit cools that account down, repeated upstream server errors open that provider's circuit for the principal whose runs reported them, and both refuse new admissions until they end ([MCP API](mcp-api.md#runtime-accounts-and-admission)). Off keeps the native-login-only behaviour and writes nothing. It needs `MODEL_CREDENTIAL_KEYRING`. Read at runner start. |
+| `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` | `false` | Owner opt-in for quota-aware runtime account admission ([ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md) section 4; [MCP API](mcp-api.md#runtime-accounts-and-admission)). On, every `agent_spawn.accountConnectionId` passes the ordered account checks after the engine is admitted and before anything is reserved, `accountConnectionId` may also name an API-key account that is the stored credential of the selected model profile, and each admitted run pins its account, grant revision and project, so revoking a grant ends only that project's runs. On, it also keeps each account's upstream health from the model turns of its admitted runs: a reported rate limit cools that account down, repeated provider server errors that the Model Gateway itself received on those runs' leases open that provider's circuit for the runs' principal, and both refuse new admissions until they end ([MCP API](mcp-api.md#runtime-accounts-and-admission)). Off keeps the native-login-only behaviour and writes nothing. It needs `MODEL_CREDENTIAL_KEYRING`. Read at runner start. |
 | `AGENT_NATIVE_LOGIN_HOME_ROOT` | `/var/lib/cloud-harness/runtime-homes` | Where the runner keeps per-connection native credential homes. It must be an absolute path without commas. The runner bind-mounts a home into an agent container by host path, so the host and runner paths must be equal; `compose.yaml` mounts it into the runner alone at the same path. A custom value must therefore be set where Compose interpolates it (the shell or the project `.env`), not only in the runner's env file. It holds provider logins: keep it out of backups you share and remove it with the connection data. Compose always mounts it; the runner writes to it only while a native login flag is on. |
 | `AGENT_NATIVE_LOGIN_EGRESS_NETWORK` | `cloud-harness-native-login-egress` | The Docker bridge that the runner creates and attests for native-login egress proxies. Nothing else joins it. |
 | `AGENT_AUTONOMY_ENABLED` | `false` | Runner owner switch for the autonomous-agent surface of [ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md). On, `agent_result` reports the runner's verdict on an agent. Off, it is refused with `NOT_SUPPORTED`, and nothing else changes. The runner reads it only at start, so changing it needs a runner restart. |

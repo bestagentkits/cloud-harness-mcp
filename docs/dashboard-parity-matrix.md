@@ -885,6 +885,11 @@ run's record (CLI version, adapter revision, credential mode and account) from
   in the Run agent dialog, but the state itself is not shown on any page and
   no MCP tool returns it. Both surfaces belong to ADR 0016 phase 7 on
   [#717](https://github.com/bestagentkits/cloud-harness-mcp/issues/717).
+  That includes the provider circuit the Model Gateway's relayed upstream
+  statuses now open, and the gateway's pre-commit failover attempts, which
+  appear only in the gateway log and leave no run state to show.
+  `MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED` is an instance environment key,
+  so it gets no Dashboard control.
 
 No login or token ever reaches the browser.
 

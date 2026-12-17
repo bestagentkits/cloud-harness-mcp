@@ -3130,10 +3130,26 @@ self-reported and bounds their blast radius to the principal's own spawns:
 - Health only refuses new admissions with retryable reasons. It never stops a
   running agent, never marks an account signed out or revoked, and never
   decides which identity pays.
-- The circuit counts only a structured upstream status relayed by the Model
-  Gateway, never an error class matched from text, and never the gateway's own
-  refusals. The gateway does not relay that status yet, so the circuit cannot
-  open in this release.
+- The circuit counts only a provider 5xx status the Model Gateway itself
+  received on the run's lease. The runner reads it over the gateway control
+  socket after a failed turn
+  ([`agent-gateway-control.ts`](../apps/runner/src/agent-gateway-control.ts)),
+  so it never comes from the agent container: an error class matched from
+  text, a status the agent claims and the gateway's own refusals never count.
+  Repository code can still trigger real provider errors with its own
+  requests, or withhold the failed turn that prompts the read, but either one
+  affects only its own principal's circuit. The gateway keeps the last 32
+  such statuses per lease, as numbers with a profile id, and no provider text.
+- With `MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED` on, a lease may name up to
+  two failover profiles, each paid by a different credential on the same
+  route. A request moves to the next one only when the provider refused it
+  (401, 429 or a 5xx) before any byte reached the agent. The discarded
+  answer is never forwarded, and each credential is still sent only to its
+  own profile's upstream and checked against that answer. Each attempt is
+  reserved on the same lease, so a failover never resets the budget, and the
+  gateway already refuses provider-stateful references
+  (`previous_response_id`, `conversation`), so none is replayed on another
+  account. Only the runner can name failover profiles, and it names none yet.
 - Health rows hold identifiers, counts and timestamps only, no provider text
   or secret, and are capped. A live cooldown, open circuit or exhausted quota
   window is never evicted to make room; a new signal is dropped instead.
