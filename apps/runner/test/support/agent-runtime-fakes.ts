@@ -6,7 +6,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { vi } from 'vitest';
 import { RunnerAgentsConfigSchema, type AgentProxyOperation, type AgentStatus, type RunnerAgentsConfig, type RunnerResponse } from '@cloud-harness/contracts';
 import { AgentManager, type AgentManagerDependencies } from '../../src/agent-manager.js';
-import type { AgentGatewayControl, AgentLeaseGrant, AgentLeaseRevocation, AgentLeaseSettlement } from '../../src/agent-gateway-control.js';
+import type { AgentGatewayControl, AgentLeaseGrant, AgentLeaseRevocation, AgentLeaseSettlement, AgentUpstreamFaults } from '../../src/agent-gateway-control.js';
 import type { AgentLaunchSpec, AgentLauncher, AgentRuntimeProcess } from '../../src/agent-launcher.js';
 import { AgentStateRepository } from '../../src/agent-state-repository.js';
 import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter, type AgentRuntimeSession } from '../../src/agent-runtime-adapter.js';
@@ -65,6 +65,16 @@ export class ScriptedGateway implements AgentGatewayControl {
   }
 
   async cancelAndDrain(): Promise<void> {}
+
+  /** Provider faults the gateway recorded, by lease id; every read is logged in `faultReads`. */
+  readonly faults = new Map<string, AgentUpstreamFaults['faults']>();
+  readonly faultReads: Array<{ leaseId: string; after: number }> = [];
+
+  async upstreamFaults(leaseId: string, after: number): Promise<AgentUpstreamFaults> {
+    this.faultReads.push({ leaseId, after });
+    const faults = this.faults.get(leaseId) ?? [];
+    return { sequence: faults.at(-1)?.sequence ?? 0, faults: faults.filter((fault) => fault.sequence > after) };
+  }
 }
 
 export function settlementOf(leaseId: string, overrides: ScriptedSettlement = {}): AgentLeaseSettlement {
@@ -137,6 +147,8 @@ export type ScriptedTurn = {
   usage?: CumulativeUsage;
   /** Emits an auto-retry notice after the turn, as the runtime does before retrying a failed call. */
   retryNotice?: boolean;
+  /** An upstream status the agent claims on its turn end; the runner must ignore it. */
+  claimedUpstreamStatus?: number;
 };
 
 /** Builds the protocol records the runtime emits for one model turn, in the runtime's order. */
@@ -161,7 +173,8 @@ export class RecordScript {
     this.event({
       kind: 'lifecycle', phase: 'turn_ended',
       ...(turn.outcome === undefined ? {} : { outcome: turn.outcome }),
-      ...(turn.errorClass === undefined ? {} : { errorClass: turn.errorClass })
+      ...(turn.errorClass === undefined ? {} : { errorClass: turn.errorClass }),
+      ...(turn.claimedUpstreamStatus === undefined ? {} : { upstreamStatus: turn.claimedUpstreamStatus })
     });
     if (turn.usage) this.lastUsage = turn.usage;
     this.records.push({ type: 'usage', sequence: ++this.sequence, usage: usageRecord(this.lastUsage) });

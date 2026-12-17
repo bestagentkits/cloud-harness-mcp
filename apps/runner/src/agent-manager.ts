@@ -159,6 +159,13 @@ export interface AgentAccountAdmissionPort {
   admittedConnectionIds?(ownerId: string, agentIds: readonly string[]): Map<string, string>;
   /** Feeds a model turn's bounded end of an admitted run into its account's upstream health. */
   observeTurn?(ownerId: string, agentId: string, generation: number, signal: { outcome: string | undefined; errorClass: string | undefined }): void;
+  /**
+   * Feeds provider 5xx statuses the Model Gateway itself received for an admitted run into its
+   * account's provider breaker. They come from the gateway over the control socket, never from the
+   * agent, so repository code in the agent container cannot forge them. `read` is called only for
+   * an admitted run, so other runs cost no gateway round trip.
+   */
+  relayUpstreamStatuses?(ownerId: string, agentId: string, generation: number, read: () => Promise<readonly number[]>): Promise<void>;
 }
 
 /** Run records and admitted accounts of a listed page, read once for the whole page. */
@@ -166,6 +173,11 @@ type RunRecordPage = { records: Map<string, AgentRunRecord>; admitted: Map<strin
 
 /** How long the launch dialog's engine views are reused, so a burst of reads probes the agent image once. */
 export const LAUNCH_OPTIONS_TTL_MS = 30_000;
+
+/** Turn outcomes that end a model turn normally; such a turn triggers no provider-fault read. */
+const SUCCESSFUL_TURN_OUTCOMES: ReadonlySet<string> = new Set(['stop', 'toolUse', 'length']);
+/** Runs whose provider-fault read position is remembered; the oldest is forgotten beyond this. */
+const MAX_UPSTREAM_FAULT_CURSORS = 1_024;
 
 /** The cleanup reason of an agent ended because its admitted runtime account or grant was revoked. */
 export const ACCOUNT_REVOKED_REASON = 'the runtime account or grant this agent was admitted on was revoked';
@@ -652,6 +664,8 @@ export class AgentManager {
   private readonly parks: AgentParkStore;
   /** Resumes of parked agents in flight, by parked agent id, so a decision and the reconciler never race. */
   private readonly resuming = new Map<string, Promise<void>>();
+  /** Per run (`agentId:generation`), how far the gateway's provider-fault log was read; bounded. */
+  private readonly upstreamFaultCursors = new Map<string, { leaseId: string; after: number; reading: boolean }>();
   private lastParkReconcileAt = 0;
   constructor(
     private readonly config: RunnerAgentsConfig,
@@ -3635,13 +3649,55 @@ export class AgentManager {
     if (!observe || typeof event !== 'object' || event === null) return;
     const { kind, phase, outcome, errorClass } = event as Record<string, unknown>;
     if (kind !== 'lifecycle' || phase !== 'turn_ended') return;
+    // Only these two fields are read: anything else in the event, such as an upstream status the
+    // agent claims, is ignored. Provider statuses come from the gateway below.
+    const signal = {
+      outcome: typeof outcome === 'string' ? outcome : undefined,
+      errorClass: typeof errorClass === 'string' ? errorClass : undefined
+    };
     try {
-      observe(record.ownerId, record.id, record.generation, {
-        outcome: typeof outcome === 'string' ? outcome : undefined,
-        errorClass: typeof errorClass === 'string' ? errorClass : undefined
-      });
+      observe(record.ownerId, record.id, record.generation, signal);
     } catch {
       // Health is advisory for later admissions; the run continues.
+    }
+    // A successful turn needs no read; the agent can only withhold faults from its own principal's breaker.
+    if (signal.outcome !== undefined && SUCCESSFUL_TURN_OUTCOMES.has(signal.outcome) && signal.errorClass === undefined) return;
+    void this.relayUpstreamFaults(record);
+  }
+
+  /**
+   * Reads the provider 5xx statuses the gateway recorded on the run's lease since the last read
+   * and feeds those of the run's own profile into its account's breaker. One read per run at a
+   * time; a failed read is dropped, as health is advisory. Re-reading an entry is harmless,
+   * because the breaker counts each run at most once.
+   */
+  private async relayUpstreamFaults(record: AgentRecord): Promise<void> {
+    const relay = this.dependencies.accountAdmission?.relayUpstreamStatuses;
+    const readFaults = this.gateway.upstreamFaults?.bind(this.gateway);
+    if (!relay || !readFaults) return;
+    const key = `${record.id}:${record.generation}`;
+    const leaseId = record.gatewayLeaseId;
+    const cursor = this.upstreamFaultCursors.get(key);
+    if (cursor?.reading) return;
+    const after = cursor?.leaseId === leaseId ? cursor.after : 0;
+    this.upstreamFaultCursors.delete(key);
+    this.upstreamFaultCursors.set(key, { leaseId, after, reading: true });
+    if (this.upstreamFaultCursors.size > MAX_UPSTREAM_FAULT_CURSORS) {
+      const oldest = this.upstreamFaultCursors.keys().next().value;
+      if (oldest !== undefined) this.upstreamFaultCursors.delete(oldest);
+    }
+    let next = after;
+    try {
+      await relay(record.ownerId, record.id, record.generation, async () => {
+        const result = await readFaults(leaseId, after);
+        next = Math.max(after, result.sequence);
+        // Faults of another profile on the lease (a failover target) belong to another account.
+        return result.faults.filter((fault) => fault.profileId === record.profileId).map((fault) => fault.status);
+      });
+    } catch {
+      // The gateway may be restarting; the next failed turn reads again.
+    } finally {
+      if (this.upstreamFaultCursors.has(key)) this.upstreamFaultCursors.set(key, { leaseId, after: next, reading: false });
     }
   }
 

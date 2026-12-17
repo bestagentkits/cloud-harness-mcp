@@ -85,8 +85,19 @@ export async function startControlServer(options: {
             const profileId = typeof command.profileId === 'string' ? command.profileId : '';
             const profile = registry.profiles.get(profileId) ?? config.profiles.get(profileId);
             if (!profile) throw new Error('unknown profile');
-            const lease = leases.issue(command as unknown as LeaseIssueInput, profile);
+            const lease = leases.issue(command as unknown as LeaseIssueInput, profile, {
+              enabled: config.preCommitFailover === true,
+              resolve: (id) => registry.profiles.get(id) ?? config.profiles.get(id)
+            });
             send(socket, { ok: true, lease, gatewayBootId: registry.gatewayBootId });
+          } else if (command.operation === 'upstream_faults') {
+            // Provider 5xx statuses the gateway itself received on one lease, for the runner's
+            // provider breaker. Nothing the agent sends can add to them.
+            if (typeof command.leaseId !== 'string') throw new Error('invalid leaseId');
+            const after = command.after ?? 0;
+            if (typeof after !== 'number' || !Number.isSafeInteger(after) || after < 0) throw new Error('invalid after');
+            const read = leases.upstreamFaultsFor(command.leaseId, after);
+            send(socket, { ok: true, gatewayBootId: registry.gatewayBootId, known: read !== undefined, sequence: read?.sequence ?? 0, faults: read?.faults ?? [] });
           } else if (command.operation === 'revoke') {
             if (typeof command.leaseId !== 'string') throw new Error('invalid leaseId');
             // revokeLease drains in-flight requests before returning, so the settlement

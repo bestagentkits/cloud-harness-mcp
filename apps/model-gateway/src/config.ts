@@ -379,7 +379,10 @@ export async function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): P
 
   const controlSocket = env.MODEL_GATEWAY_CONTROL_SOCKET ?? '/tmp/model-gateway-control.sock';
   const sessionHeader = parseSessionHeader(env.MODEL_GATEWAY_SESSION_HEADER);
+  const failover = env.MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED ?? '';
+  if (!['', 'true', 'false'].includes(failover)) throw new Error('MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED must be true or false');
   return {
+    preCommitFailover: failover === 'true',
     mode,
     host: env.MODEL_GATEWAY_HOST ?? '0.0.0.0',
     port: integer(Number(env.MODEL_GATEWAY_PORT ?? '3210'), 'MODEL_GATEWAY_PORT', 1, 65_535),

@@ -81,6 +81,11 @@ export interface GatewayConfig {
    * profile, such as a Custom route to a provider that needs one.
    */
   sessionHeader?: string | undefined;
+  /**
+   * `MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED`, default off. Off, a lease naming failover profiles
+   * is refused at issue and every request makes a single upstream attempt.
+   */
+  preCommitFailover?: boolean | undefined;
 }
 
 /** Running totals for one lease, kept so a revoked or expired lease can be settled. */
@@ -109,6 +114,28 @@ export interface LeaseGrant {
   remainingOutputTokens: number;
   remainingCostMicros: number;
   accounting: LeaseAccounting;
+  /**
+   * Profiles the gateway may fail over to, in order, when the lease's own profile fails before
+   * anything was committed downstream. Empty unless pre-commit failover is enabled.
+   */
+  failoverProfileIds: readonly string[];
+  /** Provider 5xx statuses seen on this lease, newest last, for the runner to read. */
+  upstreamFaults: UpstreamFaultLog;
+}
+
+/** One provider 5xx the gateway itself received; `sequence` increases per lease. */
+export interface UpstreamFault {
+  sequence: number;
+  profileId: string;
+  status: number;
+  at: number;
+}
+
+export interface UpstreamFaultLog {
+  /** The sequence of the latest fault recorded, 0 when none. */
+  sequence: number;
+  /** The latest faults, at most `MAX_UPSTREAM_FAULTS`. */
+  entries: UpstreamFault[];
 }
 
 /**
@@ -142,6 +169,8 @@ export interface LeaseIssueInput {
   maxInputTokens: number;
   maxOutputTokens: number;
   maxCostMicros: number;
+  /** Ordered failover profiles; accepted only when pre-commit failover is enabled. */
+  failoverProfileIds?: readonly string[] | undefined;
 }
 
 export interface Usage {
