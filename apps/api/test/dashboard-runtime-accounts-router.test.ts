@@ -35,6 +35,20 @@ const signIn = {
   startedAt: 1, expiresAt: 900_001, updatedAt: 2, token: LEAK
 };
 
+const quotaWindow = {
+  scope: 'account', model: null, windowType: 'rolling', windowSeconds: 18_000, used: null, remaining: 0, unit: 'percent', resetAt: 5_000,
+  source: 'response-headers', observedAt: 4_000, freshness: 'fresh', confidence: 'high', exhausted: true, connectionId: CONNECTION, raw: LEAK
+};
+const health = {
+  tracking: true,
+  accounts: [{
+    connectionId: CONNECTION, standing: 'QUOTA_EXHAUSTED', cooldownUntil: 3_000,
+    // The breaker key and last failing run are runner-only; a stray field never reaches the browser.
+    circuit: { state: 'open', failures: 3, openUntil: 6_000, key: 'user-1\u0000openai', lastRun: LEAK },
+    quota: [quotaWindow], ownerId: 'user-1'
+  }]
+};
+
 type Reply = { status: number; text: string; json: Record<string, unknown> };
 let server: Server;
 let port: number;
@@ -48,7 +62,7 @@ beforeEach(async () => {
       calls.push({ operation, input, principal: selected });
       const ok = (data: unknown): RunnerResponse => ({ ok: true, message: 'ok', truncated: false, data });
       switch (operation) {
-        case 'runtime_account_list': return ok({ accounts: [account], nativeSignIn: { codex: 'available', 'claude-code': 'unsupported', extra: LEAK }, signIns: [signIn] });
+        case 'runtime_account_list': return ok({ accounts: [account], nativeSignIn: { codex: 'available', 'claude-code': 'unsupported', extra: LEAK }, signIns: [signIn], health });
         case 'agent_launch_options': return ok({
           runtimes: [{ runtime: 'codex', enabled: true, available: false, unavailableReason: 'unsupported-version', cliVersion: '0.1.0', supportedVersions: { min: '0.170.0', maxExclusive: '0.180.0' }, adapterRevision: 2, modelApis: ['openai-responses'], reason: LEAK, image: LEAK }],
           nativeLogin: { codex: true, 'claude-code': false, extra: LEAK },
@@ -133,6 +147,14 @@ describe('Dashboard runtime accounts routes', () => {
       accounts: [{ connectionId: CONNECTION, status: 'auth_required', grantRevision: 1 }],
       nativeSignIn: { codex: 'available', 'claude-code': 'unsupported' },
       signIns: [{ signInId: SIGN_IN, userCode: 'ABCD-12345' }]
+    });
+    const projectedWindow = Object.fromEntries(Object.entries(quotaWindow).filter(([key]) => key !== 'connectionId' && key !== 'raw'));
+    expect((reply.json.data as { health: unknown }).health).toEqual({
+      tracking: true,
+      accounts: [{
+        connectionId: CONNECTION, standing: 'QUOTA_EXHAUSTED', cooldownUntil: 3_000,
+        circuit: { state: 'open', failures: 3, openUntil: 6_000 }, quota: [projectedWindow]
+      }]
     });
   });
 

@@ -260,6 +260,14 @@ owner. No MCP tool sets or clears the default.
   revoking and deleting accounts are owner actions on the Dashboard Runtime
   accounts page; no MCP tool does them.
 - Optional `runtime` narrows the list to accounts serving that runtime kind.
+- `health` shows why a spawn on an account would be refused before you try it,
+  only where the owner enabled runtime account admission. `health.tracking:
+  false` means nothing is known, not healthy. Per account, `standing` is the
+  account reason (`RATE_LIMITED`, `PROVIDER_UNAVAILABLE`, `QUOTA_EXHAUSTED`,
+  `AUTH_REQUIRED`, `REVOKED`), `QUOTA_UNKNOWN` (still admitted) or `null`;
+  `cooldownUntil`, `circuit.openUntil` and a quota window's `resetAt` say when
+  to retry. A `null` `remaining` is unknown, never zero. Wait for the reset or
+  ask the owner; never switch to another account to get around a refusal.
 
 <!-- cloudharness-example:runtime_account_list
 {"runtime":"codex"}

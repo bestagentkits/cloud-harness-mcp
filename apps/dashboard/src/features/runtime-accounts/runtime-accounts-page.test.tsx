@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ApiClientModule from '@/lib/api-client';
 import { ClientValidationError } from '@/lib/bff-mutation';
 import { RuntimeAccountsPage } from './runtime-accounts-page';
-import { accountInput, safeVerificationUrl, type RuntimeAccount, type SignIn } from './runtime-accounts-model';
+import { accountInput, describeQuotaWindow, safeVerificationUrl, standingText, type QuotaWindow, type RuntimeAccount, type RuntimeAccountList, type SignIn } from './runtime-accounts-model';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), request: vi.fn() }));
 vi.mock('@/lib/api-client', async (importOriginal) => ({
@@ -34,9 +34,13 @@ const signIn = (state: SignIn['state'], extra: Partial<SignIn> = {}): SignIn => 
 
 let signInStates: SignIn[];
 
-function setup(accounts: RuntimeAccount[] = [native, apiKey], nativeSignIn: Record<string, string> = { codex: 'available', 'claude-code': 'unsupported' }) {
+function setup(
+  accounts: RuntimeAccount[] = [native, apiKey],
+  nativeSignIn: Record<string, string> = { codex: 'available', 'claude-code': 'unsupported' },
+  health?: RuntimeAccountList['health']
+) {
   api.get.mockImplementation((path: string) => {
-    if (path === '/runtime-accounts') return Promise.resolve({ data: { accounts, nativeSignIn, signIns: [] } });
+    if (path === '/runtime-accounts') return Promise.resolve({ data: { accounts, nativeSignIn, signIns: [], ...(health ? { health } : {}) } });
     if (path === `/runtime-account-sign-ins/${SIGN_IN}`) return Promise.resolve({ data: { signIn: signInStates.length > 1 ? signInStates.shift() : signInStates[0] } });
     return Promise.resolve({ data: {} });
   });
@@ -73,6 +77,50 @@ describe('runtime accounts page', () => {
     // Only the native account offers a sign-in.
     expect(screen.getByRole('button', { name: 'Sign in ChatGPT Plus' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Sign in Work key' })).toBeNull();
+  });
+
+  it('says health is untracked, never healthy, while admission is off', async () => {
+    setup(undefined, undefined, { tracking: false, accounts: [] });
+    expect(await screen.findByTestId('runtime-account-health-untracked')).toHaveTextContent(/does not mean healthy/u);
+    expect(screen.queryByText('Admittable')).toBeNull();
+  });
+
+  it('shows each account\'s standing, cooldown, own circuit and quota windows', async () => {
+    const exhausted: QuotaWindow = {
+      scope: 'account', model: null, windowType: 'unknown', windowSeconds: null, used: null, remaining: 0, unit: 'unknown', resetAt: null,
+      source: 'cli-status', observedAt: 1_000, freshness: 'fresh', confidence: 'high', exhausted: true
+    };
+    const fiveHour: QuotaWindow = {
+      scope: 'account', model: null, windowType: 'rolling', windowSeconds: 18_000, used: null, remaining: null, unit: 'percent', resetAt: 9_000,
+      source: 'response-headers', observedAt: 2_000, freshness: 'stale', confidence: 'medium', exhausted: false
+    };
+    setup(undefined, undefined, {
+      tracking: true,
+      accounts: [
+        { connectionId: CONNECTION, standing: 'QUOTA_EXHAUSTED', cooldownUntil: null, circuit: { state: 'closed', failures: 1, openUntil: null }, quota: [exhausted] },
+        { connectionId: API_CONNECTION, standing: 'PROVIDER_UNAVAILABLE', cooldownUntil: 5_000, circuit: { state: 'open', failures: 3, openUntil: 7_000 }, quota: [fiveHour] }
+      ]
+    });
+    const tables = await screen.findAllByRole('table');
+    const healthTable = tables.find((table) => within(table).queryByText('Provider circuit'));
+    expect(healthTable).toBeDefined();
+    const rows = within(healthTable!).getAllByRole('row');
+    const plus = rows.find((row) => within(row).queryByText('ChatGPT Plus'))!;
+    expect(within(plus).getByText('Quota exhausted')).toBeInTheDocument();
+    expect(within(plus).getByText(/Exhausted/u)).toBeInTheDocument();
+    expect(within(plus).getByText(/CLI usage-limit event, fresh/u)).toBeInTheDocument();
+    expect(within(plus).getByText(/reset time unknown/u)).toBeInTheDocument();
+    expect(within(plus).getByText('Closed, 1 recent provider failure')).toBeInTheDocument();
+    const work = rows.find((row) => within(row).queryByText('Work key'))!;
+    expect(within(work).getByText('Provider unavailable')).toBeInTheDocument();
+    expect(within(work).getByText('Open')).toBeInTheDocument();
+    // The cooldown and the open circuit each show their end.
+    expect(within(work).getAllByText(/^Until /u)).toHaveLength(2);
+    // An unknown remaining is never rendered as zero.
+    expect(within(work).getByText('Remaining unknown')).toBeInTheDocument();
+    expect(within(work).queryByText(/\b0%/u)).toBeNull();
+    // Display only: no action resets a cooldown or a circuit.
+    expect(within(healthTable!).queryByRole('button')).toBeNull();
   });
 
   it('runs a sign-in showing only the URL and code, polls it, and keeps nothing in browser storage', async () => {
@@ -134,6 +182,18 @@ describe('runtime accounts model', () => {
     expect(() => accountInput({ mode: 'api-key', label: 'Key', credentialId: '', runtime: '', runtimeKinds: ['codex'] })).toThrow(ClientValidationError);
     expect(() => accountInput({ mode: 'api-key', label: 'Key', credentialId: CREDENTIAL, runtime: '', runtimeKinds: [] })).toThrow(ClientValidationError);
     expect(() => accountInput({ mode: 'api-key', label: ' ', credentialId: CREDENTIAL, runtime: '', runtimeKinds: ['codex'] })).toThrow(ClientValidationError);
+  });
+
+  it('labels standing and quota windows without inventing numbers', () => {
+    expect(standingText(null).label).toBe('Admittable');
+    expect(standingText('QUOTA_UNKNOWN').label).toBe('Quota unknown');
+    expect(standingText('SOMETHING_NEW').label).toBe('SOMETHING_NEW');
+    const window: QuotaWindow = {
+      scope: 'model', model: 'gpt-5', windowType: 'rolling', windowSeconds: 604_800, used: 30, remaining: 70, unit: 'percent', resetAt: null,
+      source: 'usage-api', observedAt: 1, freshness: 'fresh', confidence: 'high', exhausted: false
+    };
+    expect(describeQuotaWindow(window)).toEqual({ title: 'Model gpt-5 · 7-day window', usage: '70% remaining, 30% used', source: 'Usage API, fresh' });
+    expect(describeQuotaWindow({ ...window, remaining: null, used: null }).usage).toBe('Remaining unknown');
   });
 
   it('renders only https verification addresses', () => {

@@ -183,7 +183,7 @@ describe('model tools over MCP HTTP', () => {
     expect(spend).toEqual((await controls.execute({ version: 2, principal: owner, operation: 'model_spend_summary', input: {} } as MetadataRunnerRequest)).data);
 
     const accounts = await run('runtime_account_list', { runtime: 'codex' });
-    expect(accounts).toEqual({ accounts: [], nativeSignIn: { codex: 'disabled', 'claude-code': 'unsupported' } });
+    expect(accounts).toEqual({ accounts: [], nativeSignIn: { codex: 'disabled', 'claude-code': 'unsupported' }, health: { tracking: false, accounts: [] } });
 
     expect(Object.keys(results).sort()).toEqual([...MODEL_TOOL_OPERATIONS].sort());
     expect(workspaceCalls).toEqual([]);

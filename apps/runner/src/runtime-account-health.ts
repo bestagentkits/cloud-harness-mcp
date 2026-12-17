@@ -173,6 +173,13 @@ function breakerKey(connection: Pick<AccountConnection, 'connectionId' | 'provid
   return connection.provider === 'custom' ? `custom\u0000${connection.connectionId}` : `${principalId}\u0000${connection.provider}`;
 }
 
+/** What `RuntimeAccountHealth.state` reports; null means no active cooldown or a closed circuit. */
+export interface AccountHealthState {
+  cooldownUntil: number | null;
+  circuitFailures: number;
+  circuitOpenUntil: number | null;
+}
+
 export interface RuntimeAccountHealthOptions {
   database: DatabaseSync;
   policy?: Partial<AccountHealthPolicy> | undefined;
@@ -244,12 +251,28 @@ export class RuntimeAccountHealth {
    * (backoff, not exhaustion). Read-only.
    */
   reason(connection: Pick<AccountConnection, 'connectionId' | 'provider'>, principalId: string): AccountReasonCode | undefined {
+    const state = this.state(connection, principalId);
+    if (state.circuitOpenUntil !== null) return 'PROVIDER_UNAVAILABLE';
+    if (state.cooldownUntil !== null) return 'RATE_LIMITED';
+    return undefined;
+  }
+
+  /**
+   * The read-only health state `reason` decides on, for display: the connection's active cooldown,
+   * and `principalId`'s own circuit for the connection's provider (its failure streak and, while
+   * open, until when). Neither the breaker key nor the run that last failed is returned.
+   */
+  state(connection: Pick<AccountConnection, 'connectionId' | 'provider'>, principalId: string): AccountHealthState {
     const now = this.now();
     const provider = this.row('provider', breakerKey(connection, principalId));
-    if (provider && provider.failures >= this.policy.breakerThreshold && provider.until > now) return 'PROVIDER_UNAVAILABLE';
+    const streak = provider && now - provider.last_failure_at <= this.policy.streakResetMs ? provider.failures : 0;
+    const open = provider !== undefined && provider.failures >= this.policy.breakerThreshold && provider.until > now;
     const cooldown = this.row('connection', connection.connectionId);
-    if (cooldown && cooldown.until > now) return 'RATE_LIMITED';
-    return undefined;
+    return {
+      cooldownUntil: cooldown && cooldown.until > now ? cooldown.until : null,
+      circuitFailures: open ? provider.failures : streak,
+      circuitOpenUntil: open ? provider.until : null
+    };
   }
 
   /**

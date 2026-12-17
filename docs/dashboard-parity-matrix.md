@@ -537,7 +537,7 @@ legend as in section 4. In the Override column, **reject** means a conflicting b
 | POST | `/agent-policies/revisions/:revisionId/rollback` | policies router | `expectedVersion`; `weakeningDigest`; confirm | **reject** | agent policies page | `agent-policies` | P4c (#558) | |
 | GET | `/agent-policies/recipes` (`repository`) | policies router | — | — | agent policies page (Task recipes) | `agent-policies` | #776 | The runner's recipe views; React-only, Classic has no recipes |
 | POST | `/agent-policies/recipes/approve`, `/agent-policies/recipes/revoke` | policies router | approve: compare-and-set on the detected `argv` and `manifestDigest`; confirm | **reject** | agent policies page (Task recipes) | `agent-policies` | #776 | Approving is never available over MCP |
-| GET | `/runtime-accounts`, `/runtime-account-sign-ins/:signInId` | control router | — | — | runtime accounts page | `runtime-accounts` | React only (#397 PR 5) | Redacted projections only: no owner, key or token; a sign-in carries the verification URL and one-time code only while open |
+| GET | `/runtime-accounts`, `/runtime-account-sign-ins/:signInId` | control router | — | — | runtime accounts page | `runtime-accounts` | React only (#397 PR 5; health #717) | Redacted projections only: no owner, key or token; a sign-in carries the verification URL and one-time code only while open; health carries reason codes, timestamps and quota numbers, never the breaker key or a run id |
 | POST | `/runtime-accounts` | control router | strict body (`credentialId` or `runtime`; never a key) | — | runtime accounts page (Add account) | `runtime-accounts` | React only (#397 PR 5) | A subscription account starts signed out |
 | POST, DELETE | `/runtime-accounts/:connectionId/revoke`, `/runtime-accounts/:connectionId` | control router | `expectedGrantRevision`; confirm | — | runtime accounts page | `runtime-accounts` | React only (#397 PR 5) | Revoke stops agents running on the account; another principal's id reads as 404 |
 | POST | `/runtime-accounts/:connectionId/sign-in`, `/runtime-account-sign-ins/:signInId/cancel` | control router | CSRF | — | runtime accounts page | `runtime-accounts` | React only (#397 PR 5) | One open sign-in per account; Codex only (Claude Code: #863) |
@@ -887,19 +887,23 @@ range, read from the redacted `GET /api/v1/agent-launch-options`) and a runtime
 account with the reason each unusable one is refused, and passes `runtime` and
 `accountConnectionId` to `agent_spawn`. The agent page shows a managed CLI
 run's record (CLI version, adapter revision, credential mode and account) from
-`agent_status` `runRecord`. Two things are not in the React UI yet:
+`agent_status` `runRecord`. With runtime account admission on, the page also
+shows each account's upstream health and quota for the signed-in principal
+(ADR 0016 phase 7): the admission standing, cooldown, the principal's own
+provider circuit (opened by the Model Gateway's relayed upstream statuses)
+and every quota window with its freshness, including the exhausted-usage
+evidence a native Claude Code login's run reports. The same `health` block is
+returned by `runtime_account_list`. It is read-only; ADR 0016 lists no
+operator action for it. With admission off the page says health is not
+tracked. Two things are not in the React UI yet:
 
 - Claude Code native sign-in. The pinned CLI has no headless device flow:
   [#863](https://github.com/bestagentkits/cloud-harness-mcp/issues/863).
-- An account's upstream health and quota (cooldown, open provider circuit,
-  quota windows and freshness, including the exhausted-usage evidence a
-  native Claude Code login's run reports). A spawn they refuse already shows its reason
-  in the Run agent dialog, but the state itself is not shown on any page and
-  no MCP tool returns it. Both surfaces belong to ADR 0016 phase 7 on
-  [#717](https://github.com/bestagentkits/cloud-harness-mcp/issues/717).
-  That includes the provider circuit the Model Gateway's relayed upstream
-  statuses now open, and the gateway's pre-commit failover attempts, which
-  appear only in the gateway log and leave no run state to show.
+- Account pools and the gateway's pre-commit failover attempts. No pool is
+  wired in production or bound to a model profile, and failover attempts
+  appear only in the gateway log and leave no run state to show. The backend
+  and both surfaces are tracked in
+  [#887](https://github.com/bestagentkits/cloud-harness-mcp/issues/887).
   `MODEL_GATEWAY_PRECOMMIT_FAILOVER_ENABLED` is an instance environment key,
   so it gets no Dashboard control.
 

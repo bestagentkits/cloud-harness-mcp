@@ -421,11 +421,8 @@ export class RuntimeAccountAdmission {
     const { connection } = usable;
     const id = connection.connectionId;
     // Provider eligibility: a native login only on a managed CLI the owner enabled it for.
-    if (connection.authMode === 'native-subscription') {
-      const runtime = ManagedCliRuntimeIdSchema.safeParse(request.runtimeKind);
-      if (!runtime.success || !this.options.flags.nativeSubscriptionAuth[runtime.data]) {
-        return refusedCandidate(id, 'provider-eligibility', account('PROVIDER_UNAVAILABLE'));
-      }
+    if (nativeLoginRefused(connection, request.runtimeKind, this.options.flags)) {
+      return refusedCandidate(id, 'provider-eligibility', account('PROVIDER_UNAVAILABLE'));
     }
     // Compatibility: the connection serves this runtime, an API-key connection is the credential the
     // run's profile pays with, and a pool's model constraint admits the profile's model.
@@ -445,18 +442,14 @@ export class RuntimeAccountAdmission {
     const budget = this.options.budget?.({ principalId: request.principalId, connection });
     if (budget) return refusedCandidate(id, 'budget', { owner: 'budget', code: budget.code });
     // Health and quota.
-    const health = healthReason(connection);
-    if (health) return refusedCandidate(id, 'health-quota', health);
-    const upstream = this.options.health?.(connection, request.principalId);
-    if (upstream) return refusedCandidate(id, 'health-quota', account(upstream));
     const observation = this.options.quota?.(id, request.profileModel);
-    const now = this.now();
-    const fresh = observation !== undefined && observation.freshness === 'fresh' && (observation.resetAt === null || observation.resetAt > now);
-    if (fresh && observation.remaining === 0) return refusedCandidate(id, 'health-quota', account('QUOTA_EXHAUSTED'));
+    const step = healthQuotaStep(connection, this.options.health?.(connection, request.principalId), observation, this.now());
+    if (step.refusal) return refusedCandidate(id, 'health-quota', account(step.refusal));
+    const fresh = step.fresh;
     // Missing or stale quota is labelled unknown: never refused, never preferred.
     return {
       usable,
-      quotaObservedAt: fresh ? observation.observedAt : null,
+      quotaObservedAt: fresh && observation ? observation.observedAt : null,
       evaluation: { connectionId: id, step: 'preference', outcome: 'eligible', reason: null, quotaUnknown: !fresh }
     };
   }
@@ -468,9 +461,33 @@ function undecided(): HarnessError {
 }
 
 function healthReason(connection: AccountConnection): AdmissionReason | undefined {
-  if (connection.status === 'revoked' || connection.status === 'disabled') return account('REVOKED');
-  if (connection.status === 'auth_required') return account('AUTH_REQUIRED');
-  return undefined;
+  const refusal = healthQuotaStep(connection, undefined, undefined, 0).refusal;
+  return refusal ? account(refusal) : undefined;
+}
+
+/** Provider eligibility for a native login: only on a managed CLI the owner enabled it for. */
+export function nativeLoginRefused(
+  connection: Pick<AccountConnection, 'authMode'>, runtimeKind: string, flags: Pick<RuntimeAccountFlags, 'nativeSubscriptionAuth'>
+): boolean {
+  if (connection.authMode !== 'native-subscription') return false;
+  const runtime = ManagedCliRuntimeIdSchema.safeParse(runtimeKind);
+  return !runtime.success || !flags.nativeSubscriptionAuth[runtime.data];
+}
+
+/**
+ * The health and quota step (ADR 0016 section 4 step 6), shared with the runtime account listing so
+ * the two can never disagree: the connection's status, then its upstream health, then the decisive
+ * quota observation. `fresh` is false when no fresh observation is known (labelled quota-unknown).
+ */
+export function healthQuotaStep(
+  connection: Pick<AccountConnection, 'status'>, upstream: AccountReasonCode | undefined, observation: QuotaObservation | undefined, now: number
+): { refusal: AccountReasonCode | undefined; fresh: boolean } {
+  if (connection.status === 'revoked' || connection.status === 'disabled') return { refusal: 'REVOKED', fresh: false };
+  if (connection.status === 'auth_required') return { refusal: 'AUTH_REQUIRED', fresh: false };
+  if (upstream) return { refusal: upstream, fresh: false };
+  const fresh = observation !== undefined && observation.freshness === 'fresh' && (observation.resetAt === null || observation.resetAt > now);
+  if (fresh && observation.remaining === 0) return { refusal: 'QUOTA_EXHAUSTED', fresh };
+  return { refusal: undefined, fresh };
 }
 
 function refusedCandidate(connectionId: AccountConnectionId, step: AdmissionStep, reason: AdmissionReason): CandidateResult {

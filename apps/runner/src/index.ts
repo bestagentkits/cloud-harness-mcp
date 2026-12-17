@@ -30,7 +30,7 @@ import { WorkspaceService } from './workspace-service.js';
 import { DockerAgentGatewayControl } from './agent-gateway-control.js';
 import { ModelProfileStateRepository } from './model-profile-state-repository.js';
 import { DockerAgentLauncher } from './agent-launcher.js';
-import { accountAdmissionWiring, nativeLoginWiring, runtimeAccountBroker, runtimeAccountConnectionsWiring } from './native-login.js';
+import { accountAdmissionWiring, accountHealthWiring, nativeLoginWiring, runtimeAccountBroker, runtimeAccountConnectionsWiring } from './native-login.js';
 import { runtimeAccountServiceWiring } from './runtime-account-service.js';
 import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
 import { CloudflareAccessOAuthProvider } from './cloudflare-access-oauth-provider.js';
@@ -144,11 +144,13 @@ const nativeLogin = config.agents
 const accountBroker = config.agents && modelProfiles && runtimeAccountConnections
   ? runtimeAccountBroker(config.agents, runtimeAccountConnections, modelProfiles, nativeLogin)
   : undefined;
+// Upstream health and quota, shared by admission and the runtime account listing; only while admission is on.
+const accountHealth = config.agents && runtimeAccountConnections ? accountHealthWiring(config.agents, store.database) : undefined;
 // Quota-aware account admission (ADR 0016 section 4); built only when the owner enabled it.
 const accountAdmission = config.agents
   ? accountAdmissionWiring(config.agents, store.database, runtimeAccountConnections, accountBroker, {
     projectOfWorkspace: (ownerId, workspaceId) => metadata.projectDefaults.projectOfWorkspace(ownerId, workspaceId)
-  })
+  }, accountHealth)
   : undefined;
 // The catalog lives in the control service, which is built after the workspace service, so the lookup binds late.
 const catalogLookup: { capabilities?: (provider: ModelProviderKind, model: string) => CachedModelCapabilities | undefined } = {};
@@ -176,7 +178,7 @@ catalogLookup.capabilities = (provider, model) => controls.cachedModelCapabiliti
 controls.useDiagnosticLog((record) => logger.warn(record, 'skill library operation failed'));
 // Runtime account connections and native sign-in (ADR 0016 section 7); needs the model credential store.
 const runtimeAccounts = config.agents && modelProfiles && runtimeAccountConnections
-  ? runtimeAccountServiceWiring(config.agents, runtimeAccountConnections, modelProfiles, nativeLogin, store.instanceId(), accountBroker)
+  ? runtimeAccountServiceWiring(config.agents, runtimeAccountConnections, modelProfiles, nativeLogin, store.instanceId(), accountBroker, accountHealth)
   : undefined;
 if (runtimeAccounts) controls.useRuntimeAccounts(runtimeAccounts);
 // A job row outlives the process that wrote it, so startup is where an import interrupted by a restart is

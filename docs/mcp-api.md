@@ -1568,6 +1568,33 @@ is enforced before it returns. Each account has these fields:
 principal's accounts are never listed, and the result never names the owner.
 Optional `runtime` filters by runtime kind.
 
+`health` reports each listed account's upstream health for the caller (ADR
+0016 section 5). It is tracked only while the owner enabled
+[account admission](#runtime-accounts-and-admission); otherwise `tracking` is
+`false` and `accounts` is empty, which means unknown, never healthy. Each entry
+(`RuntimeAccountHealthViewSchema`) carries:
+
+- `standing`: the account reason a new spawn on it would be refused with by
+  its status, native sign-in flag, cooldown, provider circuit or a fresh
+  exhausted quota window, `QUOTA_UNKNOWN` when nothing refuses it but no fresh
+  window is known (admitted and labelled), or `null`. It is computed without a
+  model, project, budget or reservation, so like the route preview it does not
+  promise a later admission;
+- `cooldownUntil` after a reported rate limit (backoff, not exhaustion);
+- `circuit`: the caller's own provider circuit (per principal and provider,
+  per account for a custom endpoint) with `state`, the recent `failures` and
+  `openUntil`;
+- `quota`: every stored window (`scope`, `model`, `windowType`,
+  `windowSeconds`, `used`, `remaining`, `unit`, `resetAt`, `source`,
+  `observedAt`, `freshness`, `confidence`, `exhausted`). Unknown numbers stay
+  `null`. A native Claude Code login's exhausted-usage evidence is an
+  `account` window from `cli-status` with `remaining: 0` and no `resetAt`.
+
+The breaker's internal key and the run that last failed are never returned.
+Account pools and gateway pre-commit failover attempts are not listed yet:
+neither has a production producer
+([#887](https://github.com/bestagentkits/cloud-harness-mcp/issues/887)).
+
 No MCP tool creates, signs in, revokes or deletes an account. Those are owner
 actions on the Dashboard Runtime accounts page
 (`/dashboard/settings/runtime-accounts`), through the BFF routes listed in

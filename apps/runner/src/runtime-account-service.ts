@@ -15,8 +15,14 @@ import {
   type RuntimeAccountListResult,
   type RuntimeAccountSignInView,
   type RuntimeAccountView,
-  type RuntimeAccountFlags
+  type RuntimeAccountFlags,
+  type AccountConnection,
+  type AccountReasonCode,
+  type RuntimeAccountHealthList,
+  type RuntimeAccountHealthView
 } from '@cloud-harness/contracts';
+import type { RuntimeAccountHealth } from './runtime-account-health.js';
+import { healthQuotaStep, nativeLoginRefused } from './runtime-account-admission.js';
 import { CredentialBroker, type ModelCredentialResolver } from './credential-broker.js';
 import type { NativeLoginWiring } from './native-login.js';
 import type { ModelCredentialLookup, RuntimeAccountConnectionStore } from './runtime-account-connection-store.js';
@@ -30,6 +36,8 @@ export interface RuntimeAccountServiceOptions {
   flags: RuntimeAccountFlags;
   /** Present only when native login is enabled for at least one runtime and the agent image can run a sign-in. */
   signIn?: NativeSignInManager | undefined;
+  /** Present only while runtime account admission is enabled, which is when health is tracked. */
+  health?: Pick<RuntimeAccountHealth, 'state' | 'observations' | 'reason' | 'quota'> | undefined;
 }
 
 /**
@@ -44,7 +52,8 @@ export function runtimeAccountServiceWiring(
   credentials: ModelCredentialResolver & ModelCredentialLookup,
   nativeLogin: NativeLoginWiring | undefined,
   instanceId: string,
-  sharedBroker?: CredentialBroker | undefined
+  sharedBroker?: CredentialBroker | undefined,
+  health?: RuntimeAccountHealth | undefined
 ): RuntimeAccountService {
   const flags = RuntimeAccountFlagsSchema.parse({
     nativeSubscriptionAuth: { codex: agents.codexNativeLoginEnabled, 'claude-code': agents.claudeCodeNativeLoginEnabled }
@@ -58,7 +67,7 @@ export function runtimeAccountServiceWiring(
       outcome: { succeeded: (principalId, connectionId) => { signInSucceeded(connections, broker, principalId, connectionId); } }
     })
     : undefined;
-  return new RuntimeAccountService({ connections, broker, credentials, flags, signIn });
+  return new RuntimeAccountService({ connections, broker, credentials, flags, signIn, health });
 }
 
 /**
@@ -101,10 +110,55 @@ export class RuntimeAccountService {
 
   list(principalId: string, input: unknown = {}): RuntimeAccountListResult {
     const { runtime } = RuntimeAccountListToolInputSchema.parse(input);
-    const accounts = this.options.connections.list(principalId)
-      .filter((connection) => runtime === undefined || connection.runtimeKinds.includes(runtime))
-      .map(runtimeAccountView);
-    return { accounts, nativeSignIn: this.nativeSignIn() };
+    const connections = this.options.connections.list(principalId)
+      .filter((connection) => runtime === undefined || connection.runtimeKinds.includes(runtime));
+    return { accounts: connections.map(runtimeAccountView), nativeSignIn: this.nativeSignIn(), health: this.healthList(principalId, connections) };
+  }
+
+  /**
+   * Each listed connection's upstream health for `principalId` (ADR 0016 section 5). Read-only: no
+   * upstream call, no reservation, and the circuit read is always the caller's own.
+   */
+  private healthList(principalId: string, connections: readonly AccountConnection[]): RuntimeAccountHealthList {
+    const health = this.options.health;
+    if (!health) return { tracking: false, accounts: [] };
+    return { tracking: true, accounts: connections.map((connection) => this.healthView(health, principalId, connection)) };
+  }
+
+  private healthView(
+    health: NonNullable<RuntimeAccountServiceOptions['health']>, principalId: string, connection: AccountConnection
+  ): RuntimeAccountHealthView {
+    const state = health.state(connection, principalId);
+    // Exhausted windows first, so the display trim never hides the one that refuses; then newest first.
+    const quota = health.observations(connection.connectionId)
+      .map((observation) => ({
+        scope: observation.scope, model: observation.model, windowType: observation.windowType, windowSeconds: observation.windowSeconds,
+        used: observation.used, remaining: observation.remaining, unit: observation.unit, resetAt: observation.resetAt,
+        source: observation.source, observedAt: observation.observedAt, freshness: observation.freshness, confidence: observation.confidence,
+        exhausted: observation.freshness === 'fresh' && observation.remaining === 0
+      }))
+      .sort((a, b) => Number(b.exhausted) - Number(a.exhausted) || b.observedAt - a.observedAt)
+      .slice(0, 16);
+    return {
+      connectionId: connection.connectionId,
+      standing: this.standing(health, principalId, connection),
+      cooldownUntil: state.cooldownUntil,
+      circuit: { state: state.circuitOpenUntil === null ? 'closed' : 'open', failures: state.circuitFailures, openUntil: state.circuitOpenUntil },
+      quota
+    };
+  }
+
+  /**
+   * Admission's own provider-eligibility and health-quota steps over every stored window, for the
+   * connection's first runtime kind and no model, so the listing equals the route preview of a
+   * connection spawn that passes the steps in between (grant, compatibility and budget).
+   */
+  private standing(
+    health: NonNullable<RuntimeAccountServiceOptions['health']>, principalId: string, connection: AccountConnection
+  ): AccountReasonCode | null {
+    if (nativeLoginRefused(connection, connection.runtimeKinds[0] ?? '', this.options.flags)) return 'PROVIDER_UNAVAILABLE';
+    const step = healthQuotaStep(connection, health.reason(connection, principalId), health.quota(connection.connectionId, null), Date.now());
+    return step.refusal ?? (step.fresh ? null : 'QUOTA_UNKNOWN');
   }
 
   /** The list with each connection's newest sign-in, for the Dashboard. */
