@@ -73,15 +73,20 @@ export class AgentCommandBroker {
     }
     const gate = this.options.gate();
     if (gate) {
-      // The gate passes the request it admitted. A `manager` operation without the manager's hook goes
-      // to the workspace proxy, which refuses mission operations itself.
-      return await gate.executeAgentTool(request, async (admitted) => request.runInRunner && AGENT_COMMAND_ROUTES[admitted.operation] === 'manager'
-        ? await request.runInRunner(admitted)
-        : await this.options.executor(admitted));
+      // The gate passes the request it admitted. A `manager` operation runs only through the manager's hook.
+      return await gate.executeAgentTool(request, async (admitted) => {
+        if (AGENT_COMMAND_ROUTES[admitted.operation] === 'workspace') return await this.options.executor(admitted);
+        if (!request.runInRunner) return refusal(`${admitted.operation} runs in the runner and never reaches the executor`);
+        return await request.runInRunner(admitted);
+      });
     }
-    if (BROKERED_ONLY.has(operation)) {
-      throw new HarnessError('FORBIDDEN', `${operation} is available only to a coding workflow agent`, 403, false);
-    }
+    // Nothing has run, so the effect ledger settles the call as rejected, not as an unknown effect.
+    if (BROKERED_ONLY.has(operation)) return refusal(`${operation} is available only to a coding workflow agent`);
     return await this.options.executor(request);
   }
+}
+
+/** A refusal of a call that never ran: the agent sees FORBIDDEN and the effect ledger records it as rejected. */
+function refusal(message: string): RunnerResponse {
+  return { ok: false, message, error: { code: 'FORBIDDEN', message, retryable: false }, truncated: false };
 }

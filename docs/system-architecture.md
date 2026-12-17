@@ -172,10 +172,12 @@ It routes by an exhaustive operation table (the workspace service's fenced
 proxy, or the manager's runner hook for mission operations) and refuses any
 other name. When the coding broker is attached it hands every call to it,
 which gates, records and holds for approval what it governs and passes plain
-reads through; otherwise it refuses the brokered-only operations. The ledger
-redacts stored receipts before the broker is reached. The broker holds no
-engine knowledge, so a new engine on the port is gated exactly as Pi is. Lifecycle commands (steer, follow-up, cancel) go through the
-engine session's `command` and do not yet carry delivery receipts.
+reads through; otherwise it refuses the brokered-only operations. A refusal
+that ran nothing settles in the effect ledger as rejected, and the ledger
+redacts each stored receipt. The broker holds no engine knowledge, so a new
+engine on the port is gated exactly as Pi is. Lifecycle commands (steer,
+follow-up, cancel) go through the engine session's `command` and do not yet
+carry delivery receipts.
 [ADR 0015](adr/0015-managed-coding-cli-runtimes.md) records how official
 coding CLIs (Codex CLI, Claude Code) join this registry as versioned adapters:
 the compatibility manifest in

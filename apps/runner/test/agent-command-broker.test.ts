@@ -6,6 +6,7 @@ import {
   AgentProxyOperationSchema,
   BROKERED_ONLY_PROXY_OPERATIONS,
   HarnessError,
+  MISSION_PROXY_OPERATIONS,
   type AgentProxyOperation,
   type AgentRuntimeKind,
   type RunnerAgentsConfig,
@@ -62,7 +63,7 @@ describe('AgentCommandBroker routing', () => {
   it('routes every proxy operation and nothing else', () => {
     expect(Object.keys(AGENT_COMMAND_ROUTES).sort()).toEqual([...AgentProxyOperationSchema.options].sort());
     const runner = Object.entries(AGENT_COMMAND_ROUTES).filter(([, route]) => route === 'manager').map(([operation]) => operation).sort();
-    expect(runner).toEqual(['mission_spawn', 'mission_status']);
+    expect(runner).toEqual([...MISSION_PROXY_OPERATIONS].sort());
   });
 
   it.each([true, false])('refuses an unknown operation before the gate or executor sees it (gate attached: %s)', async (attached) => {
@@ -82,9 +83,8 @@ describe('AgentCommandBroker routing', () => {
     const executor = vi.fn<Executor>(async () => OK);
     const broker = new AgentCommandBroker({ gate: () => undefined, executor });
     for (const operation of BROKERED_ONLY_PROXY_OPERATIONS) {
-      await expect(broker.execute(request(operation))).rejects.toMatchObject({
-        code: 'FORBIDDEN', status: 403, message: `${operation} is available only to a coding workflow agent`
-      });
+      const message = `${operation} is available only to a coding workflow agent`;
+      expect(await broker.execute(request(operation))).toEqual({ ok: false, message, error: { code: 'FORBIDDEN', message, retryable: false }, truncated: false });
     }
     expect(executor).not.toHaveBeenCalled();
   });
@@ -121,18 +121,21 @@ describe('AgentCommandBroker routing', () => {
     expect(executor).not.toHaveBeenCalled();
   });
 
-  it('never runs a runner operation without the manager runner hook', async () => {
+  it.each([...MISSION_PROXY_OPERATIONS])('refuses %s after the gate when the manager runner hook is absent, never reaching the executor', async (operation) => {
     const executor = vi.fn<Executor>(async () => OK);
-    const broker = new AgentCommandBroker({ gate: () => passingGate(), executor });
-    await broker.execute(request('mission_status'));
-    // The executor is the workspace proxy, which refuses mission operations itself.
-    expect(executor.mock.calls.map(([admitted]) => admitted.operation)).toEqual(['mission_status']);
+    const gate = passingGate();
+    const broker = new AgentCommandBroker({ gate: () => gate, executor });
+    expect(await broker.execute(request(operation))).toMatchObject({
+      ok: false, error: { code: 'FORBIDDEN', message: `${operation} runs in the runner and never reaches the executor`, retryable: false }
+    });
+    expect(gate.seen).toEqual([operation]);
+    expect(executor).not.toHaveBeenCalled();
   });
 
   it('reads the gate on every call, so a coding broker attached after startup applies at once', async () => {
     const attached: { gate?: AgentCommandGate } = {};
     const broker = new AgentCommandBroker({ gate: () => attached.gate, executor: async () => OK });
-    await expect(broker.execute(request('exec_run'))).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await broker.execute(request('exec_run'))).toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
     attached.gate = { executeAgentTool: async () => DENIED };
     expect(await broker.execute(request('exec_run'))).toBe(DENIED);
   });
@@ -246,10 +249,10 @@ describe('one command broker for every engine', () => {
     expect(reference.answers.find((answer) => answer.requestId === 'req-ungranted')?.text).toContain('proxy operation is not granted');
     expect(reference.answers.find((answer) => answer.requestId === 'req-exec')?.text)
       .toContain(gated ? 'refused by policy' : 'exec_run is available only to a coding workflow agent');
-    // A gate refusal is a settled rejection; the thrown brokered-only refusal is recorded as an unknown outcome,
-    // as it was before the broker owned it. An ungranted call is refused before the ledger.
+    // Both refusals happen before anything runs, so the ledger settles them as rejected, never as an
+    // unknown effect that would need reconciling. An ungranted call is refused before the ledger.
     expect(reference.effects).toEqual([
-      { requestId: 'req-exec', state: gated ? 'REJECTED' : 'UNKNOWN' },
+      { requestId: 'req-exec', state: 'REJECTED' },
       { requestId: 'req-read', state: 'APPLIED' },
       { requestId: 'req-write', state: 'APPLIED' }
     ]);
