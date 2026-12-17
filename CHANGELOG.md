@@ -1,3 +1,11 @@
+# [2.9.0-beta.22](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.21...v2.9.0-beta.22) (2026-12-17)
+
+
+### Features
+
+* **accounts:** native subscription exhaustion stays on its own login (ADR 0016 phase 6) ([#878](https://github.com/bestagentkits/cloud-harness-mcp/issues/878)) ([e85a076](https://github.com/bestagentkits/cloud-harness-mcp/commit/e85a0767cc6b7bb3aa1194c978a021db4ae5212f))
+* **dashboard:** show agent lifecycle-command receipts ([#877](https://github.com/bestagentkits/cloud-harness-mcp/issues/877)) ([880bf9a](https://github.com/bestagentkits/cloud-harness-mcp/commit/880bf9addcf9b11bed62c4c470864373449bd8ec)), closes [#875](https://github.com/bestagentkits/cloud-harness-mcp/issues/875)
+
 # [2.9.0-beta.21](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.20...v2.9.0-beta.21) (2026-12-17)
 
 
