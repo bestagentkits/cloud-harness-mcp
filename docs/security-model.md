@@ -3150,7 +3150,9 @@ self-reported and bounds their blast radius to the principal's own spawns:
   same lease, so a failover never resets the budget. The gateway already
   refuses stored conversations, previous responses and file ids, and a
   request that carries other provider-issued state (encrypted reasoning,
-  signed or redacted thinking blocks, item references) is never failed over,
+  signed or redacted thinking blocks, item references, stored prompts) is
+  never failed over. When the grant cannot reserve the next attempt, the
+  provider's own answer is committed instead of a budget refusal,
   so no such state is replayed on another account. The agent id still goes
   to the next account in the provider's session header when the provider
   asks for one. Only the runner can name failover profiles, and it names

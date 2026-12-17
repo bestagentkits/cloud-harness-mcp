@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer as createTlsServer, type Server as TlsServer } from 'node:https';
-import type { RequestListener } from 'node:http';
+import type { IncomingHttpHeaders, RequestListener } from 'node:http';
 import { connect } from 'node:net';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
@@ -73,17 +73,22 @@ function issue(failoverProfileIds?: string[], profileId = 'primary'): LeaseIssue
   };
 }
 
-type Provider = { upstream: URL; requests: () => number; models: string[] };
+type Provider = { upstream: URL; requests: () => number; models: string[]; headers: IncomingHttpHeaders[]; bodies: string[] };
 
 async function fakeProvider(handler: RequestListener): Promise<Provider> {
   let requests = 0;
   const models: string[] = [];
+  const headers: IncomingHttpHeaders[] = [];
+  const bodies: string[] = [];
   const server = createTlsServer({ key: await readFile(privateKeyFile), cert: await readFile(certificateFile) }, (request, response) => {
     requests += 1;
+    headers.push({ ...request.headers });
     const chunks: Buffer[] = [];
     request.on('data', (chunk: Buffer) => chunks.push(chunk));
     request.on('end', () => {
-      try { models.push(String((JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model?: unknown }).model)); } catch { /* not JSON */ }
+      const body = Buffer.concat(chunks).toString('utf8');
+      bodies.push(body);
+      try { models.push(String((JSON.parse(body) as { model?: unknown }).model)); } catch { /* not JSON */ }
       handler(request, response);
     });
   });
@@ -91,7 +96,7 @@ async function fakeProvider(handler: RequestListener): Promise<Provider> {
   tlsServers.push(server);
   const address = server.address();
   if (address === null || typeof address === 'string') throw new Error('TLS server address unavailable');
-  return { upstream: new URL(`https://127.0.0.1:${address.port}/v1/chat/completions`), requests: () => requests, models };
+  return { upstream: new URL(`https://127.0.0.1:${address.port}/v1/chat/completions`), requests: () => requests, models, headers, bodies };
 }
 
 function answer(status: number, body: string): RequestListener {
@@ -150,7 +155,7 @@ async function control(socketPath: string, payload: Record<string, unknown>): Pr
   });
 }
 
-function send(baseUrl: string, input: LeaseIssueInput & { lease: string }, body = '{"messages":[],"max_tokens":64}'): Promise<Response> {
+function send(baseUrl: string, input: LeaseIssueInput & { lease: string }, body = '{"messages":[],"max_tokens":64}', requestId = randomBytes(12).toString('base64url')): Promise<Response> {
   return fetch(`${baseUrl}/v1/chat/completions`, {
     method: 'POST',
     headers: {
@@ -158,7 +163,7 @@ function send(baseUrl: string, input: LeaseIssueInput & { lease: string }, body 
       'content-type': 'application/json',
       'x-agent-id': input.agentId,
       'x-model-profile': input.profileId,
-      'x-request-id': randomBytes(12).toString('base64url')
+      'x-request-id': requestId
     },
     body
   });
@@ -316,10 +321,85 @@ describe('pre-commit failover', () => {
     // Room for one reservation of this body, not two.
     const input = { ...issue(['backup']), maxInputTokens: 40 };
     const response = await send(running.baseUrl, { ...input, lease: running.runtime.issueLease(input) });
-    expect(response.status).toBe(429);
-    expect(((await response.json()) as { error: { code: string } }).error.code).toBe('model_input_budget_exhausted');
+    // The provider's own answer, not a budget refusal in its place.
+    expect(response.status).toBe(503);
+    expect(response.headers.get('x-should-retry')).toBe('true');
+    expect(await response.text()).toBe('{"error":{"message":"down"}}');
     expect(primary.requests()).toBe(1);
     expect(backup.requests()).toBe(0);
+  });
+
+  itWithTls('reports a transport failure as itself when the next attempt cannot be reserved', async () => {
+    const unreachable = await fakeProvider(answer(200, '{}'));
+    const server = tlsServers.pop() as TlsServer;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const backup = await fakeProvider(answer(200, '{"choices":[]}'));
+    const running = await gateway([profile('primary', unreachable.upstream), otherAccount('backup', backup.upstream)], true);
+    const input = { ...issue(['backup']), maxInputTokens: 40 };
+    const response = await send(running.baseUrl, { ...input, lease: running.runtime.issueLease(input) });
+    expect(response.status).toBe(502);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe('model_gateway_failed');
+    expect(backup.requests()).toBe(0);
+  });
+
+  itWithTls('sends each account only its own credential and otherwise the identical request', async () => {
+    const primary = await fakeProvider(answer(503, '{"error":{}}'));
+    const backup = await fakeProvider(answer(200, '{"choices":[]}'));
+    const backupProfile = otherAccount('backup', backup.upstream, { sessionHeader: 'x-session-test' });
+    const running = await gateway([profile('primary', primary.upstream, { sessionHeader: 'x-session-test' }), backupProfile], true);
+    const input = issue(['backup']);
+    const response = await send(running.baseUrl, { ...input, lease: running.runtime.issueLease(input) });
+    expect(response.status).toBe(200);
+    await response.text();
+    const primaryKey = (await readFile(credentialFile, 'utf8')).trim();
+    const backupKey = backupProfile.credentialSecret as string;
+    const [sentPrimary, sentBackup] = [primary.headers[0]!, backup.headers[0]!];
+    expect(sentPrimary.authorization).toBe(`Bearer ${primaryKey}`);
+    expect(sentBackup.authorization).toBe(`Bearer ${backupKey}`);
+    for (const [sent, foreign] of [[sentPrimary, backupKey], [sentBackup, primaryKey]] as const) {
+      expect(JSON.stringify(sent)).not.toContain(foreign);
+      expect(sent['x-api-key']).toBeUndefined();
+    }
+    const rest = (sent: IncomingHttpHeaders) => Object.fromEntries(Object.entries(sent).filter(([name]) => name !== 'authorization' && name !== 'host'));
+    expect(rest(sentBackup)).toEqual(rest(sentPrimary));
+    expect(sentPrimary['x-session-test']).toBe(AGENT_ID);
+    expect(backup.bodies).toEqual(primary.bodies);
+    expect(primary.bodies[0]).not.toContain(backupKey);
+  });
+
+  itWithTls.each(['cancellation', 'revocation'] as const)('stops at a %s that arrives between attempts, with both reservations kept', async (kind) => {
+    const primary = await fakeProvider(answer(503, '{"error":{}}'));
+    const backup = await fakeProvider(answer(200, '{"choices":[]}'));
+    const input = issue(['backup']);
+    const requestId = randomBytes(12).toString('base64url');
+    const reserved: BudgetReservation[] = [];
+    const holder: { running?: Awaited<ReturnType<typeof gateway>> } = {};
+    const hooks = {
+      reserve: async (reservation: BudgetReservation) => {
+        reserved.push({ ...reservation });
+        const running = holder.running;
+        if (reserved.length !== 2 || !running) return;
+        // Not awaited: a drain waits for this very request, which is still reserving.
+        void (kind === 'cancellation' ? running.runtime.cancelAndDrain(requestId) : running.runtime.revokeAndDrain(input.leaseId));
+        await new Promise((resolve) => setImmediate(resolve));
+      },
+      reconcile: () => undefined
+    };
+    const running = await gateway([profile('primary', primary.upstream), otherAccount('backup', backup.upstream)], true, hooks);
+    holder.running = running;
+    const lease = running.runtime.issueLease(input);
+    const outcome = await send(running.baseUrl, { ...input, lease }, undefined, requestId).then(async (response) => ({ status: response.status, text: await response.text() }), () => undefined);
+    // The agent saw no byte of either attempt: the connection closed, or the gateway's own refusal.
+    if (outcome !== undefined) {
+      expect(outcome.status).toBe(499);
+      expect(outcome.text).not.toContain('choices');
+    }
+    expect(backup.requests()).toBe(0);
+    expect(reserved).toHaveLength(2);
+    await running.runtime.revokeAndDrain(input.leaseId);
+    const settlement = running.runtime.leases.settlementFor(input.leaseId);
+    expect(settlement?.requests).toBe(2);
+    expect(settlement?.costMicros).toBe(reserved[0]!.costMicros + reserved[1]!.costMicros);
   });
 
   itWithTls('fails over when the provider cannot be reached, and records no provider fault for it', async () => {
@@ -338,7 +418,9 @@ describe('pre-commit failover', () => {
   itWithTls.each([
     ['a signed thinking block', { messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: 'sig' }] }] }],
     ['encrypted reasoning', { messages: [], reasoning: { encrypted_content: 'opaque' } }],
-    ['a stored item reference', { messages: [{ type: 'item_reference', id: 'msg_1' }] }]
+    ['a stored item reference', { messages: [{ type: 'item_reference', id: 'msg_1' }] }],
+    ['a stored prompt', { messages: [], prompt: { id: 'pmpt_abc', version: '2' } }],
+    ['a stored prompt id', { messages: [], metadata: { template: 'pmpt_abc' } }]
   ])('never fails over a request carrying %s', async (_label, payload) => {
     const primary = await fakeProvider(answer(503, '{"error":{"message":"down"}}'));
     const backup = await fakeProvider(answer(200, '{"choices":[]}'));

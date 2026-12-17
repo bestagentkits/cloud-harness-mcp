@@ -132,6 +132,9 @@ export function carriesProviderState(body: Record<string, unknown>): boolean {
     for (const [key, value] of Object.entries(next)) {
       if (PROVIDER_STATE_KEYS.has(key) && value !== undefined && value !== null) return true;
       if (key === 'type' && typeof value === 'string' && PROVIDER_STATE_TYPES.has(value)) return true;
+      // An OpenAI stored prompt is scoped to the account that saved it.
+      if (key === 'prompt' && value !== null && typeof value === 'object' && !Array.isArray(value) && 'id' in value) return true;
+      if (typeof value === 'string' && value.startsWith('pmpt_')) return true;
       if (value !== null && typeof value === 'object') pending.push(value);
     }
   }
@@ -342,7 +345,20 @@ export function createGatewayRuntime(
             rearm();
           }
           const target = candidates[attempt] as GatewayProfile;
-          const last = attempt === candidates.length - 1;
+          const next = candidates[attempt + 1];
+          // An attempt is last when no candidate follows or the grant could not reserve the next one,
+          // so the agent gets the provider's own answer, never a budget refusal in its place. Checked
+          // on a copy of the grant, which already holds this attempt's reservation.
+          const affordsNext = (): boolean => {
+            if (next === undefined) return false;
+            try {
+              reserveBudget(parseObjectBody(rawBody), rawBody.byteLength, { ...grant, accounting: { ...grant.accounting } }, next);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          const last = next === undefined;
           // Each attempt parses the caller's body afresh, since a reservation rewrites it for its profile.
           const parsed = parseObjectBody(rawBody);
           // A fresh reservation on the same grant: a failed attempt keeps its whole reservation, so
@@ -350,6 +366,8 @@ export function createGatewayRuntime(
           reservation = reserveBudget(parsed, rawBody.byteLength, grant, target);
           settled = false;
           await hooks.reserve(reservation);
+          // A cancellation or revocation that arrived while reserving stops before any upstream call.
+          if (current.cancelled !== undefined) throw new Error(current.cancelled);
           const outboundBody = Buffer.from(JSON.stringify(parsed));
           // The provider's own session header wins; the instance-wide one is the fallback.
           const sessionHeader = target.sessionHeader ?? config.sessionHeader;
@@ -364,7 +382,7 @@ export function createGatewayRuntime(
               protocolHeaders,
               onUpstreamStatus: (status) => recordUpstreamStatus(grant, target.id, status, Date.now()),
               // The last candidate always commits, so the agent sees the provider's own answer.
-              ...(last ? {} : { discardBeforeCommit: (status: number) => FAILOVER_STATUSES.has(status) }),
+              ...(last ? {} : { discardBeforeCommit: (status: number) => FAILOVER_STATUSES.has(status) && affordsNext() }),
               ...(sessionHeader === undefined ? {} : { sessionHeader, sessionId: agentId })
             });
             current.markReady();
@@ -372,6 +390,8 @@ export function createGatewayRuntime(
             result = await current.handle.result;
           } catch (error) {
             if (last || current.cancelled !== undefined || response.headersSent || response.destroyed || !failsOverFrom(error)) throw error;
+            // A transport failure is reported as itself when the next attempt could not be reserved.
+            if (!(error instanceof UpstreamPreCommitFailure) && !affordsNext()) throw error;
             settle(settleFailedRequest(reservation, undefined));
             logger.warn({
               requestId, agentId, profileId, attemptProfileId: target.id, attempt: attempt + 1,
