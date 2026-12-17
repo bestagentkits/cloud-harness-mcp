@@ -16,8 +16,8 @@ import { agentLogKey, useAgentLogTail } from './agent-log-tail';
 import { AgentLogs } from './agent-logs';
 import { AgentMessageForm } from './agent-message-form';
 import { AgentCancelControl } from './agent-cancel-control';
-import { AgentReceipts, useReceiptLog } from './agent-receipts';
-import { type Agent, agentTtl, isControllableAgent, isLiveAgent } from './agent-model';
+import { AgentReceipts, receiptFollowState } from './agent-receipts';
+import { type Agent, type ReceiptFollow, agentTtl, isControllableAgent, isLiveAgent } from './agent-model';
 import { AgentMissionSection } from './agent-mission';
 import { agentDetailQuery, type AgentDetailEnvelope, agentResultQuery } from './agent-queries';
 import { AgentRunRecordSection } from './agent-run-record';
@@ -38,25 +38,35 @@ const AgentTracesPanel = lazy(() => import('@/features/traces/agent-traces-panel
 export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; workspaceId: string | undefined }) {
   const queryClient = useQueryClient();
   const [follow, setFollow] = useState(false);
+  const [receiptFollow, setReceiptFollow] = useState<ReceiptFollow>(() => ({ startedAt: Date.now(), reads: 0 }));
+  const detailKey = agentDetailQuery(agentId, workspaceId).queryKey;
   const detail = useQuery({
     ...agentDetailQuery(agentId, workspaceId),
-    refetchInterval: (query) => (follow && isLiveAgent(query.state.data?.data?.status) ? POLL_INTERVALS.live : false),
+    // Open command receipts are followed by re-reading this agent (a GET), within the follow's cap.
+    refetchInterval: (query) => ((follow && isLiveAgent(query.state.data?.data?.status))
+      || receiptFollowState(query.state.data?.data?.commandReceipts, receiptFollow, query.state).polling ? POLL_INTERVALS.live : false),
     refetchIntervalInBackground: false
   });
   const agent = detail.data?.data;
+  const receipts = receiptFollowState(agent?.commandReceipts, receiptFollow, {
+    dataUpdateCount: queryClient.getQueryState(detailKey)?.dataUpdateCount ?? 0, dataUpdatedAt: detail.dataUpdatedAt
+  });
   const live = isLiveAgent(agent?.status);
   const scope = workspaceId ?? agent?.workspaceId;
   // Started beside the detail read, as the classic page read both at once.
   const logs = useAgentLogTail(agentId, workspaceId, { poll: follow && live });
   const tracesOn = tracesShown(useTracesStatus().data);
-  // Above the early return so hook order is stable; kept here so a cancel that ends the agent keeps its receipts.
-  const receipts = useReceiptLog();
 
   const invalidate = useCallback(() => Promise.all([
     queryClient.invalidateQueries({ queryKey: agentDetailQuery(agentId, workspaceId).queryKey }),
     queryClient.invalidateQueries({ queryKey: agentResultQuery(agentId, workspaceId).queryKey }),
     queryClient.invalidateQueries({ queryKey: agentLogKey(agentId, workspaceId) })
   ]), [agentId, queryClient, workspaceId]);
+  // A new command restarts the receipt follow, so its receipt is followed from the start.
+  const restartReceiptFollow = useCallback(() => {
+    setReceiptFollow({ startedAt: Date.now(), reads: queryClient.getQueryState(agentDetailQuery(agentId, workspaceId).queryKey)?.dataUpdateCount ?? 0 });
+  }, [agentId, queryClient, workspaceId]);
+  const afterCommand = useCallback(() => { restartReceiptFollow(); return invalidate(); }, [invalidate, restartReceiptFollow]);
 
   // The agent just reached a terminal state while followed: read the log tail once more so
   // the last events are not left behind when the poll stops.
@@ -91,15 +101,15 @@ export function AgentDetailPage({ agentId, workspaceId }: { agentId: string; wor
             <AgentLogs logs={logs} live={live} follow={follow} onFollowChange={setFollow} />
             <Section title="Messages" id="agent-messages" description={isControllableAgent(current.status) ? 'Send the running agent a steering message or queue a follow-up.' : undefined}>
               {isControllableAgent(current.status)
-                ? <AgentMessageForm agentId={agentId} workspaceId={scope} invalidate={invalidate} onReceipt={receipts.add} />
+                ? <AgentMessageForm agentId={agentId} workspaceId={scope} invalidate={afterCommand} />
                 : <p className="text-sm text-muted-foreground">This agent is not running, so it cannot receive messages.</p>}
             </Section>
             {isControllableAgent(current.status) ? (
               <Section title="Control" id="agent-control" description="Stop this agent and every agent it spawned.">
-                <AgentCancelControl agentId={agentId} workspaceId={scope} invalidate={invalidate} onReceipt={receipts.add} />
+                <AgentCancelControl agentId={agentId} workspaceId={scope} invalidate={afterCommand} />
               </Section>
             ) : null}
-            <AgentReceipts log={receipts} />
+            <AgentReceipts receipts={current.commandReceipts} capped={receipts.capped} onCheckAgain={() => { restartReceiptFollow(); void detail.refetch(); }} />
           </div>
         );
       }}

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentCancelDataSchema, AgentMessageDataSchema, AgentMessageDeliveryStateSchema, type AgentMessageDeliveryState, type AgentRuntimeKind } from '@cloud-harness/contracts';
+import { AgentCancelDataSchema, AgentLiveStatusDataSchema, AgentMessageDataSchema, AgentMessageDeliveryStateSchema, type AgentMessageDeliveryState, type AgentRuntimeKind } from '@cloud-harness/contracts';
 import { AgentLifecycleCommands, RECEIPT_TRANSITIONS, receiptPredecessors, type LifecycleReceiptStore } from '../src/agent-governance/command-broker.js';
 import { piCodingAdapter, piDurableAdapter, type AgentRuntimeAdapter } from '../src/agent-runtime-adapter.js';
 import { AgentRuntimeRegistry } from '../src/agent-runtime-registry.js';
@@ -244,5 +244,36 @@ describe('lifecycle broker receipt reasons', () => {
     expect(reason).not.toContain(lease);
     expect(Buffer.byteLength(reason, 'utf8')).toBeLessThanOrEqual(1_024);
     expect(reason).not.toContain('�');
+  });
+});
+describe('agent_status command receipts', () => {
+  it('returns the caller\'s recent message and cancel receipts with server timestamps and the stored reason', async () => {
+    const run = await running('pi-coding', engines());
+    await run.message('status-key-1');
+    run.answer(await run.lastRequestId('message'), 'rejected', 'this runtime does not deliver messages');
+    await run.receipt('status-key-1', 'REJECTED');
+    await run.dispatch('agent_cancel', {});
+    const status = await run.harness.manager.dispatch(run.harness.ownerId, run.harness.workspace, 'agent_status', { workspaceId: run.harness.workspace.id, agentId: run.agentId });
+    const data = AgentLiveStatusDataSchema.parse(status.data);
+    expect(data.commandReceipts).toHaveLength(2);
+    const [cancel, message] = data.commandReceipts!;
+    expect(cancel).toMatchObject({ kind: 'cancel', generation: 1, state: 'APPLIED' });
+    expect(cancel).not.toHaveProperty('idempotencyKey');
+    expect(message).toMatchObject({ kind: 'message', mode: 'steer', idempotencyKey: 'status-key-1', state: 'REJECTED', reason: 'this runtime does not deliver messages' });
+    expect(Date.parse(message!.updatedAt)).toBeGreaterThanOrEqual(Date.parse(message!.createdAt));
+    // Reading the status never sends a command.
+    expect(run.sent().filter((record) => record.type === 'message')).toHaveLength(1);
+  });
+
+  it('never returns another principal\'s receipts', async () => {
+    const run = await running('pi-coding', engines());
+    await run.message('status-key-2');
+    const other = run.harness.store.resolvePrincipal({ kind: 'owner', ownerId: 'other-owner' });
+    expect(run.harness.repository.recentReceipts(other, run.harness.workspace.id, run.agentId, 20)).toEqual([]);
+    expect(run.harness.repository.recentReceipts(run.harness.ownerId, run.harness.workspace.id, run.agentId, 20)).toHaveLength(1);
+    const foreign = await run.harness.manager.dispatch(other, run.harness.workspace, 'agent_status', { workspaceId: run.harness.workspace.id, agentId: run.agentId })
+      .catch((error: unknown) => ({ ok: false, error }));
+    expect(foreign.ok).toBe(false);
+    expect(JSON.stringify(foreign)).not.toContain('status-key-2');
   });
 });

@@ -22,6 +22,7 @@ export type AgentUsage = { inputTokens?: number; outputTokens?: number; costMicr
 
 export type Agent = {
   agentId: string;
+  commandReceipts?: CommandReceipt[];
   workspaceId?: string;
   parentAgentId?: string | null;
   profileId?: string | null;
@@ -194,32 +195,45 @@ const RECEIPT_TONES: Record<string, StatusTone> = {
   RESERVED: 'neutral', SENT: 'info', ACKNOWLEDGED: 'info', APPLIED: 'success', REJECTED: 'danger', UNKNOWN: 'warning'
 };
 
-export type LifecycleReceipt = { agentId: string; state: string };
+/** A lifecycle-command receipt from the agent detail read (`commandReceipts` on `agent_status`). */
+export type CommandReceipt = {
+  kind: 'message' | 'cancel';
+  mode?: 'steer' | 'followUp';
+  generation: number;
+  state: string;
+  createdAt: string;
+  updatedAt: string;
+  reason: string | null;
+};
 
 export function isFinalReceiptState(state: unknown): boolean {
   return typeof state === 'string' && FINAL_RECEIPT_STATES.has(state);
 }
 
 export function receiptStateDescription(state: string): string {
-  return RECEIPT_STATE_DESCRIPTIONS[state] ?? 'A state this Dashboard does not know yet; still following it.';
+  return RECEIPT_STATE_DESCRIPTIONS[state] ?? 'A state this Dashboard does not know yet, so it is treated as not final.';
 }
 
 export function receiptTone(state: string): StatusTone {
   return RECEIPT_TONES[state] ?? 'neutral';
 }
 
+export function hasOpenReceipts(receipts: readonly CommandReceipt[] | undefined): boolean {
+  return (receipts ?? []).some((receipt) => !isFinalReceiptState(receipt.state));
+}
+
 /**
- * Reads the receipts of a message or cancel response from the BFF projection. A message has
- * one receipt (its `state`), a cancel one per affected agent with a live run.
+ * The hard cap on following open receipts by re-reading the agent: a count of reads and a time
+ * since the follow (re)started. It applies to every non-final state, including one this build
+ * does not know, so a receipt that never settles cannot poll forever.
  */
-export function receiptsFromResponse(kind: 'message' | 'cancel', agentId: string, data: unknown): LifecycleReceipt[] {
-  const body = data && typeof data === 'object' ? data as { state?: unknown; receipts?: unknown } : {};
-  if (kind === 'message') return typeof body.state === 'string' ? [{ agentId, state: body.state }] : [];
-  if (!Array.isArray(body.receipts)) return [];
-  return body.receipts.flatMap((entry: unknown) => {
-    const item = entry && typeof entry === 'object' ? entry as { agentId?: unknown; state?: unknown } : {};
-    return typeof item.agentId === 'string' && typeof item.state === 'string' ? [{ agentId: item.agentId, state: item.state }] : [];
-  });
+export const RECEIPT_FOLLOW_MAX_READS = 36;
+export const RECEIPT_FOLLOW_MAX_MS = 180_000;
+/** When the follow (re)started, and the detail read count at that moment (eads in the cap is relative to it). */
+export type ReceiptFollow = { startedAt: number; reads: number };
+
+export function receiptFollowWithinCap(follow: ReceiptFollow, now: number): boolean {
+  return follow.reads < RECEIPT_FOLLOW_MAX_READS && now - follow.startedAt < RECEIPT_FOLLOW_MAX_MS;
 }
 
 /** States that accept a steering message or a cancel (a cancelling agent is already stopping). */

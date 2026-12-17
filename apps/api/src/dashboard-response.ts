@@ -180,7 +180,8 @@ function agentProjection(value: unknown): Record<string, unknown> {
     // A non-default engine, and what a managed CLI run ran on: a version, a revision, a mode and an
     // opaque account id. No path, credential or owner id is part of the record.
     ...(typeof source.runtime === 'string' ? { runtime: source.runtime } : {}),
-    ...(source.runRecord ? { runRecord: pick(source.runRecord, runRecordKeys) } : {})
+    ...(source.runRecord ? { runRecord: pick(source.runRecord, runRecordKeys) } : {}),
+    ...(Array.isArray(source.commandReceipts) ? { commandReceipts: commandReceiptsProjection(source.commandReceipts) } : {})
   };
 }
 
@@ -455,6 +456,30 @@ function cancelReceipts(value: unknown[]): Array<{ agentId: string; state: strin
     const item = entry && typeof entry === 'object' ? entry as Record<string, unknown> : {};
     const state = receiptState(item.state);
     return typeof item.agentId === 'string' && AGENT_ID_PATTERN.test(item.agentId) && state ? [{ agentId: item.agentId, state }] : [];
+  });
+}
+
+const MAX_PROJECTED_COMMAND_RECEIPTS = 20;
+const RECEIPT_REASON_LIMIT = 1_024;
+const INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/u;
+
+/**
+ * The caller's recent message and cancel receipts from gent_status: kind, mode, generation,
+ * state, server timestamps and the runner's already redacted reason. The idempotency key and any
+ * other field stay out of the browser.
+ */
+function commandReceiptsProjection(value: unknown[]): Record<string, unknown>[] {
+  return value.slice(0, MAX_PROJECTED_COMMAND_RECEIPTS).flatMap((entry) => {
+    const item = entry && typeof entry === 'object' ? entry as Record<string, unknown> : {};
+    const state = receiptState(item.state);
+    if ((item.kind !== 'message' && item.kind !== 'cancel') || !state || !Number.isInteger(item.generation)) return [];
+    if (typeof item.createdAt !== 'string' || !INSTANT_PATTERN.test(item.createdAt) || typeof item.updatedAt !== 'string' || !INSTANT_PATTERN.test(item.updatedAt)) return [];
+    return [{
+      kind: item.kind,
+      ...(item.kind === 'message' && (item.mode === 'steer' || item.mode === 'followUp') ? { mode: item.mode } : {}),
+      generation: item.generation, state, createdAt: item.createdAt, updatedAt: item.updatedAt,
+      reason: typeof item.reason === 'string' ? item.reason.slice(0, RECEIPT_REASON_LIMIT) : null
+    }];
   });
 }
 

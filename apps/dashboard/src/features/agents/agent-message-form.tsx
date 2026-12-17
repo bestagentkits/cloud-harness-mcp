@@ -12,7 +12,6 @@ import { bffPath } from '@/lib/bff-query';
 import { useBffMutation } from '@/lib/bff-mutation';
 import { useIdempotencyKey } from '@/lib/idempotency';
 import { AGENT_MESSAGE_MAX_BYTES, utf8Bytes } from './agent-model';
-import { type RecordReceipt, receiptPreview } from './agent-receipts';
 
 /** Mirrors `agent_message` in `packages/contracts/src/tool-schemas.ts`. */
 export const agentMessageSchema = z.object({
@@ -29,17 +28,19 @@ export type AgentMessageValues = z.infer<typeof agentMessageSchema>;
  * can never deliver it twice; it is renewed after the server accepted the message, or when
  * the operator changes what they are sending (a different message is a new intent).
  */
-export function AgentMessageForm({ agentId, workspaceId, invalidate, onReceipt }: { agentId: string; workspaceId: string | undefined; invalidate: () => Promise<unknown>; onReceipt?: RecordReceipt }) {
+export function AgentMessageForm({ agentId, workspaceId, invalidate }: { agentId: string; workspaceId: string | undefined; invalidate: () => Promise<unknown> }) {
   const idempotency = useIdempotencyKey();
-  const messagesPath = bffPath('agents', agentId, 'messages');
   const keyedFor = useRef<string | null>(null);
   const form = useForm<AgentMessageValues>({ resolver: zodResolver(agentMessageSchema), defaultValues: { mode: 'steer', message: '' } });
   const send = useBffMutation({
-    mutationFn: ({ body }: { body: Record<string, unknown>; mode: string; message: string }) => apiClient.request<{ data?: unknown }>(messagesPath, { method: 'POST', body }),
+    mutationFn: ({ values, idempotencyKey }: { values: AgentMessageValues; idempotencyKey: string }) => apiClient.request(bffPath('agents', agentId, 'messages'), {
+      method: 'POST',
+      // Only schema fields: the path already names the agent (no body override of a path id).
+      body: { ...(workspaceId ? { workspaceId } : {}), message: values.message, mode: values.mode, idempotencyKey }
+    }),
     successToast: 'Message sent to the agent',
     errorTitle: 'The message was not sent',
-    onSuccess: (envelope, { body, mode, message }) => {
-      onReceipt?.({ kind: 'message', agentId, label: `${mode === 'followUp' ? 'Follow-up' : 'Steer'}: ${receiptPreview(message)}`, path: messagesPath, body, sentAt: Date.now() }, envelope?.data);
+    onSuccess: () => {
       idempotency.renew();
       keyedFor.current = null;
       form.reset({ mode: form.getValues('mode'), message: '' });
@@ -57,9 +58,7 @@ export function AgentMessageForm({ agentId, workspaceId, invalidate, onReceipt }
     const intent = JSON.stringify([values.mode, values.message]);
     if (keyedFor.current !== null && keyedFor.current !== intent) idempotency.renew();
     keyedFor.current = intent;
-    // Only schema fields: the path already names the agent (no body override of a path id).
-    const body = { ...(workspaceId ? { workspaceId } : {}), message: values.message, mode: values.mode, idempotencyKey: idempotency.current() };
-    await send.mutateAsync({ body, mode: values.mode, message: values.message });
+    await send.mutateAsync({ values, idempotencyKey: idempotency.current() });
   }
 
   const errors = form.formState.errors;

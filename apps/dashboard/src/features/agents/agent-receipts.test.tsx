@@ -1,131 +1,107 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ApiClientModule from '@/lib/api-client';
 import type * as QueryClientModule from '@/lib/query-client';
-import { AgentCancelControl } from './agent-cancel-control';
-import { AgentMessageForm } from './agent-message-form';
-import { isFinalReceiptState, receiptsFromResponse } from './agent-model';
-import { AgentReceipts, useReceiptLog } from './agent-receipts';
+import { AgentDetailPage } from './agent-detail-page';
+import { type CommandReceipt, RECEIPT_FOLLOW_MAX_READS, hasOpenReceipts, isFinalReceiptState, receiptFollowWithinCap, RECEIPT_FOLLOW_MAX_MS } from './agent-model';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), request: vi.fn() }));
 vi.mock('@/lib/api-client', async (importOriginal) => ({
   ...await importOriginal<typeof ApiClientModule>(),
   apiClient: api
 }));
-// Follow at a test-sized interval; the follow logic itself is unchanged.
+// Poll at a test-sized interval; the follow and its cap are unchanged.
 vi.mock('@/lib/query-client', async (importOriginal) => {
   const actual = await importOriginal<typeof QueryClientModule>();
-  return { ...actual, POLL_INTERVALS: { ...actual.POLL_INTERVALS, live: 10 } };
+  return { ...actual, POLL_INTERVALS: { ...actual.POLL_INTERVALS, live: 5 } };
 });
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children: ReactNode }) => <a href="#agent">{children}</a>
+}));
 
 const AGENT = `agent_${'a'.repeat(24)}`;
-const CHILD = `agent_${'c'.repeat(24)}`;
+const AT = '2026-12-17T01:00:00.000Z';
+const receipt = (state: string, extra: Partial<CommandReceipt> = {}): CommandReceipt => ({
+  kind: 'message', mode: 'steer', generation: 1, state, createdAt: AT, updatedAt: AT, reason: null, ...extra
+});
 
-function Harness({ kind }: { kind: 'message' | 'cancel' }) {
-  const log = useReceiptLog();
-  const invalidate = async () => undefined;
-  return (
-    <>
-      {kind === 'message'
-        ? <AgentMessageForm agentId={AGENT} workspaceId={undefined} invalidate={invalidate} onReceipt={log.add} />
-        : <AgentCancelControl agentId={AGENT} workspaceId={undefined} invalidate={invalidate} onReceipt={log.add} />}
-      <AgentReceipts log={log} />
-    </>
-  );
+/** Serves the agent detail read from `next()`; the log tail and traces reads stay empty. */
+function serve(next: () => CommandReceipt[], status = 'RUNNING') {
+  api.get.mockImplementation((path: string) => {
+    if (path === `/agents/${AGENT}`) return Promise.resolve({ data: { agentId: AGENT, status, workspaceId: `ws_${'w'.repeat(24)}`, commandReceipts: next() } });
+    if (path.includes('/logs')) return Promise.resolve({ data: { agentId: AGENT, cursor: '0', nextCursor: '0', retainedBaseCursor: '0', events: [], truncated: false, hasMore: false } });
+    return Promise.resolve({ data: {} });
+  });
 }
 
-function setup(kind: 'message' | 'cancel') {
+const detailReads = () => api.get.mock.calls.filter(([path]) => path === `/agents/${AGENT}`).length;
+const receiptList = () => screen.getByRole('list', { name: 'Command receipts' });
+
+function setup() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<QueryClientProvider client={queryClient}><Harness kind={kind} /></QueryClientProvider>);
+  render(<QueryClientProvider client={queryClient}><AgentDetailPage agentId={AGENT} workspaceId={undefined} /></QueryClientProvider>);
   return userEvent.setup();
 }
 
-async function sendMessage(user: ReturnType<typeof userEvent.setup>, text: string) {
-  await user.type(screen.getByRole('textbox'), text);
-  await user.click(screen.getByRole('button', { name: /send message/iu }));
-}
-
-const receiptList = () => screen.getByRole('list', { name: 'Command receipts' });
-
 beforeEach(() => { api.get.mockReset(); api.request.mockReset(); });
 
-describe('lifecycle-command receipts', () => {
-  it('knows the final states and treats an unknown state as not final', () => {
+describe('receipt model', () => {
+  it('knows the final states, treats an unknown state as open, and caps the follow by reads and time', () => {
     expect(['APPLIED', 'REJECTED', 'UNKNOWN'].every(isFinalReceiptState)).toBe(true);
-    expect(['RESERVED', 'SENT', 'ACKNOWLEDGED', 'QUEUED_REMOTE', undefined].some(isFinalReceiptState)).toBe(false);
-    expect(receiptsFromResponse('cancel', AGENT, { receipts: [{ agentId: CHILD, state: 'APPLIED' }, { agentId: 1, state: 'SENT' }] }))
-      .toEqual([{ agentId: CHILD, state: 'APPLIED' }]);
+    expect(['RESERVED', 'SENT', 'ACKNOWLEDGED', 'QUEUED_REMOTE'].some(isFinalReceiptState)).toBe(false);
+    expect(hasOpenReceipts([receipt('QUEUED_REMOTE')])).toBe(true);
+    expect(hasOpenReceipts([receipt('APPLIED')])).toBe(false);
+    expect(receiptFollowWithinCap({ startedAt: 0, reads: RECEIPT_FOLLOW_MAX_READS - 1 }, 1)).toBe(true);
+    expect(receiptFollowWithinCap({ startedAt: 0, reads: RECEIPT_FOLLOW_MAX_READS }, 1)).toBe(false);
+    expect(receiptFollowWithinCap({ startedAt: 0, reads: 0 }, RECEIPT_FOLLOW_MAX_MS)).toBe(false);
+  });
+});
+
+describe('agent detail command receipts', () => {
+  it('shows server timestamps and the stored reason, and does not poll final receipts', async () => {
+    serve(() => [receipt('REJECTED', { reason: 'this runtime does not deliver messages', updatedAt: '2026-12-17T01:00:05.000Z' }), { kind: 'cancel', generation: 1, state: 'APPLIED', createdAt: AT, updatedAt: AT, reason: null }]);
+    setup();
+    expect(await within(await screen.findByRole('list', { name: 'Command receipts' })).findByText('rejected')).toBeVisible();
+    expect(within(receiptList()).getByText(/this runtime does not deliver messages/u)).toBeVisible();
+    expect(within(receiptList()).getByText('Cancel')).toBeVisible();
+    expect(receiptList().querySelector('time[datetime="2026-12-17T01:00:05.000Z"]')).not.toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(detailReads()).toBe(1);
   });
 
-  it('follows a message receipt by replaying the same request until it is final', async () => {
-    api.request
-      .mockResolvedValueOnce({ data: { agentId: AGENT, state: 'SENT', replayed: false } })
-      .mockResolvedValueOnce({ data: { agentId: AGENT, state: 'ACKNOWLEDGED', replayed: true } })
-      .mockResolvedValue({ data: { agentId: AGENT, state: 'APPLIED', replayed: true } });
-    const user = setup('message');
-    await sendMessage(user, 'Run the tests');
+  it('follows an open receipt by re-reading the agent and never re-sends the message', async () => {
+    let reads = 0;
+    serve(() => { reads += 1; return reads < 2 ? [] : reads < 4 ? [receipt('SENT')] : [receipt('APPLIED')]; });
+    api.request.mockResolvedValue({ data: { agentId: AGENT, state: 'SENT', replayed: false } });
+    const user = setup();
+    await user.type(await screen.findByRole('textbox', { name: /message/iu }), 'Run the tests');
+    await user.click(screen.getByRole('button', { name: /send message/iu }));
 
-    expect(await within(receiptList()).findByText(/Steer: Run the tests/u)).toBeVisible();
     await waitFor(() => expect(within(receiptList()).getByText('applied')).toBeVisible());
-    expect(within(receiptList()).getByText(/^Final\./u)).toBeVisible();
-
-    expect(api.request).toHaveBeenCalledTimes(3);
-    const [first, ...replays] = api.request.mock.calls;
-    expect(first![0]).toBe(`/agents/${AGENT}/messages`);
-    for (const replay of replays) expect(replay).toEqual(first);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(api.request).toHaveBeenCalledTimes(3);
-  });
-
-  it('shows a rejected message as final with its explanation', async () => {
-    api.request.mockResolvedValue({ data: { agentId: AGENT, state: 'REJECTED', replayed: false } });
-    const user = setup('message');
-    await sendMessage(user, 'steer please');
-    expect(await within(receiptList()).findByText('rejected')).toBeVisible();
-    expect(within(receiptList()).getByText(/never took effect/u)).toBeVisible();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const settled = detailReads();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(detailReads()).toBe(settled);
     expect(api.request).toHaveBeenCalledTimes(1);
+    expect(api.request.mock.calls[0]![0]).toBe(`/agents/${AGENT}/messages`);
   });
 
-  it('keeps following a state it does not know, as not final', async () => {
-    api.request
-      .mockResolvedValueOnce({ data: { agentId: AGENT, state: 'QUEUED_REMOTE', replayed: false } })
-      .mockResolvedValue({ data: { agentId: AGENT, state: 'UNKNOWN', replayed: true } });
-    const user = setup('message');
-    await sendMessage(user, 'hello');
-    expect(await within(receiptList()).findByText(/does not know yet/u)).toBeVisible();
-    await waitFor(() => expect(within(receiptList()).getByText('unknown')).toBeVisible());
-    expect(api.request).toHaveBeenCalledTimes(2);
-  });
+  it('stops following a state it does not know at the cap, then Check again resumes', async () => {
+    serve(() => [receipt('QUEUED_REMOTE')], 'SUCCEEDED');
+    const user = setup();
+    const retry = await screen.findByRole('button', { name: 'Check again' }, { timeout: 5_000 });
+    const capped = detailReads();
+    expect(capped).toBeGreaterThanOrEqual(RECEIPT_FOLLOW_MAX_READS);
+    expect(capped).toBeLessThanOrEqual(RECEIPT_FOLLOW_MAX_READS + 1);
+    expect(within(receiptList()).getByText(/does not know yet/u)).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(detailReads()).toBe(capped);
 
-  it('stops following after repeated failures and offers to check again', async () => {
-    api.request
-      .mockResolvedValueOnce({ data: { agentId: AGENT, state: 'SENT', replayed: false } })
-      .mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValue({ data: { agentId: AGENT, state: 'APPLIED', replayed: true } });
-    const user = setup('message');
-    await sendMessage(user, 'hello');
-    const retry = await within(receiptList()).findByRole('button', { name: 'Check again' });
-    expect(api.request).toHaveBeenCalledTimes(4);
     await user.click(retry);
-    await waitFor(() => expect(within(receiptList()).getByText('applied')).toBeVisible());
-  });
-
-  it('shows one cancel receipt per affected agent and follows the non-final one', async () => {
-    api.request
-      .mockResolvedValueOnce({ data: { agentId: AGENT, status: 'CANCELLING', affectedAgentIds: [CHILD, AGENT], receipts: [{ agentId: CHILD, state: 'APPLIED' }, { agentId: AGENT, state: 'SENT' }] } })
-      .mockResolvedValue({ data: { agentId: AGENT, status: 'CANCELLED', affectedAgentIds: [CHILD, AGENT], receipts: [{ agentId: CHILD, state: 'APPLIED' }, { agentId: AGENT, state: 'APPLIED' }] } });
-    const user = setup('cancel');
-    await user.type(screen.getByRole('textbox'), 'wrong branch');
-    await user.click(screen.getByRole('button', { name: /cancel agent/iu }));
-    await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: /cancel agent/iu }));
-
-    expect(await within(receiptList()).findByText('Cancel: wrong branch')).toBeVisible();
-    expect(within(receiptList()).getByText(CHILD)).toBeVisible();
-    await waitFor(() => expect(within(receiptList()).getAllByText('applied')).toHaveLength(2));
-    expect(api.request.mock.calls[1]).toEqual(api.request.mock.calls[0]);
-    expect(api.request.mock.calls[0]![1]).toMatchObject({ method: 'POST', body: { reason: 'wrong branch' } });
+    await waitFor(() => expect(detailReads()).toBeGreaterThan(capped + 1));
+    expect(api.request).not.toHaveBeenCalled();
   });
 });

@@ -8,27 +8,23 @@ import { ConflictError, apiClient } from '@/lib/api-client';
 import { bffPath } from '@/lib/bff-query';
 import { useBffMutation } from '@/lib/bff-mutation';
 import { AGENT_CANCEL_REASON_MAX } from './agent-model';
-import { type RecordReceipt, receiptPreview } from './agent-receipts';
 
 /**
  * Cancel an agent and, through the runner's cascade, every agent it spawned. The operator
  * may record a bounded reason (the `agent_cancel.reason` bound), and a confirmation naming
  * the agent always comes first. A conflict (the agent changed meanwhile) refetches it.
  */
-export function AgentCancelControl({ agentId, workspaceId, invalidate, onReceipt }: { agentId: string; workspaceId: string | undefined; invalidate: () => Promise<unknown>; onReceipt?: RecordReceipt }) {
+export function AgentCancelControl({ agentId, workspaceId, invalidate }: { agentId: string; workspaceId: string | undefined; invalidate: () => Promise<unknown> }) {
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState('');
-  const cancelPath = bffPath('agents', agentId, 'cancel');
   const cancel = useBffMutation({
-    mutationFn: (body: Record<string, unknown>) => apiClient.request<{ data?: unknown }>(cancelPath, { method: 'POST', body }),
+    mutationFn: (note: string) => apiClient.request(bffPath('agents', agentId, 'cancel'), {
+      method: 'POST',
+      body: { ...(workspaceId ? { workspaceId } : {}), ...(note ? { reason: note } : {}) }
+    }),
     successToast: 'Agent cancelled',
     errorTitle: 'The agent was not cancelled',
-    onSuccess: (envelope, body) => {
-      // Cancel is idempotent: replaying the same request returns the same receipts, which is how they are followed.
-      onReceipt?.({ kind: 'cancel', agentId, label: typeof body.reason === 'string' ? `Cancel: ${receiptPreview(body.reason)}` : 'Cancel', path: cancelPath, body, sentAt: Date.now() }, envelope?.data);
-      setReason('');
-      void invalidate();
-    }
+    onSuccess: () => { setReason(''); void invalidate(); }
   });
   return (
     <div className="grid gap-3">
@@ -50,8 +46,7 @@ export function AgentCancelControl({ agentId, workspaceId, invalidate, onReceipt
         pendingLabel="Cancelling…"
         onConfirm={async () => {
           try {
-            const note = reason.trim();
-            await cancel.mutateAsync({ ...(workspaceId ? { workspaceId } : {}), ...(note ? { reason: note } : {}) });
+            await cancel.mutateAsync(reason.trim());
           } catch (error) {
             if (error instanceof ConflictError) await invalidate();
             throw error;

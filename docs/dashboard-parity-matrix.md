@@ -295,12 +295,14 @@ and makes a new one only after a successful response.
 
 Lifecycle receipts
 ([#875](https://github.com/bestagentkits/cloud-harness-mcp/issues/875)): the
-messages and cancel routes return the receipt `state` and an allowlisted
-per-agent cancel `receipts` projection (agent id and state only). The agent
-detail page lists the messages and cancels sent from it with their receipt
-states and follows each non-final one, including a state it does not know, by
-replaying the same request and idempotency key
-(`features/agents/agent-receipts.tsx`, `agent-receipts.test.tsx`).
+agent detail `GET` carries an allowlisted `commandReceipts` projection of
+`agent_status` (kind, mode, generation, state, server timestamps, redacted
+reason; no idempotency key). The agent detail page shows it and, while a
+receipt is not final, re-reads the agent under a read-count and time cap, then
+offers Check again. It never re-sends a message or a cancel
+(`features/agents/agent-receipts.tsx`, `agent-receipts.test.tsx`). The message
+and cancel routes also return the receipt `state` and per-agent cancel
+`receipts`.
 
 ### 4.4 Overview, metrics, activity, audit
 
