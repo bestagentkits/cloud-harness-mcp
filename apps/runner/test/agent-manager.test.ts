@@ -2158,7 +2158,8 @@ describe('AgentManager agent runtime registry', () => {
     expect(startRun).toHaveBeenCalledTimes(1);
     expect(startRun.mock.calls[0]?.[1]).toMatchObject({ type: 'start', agentId });
     await manager.dispatch(record.ownerId, record, 'agent_cancel', { workspaceId: record.id, agentId, reason: 'stop now' });
-    expect(command).toHaveBeenCalledWith(expect.anything(), { type: 'cancel', reason: 'stop now' });
+    // Every command carries the runner's request id, which the engine's receipt answers by.
+    expect(command).toHaveBeenCalledWith(expect.anything(), { type: 'cancel', reason: 'stop now', requestId: expect.stringMatching(/^cmd-/u) });
   });
 
   it('delivers owner steer and follow-up messages through the engine session', async () => {
@@ -2173,8 +2174,8 @@ describe('AgentManager agent runtime registry', () => {
     }
     await vi.waitFor(() => expect(command).toHaveBeenCalledTimes(2));
     expect(command.mock.calls.map((call) => call[1])).toEqual([
-      { type: 'message', behavior: 'steer', text: 'focus on tests' },
-      { type: 'message', behavior: 'followUp', text: 'then summarize' }
+      { type: 'message', behavior: 'steer', text: 'focus on tests', requestId: expect.stringMatching(/^cmd-/u) },
+      { type: 'message', behavior: 'followUp', text: 'then summarize', requestId: expect.stringMatching(/^cmd-/u) }
     ]);
     // The engine's delivery is what reaches the agent.
     await vi.waitFor(() => expect(Buffer.concat(chunks).toString('utf8')).toContain('then summarize'));

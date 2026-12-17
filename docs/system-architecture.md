@@ -176,8 +176,14 @@ reads through; otherwise it refuses the brokered-only operations. A refusal
 that ran nothing settles in the effect ledger as rejected, and the ledger
 redacts each stored receipt. The broker holds no engine knowledge, so a new
 engine on the port is gated exactly as Pi is. Lifecycle commands (steer,
-follow-up, cancel) go through the engine session's `command` and do not yet
-carry delivery receipts.
+follow-up, cancel) go out through the broker's lifecycle half
+(`AgentLifecycleCommands`) under a runner-minted request id, which the engine
+answers with a `command_receipt` record. One state machine
+(`RECEIPT_TRANSITIONS`) moves each receipt in `agent_messages`; the runner
+writes `RESERVED` and `SENT`, only the engine reports `ACKNOWLEDGED`,
+`APPLIED` or its own `REJECTED`, and a run's end or a runner restart settles
+what is still open as `UNKNOWN` (a cancel receipt of an agent that ended
+cancelled as `APPLIED`). Nothing is resent.
 [ADR 0015](adr/0015-managed-coding-cli-runtimes.md) records how official
 coding CLIs (Codex CLI, Claude Code) join this registry as versioned adapters:
 the compatibility manifest in

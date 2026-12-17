@@ -514,6 +514,18 @@ stay but no longer say which CLI ran them; none of them was continuable. Every
 deeper downgrade runs this check first. Turn `AGENT_CODEX_RUNTIME_ENABLED` and
 `AGENT_CLAUDE_CODE_RUNTIME_ENABLED` off before rolling back.
 
+State schema v20 rebuilds `agent_messages` for lifecycle-command receipts: the
+engine-reported `ACKNOWLEDGED` and `APPLIED` states, owner cancel receipts and
+the runner's request id. An older runner refuses a v20 database, so release
+rollback relies on the pre-deploy recovery set. With the runner stopped,
+`downgradeStateSchemaToV19` in `apps/runner/src/principal-store.ts` maps
+`ACKNOWLEDGED` and `APPLIED` back to `SENT`, drops the cancel receipts (no
+caller replays them) and rebuilds the table with the v19 constraints; every
+deeper downgrade steps through it first. Roll the agent images back with the
+runner: an older runner does not know the `command_receipt` record a newer agent
+image sends, and treats it as a protocol violation that interrupts the run on
+its first message or cancel.
+
 The `agent_run_records` table, which holds each managed CLI run's version,
 adapter revision, credential mode and connection id, is additive: an older
 runner ignores it, and nothing needs to be rolled back.

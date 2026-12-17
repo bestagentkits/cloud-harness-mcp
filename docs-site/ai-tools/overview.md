@@ -134,7 +134,9 @@ up to about one second ahead of its stored session, so a continuation may not re
 reported as successful. The operator can also enable the official Codex CLI or Claude Code as
 engines (`runtime: "codex"` or `"claude-code"`): each agent is one noninteractive CLI turn that works
 through the same workspace tools and model gateway, is never continuable, and does not take
-steering messages. Codex needs a model profile on the Responses API and Claude Code one on the
+steering messages: `agent_message` returns a receipt that ends `REJECTED` for them. On Pi, the
+same receipt moves from `SENT` to `ACKNOWLEDGED` and `APPLIED` as the engine queues the message and
+hands it to the model; call `agent_message` again with the same key to read the current state. Codex needs a model profile on the Responses API and Claude Code one on the
 Anthropic Messages API. If the instance owner opts in, `accountConnectionId` runs such an agent on the
 owner's own subscription login instead: the login is mounted only into that agent's container, which
 reaches only the provider's hosts. With runtime account admission on, it may also name the API-key

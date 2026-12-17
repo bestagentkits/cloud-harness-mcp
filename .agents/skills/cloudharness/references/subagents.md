@@ -88,6 +88,7 @@ Read bounded streaming diagnostic and tool events from one coding agent.
 Send an idempotent steering or follow-up message to a running coding agent.
 
 - Required: `agentId`, `idempotencyKey`, `mode` (`steer` or `followUp`), `message`. Optional: `workspaceId`.
+- The result's `state` is a receipt. `SENT` only means the runner wrote the message to the agent; `ACKNOWLEDGED` means the engine queued it, `APPLIED` that it reached the model. `REJECTED` never took effect (Codex and Claude Code reject every message: they run one noninteractive turn). `UNKNOWN` is unproven and is never resent. To follow a message, call `agent_message` again with the same key and payload: it returns the current state without sending again.
 
 <!-- cloudharness-example:agent_message
 {"agentId":"agent_aaaaaaaaaaaaaaaaaaaa","idempotencyKey":"msg-steer-1234","mode":"steer","message":"Please also add unit tests"}
@@ -99,6 +100,7 @@ Send an idempotent steering or follow-up message to a running coding agent.
 Cancel an in-flight coding agent and cascade cancellation to all its child agents.
 
 - Required: `agentId`. Optional: `workspaceId`, `reason`.
+- `receipts` lists one cancel receipt per affected agent that had a live run: `APPLIED` once it ended cancelled, `UNKNOWN` if it ended otherwise first. Cancelling again returns the same receipts.
 
 <!-- cloudharness-example:agent_cancel
 {"agentId":"agent_aaaaaaaaaaaaaaaaaaaa"}
