@@ -1,3 +1,11 @@
+# [2.9.0-beta.20](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.19...v2.9.0-beta.20) (2026-12-17)
+
+
+### Features
+
+* **agents:** one runtime port with conformance probe at spawn admission ([#871](https://github.com/bestagentkits/cloud-harness-mcp/issues/871)) ([5be740b](https://github.com/bestagentkits/cloud-harness-mcp/commit/5be740b6439ec9a96c31d71f077ee0836c6bdd10))
+* **runner:** runtime account quota and health signals (ADR 0016 phase 4) ([#872](https://github.com/bestagentkits/cloud-harness-mcp/issues/872)) ([bd63ece](https://github.com/bestagentkits/cloud-harness-mcp/commit/bd63ecefb6f71a777370f54c1c52ba7afccc618f))
+
 # [2.9.0-beta.19](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.18...v2.9.0-beta.19) (2026-12-16)
 
 
