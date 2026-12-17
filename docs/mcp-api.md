@@ -1088,10 +1088,13 @@ uses, and no tool accepts a `sessionId` yet.
 - `sessionId` names the conversation. Every agent of one `continueFrom` chain
   reports the same value; an agent spawned without persistence, and a
   delegated child (`parentAgentId`), starts its own session. It is scoped to
-  the owning principal and stable across restarts and schema rollbacks.
+  the owning principal, fixed at spawn, and kept when the workspace closes.
+  It is `null` only for an agent whose continuation root was already deleted
+  when state schema v21 arrived.
 - `continuity` states four separate claims, never one for another:
   `sessionPersisted` (the conversation log is stored), `sessionContinuable`
-  (`continueFrom` of this agent would be accepted), `runResumable` (that
+  (a new agent may continue it through `continueFrom`, which can still be
+  refused, for example by a byte budget), `runResumable` (that
   continuation would also resume unfinished work) and `attemptRecoverable`
   (the interrupted attempt itself could be restored in place). No engine
   restores an attempt in place, so `attemptRecoverable` is always `false`; a

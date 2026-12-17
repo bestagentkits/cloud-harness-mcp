@@ -3,10 +3,10 @@ import { AgentSessionIdSchema, type AgentSessionId } from '@cloud-harness/contra
 
 /**
  * The canonical session ID of a conversation (ADR 0017): a pure function of the owning principal
- * and the root agent of its `continueFrom` chain. Being derived rather than allocated, it is the
- * same on every read, after a restart, and after a schema downgrade and re-upgrade, and it needs no
- * stored mapping while the agent rows exist. Only a compacted agent's tombstone stores it, because
- * compaction deletes the chain that derives it.
+ * and the root agent of its `continueFrom` chain. It is computed once at spawn and stored with the
+ * agent, because closing a workspace deletes the session rows that name a continuation's root, and
+ * copied onto the tombstone at compaction. Being a pure function, the v21 migration reproduces it
+ * for existing agents whose root is still recorded.
  */
 export function agentSessionId(ownerId: string, rootAgentId: string): AgentSessionId {
   if (ownerId.length === 0 || rootAgentId.length === 0) throw new Error('agent session identity needs an owner and a root agent');

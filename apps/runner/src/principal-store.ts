@@ -6,6 +6,7 @@ import {
   type ExternalPrincipal,
   type RunnerPrincipalSelector
 } from '@cloud-harness/contracts';
+import { agentSessionId } from './agent-session-identity.js';
 
 export type ExternalPrincipalSelector = ExternalPrincipal & { kind: 'external' };
 export type PrincipalSelector = RunnerPrincipalSelector;
@@ -1319,12 +1320,15 @@ export function migratePrincipalSchema(database: DatabaseSync): void {
     }
   }
   if (version === 20) {
-    // Canonical agent sessions (ADR 0017). A live agent's session ID is derived from its owner and
-    // continuation root, so nothing is stored for it. A compacted agent's tombstone keeps the ID,
-    // because compaction deletes the chain that derives it. A tombstone written before this version
-    // already lost that chain, so it gets no session rather than a guessed one.
+    // Canonical agent sessions (ADR 0017). Each agent stores its session ID, set at spawn, because
+    // closing a workspace deletes the session rows that name a continuation's root while the agent
+    // rows stay; compaction copies it onto the tombstone. Existing tombstones get none.
     transaction(database, () => {
-      database.exec('ALTER TABLE agent_tombstones ADD COLUMN session_id TEXT;');
+      database.exec(`
+        ALTER TABLE agents ADD COLUMN session_id TEXT;
+        ALTER TABLE agent_tombstones ADD COLUMN session_id TEXT;
+      `);
+      backfillAgentSessionIds(database);
       database.exec('UPDATE schema_meta SET version = 21;');
     });
     version = 21;
@@ -1333,15 +1337,39 @@ export function migratePrincipalSchema(database: DatabaseSync): void {
 }
 
 /**
- * Steps the state schema from v21 back to v20 by dropping the session ID of compacted agents'
- * tombstones. Live agents lose nothing, since their session ID is derived; a compacted agent's
- * status reports no session after a re-upgrade, as a pre-v21 tombstone does.
+ * The session ID of every agent at the v21 migration. An agent whose session row still names its
+ * continuation root gets that root's session. An agent with no session row in an active workspace
+ * was spawned without persistence and is its own root. In any other workspace the rows may already
+ * have been deleted with the workspace, so the root is unknown and the agent gets no session rather
+ * than a guessed one.
+ */
+function backfillAgentSessionIds(database: DatabaseSync): void {
+  const rows = database.prepare(`SELECT agents.id AS id, agents.owner_id AS ownerId, sessions.root_agent_id AS rootAgentId,
+      workspaces.status AS workspaceStatus
+    FROM agents
+    LEFT JOIN agent_sessions sessions ON sessions.agent_id=agents.id
+    LEFT JOIN workspaces ON workspaces.owner_id=agents.owner_id AND workspaces.id=agents.workspace_id`)
+    .all() as Array<{ id: string; ownerId: string; rootAgentId: string | null; workspaceStatus: string | null }>;
+  const update = database.prepare('UPDATE agents SET session_id=? WHERE id=?');
+  for (const row of rows) {
+    const root = row.rootAgentId ?? (row.workspaceStatus === 'ACTIVE' ? row.id : null);
+    if (root !== null) update.run(agentSessionId(row.ownerId, root), row.id);
+  }
+}
+
+/**
+ * Steps the state schema from v21 back to v20 by dropping the stored session IDs. Nothing else
+ * reads them. A re-upgrade derives them again for agents whose root is still known; a compacted
+ * agent then reports no session, as a pre-v21 tombstone does.
  */
 export function downgradeStateSchemaToV20(database: DatabaseSync): void {
   const version = (database.prepare('SELECT version FROM schema_meta').get() as { version: number }).version;
   if (version !== 21) throw new Error(`state schema must be version 21 before downgrade, got ${version}`);
   transaction(database, () => {
-    database.exec('ALTER TABLE agent_tombstones DROP COLUMN session_id;');
+    database.exec(`
+      ALTER TABLE agent_tombstones DROP COLUMN session_id;
+      ALTER TABLE agents DROP COLUMN session_id;
+    `);
     database.exec('UPDATE schema_meta SET version = 20;');
   });
 }

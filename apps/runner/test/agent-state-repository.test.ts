@@ -10,6 +10,7 @@ import {
   type AgentSpawnReservation
 } from '../src/agent-state-repository.js';
 import { StateStore, type WorkspaceRecord } from '../src/state-store.js';
+import { agentSessionId } from '../src/agent-session-identity.js';
 const temporaryDirectories: string[] = [];
 const openStores: StateStore[] = [];
 afterEach(() => {
@@ -483,6 +484,34 @@ describe('AgentStateRepository', () => {
       // The predecessor's writer is fenced once it has a successor.
       expect(repository.addUsage(predecessor.ownerId, predecessor.workspaceId, predecessor.id, predecessor.generation, { toolTimeMs: 50 }, { runnerEpoch: epoch }).toolTimeMs).toBe(0);
       expect(repository.addUsage(successor.ownerId, successor.workspaceId, successor.id, successor.generation, { toolTimeMs: 50 }, { runnerEpoch: epoch }).toolTimeMs).toBe(50);
+    });
+
+    it('gives a continuation its predecessor\'s session and keeps it after the session rows are deleted and compacted', () => {
+      const { repository, workspace: workspaceRecord, epoch, store } = receiptSetup();
+      const predecessor = running(repository, workspaceRecord, 'p', epoch);
+      for (const [from, to] of [['RUNNING', 'CANCELLING'], ['CANCELLING', 'SUCCEEDED']] as const) {
+        repository.transitionStatus({
+          ownerId: predecessor.ownerId, workspaceId: predecessor.workspaceId, agentId: predecessor.id, generation: predecessor.generation,
+          expectedStatuses: [from], status: to, now: Date.now()
+        });
+      }
+      const successor = running(repository, workspaceRecord, 's', epoch, { continuedFrom: predecessor.id });
+      const other = running(repository, workspaceRecord, 'o', epoch);
+      const sessionId = agentSessionId(predecessor.ownerId, predecessor.id);
+      expect(repository.findAgent(successor.ownerId, successor.workspaceId, successor.id)?.sessionId).toBe(sessionId);
+      expect(repository.findAgent(predecessor.ownerId, predecessor.workspaceId, predecessor.id)?.sessionId).toBe(sessionId);
+      expect(repository.findAgent(other.ownerId, other.workspaceId, other.id)?.sessionId).toBe(agentSessionId(other.ownerId, other.id));
+
+      // Closing the workspace deletes the session rows that name the root; the stored session stays.
+      repository.deleteWorkspaceSessions(successor.ownerId, successor.workspaceId);
+      expect(repository.lineageRoot(successor.id)).toBe(successor.id);
+      expect(repository.findAgent(successor.ownerId, successor.workspaceId, successor.id)?.sessionId).toBe(sessionId);
+
+      const now = Date.now();
+      store.database.prepare("UPDATE agents SET status='SUCCEEDED', terminal_at=? WHERE workspace_id=?").run(now - limits().retentionSeconds * 1_000 - 1_000, workspaceRecord.id);
+      store.updateFenced(workspaceRecord.id, workspaceRecord.generation, ['ACTIVE'], { status: 'CLOSED' });
+      expect(repository.compactClosedWorkspace(workspaceRecord.ownerId, workspaceRecord.id, workspaceRecord.generation, now)).toBe(3);
+      expect(repository.findTombstone(successor.ownerId, successor.workspaceId, successor.id, now)?.sessionId).toBe(sessionId);
     });
 
     it('purges receipt content past retention but keeps the outcome, and deletes effects with the workspace sessions', () => {

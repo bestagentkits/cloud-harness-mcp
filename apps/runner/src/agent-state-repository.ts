@@ -94,6 +94,8 @@ export type AgentRecord = {
   outcomeUnknown: boolean;
   /** The agent engine; a continuation always keeps its predecessor's. */
   runtime: AgentRuntimeKind;
+  /** The canonical session (ADR 0017), set at spawn; null only for an agent whose root was lost before schema v21. */
+  sessionId: AgentSessionId | null;
 };
 
 export type AgentTombstone = {
@@ -389,6 +391,7 @@ type AgentRow = {
   cleanup_reason: string | null;
   outcome_unknown: number;
   runtime: AgentRuntimeKind;
+  session_id: string | null;
 };
 
 type MessageRow = {
@@ -477,7 +480,8 @@ function agentFromRow(row: AgentRow): AgentRecord {
     terminalReason: row.terminal_reason,
     cleanupReason: row.cleanup_reason,
     outcomeUnknown: row.outcome_unknown === 1,
-    runtime: row.runtime ?? PI_DEFAULT_RUNTIME
+    runtime: row.runtime ?? PI_DEFAULT_RUNTIME,
+    sessionId: row.session_id === null ? null : AgentSessionIdSchema.parse(row.session_id)
   };
 }
 
@@ -1019,14 +1023,16 @@ export class AgentStateRepository {
          idempotency_key, payload_hash, prompt_hash, profile_id, proxy_operations_json,
          max_ttl_seconds, max_output_bytes, max_input_tokens, max_output_tokens, max_cost_micros,
          container_name, network_name, gateway_lease_id, status, generation, runner_epoch, spawn_admission_open, message_admission_open,
-         created_at, started_at, terminal_at, expires_at, terminal_reason, cleanup_reason, outcome_unknown, runtime)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SPAWNING', 1, ?, 1, 1, ?, NULL, NULL, ?, NULL, NULL, 0, ?)`)
+         created_at, started_at, terminal_at, expires_at, terminal_reason, cleanup_reason, outcome_unknown, runtime, session_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SPAWNING', 1, ?, 1, 1, ?, NULL, NULL, ?, NULL, NULL, 0, ?, ?)`)
         .run(
           input.id, input.ownerId, input.workspaceId, input.workspaceGeneration, input.parentAgentId ?? null, parentGeneration,
           input.idempotencyKey, input.payloadHash, input.promptHash, input.profileId, JSON.stringify(proxyOperations),
           input.budget.ttlSeconds, input.budget.maxOutputBytes, input.budget.maxInputTokens, input.budget.maxOutputTokens,
           input.budget.maxCostMicros, input.containerName, input.networkName, input.gatewayLeaseId, input.runtimeEpoch ?? 1, input.now, input.expiresAt,
-          input.runtime ?? PI_DEFAULT_RUNTIME
+          input.runtime ?? PI_DEFAULT_RUNTIME,
+          // A continuation joins its predecessor's conversation; any other agent starts its own.
+          agentSessionId(input.ownerId, predecessor?.session.rootAgentId ?? input.id)
         );
       this.database.prepare(`INSERT INTO agent_usage
         (owner_id, workspace_id, agent_id, agent_generation) VALUES (?, ?, ?, 1)`)
@@ -1907,18 +1913,14 @@ export class AgentStateRepository {
         throw new HarnessError('CONFLICT', 'closed workspace agent retention horizon has not elapsed', 409, true);
       }
       this.database.prepare(`INSERT INTO agent_tombstones
-        (owner_id, workspace_id, agent_id, idempotency_key, payload_hash, status, generation, created_at, expires_at)
+        (owner_id, workspace_id, agent_id, idempotency_key, payload_hash, status, generation, created_at, expires_at, session_id)
         SELECT owner_id, workspace_id, id, idempotency_key, payload_hash, status, generation, ?,
-          terminal_at + ? FROM agents
+          terminal_at + ?, session_id FROM agents
         WHERE owner_id=? AND workspace_id=?
         ON CONFLICT(owner_id, workspace_id, agent_id) DO UPDATE SET
-          status=excluded.status, generation=excluded.generation, expires_at=MAX(agent_tombstones.expires_at, excluded.expires_at)`)
+          status=excluded.status, generation=excluded.generation, expires_at=MAX(agent_tombstones.expires_at, excluded.expires_at),
+          session_id=excluded.session_id`)
         .run(now, this.limits.lookupHorizonSeconds * 1_000, ownerId, workspaceId);
-      // The tombstone keeps the agent's session while its continuation chain still exists to derive it.
-      const setSession = this.database.prepare('UPDATE agent_tombstones SET session_id=? WHERE owner_id=? AND workspace_id=? AND agent_id=?');
-      for (const agent of this.database.prepare('SELECT id FROM agents WHERE owner_id=? AND workspace_id=?').all(ownerId, workspaceId) as Array<{ id: string }>) {
-        setSession.run(agentSessionId(ownerId, this.lineageRoot(agent.id)), ownerId, workspaceId, agent.id);
-      }
       const count = this.database.prepare('SELECT COUNT(*) AS count FROM agents WHERE owner_id=? AND workspace_id=?')
         .get(ownerId, workspaceId) as { count: number };
       this.database.prepare('DELETE FROM agent_log_chunks WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);

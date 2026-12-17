@@ -1,7 +1,7 @@
 # ADR 0017: Agent Control Plane and Canonical Sessions
 
-- **Status:** Accepted for the identity slice; the RunCoordinator extraction is
-  pending (see "Rollout").
+- **Status:** Proposed. The identity slice ships first; the RunCoordinator
+  extraction is pending (see "Rollout").
 - **Date:** 2026-12-17
 - **Related Issues:** Issue #879 owns this decision as a slice of epic #416,
   which owns the runtime-neutral lifecycle contract. ADR 0010 owns session
@@ -41,9 +41,9 @@ Three gaps remained:
 | Runtime registry | `agent-runtime-registry.ts` | Which engines exist, their capabilities and port version, refusing an adapter of another version | Auth, budgets, run state |
 | Runtime adapters | `agent-runtime-adapter.ts` (Pi), `managed-cli-runtime-adapter.ts` (CLIs) | Start record, native event normalization, command delivery, native session store, seal result | The runner database, credentials other than the run's own, policy |
 | Credential broker | `credential-broker.ts` (#397) | Resolving a run's account credential at start | Run lifecycle |
-| Execution backend | `agent-launcher.ts` | Container, network, proxy and lease plumbing of one attempt | Deciding whether an attempt starts |
-| Run coordinator | `agent-manager.ts` (to be extracted) | Admission, spawn, lifecycle transitions, generation fencing, restart reconciliation, sealing, status projection | Engine protocols, credential material |
-| Command broker | `agent-governance/command-broker.ts` | Proxied tool calls, receipts, effect ledger, approval parking | Run admission |
+| Execution backend | `agent-launcher.ts` (container and network), `agent-gateway-control.ts` (model lease) | Starting, stopping and leasing one attempt | Deciding whether an attempt starts |
+| Run coordinator | `agent-manager.ts` (to be extracted) | Admission, spawn, lifecycle transitions, generation fencing, restart reconciliation, sealing, the effect ledger checks before a proxied call, approval parking through `agent-governance/agent-park.ts`, status projection | Engine protocols, credential material |
+| Command broker | `agent-governance/command-broker.ts` | Routing and gating every engine's proxied operations (`AgentCommandBroker`) and the message and cancel receipt state machine (`AgentLifecycleCommands`) | Run admission |
 | Event and trace store | `agent-event-store.ts`, `agent-trace-store.ts` | Redacted events, cursors, traces (#394) | A second event bus or scheduler |
 | State | `agent-state-repository.ts`, `principal-store.ts` | Persisted records, tombstones, schema migrations | Business decisions |
 
@@ -75,26 +75,31 @@ own (ADR 0015, ADR 0016 section 1a).
 | --- | --- | --- |
 | Session | `sessionId` (`ses_` + 24 hex) | One conversation: a `continueFrom` chain. Derived from the owning principal and the chain's root agent. |
 | Agent | `agentId` | One agent record: the public addressing key of every tool, Dashboard URL and idempotency record. Unchanged. |
-| Run | `runId` | As shipped in #745: the lineage root used by `agent_events` and checkpoints. Unchanged by this ADR. |
+| Run | `runId` | As shipped in #745 and unchanged here. `agent_events` sets it to the continuation root; checkpoints set it to the spend lineage root, which also follows `parentAgentId`. |
 | Attempt | `attemptId` (`att_` + 24 hex) | One `(agentId, generation)` execution. A restart or reconciliation never reuses a generation. |
 | Trace | `traceId` (`trc_…`) | The #394 trace of one attempt's model and tool calls. |
 | Native session | `AgentNativeSessionRef` | The engine's own session reference. Runner-internal and opaque; never projected to callers and never equated with `sessionId`. |
 
 `sessionId` is additive. It is computed by
 `apps/runner/src/agent-session-identity.ts` as a SHA-256 of a version tag, the
-owner ID and the root agent of the continuation chain
-(`AgentStateRepository.lineageRoot`). A delegated child (`parentAgentId`) and
-an agent spawned without persistence start their own session, because they
-start their own conversation. Including the owner keeps the ID principal
-scoped: the same root under another principal yields another ID, and every
-lookup still filters by owner.
+owner ID and the root agent of the continuation chain, once at spawn, and
+stored on the agent row (`agents.session_id`). It is stored rather than derived
+on read because closing a workspace deletes the session rows that name a
+continuation's root while the agent rows stay. A delegated child
+(`parentAgentId`) and an agent spawned without persistence start their own
+session, because they start their own conversation. Including the owner keeps
+the ID principal scoped: the same root under another principal yields another
+ID, and every lookup still filters by owner.
 
-`runId` keeps its #745 meaning rather than being redefined around sessions,
-because it is already stored in checkpoint manifests and returned by
-`agent_events`. A later slice that introduces a runtime-neutral `agent_run`
-decides whether a run becomes distinct from its lineage; until then, one
-session can contain the agents of several continuations and a mission's
-`runId` can span several sessions.
+`runId` keeps its #745 meanings rather than being redefined around sessions,
+because checkpoint manifests already store it and `agent_events` already
+returns it. As a result, the hierarchy is not yet a strict session, then run,
+then attempt tree. A session holds the agents of several continuations. A
+checkpoint's `runId`, keyed on the spend lineage, can also span several
+sessions, because a delegated child has its own session but shares its parent's
+spend lineage. A later slice that introduces a runtime-neutral `agent_run` must
+settle which way the containment goes before any tool is addressed by session
+or run.
 
 ### 3. Continuity claims
 
@@ -104,7 +109,7 @@ advertised for one another:
 | Claim | Meaning | Source |
 | --- | --- | --- |
 | `sessionPersisted` | The conversation log is stored by the runner or the engine's runner-side store. | Session row exists and is not purged. |
-| `sessionContinuable` | `agent_spawn.continueFrom` of this agent would be accepted. | Sealed, within bounds, engine continuable, lineage not sealed by an engine upgrade. |
+| `sessionContinuable` | A new agent may continue this one through `agent_spawn.continueFrom`. The spawn can still be refused: only one successor is allowed, and a byte budget or profile check can also refuse it. | Sealed, within bounds, engine continuable, lineage not sealed by an engine upgrade. |
 | `runResumable` | That continuation would also resume unfinished work. | Engine capability `resumesUnfinishedWork` and the seal result. |
 | `attemptRecoverable` | The interrupted attempt itself could be restored in place. | Always `false`: a restart ends the attempt `INTERRUPTED` and never replays (ADR 0010, #726). |
 
@@ -114,15 +119,20 @@ absent field.
 
 ### 4. Mapping, migration, tombstones, generation and retention
 
-- **Existing records.** A live agent's `sessionId` is derived on read, so every
-  existing record gets one without a data migration, and the same ID survives a
-  restart, a downgrade and a re-upgrade.
-- **Tombstones.** Compacting a closed workspace deletes the agent rows and the
-  session rows that derive the root. State schema v21 adds a nullable
-  `agent_tombstones.session_id`, written during compaction while the chain
-  still exists. A tombstone written before v21 already lost its chain, so it is
-  left `null` rather than given a guessed self-rooted ID that could be wrong for
-  a continuation.
+- **Existing records.** State schema v21 adds a nullable `agents.session_id`
+  and backfills it in the migration transaction:
+  - an agent whose session row still names its root gets that root's session;
+  - an agent with no session row in an active workspace was spawned without
+    persistence, so it is its own root;
+  - an agent in any other workspace may have lost its session row when the
+    workspace closed, so it gets `null` rather than a guessed ID that would be
+    wrong for a continuation.
+
+  Because the ID is a pure function, a downgrade followed by a re-upgrade
+  reproduces it wherever the root is still recorded.
+- **Tombstones.** v21 also adds a nullable `agent_tombstones.session_id`, which
+  compaction copies from the agent row. A tombstone written before v21 has
+  `null`.
 - **Generation.** `sessionId` does not change with the agent generation or the
   workspace generation; generation fencing stays on `(agentId, generation)` and
   `attemptId`.
@@ -141,7 +151,7 @@ absent field.
   live status and `agent_list`, optional nullable `sessionId` on the compacted
   status. No input schema changes, so the tools list hash is unchanged.
 - Schema v21 downgrades to v20 through `downgradeStateSchemaToV20`, which drops
-  only the tombstone column; the runbook entry is in `docs/operations.md`.
+  both `session_id` columns. The runbook entry is in `docs/operations.md`.
 - The Dashboard BFF does not project the new fields yet; the deferral is
   tracked in `docs/dashboard-parity-matrix.md`.
 
@@ -186,4 +196,4 @@ extraction must leave them unedited.
 - `runId` and `sessionId` intentionally differ in scope; the runtime-neutral
   run API must settle their relation before it introduces session-addressed
   tools.
-- Compacted agents from before v21 report `sessionId: null` permanently.
+- Agents compacted before v21, and agents of a workspace that was no longer active at the v21 migration and had no session row left, report `sessionId: null` permanently.

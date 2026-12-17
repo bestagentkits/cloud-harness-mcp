@@ -602,7 +602,8 @@ export const AgentRunStatusSchema = z.object({
 /**
  * Canonical, principal-scoped conversation identity (ADR 0017). One session is one `continueFrom`
  * chain: every agent of the chain reports the same `sessionId`, derived from the owner and the
- * chain's root agent. It is additive to `agentId`, which stays the addressing key of every tool.
+ * chain's root agent, and stored with the agent at spawn. It is additive to `agentId`, which stays
+ * the addressing key of every tool.
  */
 export const AgentSessionIdSchema = z.string().regex(/^ses_[a-f0-9]{24}$/u);
 export type AgentSessionId = z.infer<typeof AgentSessionIdSchema>;
@@ -610,7 +611,7 @@ export type AgentSessionId = z.infer<typeof AgentSessionIdSchema>;
 /**
  * The four continuity claims of ADR 0017, kept apart so none is advertised as another:
  * `sessionPersisted` (the conversation log is stored), `sessionContinuable` (a new agent may
- * continue it through `continueFrom`), `runResumable` (that continuation would resume unfinished
+ * continue it through `continueFrom`; the spawn can still be refused, for example by a byte budget), `runResumable` (that continuation would resume unfinished
  * work) and `attemptRecoverable` (the interrupted attempt itself could be restored in place, which
  * no engine supports today, so it is always false).
  */
@@ -693,7 +694,8 @@ export const AgentLiveStatusDataSchema = z.object({
   terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
   // Optional only so a payload from a runner before ADR 0017 still parses; a current runner always sets both.
-  sessionId: AgentSessionIdSchema.optional(),
+  // Null only for an agent whose continuation root was already deleted when state schema v21 arrived.
+  sessionId: AgentSessionIdSchema.nullable().optional(),
   continuity: AgentContinuitySchema.optional(),
   // Present only for agents spawned with session persistence on.
   session: AgentSessionStatusSchema.optional(),

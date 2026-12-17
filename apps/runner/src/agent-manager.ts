@@ -84,7 +84,6 @@ import {
   type EffectStateReader
 } from './agent-effect-reconciler.js';
 import { AgentEventStore } from './agent-event-store.js';
-import { agentSessionId } from './agent-session-identity.js';
 import type { AgentCheckpointStore } from './agent-checkpoints.js';
 import type { ModelProfileStateRepository } from './model-profile-state-repository.js';
 import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
@@ -4074,8 +4073,8 @@ export class AgentManager {
    */
   private sessionFields(record: AgentRecord) {
     const projected = this.sessionStatus(record);
-    const identity: { sessionId: AgentSessionId; continuity: AgentContinuity } = {
-      sessionId: agentSessionId(record.ownerId, this.repository.lineageRoot(record.id)),
+    const identity: { sessionId: AgentSessionId | null; continuity: AgentContinuity } = {
+      sessionId: record.sessionId,
       continuity: {
         sessionPersisted: projected.session?.persisted ?? false,
         sessionContinuable: projected.session?.continuable ?? false,
