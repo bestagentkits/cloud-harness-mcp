@@ -10,6 +10,7 @@ import type { AgentGatewayControl, AgentLeaseGrant, AgentLeaseRevocation } from 
 import type { AgentLauncher, AgentRuntimeProcess } from '../src/agent-launcher.js';
 import { AgentStateRepository, type AgentEffectState } from '../src/agent-state-repository.js';
 import { ModelSpendLedger } from '../src/model-spend-ledger.js';
+import { agentSessionId } from '../src/agent-session-identity.js';
 import { StateStore, type WorkspaceRecord } from '../src/state-store.js';
 
 const baseConfig = {
@@ -239,6 +240,24 @@ describe('agent_result', () => {
     expect(await result(context, agentId)).toMatchObject({
       status: 'SUCCEEDED', ready: true, outcome: null, terminalReasonCode: null, lineageSpend: null, outcomeUnknown: true, evidence: null, compacted: true
     });
+  });
+
+  it('reports one canonical session and four separate continuity claims, and keeps the session on the tombstone', async () => {
+    const context = setup();
+    const agentId = await spawnRunning(context);
+    const status = async () => AgentStatusDataSchema.parse((await context.manager.dispatch(context.record.ownerId, context.record, 'agent_status', { workspaceId: context.record.id, agentId })).data);
+    const sessionId = agentSessionId(context.record.ownerId, agentId);
+    expect(await status()).toMatchObject({
+      sessionId,
+      continuity: { sessionPersisted: false, sessionContinuable: false, runResumable: false, attemptRecoverable: false }
+    });
+    expect(agentSessionId('another-owner', agentId)).not.toBe(sessionId);
+    await finish(context, 0, agentId, 'SUCCEEDED');
+
+    const { store, record, repository } = context;
+    store.updateFenced(record.id, record.generation, ['ACTIVE'], { status: 'CLOSED' });
+    expect(repository.compactClosedWorkspace(record.ownerId, record.id, record.generation, Date.now() + 2_000)).toBe(1);
+    expect(await status()).toMatchObject({ compacted: true, sessionId });
   });
 
   it('tracks cumulative lineageSpend across delegated children and enforces maxCostMicrosPerLineage', async () => {

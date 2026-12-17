@@ -27,6 +27,8 @@ import {
   type AgentEventType,
   type AgentLeaseAccounting,
   type AgentLineageSpend,
+  type AgentContinuity,
+  type AgentSessionId,
   type AgentModelProfile,
   type AgentModelProfileMetadata,
   type AgentProxyOperation,
@@ -82,6 +84,7 @@ import {
   type EffectStateReader
 } from './agent-effect-reconciler.js';
 import { AgentEventStore } from './agent-event-store.js';
+import { agentSessionId } from './agent-session-identity.js';
 import type { AgentCheckpointStore } from './agent-checkpoints.js';
 import type { ModelProfileStateRepository } from './model-profile-state-repository.js';
 import type { CachedModelCapabilities } from './model-catalog/model-catalog-service.js';
@@ -3965,7 +3968,7 @@ export class AgentManager {
       terminalReason: record.terminalReason,
       terminalReasonCode: projection ? projection.terminalReasonCode : classifyTerminalReason(record),
       outcomeUnknown: record.outcomeUnknown,
-      ...this.sessionStatus(record),
+      ...this.sessionFields(record),
       // Only a non-default engine is named, so the status of a coding-runtime agent is unchanged.
       ...(this.engines.isDefault(record.runtime) ? {} : { runtime: record.runtime }),
       ...this.runRecordField(record, runRecords),
@@ -4063,6 +4066,26 @@ export class AgentManager {
   }
 
 
+  /**
+   * The canonical session of an agent and its four separate continuity claims (ADR 0017). The
+   * claims restate `session.persisted`, `session.continuable` and `run.resumable`, which stay as
+   * they were, and are false where those fields are absent. No engine restores an interrupted
+   * attempt in place, so `attemptRecoverable` is always false. Returned with the session fields.
+   */
+  private sessionFields(record: AgentRecord) {
+    const projected = this.sessionStatus(record);
+    const identity: { sessionId: AgentSessionId; continuity: AgentContinuity } = {
+      sessionId: agentSessionId(record.ownerId, this.repository.lineageRoot(record.id)),
+      continuity: {
+        sessionPersisted: projected.session?.persisted ?? false,
+        sessionContinuable: projected.session?.continuable ?? false,
+        runResumable: projected.run?.resumable ?? false,
+        attemptRecoverable: false
+      }
+    };
+    return { ...identity, ...projected };
+  }
+
   private compactedStatus(record: AgentTombstone) {
     return {
       agentId: record.agentId,
@@ -4071,6 +4094,7 @@ export class AgentManager {
       generation: record.generation,
       compactedAt: new Date(record.createdAt).toISOString(),
       expiresAt: new Date(record.expiresAt).toISOString(),
+      sessionId: record.sessionId,
       compacted: true as const
     };
   }

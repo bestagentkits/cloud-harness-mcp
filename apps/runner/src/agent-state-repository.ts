@@ -6,6 +6,7 @@ import {
   AGENT_PROXY_REPLAY_CLASS,
   AccountConnectionIdSchema,
   AgentProxyOperationSchema,
+  AgentSessionIdSchema,
   HarnessError,
   type AgentBudget,
   type AgentMessageDeliveryState,
@@ -13,12 +14,14 @@ import {
   type AgentProxyOperation,
   type AgentProxyReplayClass,
   type AgentRuntimeKind,
+  type AgentSessionId,
   type AgentStatus,
   type AgentUsage,
   type ExecutorNetworkProfile,
   type RunnerAgentLimits
 } from '@cloud-harness/contracts';
 import { emitAgentTerminalEvent, withEventSavepoint } from './event-outbox.js';
+import { agentSessionId } from './agent-session-identity.js';
 import { PI_DEFAULT_RUNTIME, PI_SESSION_HOSTS, runtimeStoreKindsOf } from './agent-runtime-adapter.js';
 import type { EffectPreEntry } from './agent-effect-reconciler.js';
 import { receiptPredecessors } from './agent-governance/command-broker.js';
@@ -103,6 +106,8 @@ export type AgentTombstone = {
   generation: number;
   createdAt: number;
   expiresAt: number;
+  /** The agent's canonical session (ADR 0017); null on a tombstone written before schema v21. */
+  sessionId: AgentSessionId | null;
 };
 
 export type AgentMessageRecord = {
@@ -422,6 +427,7 @@ type TombstoneRow = {
   generation: number;
   created_at: number;
   expires_at: number;
+  session_id: string | null;
 };
 
 type CleanupRetryRow = {
@@ -510,7 +516,8 @@ function tombstoneFromRow(row: TombstoneRow): AgentTombstone {
     status: row.status,
     generation: row.generation,
     createdAt: row.created_at,
-    expiresAt: row.expires_at
+    expiresAt: row.expires_at,
+    sessionId: row.session_id === null ? null : AgentSessionIdSchema.parse(row.session_id)
   };
 }
 
@@ -1907,6 +1914,11 @@ export class AgentStateRepository {
         ON CONFLICT(owner_id, workspace_id, agent_id) DO UPDATE SET
           status=excluded.status, generation=excluded.generation, expires_at=MAX(agent_tombstones.expires_at, excluded.expires_at)`)
         .run(now, this.limits.lookupHorizonSeconds * 1_000, ownerId, workspaceId);
+      // The tombstone keeps the agent's session while its continuation chain still exists to derive it.
+      const setSession = this.database.prepare('UPDATE agent_tombstones SET session_id=? WHERE owner_id=? AND workspace_id=? AND agent_id=?');
+      for (const agent of this.database.prepare('SELECT id FROM agents WHERE owner_id=? AND workspace_id=?').all(ownerId, workspaceId) as Array<{ id: string }>) {
+        setSession.run(agentSessionId(ownerId, this.lineageRoot(agent.id)), ownerId, workspaceId, agent.id);
+      }
       const count = this.database.prepare('SELECT COUNT(*) AS count FROM agents WHERE owner_id=? AND workspace_id=?')
         .get(ownerId, workspaceId) as { count: number };
       this.database.prepare('DELETE FROM agent_log_chunks WHERE owner_id=? AND workspace_id=?').run(ownerId, workspaceId);

@@ -68,7 +68,7 @@ describe('state schema v20', () => {
   it('accepts the engine receipt states, cancel receipts and a request id, and refuses anything else', () => {
     const { store } = open();
     try {
-      expect(schemaVersion(store.database)).toBe(20);
+      expect(schemaVersion(store.database)).toBe(21);
       const ids = seed(store);
       reserve(ids, PI_AGENT, 'pi-coding');
       for (const state of ['RESERVED', 'SENT', 'ACKNOWLEDGED', 'APPLIED', 'REJECTED', 'UNKNOWN']) message(store.database, ids, `key-${state}`, 'steer', state, `cmd-${state}`);
@@ -76,7 +76,7 @@ describe('state schema v20', () => {
       expect(() => message(store.database, ids, 'key-bad-state', 'steer', 'DELIVERED', null)).toThrow(/CHECK constraint/u);
       expect(() => message(store.database, ids, 'key-bad-mode', 'pause', 'SENT', null)).toThrow(/CHECK constraint/u);
       migratePrincipalSchema(store.database);
-      expect(schemaVersion(store.database)).toBe(20);
+      expect(schemaVersion(store.database)).toBe(21);
     } finally {
       store.close();
     }
@@ -106,7 +106,7 @@ describe('state schema v20', () => {
     }
     const reopened = new StateStore(path);
     try {
-      expect(schemaVersion(reopened.database)).toBe(20);
+      expect(schemaVersion(reopened.database)).toBe(21);
       expect(messagesSql(reopened.database)).toContain('ACKNOWLEDGED');
       expect(reopened.database.prepare('SELECT count(*) AS count FROM agent_messages WHERE request_id IS NULL').get()).toEqual({ count: 3 });
     } finally {

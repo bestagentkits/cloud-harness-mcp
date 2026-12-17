@@ -1064,7 +1064,8 @@ They are never evicted to admit fresh side effects: once the configured
 workspace lifetime-record cap is full, new spawn/message reservations are
 rejected. After closure and full-state retention, `agent_status` returns a
 bounded `compacted: true` outcome record containing the terminal status,
-generation, compaction time, and expiry. These tombstones preserve status
+generation, compaction time, expiry, and the agent's `sessionId` (`null` for
+a tombstone written before state schema v21). These tombstones preserve status
 and key-collision evidence through the configured lookup horizon (see
 [agent runtime limits and retention](configuration.md#agent-runtime-limits-and-retention)); the SQLite
 schema and retention policy are owned by
@@ -1075,6 +1076,28 @@ A runner restart never replays prompts, messages, model requests, or proxy
 writes. Any active agent from a prior runner epoch is reconciled: its model
 lease is revoked, its container is removed, and its status transitions to
 `INTERRUPTED` with `outcomeUnknown: true`.
+
+#### Canonical session and continuity claims
+
+Every live `agent_status` and `agent_list` entry carries a `sessionId`
+(`ses_` plus 24 hex characters) and a `continuity` object
+([ADR 0017](adr/0017-agent-control-plane-sessions.md)). Both are additive:
+`agentId` remains the key every tool, Dashboard URL and idempotency record
+uses, and no tool accepts a `sessionId` yet.
+
+- `sessionId` names the conversation. Every agent of one `continueFrom` chain
+  reports the same value; an agent spawned without persistence, and a
+  delegated child (`parentAgentId`), starts its own session. It is scoped to
+  the owning principal and stable across restarts and schema rollbacks.
+- `continuity` states four separate claims, never one for another:
+  `sessionPersisted` (the conversation log is stored), `sessionContinuable`
+  (`continueFrom` of this agent would be accepted), `runResumable` (that
+  continuation would also resume unfinished work) and `attemptRecoverable`
+  (the interrupted attempt itself could be restored in place). No engine
+  restores an attempt in place, so `attemptRecoverable` is always `false`; a
+  restart still ends the attempt `INTERRUPTED`. The first three equal
+  `session.persisted`, `session.continuable` and `run.resumable` and are
+  `false` where those fields are absent.
 
 #### Persisted sessions and `continueFrom`
 

@@ -529,6 +529,18 @@ violation that interrupts the run at its first message or cancel. The release
 rollback already restores both: `deploy/scripts/release-runtime.sh` records the
 agent image next to the runner image for each release.
 
+State schema v21 adds a nullable `session_id` column to `agent_tombstones`, so a
+compacted agent keeps its canonical session ID
+([ADR 0017](adr/0017-agent-control-plane-sessions.md)). Live agents store nothing
+new: their session ID is derived from the owner and the continuation root. An
+older runner refuses a v21 database, so release rollback relies on the
+pre-deploy recovery set. With the runner stopped, `downgradeStateSchemaToV20`
+in `apps/runner/src/principal-store.ts` drops the column; every deeper
+downgrade steps through it first. It needs no `allowDataLoss`: the only loss is
+the session ID of already compacted agents, whose status then reports
+`sessionId: null` after a re-upgrade, as a tombstone written before v21 does.
+The agent image needs no rollback for this version.
+
 The `agent_run_records` table, which holds each managed CLI run's version,
 adapter revision, credential mode and connection id, is additive: an older
 runner ignores it, and nothing needs to be rolled back.

@@ -600,6 +600,29 @@ export const AgentRunStatusSchema = z.object({
 }).strict();
 
 /**
+ * Canonical, principal-scoped conversation identity (ADR 0017). One session is one `continueFrom`
+ * chain: every agent of the chain reports the same `sessionId`, derived from the owner and the
+ * chain's root agent. It is additive to `agentId`, which stays the addressing key of every tool.
+ */
+export const AgentSessionIdSchema = z.string().regex(/^ses_[a-f0-9]{24}$/u);
+export type AgentSessionId = z.infer<typeof AgentSessionIdSchema>;
+
+/**
+ * The four continuity claims of ADR 0017, kept apart so none is advertised as another:
+ * `sessionPersisted` (the conversation log is stored), `sessionContinuable` (a new agent may
+ * continue it through `continueFrom`), `runResumable` (that continuation would resume unfinished
+ * work) and `attemptRecoverable` (the interrupted attempt itself could be restored in place, which
+ * no engine supports today, so it is always false).
+ */
+export const AgentContinuitySchema = z.object({
+  sessionPersisted: z.boolean(),
+  sessionContinuable: z.boolean(),
+  runResumable: z.boolean(),
+  attemptRecoverable: z.boolean()
+}).strict();
+export type AgentContinuity = z.infer<typeof AgentContinuitySchema>;
+
+/**
  * The policy-governed run of an agent spawned with a capability preset: its state, the runner-owned
  * publish phase when it ships, and what it published. Present only for such an agent.
  */
@@ -669,6 +692,9 @@ export const AgentLiveStatusDataSchema = z.object({
   terminalReason: z.string().max(2_000).nullable(),
   terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
+  // Optional only so a payload from a runner before ADR 0017 still parses; a current runner always sets both.
+  sessionId: AgentSessionIdSchema.optional(),
+  continuity: AgentContinuitySchema.optional(),
   // Present only for agents spawned with session persistence on.
   session: AgentSessionStatusSchema.optional(),
   run: AgentRunStatusSchema.optional(),
@@ -698,6 +724,9 @@ export const AgentCompactedStatusDataSchema = z.object({
   generation: z.number().int().positive(),
   compactedAt: instant,
   expiresAt: instant,
+  // The session the agent belonged to, kept on its tombstone. Null for a tombstone written before
+  // schema v21, whose continuation root was already gone; omitted by a runner before ADR 0017.
+  sessionId: AgentSessionIdSchema.nullable().optional(),
   compacted: z.literal(true)
 }).strict();
 
