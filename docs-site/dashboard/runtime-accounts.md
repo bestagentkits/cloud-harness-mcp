@@ -59,6 +59,38 @@ Only Codex CLI supports this today. The pinned Claude Code shows no
 device-code sign-in, so the page shows it as not supported yet
 ([#863](https://github.com/bestagentkits/cloud-harness-mcp/issues/863)).
 
+## Health and quota
+
+When the owner turns on runtime account admission
+(`AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED`), the page adds a **Health and
+quota** table. For each account it shows what a new agent on it would meet
+now:
+
+- **Admission**: **Admittable**, or the reason a new agent is refused:
+  **Sign-in required**, **Revoked**, **Cooling down** (the provider
+  rate-limited a recent run; this is backoff, not spent quota), **Provider
+  unavailable** (native sign-in is off for the CLI, or the provider failed
+  several of your runs in a row) or **Quota exhausted**. **Quota unknown**
+  means no fresh quota is known; agents are still started.
+- **Cooldown**: when a cooldown ends.
+- **Provider circuit**: your own circuit for the account's provider. It opens
+  after repeated provider errors, refuses new agents until the time shown,
+  and closes after a successful run. Other users' runs never open yours.
+- **Quota windows**: each known window, its remaining and used amounts, its
+  source and freshness, and when it resets. An unknown amount reads
+  **Remaining unknown**, never zero. When a Claude Code subscription's
+  included usage runs out, the account shows **Exhausted** from the CLI's
+  usage-limit event with an unknown reset time, until a run succeeds again or
+  the evidence goes stale.
+
+The table only shows state; nothing on it resets a cooldown or a circuit. It
+is not a promise that a later agent is admitted, because the model, project
+and budget are checked only at launch. With admission off, the page says
+health is not tracked, which does not mean healthy.
+
+Account pools and the Model Gateway's failover between accounts are not shown
+yet ([#887](https://github.com/bestagentkits/cloud-harness-mcp/issues/887)).
+
 ## Revoke and delete
 
 - **Revoke** stops new agents from using the account and stops agents
@@ -73,5 +105,5 @@ the page reports a conflict and reloads it.
 ## From an AI client
 
 `runtime_account_list` is read-only and lists your accounts with their
-connection ids and status. No MCP tool creates, signs in, revokes or deletes
+connection ids and status, and the same health and quota the page shows. No MCP tool creates, signs in, revokes or deletes
 an account. See the [tools reference](/reference/tools).
