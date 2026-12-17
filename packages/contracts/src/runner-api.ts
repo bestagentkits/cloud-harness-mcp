@@ -470,7 +470,14 @@ export const AgentStatusSchema = z.enum([
 ]);
 
 export const AgentMessageModeSchema = z.enum(['steer', 'followUp']);
-export const AgentMessageDeliveryStateSchema = z.enum(['RESERVED', 'SENT', 'REJECTED', 'UNKNOWN']);
+/**
+ * A lifecycle command's receipt. `RESERVED`: durably admitted. `SENT`: written to the agent channel, not
+ * that the engine saw it. `ACKNOWLEDGED`: the engine accepted it into its own queue. `APPLIED`: the
+ * engine reports the message reached the model, or the cancelled agent ended. `REJECTED`: refused, so it
+ * never took effect. `UNKNOWN`: a restart, a lost transport or the run's end left the outcome unproven;
+ * it is never resent. `APPLIED`, `REJECTED` and `UNKNOWN` are final.
+ */
+export const AgentMessageDeliveryStateSchema = z.enum(['RESERVED', 'SENT', 'ACKNOWLEDGED', 'APPLIED', 'REJECTED', 'UNKNOWN']);
 
 export const AgentBudgetSchema = z.object({
   ttlSeconds: z.number().int().min(30).max(86_400),
@@ -734,7 +741,10 @@ export const AgentMessageDataSchema = z.object({
 export const AgentCancelDataSchema = z.object({
   agentId: AgentIdSchema,
   status: AgentStatusSchema,
-  affectedAgentIds: z.array(AgentIdSchema).max(1_000)
+  affectedAgentIds: z.array(AgentIdSchema).max(1_000),
+  /** The cancel receipt of each affected agent that had a live run to cancel. */
+  // Optional so a consumer built before receipts existed still accepts the result; the runner always sends it.
+  receipts: z.array(z.object({ agentId: AgentIdSchema, state: AgentMessageDeliveryStateSchema }).strict()).max(1_000).optional()
 }).strict();
 
 export const AgentListDataSchema = z.object({

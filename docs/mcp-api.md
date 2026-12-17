@@ -1029,14 +1029,31 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   signals a retention gap before `retainedBaseCursor`. Existing `agent_logs`
   and MCP Events webhook names/payloads remain unchanged.
 - `agent_message` accepts a bounded `steer` or `followUp` message and a
-  message-specific idempotency key. `RESERVED` means delivery was durably
-  admitted, `SENT` means it was written to the live worker channel (not that
-  the model acted on it), `REJECTED` means it was not accepted, and `UNKNOWN`
-  means restart or transport loss prevented a trustworthy determination.
-  Replaying the same key returns the recorded state without another send.
+  message-specific idempotency key. Its `state` is a receipt that only moves
+  forward: `RESERVED` means delivery was durably admitted, `SENT` that it was
+  written to the live worker channel (not that the engine saw it),
+  `ACKNOWLEDGED` that the engine took it into its own queue, and `APPLIED` that
+  the engine reports it reached the model. `REJECTED` means it never took
+  effect, and `UNKNOWN` that a restart, a transport loss or the run's end left
+  the outcome unproven. `APPLIED`, `REJECTED` and `UNKNOWN` are final, and an
+  `UNKNOWN` message is never resent. Only the engine reports `ACKNOWLEDGED`,
+  `APPLIED` and its own `REJECTED`: Pi reports a message applied when its
+  queue drains it, Pi Durable when the submission settles, and Codex and Claude
+  Code reject every message because they run one noninteractive turn. The first
+  response is `SENT` at most; replaying the same key returns the current state
+  without another send, which is how a client follows the receipt.
 - `agent_cancel` is idempotent and cancels descendants in post-order before the
   target. Its bounded result identifies the affected agents; terminal agents
-  are not restarted.
+  are not restarted. `receipts` holds one cancel receipt per affected agent that
+  had a live run, keyed by its generation, so a repeated cancel returns the same
+  receipts: `APPLIED` once the agent ended cancelled, `UNKNOWN` when it ended
+  otherwise first. A parked agent's cancel takes effect as it is recorded, so its
+  receipt is `APPLIED` at once. A cancel receipt is a stored record that counts
+  against the workspace lifetime record capacity; once that is exhausted the
+  cancel still happens and its receipt is omitted. `receipts` is optional in the
+  schema for older consumers, though the runner always sends it.
+- Receipt states may grow. A client must treat a state it does not know as not
+  final and keep following the receipt, rather than rejecting the result.
 - `agent_list` returns a bounded workspace-scoped page of live `agent_status`
   entries (including `lease`, `lineageSpend`, and `terminalReasonCode`) without log payloads.
   Its cursor is opaque (unlike a log cursor), and optional parent/status

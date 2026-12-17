@@ -61,10 +61,13 @@ export interface AgentRuntimeTransport {
   send(record: AgentInputRecord): Promise<void>;
 }
 
-/** An owner or runner command to a running agent, in engine-neutral terms. */
+/**
+ * An owner or runner command to a running agent, in engine-neutral terms. equestId is the id the
+ * engine's command_receipt answers by; an engine that writes the runner protocol must carry it.
+ */
 export type AgentRuntimeCommand =
-  | { readonly type: 'message'; readonly behavior: 'steer' | 'followUp'; readonly text: string }
-  | { readonly type: 'cancel'; readonly reason?: string | undefined };
+  | { readonly type: 'message'; readonly behavior: 'steer' | 'followUp'; readonly text: string; readonly requestId?: string | undefined }
+  | { readonly type: 'cancel'; readonly reason?: string | undefined; readonly requestId?: string | undefined };
 
 /** The engine side of one run: how it starts, how its output is read, how it is commanded, and where its session state lives. */
 export interface AgentRuntimeSession {
@@ -193,8 +196,8 @@ export const runnerProtocolLifecycle: Pick<AgentRuntimeSession, 'startRun' | 'ob
   observe: (output: AgentOutputRecord) => output,
   command(transport: AgentRuntimeTransport, command: AgentRuntimeCommand) {
     return transport.send(command.type === 'message'
-      ? { type: 'message', requestId: randomUUID(), behavior: command.behavior, text: command.text }
-      : { type: 'cancel', requestId: randomUUID(), ...(command.reason === undefined ? {} : { reason: command.reason }) });
+      ? { type: 'message', requestId: command.requestId ?? randomUUID(), behavior: command.behavior, text: command.text }
+      : { type: 'cancel', requestId: command.requestId ?? randomUUID(), ...(command.reason === undefined ? {} : { reason: command.reason }) });
   }
 });
 

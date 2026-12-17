@@ -1,3 +1,12 @@
+# [2.9.0-beta.21](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.20...v2.9.0-beta.21) (2026-12-17)
+
+
+### Features
+
+* **agents:** lifecycle-command receipts for agent_message and agent_cancel ([#876](https://github.com/bestagentkits/cloud-harness-mcp/issues/876)) ([cd6accb](https://github.com/bestagentkits/cloud-harness-mcp/commit/cd6accbf364cdc306fd3787decabb154bc0cdc1a))
+* **gateway:** pre-commit failover and trusted upstream fault relay (ADR 0016 phase 5) ([#874](https://github.com/bestagentkits/cloud-harness-mcp/issues/874)) ([662d1ef](https://github.com/bestagentkits/cloud-harness-mcp/commit/662d1effaecb2c59a1d7b438de725c85336b7f5c))
+* **runner:** route every engine's proxied operations through one command broker ([#873](https://github.com/bestagentkits/cloud-harness-mcp/issues/873)) ([cf13854](https://github.com/bestagentkits/cloud-harness-mcp/commit/cf13854d47619daa905df57d32d431be289dd5e0))
+
 # [2.9.0-beta.20](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.19...v2.9.0-beta.20) (2026-12-17)
 
 

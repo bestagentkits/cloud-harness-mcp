@@ -199,6 +199,12 @@ describe('managed CLI driver', () => {
     const records = run.records();
     expect(terminal(records)).toMatchObject({ state: 'CANCELLED', error: 'cancelled by owner' });
     expect(records.filter((record) => record.type === 'event' && record.event.kind === 'notice')).toHaveLength(1);
+    // Every message is refused by receipt, since the turn never takes it; the cancel is acknowledged.
+    expect(records.filter((record) => record.type === 'command_receipt')).toEqual([
+      { type: 'command_receipt', requestId: 'm-1', state: 'rejected', reason: 'this runtime runs one noninteractive turn and does not deliver messages' },
+      { type: 'command_receipt', requestId: 'm-2', state: 'rejected', reason: 'this runtime runs one noninteractive turn and does not deliver messages' },
+      { type: 'command_receipt', requestId: 'c-1', state: 'acknowledged' }
+    ]);
     if (grandchild !== undefined) {
       // POSIX only: the CLI's whole process group is signalled, so its children end with it.
       await until(() => {

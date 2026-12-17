@@ -217,6 +217,13 @@ boundary is described in the
   `CodingActionBroker.executeAgentTool` when the coding broker is attached, or
   refuses the brokered-only operations when it is not. The workspace service
   no longer carries its own copy of that refusal and routing.
+- **Lifecycle receipts.** `agent_message` and `agent_cancel` go out through the
+  broker's lifecycle half, so their receipts move through one state machine
+  whatever the engine (`RESERVED -> SENT -> ACKNOWLEDGED -> APPLIED`,
+  `REJECTED` or `UNKNOWN`). `SENT` never means the engine applied a steer: only
+  the engine's own `command_receipt` moves a receipt past it, and an open receipt
+  becomes `UNKNOWN` at the run's end or a restart, never resent. Receipt reasons
+  are bounded and the run's lease is redacted from them, as for effect receipts.
 - **Package manifests are installs.** A write to a lockfile or package manifest
   is classified `package_install`, not `edit`, so a policy that allows edits
   does not silently allow dependency changes. The lockfile install runs once,

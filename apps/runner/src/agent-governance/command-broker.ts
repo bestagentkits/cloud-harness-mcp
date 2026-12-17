@@ -1,11 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import {
   BROKERED_ONLY_PROXY_OPERATIONS,
+  type AgentMessageDeliveryState,
   HarnessError,
   type AgentProxyOperation,
   type RunnerResponse
 } from '@cloud-harness/contracts';
 import type { AgentToolExecutor } from '../agent-manager.js';
 import type { AgentToolRequest } from './action-broker.js';
+import type { AgentRuntimeSession, AgentRuntimeTransport } from '../agent-runtime-adapter.js';
+import type { AgentMessageRecord, AgentStateRepository } from '../agent-state-repository.js';
 
 /** One proxied operation as the agent manager hands it over, whichever engine asked for it. */
 export type AgentCommandRequest = Parameters<AgentToolExecutor>[0];
@@ -89,4 +93,125 @@ export class AgentCommandBroker {
 /** A refusal of a call that never ran: the agent sees FORBIDDEN and the effect ledger records it as rejected. */
 function refusal(message: string): RunnerResponse {
   return { ok: false, message, error: { code: 'FORBIDDEN', message, retryable: false }, truncated: false };
+}
+
+/**
+ * The receipt states each state may move to. `RESERVED` is written at admission and `SENT` once the
+ * runner wrote the command to the agent channel; `ACKNOWLEDGED`, and `APPLIED` or `REJECTED` after it,
+ * come only from the engine, which may answer before the runner recorded `SENT`. `APPLIED`, `REJECTED`
+ * and `UNKNOWN` are final: a late engine answer never reopens a settled receipt.
+ */
+export const RECEIPT_TRANSITIONS: Readonly<Record<AgentMessageDeliveryState, readonly AgentMessageDeliveryState[]>> = Object.freeze({
+  RESERVED: ['SENT', 'ACKNOWLEDGED', 'APPLIED', 'REJECTED', 'UNKNOWN'],
+  SENT: ['ACKNOWLEDGED', 'APPLIED', 'REJECTED', 'UNKNOWN'],
+  ACKNOWLEDGED: ['APPLIED', 'REJECTED', 'UNKNOWN'],
+  APPLIED: [],
+  REJECTED: [],
+  UNKNOWN: []
+});
+
+/** The states a receipt may be in for it to move to `state`. */
+export function receiptPredecessors(state: AgentMessageDeliveryState): AgentMessageDeliveryState[] {
+  return (Object.keys(RECEIPT_TRANSITIONS) as AgentMessageDeliveryState[]).filter((from) => RECEIPT_TRANSITIONS[from].includes(state));
+}
+
+/** What an engine reports about a command, in receipt terms. */
+export const ENGINE_RECEIPT_STATES = Object.freeze({ acknowledged: 'ACKNOWLEDGED', applied: 'APPLIED', rejected: 'REJECTED' } as const);
+export type EngineReceiptState = keyof typeof ENGINE_RECEIPT_STATES;
+
+/** The runner's side of a run's agent channel and its engine session, as lifecycle delivery needs them. */
+export type LifecycleTarget = {
+  readonly session: Pick<AgentRuntimeSession, 'command'>;
+  readonly transport: AgentRuntimeTransport;
+};
+
+/** A lifecycle command as the broker sends it: the engine-neutral command without its request id. */
+export type LifecycleCommand =
+  | { readonly type: 'message'; readonly behavior: 'steer' | 'followUp'; readonly text: string }
+  | { readonly type: 'cancel'; readonly reason?: string | undefined };
+
+/** The receipt a command is sent under: its row key and the request id the engine answers by. */
+export type LifecycleReceiptRef = {
+  readonly ownerId: string;
+  readonly workspaceId: string;
+  readonly agentId: string;
+  readonly generation: number;
+  readonly idempotencyKey: string;
+  readonly requestId: string;
+};
+
+/** The receipt store the lifecycle broker writes through; the agent state repository implements it. */
+export type LifecycleReceiptStore = Pick<AgentStateRepository, 'transitionMessage' | 'recordEngineReceipt' | 'findMessage'>;
+
+/** The bound, in UTF-8 bytes, of a stored receipt reason. */
+const RECEIPT_REASON_MAX_BYTES = 1_024;
+
+function boundedReason(text: string): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= RECEIPT_REASON_MAX_BYTES) return text;
+  return bytes.subarray(0, RECEIPT_REASON_MAX_BYTES).toString('utf8').replace(/�+$/u, '');
+}
+
+/**
+ * The lifecycle half of the command broker. Every engine's message and cancel go out through
+ * `deliver` under a runner-minted request id, and every engine answer comes back through `observe`,
+ * so one state machine moves every receipt whatever the engine. Receipt reasons pass the caller's
+ * redaction (the run's lease) and are bounded before they are stored.
+ */
+export class AgentLifecycleCommands {
+  constructor(
+    private readonly store: LifecycleReceiptStore,
+    private readonly mintRequestId: () => string = () => `cmd-${randomUUID()}`
+  ) {}
+
+  /** A fresh request id for a command whose receipt is reserved before it is sent. */
+  requestId(): string {
+    return this.mintRequestId();
+  }
+
+  /**
+   * Sends one command. With a receipt, a written command moves it to `SENT` and a failed write to
+   * `UNKNOWN` (it may have reached the engine), and the receipt as it now stands is returned; the
+   * engine may already have answered. Without one (a runner-initiated command) it only sends.
+   * Rejects when the write fails.
+   */
+  async deliver(
+    target: LifecycleTarget,
+    command: LifecycleCommand,
+    receipt: LifecycleReceiptRef | undefined,
+    options: { now: () => number; redact: (text: string) => string; requestId?: string | undefined }
+  ): Promise<AgentMessageRecord | undefined> {
+    const requestId = receipt?.requestId ?? options.requestId ?? this.requestId();
+    try {
+      await target.session.command(target.transport, { ...command, requestId });
+    } catch (error) {
+      if (receipt) {
+        this.store.transitionMessage({
+          ...this.key(receipt), expectedState: 'RESERVED', state: 'UNKNOWN', now: options.now(),
+          error: boundedReason(options.redact(error instanceof Error ? error.message : 'command delivery failed'))
+        });
+      }
+      throw error;
+    }
+    if (!receipt) return undefined;
+    return this.store.transitionMessage({ ...this.key(receipt), expectedState: 'RESERVED', state: 'SENT', now: options.now() })
+      ?? this.store.findMessage(receipt.ownerId, receipt.workspaceId, receipt.agentId, receipt.idempotencyKey);
+  }
+
+  /** Records an engine's `command_receipt` for one of the run's commands; a move the state machine forbids is ignored. */
+  observe(
+    run: { readonly ownerId: string; readonly workspaceId: string; readonly agentId: string; readonly generation: number },
+    answer: { readonly requestId: string; readonly state: EngineReceiptState; readonly reason?: string | undefined },
+    options: { now: number; redact: (text: string) => string }
+  ): AgentMessageRecord | undefined {
+    return this.store.recordEngineReceipt({
+      ...run, requestId: answer.requestId, state: ENGINE_RECEIPT_STATES[answer.state],
+      error: answer.reason === undefined ? null : boundedReason(options.redact(answer.reason)),
+      now: options.now
+    });
+  }
+
+  private key(receipt: LifecycleReceiptRef) {
+    return { ownerId: receipt.ownerId, workspaceId: receipt.workspaceId, agentId: receipt.agentId, generation: receipt.generation, idempotencyKey: receipt.idempotencyKey };
+  }
 }

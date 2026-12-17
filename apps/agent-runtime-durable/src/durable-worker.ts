@@ -157,6 +157,7 @@ class DurableAgentWorker implements DurableWorker {
         this.#acceptMessage(record);
         return;
       case 'cancel':
+        this.#receipt(record.requestId, 'acknowledged');
         void this.#stop('CANCELLED', record.reason ?? 'agent cancelled');
         return;
       case 'start':
@@ -300,9 +301,20 @@ class DurableAgentWorker implements DurableWorker {
     const root = this.#root;
     if (!root || this.#stopping) return;
     const context = this.#run.context;
+    let admitted = false;
     const delivered = root.submit({ type: 'input', content: record.text, requestId: record.requestId, whenBusy: record.behavior }, context)
-      .then((submission) => submission.wait(context));
+      .then(async (submission) => {
+        // The session admitted the input; it is applied once the submission settles answered.
+        admitted = true;
+        this.#receipt(record.requestId, 'acknowledged');
+        const settled = await submission.wait(context);
+        // Only an answered input reached the model; any other settlement stays unproven.
+        if (settled.status === 'done') this.#receipt(record.requestId, 'applied');
+        return settled;
+      });
     this.#latestSubmission = delivered.catch(async (error: unknown) => {
+      // An input the session never admitted did not take effect; one it admitted stays unproven.
+      if (!admitted) this.#receipt(record.requestId, 'rejected', 'the agent session could not take the message');
       await this.#stop('FAILED', this.#io.redactor.error(error));
       return undefined;
     });
@@ -333,6 +345,11 @@ class DurableAgentWorker implements DurableWorker {
     } catch {
       // The last known usage stays authoritative when the session can no longer be read.
     }
+  }
+
+  #receipt(requestId: string, state: 'acknowledged' | 'applied' | 'rejected', reason?: string): void {
+    if (this.#stopping) return;
+    this.#emit({ type: 'command_receipt', requestId, state, ...(reason === undefined ? {} : { reason }) });
   }
 
   #emit(record: DurableOutputRecord): void {
