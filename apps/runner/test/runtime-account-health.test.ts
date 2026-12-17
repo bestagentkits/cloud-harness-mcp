@@ -191,6 +191,58 @@ describe('runtime account health', () => {
     expect(health.reason(provider, PRINCIPAL)).toBeUndefined();
   });
 
+  it('turns a documented exhaustion on a native login into quota evidence that refuses until stale, with no reset assumed', () => {
+    const { clock, health } = healthAt({ staleAfterMs: 15 * MINUTE });
+    const native = { ...provider, authMode: 'native-subscription' as const };
+    expect(classifyTurnForHealth({ outcome: 'error', errorClass: 'quota_exhausted' })).toBe('exhausted');
+    expect(health.recordTurn(native, PRINCIPAL, { outcome: 'error', errorClass: 'quota_exhausted' }, 'run-q1')).toBe('exhausted');
+    expect(health.quota(CONNECTION, null)).toMatchObject({
+      scope: 'account', windowType: 'unknown', windowSeconds: null, remaining: 0, used: null, unit: 'unknown',
+      resetAt: null, source: 'cli-status', freshness: 'fresh'
+    });
+    // Exhaustion is quota, not throttling: no cooldown and no provider circuit.
+    expect(health.reason(native, PRINCIPAL)).toBeUndefined();
+    // A model-scoped or documented window is never replaced by it.
+    health.recordObservation(observation({ windowSeconds: WEEK, remaining: 40 }));
+    expect(health.observations(CONNECTION)).toHaveLength(2);
+    clock.now += 15 * MINUTE + 1;
+    expect(health.quota(CONNECTION, null)?.remaining).not.toBe(0);
+    // A later success on the same connection clears the evidence at once.
+    health.recordTurn(native, PRINCIPAL, { outcome: 'error', errorClass: 'quota_exhausted' }, 'run-q2');
+    expect(health.quota(CONNECTION, null)?.remaining).toBe(0);
+    health.recordTurn(native, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-q3');
+    expect(health.observations(CONNECTION).map((entry) => entry.windowSeconds)).toEqual([WEEK]);
+  });
+
+  it('lets a success clear only the exhaustion evidence it wrote, and only on a native login', () => {
+    const { health } = healthAt();
+    const native = { ...provider, authMode: 'native-subscription' as const };
+    // Account-wide rows from another source, an unknown window with a reset, and a documented window all survive.
+    health.recordObservation(observation({ windowType: 'unknown', windowSeconds: null, remaining: 0, unit: 'unknown', source: 'usage-api', resetAt: null }));
+    health.recordObservation(observation({ windowSeconds: WEEK, remaining: 0 }));
+    for (const connection of [provider, { ...provider, authMode: 'api-key' as const }, native]) {
+      health.recordTurn(connection, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-s1');
+    }
+    expect(health.observations(CONNECTION).map((entry) => entry.source).sort()).toEqual(['cli-status', 'usage-api']);
+    // A non-native success never clears the evidence; a native one does.
+    health.recordTurn(native, PRINCIPAL, { outcome: 'error', errorClass: 'quota_exhausted' }, 'run-s2');
+    health.recordTurn({ ...provider, authMode: 'api-key' }, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-s3');
+    expect(health.observations(CONNECTION).filter((entry) => entry.windowSeconds === null && entry.source === 'cli-status')).toHaveLength(1);
+    health.recordTurn(native, PRINCIPAL, { outcome: 'stop', errorClass: undefined }, 'run-s4');
+    expect(health.observations(CONNECTION).filter((entry) => entry.windowSeconds === null && entry.source === 'cli-status')).toHaveLength(0);
+    expect(health.observations(CONNECTION).map((entry) => entry.windowSeconds)).toEqual([WEEK]);
+  });
+
+  it('ignores a reported exhaustion on an API-key or organization account and after local cancellation', () => {
+    const { health } = healthAt();
+    for (const authMode of ['api-key', 'organization'] as const) {
+      expect(health.recordTurn({ ...provider, authMode }, PRINCIPAL, { outcome: 'error', errorClass: 'quota_exhausted' }, 'run-q4')).toBe('none');
+    }
+    expect(health.recordTurn(provider, PRINCIPAL, { outcome: 'error', errorClass: 'quota_exhausted' }, 'run-q5')).toBe('none');
+    expect(health.recordTurn({ ...provider, authMode: 'native-subscription' }, PRINCIPAL, { outcome: 'aborted', errorClass: 'quota_exhausted' }, 'run-q6')).toBe('none');
+    expect(health.observations(CONNECTION)).toEqual([]);
+  });
+
   it('does not let local cancellation or request faults poison health', () => {
     const { health, store } = healthAt({ breakerThreshold: 1 });
     for (const errorClass of ['aborted', 'budget', 'invalid_request', 'context_length', 'other', 'auth']) {
@@ -533,5 +585,50 @@ describe('account health wiring', () => {
     expect(port.admission.admit(request).decision.outcome).toBe('admitted');
     await port.relayUpstreamStatuses!(owner, 'agent_c', 1, async () => [503]);
     expect(() => port.admission.admit(request)).toThrow(/^PROVIDER_UNAVAILABLE/u);
+  });
+
+  it('refuses the same native login with QUOTA_EXHAUSTED after its admitted run reports exhaustion, and never another account', () => {
+    const store = database();
+    const models = new ModelProfileStateRepository(store.database, new SecretKeyring(1, [{ version: 1, key: randomBytes(32) }]));
+    const owner = store.resolvePrincipal({ kind: 'owner', ownerId: 'owner' });
+    const connections = new RuntimeAccountConnectionStore(store.database, models);
+    const homes = mkdtempSync(join(tmpdir(), 'native-homes-'));
+    cleanups.push(() => rmSync(homes, { recursive: true, force: true }));
+    const broker = new CredentialBroker({
+      connections, credentials: models, nativeHomeRoot: homes,
+      flags: RuntimeAccountFlagsSchema.parse({ nativeSubscriptionAuth: { 'claude-code': true } })
+    });
+    const agents = RunnerAgentsConfigSchema.parse({
+      image: 'agent:test', gatewayUrl: 'http://model-gateway:3210', runtimeAccountAdmissionEnabled: true, claudeCodeRuntimeEnabled: true, claudeCodeNativeLoginEnabled: true,
+      profiles: [{
+        id: 'default', displayName: 'Default', provider: 'test', model: 'test/model', apiMode: 'responses',
+        inputMicrosPerMillionTokens: 1, outputMicrosPerMillionTokens: 1,
+        maxInputTokens: 10_000, maxOutputTokens: 2_000, maxCostMicros: 1_000_000, maxProxyOperations: ['files_read']
+      }]
+    });
+    const port = accountAdmissionWiring(agents, store.database, connections, broker, { projectOfWorkspace: () => null })!;
+    const signIn = (label: string) => {
+      const created = connections.connect(owner, {
+        provider: 'anthropic', runtimeKinds: ['claude-code'], authMode: 'native-subscription', credentialRef: null, displayLabel: label
+      });
+      return connections.recordCheck(owner, created.connectionId, 'active', true);
+    };
+    const plan = signIn('Plan');
+    const second = signIn('Second plan');
+    const request = (connectionId: string) => ({
+      principalId: owner, runtimeKind: 'claude-code' as const, projectId: null, profileCredentialId: null, profileModel: null,
+      target: { kind: 'connection' as const, connectionId }
+    });
+    const admitted = port.admission.admit(request(plan.connectionId));
+    store.database.exec('BEGIN IMMEDIATE');
+    port.admission.commit(admitted, { ownerId: owner, workspaceId: 'ws_test', agentId: 'agent_native' });
+    store.database.exec('COMMIT');
+    port.observeTurn!(owner, 'agent_native', 1, { outcome: 'error', errorClass: 'quota_exhausted' });
+    // The exhausted login is refused, never replaced by the owner's other login.
+    expect(() => port.admission.admit(request(plan.connectionId))).toThrow(/^QUOTA_EXHAUSTED/u);
+    expect(port.admission.admit(request(second.connectionId)).decision.outcome).toBe('admitted');
+    // Revoking the exhausted login forgets its evidence with it.
+    broker.revoke(owner, plan.connectionId, plan.grantRevision);
+    expect(store.database.prepare('SELECT count(*) AS count FROM runtime_account_quota WHERE connection_id = ?').get(plan.connectionId)).toEqual({ count: 0 });
   });
 });

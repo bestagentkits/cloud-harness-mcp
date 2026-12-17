@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentProxyOperationSchema, AgentTracesListInputSchema, HarnessError, TRACE_SPAN_KINDS, TraceSpanSchema, type TraceSpan } from '@cloud-harness/contracts';
 import type { AgentLeaseSettlement } from '../src/agent-gateway-control.js';
-import { AgentTraceRecorder, redactJwts, redactSecretPatterns, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
+import { AgentTraceRecorder, traceErrorClassOf, redactJwts, redactSecretPatterns, redactTraceText, redactTraceValue, traceInputDigest, type TraceRunKey } from '../src/agent-trace-recorder.js';
 import { renderTraceExport } from '../src/agent-trace-export.js';
 import { AgentTraceStore, traceIdFor } from '../src/agent-trace-store.js';
 import { StateStore } from '../src/state-store.js';
@@ -87,6 +87,26 @@ function setup(options: { maxSpansPerTrace?: number; previewBytes?: number; rete
 }
 
 describe('agent trace recorder failure matrix', () => {
+  it('records a native login\'s exhausted usage as a provider throttle and an unknown class as other', () => {
+    expect(traceErrorClassOf('quota_exhausted')).toBe('rate_limit');
+    expect(traceErrorClassOf('rate_limit')).toBe('rate_limit');
+    expect(traceErrorClassOf('something_new')).toBe('other');
+    expect(traceErrorClassOf(undefined)).toBeNull();
+  });
+
+  it('records exhaustion only on a model call still open, and never invents a span for a standalone turn end', () => {
+    const t = setup();
+    const key = t.begin();
+    // An open model call that ends with the class is recorded as a provider throttle.
+    t.turn(key, { outcome: 'error', errorClass: 'quota_exhausted' });
+    // Claude Code closes each turn on its assistant record, so its usage-limit event arrives with no open call.
+    t.turn(key, { outcome: 'unknown' });
+    t.event(key, { kind: 'lifecycle', phase: 'turn_ended', outcome: 'error', errorClass: 'quota_exhausted' });
+    t.finish(key, 'FAILED', null);
+    const models = t.read(key).byKind('model_call');
+    expect(models.map((span) => [span.state, span.errorClass])).toEqual([['ERROR', 'rate_limit'], ['OK', null]]);
+  });
+
   it('records two model calls and two tools in one trace with the profile revision', () => {
     const t = setup();
     const key = t.begin();

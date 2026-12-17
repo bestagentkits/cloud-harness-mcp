@@ -71,6 +71,8 @@ export class ManagedCliWorker implements EngineWorker {
   #sequence = 0;
   #tokens: CliTokenUsage = ZERO_TOKENS;
   #result: Extract<CliTranslation, { kind: 'result' }> | undefined;
+  /** The CLI's documented usage-limit event said the account's included usage is exhausted. */
+  #quotaExhausted = false;
   #stderrTail = '';
   #terminating = false;
   #finalizing = false;
@@ -156,7 +158,7 @@ export class ManagedCliWorker implements EngineWorker {
     this.#deadline = setTimeout(() => void this.#terminate('TIMED_OUT', 'agent deadline exceeded'), start.limits.deadlineMs);
     this.#deadline.unref();
     this.#broker = new ProxyToolBroker((record) => this.#emit(record), redactor, start.limits.maxToolResultBytes);
-    this.#translator = descriptor.translator();
+    this.#translator = descriptor.translator({ nativeLogin: this.#options.nativeLogin !== undefined });
     try {
       const runDir = await mkdtemp(join(this.#options.tmpRoot ?? tmpdir(), 'managed-cli-'));
       this.#runDir = runDir;
@@ -257,6 +259,7 @@ export class ManagedCliWorker implements EngineWorker {
     for (const translation of this.#translator?.translate(parsed) ?? []) {
       switch (translation.kind) {
         case 'event':
+          if (translation.event.kind === 'lifecycle' && translation.event.errorClass === 'quota_exhausted') this.#quotaExhausted = true;
           this.#emitEvent(translation.event);
           break;
         case 'usage':
@@ -282,11 +285,14 @@ export class ManagedCliWorker implements EngineWorker {
     // native-login run reports only a fixed reason.
     const native = this.#options.nativeLogin !== undefined;
     const reason = native
-      ? `${name} ${result && !result.ok ? 'reported a failure' : `exited ${signal ? `on ${signal}` : `with code ${String(code)}`}`}`
+      ? this.#quotaExhausted
+        ? `${name} reported that the account's included usage is exhausted`
+        : `${name} ${result && !result.ok ? 'reported a failure' : `exited ${signal ? `on ${signal}` : `with code ${String(code)}`}`}`
       : result && !result.ok
         ? result.error ?? `${name} reported a failure`
         : `${name} exited ${signal ? `on ${signal}` : `with code ${String(code)}`}${this.#stderrTail.trim() ? `: ${this.#stderrTail.trim()}` : ''}`;
-    const limited = result?.errorClass === 'budget' || isGatewayLimitError(reason);
+    // The provider's spent usage is not the harness budget, whatever the CLI's text says.
+    const limited = !this.#quotaExhausted && (result?.errorClass === 'budget' || isGatewayLimitError(reason));
     await this.#finish(limited ? 'LIMIT_EXCEEDED' : 'FAILED', reason);
   }
 

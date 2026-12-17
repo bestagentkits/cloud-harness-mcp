@@ -356,8 +356,11 @@ type Run = {
   degraded: boolean;
 };
 
-function errorClassOf(value: string | undefined): TraceErrorClass | null {
+/** A model turn's reported error class as a trace records it; an unknown class is `other`. */
+export function traceErrorClassOf(value: string | undefined): TraceErrorClass | null {
   if (value === undefined) return null;
+  // A provider's usage limit stays a provider throttle in traces, as a provider quota 429 does.
+  if (value === 'quota_exhausted') return 'rate_limit';
   const parsed = TraceErrorClassSchema.safeParse(value);
   return parsed.success ? parsed.data : 'other';
 }
@@ -1007,7 +1010,7 @@ export class AgentTraceRecorder implements AgentTraceHooks, AgentActionTraceSink
     model.endedAt = model.responseEndedAt ?? at;
     model.outcome = outcome ?? 'unknown';
     model.errorClass = outcome === 'error' || outcome === 'aborted' || errorClass !== undefined
-      ? (errorClassOf(errorClass) ?? (outcome === 'aborted' ? 'aborted' : 'other'))
+      ? (traceErrorClassOf(errorClass) ?? (outcome === 'aborted' ? 'aborted' : 'other'))
       : null;
     // A gateway budget refusal is also the budget limit that stops the run, not a provider failure.
     if (model.errorClass === 'budget') this.recordLimit(run, 'model_budget', at);

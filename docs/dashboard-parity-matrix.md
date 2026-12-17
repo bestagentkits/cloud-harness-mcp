@@ -892,7 +892,8 @@ run's record (CLI version, adapter revision, credential mode and account) from
 - Claude Code native sign-in. The pinned CLI has no headless device flow:
   [#863](https://github.com/bestagentkits/cloud-harness-mcp/issues/863).
 - An account's upstream health and quota (cooldown, open provider circuit,
-  quota windows and freshness). A spawn they refuse already shows its reason
+  quota windows and freshness, including the exhausted-usage evidence a
+  native Claude Code login's run reports). A spawn they refuse already shows its reason
   in the Run agent dialog, but the state itself is not shown on any page and
   no MCP tool returns it. Both surfaces belong to ADR 0016 phase 7 on
   [#717](https://github.com/bestagentkits/cloud-harness-mcp/issues/717).
