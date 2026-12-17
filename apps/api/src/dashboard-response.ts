@@ -180,7 +180,8 @@ function agentProjection(value: unknown): Record<string, unknown> {
     // A non-default engine, and what a managed CLI run ran on: a version, a revision, a mode and an
     // opaque account id. No path, credential or owner id is part of the record.
     ...(typeof source.runtime === 'string' ? { runtime: source.runtime } : {}),
-    ...(source.runRecord ? { runRecord: pick(source.runRecord, runRecordKeys) } : {})
+    ...(source.runRecord ? { runRecord: pick(source.runRecord, runRecordKeys) } : {}),
+    ...(Array.isArray(source.commandReceipts) ? { commandReceipts: commandReceiptsProjection(source.commandReceipts) } : {})
   };
 }
 
@@ -439,6 +440,49 @@ export const DASHBOARD_RESPONSE_OPERATIONS = [
  * operation can no longer be added to the mapper's type without being enumerable at runtime.
  */
 export type DashboardResponseOperation = typeof DASHBOARD_RESPONSE_OPERATIONS[number];
+const MAX_PROJECTED_RECEIPTS = 1_000;
+const AGENT_ID_PATTERN = /^agent_[A-Za-z0-9_-]{20,80}$/u;
+// Receipt states may grow (docs/mcp-api.md), so any upper-case token passes and the UI treats
+// one it does not know as not final; anything else is dropped rather than echoed.
+const RECEIPT_STATE_PATTERN = /^[A-Z][A-Z_]{0,31}$/u;
+
+function receiptState(value: unknown): string | undefined {
+  return typeof value === 'string' && RECEIPT_STATE_PATTERN.test(value) ? value : undefined;
+}
+
+/** Per-agent cancel receipts: only the agent id and the receipt state, never lease or owner detail. */
+function cancelReceipts(value: unknown[]): Array<{ agentId: string; state: string }> {
+  return value.slice(0, MAX_PROJECTED_RECEIPTS).flatMap((entry) => {
+    const item = entry && typeof entry === 'object' ? entry as Record<string, unknown> : {};
+    const state = receiptState(item.state);
+    return typeof item.agentId === 'string' && AGENT_ID_PATTERN.test(item.agentId) && state ? [{ agentId: item.agentId, state }] : [];
+  });
+}
+
+const MAX_PROJECTED_COMMAND_RECEIPTS = 20;
+const RECEIPT_REASON_LIMIT = 1_024;
+const INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/u;
+
+/**
+ * The caller's recent message and cancel receipts from gent_status: kind, mode, generation,
+ * state, server timestamps and the runner's already redacted reason. The idempotency key and any
+ * other field stay out of the browser.
+ */
+function commandReceiptsProjection(value: unknown[]): Record<string, unknown>[] {
+  return value.slice(0, MAX_PROJECTED_COMMAND_RECEIPTS).flatMap((entry) => {
+    const item = entry && typeof entry === 'object' ? entry as Record<string, unknown> : {};
+    const state = receiptState(item.state);
+    if ((item.kind !== 'message' && item.kind !== 'cancel') || !state || !Number.isInteger(item.generation)) return [];
+    if (typeof item.createdAt !== 'string' || !INSTANT_PATTERN.test(item.createdAt) || typeof item.updatedAt !== 'string' || !INSTANT_PATTERN.test(item.updatedAt)) return [];
+    return [{
+      kind: item.kind,
+      ...(item.kind === 'message' && (item.mode === 'steer' || item.mode === 'followUp') ? { mode: item.mode } : {}),
+      generation: item.generation, state, createdAt: item.createdAt, updatedAt: item.updatedAt,
+      reason: typeof item.reason === 'string' ? item.reason.slice(0, RECEIPT_REASON_LIMIT) : null
+    }];
+  });
+}
+
 function pick(value: unknown, keys: readonly string[]): Record<string, unknown> {
   const item = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return Object.fromEntries(keys.filter((key) => item[key] !== undefined).map((key) => [key, item[key]]));
@@ -666,7 +710,11 @@ export function mapDashboardData(operation: DashboardResponseOperation, value: u
   }
   if (operation === 'agent_spawn') return pick(data, ['agentId', 'status', 'generation', 'replayed']);
   if (operation === 'agent_message' || operation === 'agent_cancel') {
-    return pick(data, ['agentId', 'status', 'state', 'replayed', 'affectedAgentIds']);
+    const projected = pick(data, ['agentId', 'status', 'replayed', 'affectedAgentIds']);
+    const state = receiptState(data.state);
+    if (state) projected.state = state;
+    if (Array.isArray(data.receipts)) projected.receipts = cancelReceipts(data.receipts);
+    return projected;
   }
   if (operation === 'tasks_status') {
     return { task: taskProjection(data.task ?? data), ...(data.cursor !== undefined ? { cursor: data.cursor } : {}), truncated: data.truncated === true };

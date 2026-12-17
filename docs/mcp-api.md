@@ -1052,6 +1052,14 @@ running agent keeps it alive (see the lease heartbeat under workspace lifecycle)
   against the workspace lifetime record capacity; once that is exhausted the
   cancel still happens and its receipt is omitted. `receipts` is optional in the
   schema for older consumers, though the runner always sends it.
+- `agent_status` reports `commandReceipts`: the caller's newest message and
+  cancel receipts for that agent (at most 20, newest first), each with `kind`,
+  the message `mode` and `idempotencyKey` (a cancel carries neither and is
+  identified by its `generation`), `state`, server `createdAt` and
+  `updatedAt`, and the stored `reason` (redacted and bounded to 1 KiB, or
+  `null`). It is scoped to the caller's principal and workspace and never sends
+  anything, so it is the read-only way to follow a receipt. Only the single-agent
+  `agent_status` read carries it; `agent_list` entries do not.
 - Receipt states may grow. A client must treat a state it does not know as not
   final and keep following the receipt, rather than rejecting the result.
 - `agent_list` returns a bounded workspace-scoped page of live `agent_status`

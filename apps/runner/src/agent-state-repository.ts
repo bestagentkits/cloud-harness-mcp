@@ -1284,6 +1284,19 @@ export class AgentStateRepository {
   }
 
   /**
+   * The newest message and cancel receipts of one agent, scoped to the owner and workspace that
+   * recorded them, so a caller never reads another principal's commands. Read-only.
+   */
+  recentReceipts(ownerId: string, workspaceId: string, agentId: string, limit: number): AgentMessageRecord[] {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new HarnessError('INVALID_INPUT', 'receipt page size is out of bounds');
+    const rows = this.database.prepare(`SELECT * FROM agent_messages
+      WHERE owner_id=? AND workspace_id=? AND agent_id=?
+      ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(ownerId, workspaceId, agentId, limit) as MessageRow[];
+    return rows.map(messageFromRow);
+  }
+
+  /**
    * Settles every receipt of a finished run that is not final yet. A cancel receipt is applied when
    * the run ended cancelled; anything else was never shown applied, so it is unknown and not resent.
    */

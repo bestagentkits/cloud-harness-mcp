@@ -293,12 +293,16 @@ Idempotency (R5): React creates the key **once per intent** (when the form
 opens or on first input), keeps it across retries after a network failure,
 and makes a new one only after a successful response.
 
-Lifecycle receipts (deferred,
-[#875](https://github.com/bestagentkits/cloud-harness-mcp/issues/875)): the
-messages route returns the receipt `state`, but the Dashboard does not yet show
-the engine-reported `ACKNOWLEDGED`, `APPLIED` or `REJECTED` states, and the
-cancel route's projection drops the per-agent cancel `receipts`. MCP clients
-see both today.
+Lifecycle receipts
+([#875](https://github.com/bestagentkits/cloud-harness-mcp/issues/875)): the
+agent detail `GET` carries an allowlisted `commandReceipts` projection of
+`agent_status` (kind, mode, generation, state, server timestamps, redacted
+reason; no idempotency key). The agent detail page shows it and, while a
+receipt is not final, re-reads the agent under a read-count and time cap, then
+offers Check again. It never re-sends a message or a cancel
+(`features/agents/agent-receipts.tsx`, `agent-receipts.test.tsx`). The message
+and cancel routes also return the receipt `state` and per-agent cancel
+`receipts`.
 
 ### 4.4 Overview, metrics, activity, audit
 

@@ -4,6 +4,7 @@
  * and the detail page share. Owner ids, credentials, prompts and raw transcripts never
  * reach this projection; log content arrives already bounded and redacted.
  */
+import type { StatusTone } from '@/components/data/status-badge';
 import { formatCostMicros, formatNumber } from '@/lib/format';
 
 export const AGENT_STATUSES = ['SPAWNING', 'RUNNING', 'CANCELLING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT', 'LIMIT_EXCEEDED', 'INTERRUPTED', 'WAITING_FOR_HUMAN', 'CONTINUED'] as const;
@@ -21,6 +22,7 @@ export type AgentUsage = { inputTokens?: number; outputTokens?: number; costMicr
 
 export type Agent = {
   agentId: string;
+  commandReceipts?: CommandReceipt[];
   workspaceId?: string;
   parentAgentId?: string | null;
   profileId?: string | null;
@@ -173,6 +175,65 @@ export function agentStatusLabel(status: unknown): string {
 const LIVE_STATUSES = new Set<string>(['SPAWNING', 'RUNNING', 'CANCELLING']);
 export function isLiveAgent(status: unknown): boolean {
   return LIVE_STATUSES.has(String(status));
+}
+
+/**
+ * Lifecycle-command receipt states (`AgentMessageDeliveryStateSchema` in
+ * `packages/contracts/src/runner-api.ts`). Only `APPLIED`, `REJECTED` and `UNKNOWN` are final;
+ * states may grow, so a state this build does not know is treated as not final and followed.
+ */
+const FINAL_RECEIPT_STATES = new Set<string>(['APPLIED', 'REJECTED', 'UNKNOWN']);
+const RECEIPT_STATE_DESCRIPTIONS: Record<string, string> = {
+  RESERVED: 'Admitted, not yet written to the agent.',
+  SENT: 'Written to the agent channel; the engine has not confirmed it yet.',
+  ACKNOWLEDGED: 'The engine accepted it into its own queue.',
+  APPLIED: 'The engine reports it took effect.',
+  REJECTED: 'Refused, so it never took effect. Codex and Claude Code reject every message.',
+  UNKNOWN: 'A restart, a lost transport or the run ending left the outcome unproven. It is never resent.'
+};
+const RECEIPT_TONES: Record<string, StatusTone> = {
+  RESERVED: 'neutral', SENT: 'info', ACKNOWLEDGED: 'info', APPLIED: 'success', REJECTED: 'danger', UNKNOWN: 'warning'
+};
+
+/** A lifecycle-command receipt from the agent detail read (`commandReceipts` on `agent_status`). */
+export type CommandReceipt = {
+  kind: 'message' | 'cancel';
+  mode?: 'steer' | 'followUp';
+  generation: number;
+  state: string;
+  createdAt: string;
+  updatedAt: string;
+  reason: string | null;
+};
+
+export function isFinalReceiptState(state: unknown): boolean {
+  return typeof state === 'string' && FINAL_RECEIPT_STATES.has(state);
+}
+
+export function receiptStateDescription(state: string): string {
+  return RECEIPT_STATE_DESCRIPTIONS[state] ?? 'A state this Dashboard does not know yet, so it is treated as not final.';
+}
+
+export function receiptTone(state: string): StatusTone {
+  return RECEIPT_TONES[state] ?? 'neutral';
+}
+
+export function hasOpenReceipts(receipts: readonly CommandReceipt[] | undefined): boolean {
+  return (receipts ?? []).some((receipt) => !isFinalReceiptState(receipt.state));
+}
+
+/**
+ * The hard cap on following open receipts by re-reading the agent: a count of reads and a time
+ * since the follow (re)started. It applies to every non-final state, including one this build
+ * does not know, so a receipt that never settles cannot poll forever.
+ */
+export const RECEIPT_FOLLOW_MAX_READS = 36;
+export const RECEIPT_FOLLOW_MAX_MS = 180_000;
+/** When the follow (re)started, and the detail read count at that moment (eads in the cap is relative to it). */
+export type ReceiptFollow = { startedAt: number; reads: number };
+
+export function receiptFollowWithinCap(follow: ReceiptFollow, now: number): boolean {
+  return follow.reads < RECEIPT_FOLLOW_MAX_READS && now - follow.startedAt < RECEIPT_FOLLOW_MAX_MS;
 }
 
 /** States that accept a steering message or a cancel (a cancelling agent is already stopping). */

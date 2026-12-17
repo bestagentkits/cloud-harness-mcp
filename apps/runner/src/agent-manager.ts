@@ -51,7 +51,8 @@ import {
   type FailureDiagnosis,
   type SupervisionAdvice,
   effectiveApiMode,
-  type AgentModelApiMode
+  type AgentModelApiMode,
+  AGENT_STATUS_COMMAND_RECEIPTS_MAX
 } from '@cloud-harness/contracts';
 import type { z } from 'zod';
 import type { ProjectKnowledgeReport } from './project-knowledge.js';
@@ -1819,7 +1820,23 @@ export class AgentManager {
   }
   private status(ownerId: string, workspaceId: string, input: Record<string, unknown>): RunnerResponse {
     const record = this.lookup(ownerId, workspaceId, input);
-    return success('Agent status', 'profileId' in record ? this.publicStatus(record) : this.compactedStatus(record));
+    if (!('profileId' in record)) return success('Agent status', this.compactedStatus(record));
+    return success('Agent status', { ...this.publicStatus(record), commandReceipts: this.commandReceipts(ownerId, record) });
+  }
+
+  /** The caller's own recent lifecycle-command receipts for this agent, newest first; a cancel exposes its generation, not its internal key. */
+  private commandReceipts(callerId: string, record: AgentRecord) {
+    // Scoped by the caller, not the record, so a read never returns another principal's commands.
+    return this.repository.recentReceipts(callerId, record.workspaceId, record.id, AGENT_STATUS_COMMAND_RECEIPTS_MAX).map((receipt) => ({
+      ...(receipt.mode === 'cancel'
+        ? { kind: 'cancel' as const }
+        : { kind: 'message' as const, mode: receipt.mode, idempotencyKey: receipt.idempotencyKey }),
+      generation: receipt.agentGeneration,
+      state: receipt.state,
+      createdAt: new Date(receipt.createdAt).toISOString(),
+      updatedAt: new Date(receipt.updatedAt).toISOString(),
+      reason: receipt.error
+    }));
   }
 
   /** The post-run knowledge suggestion card, present only when this generation produced one. */

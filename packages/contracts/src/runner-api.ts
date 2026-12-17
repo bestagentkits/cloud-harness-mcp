@@ -645,6 +645,27 @@ export const AgentRunRecordViewSchema = z.object({
   accountConnectionId: z.string().regex(/^acct_[A-Za-z0-9_-]{20,80}$/u).nullable()
 }).strict();
 
+/** The most recent lifecycle-command receipts an gent_status read returns, newest first. */
+export const AGENT_STATUS_COMMAND_RECEIPTS_MAX = 20;
+
+/**
+ * A lifecycle-command receipt as gent_status reports it: a message the caller sent the agent, or
+ * the cancel of one agent generation. Read-only; following a receipt never resends its command.
+ */
+export const AgentCommandReceiptSchema = z.object({
+  kind: z.enum(['message', 'cancel']),
+  /** The message's delivery mode; absent on a cancel. */
+  mode: AgentMessageModeSchema.optional(),
+  /** The caller's idempotency key of a message; absent on a cancel, which is keyed by generation. */
+  idempotencyKey: IdempotencyKeySchema.optional(),
+  generation: z.number().int().positive(),
+  state: AgentMessageDeliveryStateSchema,
+  createdAt: instant,
+  updatedAt: instant,
+  /** Why a receipt was rejected or left unknown, bounded and redacted; null when none was recorded. */
+  reason: z.string().max(1_024).nullable()
+}).strict();
+
 export const AgentLiveStatusDataSchema = z.object({
   agentId: AgentIdSchema,
   workspaceId: WorkspaceIdSchema,
@@ -688,7 +709,9 @@ export const AgentLiveStatusDataSchema = z.object({
   // Present only for a mission child spawned with isolation "worktree".
   worktree: AgentWorktreeSchema.optional(),
   // Present only while the stuck-loop guard is on and has seen a failing tool call.
-  supervision: AgentSupervisionSchema.optional()
+  supervision: AgentSupervisionSchema.optional(),
+  // Present only on an agent_status read: the caller's own recent message and cancel receipts for this agent.
+  commandReceipts: z.array(AgentCommandReceiptSchema).max(AGENT_STATUS_COMMAND_RECEIPTS_MAX).optional()
 }).strict();
 
 export const AgentCompactedStatusDataSchema = z.object({
