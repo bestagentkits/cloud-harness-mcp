@@ -548,7 +548,8 @@ export const AgentLeaseAccountingSchema = z.object({
 
 /**
  * Cumulative estimated spend across an agent lineage (the root agent, its continuations, and its
- * delegated children) from the durable spend ledger. Null when the ledger holds no row for the
+ * delegated children) from the durable spend ledger. `lineageRootId` is this budget lineage, not a
+ * run or a session (ADR 0017). Null when the ledger holds no row for the
  * agent's lease or after compaction. `limitMicros` and `remainingMicros` are null unless the
  * operator configured `AGENT_MAX_COST_MICROS_PER_LINEAGE`.
  */
@@ -598,6 +599,30 @@ export type AgentDependencyBootstrap = z.infer<typeof AgentDependencyBootstrapSc
 export const AgentRunStatusSchema = z.object({
   resumable: z.boolean()
 }).strict();
+
+/**
+ * Canonical, principal-scoped conversation identity (ADR 0017). One session is one `continueFrom`
+ * chain: every agent of the chain reports the same `sessionId`, derived from the owner and the
+ * chain's root agent, and stored with the agent at spawn. It is additive to `agentId`, which stays
+ * the addressing key of every tool.
+ */
+export const AgentSessionIdSchema = z.string().regex(/^ses_[a-f0-9]{24}$/u);
+export type AgentSessionId = z.infer<typeof AgentSessionIdSchema>;
+
+/**
+ * The four continuity claims of ADR 0017, kept apart so none is advertised as another:
+ * `sessionPersisted` (the conversation log is stored), `sessionContinuable` (a new agent may
+ * continue it through `continueFrom`; the spawn can still be refused, for example by a byte budget), `runResumable` (that continuation would resume unfinished
+ * work) and `attemptRecoverable` (the interrupted attempt itself could be restored in place, which
+ * no engine supports today, so it is always false).
+ */
+export const AgentContinuitySchema = z.object({
+  sessionPersisted: z.boolean(),
+  sessionContinuable: z.boolean(),
+  runResumable: z.boolean(),
+  attemptRecoverable: z.boolean()
+}).strict();
+export type AgentContinuity = z.infer<typeof AgentContinuitySchema>;
 
 /**
  * The policy-governed run of an agent spawned with a capability preset: its state, the runner-owned
@@ -690,6 +715,12 @@ export const AgentLiveStatusDataSchema = z.object({
   terminalReason: z.string().max(2_000).nullable(),
   terminalReasonCode: AgentTerminalReasonCodeSchema.nullable(),
   outcomeUnknown: z.boolean(),
+  // Optional only so a payload from a runner before ADR 0017 still parses; a current runner always sets both.
+  // Null only for an agent with no stored session: one that, when state schema v21 first arrived, sat
+  // in a workspace that was no longer active and had no session row left (its root was unknown, even
+  // if it was its own), or one a v20 runner spawned after a rollback that the re-upgrade could not root.
+  sessionId: AgentSessionIdSchema.nullable().optional(),
+  continuity: AgentContinuitySchema.optional(),
   // Present only for agents spawned with session persistence on.
   session: AgentSessionStatusSchema.optional(),
   run: AgentRunStatusSchema.optional(),
@@ -721,6 +752,9 @@ export const AgentCompactedStatusDataSchema = z.object({
   generation: z.number().int().positive(),
   compactedAt: instant,
   expiresAt: instant,
+  // The session the agent belonged to, kept on its tombstone. Null for a tombstone written before
+  // schema v21, whose continuation root was already gone; omitted by a runner before ADR 0017.
+  sessionId: AgentSessionIdSchema.nullable().optional(),
   compacted: z.literal(true)
 }).strict();
 

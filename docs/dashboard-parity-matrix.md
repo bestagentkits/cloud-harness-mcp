@@ -289,6 +289,13 @@ claim "nothing here" as an absolute.
 | POST | `/agents/:agentId/verify` | router | **idem** (R5), new key when the remediation choice changes | yes | React only: Verify mission on a mission root whose runner verdict asks for VERIFY or REMEDIATE | `agents` | React-first |
 | POST | `/workspaces/:workspaceId/missions` | router (`agent_spawn`, strict body: a root mission in the path workspace only, `proxyOperations` exactly the read or the edit set the assistant offers; no parent, continuation, preset, ship, remediate, project or isolation) | **idem** (R5), one key per prepared request | — | React only: the assistant's `prepare_mission_start` on Home and the workspace cockpit, confirmed in the prepared-request dialog (`features/assistant/assistant-mission.ts`) | `agents` | React-first |
 
+Canonical session and continuity claims (deferred,
+[#879](https://github.com/bestagentkits/cloud-harness-mcp/issues/879)): the
+runner reports `sessionId` and `continuity` on agent status, but the BFF agent
+projection (`apps/api/src/dashboard-response.ts`) does not carry them yet; the session, run and attempt detail
+belongs to the capability-driven Agents Control Center slice of #416. MCP
+clients see both today.
+
 Idempotency (R5): React creates the key **once per intent** (when the form
 opens or on first input), keeps it across retries after a network failure,
 and makes a new one only after a successful response.

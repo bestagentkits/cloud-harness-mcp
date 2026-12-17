@@ -226,6 +226,9 @@ The proposed provider-account layer (Personal and Team runtime accounts, opt-in
 pools, quota observations, and the admission step that runs after the runtime
 registry and before any lease) is in
 [ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md).
+The agent control plane's module ownership, the canonical session, run, attempt
+and trace identities, and the four separate continuity claims are in
+[ADR 0017](adr/0017-agent-control-plane-sessions.md).
 
 The gateway budget is conservative by design, so it never charges less than
 the provider bills. Each request reserves its worst case before it goes

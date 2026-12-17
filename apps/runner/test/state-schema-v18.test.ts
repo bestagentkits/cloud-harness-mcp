@@ -43,10 +43,10 @@ describe('state schema v18', () => {
   it('adds the repository key and source memory columns idempotently', () => {
     const { store } = open();
     try {
-      expect(schemaVersion(store.database)).toBe(20);
+      expect(schemaVersion(store.database)).toBe(21);
       expect(columns(store.database, 'knowledge_items')).toEqual(expect.arrayContaining(['repository_key', 'source_memory_id']));
       migratePrincipalSchema(store.database);
-      expect(schemaVersion(store.database)).toBe(20);
+      expect(schemaVersion(store.database)).toBe(21);
     } finally {
       store.close();
     }
@@ -75,7 +75,7 @@ describe('state schema v18', () => {
     }
     const reopened = new StateStore(path);
     try {
-      expect(schemaVersion(reopened.database)).toBe(20);
+      expect(schemaVersion(reopened.database)).toBe(21);
       // The repair leaves the copy where schema v10 filed it, outside admission.
       expect(item(reopened.database, copyId)).toMatchObject({ scope: 'project', project_id: `prj_imported_${repositoryKey.slice(0, 16)}`, repository_key: null, source_memory_id: memoryId, deleted_at: null });
       expect(item(reopened.database, ownerCopyId)).toMatchObject({ scope: 'owner', repository_key: null });
@@ -216,7 +216,7 @@ describe('state schema v18', () => {
       const memory = store.knowledge.createItem({ principalId, kind: 'memory', scope: 'owner', title: 'kept', content: 'kept' });
 
       expect(() => downgradeStateSchemaToV17(store.database)).toThrow(/allowDataLoss required/);
-      expect(schemaVersion(store.database)).toBe(20);
+      expect(schemaVersion(store.database)).toBe(21);
       expect(item(store.database, note.id)).toBeDefined();
 
       downgradeStateSchemaToV17(store.database, true);
