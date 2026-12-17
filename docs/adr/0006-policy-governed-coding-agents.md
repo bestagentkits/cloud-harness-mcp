@@ -208,6 +208,15 @@ boundary is described in the
   and spawn admission checks each spawn against it after the probe, so a
   runtime that cannot broker an operation, or that acts natively where the
   gate cannot decide, is never granted it.
+- **One command broker.** At tool time every engine's proxied operations pass
+  `AgentCommandBroker`
+  ([`command-broker.ts`](../../apps/runner/src/agent-governance/command-broker.ts)):
+  it routes each operation by an exhaustive table (the workspace service's
+  fenced proxy, or the manager's runner hook for mission operations),
+  refuses an unknown one, and hands every call to
+  `CodingActionBroker.executeAgentTool` when the coding broker is attached, or
+  refuses the brokered-only operations when it is not. The workspace service
+  no longer carries its own copy of that refusal and routing.
 - **Package manifests are installs.** A write to a lockfile or package manifest
   is classified `package_install`, not `edit`, so a policy that allows edits
   does not silently allow dependency changes. The lockfile install runs once,
