@@ -2,13 +2,15 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { MetadataRunnerRequest, RunnerAgentsConfig, RunnerConfig } from '@cloud-harness/contracts';
+import { RuntimeAccountFlagsSchema, type MetadataRunnerRequest, type RunnerAgentsConfig, type RunnerConfig } from '@cloud-harness/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ArtifactStore } from '../src/artifact-store.js';
 import { DashboardControlService } from '../src/dashboard-control-service.js';
 import { MetadataStore } from '../src/metadata-store.js';
 import { ModelProfileStateRepository } from '../src/model-profile-state-repository.js';
 import { accountHealthWiring, runtimeAccountConnectionsWiring } from '../src/native-login.js';
+import { RuntimeAccountAdmission } from '../src/runtime-account-admission.js';
+import { RuntimeAccountHealth } from '../src/runtime-account-health.js';
 import { runtimeAccountServiceWiring } from '../src/runtime-account-service.js';
 import { SecretKeyring } from '../src/secret-keyring.js';
 import { StateStore } from '../src/state-store.js';
@@ -162,6 +164,59 @@ describe('runtime accounts through the control service', () => {
       standing: 'QUOTA_EXHAUSTED',
       quota: [{ source: 'cli-status', remaining: 0, resetAt: null, exhausted: true, windowType: 'unknown' }]
     });
+  });
+
+  it('lists the same standing the admission route preview decides, over every stored window', () => {
+    const { connections, models, principals, ownerId, credentialId } = setup(false);
+    const agents = { image: 'agent:test', runtimeAccountGrantsEnabled: false, runtimeAccountAdmissionEnabled: true, codexNativeLoginEnabled: false, claudeCodeNativeLoginEnabled: false, nativeLoginHomeRoot: join(tmpdir(), 'unused-homes') } as RunnerAgentsConfig;
+    // A larger per-account cap than the display shows, so the trim is exercised.
+    const health = new RuntimeAccountHealth({ database: principals.database, policy: { maxQuotaRowsPerConnection: 40 } });
+    const service = runtimeAccountServiceWiring(agents, connections, models, undefined, 'instance', undefined, health);
+    const admission = new RuntimeAccountAdmission({
+      database: principals.database, connections, flags: RuntimeAccountFlagsSchema.parse({ accountAdmission: true }),
+      health: (connection, principalId) => health.reason(connection, principalId),
+      quota: (connectionId, model) => health.quota(connectionId, model)
+    });
+    const make = () => connections.connect(ownerId, { provider: 'openai', runtimeKinds: ['codex'], authMode: 'api-key', credentialRef: credentialId, displayLabel: 'Key' });
+    const standingOf = (connectionId: string) => service.list(ownerId).health.accounts.find((entry) => entry.connectionId === connectionId)!;
+    const previewOf = (connectionId: string, profileCredentialId: string | null) => {
+      const preview = admission.preview({ principalId: ownerId, runtimeKind: 'codex', target: { kind: 'connection', connectionId }, projectId: null, profileCredentialId, profileModel: null });
+      return preview.reason?.code ?? (preview.candidates[0]?.quotaUnknown ? 'QUOTA_UNKNOWN' : null);
+    };
+    const now = Date.now();
+    const window = (connectionId: string, seconds: number, remaining: number, observedAt: number) => health.recordObservation({
+      connectionId, scope: 'account', model: null, windowType: 'rolling', windowSeconds: seconds, used: null, remaining, unit: 'requests',
+      resetAt: now + 3_600_000, source: 'response-headers', observedAt, freshness: 'fresh', confidence: 'high'
+    });
+
+    const same = (connectionId: string, profileCredentialId: string | null, expected: string | null) => {
+      expect(standingOf(connectionId).standing).toBe(expected);
+      expect(previewOf(connectionId, profileCredentialId)).toBe(expected);
+    };
+
+    const unknown = make();
+    same(unknown.connectionId, credentialId, 'QUOTA_UNKNOWN');
+    const healthy = make();
+    window(healthy.connectionId, 60, 5, now - 1_000);
+    same(healthy.connectionId, credentialId, null);
+    // Twenty windows; the exhausted one is the oldest, so a newest-first trim to 16 would hide it.
+    const exhausted = make();
+    window(exhausted.connectionId, 60, 0, now - 60_000);
+    for (let index = 1; index < 20; index += 1) window(exhausted.connectionId, 60 + index, 9, now - 1_000 + index);
+    same(exhausted.connectionId, credentialId, 'QUOTA_EXHAUSTED');
+    const listed = standingOf(exhausted.connectionId);
+    expect(listed.quota).toHaveLength(16);
+    expect(listed.quota[0]).toMatchObject({ remaining: 0, exhausted: true });
+    const cooling = make();
+    health.recordTurn(cooling, ownerId, { outcome: 'error', errorClass: 'rate_limit' }, 'agent_c:1');
+    same(cooling.connectionId, credentialId, 'RATE_LIMITED');
+    const signedOut = connections.connect(ownerId, { provider: 'openai', runtimeKinds: ['codex'], authMode: 'native-subscription', credentialRef: null, displayLabel: 'Plan' });
+    // Native login is off for codex here, which provider eligibility refuses before the status.
+    same(signedOut.connectionId, null, 'PROVIDER_UNAVAILABLE');
+    // The circuit is per principal and provider: once open, it refuses every openai account of this principal.
+    for (const run of ['agent_x:1', 'agent_y:1', 'agent_z:1']) health.recordTurn(unknown, ownerId, { outcome: 'error', errorClass: undefined, upstreamStatus: 502 }, run);
+    same(unknown.connectionId, credentialId, 'PROVIDER_UNAVAILABLE');
+    same(healthy.connectionId, credentialId, 'PROVIDER_UNAVAILABLE');
   });
 
   it('is UNAVAILABLE when the runner has no runtime accounts', async () => {

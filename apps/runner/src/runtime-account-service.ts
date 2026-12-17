@@ -22,6 +22,7 @@ import {
   type RuntimeAccountHealthView
 } from '@cloud-harness/contracts';
 import type { RuntimeAccountHealth } from './runtime-account-health.js';
+import { healthQuotaStep, nativeLoginRefused } from './runtime-account-admission.js';
 import { CredentialBroker, type ModelCredentialResolver } from './credential-broker.js';
 import type { NativeLoginWiring } from './native-login.js';
 import type { ModelCredentialLookup, RuntimeAccountConnectionStore } from './runtime-account-connection-store.js';
@@ -36,7 +37,7 @@ export interface RuntimeAccountServiceOptions {
   /** Present only when native login is enabled for at least one runtime and the agent image can run a sign-in. */
   signIn?: NativeSignInManager | undefined;
   /** Present only while runtime account admission is enabled, which is when health is tracked. */
-  health?: Pick<RuntimeAccountHealth, 'state' | 'observations'> | undefined;
+  health?: Pick<RuntimeAccountHealth, 'state' | 'observations' | 'reason' | 'quota'> | undefined;
 }
 
 /**
@@ -128,42 +129,36 @@ export class RuntimeAccountService {
     health: NonNullable<RuntimeAccountServiceOptions['health']>, principalId: string, connection: AccountConnection
   ): RuntimeAccountHealthView {
     const state = health.state(connection, principalId);
+    // Exhausted windows first, so the display trim never hides the one that refuses; then newest first.
     const quota = health.observations(connection.connectionId)
-      .sort((a, b) => b.observedAt - a.observedAt)
-      .slice(0, 16)
       .map((observation) => ({
         scope: observation.scope, model: observation.model, windowType: observation.windowType, windowSeconds: observation.windowSeconds,
         used: observation.used, remaining: observation.remaining, unit: observation.unit, resetAt: observation.resetAt,
         source: observation.source, observedAt: observation.observedAt, freshness: observation.freshness, confidence: observation.confidence,
         exhausted: observation.freshness === 'fresh' && observation.remaining === 0
-      }));
+      }))
+      .sort((a, b) => Number(b.exhausted) - Number(a.exhausted) || b.observedAt - a.observedAt)
+      .slice(0, 16);
     return {
       connectionId: connection.connectionId,
-      standing: this.standing(connection, state, quota),
+      standing: this.standing(health, principalId, connection),
       cooldownUntil: state.cooldownUntil,
       circuit: { state: state.circuitOpenUntil === null ? 'closed' : 'open', failures: state.circuitFailures, openUntil: state.circuitOpenUntil },
       quota
     };
   }
 
-  /** The admission health and quota checks, in admission's order, without a model, project or budget. */
+  /**
+   * Admission's own provider-eligibility and health-quota steps over every stored window, for the
+   * connection's first runtime kind and no model, so the listing equals the route preview of a
+   * connection spawn that passes the steps in between (grant, compatibility and budget).
+   */
   private standing(
-    connection: AccountConnection,
-    state: ReturnType<RuntimeAccountHealth['state']>,
-    quota: RuntimeAccountHealthView['quota']
+    health: NonNullable<RuntimeAccountServiceOptions['health']>, principalId: string, connection: AccountConnection
   ): AccountReasonCode | null {
-    if (connection.status === 'revoked' || connection.status === 'disabled') return 'REVOKED';
-    if (connection.status === 'auth_required') return 'AUTH_REQUIRED';
-    if (connection.authMode === 'native-subscription' && !connection.runtimeKinds.some((kind) => {
-      const cli = ManagedCliRuntimeIdSchema.safeParse(kind);
-      return cli.success && this.options.flags.nativeSubscriptionAuth[cli.data];
-    })) return 'PROVIDER_UNAVAILABLE';
-    if (state.circuitOpenUntil !== null) return 'PROVIDER_UNAVAILABLE';
-    if (state.cooldownUntil !== null) return 'RATE_LIMITED';
-    // Model-scoped windows only refuse runs of that model, so the account-wide standing ignores them.
-    const applicable = quota.filter((window) => window.scope !== 'model');
-    if (applicable.some((window) => window.exhausted)) return 'QUOTA_EXHAUSTED';
-    return applicable.some((window) => window.freshness === 'fresh') ? null : 'QUOTA_UNKNOWN';
+    if (nativeLoginRefused(connection, connection.runtimeKinds[0] ?? '', this.options.flags)) return 'PROVIDER_UNAVAILABLE';
+    const step = healthQuotaStep(connection, health.reason(connection, principalId), health.quota(connection.connectionId, null), Date.now());
+    return step.refusal ?? (step.fresh ? null : 'QUOTA_UNKNOWN');
   }
 
   /** The list with each connection's newest sign-in, for the Dashboard. */
