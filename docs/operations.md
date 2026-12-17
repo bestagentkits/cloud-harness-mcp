@@ -579,6 +579,27 @@ nothing has to be migrated back. Do not drop the table by hand while a
 rollback is possible: re-enabling the flag resumes per-project revocation for
 the runs it lists.
 
+### Runtime account health migration and rollback
+
+With `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` on, the runner also creates two
+side tables at start (`initializeAccountHealthSchema` in
+`apps/runner/src/runtime-account-health.ts`): `runtime_account_quota`, the
+latest quota observation per connection, scope, model and window, and
+`runtime_account_health`, the cooldown of each connection and the circuit of
+each principal and provider. Both hold timestamps and counts only, no secret
+and no provider text. Both have fixed row caps, and quota also has a cap per
+connection. Only rows that no longer decide anything are evicted; when only
+live cooldowns, open circuits or exhausted windows remain, a new signal is
+dropped instead. Revoking or deleting a connection removes its rows. No existing table or column changes,
+and with the flag off neither table is created or written. Back up the state
+database before enabling it, as in [Backup and restore](#backup-and-restore).
+
+To roll back, turn the flag off and restart the runner, or install a release
+before these tables. Neither reads them, so nothing has to be migrated back.
+Health is advisory state: dropping both tables only forgets cooldowns, open
+circuits and quota evidence, which later turns rebuild, but keep them while a
+rollback is possible so the state stays as it was.
+
 ## Managed CLI upgrade, canary and rollback
 
 The Codex and Claude Code CLIs are pinned twice: the exact version in

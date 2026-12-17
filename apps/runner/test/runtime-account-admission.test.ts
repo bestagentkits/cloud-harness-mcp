@@ -47,7 +47,7 @@ function setup(options: { grants?: boolean; native?: boolean; pools?: boolean } 
   const pools = new RuntimeAccountPoolStore(store.database, connections);
   const admission = new RuntimeAccountAdmission({
     database: store.database, connections, pools, flags,
-    quota: options.quota, budget: options.budget, capacity: options.capacity, now: options.now
+    quota: options.quota, health: options.health, budget: options.budget, capacity: options.capacity, now: options.now
   });
   const credential = (principalId: string, provider: 'anthropic' | 'openai' = 'anthropic') =>
     models.createCredential(principalId, { label: 'key', provider, apiKey: `sk-${randomBytes(12).toString('hex')}` }).id;
@@ -323,9 +323,14 @@ describe('runtime account admission', () => {
     expect(off?.admission.activeRuns('owner', 'acct_missing_connection_000000')).toEqual([]);
     expect(() => { off?.admission.assertStillUsable('owner', 'agent_x'); }).not.toThrow();
     expect(store.database.prepare("SELECT name FROM sqlite_master WHERE name = 'agent_account_admissions'").get()).toBeUndefined();
+    // Off, no health is kept: no table, and no turn is observed.
+    expect(store.database.prepare("SELECT name FROM sqlite_master WHERE name IN ('runtime_account_health', 'runtime_account_quota')").all()).toEqual([]);
+    expect(off?.observeTurn).toBeUndefined();
     expect(accountAdmissionWiring(agents, store.database, undefined, undefined, { projectOfWorkspace: () => null })).toBeUndefined();
     const on = accountAdmissionWiring({ ...agents, runtimeAccountAdmissionEnabled: true }, store.database, connections, broker, { projectOfWorkspace: () => null });
     expect(on?.admissionEnabled).toBe(true);
+    expect(on?.observeTurn).toBeTypeOf('function');
+    expect(store.database.prepare("SELECT count(*) AS count FROM sqlite_master WHERE name IN ('runtime_account_health', 'runtime_account_quota')").get()).toEqual({ count: 2 });
     expect(() => accountAdmissionWiring({ ...agents, runtimeAccountAdmissionEnabled: true }, store.database, undefined, broker, { projectOfWorkspace: () => null }))
       .toThrow(/MODEL_CREDENTIAL_KEYRING/u);
   });

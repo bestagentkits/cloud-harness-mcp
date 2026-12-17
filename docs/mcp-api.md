@@ -1593,13 +1593,40 @@ the first failure:
 5. Health and quota. A revoked or disabled connection is refused, one that is
    not signed in needs sign-in, and fresh documented quota evidence with
    nothing remaining refuses until its reset. Missing or stale quota never
-   refuses: the admission is labelled quota-unknown.
+   refuses: the admission is labelled quota-unknown. Upstream health comes
+   from the model turns of runs already admitted on an account, as
+   implemented in
+   [`apps/runner/src/runtime-account-health.ts`](../apps/runner/src/runtime-account-health.ts).
+   A reported rate limit puts that account in a short cooldown that grows
+   with each consecutive one (`RATE_LIMITED`); it is backoff, never
+   exhaustion. A provider circuit (`PROVIDER_UNAVAILABLE`) opens after the
+   provider's own 5xx responses in several runs in a row, and only for the
+   principal whose runs reported them, on that principal's accounts of the
+   provider; a `custom` endpoint's circuit is per account. A success closes
+   only that principal's circuit. When the open window ends, admissions
+   resume and the next such error reopens it. One run's own retries count
+   once. Only a structured upstream status relayed by the Model Gateway
+   counts, never an error class matched from text and never the gateway's
+   own 502 or 503. The gateway does not relay that status yet, so in this
+   release the circuit never opens. Local cancellation, the harness's own
+   budget, invalid requests, network errors and timeouts, adapter faults and
+   sign-in or lease refusals never change health. These signals are
+   reported by the agent container, so the
+   [security model](security-model.md#runtime-account-health-signals)
+   limits their effect to the principal's own spawns. Quota evidence is kept per
+   window, such as a five-hour and a weekly one, and an exhausted window
+   refuses until its reset or until the evidence goes stale, even while
+   another window has room. A model-scoped window refuses only that model. Health only gates new admissions; it never stops a run
+   that was already admitted. No provider quota interface is read yet, so
+   quota stays unknown unless a documented source reports it.
 
 A refusal creates nothing. Its error message starts with the account reason:
 `REVOKED` (`FORBIDDEN`), `AUTH_REQUIRED` (`AUTHORIZATION_REQUIRED`),
-`PROVIDER_UNAVAILABLE` (`FEATURE_DISABLED`), `REQUEST_INVALID`
-(`INVALID_INPUT`), `QUOTA_EXHAUSTED` (`LIMIT_EXCEEDED`) or `RATE_LIMITED`
-(`UNAVAILABLE`, retryable), or `GRANTEE_NOT_YET_SUPPORTED` (`NOT_SUPPORTED`).
+`PROVIDER_UNAVAILABLE` (`FEATURE_DISABLED` when the auth mode is not enabled,
+`UNAVAILABLE` and retryable when the provider's circuit is open),
+`REQUEST_INVALID` (`INVALID_INPUT`), `QUOTA_EXHAUSTED` (`LIMIT_EXCEEDED`) or
+`RATE_LIMITED` (`UNAVAILABLE`, retryable), or `GRANTEE_NOT_YET_SUPPORTED`
+(`NOT_SUPPORTED`).
 The spawn reservation re-evaluates the caller's entitlement in the same
 transaction that takes the run's lease: ownership or the project grant, the
 status, and the credential matched. A lost entitlement is refused with its
