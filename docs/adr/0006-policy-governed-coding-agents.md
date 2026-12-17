@@ -211,7 +211,8 @@ boundary is described in the
 - **One command broker.** At tool time every engine's proxied operations pass
   `AgentCommandBroker`
   ([`command-broker.ts`](../../apps/runner/src/agent-governance/command-broker.ts)):
-  it routes each operation by an exhaustive table (executor or runner),
+  it routes each operation by an exhaustive table (the workspace service's
+  fenced proxy, or the manager's runner hook for mission operations),
   refuses an unknown one, and hands every call to
   `CodingActionBroker.executeAgentTool` when the coding broker is attached, or
   refuses the brokered-only operations when it is not. The workspace service

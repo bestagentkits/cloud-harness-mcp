@@ -19,8 +19,11 @@ import { managedCliAdapters } from '../src/managed-cli-runtime-adapter.js';
 import { createAgentHarness, RecordScript, TEST_AGENTS_CONFIG, type AgentHarness } from './support/agent-runtime-fakes.js';
 import { syntheticRuntimeAdapter } from './support/synthetic-runtime-adapter.js';
 
+type Executor = (request: AgentCommandRequest) => Promise<RunnerResponse>;
+type RecordingGate = AgentCommandGate & { seen: string[] };
+
 const OK: RunnerResponse = { ok: true, message: 'done', data: { content: 'ok' }, truncated: false };
-const DENIED: RunnerResponse = { ok: false, message: 'refused', error: { code: 'ACTION_DENIED', message: 'refused by policy', retryable: false }, truncated: false };
+const DENIED: RunnerResponse = { ok: false, message: 'refused', error: { code: 'FORBIDDEN', message: 'refused by policy', retryable: false }, truncated: false };
 
 function request(operation: string, overrides: Partial<AgentCommandRequest> = {}): AgentCommandRequest {
   return {
@@ -58,13 +61,13 @@ function execDenyingGate(): AgentCommandGate & { seen: string[] } {
 describe('AgentCommandBroker routing', () => {
   it('routes every proxy operation and nothing else', () => {
     expect(Object.keys(AGENT_COMMAND_ROUTES).sort()).toEqual([...AgentProxyOperationSchema.options].sort());
-    const runner = Object.entries(AGENT_COMMAND_ROUTES).filter(([, route]) => route === 'runner').map(([operation]) => operation).sort();
+    const runner = Object.entries(AGENT_COMMAND_ROUTES).filter(([, route]) => route === 'manager').map(([operation]) => operation).sort();
     expect(runner).toEqual(['mission_spawn', 'mission_status']);
   });
 
   it.each([true, false])('refuses an unknown operation before the gate or executor sees it (gate attached: %s)', async (attached) => {
     const gate = passingGate();
-    const executor = vi.fn(async () => OK);
+    const executor = vi.fn<Executor>(async () => OK);
     const broker = new AgentCommandBroker({ gate: () => attached ? gate : undefined, executor });
     for (const operation of ['bash', 'toString', '__proto__', 'constructor', '']) {
       const refusal = await broker.execute(request(operation)).catch((error: unknown) => error);
@@ -76,7 +79,7 @@ describe('AgentCommandBroker routing', () => {
   });
 
   it('without a coding broker, refuses each brokered-only operation with the coding-workflow refusal', async () => {
-    const executor = vi.fn(async () => OK);
+    const executor = vi.fn<Executor>(async () => OK);
     const broker = new AgentCommandBroker({ gate: () => undefined, executor });
     for (const operation of BROKERED_ONLY_PROXY_OPERATIONS) {
       await expect(broker.execute(request(operation))).rejects.toMatchObject({
@@ -87,7 +90,7 @@ describe('AgentCommandBroker routing', () => {
   });
 
   it('without a coding broker, runs every other operation in the executor unchanged', async () => {
-    const executor = vi.fn(async () => OK);
+    const executor = vi.fn<Executor>(async () => OK);
     const broker = new AgentCommandBroker({ gate: () => undefined, executor });
     const ungated = AgentProxyOperationSchema.options.filter((operation) => !(BROKERED_ONLY_PROXY_OPERATIONS as readonly string[]).includes(operation));
     expect(ungated).toContain('files_delete');
@@ -100,26 +103,26 @@ describe('AgentCommandBroker routing', () => {
 
   it('with a coding broker, puts every operation through its gate before anything runs', async () => {
     const gate = passingGate();
-    const executor = vi.fn(async () => OK);
-    const runInRunner = vi.fn(async () => OK);
+    const executor = vi.fn<Executor>(async () => OK);
+    const runInRunner = vi.fn<NonNullable<AgentCommandRequest['runInRunner']>>(async () => OK);
     const broker = new AgentCommandBroker({ gate: () => gate, executor });
     for (const operation of AgentProxyOperationSchema.options) await broker.execute(request(operation, { runInRunner }));
     expect(gate.seen).toEqual([...AgentProxyOperationSchema.options]);
     expect(runInRunner.mock.calls.map(([admitted]) => admitted.operation)).toEqual(['mission_spawn', 'mission_status']);
     expect(executor.mock.calls.map(([admitted]) => admitted.operation)).toEqual(
-      AgentProxyOperationSchema.options.filter((operation) => AGENT_COMMAND_ROUTES[operation] === 'executor')
+      AgentProxyOperationSchema.options.filter((operation) => AGENT_COMMAND_ROUTES[operation] === 'workspace')
     );
   });
 
   it('runs nothing when the gate refuses, and returns its refusal unchanged', async () => {
-    const executor = vi.fn(async () => OK);
+    const executor = vi.fn<Executor>(async () => OK);
     const broker = new AgentCommandBroker({ gate: () => ({ executeAgentTool: async () => DENIED }), executor });
     expect(await broker.execute(request('exec_run'))).toBe(DENIED);
     expect(executor).not.toHaveBeenCalled();
   });
 
   it('never runs a runner operation without the manager runner hook', async () => {
-    const executor = vi.fn(async () => OK);
+    const executor = vi.fn<Executor>(async () => OK);
     const broker = new AgentCommandBroker({ gate: () => passingGate(), executor });
     await broker.execute(request('mission_status'));
     // The executor is the workspace proxy, which refuses mission operations itself.
@@ -180,12 +183,13 @@ const ENGINES: ReadonlyArray<{ name: string; kind: AgentRuntimeKind; engines: ()
 ];
 
 type ToolAnswer = { requestId: string; isError: boolean; text: string };
+type TurnOutcome = { answers: ToolAnswer[]; executed: string[]; gated: string[]; effects: Array<{ requestId: string; state: string }> };
 
 /**
  * Runs one scripted turn of proxy calls on an engine whose tool executor is the command broker, and
  * returns what the model received, what the gate saw and what reached the executor.
  */
-async function runTurn(kind: AgentRuntimeKind, registry: AgentRuntimeRegistry, gate: (AgentCommandGate & { seen: string[] }) | undefined) {
+async function runTurn(kind: AgentRuntimeKind, registry: AgentRuntimeRegistry, gate: (AgentCommandGate & { seen: string[] }) | undefined): Promise<TurnOutcome> {
   const executed: string[] = [];
   const broker = new AgentCommandBroker({
     gate: () => gate,
@@ -213,7 +217,7 @@ async function runTurn(kind: AgentRuntimeKind, registry: AgentRuntimeRegistry, g
   const answers = (): ToolAnswer[] => Buffer.concat(chunks).toString('utf8').split('\n').filter(Boolean)
     .map((line) => JSON.parse(line) as { type: string; requestId?: string; isError?: boolean; content?: Array<{ text?: string }> })
     .filter((record) => record.type === 'tool_result')
-    .map((record) => ({ requestId: record.requestId ?? '', isError: record.isError === true, text: JSON.stringify(record.content ?? null) }))
+    .map((record) => ({ requestId: record.requestId ?? '', isError: record.isError === true, text: (record.content ?? []).map((part) => part.text ?? '').join('') }))
     .sort((left, right) => left.requestId.localeCompare(right.requestId));
   await vi.waitFor(() => expect(answers()).toHaveLength(4), { timeout: 5_000, interval: 5 });
   const effects = (harness.store.database.prepare('SELECT request_id AS requestId, state FROM agent_effects ORDER BY request_id').all() as Array<{ requestId: string; state: string }>);
@@ -221,11 +225,12 @@ async function runTurn(kind: AgentRuntimeKind, registry: AgentRuntimeRegistry, g
 }
 
 describe('one command broker for every engine', () => {
-  it.each([
+  const GATE_MODES: Array<[string, () => RecordingGate | undefined]> = [
     ['without a coding broker', () => undefined],
     ['with a coding broker', () => execDenyingGate()]
-  ] as const)('gives the model the same results and leaves the same effects on every engine, %s', async (_name, makeGate) => {
-    const outcomes: Array<{ name: string; outcome: Awaited<ReturnType<typeof runTurn>> }> = [];
+  ];
+  it.each(GATE_MODES)('gives the model the same results and leaves the same effects on every engine, %s', async (_name, makeGate): Promise<void> => {
+    const outcomes: Array<{ name: string; outcome: TurnOutcome }> = [];
     for (const engine of ENGINES) outcomes.push({ name: engine.name, outcome: await runTurn(engine.kind, engine.engines(), makeGate()) });
     const [baseline, ...others] = outcomes;
     // Pi coding, the production default, is the reference every engine must match exactly.
@@ -235,6 +240,38 @@ describe('one command broker for every engine', () => {
     expect(reference.answers.find((answer) => answer.requestId === 'req-exec')?.isError).toBe(true);
     expect(reference.answers.find((answer) => answer.requestId === 'req-ungranted')?.isError).toBe(true);
     expect(reference.executed).toEqual(['files_read', 'files_write']);
-    expect(reference.gated).toEqual(makeGate() === undefined ? [] : ['exec_run', 'files_read', 'files_write']);
+    const gated = makeGate() !== undefined;
+    expect(reference.gated).toEqual(gated ? ['exec_run', 'files_read', 'files_write'] : []);
+    expect(reference.answers.find((answer) => answer.requestId === 'req-read')?.text).toContain('ran files_read');
+    expect(reference.answers.find((answer) => answer.requestId === 'req-ungranted')?.text).toContain('proxy operation is not granted');
+    expect(reference.answers.find((answer) => answer.requestId === 'req-exec')?.text)
+      .toContain(gated ? 'refused by policy' : 'exec_run is available only to a coding workflow agent');
+    // A gate refusal is a settled rejection; the thrown brokered-only refusal is recorded as an unknown outcome,
+    // as it was before the broker owned it. An ungranted call is refused before the ledger.
+    expect(reference.effects).toEqual([
+      { requestId: 'req-exec', state: gated ? 'REJECTED' : 'UNKNOWN' },
+      { requestId: 'req-read', state: 'APPLIED' },
+      { requestId: 'req-write', state: 'APPLIED' }
+    ]);
+  });
+
+  it.each(ENGINES)('refuses an operation outside the proxy set on $name before the gate or executor sees it', async ({ kind, engines: registry }) => {
+    const gate = passingGate();
+    const executor = vi.fn<Executor>(async () => OK);
+    const broker = new AgentCommandBroker({ gate: () => gate, executor });
+    const harness = createAgentHarness({
+      config: CONFIG,
+      toolExecutor: async (sent) => await broker.execute(sent),
+      dependencies: { runtimes: registry(), permitsBrokeredOperations: () => true }
+    });
+    harnesses.push(harness);
+    const agentId = await harness.spawn({ runtime: kind, profileId: PROFILE_FOR[kind], proxyOperations: ['files_read'] });
+    await harness.waitForStatus(agentId, 'RUNNING');
+    harness.send(agentId, new RecordScript().turn({ tools: [{ toolCallId: 'shell', operation: 'bash' as AgentProxyOperation, input: { command: 'id' } }] }));
+    // The runner rejects the record at its protocol boundary and stops the run; nothing is decided or run.
+    await harness.waitForStatus(agentId, 'INTERRUPTED');
+    expect(gate.seen).toEqual([]);
+    expect(executor).not.toHaveBeenCalled();
+    expect(harness.toolExecutor).not.toHaveBeenCalled();
   });
 });

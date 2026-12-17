@@ -2866,8 +2866,8 @@ In API-key mode it adds no credential, mount or network path:
   above are what keep a CLI's own tools off.
 - At tool time every engine's proxied calls pass one command broker
   ([`command-broker.ts`](../apps/runner/src/agent-governance/command-broker.ts)),
-  so the policy gate, owner approvals, receipts and redaction apply to a
-  managed CLI exactly as to Pi. An operation name outside its routing table is
+  so whatever the policy gate decides, records or holds for approval applies to
+  a managed CLI exactly as to Pi. An operation name outside its routing table is
   refused before the gate or the executor sees it.
 - Claude Code's relay forwards only `/v1/messages`. Of the CLI's own headers
   it passes only `anthropic-version` and `anthropic-beta`; its key, session
