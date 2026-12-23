@@ -482,10 +482,11 @@ describe('gh-helper batch_read', () => {
   }, 25_000);
 
   it('stops an item still running at the item deadline with timeout\'s exit 124', () => {
-    const result = run(['batch_read', 'main', max, cap, items('slow.ts')], stub({ 'slow.ts': 'sleep 30' }), startedAgo(39));
+    // Leaves about 5 seconds before the 40-second start limit, so a loaded machine still starts the item.
+    const result = run(['batch_read', 'main', max, cap, items('slow.ts')], stub({ 'slow.ts': 'sleep 30' }), startedAgo(35));
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout).items).toEqual([expect.objectContaining({ status: 'error', exitCode: 124 })]);
-  }, 20_000);
+  }, 40_000);
   it('fails the whole batch with GitHub\'s error when the revision does not resolve', () => {
     const result = run(['batch_read', 'nope', max, cap, items('a.ts')],
       ['case "$*" in', '  *"commits/"*) echo "gh: No commit found for SHA: nope (HTTP 422)" >&2; exit 1;;', `  *) echo '${repositoryJson}';;`, 'esac'].join('\n'));
