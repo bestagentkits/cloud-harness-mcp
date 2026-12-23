@@ -332,7 +332,7 @@ describe('runtime account admission', () => {
     expect(on?.observeTurn).toBeTypeOf('function');
     expect(store.database.prepare("SELECT count(*) AS count FROM sqlite_master WHERE name IN ('runtime_account_health', 'runtime_account_quota')").get()).toEqual({ count: 2 });
     expect(() => accountAdmissionWiring({ ...agents, runtimeAccountAdmissionEnabled: true }, store.database, undefined, broker, { projectOfWorkspace: () => null }))
-      .toThrow(/MODEL_CREDENTIAL_KEYRING/u);
+      .toThrow(/SECRET_KEYRING or SECRET_KEYRING_FILE/u);
   });
 
   it('refuses a pool while pools are off', () => {
