@@ -32,7 +32,7 @@ What exists today:
 - Inbound auth has three lanes: the `owner-bearer` token, Managed OAuth through
   Cloudflare Access (identity is the Access-normalized `(issuer, subject)`),
   and the principal-bound API-key gateway
-  ([security model](../security-model.md#public-authentication-and-request-controls)).
+  ([security model](../security/authentication.md#public-authentication-and-request-controls)).
 - The `agentkit` toolkit kind resolves a signed kit package from the
   agentkit.best registry with a licence token the operator stores as a
   provisioning-purpose secret

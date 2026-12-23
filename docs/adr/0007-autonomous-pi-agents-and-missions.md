@@ -4,7 +4,7 @@
 - **Date:** 2026-11-29
 - **Related Issues:** Issue #678 (epic). It extends the shared agent control
   plane from Issue #416 and session persistence from
-  [ADR 0006](0006-agent-session-persistence.md). It does not relax
+  [ADR 0010](0010-agent-session-persistence.md). It does not relax
   [ADR 0001](0001-multi-tenant-isolation-and-haas-ladder.md) or the
   [security model](../security-model.md).
 

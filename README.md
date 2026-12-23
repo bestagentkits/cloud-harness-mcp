@@ -108,7 +108,7 @@ write access; clone/fetch/pull need read access. See
 3. Use the bounded tools in the existing workspace, then close shells,
    sessions, and unwanted tasks before calling `workspace_close`.
 
-Start with the normal workflow in [MCP usage](docs/mcp-api.md#normal-workflow)
+Start with the normal workflow in [MCP usage](docs/mcp-api/connection-and-workflow.md#normal-workflow)
 for lifecycle, cursor, network, and Git-transfer semantics.
 
 ## Local stdio workspace mode
@@ -136,7 +136,7 @@ of `--workspace`. It works over stdio, or over `--transport http` as an
 authenticated local endpoint that needs no Docker runner. Each folder keeps its
 own path confinement, processes, and stable `workspaceId`. See
 [Several local workspaces from one server](docs-site/connect.md#several-local-workspaces-from-one-server)
-for the file format and client setup, and [MCP usage](docs/mcp-api.md#local-multi-workspace-mode)
+for the file format and client setup, and [MCP usage](docs/mcp-api/workspaces.md#local-multi-workspace-mode)
 for selection and failure semantics.
 
 ### CLI options
@@ -256,17 +256,17 @@ of those specs in [`mcp-server.ts`](apps/api/src/mcp-server.ts).
 The HTTP endpoint also serves built-in and owner skills through the
 `io.modelcontextprotocol/skills` protocol extension (`skills/list`,
 `skills/get`, `resources/read`); see
-[Skills over MCP extension](docs/mcp-api.md#skills-over-mcp-extension).
+[Skills over MCP extension](docs/mcp-api/skills-apps-and-prompts.md#skills-over-mcp-extension).
 
 The remote HTTP endpoint also offers signed webhook notifications when a durable
 task or managed agent finishes, through MCP Events (`events/list`,
 `events/subscribe`, `events/unsubscribe`); see
-[MCP Events](docs/mcp-api.md#mcp-events-webhook-delivery).
+[MCP Events](docs/mcp-api/approvals-events-and-automations.md#mcp-events-webhook-delivery).
 
 Hosts that render MCP Apps get `workspace_show_ui`, a read-only inline explorer
 for workspace files, Git diffs, and task states that reads only through the
 existing read tools; see
-[MCP Apps: workspace explorer](docs/mcp-api.md#mcp-apps-workspace-explorer).
+[MCP Apps: workspace explorer](docs/mcp-api/skills-apps-and-prompts.md#mcp-apps-workspace-explorer).
 
 ### Retained artifacts
 
@@ -352,7 +352,7 @@ The owner deployment uses `cloudflare-access`: Managed OAuth clients connect to
 the first URL and complete GitHub or Google login in the browser. Cloudflare
 Access is the OAuth authorization server for that lane; Cloud Harness verifies
 the assertion Access forwards (see
-[how the Managed OAuth lane works](docs/security-model.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server)). Static-header
+[how the Managed OAuth lane works](docs/security/authentication.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server)). Static-header
 clients use only the second URL with `Authorization: Bearer <dashboard-api-key>`.
 Its dashboard is `https://harness.zuey.me/dashboard`.
 

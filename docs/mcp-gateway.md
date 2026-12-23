@@ -287,7 +287,7 @@ contracts file above and by
 [`apps/runner/src/mcp-oauth-store.ts`](../apps/runner/src/mcp-oauth-store.ts).
 The security properties (PKCE, state binding, issuer and resource checks,
 encryption, hardened OAuth fetch, audit) are recorded in the
-[security model](security-model.md#downstream-mcp-oauth-client). Behavioural
+[security model](security/authentication.md#downstream-mcp-oauth-client). Behavioural
 evidence is in [`apps/api/test/mcp-oauth.test.ts`](../apps/api/test/mcp-oauth.test.ts)
 and [`apps/runner/test/mcp-oauth-store.test.ts`](../apps/runner/test/mcp-oauth-store.test.ts).
 

@@ -157,7 +157,7 @@ sites.
 Access mode is an explicit operator rollout after the code is merged and the
 origin is healthy. Why Access is the client-facing OAuth authorization server
 and what the origin still verifies is explained in the
-[security model](security-model.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server); this section covers only the
+[security model](security/authentication.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server); this section covers only the
 operator-owned Cloudflare configuration. Access mode requires a hostname in an
 owner-controlled Cloudflare-managed zone and the matching Zero Trust organization; the current
 `sslip.io` hostname may not satisfy that prerequisite.
@@ -210,7 +210,7 @@ above and for Gemini custom apps
 by `OAUTH_REDIRECT_URI_PRESETS` in
 [`packages/contracts/src/oauth-grant-settings.ts`](../packages/contracts/src/oauth-grant-settings.ts),
 and the write rules by the
-[security model](security-model.md#inbound-mcp-oauth-session-lifetimes).
+[security model](security/authentication.md#inbound-mcp-oauth-session-lifetimes).
 
 #### Why Allowed redirect URIs and wildcards are required
 
@@ -222,7 +222,7 @@ and the write rules by the
 
 Cloudflare Access governs OAuth clients and browser dashboard sessions through
 separate settings. The decision behind keeping them apart is recorded in the
-[security model](security-model.md#inbound-mcp-oauth-session-lifetimes).
+[security model](security/authentication.md#inbound-mcp-oauth-session-lifetimes).
 
 1. **Managed OAuth grant session duration and access-token lifetime (AI OAuth
    clients):** the grant decides how long a client stays signed in; the access
@@ -356,7 +356,7 @@ Self-hosted Access application scoped to the path
 Access's more specific path match exempts only that prefix. Do not widen the
 bypass to the hostname, `/dashboard`, or `/mcp`: the per-connection signature
 the runner verifies is the authentication for this path and no other. The
-reasoning is in the [security model](security-model.md#webhook-automation-ingress).
+reasoning is in the [security model](security/events-and-automations.md#webhook-automation-ingress).
 
 After deploying with the feature enabled, create a connection on the Dashboard
 Automations page, copy its webhook URL and one-time secret into a GitHub
@@ -653,7 +653,7 @@ The React Dashboard's assistant needs a Dewee gateway, an operator agent on
 it, and three `api` settings. The settings and their rules are in
 [configuration](configuration.md#dashboard-webchat-dewee); the trust model,
 including the full-scope MCP key, is in the
-[security model](security-model.md#dashboard-webchat-dewee).
+[security model](security/dashboard.md#dashboard-webchat-dewee).
 
 1. On the gateway, create the agent named by `DEWEE_AGENT_ID` (default
    `cloud-harness-operator`) with the operator system prompt. Give it a Cloud

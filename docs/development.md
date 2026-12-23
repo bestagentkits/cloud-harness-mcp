@@ -302,7 +302,7 @@ the decision it supports is
 ## Multi-repository workspace benchmark
 
 `npm run bench:multi-repository` measures
-[multi-repository workspaces](mcp-api.md#multi-repository-workspaces) for 1, 3
+[multi-repository workspaces](mcp-api/workspaces.md#multi-repository-workspaces) for 1, 3
 and 5 local fixture repositories: cold, cache-filling and warm (repository
 cache) opens with the default and full-history clone, job tree disk usage,
 runner RSS and heap deltas, `grep_search` on one checkout, with `scope: "all"`

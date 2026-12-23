@@ -23,7 +23,7 @@ The first adapter,
 [`CloudflareAccessOAuthProvider`](../../apps/runner/src/cloudflare-access-oauth-provider.ts),
 edits only the grant session duration and access-token lifetime of one
 self-hosted Access application. The safety boundary is recorded in the
-[security model](../security-model.md#inbound-mcp-oauth-session-lifetimes).
+[security model](../security/authentication.md#inbound-mcp-oauth-session-lifetimes).
 
 Access tokens stay short in every adapter. Each refresh re-evaluates the
 provider's access policy, so a long grant extends sign-in continuity without

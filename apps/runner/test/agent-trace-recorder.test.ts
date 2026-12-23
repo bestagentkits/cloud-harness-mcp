@@ -639,7 +639,7 @@ describe('agent trace coverage rule', () => {
   });
 
   it('is the rule the public docs and the agent skill state', () => {
-    for (const relative of ['../../../docs/mcp-api.md', '../../../.agents/skills/cloudharness/references/agent-traces.md']) {
+    for (const relative of ['../../../docs/mcp-api/agent-traces-models-and-accounts.md', '../../../.agents/skills/cloudharness/references/agent-traces.md']) {
       const text = readFileSync(new URL(relative, import.meta.url), 'utf8').replace(/\s+/gu, ' ');
       expect(text, relative).toMatch(/data completeness/u);
       expect(text, relative).toMatch(/failed (?:or cancelled )?run (?:with|whose) (?:complete data|every span closed with usage) is `"full"`/u);

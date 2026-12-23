@@ -159,7 +159,7 @@ with the same ID.
 Every registered folder runs commands as the host user that started the server.
 Path confinement stops tool paths from escaping a folder, but it is not a
 sandbox. Use this mode only for one trusted operator. See the
-[security model](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/security-model.md#local-stdio-security-model).
+[security model](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/security/authentication.md#local-stdio-security-model).
 :::
 
 ---

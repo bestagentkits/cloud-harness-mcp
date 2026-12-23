@@ -2171,7 +2171,7 @@
           <div class="arch-card">
             <div class="arch-plane-tag plane-ingress">Plane 01 // Edge &amp; Ingress</div>
             <h3>Credential-Free Ingress</h3>
-            <p>Cloudflare Access Managed OAuth is the authorization server at the perimeter, and the API verifies only the signed assertion Access forwards. Dashboard API keys use a separate lane. The ingress proxy holds no secrets and never joins the control network. <a href="https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/security-model.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server" style="color: var(--cyan-glow); text-decoration: underline;">How the OAuth lane works</a>.</p>
+            <p>Cloudflare Access Managed OAuth is the authorization server at the perimeter, and the API verifies only the signed assertion Access forwards. Dashboard API keys use a separate lane. The ingress proxy holds no secrets and never joins the control network. <a href="https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/security/authentication.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server" style="color: var(--cyan-glow); text-decoration: underline;">How the OAuth lane works</a>.</p>
             <ul class="arch-specs">
               <li><span>✓</span> Managed OAuth via Cloudflare Access (GitHub/Google sign-in)</li>
               <li><span>✓</span> Separate API-key lane for static-header clients</li>
@@ -2635,7 +2635,7 @@
             Honest status: it is not a fully autonomous software factory yet — but with managed agents, the gateway, and shared skills, we are getting very close.
           </p>
           <p style="color: var(--text-muted); max-width: 780px; margin: 0.75rem auto 0;">
-            The owner deployment has two non-interchangeable lanes: Managed OAuth at <code>https://harness.zuey.me/mcp</code>, where Cloudflare Access is the OAuth authorization server, and a static API-key lane at <code>https://api.harness.zuey.me/mcp</code>. <a href="https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/security-model.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server" style="color: var(--cyan-glow); text-decoration: underline;">How the OAuth lane works</a>.
+            The owner deployment has two non-interchangeable lanes: Managed OAuth at <code>https://harness.zuey.me/mcp</code>, where Cloudflare Access is the OAuth authorization server, and a static API-key lane at <code>https://api.harness.zuey.me/mcp</code>. <a href="https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/security/authentication.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server" style="color: var(--cyan-glow); text-decoration: underline;">How the OAuth lane works</a>.
           </p>
         </div>
 
