@@ -26,7 +26,7 @@ mandatory approval.
 
 The owner writes a versioned `ExecutionPolicy`: one global document and,
 optionally, one per project. The schemas live in
-[`packages/contracts/src/agent-policy-api.ts`](../packages/contracts/src/agent-policy-api.ts).
+[`packages/contracts/src/agent-policy-api.ts`](../../packages/contracts/src/agent-policy-api.ts).
 The global document lists allowed action classes, hard denies, mandatory
 approvals, default effects, repository/branch/path/command/package/host scope,
 budgets and approval expiry. A project document can only narrow it: remove
@@ -62,7 +62,7 @@ every action bound to it is denied (`PROJECT_POLICY_ORPHANED`).
 ### A single pure gate
 
 `evaluateGate` in
-[`apps/runner/src/agent-governance/gate-evaluator.ts`](../apps/runner/src/agent-governance/gate-evaluator.ts)
+[`apps/runner/src/agent-governance/gate-evaluator.ts`](../../apps/runner/src/agent-governance/gate-evaluator.ts)
 is a pure function of an action descriptor, a frozen policy snapshot and
 runtime facts. It returns `ALLOW`, `REQUIRE_APPROVAL` or `DENY` with a reason
 code, matched rules, the policy revisions it read and a fingerprint of the
@@ -123,7 +123,7 @@ policy's branch prefixes. The agent never holds the credential that publishes.
 
 ### Ports
 
-[`apps/runner/src/agent-governance/ports.ts`](../apps/runner/src/agent-governance/ports.ts)
+[`apps/runner/src/agent-governance/ports.ts`](../../apps/runner/src/agent-governance/ports.ts)
 versions the boundaries later work builds on: `RuntimeAdapter`,
 `ExecutionBackend`, `ActionBroker`, `PolicyResolver`, `GateEvaluator`,
 `DecisionAdvisor`, `EventStore` and `NotificationAdapter`. This release
@@ -182,7 +182,7 @@ The coding broker that the consequences above anticipated ships behind
 `AGENT_CODING_ENABLED` (off by default; it needs `AGENT_POLICIES_ENABLED` and
 `AUTOMATIONS_ENABLED`). These notes record what it settled; the trust
 boundary is described in the
-[security model](../security-model.md#coding-automations).
+[security model](../security/events-and-automations.md#coding-automations).
 
 - **Opt-in per rule.** An automation rule's optional `coding` block (project,
   verify command, base branch) selects coding mode. Without it a rule keeps the
@@ -242,7 +242,7 @@ additive, so an older runner ignores them and re-enabling needs no migration
 
 `AGENT_APPROVALS_ENABLED` (off by default) lets `REQUIRE_APPROVAL` wait for the
 owner instead of failing. These notes record what that settled; the trust
-boundary is in the [security model](../security-model.md#coding-automations).
+boundary is in the [security model](../security/events-and-automations.md#coding-automations).
 
 - **Only runner steps wait.** Verify, the path checks, commit, push and opening
   the pull request run after the agent has ended, so pausing them holds no live

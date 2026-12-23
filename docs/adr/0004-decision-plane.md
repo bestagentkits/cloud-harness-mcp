@@ -94,7 +94,7 @@ every call; that path is checked offline.
 
 - Owners who opt in send redacted query text and failure output tails to the
   TypeSafe endpoint. That egress is documented in the
-  [security model](../security-model.md#decision-plane).
+  [security model](../security/agent-policies.md#decision-plane).
 - A search is slower by one bounded provider call. The gateway still answers
   lexically when the plane is off, slow, or wrong.
 - Later purposes from issue #217 (agent supervision, risk gating, context and
@@ -111,7 +111,7 @@ above: it advises only, and a failure is a deterministic fallback, never a
 pass. It is consulted only when a coding run's broker executes an
 `advisor_or_approval` action that passed every deterministic check; the
 provider then receives the redacted typed summary listed in the
-[security model](../security-model.md#decision-plane) (counts, flags, a command
+[security model](../security/agent-policies.md#decision-plane) (counts, flags, a command
 category, the package ecosystem from a fixed list, and an unsalted truncated
 SHA-256 digest of the argv), never paths, arguments, names or agent text. Two
 things differ from the first two purposes:

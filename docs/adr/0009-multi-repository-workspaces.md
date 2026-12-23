@@ -72,8 +72,8 @@ The executable owners are
 [`apps/runner/src/workspace-repositories.ts`](../../apps/runner/src/workspace-repositories.ts),
 [`apps/runner/src/workspace-service.ts`](../../apps/runner/src/workspace-service.ts),
 and [`packages/contracts/src/tool-schemas.ts`](../../packages/contracts/src/tool-schemas.ts);
-the user-facing contract is in [MCP usage](../mcp-api.md#multi-repository-workspaces)
-and the boundary in the [security model](../security-model.md#multi-repository-workspaces).
+the user-facing contract is in [MCP usage](../mcp-api/workspaces.md#multi-repository-workspaces)
+and the boundary in the [security model](../security/executor-and-repositories.md#multi-repository-workspaces).
 
 ## Rejected and deferred alternatives
 

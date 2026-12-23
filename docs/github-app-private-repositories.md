@@ -380,7 +380,7 @@ What it changes:
 
 Security properties, storage, and residual risk (one stored credential spans
 every repository the App is installed on and the user can access) are in the
-[security model](security-model.md#github-user-authorization-member-access).
+[security model](security/executor-and-repositories.md#github-user-authorization-member-access).
 
 ## Local Compose testing
 

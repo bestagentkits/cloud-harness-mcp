@@ -913,7 +913,7 @@ that names them.
 
 State schema v18 adds the `note` and `runbook` kinds, the `repository` scope
 and the link from a knowledge copy to its legacy memory note
-([knowledge kinds](mcp-api.md#knowledge-kinds-repository-scope-and-the-memories_-aliases)).
+([knowledge kinds](mcp-api/workspaces.md#knowledge-kinds-repository-scope-and-the-memories_-aliases)).
 The upgrade links the memory copies schema v10 made to their notes and retires
 those whose note is deleted or expired; it moves none of them and never deletes
 a memory. At startup the runner then copies every note without a current copy
@@ -927,7 +927,7 @@ it lists each one it cannot copy by id and reason.
 
 ## MCP Events deployment verification
 
-Automated tests prove [MCP Events](mcp-api.md#mcp-events-webhook-delivery)
+Automated tests prove [MCP Events](mcp-api/approvals-events-and-automations.md#mcp-events-webhook-delivery)
 against a mock callback receiver only. A live ChatGPT subscription is
 separate, owner-authorized evidence; do not claim it from the mock tests or
 from configuration. After a release that ships or changes events:
@@ -959,7 +959,7 @@ ChatGPT verification.
 
 ## Measuring repository-context read latency
 
-[Repository-context reads](mcp-api.md#semantics-that-are-easy-to-misread) exist to inspect a repository
+[Repository-context reads](mcp-api/github-tools.md#semantics-that-are-easy-to-misread) exist to inspect a repository
 without a workspace, and `batch_read` folds several reads into one helper
 container. Runner tests prove the container and token counts with a fake
 helper. They cannot measure latency, because the fake has no container start

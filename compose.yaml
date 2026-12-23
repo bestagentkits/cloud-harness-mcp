@@ -207,6 +207,8 @@ services:
       MODEL_GATEWAY_PORT: 3210
       MODEL_GATEWAY_PROFILES_FILE: /run/model-gateway-test-config/profiles.json
       MODEL_GATEWAY_CONTROL_SOCKET: /tmp/model-gateway-test-control.sock
+      # Dashboard-created profiles reach the fake provider over the same test-only certificate.
+      MODEL_GATEWAY_TEST_TLS_CA_FILE: /run/model-gateway-test-tls/server-cert.pem
     volumes:
       - ./apps/model-gateway/profiles/test-only.json:/run/model-gateway-test-config/profiles.json:ro
       - ./.cloud-harness-test-fixtures/model-gateway/provider-api-key:/run/model-gateway-test-secrets/provider-api-key:ro
@@ -228,6 +230,7 @@ services:
     environment:
       FAKE_PROVIDER_TEST_ONLY: "true"
       FAKE_PROVIDER_PORT: 3443
+      FAKE_PROVIDER_DEFAULT_HTTPS_PORT: 443
       FAKE_PROVIDER_TLS_KEY_FILE: /run/model-gateway-test-tls/server-key.pem
       FAKE_PROVIDER_TLS_CERT_FILE: /run/model-gateway-test-tls/server-cert.pem
       FAKE_PROVIDER_CREDENTIAL_FILE: /run/model-gateway-test-secrets/provider-api-key

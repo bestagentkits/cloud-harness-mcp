@@ -46,7 +46,7 @@ export function nativeLoginWiring(
     accountGrants: agents.runtimeAccountGrantsEnabled
   });
   if (!flags.nativeSubscriptionAuth.codex && !flags.nativeSubscriptionAuth['claude-code']) return undefined;
-  if (!credentials || !connections) throw new Error('native subscription login needs the model credential store (MODEL_CREDENTIAL_KEYRING)');
+  if (!credentials || !connections) throw new Error('native subscription login needs the model credential store (SECRET_KEYRING or SECRET_KEYRING_FILE)');
   const broker = new CredentialBroker({
     connections,
     credentials,
@@ -127,7 +127,7 @@ export function accountAdmissionWiring(
 ): AgentAccountAdmissionPort | undefined {
   const enabled = agents.runtimeAccountAdmissionEnabled;
   if (!enabled && (!connections || !broker)) return undefined;
-  if (!connections || !broker) throw new Error('runtime account admission needs the model credential store (MODEL_CREDENTIAL_KEYRING)');
+  if (!connections || !broker) throw new Error('runtime account admission needs the model credential store (SECRET_KEYRING or SECRET_KEYRING_FILE)');
   const flags = RuntimeAccountFlagsSchema.parse({
     accountAdmission: enabled,
     accountGrants: agents.runtimeAccountGrantsEnabled,

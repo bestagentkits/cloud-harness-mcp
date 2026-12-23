@@ -18,11 +18,11 @@ instead of copying behavior, defaults, command inventories, or configuration.
 | --- | --- | --- |
 | Trust model and isolation | [`docs/security-model.md`](docs/security-model.md) | `apps/api/src/request-security.ts`, `apps/runner/src/workspace-service.ts`, `test/integration/docker-sandbox.docker.test.ts` |
 | Public MCP contract | [`docs/mcp-api.md`](docs/mcp-api.md) | `packages/contracts/src/`, `apps/api/src/mcp-server.ts`, `packages/contracts/test/`, `test/integration/` |
-| MCP Events (webhook delivery) | [`docs/mcp-api.md`](docs/mcp-api.md), [`docs/security-model.md`](docs/security-model.md) | `packages/contracts/src/events-api.ts`, `apps/api/src/events/`, `apps/runner/src/event-outbox.ts`, `apps/runner/src/mcp-event-service.ts`, `test/integration/mcp-events-http.test.ts` |
-| Agent execution policies | [`docs/adr/0006-policy-governed-coding-agents.md`](docs/adr/0006-policy-governed-coding-agents.md), [`docs/security-model.md`](docs/security-model.md) | `packages/contracts/src/agent-policy-api.ts`, `apps/runner/src/agent-governance/`, `apps/api/src/dashboard-policies-router.ts`, `apps/runner/test/gate-evaluator.test.ts` |
+| MCP Events (webhook delivery) | [`docs/mcp-api/approvals-events-and-automations.md`](docs/mcp-api/approvals-events-and-automations.md), [`docs/security/events-and-automations.md`](docs/security/events-and-automations.md) | `packages/contracts/src/events-api.ts`, `apps/api/src/events/`, `apps/runner/src/event-outbox.ts`, `apps/runner/src/mcp-event-service.ts`, `test/integration/mcp-events-http.test.ts` |
+| Agent execution policies | [`docs/adr/0006-policy-governed-coding-agents.md`](docs/adr/0006-policy-governed-coding-agents.md), [`docs/security/agent-policies.md`](docs/security/agent-policies.md) | `packages/contracts/src/agent-policy-api.ts`, `apps/runner/src/agent-governance/`, `apps/api/src/dashboard-policies-router.ts`, `apps/runner/test/gate-evaluator.test.ts` |
 | API/runner boundary | [`docs/system-architecture.md`](docs/system-architecture.md) | `apps/api/src/`, `apps/runner/src/`, `compose*.yaml`, `scripts/verify-compose-boundaries.mjs` |
-| Repository and executor behavior | [`docs/security-model.md`](docs/security-model.md) | `apps/runner/src/repository-policy.ts`, `worker/`, runner and Docker tests |
-| Multi-repository workspaces | [`docs/mcp-api.md`](docs/mcp-api.md), [`docs/adr/0009-multi-repository-workspaces.md`](docs/adr/0009-multi-repository-workspaces.md) | `apps/runner/src/workspace-repositories.ts`, `apps/runner/src/workspace-service.ts`, `apps/runner/test/multi-repository-workspaces.test.ts` |
+| Repository and executor behavior | [`docs/security/executor-and-repositories.md`](docs/security/executor-and-repositories.md) | `apps/runner/src/repository-policy.ts`, `worker/`, runner and Docker tests |
+| Multi-repository workspaces | [`docs/mcp-api/workspaces.md`](docs/mcp-api/workspaces.md), [`docs/adr/0009-multi-repository-workspaces.md`](docs/adr/0009-multi-repository-workspaces.md) | `apps/runner/src/workspace-repositories.ts`, `apps/runner/src/workspace-service.ts`, `apps/runner/test/multi-repository-workspaces.test.ts` |
 | Configuration | [`docs/configuration.md`](docs/configuration.md) | `.env.example`, `packages/contracts/src/config.ts`, `apps/api/src/config.ts`, `apps/runner/src/config.ts`, `compose*.yaml` |
 | Development and verification | [`docs/development.md`](docs/development.md) | `package.json`, `.github/workflows/ci.yml`, tests |
 | Deployment and recovery | [`docs/deployment.md`](docs/deployment.md), [`docs/operations.md`](docs/operations.md), [`docs/troubleshooting.md`](docs/troubleshooting.md) | `deploy/`, `compose.production.yaml`, `scripts/verify-production.mjs`, `scripts/deploy-canary.mjs` |
@@ -43,7 +43,8 @@ instead of copying behavior, defaults, command inventories, or configuration.
   must not push repository credentials into them. The single documented
   exception is an operator-created GitHub runtime secret (`GH_TOKEN` or
   `GITHUB_TOKEN`), which is an explicit owner opt-in for authenticating the
-  workspace `gh` CLI and is recorded in `docs/security-model.md`.
+  workspace `gh` CLI and is recorded in
+  `docs/security/tools-secrets-and-storage.md`.
 - Native subscription login (ADR 0015 decision 6b, ADR 0016 section 1a) is the
   second owner opt-in credential exception. It is off by default, enabled per
   runtime (`AGENT_CODEX_NATIVE_LOGIN_ENABLED`,
@@ -59,12 +60,12 @@ instead of copying behavior, defaults, command inventories, or configuration.
   gateway, `dependency-access` or a raw bridge. Repository code that runs in
   that agent container can read the login for the session's lifetime, and the
   owner accepts that exposure by opting in. Keep this bullet and the matching
-  `docs/security-model.md` section in step.
+  `docs/security/agent-engines-and-accounts.md` section in step.
 - Preserve the executor restrictions and resource bounds owned by
   `apps/runner/src/workspace-service.ts`. `dependency-access` is the
   owner-approved shipped network default and `network-none` remains the isolation
   opt-out, per workspace or instance-wide; the executable owners and
-  `docs/security-model.md` own the resolution order, the per-start attestation
+  `docs/security/executor-and-repositories.md` own the resolution order, the per-start attestation
   requirement, and the fail-closed `DEPENDENCY_EGRESS_UNAVAILABLE` behaviour. No
   raw `bridge` profile is selectable, and egress is never a silent downgrade.
 - Preserve credential-free HTTPS repository URLs, host/address validation, and
@@ -74,7 +75,7 @@ instead of copying behavior, defaults, command inventories, or configuration.
   runtime secret named above.
 - Treat the schemas and result envelope in `packages/contracts/src/` and the
   lifecycle, idempotency, restart, and truncation semantics in
-  `docs/mcp-api.md` as public contracts. Change their source, tests, and user
+  `docs/mcp-api.md` and the documents it indexes as public contracts. Change their source, tests, and user
   guidance together.
 - Scope cleanup by the verified workspace identity, canonical job path, state
   record, and managed-container labels. Never recursively remove a jobs root or

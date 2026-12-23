@@ -220,7 +220,7 @@ so they would land on its 404 page. Use the per-browser canary until then.
 
 The React shell keeps the same Host, Origin, Access, and CSRF boundary and adds
 only a per-response style nonce and `font-src 'self'` to its CSP
-([security model](security-model.md#dashboard-20-react-shell)). Both shells
+([security model](security/dashboard.md#dashboard-20-react-shell)). Both shells
 render the `ch-dashboard-theme` cookie, set by the Dashboard preferences API,
 before first paint; browser storage only mirrors it. The API validates the
 build's Vite manifest at startup and logs one line naming the shell mode and
@@ -249,7 +249,7 @@ service only:
 - `DEWEE_WEBCHAT_SECRET`: at least 32 characters. It signs the per-operator
   visitor tokens the widget holds and derives each operator's visitor id.
   Rotating it orphans existing webchat conversations (see the
-  [security model](security-model.md#dashboard-webchat-dewee)).
+  [security model](security/dashboard.md#dashboard-webchat-dewee)).
 - `DEWEE_AGENT_ID` (default `cloud-harness-operator`): the only agent the
   widget can reach. It cannot be switched from the browser.
 - `DEWEE_TENANT_ID` (optional): for a multi-tenant gateway.
@@ -273,7 +273,7 @@ order. The React Dashboard shows its Assistant button either way; while the
 settings are unset, every request the widget makes answers `503 dewee_disabled`.
 
 The data flow and its risks are in the
-[security model](security-model.md#dashboard-webchat-dewee). The executable
+[security model](security/dashboard.md#dashboard-webchat-dewee). The executable
 owners are
 [`packages/contracts/src/config.ts`](../packages/contracts/src/config.ts) and
 [`apps/api/src/dashboard-dewee-router.ts`](../apps/api/src/dashboard-dewee-router.ts).
@@ -369,7 +369,7 @@ shapes and the mode rule by
 the Dashboard bounds by
 [`apps/runner/src/oauth-grant-settings-service.ts`](../apps/runner/src/oauth-grant-settings-service.ts).
 The safety boundary is in the
-[security model](security-model.md#inbound-mcp-oauth-session-lifetimes).
+[security model](security/authentication.md#inbound-mcp-oauth-session-lifetimes).
 
 Access principals are durable exact `(issuer, subject)` identities. Email and
 display name are never an authorization or account-link key. The first Access
@@ -513,7 +513,7 @@ host reserve; use quota-backed dedicated storage before treating this as an
 untrusted service.
 
 `MAX_WORKSPACE_REPOSITORIES` bounds how many repositories one
-[multi-repository workspace](mcp-api.md#multi-repository-workspaces) may hold.
+[multi-repository workspace](mcp-api/workspaces.md#multi-repository-workspaces) may hold.
 It may only lower the schema ceiling, and a larger `repositories` set is
 refused with `LIMIT_EXCEEDED` before anything is admitted or cloned. The
 checkouts share one executor and the single `MAX_WORKSPACE_BYTES` ceiling, so
@@ -855,7 +855,7 @@ further App setting: the runner requests `offline_access` per authorization to
 receive an expiring token with a refresh token. Storing that token requires the
 runner-only `SECRET_KEYRING_FILE` keyring; without it Connect reports
 `UNAVAILABLE`. See the
-[security model](security-model.md#github-user-authorization-member-access).
+[security model](security/executor-and-repositories.md#github-user-authorization-member-access).
 
 Prefer the file form. Production Compose mounts the root-owned
 `/etc/cloud-harness-mcp` directory read-only at `/run/cloud-harness-secrets`
@@ -872,7 +872,7 @@ read and write permission.
 Private repository access is optional. Do not report it as live-verified until
 an owner has supplied valid credentials and completed a sanitized clone and
 transfer leak check. The broker and transfer boundary are described in
-[`mcp-api.md`](mcp-api.md#repository-opening-policy). Follow the
+[`mcp-api.md`](mcp-api/workspaces.md#repository-opening-policy). Follow the
 [GitHub App setup guide](github-app-private-repositories.md) to create the App,
 grant least-privilege repository access, install the key, and verify the
 integration.
@@ -927,14 +927,14 @@ bytes, so the largest request stays under the provider's 16,384-byte body
 limit.
 `execution-risk` lets the agent policy gate ask Jev about an action whose effect
 is `advisor_or_approval`. It also needs the owner to enable the advisor in the
-global agent policy (see [Agent execution policies](security-model.md#agent-execution-policies));
+global agent policy (see [Agent execution policies](security/agent-policies.md#agent-execution-policies));
 its threshold, confidence floor and fallback live in that policy, not here. Any
 failure falls back to approval, or to deny when the policy says so. The coding
 broker (`AGENT_CODING_ENABLED`) consults the advisor when a coding run executes
 an `advisor_or_approval` action that passed every deterministic check, so with
 all three opt-ins each such action sends TypeSafe one redacted, runner-computed
 summary. Its fields are listed under
-[what leaves the runner](security-model.md#decision-plane) and built by
+[what leaves the runner](security/agent-policies.md#decision-plane) and built by
 [`apps/runner/src/decision-plane/execution-risk-advisor.ts`](../apps/runner/src/decision-plane/execution-risk-advisor.ts);
 paths, arguments, branch and repository names, and agent or issue text are not
 sent, and the command digest is an unsalted truncated SHA-256, so a guessed
@@ -946,7 +946,7 @@ the caller's deterministic order. It ranks at most 24 candidates and sends
 each candidate text once, cut to 300 bytes, with the task cut to 2,000 bytes,
 so the largest request stays under the provider's 16,384-byte body limit. The
 `autonomous` profile does not enable it. Its caller is the
-[project knowledge block](mcp-api.md#project-knowledge-at-admission), which it
+[project knowledge block](mcp-api/workspaces.md#project-knowledge-at-admission), which it
 ranks against the agent's task when the newest-first block does not fit
 whole. Its calls count against the shared per-owner Decision Plane rate limit
 (120 a minute across all purposes); a limited call keeps the caller's order.
@@ -1015,7 +1015,7 @@ live in the runner's state database; turning the flag off stops recording and
 reading, while the hourly purge keeps removing traces past retention, so the
 retention period holds with the flag off.
 What a trace may contain is described in
-[security model](security-model.md#agent-traces).
+[security model](security/tools-secrets-and-storage.md#agent-traces).
 
 ## Notifications
 
@@ -1028,7 +1028,7 @@ rollback: emission and delivery stop at once, while the retention purge keeps
 removing old notifications. Retention, the per-principal cap, and the retry
 schedule are owned by
 [`apps/runner/src/notifications/`](../apps/runner/src/notifications/); the
-behaviour is described in [MCP API](mcp-api.md#notification-inbox).
+behaviour is described in [MCP API](mcp-api/approvals-events-and-automations.md#notification-inbox).
 
 ## Webhook automations
 
@@ -1127,10 +1127,10 @@ Session persistence is an opt-in:
 | `AGENT_DURABLE_RUNTIME_ENABLED` | `false` | Runner flag for the opt-in durable engine. On, `agent_spawn.runtime: "pi-durable"` runs an agent on pi-durable, whose session store the runner keeps per lineage under `agent-sessions-v2/` beside the state database (lineages an earlier release wrote under `agent-sessions/` are sealed: measured and deleted, never continued; see [operations](operations.md#durable-engine-upgrade-pi-durable-130-to-17-and-rollback)), and a continuation resumes the lineage's unfinished work. Off, durable spawns and durable continuations are refused with `NOT_SUPPORTED`, and nothing resumes on its own. The runner reads it only at start, so changing it needs a runner restart, which stops running agents like any restart. The runner loads the engine only while it is on. It needs an agent image built with the durable engine; see [operations](operations.md#durable-agent-engine). |
 | `AGENT_CODEX_RUNTIME_ENABLED` | `false` | Runner flag for the managed Codex CLI engine ([ADR 0015](adr/0015-managed-coding-cli-runtimes.md)). On, `agent_spawn.runtime: "codex"` runs one bounded noninteractive Codex turn in the agent container. The CLI reaches the model only through the Model Gateway with the run's lease (API-key mode: the provider key stays in the gateway) and the workspace only through the agent's proxy tools; its own shell and file tools are off. The runner refuses the spawn with `NOT_SUPPORTED` until it finds the CLI in the agent image at a version inside `apps/runner/managed-cli-runtimes.json`, and refuses a model profile that is not on the Responses API. A Codex agent is never continuable. Read at runner start. |
 | `AGENT_CLAUDE_CODE_RUNTIME_ENABLED` | `false` | Runner flag for the managed Claude Code engine, with the same rules. Claude Code speaks only the Anthropic Messages API, so the runner refuses a model profile whose API mode is not `messages`; the Model Gateway serves it on `/v1/messages` with the same lease and budget checks. Native subscription login is not available in this release. |
-| `AGENT_CODEX_NATIVE_LOGIN_ENABLED` | `false` | Owner opt-in for the native subscription login exception ([security model](security-model.md#native-subscription-login-the-second-owner-opt-in-credential-exception), ADR 0016 section 1a) for Codex. It requires `AGENT_CODEX_RUNTIME_ENABLED`. On, `agent_spawn.accountConnectionId` may name the caller's own signed-in native connection. That connection's credential home is then mounted into that agent's container only, and the container reaches only the provider's hosts through an attested per-agent proxy. Off, such spawns are refused with `FEATURE_DISABLED`. Leave it off until ADR 0016's open questions are closed for the pinned CLI version. Read at runner start. |
-| `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED` | `false` | The same opt-in for Claude Code. It requires `AGENT_CLAUDE_CODE_RUNTIME_ENABLED`. |
-| `AGENT_RUNTIME_ACCOUNT_GRANTS_ENABLED` | `false` | Owner opt-in for member grants on organization runtime accounts ([security model](security-model.md#runtime-account-ownership-and-member-grants), ADR 0016 section 2). On, the owner of an organization account may grant it to a member for one of the owner's projects, and the runner's credential broker honours that grant. The key still stays in the runner. Off, no organization account or grant can be created and an existing grant is not honoured, while revoking a grant or removing a member always works. No run can pay with an organization account yet, because the Model Gateway pays with the run's model profile credential; with account admission on, a grant passes the grant check and is then refused at compatibility. Read at runner start. |
-| `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` | `false` | Owner opt-in for quota-aware runtime account admission ([ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md) section 4; [MCP API](mcp-api.md#runtime-accounts-and-admission)). On, every `agent_spawn.accountConnectionId` passes the ordered account checks after the engine is admitted and before anything is reserved, `accountConnectionId` may also name an API-key account that is the stored credential of the selected model profile, and each admitted run pins its account, grant revision and project, so revoking a grant ends only that project's runs. On, it also keeps each account's upstream health from the model turns of its admitted runs: a reported rate limit cools that account down, repeated provider server errors that the Model Gateway itself received on those runs' leases open that provider's circuit for the runs' principal, and both refuse new admissions until they end ([MCP API](mcp-api.md#runtime-accounts-and-admission)). That health and each account's quota windows are shown on the Dashboard Runtime accounts page and in `runtime_account_list` `health`; off, both report health as untracked. Off keeps the native-login-only behaviour and writes nothing. It needs `MODEL_CREDENTIAL_KEYRING`. Read at runner start. |
+| `AGENT_CODEX_NATIVE_LOGIN_ENABLED` | `false` | Owner opt-in for the native subscription login exception ([security model](security/agent-engines-and-accounts.md#native-subscription-login-the-second-owner-opt-in-credential-exception), ADR 0016 section 1a) for Codex. It requires `AGENT_CODEX_RUNTIME_ENABLED` and the runner keyring (`SECRET_KEYRING_FILE` or `SECRET_KEYRING`), which backs the model credential store; without a keyring the runner refuses to start. On, `agent_spawn.accountConnectionId` may name the caller's own signed-in native connection. That connection's credential home is then mounted into that agent's container only, and the container reaches only the provider's hosts through an attested per-agent proxy. Off, such spawns are refused with `FEATURE_DISABLED`. Leave it off until ADR 0016's open questions are closed for the pinned CLI version. Read at runner start. |
+| `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED` | `false` | The same opt-in for Claude Code. It requires `AGENT_CLAUDE_CODE_RUNTIME_ENABLED` and the same runner keyring (`SECRET_KEYRING_FILE` or `SECRET_KEYRING`). |
+| `AGENT_RUNTIME_ACCOUNT_GRANTS_ENABLED` | `false` | Owner opt-in for member grants on organization runtime accounts ([security model](security/agent-engines-and-accounts.md#runtime-account-ownership-and-member-grants), ADR 0016 section 2). On, the owner of an organization account may grant it to a member for one of the owner's projects, and the runner's credential broker honours that grant. The key still stays in the runner. Off, no organization account or grant can be created and an existing grant is not honoured, while revoking a grant or removing a member always works. No run can pay with an organization account yet, because the Model Gateway pays with the run's model profile credential; with account admission on, a grant passes the grant check and is then refused at compatibility. Read at runner start. |
+| `AGENT_RUNTIME_ACCOUNT_ADMISSION_ENABLED` | `false` | Owner opt-in for quota-aware runtime account admission ([ADR 0016](adr/0016-runtime-accounts-and-quota-aware-admission.md) section 4; [MCP API](mcp-api/agent-traces-models-and-accounts.md#runtime-accounts-and-admission)). On, every `agent_spawn.accountConnectionId` passes the ordered account checks after the engine is admitted and before anything is reserved, `accountConnectionId` may also name an API-key account that is the stored credential of the selected model profile, and each admitted run pins its account, grant revision and project, so revoking a grant ends only that project's runs. On, it also keeps each account's upstream health from the model turns of its admitted runs: a reported rate limit cools that account down, repeated provider server errors that the Model Gateway itself received on those runs' leases open that provider's circuit for the runs' principal, and both refuse new admissions until they end ([MCP API](mcp-api/agent-traces-models-and-accounts.md#runtime-accounts-and-admission)). That health and each account's quota windows are shown on the Dashboard Runtime accounts page and in `runtime_account_list` `health`; off, both report health as untracked. Off keeps the native-login-only behaviour and writes nothing. It needs the runner keyring (`SECRET_KEYRING_FILE` or `SECRET_KEYRING`). Read at runner start. |
 | `AGENT_NATIVE_LOGIN_HOME_ROOT` | `/var/lib/cloud-harness/runtime-homes` | Where the runner keeps per-connection native credential homes. It must be an absolute path without commas. The runner bind-mounts a home into an agent container by host path, so the host and runner paths must be equal; `compose.yaml` mounts it into the runner alone at the same path. A custom value must therefore be set where Compose interpolates it (the shell or the project `.env`), not only in the runner's env file. It holds provider logins: keep it out of backups you share and remove it with the connection data. Compose always mounts it; the runner writes to it only while a native login flag is on. |
 | `AGENT_NATIVE_LOGIN_EGRESS_NETWORK` | `cloud-harness-native-login-egress` | The Docker bridge that the runner creates and attests for native-login egress proxies. Nothing else joins it. |
 | `AGENT_AUTONOMY_ENABLED` | `false` | Runner owner switch for the autonomous-agent surface of [ADR 0007](adr/0007-autonomous-pi-agents-and-missions.md). On, `agent_result` reports the runner's verdict on an agent. Off, it is refused with `NOT_SUPPORTED`, and nothing else changes. The runner reads it only at start, so changing it needs a runner restart. |
@@ -1142,9 +1142,9 @@ Session persistence is an opt-in:
 | `AGENT_STUCK_LOOP_STEER_AFTER` | `3` | Identical failing tool calls (same operation, input digest, error code, exit code and output head) after which the runner sends the agent one steer message. `0` turns steering off. Owner: `RunnerAgentLimitsSchema` in `packages/contracts/src/config.ts`. |
 | `AGENT_STUCK_LOOP_STOP_AFTER` | `6` | Identical failing tool calls after which the runner ends the agent `LIMIT_EXCEEDED` with `terminalReasonCode` `STUCK_LOOP`. Must be above the steer threshold; `0` turns stopping off. A successful mutation resets the count. |
 
-The [security model](security-model.md#persisted-agent-sessions) describes
+The [security model](security/agent-context-and-state.md#persisted-agent-sessions) describes
 what the session store holds and who can read it. The
-[agent tools](mcp-api.md#persisted-sessions-and-continuefrom) describe
+[agent tools](mcp-api/agent-sessions-and-engines.md#persisted-sessions-and-continuefrom) describe
 `continueFrom` and the status fields.
 
 The durable engine ships only in an agent image built with the

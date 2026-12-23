@@ -69,7 +69,7 @@ also the OAuth authorization server MCP clients see, and it forwards a signed
 assertion that the API verifies. GitHub and Google are IdPs of that Access
 application, not direct API integrations. The sequence and credential split are
 explained once in the
-[security model](security-model.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server).
+[security model](security/authentication.md#inbound-mcp-oauth-cloudflare-access-is-the-authorization-server).
 
 The split is deliberate. The ingress proxy owns no secret or application
 logic; it only bridges host loopback to an internal frontend network. The API owns public HTTP, MCP negotiation, request
@@ -204,7 +204,7 @@ Gateway, it starts a per-agent provider egress proxy sidecar from the agent
 image. The sidecar sits on the agent's internal network and on a
 runner-created bridge (`AGENT_NATIVE_LOGIN_EGRESS_NETWORK`), and the launcher
 attests it before the agent container starts
-([security model](security-model.md#native-subscription-login-the-second-owner-opt-in-credential-exception)).
+([security model](security/agent-engines-and-accounts.md#native-subscription-login-the-second-owner-opt-in-credential-exception)).
 Each managed CLI run's version, adapter revision and credential mode are
 recorded in `agent_run_records`.
 The default coding runtime replays a persisted message log from its start
@@ -272,7 +272,7 @@ keeps the PTY beside the pipe-based shells and sessions over the transport in
 talks to the Engine API directly because the Docker CLI cannot allocate a TTY
 without a local one. The browser pulls output with long-poll reads over
 ordinary dashboard requests. [ADR 0003](adr/0003-terminal-bash-and-managed-toolbox.md) records
-the decision; the [security model](security-model.md#dashboard-terminal) records
+the decision; the [security model](security/dashboard.md#dashboard-terminal) records
 its boundary.
 
 The Dashboard webchat is a proxy, not an agent runtime. The API BFF in
@@ -283,7 +283,7 @@ principal, prepends the page block, and streams each turn from the Dewee gateway
 WebSocket ([`apps/api/src/dashboard-dewee-gateway.ts`](../apps/api/src/dashboard-dewee-gateway.ts)).
 It aborts the run when the browser disconnects. The runner is not involved. When
 the agent acts on Cloud Harness, it does so over MCP with its own API key, like
-any other client. The [security model](security-model.md#dashboard-webchat-dewee)
+any other client. The [security model](security/dashboard.md#dashboard-webchat-dewee)
 records the data flow and the controls.
 
 Managed toolbox packages split orchestration from building. The `packages_*`
@@ -300,7 +300,7 @@ When the runner starts an executor or a `bash` toolbox container, it mounts
 the owner's and workspace's bound releases read-only and puts their `bin`
 directories on PATH. The Dashboard lists, rolls back, and uninstalls packages
 and approves plans through internal runner operations behind the BFF. The
-[security model](security-model.md#managed-toolbox-packages) records the
+[security model](security/tools-secrets-and-storage.md#managed-toolbox-packages) records the
 boundary.
 
 The Decision Plane ([ADR 0004](adr/0004-decision-plane.md)) lives in the
@@ -336,11 +336,11 @@ so a runner restart resumes rather than duplicates a workspace, agent, or
 comment; the publisher's last reference (comment or check run id) is stored
 with the workflow so later phases edit instead of re-posting. Success is the agent's authoritative status, never log scraping; the
 logs supply only the final answer text. The terminal transition and its
-[MCP event](mcp-api.md#mcp-events-webhook-delivery) commit together. The
+[MCP event](mcp-api/approvals-events-and-automations.md#mcp-events-webhook-delivery) commit together. The
 tables are additive and unversioned
 ([`apps/runner/src/automation-schema.ts`](../apps/runner/src/automation-schema.ts)),
 and the trust decisions are in the
-[security model](security-model.md#webhook-automation-ingress).
+[security model](security/events-and-automations.md#webhook-automation-ingress).
 
 Agent execution policies live in the runner under
 [`apps/runner/src/agent-governance/`](../apps/runner/src/agent-governance/)
@@ -376,7 +376,7 @@ optional lockfile install
 ([`install-executor.ts`](../apps/runner/src/agent-governance/install-executor.ts))
 is a one-shot container the runner starts before the agent; it is not an agent
 tool. The trust decisions are in the
-[security model](security-model.md#coding-automations).
+[security model](security/events-and-automations.md#coding-automations).
 
 Third-party agent toolkits are acquired and normalized via disposable clone helpers running on a dedicated internal Docker network (`cloud-harness-provisioning`). All helper egress routes through the dual-homed `provisioning-proxy` (port 3128) with DNS destination allowlists. Normalized bundles are published to runner Content-Addressed Storage (`TOOLKIT_CACHE_ROOT`) and mounted into executors read-only at `/opt/cloud-harness/owner-skills:ro` or staged into `.cloud-harness/skills` under explicit confirmation.
 
@@ -389,7 +389,7 @@ gateway root owns its own constant five-tool contract.
 1. **Streamable HTTP mode (default):**
    `cloud-harness-mcp --transport http` (or default without flags).
    Assembles Express routes, bearer/Access authentication, and translates requests through `RunnerClient` to the isolated Docker runner on a private network.
-   The [Skills over MCP extension](mcp-api.md#skills-over-mcp-extension) rides the same root: the API only validates and maps JSON-RPC, while the runner resolves, hashes, and reads skills for the bound principal through read-only internal operations. Local stdio mode has no such backend and does not advertise it.
+   The [Skills over MCP extension](mcp-api/skills-apps-and-prompts.md#skills-over-mcp-extension) rides the same root: the API only validates and maps JSON-RPC, while the runner resolves, hashes, and reads skills for the bound principal through read-only internal operations. Local stdio mode has no such backend and does not advertise it.
 
 2. **MCP gateway mode:**
    `https://<host>/mcp-gateway`.
@@ -412,7 +412,7 @@ gateway root owns its own constant five-tool contract.
    separate local Express app that never creates a runner client. Owners:
    [`apps/api/src/local/`](../apps/api/src/local/) and
    [`apps/api/src/index.ts`](../apps/api/src/index.ts). Semantics:
-   [local multi-workspace mode](mcp-api.md#local-multi-workspace-mode).
+   [local multi-workspace mode](mcp-api/workspaces.md#local-multi-workspace-mode).
 
 Executable owners:
 
@@ -480,7 +480,7 @@ Cloud Harness MCP provides a portable coding context plane across agent clients 
 
 1. **Passive Context Scanner:**
    `worker/harness-worker.mjs` executes bounded passive discovery of allowlisted instruction files (`INSTRUCTION_CANDIDATES` and the client rule directories), language manifests, and test declarations. The scanner performs zero dynamic execution and enforces strict byte budgets (32 KiB default, 128 KiB max) and a 250ms deadline.
-   The runner reuses the same discovery, through a runner-internal worker operation, for a per-workspace repository-guidance snapshot: `workspace_open` returns its content-free summary and `agent_spawn` composes it into a managed agent's first message. The selection lives in the contracts package so `workspace_context` and agent bootstrap agree; see [repository guidance bootstrap](mcp-api.md#repository-guidance-bootstrap).
+   The runner reuses the same discovery, through a runner-internal worker operation, for a per-workspace repository-guidance snapshot: `workspace_open` returns its content-free summary and `agent_spawn` composes it into a managed agent's first message. The selection lives in the contracts package so `workspace_context` and agent bootstrap agree; see [repository guidance bootstrap](mcp-api/agent-traces-models-and-accounts.md#repository-guidance-bootstrap).
 
 2. **Runner Provenance Resolver:**
    The trusted Runner control plane (`apps/runner/src/workspace-service.ts`) stamps canonical provenance metadata (`source`, `trust`, `mutableBy`, `contentSha256`, `discoveredAt`) based on physical isolation boundaries:
@@ -592,7 +592,7 @@ report re-sends the same event after the lease expires. The owners are
 [`apps/runner/src/mcp-event-service.ts`](../apps/runner/src/mcp-event-service.ts),
 and
 [`apps/api/src/events/event-delivery-worker.ts`](../apps/api/src/events/event-delivery-worker.ts);
-the protocol contract is in [MCP API](mcp-api.md#mcp-events-webhook-delivery).
+the protocol contract is in [MCP API](mcp-api/approvals-events-and-automations.md#mcp-events-webhook-delivery).
 
 The notification inbox, when enabled, rides the same savepoints: the outbox's
 terminal emitters also write a deduplicated `notifications` row and one

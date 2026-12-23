@@ -100,6 +100,6 @@ The explorer follows your system's light or dark theme, or the host's theme
 when the host provides one, and every control is reachable by keyboard (arrow
 keys, Home, and End move between tabs).
 
-See the [MCP API reference](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/mcp-api.md#mcp-apps-workspace-explorer)
+See the [MCP API reference](https://github.com/bestagentkits/cloud-harness-mcp/blob/main/docs/mcp-api/skills-apps-and-prompts.md#mcp-apps-workspace-explorer)
 for the protocol details and the [Tools Reference](/reference/tools) for the
 `workspace_show_ui` schema.

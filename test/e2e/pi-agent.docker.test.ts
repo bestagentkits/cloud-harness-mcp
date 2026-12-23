@@ -1,11 +1,13 @@
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { Client, StreamableHTTPClientTransport, type CallToolResult } from '@modelcontextprotocol/client';
 import {
   DEFAULT_RUNNER_AGENT_LIMITS,
+  type AgentModelApiMode,
   type ApiConfig,
   type RunnerConfig
 } from '@cloud-harness/contracts';
@@ -13,7 +15,12 @@ import { createApiApp, type ApiRuntime } from '../../apps/api/src/app.js';
 import { createRunnerApp } from '../../apps/runner/src/app.js';
 import { DockerAgentGatewayControl } from '../../apps/runner/src/agent-gateway-control.js';
 import { AgentStateRepository } from '../../apps/runner/src/agent-state-repository.js';
+import { ArtifactStore } from '../../apps/runner/src/artifact-store.js';
+import { DashboardControlService } from '../../apps/runner/src/dashboard-control-service.js';
 import { inspectContainer, removeContainer, runDocker } from '../../apps/runner/src/docker-engine.js';
+import { MetadataStore } from '../../apps/runner/src/metadata-store.js';
+import { ModelProfileStateRepository } from '../../apps/runner/src/model-profile-state-repository.js';
+import { SecretKeyring } from '../../apps/runner/src/secret-keyring.js';
 import { StateStore } from '../../apps/runner/src/state-store.js';
 import { WorkspaceService } from '../../apps/runner/src/workspace-service.js';
 import {
@@ -51,6 +58,8 @@ const leaseIssuedFor: string[] = [];
 let directory: string;
 let stack: GatewayTestStack;
 let store: StateStore;
+let metadata: MetadataStore;
+let runnerUrl: string;
 let service: WorkspaceService;
 let repository: AgentStateRepository;
 let runnerServer: Server;
@@ -109,16 +118,29 @@ beforeAll(async () => {
     leaseIssuedFor.push(input.agentId);
     return await issueLease(input);
   };
-  service = new WorkspaceService(runnerConfig, store, { gateway });
+  // Wired as the runner's entry point wires them, so a profile saved through the Dashboard operations
+  // reaches the gateway snapshot and the agent spawns that read it.
+  const keyring = new SecretKeyring(1, [{ version: 1, key: randomBytes(32) }]);
+  metadata = new MetadataStore(runnerConfig.stateDb, keyring);
+  const modelProfiles = new ModelProfileStateRepository(store.database, keyring);
+  const artifacts = new ArtifactStore(store.database, {
+    root: join(directory, 'artifacts'), maxArtifactBytes: 1_048_576, maxPrincipalBytes: 4_194_304,
+    defaultRetentionMs: 3_600_000, maxRetentionMs: 7_200_000
+  });
+  service = new WorkspaceService(runnerConfig, store, metadata, undefined, undefined, artifacts, { gateway, modelProfiles });
+  const controls = new DashboardControlService(
+    runnerConfig, store, metadata, artifacts, service, undefined, undefined, modelProfiles, gateway, keyring
+  );
   await service.start();
-  runnerServer = createServer(createRunnerApp(runnerConfig, service));
+  runnerServer = createServer(createRunnerApp(runnerConfig, service, controls));
   const runnerPort = await listen(runnerServer);
+  runnerUrl = `http://127.0.0.1:${runnerPort}`;
   const apiConfig: ApiConfig = {
     host: '127.0.0.1',
     port: 3000,
     ownerId,
     bearerToken: bearer,
-    runnerUrl: `http://127.0.0.1:${runnerPort}`,
+    runnerUrl,
     runnerToken: serviceToken,
     publicHosts: ['127.0.0.1'],
     allowedOrigins: [],
@@ -153,6 +175,7 @@ afterAll(async () => {
   if (apiRuntime) await apiRuntime.close();
   if (service) await service.stop();
   if (store && stack) await forceRemoveAgentResources(store.instanceId(), stack.gatewayContainer);
+  if (metadata) metadata.database.close();
   if (store) store.close();
   await Promise.all([
     closeServer(apiServer),
@@ -409,7 +432,136 @@ describe.skipIf(Boolean(prerequisiteIssue))('actual Pi agent through MCP and the
     activeWorkspaceIds.delete(workspaceId);
   }, 60_000);
 
+  it('runs a chat-completions profile created and activated over the Dashboard operations, and refuses its superseded revision', async () => {
+    const providerKey = fakeProviderKey();
+    const saved = await createDashboardProfile('dashboard-chat', 'chat-completions', providerKey);
+    // The Dashboard saves a profile active; disabling and activating it takes the owner's other path to ACTIVE.
+    const disabled = await dashboard('model_profile_disable', { profileId: saved.id, expectedGeneration: saved.generation });
+    const workspaceId = await openWorkspace('pi-agent-dashboard-chat', 'network-none');
+    await expectSpawnRefused(workspaceId, saved.activeRevisionId, 'dashboard-chat-disabled');
+    const activated = await dashboard('model_profile_activate', { profileId: saved.id, expectedGeneration: disabled.generation });
+    expect(activated).toMatchObject({ id: 'dashboard-chat', status: 'ACTIVE' });
+
+    // An edit pins a new revision. A caller still holding the one it previewed is refused, not moved to the new one.
+    const edited = await dashboard('model_profile_update', {
+      profileId: saved.id, expectedGeneration: activated.generation, limits: { maxInputTokens: 60_000, maxOutputTokens: 1_024, maxCostMicros: 1_000_000 }
+    });
+    expect(edited.activeRevisionId).not.toBe(activated.activeRevisionId);
+    await expectSpawnRefused(workspaceId, activated.activeRevisionId, 'dashboard-chat-superseded');
+
+    await runDashboardProfile(workspaceId, edited.activeRevisionId, 'dashboard-chat', 'chat-completions', providerKey);
+    await call('workspace_close', { workspaceId });
+    activeWorkspaceIds.delete(workspaceId);
+  }, 180_000);
+
+  it('runs a responses profile through real Pi', async () => {
+    const providerKey = fakeProviderKey();
+    const saved = await createDashboardProfile('dashboard-responses', 'responses', providerKey);
+    const workspaceId = await openWorkspace('pi-agent-dashboard-responses', 'network-none');
+    await runDashboardProfile(workspaceId, saved.activeRevisionId, 'dashboard-responses', 'responses', providerKey);
+    await call('workspace_close', { workspaceId });
+    activeWorkspaceIds.delete(workspaceId);
+  }, 180_000);
 });
+
+type SavedProfile = { id: string; status: string; generation: number; activeRevisionId: string };
+
+/** Sends one operation over the runner's internal endpoint, exactly as the Dashboard BFF does. */
+async function dashboard(operation: string, input: Record<string, unknown>): Promise<SavedProfile> {
+  const response = await fetch(`${runnerUrl}/v1/internal/dashboard-operations`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${serviceToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ version: 2, principal: { kind: 'owner', ownerId }, operation, input })
+  });
+  const result = await response.json() as { ok: boolean; data: SavedProfile };
+  expect(result.ok, `${operation}: ${JSON.stringify(result)}`).toBe(true);
+  return result.data;
+}
+
+/** The credential the fake provider accepts; the Dashboard stores it like any provider key. */
+function fakeProviderKey(): string {
+  return readFileSync(resolve('.cloud-harness-test-fixtures/model-gateway/provider-api-key'), 'utf8').trim();
+}
+
+async function createDashboardProfile(profileId: string, apiMode: AgentModelApiMode, apiKey: string): Promise<SavedProfile> {
+  const credential = await dashboard('model_credential_create', { label: `Fake provider ${apiMode}`, provider: 'custom', apiKey });
+  const saved = await dashboard('model_profile_create', {
+    profileId, displayName: `Fake ${apiMode}`, credentialId: credential.id, model: 'fake-model', apiMode,
+    customUpstreamUrl: `https://fake-provider/v1/${apiMode === 'responses' ? 'responses' : 'chat/completions'}`,
+    pricing: { inputMicrosPerMillionTokens: 1_000, outputMicrosPerMillionTokens: 2_000 },
+    limits: { maxInputTokens: 65_536, maxOutputTokens: 1_024, maxCostMicros: 1_000_000 },
+    maxProxyOperations: ['files_write', 'files_apply_patch']
+  });
+  expect(saved).toMatchObject({ id: profileId, status: 'ACTIVE' });
+  expect(JSON.stringify([credential, saved])).not.toContain(apiKey);
+  return saved;
+}
+
+function dashboardSpawnInput(workspaceId: string, profileId: string, idempotencyKey: string): Record<string, unknown> {
+  return {
+    workspaceId, profileId, idempotencyKey,
+    prompt: 'Write then edit pi-agent-proof.txt exactly as requested using only the granted tools.',
+    proxyOperations: ['files_write', 'files_apply_patch'],
+    ttlSeconds: 120, maxOutputBytes: 262_144, maxInputTokens: 60_000, maxOutputTokens: 1_024, maxCostMicros: 1_000_000
+  };
+}
+
+async function expectSpawnRefused(workspaceId: string, revisionId: string, idempotencyKey: string): Promise<void> {
+  const requestsBefore = fakeProviderRequestCount();
+  const refused = await client.callTool({ name: 'agent_spawn', arguments: dashboardSpawnInput(workspaceId, revisionId, idempotencyKey) });
+  expect(refused.isError).toBe(true);
+  expect(refused.structuredContent).toMatchObject({ error: { code: 'INVALID_INPUT', message: 'unknown agent model profile' } });
+  expect(fakeProviderRequestCount()).toBe(requestsBefore);
+}
+
+/** Spawns real Pi from a pinned revision and checks its edit, its route, and that the provider key never left the gateway. */
+async function runDashboardProfile(
+  workspaceId: string, revisionId: string, idempotencyKey: string, apiMode: AgentModelApiMode, providerKey: string
+): Promise<void> {
+  await expectNoProviderEgress();
+  const requestsBefore = fakeProviderRequests().length;
+  const spawned = await call('agent_spawn', dashboardSpawnInput(workspaceId, revisionId, idempotencyKey));
+  const agentId = spawned.data.agentId as string;
+  const record = await waitFor(
+    () => repository.findAgent(ownerId, workspaceId, agentId),
+    (current) => current !== undefined && terminalAgentStatuses[current.status] === true,
+    90_000
+  );
+  const terminal = (await call('agent_status', { workspaceId, agentId })).data;
+  const logs = await call('agent_logs', { workspaceId, agentId, cursor: '0', limitBytes: 65_536 });
+  const containerLogs = [dockerLogs(stack.gatewayContainer), dockerLogs(stack.providerContainer)];
+  expect(terminal.status, JSON.stringify({ terminal, logs: logs.data, containerLogs })).toBe('SUCCEEDED');
+  expect(record?.profileId).toBe(revisionId);
+  expect(terminal.usage).toMatchObject({ inputTokens: 9, outputTokens: 3 });
+
+  const file = await call('files_read', { workspaceId, path: 'pi-agent-proof.txt', offset: 0, limit: 65_536 });
+  expect(file.data.content).toBe('edited by actual Pi agent through the proxy\n');
+  expect(fakeProviderRequests().slice(requestsBefore)).toEqual(['write', 'edit', 'complete'].map((phase) => ({
+    event: 'fake-provider-request', phase, api: apiMode
+  })));
+
+  const traceList = await call('agent_traces_list', { agentId, limit: 10 });
+  const spans = await call('agent_trace_spans', { traceId: traceList.data.traces[0].traceId as string, limit: 500 });
+  const observable = JSON.stringify([terminal, logs.data, traceList.data, spans.data, containerLogs]);
+  expect(observable).not.toContain(providerKey);
+  expect(observable).not.toContain('must-not-cross-gateway');
+  if (!record) throw new Error('agent record was not retained');
+  await expectAgentResourcesRemoved(record.containerName, record.networkName);
+}
+
+/** The gateway and the fake provider sit only on internal networks, so no real provider is reachable. */
+async function expectNoProviderEgress(): Promise<void> {
+  for (const container of [stack.gatewayContainer, stack.providerContainer]) {
+    const listed = await runDocker(['inspect', '--format', '{{range $name, $network := .NetworkSettings.Networks}}{{println $name}}{{end}}', container]);
+    const names = listed.stdout.split('\n').map((name) => name.trim()).filter(Boolean);
+    expect(names.length, listed.stderr).toBeGreaterThan(0);
+    for (const name of names) {
+      const network = await runDocker(['network', 'inspect', '--format', '{{.Internal}}', name]);
+      expect(network.stdout.trim(), `${name}: ${network.stderr}`).toBe('true');
+    }
+  }
+}
+
 async function closeActiveWorkspaces(): Promise<void> {
   if (!service) return;
   for (const workspaceId of [...activeWorkspaceIds]) {
@@ -478,8 +630,14 @@ async function expectAgentResourcesRemoved(containerName: string, networkName: s
   expect((await runDocker(['network', 'inspect', networkName], { timeoutMs: 10_000, maxBytes: 4_096 })).exitCode).not.toBe(0);
 }
 
+function fakeProviderRequests(): Array<Record<string, unknown>> {
+  return dockerLogs(stack.providerContainer).split('\n')
+    .filter((line) => line.includes('"event":"fake-provider-request"'))
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
 function fakeProviderRequestCount(): number {
-  return dockerLogs(stack.providerContainer).split('\n').filter((line) => line.includes('"event":"fake-provider-request"')).length;
+  return fakeProviderRequests().length;
 }
 
 // Scoped to one workspace: other suites run in parallel on the same Docker host, and their agent

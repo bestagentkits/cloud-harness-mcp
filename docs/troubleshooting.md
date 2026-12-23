@@ -200,7 +200,7 @@ a lost response; do not create a second key until the first result is resolved.
   opened `read-only`; access is fixed at open. A repository-count
   `LIMIT_EXCEEDED` on `workspace_open` is `MAX_WORKSPACE_REPOSITORIES`. The
   selector rules are in
-  [MCP usage](mcp-api.md#multi-repository-workspaces); the user-facing steps
+  [MCP usage](mcp-api/workspaces.md#multi-repository-workspaces); the user-facing steps
   are in [`docs-site/troubleshooting.md`](../docs-site/troubleshooting.md).
 - An agent's model request fails with `400 invalid_model_request` naming a
   field or tool type: the Model Gateway refuses requests it cannot bound or
@@ -217,7 +217,7 @@ a lost response; do not create a second key until the first result is resolved.
   remote MCP access through the provider. The runtime must resend the full
   input, run tools itself, and send media inline as a `data:` URL or base64;
   see the
-  [security model](security-model.md#subagent-model-provider-credential-isolation--gateway-control) and
+  [security model](security/agent-context-and-state.md#subagent-model-provider-credential-isolation--gateway-control) and
   [`apps/model-gateway/src/budget.ts`](../apps/model-gateway/src/budget.ts).
 - `agent_spawn` fails with `LIMIT_EXCEEDED` and `model spend policy (...)
   would be exceeded`: the owner's daily or monthly spend policy, for the
@@ -347,7 +347,7 @@ a lost response; do not create a second key until the first result is resolved.
 Session persistence and the durable engine are off by default. The decision
 and its evidence are in
 [ADR 0010](adr/0010-agent-session-persistence.md); the error contract is in
-[agent sessions](mcp-api.md#persisted-sessions-and-continuefrom).
+[agent sessions](mcp-api/agent-sessions-and-engines.md#persisted-sessions-and-continuefrom).
 
 - `agent_spawn` with `continueFrom` fails with `NOT_SUPPORTED` and
   `continueFrom needs agent session persistence`: the instance runs with

@@ -102,7 +102,7 @@ removed:
   the allow-list in `apps/api/src/dashboard-assets.ts`; it styles itself from
   script only through the CSSOM adapter in `dashboard-terminal.js`, which keeps
   the policy unchanged (see the
-  [security model](security-model.md#dashboard-terminal)). Do not add another
+  [security model](security/dashboard.md#dashboard-terminal)). Do not add another
   vendor asset or a CSP exception for it. One limit
   worth knowing: that middleware runs on the router mounted at `/dashboard`, which
   sits after `accessAssertionAuth` in `apps/api/src/app.ts`, so an unauthenticated

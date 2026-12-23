@@ -15,6 +15,8 @@ a subscription sign-in needs a second, per-CLI owner flag. See
 [environment variables](/reference/environment-variables) for
 `AGENT_CODEX_RUNTIME_ENABLED`, `AGENT_CLAUDE_CODE_RUNTIME_ENABLED`,
 `AGENT_CODEX_NATIVE_LOGIN_ENABLED` and `AGENT_CLAUDE_CODE_NATIVE_LOGIN_ENABLED`.
+Subscription sign-in also needs the runner keyring (`SECRET_KEYRING_FILE`);
+without it the runner refuses to start with either sign-in flag on.
 The page shows, for each CLI, whether sign-in is available on this instance.
 
 ## Account types

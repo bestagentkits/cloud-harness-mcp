@@ -40,14 +40,14 @@ owning document section and the strongest automated evidence.
 
 | Claim | Owner | Evidence |
 | --- | --- | --- |
-| Unauthenticated calls are refused | [Public authentication](security-model.md#public-authentication-and-request-controls) | `apps/api/test/http-security.test.ts`, `apps/api/test/access-auth.test.ts`, `test/integration/skills-extension-workspace-http.test.ts` |
-| Another identity cannot reach a workspace | [Executor and repository controls](security-model.md#executor-and-repository-controls) | `apps/runner/test/principal-isolation.test.ts` |
+| Unauthenticated calls are refused | [Public authentication](security/authentication.md#public-authentication-and-request-controls) | `apps/api/test/http-security.test.ts`, `apps/api/test/access-auth.test.ts`, `test/integration/skills-extension-workspace-http.test.ts` |
+| Another identity cannot reach a workspace | [Executor and repository controls](security/executor-and-repositories.md#executor-and-repository-controls) | `apps/runner/test/principal-isolation.test.ts` |
 | Read-only and destructive tools are annotated | [Public MCP contract](mcp-api.md) | `apps/api/test/mcp-tool-annotations.test.ts` |
-| Privileged execution needs an owner grant | [Privileged execution](security-model.md#privileged-execution-and-operator-approval-grants) | `apps/runner/test/privileged-exec-gate.test.ts`, `apps/runner/test/state-store.test.ts`, `apps/runner/test/skills-run-grant.test.ts`, `apps/runner/test/action-broker.test.ts` |
-| Agent actions follow owner policy and approvals | [Agent execution policies](security-model.md#agent-execution-policies) | `apps/runner/test/approval-service.test.ts` |
-| Secret values never leave the server | [Secrets management](security-model.md#secrets-management-and-ingest-time-stream-redaction) | `apps/runner/test/workspace-secrets-redaction.test.ts`, `apps/runner/test/output-redactor.test.ts`, `apps/runner/test/github-app-leak.test.ts` |
-| Executor confinement and egress bounds | [Executor and repository controls](security-model.md#executor-and-repository-controls) | `apps/runner/test/toolbox-runner.test.ts`, `apps/runner/test/egress-proxy.test.ts`, `apps/runner/test/batch-write-worker.test.ts` (symlink escapes), `test/integration/docker-sandbox.docker.test.ts` |
-| Repository URLs are credential-free HTTPS on allowed hosts | [Executor and repository controls](security-model.md#executor-and-repository-controls) | `apps/runner/test/repository-policy.test.ts` (private and IPv4-mapped DNS answers) |
+| Privileged execution needs an owner grant | [Privileged execution](security/tools-secrets-and-storage.md#privileged-execution-and-operator-approval-grants) | `apps/runner/test/privileged-exec-gate.test.ts`, `apps/runner/test/state-store.test.ts`, `apps/runner/test/skills-run-grant.test.ts`, `apps/runner/test/action-broker.test.ts` |
+| Agent actions follow owner policy and approvals | [Agent execution policies](security/agent-policies.md#agent-execution-policies) | `apps/runner/test/approval-service.test.ts` |
+| Secret values never leave the server | [Secrets management](security/tools-secrets-and-storage.md#secrets-management-and-ingest-time-stream-redaction) | `apps/runner/test/workspace-secrets-redaction.test.ts`, `apps/runner/test/output-redactor.test.ts`, `apps/runner/test/github-app-leak.test.ts` |
+| Executor confinement and egress bounds | [Executor and repository controls](security/executor-and-repositories.md#executor-and-repository-controls) | `apps/runner/test/toolbox-runner.test.ts`, `apps/runner/test/egress-proxy.test.ts`, `apps/runner/test/batch-write-worker.test.ts` (symlink escapes), `test/integration/docker-sandbox.docker.test.ts` |
+| Repository URLs are credential-free HTTPS on allowed hosts | [Executor and repository controls](security/executor-and-repositories.md#executor-and-repository-controls) | `apps/runner/test/repository-policy.test.ts` (private and IPv4-mapped DNS answers) |
 | Work can be cancelled and mutations are audited | [Public MCP contract](mcp-api.md) | `apps/runner/test/operation-cancel.test.ts`, `apps/runner/test/workspace-audit.test.ts` |
 
 ## Limits to disclose

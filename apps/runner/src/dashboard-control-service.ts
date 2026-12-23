@@ -138,7 +138,7 @@ export class DashboardControlService {
   }
 
   private accounts(): RuntimeAccountService {
-    if (!this.runtimeAccounts) throw new HarnessError('UNAVAILABLE', 'runtime accounts need agents and the model credential store (MODEL_CREDENTIAL_KEYRING) on this runner', 503, false);
+    if (!this.runtimeAccounts) throw new HarnessError('UNAVAILABLE', 'runtime accounts need agents and the model credential store (SECRET_KEYRING or SECRET_KEYRING_FILE) on this runner', 503, false);
     return this.runtimeAccounts;
   }
 
