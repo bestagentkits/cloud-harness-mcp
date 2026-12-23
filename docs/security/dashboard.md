@@ -39,7 +39,7 @@ the boundary it keeps.
   [`apps/runner/src/operation-manager.ts`](../../apps/runner/src/operation-manager.ts).
 - **Redaction and audit.** PTY output passes through the workspace's streaming
   secret redactor before it is retained, so an injected secret value is neither
-  kept nor sent to the browser; the redaction limits in the previous section
+  kept nor sent to the browser; the [redaction limits](tools-secrets-and-storage.md#secrets-management-and-ingest-time-stream-redaction)
   still apply. The audit log records only `terminal.opened` and
   `terminal.closed` with lifecycle metadata (status, end reason, exit code);
   keystrokes and output are never audited, and the PTY transport never logs
