@@ -1,3 +1,10 @@
+# [2.9.0-beta.24](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.23...v2.9.0-beta.24) (2026-12-23)
+
+
+### Bug Fixes
+
+* **accounts:** name the real keyring variables, cover agent e2e gaps and split the large docs ([#890](https://github.com/bestagentkits/cloud-harness-mcp/issues/890)) ([05002fd](https://github.com/bestagentkits/cloud-harness-mcp/commit/05002fda9cad4a06f939e0d15d6472cd580ccac5)), closes [#889](https://github.com/bestagentkits/cloud-harness-mcp/issues/889) [#768](https://github.com/bestagentkits/cloud-harness-mcp/issues/768) [#407](https://github.com/bestagentkits/cloud-harness-mcp/issues/407)
+
 # [2.9.0-beta.23](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.22...v2.9.0-beta.23) (2026-12-17)
 
 
