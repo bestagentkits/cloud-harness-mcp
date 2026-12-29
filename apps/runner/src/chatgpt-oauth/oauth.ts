@@ -220,15 +220,21 @@ export class AuthorizationAttempt {
       redirect_uri: this.input.redirectUri,
       resource: RESOURCE
     }, this.now());
-    if (!idToken) throw new ChatGptPlanError('identity_invalid', 'OpenAI returned no ID token.');
-    const identity = await validateIdToken(fetcher, idToken, { clientId, nonce: this.nonce, now: this.now() });
-    if (existing && identity.subject !== existing.subject) {
-      throw new ChatGptPlanError('identity_invalid', 'A different account signed in than the one registered here.');
+    try {
+      if (!idToken) throw new ChatGptPlanError('identity_invalid', 'OpenAI returned no ID token.');
+      const identity = await validateIdToken(fetcher, idToken, { clientId, nonce: this.nonce, now: this.now() });
+      if (existing && identity.subject !== existing.subject) {
+        throw new ChatGptPlanError('identity_invalid', 'A different account signed in than the one registered here.');
+      }
+      if (!tokens.scopes.includes(PLAN_SCOPE)) {
+        throw new ChatGptPlanError('scope_not_granted', 'The sign-in did not grant ChatGPT plan usage.');
+      }
+      return { ...tokens, ...identity, clientId };
+    } catch (error) {
+      // A refused sign-in is not stored, so end the session it opened.
+      await revokeRefreshToken(fetcher, clientId, tokens.refreshToken);
+      throw error;
     }
-    if (!tokens.scopes.includes(PLAN_SCOPE)) {
-      throw new ChatGptPlanError('scope_not_granted', 'The sign-in did not grant ChatGPT plan usage.');
-    }
-    return { ...tokens, ...identity, clientId };
   }
 }
 

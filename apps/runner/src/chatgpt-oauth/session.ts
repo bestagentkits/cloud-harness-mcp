@@ -1,4 +1,4 @@
-import type { ChatGptCredentialStore } from './credential-store.js';
+import type { ChatGptAccount, ChatGptCredentialStore } from './credential-store.js';
 import { evaluateChatGptEligibility } from './eligibility.js';
 import { ChatGptPlanError } from './errors.js';
 import { AuthorizationAttempt, refreshTokens, revokeRefreshToken, type FetchLike } from './oauth.js';
@@ -43,9 +43,10 @@ export class ChatGptPlanService {
     return { state: 'connected', email: account.email, accessTokenExpiresAt: account.session.expiresAt, scopes: account.session.scopes };
   }
 
-  startAuthorization(principalId: string, redirectUri: string): AuthorizationAttempt {
+  /** `newClient` registers again, replacing the stored client and account once the sign-in succeeds. */
+  startAuthorization(principalId: string, redirectUri: string, { newClient = false } = {}): AuthorizationAttempt {
     this.assertEligible();
-    const account = this.options.store.read(principalId);
+    const account = newClient ? undefined : this.options.store.read(principalId);
     return new AuthorizationAttempt({
       hostId: this.options.store.hostId(),
       redirectUri,
@@ -58,9 +59,18 @@ export class ChatGptPlanService {
   async completeAuthorization(principalId: string, attempt: AuthorizationAttempt, callbackUrl: string): Promise<void> {
     this.assertEligible();
     const session = await attempt.complete(callbackUrl);
-    await this.options.store.exclusive(principalId, async (_current, write) => {
-      write({ clientId: session.clientId, subject: session.subject, email: session.email, session });
-    });
+    let previous: ChatGptAccount | undefined;
+    try {
+      await this.options.store.exclusive(principalId, async (current, write) => {
+        previous = current;
+        write({ clientId: session.clientId, subject: session.subject, email: session.email, session });
+      });
+    } catch (error) {
+      await revokeRefreshToken(this.fetcher, session.clientId, session.refreshToken);
+      throw error;
+    }
+    // The replaced sign-in would otherwise stay valid with nothing left that can end it.
+    if (previous?.session) await revokeRefreshToken(this.fetcher, previous.clientId, previous.session.refreshToken);
   }
 
   /** A usable access token. It stays inside the runner and is never returned to a client. */

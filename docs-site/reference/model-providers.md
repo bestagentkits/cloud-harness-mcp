@@ -233,7 +233,8 @@ Three routes are easy to confuse:
 This uses your own plan from an instance on your own computer. It does not run agents on the
 plan. It has been tested only against a stand-in provider, not a real ChatGPT account.
 
-Add both settings to the runner's environment file, then restart:
+Add both settings to the runner's environment file, then recreate the runner with
+`docker compose up -d runner` (`docker compose restart` does not reread the file):
 
 ```
 CHATGPT_OAUTH_ENABLED=true
@@ -251,6 +252,10 @@ Open the printed address on the same computer. The browser then fails to load a
 `127.0.0.1` page: copy that page's full address and paste it into the terminal. The `models`,
 `verify --model <slug>`, `status` and `disconnect` commands run the same way. `verify` sends
 one small request on your plan with a tool that does nothing.
+
+The first sign-in registers a client with OpenAI, and later sign-ins reuse it with the same
+account. To use another account, or after the registration was removed on OpenAI's side, run
+`chatgpt connect --new-client --manual`.
 
 There is no output token cap and no remaining-quota reading on this route. Check
 [ChatGPT Settings, Usage](https://chatgpt.com/settings/usage).

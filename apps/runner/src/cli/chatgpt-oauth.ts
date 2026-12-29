@@ -11,9 +11,10 @@ import { loadRunnerConfigWithReadiness } from '../config.js';
 import { SecretKeyring } from '../secret-keyring.js';
 
 export const CHATGPT_USAGE = `Usage:
-  cloud-harness chatgpt <status|connect|models|verify|disconnect> [--model <slug>] [--port <n>] [--manual]
+  cloud-harness chatgpt <status|connect|models|verify|disconnect> [--model <slug>] [--port <n>] [--manual] [--new-client]
 
 Prototype: use your own ChatGPT plan from an instance running on your own computer.
+connect --new-client replaces the stored client registration and account.
 Off unless CHATGPT_OAUTH_ENABLED=true and CHATGPT_OAUTH_DEPLOYMENT=local. Not for hosted instances.
 `;
 
@@ -54,15 +55,16 @@ export async function readCallback(redirectUri: string, manual: boolean, authori
   const state = new URL(authorizationUrl).searchParams.get('state');
   return await new Promise<string>((resolve, reject) => {
     const server = createServer((request, response) => {
-      const url = new URL(request.url ?? '/', expected.origin);
+      // A target such as `//[` is not a URL; it gets the same 404 as any other stray request.
+      const url = URL.parse(request.url ?? '/', expected.origin);
       // Only the redirect carrying this attempt's state ends the wait.
-      const ours = url.pathname === CALLBACK_PATH && url.searchParams.get('state') === state;
+      const ours = url?.pathname === CALLBACK_PATH && url.searchParams.get('state') === state;
       response.writeHead(ours ? 200 : 404, { 'content-type': 'text/plain', 'cache-control': 'no-store', connection: 'close' });
       response.end(ours ? 'You can close this window and return to the terminal.\n' : 'Not found\n');
       if (!ours) return;
       clearTimeout(timer);
       server.close();
-      resolve(url.toString());
+      resolve(url!.toString());
     });
     const timer = setTimeout(() => {
       server.close();
@@ -83,7 +85,7 @@ export async function chatGptCommand(argv: readonly string[], output: Output, en
       args: [...argv],
       allowPositionals: true,
       strict: true,
-      options: { model: { type: 'string' }, port: { type: 'string' }, manual: { type: 'boolean', default: false } }
+      options: { model: { type: 'string' }, port: { type: 'string' }, manual: { type: 'boolean', default: false }, 'new-client': { type: 'boolean', default: false } }
     });
   } catch {
     output.err(CHATGPT_USAGE);
@@ -111,7 +113,7 @@ export async function chatGptCommand(argv: readonly string[], output: Output, en
       output.out(`${status.state}${status.state === 'connected' ? ` (access token expires ${new Date(status.accessTokenExpiresAt).toISOString()})` : ''}\n`);
     } else if (command === 'connect') {
       const redirectUri = `http://127.0.0.1:${port}${CALLBACK_PATH}`;
-      const attempt = service.startAuthorization(PRINCIPAL, redirectUri);
+      const attempt = service.startAuthorization(PRINCIPAL, redirectUri, { newClient: parsed.values['new-client'] });
       const callback = await (dependencies.readCallback ?? readCallback)(redirectUri, parsed.values.manual, attempt.authorizationUrl(), output);
       await service.completeAuthorization(PRINCIPAL, attempt, callback);
       output.out('Connected. Next: cloud-harness chatgpt models\n');

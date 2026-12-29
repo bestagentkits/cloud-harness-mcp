@@ -1,5 +1,6 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { get } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -118,6 +119,8 @@ const rejection = async (promise: Promise<unknown>): Promise<ChatGptPlanError> =
   return error as ChatGptPlanError;
 };
 
+const revoked = () => provider.calls.filter((call) => call.url === `${ISSUER}/revoke`).map((call) => call.form['token']);
+
 const ask = { model: 'gpt-test', input: [{ role: 'user', content: 'hi' }] };
 
 beforeEach(() => {
@@ -231,6 +234,7 @@ describe('ChatGPT sign-in', () => {
     const plan = service();
     expect((await rejection(connect(plan))).code).toBe('identity_invalid');
     expect(plan.status('owner')).toEqual({ state: 'disconnected' });
+    expect(revoked()).toEqual(['refresh-0']);
   });
 
   it('refuses a sign-in that did not grant plan usage', async () => {
@@ -238,6 +242,7 @@ describe('ChatGPT sign-in', () => {
     const plan = service();
     expect((await rejection(connect(plan))).code).toBe('scope_not_granted');
     expect(plan.status('owner')).toEqual({ state: 'disconnected' });
+    expect(revoked()).toEqual(['refresh-0']);
   });
 
   it('keeps the client and host IDs after disconnect and refuses another account', async () => {
@@ -256,6 +261,30 @@ describe('ChatGPT sign-in', () => {
 });
 
 describe('ChatGPT token lifecycle', () => {
+  it('revokes the live sign-in that a reconnect replaces', async () => {
+    const plan = service();
+    await connect(plan);
+    expect(revoked()).toEqual([]);
+    provider.state.now += 3600_000;
+    await plan.createResponse('owner', ask);
+    await connect(plan);
+    expect(revoked()).toEqual(['refresh-1']);
+    expect(plan.status('owner')).toMatchObject({ state: 'connected' });
+  });
+
+  it('replaces the stored registration on request, keeping it until the new sign-in succeeds', async () => {
+    const plan = service();
+    await connect(plan);
+    provider.state.subject = 'someone-else';
+    provider.state.claims = { aud: 'oaiapp_next' };
+    const attempt = plan.startAuthorization('owner', REDIRECT, { newClient: true });
+    const sent = new URL(attempt.authorizationUrl()).searchParams;
+    expect(sent.get('client_id')).toBe('dynamic_agent_client');
+    await plan.completeAuthorization('owner', attempt, callbackFor(attempt.authorizationUrl(), { client_id: 'oaiapp_next' }));
+    expect(provider.calls.filter((call) => call.url === `${ISSUER}/revoke`).map((call) => call.form['client_id'])).toEqual([CLIENT_ID]);
+    expect(new URL(plan.startAuthorization('owner', REDIRECT).authorizationUrl()).searchParams.get('client_id')).toBe('oaiapp_next');
+  });
+
   it('refreshes once when concurrent callers, on two store handles, find the token expiring', async () => {
     const first = service();
     await connect(first);
@@ -464,6 +493,10 @@ describe('cloud-harness chatgpt', () => {
     const ready = new Promise<void>((resolve) => { listening = resolve; });
     const pending = readCallback(redirect, false, `https://auth.openai.com/x?state=good`, { out: () => listening(), err: () => undefined });
     await ready;
+    const malformed = await new Promise<number>((resolve, reject) => {
+      get({ host: '127.0.0.1', port, path: '//[' }, (response) => { response.resume(); resolve(response.statusCode!); }).on('error', reject);
+    });
+    expect(malformed).toBe(404);
     expect((await fetch(`${redirect}?state=bad&code=x`)).status).toBe(404);
     expect((await fetch(`${redirect}?state=good&code=y`)).status).toBe(200);
     expect(await pending).toBe(`${redirect}?state=good&code=y`);
