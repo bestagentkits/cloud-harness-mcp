@@ -49,7 +49,7 @@ What the columns mean:
 
 | Option | Why |
 | --- | --- |
-| ChatGPT plan sign-in ("Sign in with ChatGPT" plan usage) | Not offered to remotely hosted apps without OpenAI's approval. See the [feasibility record](#chatgpt-plan-sign-in). |
+| ChatGPT plan sign-in ("Sign in with ChatGPT" plan usage) | Not permitted for remotely hosted apps without OpenAI's approval, and not connected to the Model Gateway. See the [feasibility record](#chatgpt-plan-sign-in). |
 | Consumer chat sessions (cookies or scraped web sessions) | Not a provider API contract. The harness accepts only provider API keys. |
 | Google-native protocols | The gateway speaks the OpenAI Chat Completions and Responses protocols and the Anthropic Messages API. Use Google's OpenAI-compatible endpoint instead. |
 
@@ -202,36 +202,66 @@ each verdict names the sources it was based on and when they were reviewed.
 
 ### ChatGPT plan sign-in
 
-**Verdict: not supported.** Sources reviewed 2026-10-17:
+**Verdict: not supported on hosted instances; an experimental CLI check for locally run ones.**
+Sources reviewed 2026-12-29:
 [Sign in with ChatGPT overview](https://developers.openai.com/siwc/token-sharing-open-source),
 [registration and sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in),
-[self-hosted VMs](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms),
-[models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference),
-[preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations),
-[token reference](https://developers.openai.com/siwc/token-sharing-open-source/token-reference),
 [accounts and sessions](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions),
-and the [OpenAI cookbook article](https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt).
+[models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference),
+[self-hosted VMs](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms),
+[errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery),
+[preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+and the [token reference](https://developers.openai.com/siwc/token-sharing-open-source/token-reference).
 
-Reasons:
+- OpenAI's documents cover open-source and locally hosted apps. A paid or remotely hosted app
+  must first apply through the
+  [interest form](https://openai.com/form/sign-in-with-chatgpt-interest/). An internet-facing
+  Cloud Harness is treated as remotely hosted, and no approval is on record.
+- The VM guide moves one person's desktop sign-in to a VM. It does not say that a service
+  lending the plan to remote agents is eligible, and offers no per-host revocation for it.
 
-1. **Eligibility.** OpenAI's preview covers open-source and locally hosted apps. A paid or
-   remotely hosted app must first apply through OpenAI's
-   [interest form](https://openai.com/form/sign-in-with-chatgpt-interest/). Cloud Harness is
-   an internet-facing service for remote MCP clients, so it is a remotely hosted app. The
-   self-hosted VM path moves one person's desktop sign-in to a VM; it does not cover a
-   service that brokers plan usage to remote agents.
-2. **Sign-in flow.** Sign-in redirects to an HTTP loopback address on `127.0.0.1`, which a
-   remote harness cannot receive.
-3. **Credential model.** The harness stores static API keys. Plan usage needs rotating
-   OAuth refresh tokens, a gateway refresh at least hourly, forced `store: false` and
-   `stream: true` on every Responses request, and a notional price so budget caps stay
-   meaningful.
-4. **Operations.** For transferred sessions OpenAI offers no per-host usage attribution or
-   revocation yet, and the contract is still a preview.
+Three routes are easy to confuse:
+
+| Route | What it is | Used here |
+| --- | --- | --- |
+| `api.openai.com/v1` with an API key | Billed per token to your API account | Yes, the **OpenAI** provider |
+| `api.openai.com/v1` with a Sign in with ChatGPT token | Your ChatGPT plan, under the terms above | Only by the local CLI check |
+| `chatgpt.com/backend-api/codex` | The Codex client's own backend, which some third-party tools call | Never for model inference by the harness. A native Codex login is the official CLI talking to it |
+
+#### Local check
+
+This uses your own plan from an instance on your own computer. It does not run agents on the
+plan. It has been tested only against a stand-in provider, not a real ChatGPT account.
+
+Add both settings to the runner's environment file, then recreate the runner with
+`docker compose up -d runner` (`docker compose restart` does not reread the file):
+
+```
+CHATGPT_OAUTH_ENABLED=true
+CHATGPT_OAUTH_DEPLOYMENT=local
+```
+
+It stays off if `AUTH_MODE` is not `owner-bearer` or `API_PUBLIC_HOSTS` names a public host.
+Do not set `local` on a server. A Secret keyring (`SECRET_KEYRING`) is required.
+
+```bash
+docker compose exec runner node apps/runner/dist/cli/cloud-harness.js chatgpt connect --manual
+```
+
+Open the printed address on the same computer. The browser then fails to load a
+`127.0.0.1` page: copy that page's full address and paste it into the terminal. The `models`,
+`verify --model <slug>`, `status` and `disconnect` commands run the same way. `verify` sends
+one small request on your plan with a tool that does nothing.
+
+The first sign-in registers a client with OpenAI, and later sign-ins reuse it with the same
+account. To use another account, or after the registration was removed on OpenAI's side, run
+`chatgpt connect --new-client --manual`.
+
+There is no output token cap and no remaining-quota reading on this route. Check
+[ChatGPT Settings, Usage](https://chatgpt.com/settings/usage).
 
 **Revisit when** OpenAI approves this kind of deployment, or opens self-serve eligibility to
-self-hosted remote services. That would need its own design for an OAuth credential kind,
-token refresh, and gateway request rewriting.
+self-hosted remote services.
 
 ### OpenCode Go subscription
 

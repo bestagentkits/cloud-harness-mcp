@@ -253,6 +253,15 @@ other repository commands; the harness does not inject host or deployment
 credentials. Their manifest parsing and execution owner is
 [`worker/harness-worker.mjs`](../../worker/harness-worker.mjs).
 
+## ChatGPT-plan tokens (prototype)
+
+The off-by-default `cloud-harness chatgpt` command stores rotating OpenAI OAuth tokens in
+`chatgpt-oauth.db` beside the runner state database: a `0600` file holding one secret-keyring
+envelope per principal. The tokens stay in the runner. They are not model provider
+credentials, so they never enter a gateway snapshot, a container, the browser, a trace or an
+MCP result. ID tokens are checked at sign-in and not kept. Eligibility and the reasons for
+refusing hosted use are in [ADR 0018](../adr/0018-chatgpt-plan-oauth-prototype.md).
+
 ## Managed toolbox packages
 
 Managed packages let an agent keep a CLI tool across workspaces and redeploys

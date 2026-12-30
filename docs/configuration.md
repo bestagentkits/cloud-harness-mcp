@@ -792,6 +792,15 @@ Both are read only by the API container through the runtime environment file.
 The deployment steps are in
 [deployment](deployment.md#downstream-mcp-oauth-redirect).
 
+## ChatGPT-plan prototype
+
+`CHATGPT_OAUTH_ENABLED` and `CHATGPT_OAUTH_DEPLOYMENT` gate the experimental
+`cloud-harness chatgpt` command. Both are off by default, no deployment profile sets
+them, and hosted instances are refused. The rules are owned by
+[`eligibility.ts`](../apps/runner/src/chatgpt-oauth/eligibility.ts), the reasons by
+[ADR 0018](adr/0018-chatgpt-plan-oauth-prototype.md), and the steps by the
+[user guide](../docs-site/reference/model-providers.md#chatgpt-plan-sign-in).
+
 ## Model gateway provider overrides
 
 `MODEL_GATEWAY_SESSION_HEADER` names one optional upstream header that the model

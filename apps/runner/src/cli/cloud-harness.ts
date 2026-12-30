@@ -4,16 +4,19 @@ import { pathToFileURL } from 'node:url';
 import { loadRunnerConfigWithReadiness } from '../config.js';
 import { runDocker } from '../docker-engine.js';
 import { NetworkProfileManager } from '../network-profile-manager.js';
+import { chatGptCommand } from './chatgpt-oauth.js';
 import { CONNECT_CLIENTS, CONNECT_LANES, ConnectError, planClientConnection, type ConnectClient, type ConnectLane } from './connect-config.js';
 import { formatDoctorReport, redactSecrets, runDoctor, type DoctorDependencies } from './doctor.js';
 
 const USAGE = `Usage:
   cloud-harness doctor [--json]
+  cloud-harness chatgpt <status|connect|models|verify|disconnect>
   cloud-harness connect <${CONNECT_CLIENTS.join('|')}> [--lane ${CONNECT_LANES.join('|')}] [--url <origin>] [--full] [--json]
 
 doctor   Checks Docker authority, dependency-access egress attestation, GitHub authorization,
          authentication and OAuth redirect settings, agent model profiles and the effective
          CLOUD_HARNESS_PROFILE. It prints whether secrets are present, never their values.
+chatgpt  Prototype, off by default: your own ChatGPT plan, on a locally run instance only.
 connect  Prints the MCP client configuration for this instance (/mcp?profile=core by default).
          Credentials appear only as a reference to CLOUD_HARNESS_MCP_TOKEN.
 `;
@@ -38,6 +41,8 @@ async function dockerServerVersion(): Promise<string> {
 
 /** Runs one CLI invocation and returns its exit code. */
 export async function main(argv: readonly string[], output: Output, environment: NodeJS.ProcessEnv = process.env, hostChecks: HostChecks = defaultHostChecks): Promise<number> {
+  // Parsed by its own command: its options differ from the ones below.
+  if (argv[0] === 'chatgpt') return await chatGptCommand(argv.slice(1), output, environment);
   let parsed;
   try {
     parsed = parseArgs({
