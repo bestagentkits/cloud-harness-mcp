@@ -1,3 +1,10 @@
+# [2.9.0-beta.25](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.24...v2.9.0-beta.25) (2026-12-30)
+
+
+### Features
+
+* **auth:** gated, local-only ChatGPT plan sign-in prototype ([#893](https://github.com/bestagentkits/cloud-harness-mcp/issues/893)) ([eea1bbe](https://github.com/bestagentkits/cloud-harness-mcp/commit/eea1bbe4a0b788ffbe25334a34f223c19f13b67c)), closes [#380](https://github.com/bestagentkits/cloud-harness-mcp/issues/380)
+
 # [2.9.0-beta.24](https://github.com/bestagentkits/cloud-harness-mcp/compare/v2.9.0-beta.23...v2.9.0-beta.24) (2026-12-23)
 
 
